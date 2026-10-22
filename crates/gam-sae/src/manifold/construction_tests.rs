@@ -68,14 +68,14 @@ mod exact_hessian_fixture_tests {
     /// 4.67e-16 at ae0d368e20 against 1.01e-4 at its parent, with byte-identical test
     /// bodies. A polish test built on it measures an early return.
     ///
-    /// This state is the majorized evidence inner loop's own fixed point instead: the
-    /// same term and `rho` re-enter `run_joint_fit_arrow_schur_for_quasi_laplace` until
-    /// a whole re-entry finds no strict decrease. That drive has no acceptance,
-    /// refinement or polish site, so nothing on its path carries the state to the
-    /// root, and the exact-A step the polish takes still resolves descent there. The
-    /// premise is a property of the state, asserted with the criterion's own KKT gate
+    /// This state comes from the majorized evidence inner loop instead: the same term and
+    /// `rho` re-enter `run_joint_fit_arrow_schur_for_quasi_laplace` until a whole re-entry
+    /// finds no strict decrease. That drive has no acceptance, refinement or polish site, but
+    /// it resolves decreases down to the objective's rounding band, so its fixed point can sit
+    /// inside the KKT tolerance, where production never arms the polish. The fixture hands
+    /// back the last re-entry exit the criterion's own KKT gate
     /// (`quasi_laplace_kkt_stationary` at `SAE_MANIFOLD_INNER_GRAD_REL_TOL ·
-    /// inner_iterate_scale`), and printed before it is asserted.
+    /// inner_iterate_scale`) still refuses, which is the state production polishes.
     pub(super) fn majorized_fixed_point_with_residual()
     -> (SaeManifoldTerm, Array2<f64>, SaeManifoldRho) {
         use crate::manifold::term::SAE_MANIFOLD_INNER_GRAD_REL_TOL;
@@ -94,7 +94,7 @@ mod exact_hessian_fixture_tests {
         // Each re-entry that is not a fixed point committed a strict decrease of the
         // penalized objective under its own gates, so the loop ends where the drive
         // itself stops moving the state.
-        let mut reentries = 0usize;
+        let mut last_live = None;
         loop {
             let outcome = term
                 .run_joint_fit_arrow_schur_for_quasi_laplace(
@@ -107,35 +107,35 @@ mod exact_hessian_fixture_tests {
                     1.0e-6,
                 )
                 .expect("the majorized evidence drive must run on the PD-basin fixture");
-            reentries += 1;
+            let system = term
+                .assemble_arrow_schur(target.view(), &rho, None)
+                .expect("arrow-Schur assembly at a re-entry exit");
+            let grad_norm_sq = SaeManifoldTerm::system_grad_norm_sq(&system);
+            let lambda_smooth = rho.lambda_smooth_vec().expect("smoothness strengths");
+            let quotient_grad_norm =
+                term.quotient_gradient_norm_from_system(&system, grad_norm_sq, &lambda_smooth);
+            let tolerance = SAE_MANIFOLD_INNER_GRAD_REL_TOL * term.inner_iterate_scale();
+            eprintln!(
+                "[#2080 polish fixture] re-entry exit: ‖g‖={:.6e} \
+                 ‖Π⊥null g‖={quotient_grad_norm:.6e} tol={tolerance:.6e}",
+                grad_norm_sq.sqrt(),
+            );
+            if !SaeManifoldTerm::quasi_laplace_kkt_stationary(
+                grad_norm_sq.sqrt(),
+                quotient_grad_norm,
+                tolerance,
+            ) {
+                last_live = Some((rho.clone(), term.snapshot_mutable_state()));
+            }
             if outcome.fixed_point {
                 break;
             }
         }
-        let system = term
-            .assemble_arrow_schur(target.view(), &rho, None)
-            .expect("arrow-Schur assembly at the majorized fixed point");
-        let grad_norm_sq = SaeManifoldTerm::system_grad_norm_sq(&system);
-        let lambda_smooth = rho.lambda_smooth_vec().expect("smoothness strengths");
-        let quotient_grad_norm =
-            term.quotient_gradient_norm_from_system(&system, grad_norm_sq, &lambda_smooth);
-        let tolerance = SAE_MANIFOLD_INNER_GRAD_REL_TOL * term.inner_iterate_scale();
-        eprintln!(
-            "[#2080 polish fixture] majorized fixed point after {reentries} re-entries: \
-             ‖g‖={:.6e} ‖Π⊥null g‖={quotient_grad_norm:.6e} tol={tolerance:.6e}",
-            grad_norm_sq.sqrt(),
-        );
-        assert!(
-            !SaeManifoldTerm::quasi_laplace_kkt_stationary(
-                grad_norm_sq.sqrt(),
-                quotient_grad_norm,
-                tolerance,
-            ),
-            "#2080 polish fixture premise: the majorized fixed point must carry a live \
-             residual the criterion's KKT gate refuses: ‖g‖={:.6e} ‖Π⊥null g‖=\
-             {quotient_grad_norm:.6e} tol={tolerance:.6e}",
-            grad_norm_sq.sqrt(),
-        );
+        let (live_rho, live_state) = last_live
+            .expect("#2080 polish fixture premise: a re-entry exit the KKT gate still refuses");
+        term.restore_mutable_state(&live_state)
+            .expect("the refused state restores");
+        rho = live_rho;
         (term, target, rho)
     }
 
