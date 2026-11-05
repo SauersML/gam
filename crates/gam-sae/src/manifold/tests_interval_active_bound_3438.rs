@@ -404,7 +404,7 @@ fn the_rho_maps_of_the_exact_information_drop_the_pinned_bound_slots_4077() {
 }
 
 /// The fixture converged at its seed `ρ`, the state every #4077 half-line check reads.
-fn converged_interval_state() -> (SaeManifoldTerm, Array2<f64>, SaeManifoldRho) {
+pub(super) fn converged_interval_state() -> (SaeManifoldTerm, Array2<f64>, SaeManifoldRho) {
     let (mut term, target, rho) = interval_fixture();
     term.penalized_quasi_laplace_criterion_with_cache(
         target.view(),
@@ -440,7 +440,7 @@ fn assembled_gradient(
 
 /// The single interval atom moved by `scale·step`: one coordinate per row, the decoder
 /// basis-major.
-fn displaced_interval(term: &SaeManifoldTerm, step: &SaeArrowVector, scale: f64) -> SaeManifoldTerm {
+pub(super) fn displaced_interval(term: &SaeManifoldTerm, step: &SaeArrowVector, scale: f64) -> SaeManifoldTerm {
     let mut moved = term.clone();
     let coords = moved.assignment.coords[0].as_matrix();
     let coordinate_step =
@@ -460,7 +460,7 @@ fn displaced_interval(term: &SaeManifoldTerm, step: &SaeArrowVector, scale: f64)
 }
 
 /// The fitted state's `B` system and its evidence factor.
-fn fitted_cache(
+pub(super) fn fitted_cache(
     term: &mut SaeManifoldTerm,
     target: &Array2<f64>,
     rho: &SaeManifoldRho,

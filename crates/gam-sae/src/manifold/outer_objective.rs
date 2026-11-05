@@ -5731,6 +5731,47 @@ mod crosscoder_reset_baseline_2627_tests {
         }
     }
 
+    /// #2822 — the global dispersion counts the unpenalized decoder directions of EVERY atom,
+    /// `M_null = extra + Σ_k r_k·(M_k − rank S_k)`: here `1 + 2·1 + 2·2`.
+    #[test]
+    fn global_dispersion_sums_the_penalty_null_space_of_every_atom_2822() {
+        let (n, p) = (6usize, 2usize);
+        let evaluator = EuclideanPatchEvaluator::new(1, 2).unwrap();
+        let coords = Array2::from_shape_fn((n, 1), |(row, _)| 0.15 * row as f64 - 0.4);
+        let atoms = [1usize, 2]
+            .into_iter()
+            .map(|null| {
+                let (phi, jet) = evaluator.evaluate(coords.view()).unwrap();
+                let m = phi.ncols();
+                SaeManifoldAtom::new_with_provided_function_gram(
+                    format!("null_{null}"),
+                    SaeAtomBasisKind::EuclideanPatch,
+                    1,
+                    phi,
+                    jet,
+                    Array2::<f64>::ones((m, p)),
+                    Array2::from_diag(&Array1::from_shape_fn(m, |i| f64::from(i >= null))),
+                )
+                .unwrap()
+            })
+            .collect();
+        let assignment = SaeAssignment::from_blocks_with_mode_and_manifolds(
+            Array2::<f64>::zeros((n, 2)),
+            vec![coords.clone(), coords.clone()],
+            vec![LatentManifold::Euclidean, LatentManifold::Euclidean],
+            AssignmentMode::softmax(1.0),
+        )
+        .unwrap();
+        let term = SaeManifoldTerm::new(atoms, assignment).unwrap();
+        let mut rho = SaeManifoldRho::new(0.0, 0.0, vec![Array1::zeros(1), Array1::zeros(1)]);
+        rho.log_lambda_block = vec![0.0];
+        let target = Array2::<f64>::ones((n, p));
+        let objective = SaeManifoldOuterObjective::new(term, target, None, rho, 1, 0.5, 1e-4, 1e-4)
+            .with_global_dispersion(1)
+            .unwrap();
+        assert_eq!(objective.crosscoder_blocks.unwrap().null_dims, vec![7.0]);
+    }
+
     /// The stacked planted line, priced either as a crosscoder (a 3-column anchor and one
     /// 3-column relevance block) or with the global dispersion over all 6 columns.
     fn stacked_line_objective(crosscoder: bool) -> (SaeManifoldOuterObjective, Vec<usize>, usize) {
