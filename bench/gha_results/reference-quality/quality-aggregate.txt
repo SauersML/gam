@@ -3,16 +3,16 @@ complete case manifest: /tmp/quality-report/quality_cases.txt (437 cases)
 === #1561 whole-suite quality meta-gate ===
 category        n scored GAMwin REFwin   medlogR  p(1-sided)      p_BH
 factors         1      1      0      1    0.0173      1.0000    1.0000
-families       50     50     31     19   -0.0069      0.0040    0.0243
-manifolds      11     11      8      2   -0.0033      0.0527    0.0919
-misc           27     27     17     10   -0.0006      0.0613    0.0919
-smooths        38     38     23     15   -0.0079      0.0142    0.0427
+families       50     50     31     19   -0.0069      0.0039    0.0235
+manifolds      11     11      8      2   -0.0033      0.0527    0.1055
+misc           28     28     17     11   -0.0006      0.0785    0.1177
+smooths        39     39     24     15   -0.0100      0.0084    0.0252
 survival       12     12      7      5   -0.0092      0.2349    0.2818
 ------------------------------------------------------------------------
-OVERALL       139    139     86     52   -0.0055      0.0000 
+OVERALL       141    141     87     53   -0.0055      0.0000 
 
-CLOSURE (exact per-case p<0.05, negative median, valid metrics, complete successful execution): FAIL (p=0.0000, median log(gam/ref)=-0.0055, wins 86 / losses 52)
-Experimental units: 139 cases from 180 metric pairs.
+CLOSURE (exact per-case p<0.05, negative median, valid metrics, complete successful execution): FAIL (p=0.0000, median log(gam/ref)=-0.0055, wins 87 / losses 53)
+Experimental units: 141 cases from 182 metric pairs.
 INCOMPLETE: absent manifest, mismatched execution, or failed cases; closure blocked.
 
 --- execution vs emission (silent-attrition guard) ---
@@ -21,9 +21,9 @@ calibration         8       0         0
 factors             2       0         1
 families           90       5        50
 manifolds          11       0        11
-misc              247       7        27
+misc              247       7        28
 regressions         3       0         0
-smooths            49       7        38
+smooths            49       7        39
 survival           27       3        12
 
 SILENT ATTRITION: 12 test(s) failed BEFORE emitting a pair (excluded from the significance set):
@@ -41,7 +41,7 @@ SILENT ATTRITION: 12 test(s) failed BEFORE emitting a pair (excluded from the si
   TIMEOUT/per_test_bound survival::quality_vs_survival_coxph_frailty_hazard_multiplier::gam_hazard_multiplier_frailty_matches_coxph_frailty
 
 --- #2395 paired-panel power ---
-33 of 180 pairs carry a paired fold panel: 3 resolved BETTER, 2 resolved WORSE, 28 unresolved.
+33 of 182 pairs carry a paired fold panel: 3 resolved BETTER, 2 resolved WORSE, 28 unresolved.
 Pairing gain (unpaired SEM / paired SEM) over these panels: min 1.00x, median 4.88x, max 345.92x. Values above 1 are the common fold-draw swing that comparing two separately-averaged arms would have paid for.
 
 pair                                                         K   effect%    sem%  |e|/sem     d_z   wins  verdict
