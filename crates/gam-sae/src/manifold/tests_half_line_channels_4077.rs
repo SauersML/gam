@@ -1128,3 +1128,241 @@ fn assert_global_dispersion_complete_gradient_is_repriced_derivative(
     );
     analytic
 }
+
+/// #2822 (with #4611/#1117 and #2080/#2087/#2267) — the two-atom mixture's
+/// recorded dense-vs-envelope basin divergence, decomposed to its trigger and
+/// its guard. The 11-12 expedition could only observe the pair
+/// (dense-route re-solve 12.18 vs the value lane 5.7956 at inner budget 60);
+/// this receipt separates the three roles:
+///
+/// 1. **The guard holds.** `eval_with_order(Value)` (the basin lower envelope)
+///    and `eval_with_order(ValueAndGradient)` (the analytic lane through
+///    `install_authoritative_envelope_basin`, which consumes the envelope
+///    argmin's exact-ρ priced handoff) price the SAME basin bit-identically:
+///    5.795637927011, sizes [3, 3]. Even a COLD
+///    `evaluate_outer_criterion_route` from the seam-installed argmin state
+///    re-prices the same value — the dense walk is stable from a converged
+///    state, so the seam's state installation is sufficient, not just the
+///    handoff's cached evaluation.
+/// 2. **The hazard is the single-trajectory drive.** `fit_at_fixed_rho`'s one
+///    authoritative inner drive CONTRACTS atom B (sizes [3, 2], value
+///    6.588791252543 > the envelope's 5.795637927011): the bundle keeps the
+///    un-contracted seeded member alive and prices it, which a
+///    single-trajectory lane cannot. A cold dense route from that contracted
+///    state then degrades further (12.18035167808) — bypassing the seam is
+///    not merely "a different basin", it is monotonically worse.
+/// 3. **The trigger is the amortized-encoder warm start.** Replicated on the
+///    term directly: the plain criterion entry from the fixture's converged
+///    state prices 5.795637927011 ([3, 3], bit-identical to the envelope);
+///    one `warm_start_latents_from_amortized_encoder` (7 of 8 rows seeded)
+///    followed by the SAME entry contracts ([3, 2], 10.60797767319). The warm
+///    start's per-row acceptance guard is monotone in the row's
+///    RECONSTRUCTION SSE, but the encoder re-seeds coords toward the
+///    UNPENALIZED per-row reconstruction optimum, while the inner solve's
+///    optimum is the PENALIZED one — on atom B's rank-deficient penalty those
+///    differ materially, the SSE guard is penalty-blind, and the moved state
+///    trips the #1117 data-supported rank screen
+///    (`reduce_atoms_to_data_supported_rank`, fit_drivers.rs:6244), which
+///    contracts the atom permanently.
+///
+/// The shipped FD helper never ran its dense-route cost agreement on this
+/// fixture (the 11-12 pivot replaced it with the value-level +0.5 isolation);
+/// this test pins the decomposed comparison instead.
+#[test]
+fn dense_vs_envelope_basin_divergence_decomposed_2822() {
+    use gam_solve::rho_optimizer::{OuterEvalOrder, OuterObjective};
+
+    let (state, target, rho_seed) = converged_two_atom_rank_deficient_state();
+    let mut template = rho_seed.clone();
+    template.log_lambda_block = vec![0.0];
+    let build = || {
+        SaeManifoldOuterObjective::new(
+            state.clone(),
+            target.clone(),
+            None,
+            template.clone(),
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .with_global_dispersion(0)
+        .expect("one global dispersion coordinate over every column")
+    };
+    let sizes = |obj: &SaeManifoldOuterObjective| -> Vec<usize> {
+        obj.term.atoms.iter().map(|a| a.basis_size()).collect()
+    };
+
+    // (1) The guard: value lane, then the gradient lane on the SAME objective
+    // (the seam consumes the value lane's argmin handoff).
+    let mut o_env = build();
+    let baseline = o_env.baseline_rho.clone();
+    let flat = baseline
+        .to_flat(&o_env.term.assignment)
+        .expect("the typed flat layout");
+    let v_env = o_env
+        .eval_with_order(&flat, OuterEvalOrder::Value)
+        .expect("the value lane prices the seed");
+    assert!(
+        v_env.cost.is_finite(),
+        "the envelope value lane prices a finite value at the seed (got {})",
+        v_env.cost
+    );
+    let v_grad = o_env
+        .eval_with_order(&flat, OuterEvalOrder::ValueAndGradient)
+        .expect("the gradient lane prices the seed");
+    assert!(
+        (v_grad.cost - v_env.cost).abs() <= 1.0e-9 * v_env.cost.abs().max(1.0),
+        "the desync guard broke: the value lane priced {} and the gradient lane \
+         {} at the same rho (sizes {:?} vs {:?}) — they must price the same \
+         envelope basin (#2080/#2087/#2267)",
+        v_env.cost,
+        v_grad.cost,
+        sizes(&o_env),
+        sizes(&o_env)
+    );
+    assert_eq!(
+        sizes(&o_env),
+        vec![3, 3],
+        "the production lanes never contract atom B on this fixture"
+    );
+    // A cold dense walk from the seam-installed argmin state re-prices the
+    // same basin: the walk is stable from a converged state.
+    let e_cold = o_env
+        .evaluate_outer_criterion_route(&baseline, true, false)
+        .expect("the dense route prices the installed argmin");
+    assert!(
+        (e_cold.cost - v_env.cost).abs() <= 1.0e-9 * v_env.cost.abs().max(1.0),
+        "a cold dense route from the seam-installed argmin priced {} against \
+         the envelope's {} — the dense walk is stable from a converged state, \
+         so this disagreement would be a new failure mode (sizes {:?})",
+        e_cold.cost,
+        v_env.cost,
+        sizes(&o_env)
+    );
+
+    // (2) The hazard: the single-trajectory drive contracts, and a cold dense
+    // route from the contracted state degrades further.
+    let mut o_cold = build();
+    o_cold
+        .fit_at_fixed_rho(flat.view())
+        .expect("the base arm re-prices");
+    let v_fit = o_cold
+        .terminal_penalized_quasi_laplace_criterion
+        .expect("the base arm prices a finite value");
+    assert_eq!(
+        sizes(&o_cold),
+        vec![3, 2],
+        "the single authoritative drive must contract atom B here — this pin \
+         is the #4611 firing on the two-atom fixture (got sizes {:?}, value \
+         {})",
+        sizes(&o_cold),
+        v_fit
+    );
+    assert!(
+        v_fit - v_env.cost > 0.5,
+        "the single-trajectory drive's contracted value {} must sit \
+         materially above the envelope's {} (the bundle is load-bearing)",
+        v_fit,
+        v_env.cost
+    );
+    let c_cold = o_cold
+        .evaluate_outer_criterion_route(&baseline, true, false)
+        .expect("the cold dense route prices the fitted state");
+    assert!(
+        c_cold.cost - v_fit > 2.0,
+        "the cold dense route from the contracted state priced {} against the \
+         contracted drive's {} — bypassing the seam is monotonically worse, \
+         not merely a different basin (sizes {:?})",
+        c_cold.cost,
+        v_fit,
+        sizes(&o_cold)
+    );
+
+    // (3) The trigger, on the term directly: the plain criterion entry prices
+    // the fixture's converged state; the warm start plus the SAME entry
+    // contracts it.
+    let rho_state = baseline
+        .from_flat(flat.view())
+        .expect("the baseline rho at flat");
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|a| a.basis_size()).collect()
+    };
+    let (mut t_plain, target_g, _) = converged_two_atom_rank_deficient_state();
+    let g_plain = t_plain
+        .penalized_quasi_laplace_criterion_with_cache(
+            target_g.view(),
+            &rho_state,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the plain criterion entry prices the fixture state");
+    assert!(
+        (g_plain.0 - v_env.cost).abs() <= 1.0e-9 * v_env.cost.abs().max(1.0),
+        "the plain criterion entry (no warm start) priced {} against the \
+         envelope's {} — from the fixture's own converged state the entry \
+         alone must not move the basin (sizes {:?})",
+        g_plain.0,
+        v_env.cost,
+        term_sizes(&t_plain)
+    );
+    assert_eq!(
+        term_sizes(&t_plain),
+        vec![3, 3],
+        "the plain criterion entry does not contract atom B"
+    );
+    let (mut t_warm, target_w, _) = converged_two_atom_rank_deficient_state();
+    let warm_rows = t_warm
+        .warm_start_latents_from_amortized_encoder(target_w.view(), &rho_state)
+        .expect("the amortized warm start runs on the fixture state");
+    assert!(
+        warm_rows > 0,
+        "the warm start's per-row SSE guard must ACCEPT seeds on this fixture \
+         (0 rows seeded would make the trigger story vacuous)"
+    );
+    let g_warm = t_warm
+        .penalized_quasi_laplace_criterion_with_cache(
+            target_w.view(),
+            &rho_state,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the criterion entry prices the warm-started state");
+    assert_eq!(
+        term_sizes(&t_warm),
+        vec![3, 2],
+        "the warm start plus the plain criterion entry must contract atom B — \
+         the #4611 trigger is the warm start's coordinate move, not the \
+         criterion entry itself ({} rows seeded, value {})",
+        warm_rows,
+        g_warm.0
+    );
+    assert!(
+        g_warm.0 - g_plain.0 > 2.0,
+        "the warm-started drive priced {} against the plain entry's {} — the \
+         contraction damage must be material",
+        g_warm.0,
+        g_plain.0
+    );
+    println!(
+        "[#2822 decomposition] envelope {} [3,3]; gradient lane {} (|Δ| \
+         {:.3e}); cold dense from argmin {}; single drive {} [3,2]; cold \
+         dense from contracted {}; plain entry {} [3,3]; warm-started entry \
+         {} [3,2] ({} rows seeded)",
+        v_env.cost,
+        v_grad.cost,
+        (v_grad.cost - v_env.cost).abs(),
+        e_cold.cost,
+        v_fit,
+        c_cold.cost,
+        g_plain.0,
+        g_warm.0,
+        warm_rows
+    );
+}
