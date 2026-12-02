@@ -1366,3 +1366,558 @@ fn dense_vs_envelope_basin_divergence_decomposed_2822() {
         warm_rows
     );
 }
+
+/// Apply the amortized encoder's converged coordinate seeds to exactly the rows
+/// in `mask` (all atoms — the production seeding couples atoms within a row),
+/// then refresh the basis caches exactly as
+/// `warm_start_latents_from_amortized_encoder` (construction.rs:4896) does. No
+/// acceptance guard here: the mask IS the dose.
+fn apply_encoder_seed_mask(
+    term: &mut SaeManifoldTerm,
+    encodes: &crate::encode::JointEncodeResult,
+    mask: &[bool],
+) {
+    let n = term.n_obs();
+    let k_atoms = term.k_atoms();
+    for atom_idx in 0..k_atoms {
+        let d = term.atoms[atom_idx].latent_dim();
+        if d == 0 {
+            continue;
+        }
+        let mut coords = term.assignment.coords[atom_idx].as_matrix();
+        for row in 0..n {
+            if !mask[row] || !encodes.converged[row] {
+                continue;
+            }
+            for axis in 0..d {
+                coords[[row, axis]] = encodes.coords[atom_idx][[row, axis]];
+            }
+        }
+        let flat = Array1::from_iter(coords.iter().copied());
+        term.assignment.coords[atom_idx].set_flat(flat.view());
+    }
+    term.refresh_basis_from_current_coords()
+        .expect("the basis caches refresh at the seeded coords");
+}
+
+/// The symmetrised decoder Gram's ascending eigenvalues per atom — the exact
+/// operand `reduce_atoms_to_data_supported_rank` (fit_drivers.rs:6244)
+/// eigendecomposes and thresholds at `SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF`
+/// (term.rs:178). This is the quantity the #1117 screen READS, measured
+/// directly rather than inferred from the contraction it causes.
+fn decoder_gram_spectrum(term: &SaeManifoldTerm) -> Vec<Vec<f64>> {
+    let mut grams = term.empty_decoder_gram_accumulator();
+    term.accumulate_decoder_gram(&mut grams)
+        .expect("the decoder gram accumulates");
+    grams
+        .iter()
+        .map(|gram| {
+            let mut sym = gram.clone();
+            for i in 0..sym.nrows() {
+                for j in 0..i {
+                    let value = 0.5 * (sym[[i, j]] + sym[[j, i]]);
+                    sym[[i, j]] = value;
+                    sym[[j, i]] = value;
+                }
+            }
+            let (evals, _evecs) = sym
+                .eigh(Side::Lower)
+                .expect("the decoder gram eigendecomposes");
+            let mut sorted = evals.to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).expect("finite eigenvalues"));
+            sorted
+        })
+        .collect()
+}
+
+/// The rank the screen would retain for one atom's spectrum: eigenvalues above
+/// `CUTOFF·λ_max` (the screen's own kept-column criterion,
+/// fit_drivers.rs:6296–6301). `m` (full rank) means no reduction fires.
+fn screen_retained_rank(evals: &[f64], m: usize) -> usize {
+    let lambda_max = evals.last().copied().unwrap_or(0.0);
+    if evals.len() != m || !(lambda_max > 0.0) {
+        return m;
+    }
+    let kept = evals
+        .iter()
+        .filter(|&&lambda| {
+            lambda.is_finite() && lambda > SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF * lambda_max
+        })
+        .count();
+    // The screen's own degenerate guards: full rank and all-null both leave the
+    // atom unchanged (fit_drivers.rs:6302–6310).
+    if kept == 0 { m } else { kept }
+}
+
+/// #2822/#4611 — the warm-start trigger's DOSE-RESPONSE and its GRAM-SPECTRUM
+/// causal chain, the two scope notes PR #4614's decomposition left open — and
+/// the place where the decomposition's mechanism attribution got CORRECTED by
+/// measurement:
+///
+/// 1. the SPECTRUM the #1117 screen reads. The decomposition attributed the
+///    contraction to "the moved coords trip the rank screen." Measured, that
+///    is only half right: at every dose — including the full production seed —
+///    the HANDED Gram `G_k = Φ_kᵀ diag(a_k²) Φ_k` (fit_drivers.rs:8682) retains
+///    full rank above `SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF` (1e-9, term.rs:178).
+///    The seed does NOT trip the cutoff directly; it displaces the state off
+///    the inner optimum, and the ENTRY's inner walk (its refine re-entries —
+///    #4611's own "transient Grams") crosses the cutoff and fires the
+///    reduction. The contraction is WALK-MEDIATED. The screen-reliability
+///    direction is pinned too: a handed Gram below the cutoff always fires.
+/// 2. the DOSE-RESPONSE: a CLIFF, not a gradient. In row-prefix order over the
+///    guard-accepted set, every strict prefix keeps both atoms full-width and
+///    prices ~10.297; only the full dose — row 7's seed, the fixture's
+///    worst-reconstruction row (pre-seed SSE 1.63e-5, ~4x any other) whose
+///    coordinate displacement is ~0.78 (645x any other accepted row's ≤1.2e-3)
+///    — contracts atom B and prices 10.608.
+/// 3. the VALUE damage at the production-shaped budget is a SLOW WALK, not a
+///    lost basin — falsified by the budget arm: the single-seed dose prices
+///    10.297 at inner budget 60 but RETURNS to 5.79586 at budget 240 (within
+///    2.3e-4 of the un-seeded optimum, no contraction). The warm start's
+///    guard-accepted seeds make the inner walk slow; they do not, by
+///    themselves, move the optimum. The PERMANENT damage is the contraction —
+///    and it fires only on the outlier-magnitude seed.
+///
+/// Design: the encoder is held FIXED (computed once on the converged state, as
+/// production does at construction.rs:4908–4909) and the dose is a row mask
+/// over the guard-accepted set — a controlled intervention on the trigger. The
+/// full-dose arm replicates the production warm start bitwise (asserted), and
+/// the k = 0 arm is the un-seeded entry. Two budget-falsification arms re-price
+/// the single-seed dose and the full dose at 4x the inner budget, separating
+/// the slow walk (recoverable) from the contraction (permanent).
+#[test]
+fn warm_start_dose_response_2822() {
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let n = base.n_obs();
+    let p = target.ncols();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|a| a.basis_size()).collect()
+    };
+    let row_sse = |fitted: &Array2<f64>, row: usize| -> f64 {
+        let mut acc = 0.0_f64;
+        for col in 0..p {
+            let r = target[[row, col]] - fitted[[row, col]];
+            acc += r * r;
+        }
+        acc
+    };
+
+    // ---- (a) the guard-accepted row set, replicated with introspection. This
+    // mirrors warm_start_latents_from_amortized_encoder's tentative-then-guard
+    // order exactly (construction.rs:4906–4982): amplitudes and encodes on the
+    // pre-seed state, pre-seed SSE, seed every converged row, refresh, then the
+    // per-row SSE acceptance. ----
+    let mut probe = base.clone();
+    let amplitudes = probe
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = probe
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+    let pre_fitted = probe
+        .try_fitted_for_rho(&rho)
+        .expect("the pre-seed curved reconstruction resolves");
+    let pre_sse: Vec<f64> = (0..n).map(|row| row_sse(&pre_fitted, row)).collect();
+    let all_converged: Vec<bool> = encodes.converged.clone();
+    apply_encoder_seed_mask(&mut probe, &encodes, &all_converged);
+    let post_fitted = probe
+        .try_fitted_for_rho(&rho)
+        .expect("the post-seed curved reconstruction resolves");
+    let accepted: Vec<usize> = (0..n)
+        .filter(|&row| all_converged[row] && row_sse(&post_fitted, row) <= pre_sse[row])
+        .collect();
+    assert!(
+        !accepted.is_empty(),
+        "the replicated guard must accept at least one seed row (converged rows: {:?})",
+        all_converged
+    );
+    // Replication fidelity, part 1: the accepted count matches production's
+    // return value.
+    let mut production = base.clone();
+    let warm_rows = production
+        .warm_start_latents_from_amortized_encoder(target.view(), &rho)
+        .expect("the production warm start runs on the fixture state");
+    assert_eq!(
+        warm_rows,
+        accepted.len(),
+        "the replicated guard diverged from production: accepted {:?} ({} \
+         rows) vs production's {}",
+        accepted,
+        accepted.len(),
+        warm_rows
+    );
+    // Replication fidelity, part 2: the accepted-only mask reproduces the
+    // production warm start's coords bitwise (production seeds every converged
+    // row then reverts the rejected ones to the snapshot — the same final
+    // coords as seeding only the accepted set).
+    let accepted_mask: Vec<bool> = {
+        let mut m = vec![false; n];
+        for &row in &accepted {
+            m[row] = true;
+        }
+        m
+    };
+    let mut replicated = base.clone();
+    apply_encoder_seed_mask(&mut replicated, &encodes, &accepted_mask);
+    for atom_idx in 0..base.k_atoms() {
+        let mine = replicated.assignment.coords[atom_idx].as_matrix();
+        let theirs = production.assignment.coords[atom_idx].as_matrix();
+        assert_eq!(mine.dim(), theirs.dim());
+        for row in 0..n {
+            for axis in 0..mine.ncols() {
+                assert!(
+                    mine[[row, axis]] == theirs[[row, axis]],
+                    "the accepted-only mask diverged from the production warm \
+                     start at atom {atom_idx} row {row} axis {axis}: {} vs {}",
+                    mine[[row, axis]],
+                    theirs[[row, axis]]
+                );
+            }
+        }
+    }
+
+    // ---- (b) the dose ladder: seed the first k accepted rows (row order),
+    // measure the decoder Gram's spectrum, then run the plain criterion entry.
+    // ----
+    let mut rows_report: Vec<String> = Vec::new();
+    let mut chain_violations: Vec<String> = Vec::new();
+    let mut ladder: Vec<(usize, Vec<usize>, f64, f64)> = Vec::new();
+    let mut k0_value = f64::NAN;
+    let mut kfull_value = f64::NAN;
+    for k in 0..=accepted.len() {
+        let mut dose = base.clone();
+        let mask: Vec<bool> = if k == 0 {
+            vec![false; n]
+        } else {
+            let mut m = vec![false; n];
+            for &row in &accepted[..k] {
+                m[row] = true;
+            }
+            m
+        };
+        if k > 0 {
+            apply_encoder_seed_mask(&mut dose, &encodes, &mask);
+        }
+        let spectra = decoder_gram_spectrum(&dose);
+        let retained: Vec<usize> = (0..base.k_atoms())
+            .map(|atom_idx| {
+                let m = dose.atoms[atom_idx].basis_size();
+                screen_retained_rank(&spectra[atom_idx], m)
+            })
+            .collect();
+        let ratios: Vec<f64> = spectra
+            .iter()
+            .map(|evals| {
+                let lambda_min = evals.first().copied().unwrap_or(0.0);
+                let lambda_max = evals.last().copied().unwrap_or(0.0);
+                if lambda_max > 0.0 {
+                    lambda_min / lambda_max
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect();
+        let mut max_displacement = 0.0_f64;
+        for atom_idx in 0..base.k_atoms() {
+            let now = dose.assignment.coords[atom_idx].as_matrix();
+            let orig = base.assignment.coords[atom_idx].as_matrix();
+            for row in 0..n {
+                if !mask[row] {
+                    continue;
+                }
+                let mut d2 = 0.0_f64;
+                for axis in 0..now.ncols() {
+                    let d = now[[row, axis]] - orig[[row, axis]];
+                    d2 += d * d;
+                }
+                max_displacement = max_displacement.max(d2.sqrt());
+            }
+        }
+        let outcome = dose.penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        );
+        let value = match outcome {
+            Ok(evaluated) => evaluated.0,
+            Err(refusal) => {
+                rows_report.push(format!(
+                    "k={:>2} rows={:?} REFUSED: {}",
+                    k,
+                    &accepted[..k],
+                    refusal
+                ));
+                continue;
+            }
+        };
+        let sizes = term_sizes(&dose);
+        // The corrected causal chain, per dose. The decomposition's attribution
+        // — "the moved coords trip the rank screen" — is only HALF right, and
+        // this loop is where that was measured: at the full dose the PRE-ENTRY
+        // Gram (the state the entry is handed, seed applied) still retains
+        // full rank, yet the entry contracts. The seed displaces the state off
+        // the inner optimum; the inner solve's walk (and its refine re-entries,
+        // #4611's "transient Grams") is what crosses the cutoff. Two
+        // directions are pinned:
+        // (i) the screen never MISSES a tripped Gram — if the handed state's
+        //     retained rank is below m, the realised width must equal it;
+        // (ii) a contraction with full pre-entry retained rank is
+        //      walk-mediated — recorded, not a violation.
+        for atom_idx in 0..base.k_atoms() {
+            let m = base.atoms[atom_idx].basis_size();
+            if retained[atom_idx] < m && sizes[atom_idx] != retained[atom_idx] {
+                chain_violations.push(format!(
+                    "k={k} atom {atom_idx}: the handed state's retained rank {} \
+                     is below m={m} but the entry realised width {} — the screen \
+                     missed a tripped gram",
+                    retained[atom_idx], sizes[atom_idx]
+                ));
+            }
+        }
+        let walk_mediated = (0..base.k_atoms())
+            .map(|atom_idx| sizes[atom_idx] < base.atoms[atom_idx].basis_size())
+            .collect::<Vec<bool>>();
+        if k == 0 {
+            k0_value = value;
+        }
+        if k == accepted.len() {
+            kfull_value = value;
+            // The mechanistic pin this test exists for: at the production dose
+            // the seed alone does NOT trip the cutoff — the handed Gram retains
+            // full rank on BOTH atoms — so the contraction fires on a state the
+            // entry's inner walk produced (a transient Gram, #4611's own
+            // phenomenon), not on the seeded state itself.
+            for atom_idx in 0..base.k_atoms() {
+                let m = base.atoms[atom_idx].basis_size();
+                assert_eq!(
+                    retained[atom_idx], m,
+                    "the full-dose seed was expected to leave atom {atom_idx}'s \
+                     handed gram full-rank (the contraction is walk-mediated, \
+                     measured 12-02); if the seed now trips the cutoff directly, \
+                     the mechanism has changed — re-derive, do not just update \
+                     this pin"
+                );
+            }
+        }
+        let post_spectra = decoder_gram_spectrum(&dose);
+        let post_retained: Vec<usize> = (0..base.k_atoms())
+            .map(|atom_idx| {
+                let m = dose.atoms[atom_idx].basis_size();
+                screen_retained_rank(&post_spectra[atom_idx], m)
+            })
+            .collect();
+        ladder.push((k, sizes.clone(), value, max_displacement));
+        rows_report.push(format!(
+            "k={:>2} rows={:?} value={:.12} sizes={:?} retained={:?} \
+             walk_mediated={:?} ratios=[{:e}, {:e}] post_retained={:?} \
+             max|Δt|={:.3e}",
+            k,
+            &accepted[..k],
+            value,
+            sizes,
+            retained,
+            walk_mediated,
+            ratios[0],
+            ratios[1],
+            post_retained,
+            max_displacement
+        ));
+    }
+
+    // Bookends: k = 0 is the un-seeded entry (the decomposition test's plain
+    // arm — full width, no contraction), k = full is the production warm start
+    // (the contracted arm).
+    assert!(
+        k0_value.is_finite(),
+        "the k=0 dose must price a finite value (the plain entry)"
+    );
+    assert!(
+        kfull_value.is_finite(),
+        "the full dose must price a finite value (the production warm-start arm)"
+    );
+    assert!(
+        kfull_value - k0_value > 2.0,
+        "the full warm-start dose priced {} against the un-seeded {} — the \
+         contraction damage must be material (the decomposition test's pin)",
+        kfull_value,
+        k0_value
+    );
+    assert!(
+        chain_violations.is_empty(),
+        "the spectrum→width chain broke: {:?}",
+        chain_violations
+    );
+    // ---- The measured dose-response, pinned (12-02). ----
+    // The guard's accepted set is exactly the encoder's converged rows — row 2
+    // is the encoder's unconverged row, and every converged row's seed passed
+    // the per-row SSE guard (margins of ~25 orders of magnitude, so this is
+    // robust, not a knife-edge).
+    assert_eq!(
+        accepted,
+        vec![0, 1, 3, 4, 5, 6, 7],
+        "the guard accepts exactly the encoder's converged rows (row 2 is the \
+         unconverged one)"
+    );
+    // The worst pre-seed reconstruction is row 7 — the guard's most eager
+    // accept, and the row whose seed is the contraction trigger.
+    let worst_row = pre_sse
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).expect("finite pre-seed per-row sse"))
+        .expect("the pre-seed sse vector is non-empty")
+        .0;
+    assert_eq!(
+        worst_row, 7,
+        "row 7 is the fixture's worst-reconstruction row — the guard's most \
+         eager accept is the trigger row"
+    );
+    // The contraction is a CLIFF: every strict prefix of the accepted set
+    // keeps both atoms full-width; only the full dose (row 7's seed added)
+    // contracts atom B.
+    for (k, sizes, _value, _disp) in &ladder {
+        if *k < accepted.len() {
+            assert_eq!(
+                sizes,
+                &vec![3, 3],
+                "dose k={k} (a strict prefix of the accepted set) must keep \
+                 both atoms full-width — the contraction is a cliff at the \
+                 full dose, not a gradient (measured 12-02)"
+            );
+        }
+    }
+    // The value damage is dominated by the BASIN, not the contraction: a
+    // single accepted seed (row 0, |Δt| ≈ 5e-5, no contraction) already
+    // degrades the criterion by more than 4; the contraction adds less than 1
+    // on top of the displaced basin.
+    let k1 = ladder
+        .iter()
+        .find(|(k, _, _, _)| *k == 1)
+        .expect("the k=1 dose priced a finite value");
+    assert!(
+        k1.2 - k0_value > 4.0,
+        "a single accepted seed with NO contraction must already strand the \
+         budget-60 walk more than 4 above the optimum — the warm start's \
+         value damage at this budget is the SLOW WALK (k=1 {} vs k=0 {})",
+        k1.2,
+        k0_value
+    );
+    assert!(
+        kfull_value - k1.2 > 0.05 && kfull_value - k1.2 < 1.0,
+        "the contraction's marginal damage on top of the displaced basin is \
+         small (measured +0.31): kfull {} − k1 {} = {}",
+        kfull_value,
+        k1.2,
+        kfull_value - k1.2
+    );
+    // The trigger row's seed magnitude is the outlier: row 7's displacement is
+    // ~0.78, every other accepted row's is ≤ ~1.2e-3 — the cliff is a
+    // magnitude effect, not a count effect.
+    for (k, _sizes, _value, disp) in &ladder {
+        if *k > 0 && *k < accepted.len() {
+            assert!(
+                *disp < 0.01,
+                "dose k={k}'s max seed displacement {disp} must stay below \
+                 0.01 — only the trigger row's seed is large"
+            );
+        }
+    }
+    let full_disp = ladder
+        .iter()
+        .find(|(k, _, _, _)| *k == accepted.len())
+        .expect("the full dose priced a finite value")
+        .3;
+    assert!(
+        full_disp > 0.1,
+        "the full dose's max seed displacement {full_disp} is the trigger \
+         row's ~0.78 move — the outlier the cliff is made of"
+    );
+
+    // ---- (c) budget falsification: is the budget-60 value damage a slow walk
+    // (recoverable) or a lost basin (permanent)? Re-price the single-seed dose
+    // and the full dose at 4x the inner budget. ----
+    let mut dose240 = base.clone();
+    let mut mask1 = vec![false; n];
+    mask1[accepted[0]] = true;
+    apply_encoder_seed_mask(&mut dose240, &encodes, &mask1);
+    let v240 = dose240
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            240,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the single-seed dose prices at the extended budget")
+        .0;
+    let sizes240 = term_sizes(&dose240);
+    // The single-seed value damage RECOVERS: the extended walk returns to the
+    // un-seeded optimum's value (within 1e-3) with no contraction — the small
+    // seeds slow the walk, they do not move its destination.
+    assert!(
+        (v240 - k0_value).abs() < 1.0e-3,
+        "the single-seed dose at 4x budget must RECOVER the un-seeded optimum \
+         (a slow walk, not a lost basin): budget-240 {} vs un-seeded {} (sizes \
+         {:?})",
+        v240,
+        k0_value,
+        sizes240
+    );
+    assert_eq!(
+        sizes240,
+        vec![3, 3],
+        "the recovered single-seed walk must not contract — the contraction is \
+         the full dose's outlier seed, not any small seed"
+    );
+    // The full dose at 4x budget: the walk's prefix through iteration 60 is
+    // the same deterministic trajectory, so the transient crossing and the
+    // contraction fire identically — the width loss is permanent. What the
+    // extended budget measures is whether the CONTRACTED model's optimum is
+    // materially worse than the un-seeded one.
+    let mut dose_full_240 = base.clone();
+    apply_encoder_seed_mask(&mut dose_full_240, &encodes, &accepted_mask);
+    let vfull240 = dose_full_240
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            240,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the full dose prices at the extended budget")
+        .0;
+    let sizes_full_240 = term_sizes(&dose_full_240);
+    assert_eq!(
+        sizes_full_240,
+        vec![3, 2],
+        "the full dose's contraction must persist at 4x budget — the walk's \
+         deterministic prefix already crossed the cutoff, and the width loss \
+         is structural (got {:?}, value {})",
+        sizes_full_240,
+        vfull240
+    );
+    println!(
+        "[#2822 dose-response] budget falsification: k=1 at inner budget 60 \
+         → {:.12}, at 240 → {:.12} (sizes {:?}); k=0 un-seeded: {:.12}; k=7 \
+         full dose at 240 → {:.12} (sizes {:?}, vs budget-60 {})",
+        k1.2, v240, sizes240, k0_value, vfull240, sizes_full_240, kfull_value
+    );
+    println!(
+        "[#2822 dose-response] accepted rows {:?} of {} converged; guard: \
+         pre_sse {:?} post_sse {:?};\n{}",
+        accepted,
+        all_converged.iter().filter(|&&c| c).count(),
+        pre_sse,
+        (0..n)
+            .map(|row| row_sse(&post_fitted, row))
+            .collect::<Vec<_>>(),
+        rows_report.join("\n")
+    );
+}
