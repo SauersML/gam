@@ -3,12 +3,12 @@
   "publish_job_status": "failure",
   "publish_job_status_note": "status of the job that PUBLISHED these results, not the conclusion of run_id -- this job is part of that run, so the run has not concluded here",
   "publish_job_failed_steps": "step 5: Gate the suite on the merged outcomes",
-  "run_id": "46662861779",
-  "run_number": "838",
+  "run_id": "46907491525",
+  "run_number": "839",
   "run_attempt": "1",
   "event": "schedule",
   "ref": "refs/heads/main",
-  "sha": "4a13132adc5561eaeded4da4236a84b24fee2f42",
-  "completed_utc": "2026-12-01T15:01:47Z",
-  "run_url": "https://github.com/SauersML/gam/actions/runs/46662861779"
+  "sha": "66820e1bfe16de899a0efa0e1b29d34ca6e120e3",
+  "completed_utc": "2026-12-02T16:02:34Z",
+  "run_url": "https://github.com/SauersML/gam/actions/runs/46907491525"
 }
