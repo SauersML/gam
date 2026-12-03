@@ -1,14 +1,14 @@
 # python-contracts full-suite triage (#1512) — recovered summary
 
 collected            3406
-passed               3073
+passed               3074
 skipped              79
-failed (diagnosed)   173
+failed (diagnosed)   172
 errored (diagnosed)  6
 CENSORED             75   (worker killed at the per-test bound;
                           the JUnit records no reason and time=0.000)
 
-faulthandler dumps in the step log: 80
+faulthandler dumps in the step log: 82
 
 ## The 75 censored tests, with the frame each was stuck in
 
@@ -16,9 +16,7 @@ Recovered from the faulthandler dumps, which fire before the kill and
 write straight to fd 2. A test listed here is NOT a crashed interpreter:
 it is a call that had not returned when the bound expired.
 
-[19] tests.test_documentation_examples
-      test_python_documentation_example[README.md:246]
-          stuck in gamfit/_api.py:1222 in fit
+[20] tests.test_documentation_examples
       test_python_documentation_example[README.md:277]
           stuck in gamfit/_api.py:1222 in fit
       test_python_documentation_example[README_PYPI.md:243]
@@ -42,6 +40,10 @@ it is a call that had not returned when the bound expired.
       test_python_documentation_example[docs/marginal-slope.md:64]
           stuck in gamfit/_api.py:1222 in fit
       test_python_documentation_example[docs/marginal-slope.md:844]
+          stuck in gamfit/_api.py:1222 in fit
+      test_python_documentation_example[docs/marginal-slope.md:909]
+          stuck in gamfit/_api.py:1222 in fit
+      test_python_documentation_example[docs/predictions.md:423]
           stuck in gamfit/_api.py:1222 in fit
       test_python_documentation_example[docs/survival.md:264]
           stuck in gamfit/_api.py:1222 in fit
@@ -202,14 +204,6 @@ it is a call that had not returned when the bound expired.
       test_marginal_slope_posterior_band_covers_truth_at_nominal_rate
           stuck in gamfit/_sampling.py:116 in _call
 
-[1] tests.test_bug_hunt_survival_surface_query_beyond_predict_exit
-      test_survival_surface_not_truncated_by_small_predict_exit[transformation]
-          stuck in gamfit/_model.py:426 in predict
-
-[1] tests.test_bug_hunt_survival_surface_truncated_by_prediction_exit
-      test_survival_surface_is_invariant_to_prediction_exit_placeholder
-          stuck in gamfit/_model.py:426 in predict
-
 [1] tests.test_event_history_forecast_history
       test_risk_set_centring_reads_the_baseline_as_the_incidence_among_those_at_risk
           stuck in gamfit/_event_history.py:571 in fit_event_history
@@ -217,6 +211,10 @@ it is a call that had not returned when the bound expired.
 [1] tests.test_python_api
       test_survival_marginal_slope_weibull_n3000_returns_under_60s
           stuck in gamfit/_api.py:1222 in fit
+
+[1] tests.test_sae_manifold_heterogeneous_d_atom_2088
+      test_heterogeneous_d_atom_passes_validation_when_row_block_penalties_disabled
+          stuck in gamfit/_sae_manifold.py:216 in sae_manifold_fit
 
 [1] tests.test_sae_manifold_k_multi_heterogeneous_atoms
       test_heterogeneous_mixed_topology_atoms_reconstruct
@@ -236,9 +234,9 @@ it is a call that had not returned when the bound expired.
 
 ## Entry-point census over the censored population
 
-    30  gamfit/_api.py:1222 in fit
-    30  gamfit/_sae_manifold.py:216 in sae_manifold_fit
-     7  gamfit/_model.py:426 in predict
+    31  gamfit/_api.py:1222 in fit
+    31  gamfit/_sae_manifold.py:216 in sae_manifold_fit
+     5  gamfit/_model.py:426 in predict
      3  (no gamfit frame)
      3  gamfit/_event_history.py:571 in fit_event_history
      1  gamfit/_sampling.py:116 in _call
@@ -246,24 +244,24 @@ it is a call that had not returned when the bound expired.
 
 ## 20 slowest tests that DID report a duration
 
-      269.5s  tests.test_documentation_examples::test_python_documentation_example[docs/marginal-slope.md:909]
-      263.8s  tests.test_smoothing_correction_first_order::test_corrected_intervals_cover_the_mean_and_partial_dependence[binomial]
-      185.2s  tests.test_sae_manifold_shape_uncertainty::test_more_data_tightens_the_posterior_band
-      164.2s  tests.test_sae_manifold_shape_band_save_load::test_reconstruction_and_band_are_physical_under_heterogeneous_column_scale
-      149.9s  tests.test_sae_manifold_heterogeneous_d_atom_2088::test_heterogeneous_d_atom_passes_validation_when_row_block_penalties_disabled
-      120.3s  tests.test_documentation_examples::test_cli_documentation_example[docs/cli.md:149]
+      261.2s  tests.test_sae_manifold_shape_uncertainty::test_more_data_tightens_the_posterior_band
+      244.7s  tests.test_sae_manifold_shape_band_save_load::test_reconstruction_and_band_are_physical_under_heterogeneous_column_scale
+      184.3s  tests.test_smoothing_correction_first_order::test_corrected_intervals_cover_the_mean_and_partial_dependence[binomial]
+      120.4s  tests.test_documentation_examples::test_cli_documentation_example[docs/cli.md:149]
       120.2s  tests.test_documentation_examples::test_cli_documentation_example[docs/cli.md:136]
-       79.5s  tests.test_documentation_examples::test_python_documentation_example[docs/marginal-slope.md:312]
-       72.0s  tests.test_survival_marginal_slope_clustered_pc_808::test_survival_marginal_slope_clustered_pc_converges_808
-       60.2s  tests.examples_smoke_test::test_python_example_runs[sae_manifold_nuclear_rank.py]
-       60.2s  tests.examples_smoke_test::test_python_example_runs[sae_manifold_incoherence.py]
+      114.9s  tests.test_documentation_examples::test_python_documentation_example[docs/marginal-slope.md:312]
+       81.3s  tests.test_survival_marginal_slope_clustered_pc_808::test_survival_marginal_slope_clustered_pc_converges_808
+       62.9s  tests.test_latent_center_collision_gradient::test_a_c1_latent_kernel_fits_through_a_center_collision[y ~ s(t, bs='duchon', centers=32)-2]
+       60.2s  tests.examples_smoke_test::test_python_example_runs[standard_fit_latent_demo.py]
+       60.1s  tests.examples_smoke_test::test_python_example_runs[sae_manifold_incoherence.py]
        60.1s  tests.examples_smoke_test::test_python_example_runs[sae_manifold_ordered_beta_bernoulli_topology_atoms.py]
-       60.1s  tests.examples_smoke_test::test_python_example_runs[standard_fit_latent_demo.py]
-       60.1s  tests.examples_smoke_test::test_python_example_runs[sae_manifold_uncertainty.py]
        60.1s  tests.examples_smoke_test::test_python_example_runs[sae_manifold_scad_mcp_sparsity.py]
+       60.1s  tests.examples_smoke_test::test_python_example_runs[sae_manifold_nuclear_rank.py]
+       60.1s  tests.examples_smoke_test::test_python_example_runs[sae_manifold_uncertainty.py]
        60.1s  tests.examples_smoke_test::test_python_example_runs[ordered_beta_bernoulli_anneal_demo.py]
        60.1s  tests.examples_smoke_test::test_python_example_runs[threshold_gate_sae_demo.py]
-       56.8s  tests.test_latent_center_collision_gradient::test_a_c1_latent_kernel_fits_through_a_center_collision[y ~ s(t, bs='duchon', centers=32)-2]
-       43.7s  tests.test_documentation_examples::test_python_documentation_example[docs/survival.md:223]
-       43.2s  tests.examples_smoke_test::test_python_example_runs[topology_auto_selector_ring_demo.py]
+       60.0s  tests.examples_smoke_test::test_python_example_runs[sae_manifold_demo.py]
+       52.1s  tests.test_documentation_examples::test_python_documentation_example[docs/survival.md:223]
+       46.0s  tests.examples_smoke_test::test_python_example_runs[topology_auto_selector_ring_demo.py]
+       40.3s  tests.test_basis_check_pvalue_calibration::test_basis_check_is_uniform_under_an_adequate_basis[binomial]
 
