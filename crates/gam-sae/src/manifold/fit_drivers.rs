@@ -6246,6 +6246,13 @@ impl SaeManifoldTerm {
         if p == 0 || self.beta_dim() == 0 {
             return Ok(());
         }
+        // #4611 — the observe-only screen probe (tests_screen_probe_1117):
+        // every call on the arming test's thread is counted here so the
+        // interior reads (the initial entry's preparation plus each refine
+        // re-entry) can be attributed to a specific point of the criterion
+        // evaluation. cfg(test): no cost or code on the release path.
+        #[cfg(test)]
+        crate::manifold::tests_screen_probe_1117::begin_call();
         let mut grams = self.empty_decoder_gram_accumulator();
         self.accumulate_decoder_gram(&mut grams)?;
         // Phase 1 (parallel, READ-ONLY): each atom's rank-revealing eigendecomp
@@ -6295,6 +6302,22 @@ impl SaeManifoldTerm {
                             })
                             .collect();
                         let r = kept.len();
+                        // #4611 — the observe-only screen probe
+                        // (tests_screen_probe_1117): record this atom's
+                        // pre-reduction spectrum and the screen's decision.
+                        // `fires` MUST mirror the two guards below — the
+                        // `r == m || r == 0` degenerate bail and the
+                        // second-jet requirement — update it if those guards
+                        // change. cfg(test): observe-only, no mutation.
+                        #[cfg(test)]
+                        {
+                            let fires =
+                                r != m && r != 0 && atoms[atom_idx].basis_second_jet.is_some();
+                            let spectrum: Vec<f64> = evals.iter().copied().collect();
+                            crate::manifold::tests_screen_probe_1117::record_atom(
+                                atom_idx, m, &spectrum, r, fires,
+                            );
+                        }
                         // Full rank (`r == m`) → the well-conditioned path; leave it
                         // byte-for-byte unchanged. `r == 0` is a degenerate all-null Gram
                         // that the fatal pre-fit audit already rejects; do not reduce to a

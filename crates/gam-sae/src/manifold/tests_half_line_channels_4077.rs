@@ -1921,3 +1921,354 @@ fn warm_start_dose_response_2822() {
         rows_report.join("\n")
     );
 }
+
+/// #4611/#2822 — the transient Gram, OBSERVED IN THE ENTRY'S INTERIOR. The
+/// 12-02 dose-response test pinned the contraction as WALK-MEDIATED by
+/// elimination: the handed (post-seed, pre-entry) Gram retains full rank at
+/// every dose, yet the entry contracts — so the cutoff crossing had to happen
+/// on a state the inner walk produced mid-solve, on a refine re-entry's
+/// re-run of the reduction (#4611's own title lane). That reading stood on
+/// two falsifications, not observation: the interior states were not
+/// measured. This test arms the observe-only screen probe
+/// (`tests_screen_probe_1117`, installed inside
+/// `reduce_atoms_to_data_supported_rank`, fit_drivers.rs) and records, at
+/// EVERY call the criterion makes — the initial entry's preparation (call 1)
+/// plus each refine re-entry (call 2+) — each atom's pre-reduction spectrum
+/// and the screen's decision. What it pins:
+///
+/// 1. NON-PERTURBATION: a probed full-dose evaluation is BIT-IDENTICAL to an
+///    unprobed one (the probe records a copy of the eigenvalues and mutates
+///    nothing).
+/// 2. INTERIOR == EXTERIOR at the hand-off: call 1's atom-B spectrum is
+///    bitwise the handed state's spectrum measured outside the entry
+///    (`decoder_gram_spectrum`) — the two measurement sites agree.
+/// 3. THE TRANSIENT, OBSERVED: the first firing is at a call ≥ 2 — a refine
+///    re-entry, not the initial entry — on the full-width atom, with its own
+///    operand below the cutoff; every earlier call read full rank; every
+///    later call on that atom reads the reduced width and does not re-fire
+///    (the "second reduce is a no-op" property, in vivo). If the first firing
+///    ever moves to call 1, the seed now trips the screen directly and the
+///    walk-mediated attribution is WRONG — re-derive, do not just update.
+/// 4. THE CONTRAST ARM: the single-seed dose (row 0, the strict-prefix ladder
+///    k=1 of the dose-response test) never fires at ANY interior call, and
+///    atom B's worst interior ratio stays above the cutoff — the SLOW WALK
+///    observed: the same screen, read along a walk that does not cross.
+#[test]
+fn warm_start_transient_observed_1117() {
+    use crate::manifold::tests_screen_probe_1117::{ScreenObservation, arm, take};
+
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let n = base.n_obs();
+    let p = target.ncols();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|a| a.basis_size()).collect()
+    };
+    let row_sse = |fitted: &Array2<f64>, row: usize| -> f64 {
+        let mut acc = 0.0_f64;
+        for col in 0..p {
+            let r = target[[row, col]] - fitted[[row, col]];
+            acc += r * r;
+        }
+        acc
+    };
+
+    // ---- (a) the full production warm start: the contracting arm, probed. ----
+    let mut full = base.clone();
+    let warm_rows = full
+        .warm_start_latents_from_amortized_encoder(target.view(), &rho)
+        .expect("the production warm start runs on the fixture state");
+    assert_eq!(
+        warm_rows, 7,
+        "the pinned guard-accepted count (the dose-response test's accepted \
+         set [0,1,3,4,5,6,7] — row 2 is the encoder's unconverged row)"
+    );
+    // The handed state's spectrum, measured OUTSIDE the entry (the 12-02
+    // measurement site), for the interior==exterior cross-check below.
+    let handed = decoder_gram_spectrum(&full);
+    arm();
+    let g_full = full
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the full-dose criterion entry prices the warm-started state");
+    let obs_full: Vec<ScreenObservation> = take();
+    let value_full = g_full.0;
+    assert_eq!(
+        term_sizes(&full),
+        vec![3, 2],
+        "the full dose contracts atom B (the pinned receipt: value \
+         10.607977673191, sizes [3,2])"
+    );
+    assert!(
+        !obs_full.is_empty(),
+        "the probe captured no screen reads — the criterion's interior is \
+         not observable through reduce_atoms_to_data_supported_rank on this \
+         fixture; re-derive the instrument, not the story"
+    );
+
+    // ---- (b) NON-PERTURBATION: the same arm, unprobed, is bit-identical. ----
+    let mut check = base.clone();
+    let warm_rows_check = check
+        .warm_start_latents_from_amortized_encoder(target.view(), &rho)
+        .expect("the unprobed warm start runs on the fixture state");
+    assert_eq!(warm_rows_check, warm_rows);
+    let g_check = check
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the unprobed full-dose criterion entry prices the state");
+    assert_eq!(
+        g_check.0.to_bits(),
+        value_full.to_bits(),
+        "the probe is observe-only: the probed value {} vs the unprobed {} — \
+         if these differ the instrument perturbs the walk and every \
+         observation below is suspect",
+        value_full,
+        g_check.0
+    );
+
+    // ---- (c) the single-seed arm (the dose ladder's k=1): the slow walk,
+    // probed. The encoder pipeline and guard replication, exactly as the
+    // dose-response test builds them. ----
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+    let all_converged: Vec<bool> = encodes.converged.clone();
+    let pre_fitted = encoder_state
+        .try_fitted_for_rho(&rho)
+        .expect("the pre-seed curved reconstruction resolves");
+    let pre_sse: Vec<f64> = (0..n).map(|row| row_sse(&pre_fitted, row)).collect();
+    let mut guard_probe = base.clone();
+    apply_encoder_seed_mask(&mut guard_probe, &encodes, &all_converged);
+    let post_fitted = guard_probe
+        .try_fitted_for_rho(&rho)
+        .expect("the post-seed curved reconstruction resolves");
+    let accepted: Vec<usize> = (0..n)
+        .filter(|&row| all_converged[row] && row_sse(&post_fitted, row) <= pre_sse[row])
+        .collect();
+    assert_eq!(
+        accepted,
+        vec![0, 1, 3, 4, 5, 6, 7],
+        "the replicated guard accepts exactly the encoder's converged rows \
+         (the dose-response test's pin, re-derived here)"
+    );
+    let mut single = base.clone();
+    let mut mask1 = vec![false; n];
+    mask1[accepted[0]] = true;
+    apply_encoder_seed_mask(&mut single, &encodes, &mask1);
+    arm();
+    let g_single = single
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the single-seed criterion entry prices the state");
+    let obs_single: Vec<ScreenObservation> = take();
+    let value_single = g_single.0;
+    assert_eq!(
+        term_sizes(&single),
+        vec![3, 3],
+        "the single-seed walk does not contract (the dose-response ladder's \
+         strict-prefix pin)"
+    );
+
+    // ---- (d) the full-dose arm's interior, analysed. ----
+    let calls_full = obs_full.iter().map(|o| o.call_index).max().unwrap_or(0);
+    assert!(
+        calls_full >= 2,
+        "the criterion made only {calls_full} screen call(s) — the evidence \
+         lane is not re-running the reduction on this fixture, so there IS no \
+         interior to observe; re-derive (the refine lane at \
+         construction_undamped_inner.rs re-enters the joint fit per round)"
+    );
+    // Call 1 is the initial joint-fit entry's own preparation: it reads the
+    // HANDED state, and its atom-B spectrum is bitwise the exterior
+    // measurement — interior and exterior agree at the hand-off.
+    for atom_idx in 0..base.k_atoms() {
+        let first = obs_full
+            .iter()
+            .find(|o| o.call_index == 1 && o.atom_idx == atom_idx)
+            .unwrap_or_else(|| {
+                panic!("call 1 did not record atom {atom_idx} — the probe missed an atom the closure eigendecomposed")
+            });
+        assert_eq!(
+            first.retained, first.basis_size,
+            "call 1 (the initial entry's preparation) reads the HANDED state: \
+             full rank on atom {atom_idx} (the 12-02 outside measurement, now \
+             observed in the interior)"
+        );
+        assert!(!first.fired, "call 1 must not fire on atom {atom_idx}");
+    }
+    let first_b = obs_full
+        .iter()
+        .find(|o| o.call_index == 1 && o.atom_idx == 1)
+        .expect("call 1 recorded atom B");
+    assert_eq!(
+        first_b.evals, handed[1],
+        "call 1's interior atom-B spectrum must be BITWISE the handed state's \
+         exterior measurement (decoder_gram_spectrum) — if it differs, \
+         something moved the state between the hand-off and the initial \
+         entry's preparation, and the interior/exterior bookkeeping is wrong"
+    );
+    // THE TRANSIENT, observed: the first firing.
+    let firing = obs_full
+        .iter()
+        .find(|o| o.fired)
+        .expect("the full-dose entry must fire the reduction on some interior call");
+    assert!(
+        firing.call_index >= 2,
+        "the first firing is at call {} — call 1 read the handed FULL-RANK \
+         state (asserted above), so a call-1 firing would mean the seed now \
+         trips the screen directly and the walk-mediated attribution \
+         (measured 12-02) is WRONG — re-derive, do not just update this pin",
+        firing.call_index
+    );
+    assert_eq!(
+        firing.atom_idx, 1,
+        "atom B is the contraction site (the rank-deficient penalty \
+         direction the reduction reparametrises onto)"
+    );
+    assert_eq!(
+        firing.basis_size, 3,
+        "the firing call read the FULL-width atom — the crossing happened \
+         before any reduction had applied"
+    );
+    assert_eq!(
+        firing.retained, 2,
+        "the firing call's screen retained the 2-dimensional data-supported \
+         subspace"
+    );
+    assert!(
+        firing.ratio() <= SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF,
+        "the firing call's own operand is below the cutoff (ratio {:.3e}) — \
+         the screen's decision matches its input; a firing read above the \
+         cutoff would mean the recorded decision diverged from the screen's \
+         actual predicate",
+        firing.ratio()
+    );
+    for o in obs_full.iter().filter(|o| o.call_index < firing.call_index) {
+        assert!(
+            !o.fired,
+            "call {} atom {} fired before the recorded first firing at call \
+             {} — the probe's call bookkeeping is inconsistent",
+            o.call_index, o.atom_idx, firing.call_index
+        );
+    }
+    assert!(
+        obs_full.iter().all(|o| !(o.fired && o.atom_idx == 0)),
+        "atom A never fires — the contraction lands on atom B alone (the \
+         planted rank-deficient penalty)"
+    );
+    for o in obs_full
+        .iter()
+        .filter(|o| o.atom_idx == 1 && o.call_index > firing.call_index)
+    {
+        assert_eq!(
+            o.basis_size, 2,
+            "post-firing call {} reads the REDUCED width — the width loss is \
+             structural and visible to every later re-entry",
+            o.call_index
+        );
+        assert!(
+            !o.fired,
+            "the second reduce is a no-op in vivo (call {}): the reduced \
+             width-2 basis is itself full-rank",
+            o.call_index
+        );
+    }
+
+    // ---- (e) the single-seed arm's interior, analysed: the contrast. ----
+    assert!(
+        obs_single.iter().all(|o| !o.fired),
+        "the single-seed walk never fires the screen at ANY interior call — \
+         the SLOW WALK observed: the same screen, read along a walk that does \
+         not cross (the 12-02 budget-240 recovery, now interior)"
+    );
+    let atom_b_single: Vec<&ScreenObservation> =
+        obs_single.iter().filter(|o| o.atom_idx == 1).collect();
+    assert!(
+        !atom_b_single.is_empty(),
+        "the single-seed arm recorded no atom-B reads — the probe missed the \
+         interior entirely"
+    );
+    let min_ratio = atom_b_single
+        .iter()
+        .map(|o| o.ratio())
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        min_ratio > SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF,
+        "atom B's worst interior ratio {:.3e} must stay above the cutoff at \
+         every call of the single-seed walk — a crossing here would contract \
+         the strict-prefix arm and contradict the dose-response ladder",
+        min_ratio
+    );
+    // The contraction's marginal damage on top of the displaced basin (the
+    // dose-response test's pin, re-measured on the probed arms: receipt +0.31).
+    assert!(
+        value_full - value_single > 0.05 && value_full - value_single < 1.0,
+        "the contraction's marginal damage on top of the displaced basin must \
+         stay in the pinned window: full {} − single {} = {}",
+        value_full,
+        value_single,
+        value_full - value_single
+    );
+
+    // ---- the observed trajectories, for the record. ----
+    let trajectory = |obs: &[ScreenObservation]| -> String {
+        obs.iter()
+            .filter(|o| o.atom_idx == 1)
+            .map(|o| {
+                format!(
+                    "call {}: m={} r={} ratio={:.3e}{}",
+                    o.call_index,
+                    o.basis_size,
+                    o.retained,
+                    o.ratio(),
+                    if o.fired { " FIRED" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    println!(
+        "[#4611 transient] full dose: {} screen calls; first firing at call \
+         {} (atom B, full width, ratio {:.3e} ≤ cutoff); atom-B trajectory: {}",
+        calls_full,
+        firing.call_index,
+        firing.ratio(),
+        trajectory(&obs_full)
+    );
+    println!(
+        "[#4611 transient] single seed: {} screen calls, no firing, atom-B \
+         worst ratio {:.3e}; trajectory: {}",
+        obs_single.iter().map(|o| o.call_index).max().unwrap_or(0),
+        min_ratio,
+        trajectory(&obs_single)
+    );
+    println!(
+        "[#4611 transient] values: full {:.12} (probed) == {:.12} (unprobed, \
+         bit-identical); single {:.12}",
+        value_full, g_check.0, value_single
+    );
+}
