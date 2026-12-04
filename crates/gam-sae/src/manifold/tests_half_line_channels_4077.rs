@@ -2272,3 +2272,476 @@ fn warm_start_transient_observed_1117() {
         value_full, g_check.0, value_single
     );
 }
+
+/// #4611 — the transient Gram's WITHIN-ROUND trajectory: the iterate-level
+/// instrument, the 12-03 next-step. The round-granular probe
+/// (`warm_start_transient_observed_1117`) bracketed the cutoff crossing
+/// between refine-round ENTRIES (call 2 read 1.172e-9 above the cutoff; call 3
+/// read 3.845e-10 below and FIRED) but could not see inside the round that
+/// produced the crossing. This test arms the same probe's ITERATE stream —
+/// one data-Gram read per Newton iterate of every round, the entry-sweep
+/// state (iteration 0), and the post-loop exit state — and locates the
+/// crossing at iterate resolution:
+///
+/// 1. ROUND/SCREEN ALIGNMENT: each joint-fit entry is one screen call, so the
+///    iterate rounds and the screen calls index the same joint fits;
+/// 2. THE SWEEP'S SHARE: round 1's iteration-0 read is the state AFTER the
+///    entry block sweep and BEFORE the first Newton step — its ratio vs the
+///    handed state's (call 1) splits round 1's full crash into the
+///    deterministic sweep's part and the Newton walk's part;
+/// 3. THE CROSSING: the first iterate read below the cutoff, and the iterate
+///    immediately before it — the bracket the round-granular record could not
+///    resolve;
+/// 4. THE EXIT-vs-ENTRY READ: each round's exit read (after the loop, before
+///    the incumbent restore / #1026 polish) vs the NEXT round's screen read
+///    isolates the post-loop machinery's contribution to the trajectory;
+/// 5. the single-seed contrast: the slow walk's iterate trajectory stays
+///    above the cutoff at EVERY iterate, not just at every round entry.
+#[test]
+fn warm_start_transient_iterate_1117() {
+    use crate::manifold::tests_screen_probe_1117::{
+        EXIT_ITERATION, IterateObservation, arm, take, take_iterates,
+    };
+
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let n = base.n_obs();
+    let p = target.ncols();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|a| a.basis_size()).collect()
+    };
+    let row_sse = |fitted: &Array2<f64>, row: usize| -> f64 {
+        let mut acc = 0.0_f64;
+        for col in 0..p {
+            let r = target[[row, col]] - fitted[[row, col]];
+            acc += r * r;
+        }
+        acc
+    };
+
+    // ---- (a) the full production warm start: the contracting arm, both
+    // streams armed. ----
+    let mut full = base.clone();
+    let warm_rows = full
+        .warm_start_latents_from_amortized_encoder(target.view(), &rho)
+        .expect("the production warm start runs on the fixture state");
+    assert_eq!(
+        warm_rows, 7,
+        "the pinned guard-accepted count (the dose-response test's accepted \
+         set [0,1,3,4,5,6,7] — row 2 is the encoder's unconverged row)"
+    );
+    arm();
+    let g_full = full
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the full-dose criterion entry prices the warm-started state");
+    let screen_full = take();
+    let iter_full: Vec<IterateObservation> = take_iterates();
+    let value_full = g_full.0;
+    assert_eq!(
+        term_sizes(&full),
+        vec![3, 2],
+        "the full dose contracts atom B (the pinned receipt: value \
+         10.607977673191, sizes [3,2])"
+    );
+    assert!(
+        !screen_full.is_empty() && !iter_full.is_empty(),
+        "the probe captured no reads — the criterion's interior is not \
+         observable through the probe on this fixture; re-derive the \
+         instrument, not the story"
+    );
+
+    // ---- (b) NON-PERTURBATION: the same arm, unprobed, is bit-identical. ----
+    let mut check = base.clone();
+    let warm_rows_check = check
+        .warm_start_latents_from_amortized_encoder(target.view(), &rho)
+        .expect("the unprobed warm start runs on the fixture state");
+    assert_eq!(warm_rows_check, warm_rows);
+    let g_check = check
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the unprobed full-dose criterion entry prices the state");
+    assert_eq!(
+        g_check.0.to_bits(),
+        value_full.to_bits(),
+        "the iterate-level probe is observe-only: the probed value {} vs the \
+         unprobed {} — if these differ the per-iterate Gram reads perturb the \
+         walk and every observation below is suspect",
+        value_full,
+        g_check.0
+    );
+
+    // ---- (c) round/screen alignment: every joint-fit entry on this fixture
+    // runs `prepare_entry_stages`, so round k IS screen call k. ----
+    let rounds_full = iter_full.iter().map(|o| o.round).max().unwrap_or(0);
+    let calls_full = screen_full.iter().map(|o| o.call_index).max().unwrap_or(0);
+    assert_eq!(
+        rounds_full, calls_full,
+        "the iterate rounds ({rounds_full}) and the screen calls \
+         ({calls_full}) must index the same joint fits — a divergence means \
+         an entry ran without prepare_entry_stages (the max_iter == 0 freeze) \
+         and the round bookkeeping needs its own alignment"
+    );
+
+    // ---- (d) THE CROSSING AT ITERATE RESOLUTION. ----
+    let atom_b: Vec<&IterateObservation> = iter_full.iter().filter(|o| o.atom_idx == 1).collect();
+    let firing = screen_full
+        .iter()
+        .find(|o| o.fired)
+        .expect("the full-dose entry fires the reduction (the 12-03 receipt)");
+    // The first iterate read below the cutoff — the crossing itself.
+    let crossing = atom_b
+        .iter()
+        .find(|o| o.ratio() <= SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF)
+        .expect(
+            "the full-dose walk must cross the cutoff at an INTERIOR iterate \
+             — the 12-03 round-granular record bracketed the crossing between \
+             call 2 (above) and call 3 (below, fired); if no iterate read \
+             crosses, the crossing lives in the post-loop machinery between \
+             the exit read and the next round's screen read, and the \
+             exit-vs-entry comparison below is the place to look",
+        );
+    // The iterate immediately before the crossing, within the same round.
+    let before_crossing = atom_b
+        .iter()
+        .filter(|o| {
+            o.round == crossing.round
+                && o.iteration != EXIT_ITERATION
+                && o.iteration < crossing.iteration.min(EXIT_ITERATION)
+        })
+        .max_by_key(|o| o.iteration)
+        .expect(
+            "the crossing read has a predecessor in the same round — the \
+             walk enters the round above the cutoff (the round's own screen \
+             read) and descends to the crossing",
+        );
+    // The crossing is produced by the round BEFORE the firing round (the
+    // firing happens at the NEXT round's prepare, on the state this round's
+    // walk produced).
+    assert_eq!(
+        crossing.round + 1,
+        firing.call_index,
+        "the first below-cutoff iterate read is in round {} but the screen \
+         first fires at call {} — the crossing state is produced by the walk \
+         of the round preceding the firing read; a crossing in any other \
+         round means the trajectory dips below and recovers before the \
+         screen sees it (re-derive, do not just update this pin)",
+        crossing.round,
+        firing.call_index
+    );
+    // The 12-04 measured pins: the crossing is round 2, Newton iterate 6.
+    assert_eq!(
+        crossing.round, 2,
+        "the crossing lands in round 2 — the round bracketed by call 2 \
+         (1.172e-9, above) and call 3 (3.845e-10, fired). If the crossing \
+         moved to another round the walk's shape changed — re-derive, do not \
+         just update this pin"
+    );
+    assert_eq!(
+        crossing.iteration, 6,
+        "the crossing lands at Newton iterate 6 (measured 12-04: iterate 5 \
+         reads 1.031e-9 — 3 percent ABOVE the cutoff; iterate 6 reads \
+         9.971e-10 — 0.3 percent below). The knife-edge margin at the \
+         crossing is one ~3-percent-decay iterate. If this index moved, the \
+         per-iterate decay rate changed — re-derive, do not just update this \
+         pin"
+    );
+    assert!(
+        before_crossing.ratio() > SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF,
+        "the crossing's predecessor (round {} iterate {}) reads {:.3e} — it \
+         must still be ABOVE the cutoff, or the crossing finder is off by a \
+         iterate",
+        before_crossing.round,
+        before_crossing.iteration,
+        before_crossing.ratio()
+    );
+    // Within the crossing round, the walk does NOT oscillate back above the
+    // cutoff after the first crossing — the 12-03 round-granular "crosses
+    // once" claim, now at iterate resolution.
+    for o in atom_b
+        .iter()
+        .filter(|o| o.round == crossing.round && o.iteration != EXIT_ITERATION)
+    {
+        assert!(
+            o.iteration < crossing.iteration || o.ratio() <= SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF,
+            "round {} iterate {} reads {:.3e} AFTER the crossing at iterate {} \
+             — the walk oscillated back above the cutoff, contradicting the \
+             measured once-only crossing (re-derive, do not just update)",
+            o.round,
+            o.iteration,
+            o.ratio(),
+            crossing.iteration
+        );
+    }
+
+    // ---- (d2) THE SWEEP'S SHARE: round 1's iteration-0 read is the state
+    // AFTER the entry stages (guards + block sweep) and BEFORE the first
+    // Newton step. Measured 12-04: bitwise the handed state's call-1 screen
+    // read — the entry stages left atom B's data Gram untouched; the entire
+    // crash is the Newton walk. ----
+    let it0_round1 = atom_b
+        .iter()
+        .find(|o| o.round == 1 && o.iteration == 0)
+        .expect("round 1 records an iteration-0 read (the post-sweep state)");
+    let call1 = screen_full
+        .iter()
+        .find(|o| o.call_index == 1 && o.atom_idx == 1)
+        .expect("call 1 recorded atom B (the handed state's read)");
+    assert_eq!(
+        it0_round1.evals, call1.evals,
+        "round 1's iteration-0 read (post entry-sweep) must be BITWISE call \
+         1's read (the handed state) — measured 12-04: the entry stages \
+         (guards + block sweep) did not move atom B's data Gram, so the \
+         400x round-1 crash is entirely the Newton walk. If this diverges, \
+         the sweep (or a guard) now moves the Gram and the sweep/walk \
+         split needs re-deriving"
+    );
+
+    // ---- (d3) ROUND 1'S SHAPE: the walk first HEALS the Gram (23x), then
+    // decays it ~2500x in a smooth geometric tail. ----
+    let round1_ratios: Vec<f64> = atom_b
+        .iter()
+        .filter(|o| o.round == 1 && o.iteration != EXIT_ITERATION)
+        .map(|o| o.ratio())
+        .collect();
+    let round1_max = round1_ratios
+        .iter()
+        .cloned()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let round1_exit = atom_b
+        .iter()
+        .find(|o| o.round == 1 && o.iteration == EXIT_ITERATION)
+        .expect("round 1 records an exit read")
+        .ratio();
+    assert!(
+        round1_max > 10.0 * it0_round1.ratio(),
+        "round 1's walk first IMPROVES atom B's conditioning by more than an \
+         order of magnitude (measured 12-04: 4.725e-7 handed → 1.103e-5 at \
+         iterate 7, in-walk max {:.3e}) before the decay — the descent is \
+         NOT monotone from the handed state; if the bump vanished the walk's \
+         early phase changed",
+        round1_max
+    );
+    assert!(
+        round1_exit < 1e-3 * round1_max,
+        "round 1's decay from the in-walk maximum to its exit read is more \
+         than three orders of magnitude (measured: 1.103e-5 → 1.172e-9, a \
+         2500x geometric tail over 52 iterates)"
+    );
+
+    // ---- (d4) THE FIRED STATE'S TRANSIENCE: the screen fired at round 3's
+    // prepare on a 3.845e-10 read, but the reduced 2-wide basis the walk then
+    // runs on re-conditions to ~1.2e-1 within one round. ----
+    let round3_ratios: Vec<f64> = atom_b
+        .iter()
+        .filter(|o| o.round == 3 && o.iteration != EXIT_ITERATION)
+        .map(|o| o.ratio())
+        .collect();
+    let round3_max = round3_ratios
+        .iter()
+        .cloned()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        round3_max > 1.0e-2,
+        "round 3's walk (on the REDUCED 2-wide basis) reads a maximum ratio \
+         {:.3e} — more than seven orders above the 3.845e-10 the screen \
+         thresholded (measured max 1.220e-1 at iterate 7): the conditioning \
+         the screen reacted to was a transient of the state; the WIDTH loss \
+         is the permanent part",
+        round3_max
+    );
+
+    // ---- (e) the exit-vs-entry comparison: the post-loop machinery's share. ----
+    let mut exit_report: Vec<String> = Vec::new();
+    for round in 1..rounds_full {
+        let exit_read = atom_b
+            .iter()
+            .find(|o| o.round == round && o.iteration == EXIT_ITERATION)
+            .expect("every round records one exit read");
+        let next_entry = screen_full
+            .iter()
+            .find(|o| o.call_index == round + 1 && o.atom_idx == 1)
+            .expect("every round's exit has a next round's entry read");
+        // Measured 12-04: bitwise on EVERY round — the incumbent restore and
+        // the #1026 decoder-LSQ polish are Gram-neutral on this trajectory;
+        // the entire transient is the Newton loop itself.
+        assert_eq!(
+            exit_read.evals,
+            next_entry.evals,
+            "round {}'s exit read (after the loop, before the incumbent \
+             restore / #1026 polish) must be BITWISE the next round's screen \
+             entry read — measured 12-04 on all {} rounds. If this diverges \
+             at some round, the post-loop machinery moved the Gram there and \
+             the walk/post-loop attribution needs re-deriving",
+            round,
+            rounds_full - 1
+        );
+        exit_report.push(format!(
+            "round {}: exit {:.3e} → next entry {:.3e} (bitwise)",
+            round,
+            exit_read.ratio(),
+            next_entry.ratio()
+        ));
+    }
+
+    // The full-dose entry count, round-counted (the 12-03 screen-call
+    // receipt, now counted at the joint-fit entries themselves).
+    assert_eq!(
+        rounds_full, 64,
+        "the full-dose criterion makes 64 joint-fit entries at inner budget \
+         60 (the 12-03 receipt: 1 initial + 63 refine re-entries)"
+    );
+
+    // ---- (f) the single-seed arm: the slow walk, both streams armed. ----
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+    let all_converged: Vec<bool> = encodes.converged.clone();
+    let pre_fitted = encoder_state
+        .try_fitted_for_rho(&rho)
+        .expect("the pre-seed curved reconstruction resolves");
+    let pre_sse: Vec<f64> = (0..n).map(|row| row_sse(&pre_fitted, row)).collect();
+    let mut guard_probe = base.clone();
+    apply_encoder_seed_mask(&mut guard_probe, &encodes, &all_converged);
+    let post_fitted = guard_probe
+        .try_fitted_for_rho(&rho)
+        .expect("the post-seed curved reconstruction resolves");
+    let accepted: Vec<usize> = (0..n)
+        .filter(|&row| all_converged[row] && row_sse(&post_fitted, row) <= pre_sse[row])
+        .collect();
+    assert_eq!(
+        accepted,
+        vec![0, 1, 3, 4, 5, 6, 7],
+        "the replicated guard accepts exactly the encoder's converged rows"
+    );
+    let mut single = base.clone();
+    let mut mask1 = vec![false; n];
+    mask1[accepted[0]] = true;
+    apply_encoder_seed_mask(&mut single, &encodes, &mask1);
+    arm();
+    let g_single = single
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the single-seed criterion entry prices the state");
+    let _screen_single = take();
+    let iter_single: Vec<IterateObservation> = take_iterates();
+    let value_single = g_single.0;
+    assert_eq!(
+        term_sizes(&single),
+        vec![3, 3],
+        "the single-seed walk does not contract (the dose-response ladder's \
+         strict-prefix pin)"
+    );
+    let atom_b_single: Vec<&IterateObservation> =
+        iter_single.iter().filter(|o| o.atom_idx == 1).collect();
+    let single_rounds = iter_single.iter().map(|o| o.round).max().unwrap_or(0);
+    assert_eq!(
+        single_rounds, 4,
+        "the single-seed criterion makes 4 joint-fit entries (the 12-03 \
+         receipt: 4 screen calls — the barely-displaced state converges in ~3 \
+         refine rounds)"
+    );
+    let min_ratio_single = atom_b_single
+        .iter()
+        .map(|o| o.ratio())
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        min_ratio_single > SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF,
+        "atom B's worst INTERIOR-iterate ratio {:.3e} must stay above the \
+         cutoff at every iterate of the single-seed walk — a crossing here \
+         would contract the strict-prefix arm and contradict the \
+         dose-response ladder",
+        min_ratio_single
+    );
+
+    // ---- the measured within-round trajectories, for the record. ----
+    let format_round = |round: usize| -> String {
+        atom_b
+            .iter()
+            .filter(|o| o.round == round)
+            .map(|o| {
+                if o.iteration == EXIT_ITERATION {
+                    format!("exit: {:.3e}", o.ratio())
+                } else {
+                    format!("it {}: {:.3e}", o.iteration, o.ratio())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    println!(
+        "[#4611 iterate] full dose: {} rounds == {} screen calls; first \
+         firing at call {} (atom B); first below-cutoff ITERATE read: round \
+         {} iteration {} ratio {:.3e}; predecessor: round {} iteration {} \
+         ratio {:.3e}",
+        rounds_full,
+        calls_full,
+        firing.call_index,
+        crossing.round,
+        crossing.iteration,
+        crossing.ratio(),
+        before_crossing.round,
+        before_crossing.iteration,
+        before_crossing.ratio()
+    );
+    for round in 1..=(rounds_full.min(4)) {
+        println!(
+            "[#4611 iterate] round {} atom-B trajectory: {}",
+            round,
+            format_round(round)
+        );
+    }
+    if rounds_full > 4 {
+        let rest: Vec<String> = (5..=rounds_full)
+            .map(|round| {
+                let ratios: Vec<f64> = atom_b
+                    .iter()
+                    .filter(|o| o.round == round)
+                    .map(|o| o.ratio())
+                    .collect();
+                let min = ratios.iter().cloned().fold(f64::INFINITY, f64::min);
+                let max = ratios.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                format!("round {round}: min {min:.3e} max {max:.3e}")
+            })
+            .collect();
+        println!("[#4611 iterate] late rounds (5+): {}", rest.join("; "));
+    }
+    println!(
+        "[#4611 iterate] exit-vs-next-entry (post-loop machinery's share): {}",
+        exit_report.join("; ")
+    );
+    println!(
+        "[#4611 iterate] single seed: {} rounds, worst interior-iterate ratio \
+         {:.3e}, no crossing",
+        single_rounds, min_ratio_single
+    );
+    println!(
+        "[#4611 iterate] values: full {:.12} (probed) == {:.12} (unprobed, \
+         bit-identical); single {:.12}",
+        value_full, g_check.0, value_single
+    );
+}

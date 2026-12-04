@@ -6804,6 +6804,12 @@ impl SaeManifoldTerm {
         allow_heuristic_termination: bool,
     ) -> Result<JointFitOutcome, String> {
         let joint_fit_entered = std::time::Instant::now();
+        // #4611 — the iterate-level probe (tests_screen_probe_1117): one round
+        // per joint-fit entry (this entry plus every refine re-entry), so the
+        // per-iterate observations below can be attributed to a specific
+        // round. cfg(test): the counter only moves on the arming thread.
+        #[cfg(test)]
+        crate::manifold::tests_screen_probe_1117::begin_joint_fit_round();
         let mut setup_marks: Vec<(&'static str, f64)> = Vec::new();
         *rho = rho.clone().for_assignment(&self.assignment);
         self.assignment.validate_rho_domain(rho)?;
@@ -7212,6 +7218,24 @@ impl SaeManifoldTerm {
         let mut previous_iteration_end: Option<std::time::Instant> = None;
         for outer_iteration in 0..max_iter {
             let iteration_started = std::time::Instant::now();
+            // #4611 — the iterate-level probe (tests_screen_probe_1117): read
+            // the per-atom data Gram (the screen's own operand) at THIS
+            // iterate — the state the previous iteration's accepted step (or
+            // the entry sweep, for iteration 0) left, before the temperature
+            // schedule steps and before this iteration's assembly prices it.
+            // The armed gate is checked first so non-arming tests pay one
+            // thread-local read per iterate. cfg(test), observe-only: the
+            // accumulator and its eigendecomposition read `&self`.
+            #[cfg(test)]
+            if crate::manifold::tests_screen_probe_1117::iterate_recorder_armed() {
+                let mut grams = self.empty_decoder_gram_accumulator();
+                if self.accumulate_decoder_gram(&mut grams).is_ok() {
+                    crate::manifold::tests_screen_probe_1117::record_iterate_grams(
+                        outer_iteration,
+                        &grams,
+                    );
+                }
+            }
             let previous_tail_seconds = previous_iteration_end
                 .map_or(0.0, |end| end.elapsed().as_secs_f64());
             let temperature_before = self.assignment.mode.temperature();
@@ -8234,6 +8258,20 @@ impl SaeManifoldTerm {
                 iteration_started.elapsed().as_secs_f64(),
             );
             self.reclaim_arrow_assembly_workspace(&mut sys);
+        }
+        // #4611 — the iterate-level probe (tests_screen_probe_1117): the
+        // round's EXIT state — the iterate the walk finished on, read after
+        // the Newton loop and BEFORE the incumbent restore and the #1026
+        // decoder-LSQ polish, so the post-loop machinery's contribution to
+        // the Gram trajectory is separable from the walk's (compare this read
+        // with the NEXT round's screen read of the same joint state).
+        // cfg(test), observe-only.
+        #[cfg(test)]
+        if crate::manifold::tests_screen_probe_1117::iterate_recorder_armed() {
+            let mut grams = self.empty_decoder_gram_accumulator();
+            if self.accumulate_decoder_gram(&mut grams).is_ok() {
+                crate::manifold::tests_screen_probe_1117::record_exit_grams(&grams);
+            }
         }
         // #1117 — the rank-`r_k` oracle is already pinned: each rank-deficient
         // atom was reparametrized onto its data-supported subspace at fit entry
