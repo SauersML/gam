@@ -3,15 +3,15 @@ complete case manifest: /tmp/quality-report/quality_cases.txt (437 cases)
 === #1561 whole-suite quality meta-gate ===
 category        n scored GAMwin REFwin   medlogR  p(1-sided)      p_BH
 factors         1      1      0      1    0.0173      1.0000    1.0000
-families       51     51     32     19   -0.0055      0.0035    0.0207
+families       51     51     33     18   -0.0055      0.0026    0.0158
 manifolds      11     11      8      2   -0.0033      0.0527    0.0945
 misc           29     29     18     11   -0.0006      0.0630    0.0945
 smooths        40     40     24     16   -0.0079      0.0134    0.0403
 survival       12     12      7      5   -0.0092      0.2349    0.2818
 ------------------------------------------------------------------------
-OVERALL       144    144     89     54   -0.0050      0.0000 
+OVERALL       144    144     90     53   -0.0050      0.0000 
 
-CLOSURE (exact per-case p<0.05, negative median, valid metrics, complete successful execution): FAIL (p=0.0000, median log(gam/ref)=-0.0050, wins 89 / losses 54)
+CLOSURE (exact per-case p<0.05, negative median, valid metrics, complete successful execution): FAIL (p=0.0000, median log(gam/ref)=-0.0050, wins 90 / losses 53)
 Experimental units: 144 cases from 185 metric pairs.
 INCOMPLETE: absent manifest, mismatched execution, or failed cases; closure blocked.
 
@@ -19,15 +19,14 @@ INCOMPLETE: absent manifest, mismatched execution, or failed cases; closure bloc
 category     executed  failed  emitting
 calibration         8       0         0
 factors             2       0         1
-families           90       6        51
+families           90       5        51
 manifolds          11       0        11
 misc              247       7        29
 regressions         3       0         0
 smooths            49       6        40
 survival           27       3        12
 
-SILENT ATTRITION: 12 test(s) failed BEFORE emitting a pair (excluded from the significance set):
-  REF_ERROR/reference_tool families::quality_vs_properscoring_crps_gaussian_location_scale::gam_gaussian_location_scale_crps_matches_properscoring
+SILENT ATTRITION: 11 test(s) failed BEFORE emitting a pair (excluded from the significance set):
   GAM_ERROR/gam_fit_failed families::quality_vs_synthetic_multinomial_deviance_identity::multinomial_recovers_decision_boundary_on_held_out_split
   GAM_ERROR/gam_fit_failed families::quality_vs_vgam_multinomial_smooth_by_factor::gam_multinomial_smooth_by_factor_recovers_truth
   METRIC_OFF/quality_metric misc::fit_quality_stress::hifreq_tensor_k4
