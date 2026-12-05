@@ -2745,3 +2745,1210 @@ fn warm_start_transient_iterate_1117() {
         value_full, g_check.0, value_single
     );
 }
+
+/// #4611 — the heal phase's COORDINATE record (the 12-04 next-step): the
+/// iterate stream showed round 1's walk first HEAL atom B's Gram 23× (handed
+/// 4.725e-7 → 1.103e-5 at iterate 7) before decaying it ~2500×, and the
+/// 12-04 artifact attributed the heal to "the walk pulling coordinates back
+/// toward data-supported geometry" — an INFERENCE, not a measurement. The
+/// Newton step moves THREE state blocks (`logits`, latent `coords`, decoder
+/// `β` — `apply_newton_step_impl_with_parallelism`, fit_drivers.rs:5601),
+/// and the data Gram is sensitive to all of them (through the basis Φ(t) and
+/// the weights a(logits)), so the Gram stream alone cannot tell coordinate
+/// recovery from logits/decoder reconditioning. This test arms the probe's
+/// third stream — per-iterate, per-row Euclidean distance of the latent
+/// coords from the PRE-SEED reference — and answers, MEASURED 12-05:
+///
+/// 1. the heal phase is NOT row 7's coordinate recovery: the Gram's peak
+///    conditioning (it 7) coincides with row 7 at its furthest point so far
+///    (total 1.089 vs handed 0.882, atom B 1.063 vs 0.781); there is only a
+///    brief partial dip (it 2–3, total 0.730). The walk AMPLIFIES the seed
+///    (final 1.263 = 1.433× handed) — the 12-04 "coordinate recovery"
+///    reading is falsified, and the remedy lane's displacement-cap framing
+///    loses its recovery mechanism (see the basin-radius companion test for
+///    the cap's direct falsification);
+/// 2. the ENTRY STAGES are t-neutral, bitwise per atom — the 12-04 scope
+///    note's hazard ("Gram-neutral could hide t-moves within Gram level
+///    sets") does not materialise: it-0's per-atom row-7 distances are
+///    bit-identical to the handed state's;
+/// 3. the POST-LOOP machinery (incumbent restore + #1026 decoder-LSQ polish
+///    + next entry stages) is t-neutral on every one of the 63 round
+///    transitions — zero coordinate violations where the Gram was bitwise
+///    neutral; the entire coordinate trajectory is the Newton walk's;
+/// 4. the CROSSING (round 2, iterate 6) happens at FROZEN coordinates —
+///    row 7's displacement moves <1e-2 across the whole crossing round
+///    while the Gram decays through the cutoff: the crossing itself is a
+///    weights/decoder event, not a coordinate event.
+#[test]
+fn warm_start_heal_displacement_1117() {
+    use crate::manifold::tests_screen_probe_1117::{
+        arm_with_displacement_reference, take, take_displacements, take_iterates,
+        DisplacementObservation, EXIT_ITERATION,
+    };
+
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let n = base.n_obs();
+    let k_atoms = base.k_atoms();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|atom| atom.basis_size()).collect()
+    };
+    // The pre-seed converged coords — the reference every displacement is
+    // measured against: the state the heal phase would be recovering TOWARD.
+    let reference: Vec<Array2<f64>> = base
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+    // Row 7's total Euclidean displacement over every atom's latent coords.
+    let row_displacement = |term: &SaeManifoldTerm, row: usize| -> f64 {
+        let mut d2 = 0.0_f64;
+        for atom in 0..k_atoms {
+            let now = term.assignment.coords[atom].as_matrix();
+            for axis in 0..reference[atom].ncols() {
+                let delta = now[[row, axis]] - reference[atom][[row, axis]];
+                d2 += delta * delta;
+            }
+        }
+        d2.sqrt()
+    };
+
+    // ---- (a) the full production warm start, displacement stream armed. ----
+    let mut full = base.clone();
+    let warm_rows = full
+        .warm_start_latents_from_amortized_encoder(target.view(), &rho)
+        .expect("the production warm start runs on the fixture state");
+    assert_eq!(
+        warm_rows, 7,
+        "the pinned guard-accepted count (accepted set [0,1,3,4,5,6,7])"
+    );
+    // The HANDED displacement, per atom and total, from the reference — read
+    // BEFORE the entry (the criterion call below mutates `full`; the per-atom
+    // handed values must not be re-read after it).
+    let handed_atom_row7: Vec<f64> = (0..k_atoms)
+        .map(|atom| {
+            let now = full.assignment.coords[atom].as_matrix();
+            let mut d2 = 0.0_f64;
+            for axis in 0..reference[atom].ncols() {
+                let delta = now[[7, axis]] - reference[atom][[7, axis]];
+                d2 += delta * delta;
+            }
+            d2.sqrt()
+        })
+        .collect();
+    let handed_row: Vec<f64> = (0..n).map(|row| row_displacement(&full, row)).collect();
+    let handed_row7 = handed_row[7];
+    let handed_max = handed_row.iter().cloned().fold(0.0, f64::max);
+    assert!(
+        handed_row7 > 0.5,
+        "row 7's handed displacement {:.3e} must carry the 12-02 receipt's \
+         outlier magnitude (~0.78)",
+        handed_row7
+    );
+    assert!(
+        (handed_row7 - handed_max).abs() < 1.0e-12,
+        "row 7 must carry the MAX handed displacement ({:.3e} vs {:.3e})",
+        handed_row7,
+        handed_max
+    );
+    arm_with_displacement_reference(reference.clone());
+    let g_full = full
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the full-dose criterion entry prices the warm-started state");
+    let screen_full = take();
+    // The firing receipt — the full dose fires the reduction (the 12-03
+    // receipt, re-observed under the displacement-armed window).
+    let firing = screen_full
+        .iter()
+        .find(|o| o.fired)
+        .expect("the full-dose entry fires the reduction (the 12-03 receipt)");
+    let iter_full = take_iterates();
+    let disp_full: Vec<DisplacementObservation> = take_displacements();
+    let value_full = g_full.0;
+    assert_eq!(
+        term_sizes(&full),
+        vec![3, 2],
+        "the full dose contracts atom B (the pinned receipt: value \
+         10.607977673191, sizes [3,2])"
+    );
+    assert!(
+        !disp_full.is_empty(),
+        "the displacement stream captured no reads — the reference was not \
+         registered or the hooks did not run; re-derive the instrument"
+    );
+
+    // ---- (b) NON-PERTURBATION: the same arm, unprobed, is bit-identical. ----
+    let mut check = base.clone();
+    let warm_rows_check = check
+        .warm_start_latents_from_amortized_encoder(target.view(), &rho)
+        .expect("the unprobed warm start runs on the fixture state");
+    assert_eq!(warm_rows_check, warm_rows);
+    let g_check = check
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the unprobed full-dose criterion entry prices the state");
+    assert_eq!(
+        g_check.0.to_bits(),
+        value_full.to_bits(),
+        "the displacement stream is observe-only: the probed value {} vs the \
+         unprobed {} — if these differ the per-iterate coordinate reads \
+         perturb the walk and every observation below is suspect",
+        value_full,
+        g_check.0
+    );
+
+    // ---- (c) stream shape: rounds, and the displacement stream's \
+    // (round, iteration, atom) grid matches the Gram stream's. ----
+    let rounds_full = iter_full.iter().map(|o| o.round).max().unwrap_or(0);
+    assert_eq!(
+        rounds_full, 64,
+        "the full-dose criterion makes 64 joint-fit entries (the 12-04 \
+         receipt — the displacement stream rides the same rounds)"
+    );
+    for atom in 0..k_atoms {
+        let gram_reads = iter_full.iter().filter(|o| o.atom_idx == atom).count();
+        let disp_reads = disp_full.iter().filter(|o| o.atom_idx == atom).count();
+        assert_eq!(
+            disp_reads,
+            gram_reads * n,
+            "atom {}: the displacement stream must record one row-read per \
+             Gram read ({} Gram reads → {} displacement reads, got {})",
+            atom,
+            gram_reads,
+            gram_reads * n,
+            disp_reads
+        );
+    }
+
+    // ---- (d) the entry stages' t-share: round 1's iteration-0 read vs the
+    // HANDED (post-seed, PRE-entry) displacement — the coordinate analogue of
+    // the 12-04 bitwise Gram-neutrality pin, closing its scope note ("the
+    // sweep could move t within Gram level sets without detection"). The
+    // handed values were captured BEFORE the criterion call mutated `full`.
+    // ----
+    let disp_at = |round: usize, iteration: usize, atom: usize, row: usize| -> Option<f64> {
+        disp_full
+            .iter()
+            .find(|o| {
+                o.round == round && o.iteration == iteration && o.atom_idx == atom && o.row == row
+            })
+            .map(|o| o.distance)
+    };
+    let mut entry_t_report: Vec<String> = Vec::new();
+    for atom in 0..k_atoms {
+        let it0 = disp_at(1, 0, atom, 7).expect("round 1 records an iteration-0 displacement read");
+        entry_t_report.push(format!(
+            "atom {atom}: handed {:.6e} → it-0 {:.6e} (Δ {:+.6e})",
+            handed_atom_row7[atom],
+            it0,
+            it0 - handed_atom_row7[atom]
+        ));
+        // The bitwise pin: the entry stages (refresh, screen, guards, block
+        // sweep) leave row 7's coords EXACTLY untouched — the 12-04 bitwise
+        // Gram-neutrality was not hiding a coordinate move. Measured 12-05
+        // (the totals also agree bitwise: handed {:.12e} vs it-0 {:.12e}).
+        assert_eq!(
+            it0.to_bits(),
+            handed_atom_row7[atom].to_bits(),
+            "atom {atom}: the entry stages moved row 7's coords (handed \
+             {:.6e} → it-0 {:.6e}) — the 12-04 bitwise Gram-neutrality hid a \
+             coordinate move; re-derive the entry-stages attribution",
+            handed_atom_row7[atom],
+            it0
+        );
+    }
+    println!("[#4611 heal] entry stages: {}", entry_t_report.join("; "));
+
+    // ---- (e) THE HEAL ATTRIBUTION: row 7's displacement at every iterate of
+    // rounds 1–3, against the Gram trajectory at the same iterates — per atom
+    // (the total conflates the entry sweep's inter-atom rotation with the
+    // walk's own motion). ----
+    let atom_b_gram_round = |round: usize| -> Vec<(usize, f64)> {
+        iter_full
+            .iter()
+            .filter(|o| o.round == round && o.atom_idx == 1 && o.iteration != EXIT_ITERATION)
+            .map(|o| (o.iteration, o.ratio()))
+            .collect()
+    };
+    let row7_at = |round: usize, iteration: usize| -> Vec<f64> {
+        (0..k_atoms)
+            .map(|atom| disp_at(round, iteration, atom, 7).unwrap_or(f64::NAN))
+            .collect()
+    };
+    let total = |per_atom: &[f64]| -> f64 { per_atom.iter().map(|d| d * d).sum::<f64>().sqrt() };
+    let format_trajectory = |round: usize, gram: &[(usize, f64)], head: usize| -> String {
+        gram.iter()
+            .take(head)
+            .filter_map(|(it, ratio)| {
+                let per_atom = row7_at(round, *it);
+                let per: Vec<String> = per_atom.iter().map(|d| format!("{d:.4e}")).collect();
+                Some(format!(
+                    "it {it}: gram {ratio:.3e} |Δt7| [{}, tot {:.4e}]",
+                    per.join(", "),
+                    total(&per_atom)
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let round1_gram = atom_b_gram_round(1);
+    println!(
+        "[#4611 heal] round 1, it 0-11: {}",
+        format_trajectory(1, &round1_gram, 12)
+    );
+    println!("[#4611 heal] round 1, last 6: {}", {
+        let len = round1_gram.len();
+        let tail: Vec<(usize, f64)> = round1_gram[len.saturating_sub(6)..].to_vec();
+        format_trajectory(1, &tail, 6)
+    });
+    let round2_gram = atom_b_gram_round(2);
+    println!(
+        "[#4611 heal] round 2 (the crossing round), it 0-11: {}",
+        format_trajectory(2, &round2_gram, 12)
+    );
+    let round3_gram = atom_b_gram_round(3);
+    println!(
+        "[#4611 heal] round 3 (post-fire, reduced width), it 0-7: {}",
+        format_trajectory(3, &round3_gram, 8)
+    );
+    // ---- (e2) THE MEASURED PINS: the heal phase's coordinate story.
+    // Measured 12-05 — the 12-04 reading ("the walk pulling coordinates
+    // back toward data-supported geometry; fast coordinate recovery, slow
+    // basin commitment") is FALSIFIED at coordinate resolution: ----
+    // (i) the walk's displacement MINIMUM (it 2–3, total 0.730) is a PARTIAL
+    // recovery only — below handed but nowhere near the reference;
+    let round1_totals: Vec<f64> = round1_gram
+        .iter()
+        .map(|(it, _)| total(&row7_at(1, *it)))
+        .collect();
+    let round1_min = round1_totals.iter().cloned().fold(f64::INFINITY, f64::min);
+    assert!(
+        round1_min < 0.85 * handed_row7,
+        "round 1's walk dips row 7's total displacement below the handed \
+         value (measured min {round1_min:.4e} vs handed {handed_row7:.4e}) — \
+         the partial recovery is real"
+    );
+    assert!(
+        round1_min > 0.5 * handed_row7,
+        "round 1's dip stays above HALF the handed displacement (measured \
+         {round1_min:.4e}) — the walk never approaches the pre-seed \
+         reference; the recovery is partial, not a basin return"
+    );
+    // (ii) THE FALSIFICATION PIN: the Gram's in-walk conditioning PEAK (the
+    // 23x heal, it 7) coincides with row 7 FURTHER from the reference than
+    // the handed state — the Gram heal is NOT row 7's coordinate recovery.
+    let heal_peak = round1_gram
+        .iter()
+        .zip(round1_totals.iter())
+        .max_by(|a, b| {
+            a.0 .1
+                .partial_cmp(&b.0 .1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|((it, _ratio), total_at)| (*it, *total_at))
+        .expect("round 1 has a peak-ratio iterate");
+    assert!(
+        heal_peak.1 > handed_row7,
+        "THE falsification: the Gram heal's peak iterate ({}) reads row 7's \
+         total displacement {:.4e} — ABOVE the handed {:.4e}. The 12-04 \
+         attribution of the heal to coordinate recovery is wrong: the Gram \
+         improves while row 7 moves AWAY from the pre-seed reference (the \
+         heal lives in the weights/decoder blocks, or in other rows' basis \
+         geometry)",
+        heal_peak.0,
+        heal_peak.1,
+        handed_row7
+    );
+    // (iii) round 1's EXIT is already an AMPLIFICATION of the seed.
+    let round1_exit_total = {
+        let per_atom = row7_at(1, EXIT_ITERATION);
+        total(&per_atom)
+    };
+    assert!(
+        round1_exit_total > handed_row7,
+        "round 1's exit displacement {:.4e} exceeds the handed {:.4e} — the \
+         walk amplifies the seed within its first round",
+        round1_exit_total,
+        handed_row7
+    );
+    // (iv) the CROSSING round's coordinates are FROZEN: the Gram decays
+    // through the cutoff (round 2, it 6) with row 7 essentially unmoved —
+    // the crossing is a weights/decoder event, not a coordinate event.
+    let round2_totals: Vec<f64> = round2_gram
+        .iter()
+        .map(|(it, _)| total(&row7_at(2, *it)))
+        .collect();
+    let round2_spread = round2_totals
+        .iter()
+        .cloned()
+        .fold(f64::NEG_INFINITY, f64::max)
+        - round2_totals.iter().cloned().fold(f64::INFINITY, f64::min);
+    assert!(
+        round2_spread < 1.0e-2,
+        "round 2 (the crossing round) moves row 7's total displacement by \
+         only {:.3e} across all its iterates — the crossing at iterate 6 \
+         happens at FROZEN coordinates",
+        round2_spread
+    );
+    // (v) the post-fire walk's downward excursion, then the final
+    // AMPLIFICATION: row 7 ends 43 percent further than the seed left it.
+    let round3_totals: Vec<f64> = round3_gram
+        .iter()
+        .map(|(it, _)| total(&row7_at(3, *it)))
+        .collect();
+    let round3_min = round3_totals.iter().cloned().fold(f64::INFINITY, f64::min);
+    let round2_exit_total = {
+        let per_atom = row7_at(2, EXIT_ITERATION);
+        total(&per_atom)
+    };
+    assert!(
+        round3_min < 0.6 * round2_exit_total,
+        "round 3's reduced-basis walk pulls row 7's displacement down to \
+         {:.4e} (below 0.6 x round 2's exit {:.4e}) before re-parking it — \
+         the width loss frees substantial coordinate motion",
+        round3_min,
+        round2_exit_total
+    );
+    let final_row7_pin = row_displacement(&full, 7);
+    assert!(
+        final_row7_pin > 1.4 * handed_row7,
+        "row 7's FINAL displacement {:.4e} is more than 1.4x the handed \
+         {:.4e} (measured 1.433x) — the walk COMMITS to and AMPLIFIES the \
+         seed's displacement; it does not recover it",
+        final_row7_pin,
+        handed_row7
+    );
+    // The handed vs it-0 comparison at full precision (the bitwise
+    // per-atom equality is asserted in (d); this print carries the totals).
+    let it0_row7 = row7_at(1, 0);
+    println!(
+        "[#4611 heal] handed |Δt7| {:.12e} vs it-0 {:.12e} (Δ {:+.3e}); per-atom \
+         handed [{:.12e}, {:.12e}] → it-0 [{:.12e}, {:.12e}]",
+        handed_row7,
+        total(&it0_row7),
+        total(&it0_row7) - handed_row7,
+        handed_atom_row7[0],
+        handed_atom_row7[1],
+        it0_row7[0],
+        it0_row7[1]
+    );
+
+    // ---- (f) the post-loop machinery's t-share: every round's EXIT read vs
+    // the NEXT round's iteration-0 read, per row — the coordinate analogue of
+    // the 12-04 bitwise exit-vs-entry Gram pin. Measured below (the restore /
+    // polish / next-entry-stages span may move t where it was Gram-neutral).
+    // ----
+    let mut exit_t_report: Vec<String> = Vec::new();
+    let mut exit_t_violations: Vec<String> = Vec::new();
+    for round in 1..rounds_full {
+        for atom in 0..k_atoms {
+            for row in 0..n {
+                let exit_read = disp_at(round, EXIT_ITERATION, atom, row)
+                    .expect("every round records an exit displacement read");
+                let next_it0 = disp_at(round + 1, 0, atom, row)
+                    .expect("every round's exit has a next round's it-0 read");
+                if (exit_read - next_it0).abs() > 1.0e-12 * (1.0 + exit_read.abs()) {
+                    exit_t_violations.push(format!(
+                        "round {round} atom {atom} row {row}: exit {exit_read:.6e} \
+                         → next it-0 {next_it0:.6e}"
+                    ));
+                }
+            }
+        }
+        if round <= 3 {
+            let exit_row7 = {
+                let mut d2 = 0.0_f64;
+                for atom in 0..k_atoms {
+                    let d = disp_at(round, EXIT_ITERATION, atom, 7).unwrap_or(f64::NAN);
+                    d2 += d * d;
+                }
+                d2.sqrt()
+            };
+            exit_t_report.push(format!("round {round} exit |Δt7| {exit_row7:.6e}"));
+        }
+    }
+    println!(
+        "[#4611 heal] post-loop (exit → next it-0): {} violations over {} \
+         rounds; {}",
+        exit_t_violations.len(),
+        rounds_full - 1,
+        exit_t_report.join("; ")
+    );
+    for violation in exit_t_violations.iter().take(8) {
+        println!("[#4611 heal]   {violation}");
+    }
+    // The post-loop machinery is t-NEUTRAL on every round transition: the
+    // incumbent restore, the #1026 decoder-LSQ polish, and the next round's
+    // entry stages move no row's coordinates anywhere along the trajectory
+    // (measured 12-05: 0 violations over 63 rounds x 2 atoms x 8 rows) —
+    // the 12-04 bitwise Gram-neutrality was not hiding coordinate motion.
+    assert!(
+        exit_t_violations.is_empty(),
+        "the post-loop machinery moved coordinates on {} round \
+         transitions (first: {:?}) — the 12-04 Gram-neutrality was hiding \
+         coordinate motion; re-derive the post-loop attribution",
+        exit_t_violations.len(),
+        exit_t_violations.first()
+    );
+
+    // ---- (g) where row 7 ENDS: the entry's final coords vs the reference,
+    // per atom — the walk's COMMITMENT, against the handed displacement.
+    // ----
+    let final_atom_row7: Vec<f64> = (0..k_atoms)
+        .map(|atom| {
+            let now = full.assignment.coords[atom].as_matrix();
+            let mut d2 = 0.0_f64;
+            for axis in 0..reference[atom].ncols() {
+                let delta = now[[7, axis]] - reference[atom][[7, axis]];
+                d2 += delta * delta;
+            }
+            d2.sqrt()
+        })
+        .collect();
+    let final_row7 = row_displacement(&full, 7);
+    println!(
+        "[#4611 heal] row 7 final |Δt| {:.6e} per-atom [{:.6e}, {:.6e}] (handed \
+         {:.6e} [{:.6e}, {:.6e}]); first firing at screen call {}; values: \
+         full {:.12} == unprobed {:.12} bit-identical",
+        final_row7,
+        final_atom_row7[0],
+        final_atom_row7[1],
+        handed_row7,
+        handed_atom_row7[0],
+        handed_atom_row7[1],
+        firing.call_index,
+        value_full,
+        g_check.0
+    );
+}
+
+/// #4611 — the DISPLACEMENT DOSE-RESPONSE, row 7 ALONE at λ·(encoder − base)
+/// (the remedy lane's decisive measurement): the 12-02 dose ladder seeded
+/// ROW PREFIXES of the guard-accepted set, so its cliff reads "only the full
+/// dose (row 7 included) contracts" — row 7's displacement never ran ALONE,
+/// and no intermediate displacement was ever priced. This test seeds row 7
+/// alone at a geometric ladder of λ along the encoder's direction, holding
+/// every other row at the converged state: the seed's direction and support
+/// fixed, its magnitude the only variable. MEASURED 12-05 — the hazard is
+/// NOT a displacement radius, and the seed-side displacement-cap remedy is
+/// falsified as a simple cap:
+///
+/// - the contraction set is TWO DISJOINT WINDOWS: a narrow low window
+///   (λ ∈ [1/32, 1/16], displacement 0.028–0.055) and a high window
+///   (λ ≥ 5/8, displacement ≥ 0.55, including the production magnitude
+///   λ=1 = the full-dose row-7 displacement);
+/// - between them lies a BROAD RECOVERY ZONE (λ ∈ [1/8, 1/2], displacement
+///   0.11–0.44) where the walk returns row 7 to the pre-seed optimum
+///   exactly (final |Δt| ~1e-6) and prices the un-seeded optimum —
+///   a displacement LARGER than the low window's contracting seeds
+///   recovers fully;
+/// - every firing is an EARLY transient (refine call 3–4, fired ratio
+///   3.6–6.4e-10, the same knife-edge band as the full dose's call-3
+///   firing), and every contracting arm grinds the full 64-call protocol
+///   while every recovering arm terminates in 5–7 calls;
+/// - the smallest seed (λ=1/64) is a THIRD outcome: no firing, full
+///   coordinate recovery, but the protocol terminates at the 10.297
+///   slow-walk plateau (12-02's budget falsification showed the walk
+///   continues to the optimum given budget).
+///
+/// Remedy implication (corrected 12-06 by the companion mechanism test
+/// `warm_start_low_window_mechanism_1117`): a cap at any threshold either
+/// misses the low window or blocks harmless mid-range seeds — the simple
+/// cap dies. The 12-05 draft of this note conjectured a deferral-style
+/// screen would save the LOW window ("the walk there recovers"); the
+/// mechanism test MEASURED the λ=1/16 arm's own trajectory and falsified
+/// that too — the low window's pre-fire walk never returns row 7 below 2×
+/// its seeded displacement, crosses the cutoff at frozen coordinates, and
+/// parks row 7 at the full dose's own final coordinates (1.2633 vs
+/// 1.262941) after amplifying its seed 22.9×. BOTH windows converge to the
+/// SAME displaced-basin optimum — the remedy lane is ONE problem (a
+/// penalty-aware acceptance guard at the seed, or settling whether the
+/// rank-2 basin is the penalized optimum itself — the screen-suppressed
+/// arm), not two.
+#[test]
+fn warm_start_displacement_basin_radius_1117() {
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let k_atoms = base.k_atoms();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|atom| atom.basis_size()).collect()
+    };
+    let reference: Vec<Array2<f64>> = base
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+    let row7_displacement = |term: &SaeManifoldTerm| -> f64 {
+        let mut d2 = 0.0_f64;
+        for atom in 0..k_atoms {
+            let now = term.assignment.coords[atom].as_matrix();
+            for axis in 0..reference[atom].ncols() {
+                let delta = now[[7, axis]] - reference[atom][[7, axis]];
+                d2 += delta * delta;
+            }
+        }
+        d2.sqrt()
+    };
+    // The encoder, computed once on the converged state exactly as
+    // production does (construction.rs:4908–4909) — the seed DIRECTION.
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+    assert!(
+        encodes.converged[7],
+        "row 7's encoder seed converged (it is in the full dose's accepted \
+         set — the direction this ladder scales)"
+    );
+
+    // Seed row 7 ALONE at base + λ·(encoder − base): the mask-is-the-dose
+    // intervention style of apply_encoder_seed_mask, magnitude-scaled.
+    let seed_row7_scaled = |term: &mut SaeManifoldTerm, lambda: f64| {
+        for atom in 0..term.k_atoms() {
+            let d = term.atoms[atom].latent_dim();
+            if d == 0 {
+                continue;
+            }
+            let mut coords = term.assignment.coords[atom].as_matrix();
+            for axis in 0..d {
+                let delta = encodes.coords[atom][[7, axis]] - reference[atom][[7, axis]];
+                coords[[7, axis]] = reference[atom][[7, axis]] + lambda * delta;
+            }
+            let flat = Array1::from_iter(coords.iter().copied());
+            term.assignment.coords[atom].set_flat(flat.view());
+        }
+        term.refresh_basis_from_current_coords()
+            .expect("the basis caches refresh at the scaled coords");
+    };
+
+    let lambdas = [
+        0.0_f64,
+        1.0 / 64.0,
+        1.0 / 32.0,
+        1.0 / 16.0,
+        1.0 / 8.0,
+        1.0 / 4.0,
+        3.0 / 8.0,
+        1.0 / 2.0,
+        5.0 / 8.0,
+        3.0 / 4.0,
+        1.0,
+    ];
+    // The SIGNED seeded deltas per atom, axis 0 (the direction the ladder
+    // walks along, for the record — the magnitudes above are its parameter;
+    // this fixture's atoms are 1-D so axis 0 is the whole coordinate).
+    let signed_seed: Vec<f64> = (0..k_atoms)
+        .map(|atom| encodes.coords[atom][[7, 0]] - reference[atom][[7, 0]])
+        .collect();
+    println!(
+        "[#4611 basin] seed direction (row 7, per atom): [{:+.6e}, {:+.6e}]",
+        signed_seed[0], signed_seed[1]
+    );
+    let mut arms: Vec<(
+        f64,
+        Vec<usize>,
+        f64,
+        f64,
+        usize,
+        Option<(usize, usize, f64)>,
+    )> = Vec::new();
+    let mut ladder_report: Vec<String> = Vec::new();
+    for &lambda in &lambdas {
+        let mut arm = base.clone();
+        seed_row7_scaled(&mut arm, lambda);
+        let seeded = row7_displacement(&arm);
+        if lambda == 0.0 {
+            assert_eq!(
+                seeded, 0.0,
+                "the λ=0 arm seeds nothing — it is the plain-entry control"
+            );
+        }
+        // Arm the screen stream for this arm only: the firing receipt (WHICH
+        // refine round the screen fired on, at what ratio) is part of the
+        // ladder's readout. Observe-only (the 12-03/12-04 bit-identity
+        // receipts); drained before the next arm re-arms.
+        crate::manifold::tests_screen_probe_1117::arm();
+        let outcome = arm.penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        );
+        let screen_arm = crate::manifold::tests_screen_probe_1117::take();
+        let calls = screen_arm.iter().map(|o| o.call_index).max().unwrap_or(0);
+        let firing = screen_arm
+            .iter()
+            .find(|o| o.fired)
+            .map(|o| (o.call_index, o.atom_idx, o.ratio()));
+        let value = match outcome {
+            Ok(evaluated) => evaluated.0,
+            Err(refusal) => {
+                ladder_report.push(format!(
+                    "λ={lambda:.4} seeded|Δt|={seeded:.6e} REFUSED: {refusal}"
+                ));
+                continue;
+            }
+        };
+        let sizes = term_sizes(&arm);
+        let final_disp = row7_displacement(&arm);
+        arms.push((lambda, sizes.clone(), value, final_disp, calls, firing));
+        ladder_report.push(format!(
+            "λ={lambda:.4} seeded|Δt|={seeded:.6e} value={value:.12} \
+             sizes={sizes:?} final|Δt|={final_disp:.6e} calls={calls} \
+             fired={:?}",
+            firing
+        ));
+    }
+    println!(
+        "[#4611 basin] row-7-alone ladder:\n  {}",
+        ladder_report.join("\n  ")
+    );
+
+    // ---- the ladder's measured structure, pinned. The hazard is NOT a
+    // monotone function of the seed displacement: along the row-7 direction,
+    // the screen-firing set is TWO DISJOINT WINDOWS — a narrow low window
+    // (λ ∈ [1/32, 1/16], displacement 0.028–0.055) and a high window
+    // (λ ≥ 5/8, displacement ≥ 0.55) — with a BROAD RECOVERY ZONE between
+    // them (λ ∈ [1/8, 1/2], displacement 0.11–0.44) where the walk returns
+    // row 7 to the pre-seed optimum exactly (final |Δt| ~1e-6) and prices
+    // the un-seeded optimum. Every firing is an EARLY transient (refine
+    // call 3–4, fired ratio 3.6–6.4e-10 — the knife-edge band again), and
+    // every contracting arm grinds the full 64-call protocol where every
+    // recovering arm terminates in 5–7 calls.
+    // ----
+    // (1) The control: the plain entry from the converged state.
+    let control = arms
+        .first()
+        .cloned()
+        .expect("the λ=0 arm must price (the control)");
+    let (control_lambda, control_sizes, control_value, control_final, control_calls, control_fired) =
+        control;
+    assert_eq!(control_lambda, 0.0);
+    assert_eq!(
+        control_sizes,
+        vec![3, 3],
+        "the λ=0 control is the plain entry — no contraction without a seed"
+    );
+    assert!(
+        (control_value - 5.795637927011).abs() < 1.0e-9,
+        "the λ=0 control prices the un-seeded optimum (measured 12-05: \
+         5.795637927011, the 12-02 budget-240 receipt's 5.79586 target at \
+         the production budget) — got {}",
+        control_value
+    );
+    assert!(
+        control_final < 1.0e-6,
+        "the plain entry leaves row 7 at the converged coords (moved \
+         {:.3e}) — the fixture's own convergence receipt",
+        control_final
+    );
+    assert_eq!(
+        control_calls, 4,
+        "the plain entry's protocol terminates in 4 calls (measured 12-05) — \
+         the fixture state is already the protocol's fixed point"
+    );
+    assert!(
+        control_fired.is_none(),
+        "the plain entry never fires the screen"
+    );
+    println!(
+        "[#4611 basin] λ=0 control: value {:.12} (the plain entry's own \
+         receipt), final |Δt7| {:.3e}",
+        control_value, control_final
+    );
+    // (2) The recovering zone: no contraction, the optimum's value, and FULL
+    // coordinate recovery — the walk from a MID-RANGE displacement returns
+    // row 7 to the pre-seed state.
+    for (lambda, sizes, value, final_disp, calls, fired) in arms.iter() {
+        if (*lambda >= 1.0 / 8.0 && *lambda <= 1.0 / 2.0) || *lambda == 1.0 / 64.0 {
+            assert_eq!(
+                sizes,
+                &vec![3, 3],
+                "λ={lambda}: the mid-range seeds must NOT contract — the \
+                 recovery zone (measured 12-05)"
+            );
+            assert!(
+                fired.is_none(),
+                "λ={lambda}: the recovering arms never fire the screen"
+            );
+            assert!(
+                *final_disp < 1.0e-5,
+                "λ={lambda}: the walk returns row 7 to the pre-seed coords \
+                 (final |Δt| {final_disp:.3e}) — full coordinate recovery"
+            );
+            assert!(
+                *calls <= 7,
+                "λ={lambda}: the recovering arms terminate the protocol in \
+                 few calls (measured 5–7), not the 64-call grind (got \
+                 {calls})"
+            );
+            if *lambda >= 1.0 / 8.0 {
+                assert!(
+                    (value - control_value).abs() < 1.0e-3,
+                    "λ={lambda}: the mid-range arms price the un-seeded \
+                     optimum ({} vs the control {})",
+                    value,
+                    control_value
+                );
+            } else {
+                // λ=1/64: the third outcome — the protocol TERMINATES at the
+                // 10.297 plateau (12-02's slow walk) with row 7 already
+                // recovered; the budget-240 falsification (12-02) showed the
+                // walk continues to the optimum given budget.
+                assert!(
+                    *value > 9.0,
+                    "λ={lambda}: the smallest seed terminates at the \
+                     slow-walk plateau (measured 10.296830), not the \
+                     optimum — got {value}"
+                );
+            }
+        }
+    }
+    // (3) The two contraction windows, and the non-monotone pin — the
+    // finding itself: there are seeds SMALLER and LARGER than a recovering
+    // seed that both contract.
+    let contracted = |lambda: f64| -> bool {
+        arms.iter()
+            .find(|(l, ..)| *l == lambda)
+            .is_some_and(|(_, sizes, ..)| sizes.as_slice() == [3, 2])
+    };
+    for (lambda, sizes, value, final_disp, calls, fired) in arms.iter() {
+        if *lambda == 1.0 / 32.0 || *lambda == 1.0 / 16.0 || *lambda >= 5.0 / 8.0 {
+            assert_eq!(
+                sizes,
+                &vec![3, 2],
+                "λ={lambda}: the two contraction windows (measured 12-05: \
+                 [1/32, 1/16] and ≥5/8)"
+            );
+            let Some(fired_receipt) = fired else {
+                panic!("λ={lambda}: a contracting arm must have a firing receipt");
+            };
+            let (fired_call, fired_ratio) = (fired_receipt.0, fired_receipt.2);
+            assert!(
+                fired_call <= 4,
+                "λ={lambda}: the firing is an EARLY transient (refine call \
+                 {fired_call}, ratio {fired_ratio:.3e} — the 12-03 full-dose \
+                 receipt's call 3, the same knife-edge band)"
+            );
+            assert!(
+                *final_disp > 1.0,
+                "λ={lambda}: the contracted walk parks row 7 in the \
+                 displaced basin (final |Δt| {final_disp:.3e})"
+            );
+            assert_eq!(
+                *calls, 64,
+                "λ={lambda}: the contracted arms grind the full 64-call \
+                 protocol"
+            );
+            assert!(
+                *value > control_value + 4.0,
+                "λ={lambda}: the contraction is materially damaging ({} vs \
+                 the control {})",
+                value,
+                control_value
+            );
+        }
+    }
+    assert!(
+        contracted(1.0 / 16.0) && !contracted(1.0 / 4.0) && contracted(1.0),
+        "THE non-monotonicity pin: λ=1/16 (displacement 0.055) contracts, \
+         λ=1/4 (0.220) fully recovers, λ=1 (0.882) contracts — the hazard \
+         is not a displacement radius; a seed-side cap at ANY threshold \
+         either misses the low window or blocks harmless mid-range seeds"
+    );
+    // Every non-refused arm priced a finite value.
+    assert!(
+        arms.iter().all(|(_, _, value, _, _, _)| value.is_finite()),
+        "every priced arm must be finite"
+    );
+}
+
+/// #4611 — the LOW contraction window's MECHANISM (the 12-05 two-window
+/// finding's open question): the basin ladder (the previous test) found the
+/// contraction set is two disjoint windows — low λ ∈ [1/32, 1/16]
+/// (displacement 0.028–0.055) and high λ ≥ 5/8 — with a broad recovery zone
+/// between. The 12-05 reading split the remedy lane on an INFERENCE: "a
+/// deferral-style screen would save the LOW window (the walk there recovers —
+/// the settled Gram is the fixture's natural 2.7e-4)" was extrapolated from
+/// the single-seed contrast arm, not measured on a low-window arm's own
+/// trajectory. This test runs the λ=1/16 arm (seeded |Δt| 0.055, fires at
+/// screen call 4) under the FULL three-stream instrument — screen reads,
+/// per-iterate atom-B Gram ratios, per-iterate row-7 displacements — and
+/// measures the pre-fire walk's actual direction and the crossing's location
+/// at iterate resolution. MEASURED 12-06 — the deferral split is FALSIFIED:
+/// the low window's walk does NOT recover. Its first iterate amplifies the
+/// 0.055 seed 8.5× (|Δt7| 4.67e-1); the pre-fire walk's minimum interior
+/// displacement (1.28e-1) never returns below 2× the seed; the Gram (handed
+/// at the fixture's natural 2.528e-4) heals weakly (~57×, to 1.44e-2 at it
+/// 8) then descends to 2.16e-8 within round 1; the cutoff crossing lands in
+/// round 3 (it 9) at FROZEN coordinates (spread < 2e-4), the screen fires
+/// at call 4 on round 3's exit read (4.215e-10), and the walk parks row 7
+/// at 1.2633 — within 4e-4 of the FULL dose's own final coordinates
+/// (1.262941, the heal test's receipt). Every contracting dose, from 1/32
+/// to 1, converges to the SAME displaced-basin optimum; the low-dose walk
+/// just amplifies its seed 22.9× to get there.
+#[test]
+fn warm_start_low_window_mechanism_1117() {
+    use crate::manifold::tests_screen_probe_1117::{
+        arm_with_displacement_reference, take, take_displacements, take_iterates,
+        DisplacementObservation, EXIT_ITERATION,
+    };
+
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let k_atoms = base.k_atoms();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|atom| atom.basis_size()).collect()
+    };
+    let reference: Vec<Array2<f64>> = base
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+    // The encoder direction, exactly as the basin ladder computes it.
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+    assert!(encodes.converged[7]);
+
+    // Seed row 7 alone at λ = 1/16 (the low window's upper edge — the
+    // ladder's receipt: seeded |Δt| 0.055, fires at screen call 4, sizes
+    // [3,2], value 10.529880715873).
+    let lambda = 1.0_f64 / 16.0;
+    let mut arm = base.clone();
+    {
+        for atom in 0..arm.k_atoms() {
+            let d = arm.atoms[atom].latent_dim();
+            if d == 0 {
+                continue;
+            }
+            let mut coords = arm.assignment.coords[atom].as_matrix();
+            for axis in 0..d {
+                let delta = encodes.coords[atom][[7, axis]] - reference[atom][[7, axis]];
+                coords[[7, axis]] = reference[atom][[7, axis]] + lambda * delta;
+            }
+            let flat = Array1::from_iter(coords.iter().copied());
+            arm.assignment.coords[atom].set_flat(flat.view());
+        }
+        arm.refresh_basis_from_current_coords()
+            .expect("the basis caches refresh at the scaled coords");
+    }
+    let seeded_disp = {
+        let mut d2 = 0.0_f64;
+        for atom in 0..k_atoms {
+            let now = arm.assignment.coords[atom].as_matrix();
+            for axis in 0..reference[atom].ncols() {
+                let delta = now[[7, axis]] - reference[atom][[7, axis]];
+                d2 += delta * delta;
+            }
+        }
+        d2.sqrt()
+    };
+    assert!(
+        (seeded_disp - 5.510298e-2).abs() < 1.0e-6,
+        "the λ=1/16 arm's seeded displacement must match the ladder's receipt \
+         ({seeded_disp:.6e})"
+    );
+
+    arm_with_displacement_reference(reference.clone());
+    let outcome = arm.penalized_quasi_laplace_criterion_with_cache(
+        target.view(),
+        &rho,
+        None,
+        60,
+        0.4,
+        1.0e-8,
+        1.0e-8,
+    );
+    let value = outcome
+        .expect("the λ=1/16 arm prices (the ladder receipt)")
+        .0;
+    let screen = take();
+    let iterates = take_iterates();
+    let displacements: Vec<DisplacementObservation> = take_displacements();
+
+    // ---- the ladder's own receipts, re-pinned under the three-stream window.
+    assert_eq!(
+        term_sizes(&arm),
+        vec![3, 2],
+        "the λ=1/16 arm contracts atom B (the ladder receipt)"
+    );
+    let calls = screen.iter().map(|o| o.call_index).max().unwrap_or(0);
+    assert_eq!(calls, 64, "the contracted arm grinds the full protocol");
+    let firing = screen
+        .iter()
+        .find(|o| o.fired)
+        .expect("the λ=1/16 arm fires the screen (the ladder receipt)");
+    assert_eq!(
+        firing.atom_idx, 1,
+        "the firing is atom B (the ladder receipt)"
+    );
+    assert!(
+        firing.call_index <= 4,
+        "the firing is an early transient (call {}, the ladder receipt)",
+        firing.call_index
+    );
+    let rounds = iterates.iter().map(|o| o.round).max().unwrap_or(0);
+    assert_eq!(rounds, 64, "64 joint-fit entries (the 12-04 receipt)");
+
+    // ---- the trajectory printouts: rounds 1..=5 (the firing is at call ≤ 4,
+    // so the pre-fire walk is rounds 1..firing_call, the post-fire walk
+    // everything after), gram ratio + row-7 total displacement per iterate.
+    let disp_at = |round: usize, iteration: usize, atom: usize, row: usize| -> Option<f64> {
+        displacements
+            .iter()
+            .find(|o| {
+                o.round == round && o.iteration == iteration && o.atom_idx == atom && o.row == row
+            })
+            .map(|o| o.distance)
+    };
+    let row7_total = |round: usize, iteration: usize| -> f64 {
+        let mut d2 = 0.0_f64;
+        for atom in 0..k_atoms {
+            if let Some(d) = disp_at(round, iteration, atom, 7) {
+                d2 += d * d;
+            }
+        }
+        d2.sqrt()
+    };
+    let gram_at = |round: usize, iteration: usize| -> Option<f64> {
+        iterates
+            .iter()
+            .find(|o| o.round == round && o.iteration == iteration && o.atom_idx == 1)
+            .map(|o| o.ratio())
+    };
+    let round_iter_count = |round: usize| -> usize {
+        iterates
+            .iter()
+            .filter(|o| o.round == round && o.iteration != EXIT_ITERATION && o.atom_idx == 1)
+            .count()
+    };
+    let mut trajectory = String::new();
+    for round in 1..=5usize.min(firing.call_index + 1) {
+        let its = round_iter_count(round);
+        let head: Vec<usize> = (0..its.min(12)).collect();
+        let mut lines: Vec<String> = head
+            .iter()
+            .map(|&it| {
+                format!(
+                    "it {it}: gram {:.3e} |Δt7| {:.4e}",
+                    gram_at(round, it).unwrap_or(f64::NAN),
+                    row7_total(round, it)
+                )
+            })
+            .collect();
+        if its > 16 {
+            for it in its.saturating_sub(4)..its {
+                lines.push(format!(
+                    "it {it}: gram {:.3e} |Δt7| {:.4e}",
+                    gram_at(round, it).unwrap_or(f64::NAN),
+                    row7_total(round, it)
+                ));
+            }
+        }
+        lines.push(format!(
+            "exit: gram {:.3e} |Δt7| {:.4e}",
+            gram_at(round, EXIT_ITERATION).unwrap_or(f64::NAN),
+            row7_total(round, EXIT_ITERATION)
+        ));
+        trajectory.push_str(&format!(
+            "  round {round} ({} iterates): {}\n",
+            its,
+            lines.join("; ")
+        ));
+    }
+    println!(
+        "[#4611 low-window] λ=1/16 seeded |Δt| {:.6e}, value {:.12}, fired at \
+         call {} (ratio {:.3e}), sizes {:?}\n{}",
+        seeded_disp,
+        value,
+        firing.call_index,
+        firing.ratio(),
+        term_sizes(&arm),
+        trajectory
+    );
+
+    // ---- the measured mechanism, pinned (12-06). The basin test's 12-05
+    // remedy note — "a deferral-style screen would save the LOW window (the
+    // walk there recovers)" — was an inference from the single-seed arm, and
+    // this trajectory FALSIFIES it:
+    // ----
+    // (i) NO recovery: no interior iterate of the pre-fire walk returns row 7
+    // below TWICE its seeded displacement (measured min 1.283e-1 at round 1
+    // it 2, vs seeded 5.510e-2 — the walk amplifies immediately: it 1 reads
+    // 4.673e-1, 8.5x the seed in one iterate).
+    let prefire_min = {
+        let mut min = f64::INFINITY;
+        for round in 1..firing.call_index {
+            for it in 1..round_iter_count(round) {
+                min = min.min(row7_total(round, it));
+            }
+        }
+        min
+    };
+    assert!(
+        prefire_min > 2.0 * seeded_disp,
+        "THE low-window falsification: the pre-fire walk's minimum row-7 \
+         displacement {prefire_min:.4e} stays above 2x the seeded \
+         {seeded_disp:.4e} — the walk does NOT recover (the 12-05 deferral \
+         reading dies)"
+    );
+    // (ii) the crossing happens at FROZEN coordinates, in the round whose
+    // exit read is the fired read (call k fires on round k−1's exit state):
+    let crossing_round = firing.call_index - 1;
+    let crossing_spread = {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for it in 0..round_iter_count(crossing_round) {
+            let d = row7_total(crossing_round, it);
+            lo = lo.min(d);
+            hi = hi.max(d);
+        }
+        hi - lo
+    };
+    assert!(
+        crossing_spread < 1.0e-3,
+        "the crossing round {crossing_round} moves row 7 by only \
+         {crossing_spread:.3e} across all its iterates — the crossing is a \
+         weights/decoder event at frozen coordinates (the full dose's own \
+         12-05 receipt, reproduced at 1/16 the seed)"
+    );
+    let crossing_exit = gram_at(crossing_round, EXIT_ITERATION)
+        .expect("the crossing round records an exit gram read");
+    assert!(
+        (crossing_exit - firing.ratio()).abs() < 1.0e-6 * firing.ratio(),
+        "the fired read IS the crossing round's exit read ({crossing_exit:.3e} \
+         vs {:.3e}) — the round/screen alignment holds on this arm",
+        firing.ratio()
+    );
+    // (iii) the walk's shape: a WEAK heal (round 1's peak ratio ~57x its
+    // handed value — the full dose healed 23x) then a deep descent whose
+    // round-1 exit is already 1e-8:
+    let handed_ratio = gram_at(1, 0).expect("round 1 records an it-0 gram read");
+    let round1_peak = (0..round_iter_count(1))
+        .filter_map(|it| gram_at(1, it))
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        round1_peak > 10.0 * handed_ratio,
+        "round 1's weak heal: peak {round1_peak:.3e} vs handed {handed_ratio:.3e} \
+         (measured 57x — the full dose's 23x heal at 1/16 the dose)"
+    );
+    let round1_exit = gram_at(1, EXIT_ITERATION).expect("round 1 exit gram read");
+    assert!(
+        round1_exit < 1.0e-7,
+        "round 1's exit ratio {round1_exit:.3e} — the descent is one round \
+         deep (measured 2.161e-8) before the crossing round even starts"
+    );
+    // (iv) THE same-basin pin: the final coordinates are the full-dose arm's
+    // own final state (the heal test's 1.262941) — every contracting dose,
+    // from 1/32 to 1, parks row 7 at the SAME displaced-basin optimum:
+    assert!(
+        (value - 10.529880715873).abs() < 1.0e-9,
+        "the λ=1/16 arm's value must match the ladder receipt (got {value:.12})"
+    );
+    let final_disp_check = {
+        let mut d2 = 0.0_f64;
+        for atom in 0..k_atoms {
+            let now = arm.assignment.coords[atom].as_matrix();
+            for axis in 0..reference[atom].ncols() {
+                let delta = now[[7, axis]] - reference[atom][[7, axis]];
+                d2 += delta * delta;
+            }
+        }
+        d2.sqrt()
+    };
+    assert!(
+        (final_disp_check - 1.262941).abs() < 1.0e-2,
+        "the low window's final row-7 displacement {final_disp_check:.6e} is \
+         the full-dose arm's own final coordinates (1.262941, within 1e-2) — \
+         BOTH windows converge to the SAME displaced-basin optimum; the \
+         low-dose walk just amplifies its seed to get there"
+    );
+    assert!(
+        final_disp_check > 20.0 * seeded_disp,
+        "the low window's amplification factor {:.3}x (measured 22.9x) — the \
+         walk COMMITS to and amplifies a seed 1/16 the production dose",
+        final_disp_check / seeded_disp
+    );
+
+    // ---- NON-PERTURBATION: the unprobed re-run is bit-identical.
+    let mut check = base.clone();
+    for atom in 0..check.k_atoms() {
+        let d = check.atoms[atom].latent_dim();
+        if d == 0 {
+            continue;
+        }
+        let mut coords = check.assignment.coords[atom].as_matrix();
+        for axis in 0..d {
+            let delta = encodes.coords[atom][[7, axis]] - reference[atom][[7, axis]];
+            coords[[7, axis]] = reference[atom][[7, axis]] + lambda * delta;
+        }
+        let flat = Array1::from_iter(coords.iter().copied());
+        check.assignment.coords[atom].set_flat(flat.view());
+    }
+    check.refresh_basis_from_current_coords().expect("refresh");
+    let check_outcome = check
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the unprobed re-run prices the arm");
+    assert_eq!(
+        check_outcome.0.to_bits(),
+        value.to_bits(),
+        "the three-stream instrument is observe-only: probed {} vs unprobed {}",
+        value,
+        check_outcome.0
+    );
+    // The final coordinate state is the contracted walk's own receipt.
+    let final_disp = {
+        let mut d2 = 0.0_f64;
+        for atom in 0..k_atoms {
+            let now = arm.assignment.coords[atom].as_matrix();
+            for axis in 0..reference[atom].ncols() {
+                let delta = now[[7, axis]] - reference[atom][[7, axis]];
+                d2 += delta * delta;
+            }
+        }
+        d2.sqrt()
+    };
+    println!(
+        "[#4611 low-window] final |Δt7| {:.6e} (seeded {:.6e} — the walk's \
+         commit/amplification factor {:.3}x); values probed {} == unprobed {} \
+         bit-identical",
+        final_disp,
+        seeded_disp,
+        final_disp / seeded_disp,
+        value,
+        check_outcome.0
+    );
+}

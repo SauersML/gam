@@ -7235,6 +7235,23 @@ impl SaeManifoldTerm {
                         &grams,
                     );
                 }
+                // #4611 — the displacement stream (12-05): the same iterate's
+                // latent-COORDINATE read, per row, against the reference the
+                // arming test registered — the heal-phase attribution
+                // instrument. Gated on its own flag so `arm()`-only windows
+                // pay nothing. cfg(test), observe-only: `as_matrix` copies.
+                if crate::manifold::tests_screen_probe_1117::displacement_recorder_armed() {
+                    let coords: Vec<Array2<f64>> = self
+                        .assignment
+                        .coords
+                        .iter()
+                        .map(|coords| coords.as_matrix())
+                        .collect();
+                    crate::manifold::tests_screen_probe_1117::record_iterate_displacements(
+                        outer_iteration,
+                        &coords,
+                    );
+                }
             }
             let previous_tail_seconds = previous_iteration_end
                 .map_or(0.0, |end| end.elapsed().as_secs_f64());
@@ -8271,6 +8288,19 @@ impl SaeManifoldTerm {
             let mut grams = self.empty_decoder_gram_accumulator();
             if self.accumulate_decoder_gram(&mut grams).is_ok() {
                 crate::manifold::tests_screen_probe_1117::record_exit_grams(&grams);
+            }
+            // The displacement stream's EXIT read — same placement, so the
+            // post-loop machinery's coordinate share (the 12-04 scope note:
+            // Gram-neutral could still hide t-moves within Gram level sets)
+            // is measured, not inferred. cfg(test), observe-only.
+            if crate::manifold::tests_screen_probe_1117::displacement_recorder_armed() {
+                let coords: Vec<Array2<f64>> = self
+                    .assignment
+                    .coords
+                    .iter()
+                    .map(|coords| coords.as_matrix())
+                    .collect();
+                crate::manifold::tests_screen_probe_1117::record_exit_displacements(&coords);
             }
         }
         // #1117 — the rank-`r_k` oracle is already pinned: each rank-deficient

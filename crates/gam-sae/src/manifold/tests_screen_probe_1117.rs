@@ -22,7 +22,15 @@
 //! applied. It is observe-only by construction: recording allocates a copy of
 //! the eigenvalues and mutates nothing on the production path, so a probed
 //! criterion evaluation is bit-identical to an unprobed one (the consuming
-//! test asserts this).
+//! tests assert this).
+//!
+//! Two further streams ride the same armed window (12-04/12-05): the ITERATE
+//! stream (one per-atom Gram read per Newton iterate of every joint-fit
+//! round, plus the post-loop exit read — `arm()` arms both) and the
+//! DISPLACEMENT stream (`arm_with_displacement_reference`, 12-05: per-iterate
+//! per-row latent-coordinate distances from a registered PRE-SEED reference —
+//! the heal-phase attribution instrument separating coordinate motion from
+//! logits/decoder reconditioning).
 //!
 //! Thread discipline: the recorder is THREAD-LOCAL, so it only captures calls
 //! made on the arming test's own thread — concurrently running tests on other
@@ -86,6 +94,30 @@ impl IterateObservation {
     }
 }
 
+/// One per-iterate latent-COORDINATE read: the Euclidean distance of one
+/// row's latent coordinates `t` from a REGISTERED reference (the pre-seed
+/// state's coords), at a specific iterate of a specific round.
+///
+/// The iterate Gram stream answers "what does the screen's operand do along
+/// the walk"; this stream answers "what does the walk do to the COORDINATES
+/// the seed displaced" — the heal-phase attribution question (#4611's 12-04
+/// next-step). `iteration` follows `IterateObservation`'s convention: the
+/// Newton-loop index whose INPUT state the observation read (0 = the
+/// post-entry-sweep state), or `EXIT_ITERATION` for the round's exit read.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DisplacementObservation {
+    /// 1-based joint-fit entry index within the armed window, aligned with
+    /// `IterateObservation::round` and the screen probe's `call_index`.
+    pub round: usize,
+    /// The Newton-loop iteration (or `EXIT_ITERATION`).
+    pub iteration: usize,
+    pub atom_idx: usize,
+    /// The data row whose latent coordinates were read.
+    pub row: usize,
+    /// `‖t_now[row, :] − t_ref[row, :]‖₂` in this atom's latent coordinates.
+    pub distance: f64,
+}
+
 /// One screen read: the state of atom `atom_idx` at the moment
 /// `reduce_atoms_to_data_supported_rank` call `call_index` eigendecomposed its
 /// data Gram, and what the screen decided about it.
@@ -133,6 +165,11 @@ struct ProbeState {
     observations: Vec<ScreenObservation>,
     iterate_round: usize,
     iterate_observations: Vec<IterateObservation>,
+    /// The pre-seed coords the displacement stream measures against (one
+    /// `n × d` matrix per atom, `LatentCoordValues::as_matrix()` order);
+    /// `None` when the window was armed without a reference (`arm()`).
+    displacement_reference: Option<Vec<Array2<f64>>>,
+    displacement_observations: Vec<DisplacementObservation>,
 }
 
 thread_local! {
@@ -151,6 +188,29 @@ pub(crate) fn arm() {
             observations: Vec::new(),
             iterate_round: 0,
             iterate_observations: Vec::new(),
+            displacement_reference: None,
+            displacement_observations: Vec::new(),
+        };
+    });
+}
+
+/// Arm the recorder WITH a coordinate reference: both streams above PLUS the
+/// displacement stream, which records — at every armed iterate read and exit
+/// read — each row's Euclidean latent-coordinate distance from `reference`
+/// (the PRE-SEED state's coords, one `n × d` matrix per atom). This is the
+/// 12-05 heal-phase instrument: it separates "the walk pulls the displaced
+/// row's coordinates back" from "the Gram improves by other means" (logits,
+/// decoder), which the Gram stream alone cannot distinguish.
+pub(crate) fn arm_with_displacement_reference(reference: Vec<Array2<f64>>) {
+    PROBE.with(|probe| {
+        *probe.borrow_mut() = ProbeState {
+            armed: true,
+            call_index: 0,
+            observations: Vec::new(),
+            iterate_round: 0,
+            iterate_observations: Vec::new(),
+            displacement_reference: Some(reference),
+            displacement_observations: Vec::new(),
         };
     });
 }
@@ -174,11 +234,28 @@ pub(crate) fn take_iterates() -> Vec<IterateObservation> {
     PROBE.with(|probe| std::mem::take(&mut probe.borrow_mut().iterate_observations))
 }
 
+/// Drain the displacement stream recorded on this thread since the matching
+/// `arm_with_displacement_reference`, in (round, iteration, atom, row) order.
+/// Does not disarm. Empty when the window was armed without a reference.
+pub(crate) fn take_displacements() -> Vec<DisplacementObservation> {
+    PROBE.with(|probe| std::mem::take(&mut probe.borrow_mut().displacement_observations))
+}
+
 /// Whether the recorder is armed on this thread — the cheap gate the
 /// production-side iterate hooks check BEFORE doing any Gram work, so
 /// non-arming tests pay one thread-local read per Newton iterate.
 pub(crate) fn iterate_recorder_armed() -> bool {
     PROBE.with(|probe| probe.borrow().armed)
+}
+
+/// Whether the displacement stream is armed on this thread (armed AND a
+/// reference is registered) — the cheap gate the production-side hooks check
+/// before copying the current coords, so `arm()`-only windows pay nothing.
+pub(crate) fn displacement_recorder_armed() -> bool {
+    PROBE.with(|probe| {
+        let state = probe.borrow();
+        state.armed && state.displacement_reference.is_some()
+    })
 }
 
 /// Begin one joint-fit round (one entry of
@@ -240,6 +317,61 @@ pub(crate) fn record_iterate_grams(iteration: usize, grams: &[Array2<f64>]) {
 /// restore and the #1026 polish.
 pub(crate) fn record_exit_grams(grams: &[Array2<f64>]) {
     record_iterate_grams(EXIT_ITERATION, grams);
+}
+
+/// Record every atom's per-row latent-coordinate distance from the registered
+/// reference at one Newton iterate (or the exit — same placement as the Gram
+/// reads, so the two streams of the same (round, iteration) describe the SAME
+/// state). `coords` is the current state's per-atom coordinate matrix
+/// (`LatentCoordValues::as_matrix()`). Atoms whose coordinate shape drifted
+/// from the reference record nothing (never on this fixture: the screen's
+/// reduction reparametrizes the DECODER basis, not the latent coordinates).
+pub(crate) fn record_iterate_displacements(iteration: usize, coords: &[Array2<f64>]) {
+    PROBE.with(|probe| {
+        let mut state = probe.borrow_mut();
+        if !state.armed {
+            return;
+        }
+        if state.displacement_reference.is_none() {
+            return;
+        }
+        let round = state.iterate_round;
+        let mut records: Vec<DisplacementObservation> = Vec::with_capacity(coords.len() * 8);
+        for (atom_idx, now) in coords.iter().enumerate() {
+            let reference_atom = state
+                .displacement_reference
+                .as_ref()
+                .and_then(|reference| reference.get(atom_idx));
+            let Some(reference_atom) = reference_atom else {
+                continue;
+            };
+            if now.dim() != reference_atom.dim() {
+                continue;
+            }
+            for row in 0..now.nrows() {
+                let mut d2 = 0.0_f64;
+                for axis in 0..now.ncols() {
+                    let delta = now[[row, axis]] - reference_atom[[row, axis]];
+                    d2 += delta * delta;
+                }
+                records.push(DisplacementObservation {
+                    round,
+                    iteration,
+                    atom_idx,
+                    row,
+                    distance: d2.sqrt(),
+                });
+            }
+        }
+        state.displacement_observations.extend(records);
+    });
+}
+
+/// Record the round's EXIT displacement read (after the loop, before the
+/// incumbent restore and the #1026 polish) — the coordinate counterpart of
+/// `record_exit_grams`.
+pub(crate) fn record_exit_displacements(coords: &[Array2<f64>]) {
+    record_iterate_displacements(EXIT_ITERATION, coords);
 }
 
 /// Begin a `reduce_atoms_to_data_supported_rank` call on the arming thread.
