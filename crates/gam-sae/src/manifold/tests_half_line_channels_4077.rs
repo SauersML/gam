@@ -3952,3 +3952,547 @@ fn warm_start_low_window_mechanism_1117() {
         check_outcome.0
     );
 }
+
+/// #4611 — the SCREEN-SUPPRESSED ARM (the 12-06 next-step, the last open
+/// attribution question): every instrumented walk so far (12-03 → 12-06) ran
+/// WITH the screen active, so the rank-2 displaced basin all five contracting
+/// doses converge to (final row-7 |Δt| ≈ 1.263 across a 32× range of seed
+/// magnitudes) is the PROTOCOL's attractor — damped Newton + Armijo + refine
+/// re-entries + the screen's irreversible contraction — not necessarily the
+/// penalized objective's own optimum. This test re-runs the two windows'
+/// representative arms (λ=1, the production dose; λ=1/16, the low window)
+/// with the screen's MUTATION suppressed (`arm_screen_suppression`: the
+/// grams are still accumulated, eigendecomposed, and recorded through the
+/// observe-only probe — the cutoff crossing is still OBSERVED — but no basis
+/// is ever reduced), at the production inner budget 60 AND the 4× budget 240
+/// (the 12-02 slow-walk control). MEASURED 12-07 — the 12-06 branch point is
+/// DECIDED, in the "descends through" direction, with a companion finding
+/// the question did not anticipate:
+///
+/// - the unscreened walk's atom-B ratio descends through the cutoff and
+///   KEEPS DESCENDING (terminal reads 2.4e-13 – 3.1e-12, 2–3 orders below
+///   the fired read's ~1e-10; would-fires at nearly every subsequent call,
+///   both atoms) — the third direction is data-DEAD at the walk's own
+///   destination, NOT a recoverable width the screen destroyed;
+/// - the screen is a RESCUER, not merely an accelerator: unscreened, the
+///   walk TERMINATES EARLY (16–19 calls, not the 64-call grind — the
+///   protocol certifies an exit at the rank-deficient full-width state) at
+///   values 70.8–78.0, ~7× the screened arm's 10.53;
+/// - the budget effect INVERTS the 12-02 slow-walk pattern: 4× budget makes
+///   the unscreened value WORSE (70.8→77.8), fires the would-fire EARLIER
+///   (call 4→2), and digs the terminal Gram DEEPER — the deeper round-1
+///   descent crosses within round 1 and lands deeper in the rank-deficient
+///   attractor; the unscreened outcome is budget-DEPENDENT;
+/// - every unscreened arm parks row 7 at |Δt| ≈ 1.0004–1.0009 — a THIRD
+///   terminal coordinate (neither the screened displaced basin's 1.262941
+///   nor the recovery's ~0), tight across both seed windows and both
+///   budgets;
+/// - ATOM A dies too: every unscreened arm records an atom-A would-fire
+///   (calls 2–6, knife-edge first ratios 4.6e-10–9.9e-10) — the
+///   rank-deficiency is not atom-B-specific.
+///
+/// The control arm (screened, run FIRST, before any suppression exists on
+/// this thread) re-pins the 12-05/12-06 receipts and its call-k reads
+/// double as the prefix-identity baseline: the suppressed arm's walk is the
+/// same deterministic trajectory up to the would-fire call's read (the
+/// mutation happens AFTER the read), so the two arms' screen observations
+/// must agree bitwise through that call — verified, and they diverge in
+/// basis width right after it.
+#[test]
+fn warm_start_screen_suppressed_1117() {
+    use crate::manifold::tests_screen_probe_1117::{
+        DisplacementObservation, EXIT_ITERATION, arm_screen_suppression,
+        arm_with_displacement_reference, screen_suppression_armed, take, take_displacements,
+        take_iterates,
+    };
+
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let k_atoms = base.k_atoms();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|atom| atom.basis_size()).collect()
+    };
+    let reference: Vec<Array2<f64>> = base
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+    // The encoder direction, exactly as the basin ladder computes it.
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+    assert!(encodes.converged[7]);
+    let row7_total_now = |term: &SaeManifoldTerm| -> f64 {
+        let mut d2 = 0.0_f64;
+        for atom in 0..k_atoms {
+            let now = term.assignment.coords[atom].as_matrix();
+            for axis in 0..reference[atom].ncols() {
+                let delta = now[[7, axis]] - reference[atom][[7, axis]];
+                d2 += delta * delta;
+            }
+        }
+        d2.sqrt()
+    };
+    let seed_row7_scaled = |term: &mut SaeManifoldTerm, lambda: f64| {
+        for atom in 0..term.k_atoms() {
+            let d = term.atoms[atom].latent_dim();
+            if d == 0 {
+                continue;
+            }
+            let mut coords = term.assignment.coords[atom].as_matrix();
+            for axis in 0..d {
+                let delta = encodes.coords[atom][[7, axis]] - reference[atom][[7, axis]];
+                coords[[7, axis]] = reference[atom][[7, axis]] + lambda * delta;
+            }
+            let flat = Array1::from_iter(coords.iter().copied());
+            term.assignment.coords[atom].set_flat(flat.view());
+        }
+        term.refresh_basis_from_current_coords()
+            .expect("the basis caches refresh at the scaled coords");
+    };
+
+    // ---- (0) the SCREENED CONTROL: the λ=1/16 arm with NO suppression
+    // armed, run FIRST so no suppression has ever existed on this thread.
+    // It re-pins the ladder/mechanism receipts (the baseline the suppressed
+    // arms are read against) and proves that arming the recorder alone does
+    // not suppress anything.
+    let mut control = base.clone();
+    seed_row7_scaled(&mut control, 1.0 / 16.0);
+    crate::manifold::tests_screen_probe_1117::arm();
+    let control_value = control
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the screened control prices (the ladder receipt)")
+        .0;
+    let control_screen = take();
+    assert!(
+        !screen_suppression_armed(),
+        "arming the recorder must NOT suppress the screen — the switch is a \
+         separate cell"
+    );
+    assert_eq!(
+        term_sizes(&control),
+        vec![3, 2],
+        "the screened control contracts atom B (the ladder receipt)"
+    );
+    assert!(
+        (control_value - 10.529880715873).abs() < 1.0e-9,
+        "the screened control's value must match the ladder receipt (got \
+         {control_value:.12})"
+    );
+    let control_firing = control_screen
+        .iter()
+        .find(|o| o.fired)
+        .expect("the screened control fires (the ladder receipt)");
+    assert_eq!(control_firing.atom_idx, 1);
+    assert!(control_firing.call_index <= 4);
+    let control_calls = control_screen
+        .iter()
+        .map(|o| o.call_index)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        control_calls, 64,
+        "the screened control grinds the full protocol (the ladder receipt)"
+    );
+    println!(
+        "[#4611 screen-suppressed] control (λ=1/16, screened): value {:.12}, \
+         fired at call {} (ratio {:.3e}), sizes {:?}, {} calls",
+        control_value,
+        control_firing.call_index,
+        control_firing.ratio(),
+        term_sizes(&control),
+        control_calls
+    );
+
+    // ---- (1) the SUPPRESSED ARMS: λ ∈ {1/16, 1} × inner budget {60, 240}.
+    // Each arm: seed → arm the three-stream recorder → arm the suppression
+    // guard → fit → drain the streams → drop the guard (cleared here, and on
+    // unwind). The structural pins hold by construction of the switch; the
+    // values are the measurement.
+    let mut suppressed_report: Vec<String> = Vec::new();
+    let mut summary: Vec<(
+        f64,
+        usize,
+        f64,
+        f64,
+        usize,
+        usize,
+        f64,
+        Option<usize>,
+        usize,
+    )> = Vec::new();
+    let mut screens_by_arm: Vec<Vec<crate::manifold::tests_screen_probe_1117::ScreenObservation>> =
+        Vec::new();
+    for &(lambda, budget) in &[
+        (1.0_f64 / 16.0, 60_usize),
+        (1.0_f64, 60_usize),
+        (1.0_f64 / 16.0, 240_usize),
+        (1.0_f64, 240_usize),
+    ] {
+        let mut arm = base.clone();
+        seed_row7_scaled(&mut arm, lambda);
+        let seeded = row7_total_now(&arm);
+        arm_with_displacement_reference(reference.clone());
+        let _suppression = arm_screen_suppression();
+        assert!(
+            screen_suppression_armed(),
+            "the guard arms the switch before the fit runs"
+        );
+        let outcome = arm.penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            budget,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        );
+        drop(_suppression);
+        assert!(
+            !screen_suppression_armed(),
+            "dropping the guard clears the switch (also by unwind — a \
+             panicking arm cannot leak suppression to a later test)"
+        );
+        let value = outcome
+            .expect("the suppressed arm prices (no refusal on the full-width basis)")
+            .0;
+        let screen = take();
+        let iterates = take_iterates();
+        let displacements: Vec<DisplacementObservation> = take_displacements();
+        let sizes = term_sizes(&arm);
+        let final_disp = row7_total_now(&arm);
+        let calls = screen.iter().map(|o| o.call_index).max().unwrap_or(0);
+        // The would-fire receipt is ATOM B's (the ladder receipts' atom). The
+        // FIRST fired observation in raw order can be ATOM A's (atom order
+        // within a call) — on the deeper budget-240 walk atom A's Gram
+        // crosses too (measured 12-07: it is part of the finding, not an
+        // anomaly), so filter for atom B explicitly and record atom A's own
+        // would-fire separately.
+        let would_fire = screen
+            .iter()
+            .find(|o| o.fired && o.atom_idx == 1)
+            .map(|o| (o.call_index, o.atom_idx, o.ratio()));
+        let atom_a_would_fire = screen
+            .iter()
+            .find(|o| o.fired && o.atom_idx == 0)
+            .map(|o| (o.call_index, o.ratio()));
+        let would_fire_count = screen.iter().filter(|o| o.fired).count();
+        let last_ratio = screen
+            .iter()
+            .filter(|o| o.atom_idx == 1)
+            .map(|o| o.ratio())
+            .last()
+            .unwrap_or(f64::NAN);
+        // The per-arm summary the section-(4) pins read: (λ, budget, value,
+        // final |Δt7|, calls, atom-B would-fire call, last atom-B ratio,
+        // atom-A would-fire call, would-fire reads total).
+        summary.push((
+            lambda,
+            budget,
+            value,
+            final_disp,
+            calls,
+            would_fire
+                .expect("atom B would-fires on every arm (the receipts)")
+                .0,
+            last_ratio,
+            atom_a_would_fire.map(|(call, _ratio)| call),
+            would_fire_count,
+        ));
+
+        // THE structural pin: the suppressed walk never narrows a basis.
+        assert_eq!(
+            sizes,
+            vec![3, 3],
+            "λ={lambda}, budget {budget}: the suppression held — every atom \
+             keeps its full-width basis through the whole protocol"
+        );
+        // The crossing is still OBSERVED (only the mutation is suppressed).
+        let (fire_call, _fire_atom, fire_ratio) = would_fire
+            .expect("λ={lambda}: the screen still reads and atom B would fire (the reads are not suppressed)");
+
+        // The exit-ratio trajectory of the unscreened walk: atom B's Gram
+        // ratio at each round's ENTRY read (call k's read happens at round
+        // k's prepare — the state round k−1 exited into — so call k's ratio
+        // IS round k−1's exit conditioning; the 12-04 alignment receipt),
+        // paired with round k's own EXIT row-7 displacement from the
+        // displacement stream. The first eight rounds and the last three
+        // calls.
+        let exit_ratios: Vec<(usize, f64)> = screen
+            .iter()
+            .filter(|o| o.atom_idx == 1)
+            .map(|o| (o.call_index, o.ratio()))
+            .collect();
+        let mut trajectory = String::new();
+        let show = |idx: usize, trajectory: &mut String| {
+            let (call, ratio) = exit_ratios[idx];
+            let row7: f64 = (0..k_atoms)
+                .filter_map(|atom| {
+                    displacements.iter().find(|o| {
+                        o.round == call
+                            && o.iteration == EXIT_ITERATION
+                            && o.atom_idx == atom
+                            && o.row == 7
+                    })
+                })
+                .map(|o| o.distance * o.distance)
+                .sum::<f64>()
+                .sqrt();
+            trajectory.push_str(&format!(
+                "  round {call:2}: entry ratio {ratio:.3e}, exit |Δt7| {row7:.4e}\n"
+            ));
+        };
+        for idx in 0..exit_ratios.len().min(8) {
+            show(idx, &mut trajectory);
+        }
+        if exit_ratios.len() > 14 {
+            trajectory.push_str("  ...\n");
+            for idx in (exit_ratios.len() - 3)..exit_ratios.len() {
+                show(idx, &mut trajectory);
+            }
+        }
+        println!(
+            "[#4611 screen-suppressed] λ={lambda} budget {budget}: seeded \
+             |Δt7| {seeded:.6e}, value {value:.12}, sizes {sizes:?}, final \
+             |Δt7| {final_disp:.6e}, {calls} calls, atom-B would-fire at \
+             call {fire_call} (ratio {fire_ratio:.3e}), atom-A would-fire \
+             {atom_a_would_fire:?}, {would_fire_count} would-fire reads \
+             total, last atom-B ratio {last_ratio:.3e}\n\
+             {trajectory} rounds: {} (iterate stream)",
+            iterates.iter().map(|o| o.round).max().unwrap_or(0)
+        );
+        suppressed_report.push(format!(
+            "λ={lambda:.4} budget {budget}: value={value:.12} \
+             final|Δt7|={final_disp:.6e} calls={calls} atom-B-would-fire=call \
+             {fire_call}@{fire_ratio:.3e} atom-A-would-fire={atom_a_would_fire:?} \
+             (x{would_fire_count}) last-ratio={last_ratio:.3e}"
+        ));
+        screens_by_arm.push(screen);
+    }
+    println!(
+        "[#4611 screen-suppressed] ladder:\n  {}",
+        suppressed_report.join("\n  ")
+    );
+
+    // ---- (2) the PREFIX-IDENTITY receipt: the suppressed λ=1/16 budget-60
+    // arm's walk is the control's own deterministic trajectory up to the
+    // would-fire call's read (the mutation happens AFTER the read), so the
+    // two arms' screen observations must agree bitwise through that call —
+    // and diverge in basis width right after it.
+    let suppressed_low = screens_by_arm[0]
+        .iter()
+        .filter(|o| o.atom_idx == 1)
+        .cloned()
+        .collect::<Vec<_>>();
+    let control_atom_b: Vec<_> = control_screen
+        .iter()
+        .filter(|o| o.atom_idx == 1)
+        .cloned()
+        .collect();
+    let fire_low = suppressed_low
+        .iter()
+        .find(|o| o.fired)
+        .expect("the suppressed λ=1/16 arm would-fires");
+    let fire_call_low = fire_low.call_index;
+    let fire_ratio_low = fire_low.ratio();
+    for (suppressed, screened) in suppressed_low.iter().zip(control_atom_b.iter()) {
+        if suppressed.call_index <= fire_call_low {
+            assert_eq!(
+                suppressed.call_index, screened.call_index,
+                "the prefix calls align"
+            );
+            assert_eq!(
+                suppressed.evals, screened.evals,
+                "call {}: the prefix reads are BITWISE identical (the \
+                 suppressed walk is the same trajectory through the \
+                 would-fire read)",
+                suppressed.call_index
+            );
+            assert_eq!(suppressed.basis_size, screened.basis_size);
+            assert_eq!(suppressed.retained, screened.retained);
+            assert_eq!(suppressed.fired, screened.fired);
+        } else {
+            // The control reduced at the would-fire call; the suppressed arm
+            // did not — the divergence point itself.
+            assert_eq!(
+                screened.basis_size, 2,
+                "call {}: the control runs the reduced basis",
+                screened.call_index
+            );
+            assert_eq!(
+                suppressed.basis_size, 3,
+                "call {}: the suppressed arm keeps the full width",
+                suppressed.call_index
+            );
+        }
+    }
+    println!(
+        "[#4611 screen-suppressed] prefix identity: calls 1..={fire_call_low} \
+         bitwise-identical to the screened control (the would-fire read \
+         {:.3e} is the same state); the arms diverge in width at call {} — \
+         the control at 2, the suppressed arm at 3",
+        fire_ratio_low,
+        fire_call_low + 1
+    );
+
+    // ---- (3) no suppression survived the test: the switch is off after the
+    // last guard dropped.
+    assert!(
+        !screen_suppression_armed(),
+        "the switch is off after every guard dropped — no leak to later tests"
+    );
+
+    // ---- (4) the measured attribution, pinned (12-07). The 12-06 artifact's
+    // branch point is DECIDED — the "descends through the cutoff and stays
+    // there" reading, in the strongest form the instrument can state it,
+    // with a companion finding the 12-06 question did not anticipate.
+    // ----
+    let arm_at =
+        |lambda: f64, budget: usize| -> (f64, f64, usize, usize, f64, Option<usize>, usize) {
+            summary
+                .iter()
+                .find(|(l, b, ..)| (*l - lambda).abs() < 1.0e-12 && *b == budget)
+                .map(
+                    |(_, _, value, final_disp, calls, fire_call, last_ratio, atom_a, count)| {
+                        (
+                            *value,
+                            *final_disp,
+                            *calls,
+                            *fire_call,
+                            *last_ratio,
+                            *atom_a,
+                            *count,
+                        )
+                    },
+                )
+                .expect("the arm ran")
+        };
+    // (i) THE per-arm receipts (measured 12-07, deterministic — values pin
+    // at the ladder test's 1e-9 discipline, coordinates at 1e-3):
+    // (λ, budget) → (value, final |Δt7|, calls, atom-B would-fire call).
+    let receipts: [((f64, usize), f64, f64, usize, usize); 4] = [
+        ((1.0 / 16.0, 60), 70.844728538905, 1.000367, 17, 4),
+        ((1.0, 60), 71.043883659086, 1.000913, 16, 3),
+        ((1.0 / 16.0, 240), 77.757857294965, 1.000446, 19, 2),
+        ((1.0, 240), 77.967810758085, 1.000809, 18, 2),
+    ];
+    for ((r_lambda, r_budget), r_value, r_final, r_calls, r_fire) in receipts {
+        let (value, final_disp, calls, fire_call, last_ratio, atom_a_call, _) =
+            arm_at(r_lambda, r_budget);
+        assert!(
+            (value - r_value).abs() < 1.0e-9,
+            "λ={r_lambda} budget {r_budget}: the unscreened value {value:.12} vs \
+             the receipt {r_value:.12}"
+        );
+        assert!(
+            (final_disp - r_final).abs() < 1.0e-3,
+            "λ={r_lambda} budget {r_budget}: the unscreened final row-7 \
+             displacement {final_disp:.6e} vs the receipt {r_final:.6e}"
+        );
+        assert_eq!(
+            calls, r_calls,
+            "λ={r_lambda} budget {r_budget}: the unscreened walk TERMINATES \
+             EARLY ({calls} calls, not the 64-call grind) — the protocol \
+             certifies an exit at the rank-deficient full-width state"
+        );
+        assert_eq!(
+            fire_call, r_fire,
+            "λ={r_lambda} budget {r_budget}: atom B's would-fire call"
+        );
+        assert!(
+            last_ratio < 1.0e-11,
+            "λ={r_lambda} budget {r_budget}: the last atom-B ratio \
+             {last_ratio:.3e} is 2-3 orders BELOW the fired read's ~1e-10 — \
+             the direction is DEAD at the terminal state, not recovering"
+        );
+        assert!(
+            last_ratio > 1.0e-14,
+            "λ={r_lambda} budget {r_budget}: the last ratio is a real read"
+        );
+        assert!(
+            value > control_value + 60.0,
+            "λ={r_lambda} budget {r_budget}: THE screen is a RESCUER, not just \
+             an accelerator — the unscreened value {value:.6} vs the screened \
+             control's {control_value:.6} (~7x): without the reduction the \
+             protocol terminates at a catastrophically worse attractor"
+        );
+        assert!(
+            atom_a_call.is_some(),
+            "λ={r_lambda} budget {r_budget}: ATOM A dies too — the unscreened \
+             walk's rank-deficiency is not atom-B-specific"
+        );
+    }
+    // (ii) THE budget inversion — the anti-12-02: the single-seed budget-60
+    // damage in the 12-02 dose-response was a SLOW WALK (it recovered at 4x
+    // budget); the unscreened walk's damage is the OPPOSITE — 4x budget
+    // makes it WORSE, fires the would-fire EARLIER, and digs the terminal
+    // Gram DEEPER (77.76/77.97 vs 70.84/71.04; would-fire call 4→2 and
+    // 3→2; last ratio 3.1e-12→2.6e-13 and 3.0e-12→2.4e-13). The deeper
+    // round-1 descent (240 Newton iterations) crosses the cutoff WITHIN
+    // round 1 and lands the walk deeper in the rank-deficient attractor:
+    // the unscreened outcome is budget-DEPENDENT, i.e. not a single clean
+    // basin but a descent the budget steers.
+    for lambda in [1.0_f64 / 16.0, 1.0_f64] {
+        let (v60, _, calls60, fire60, last60, _, _) = arm_at(lambda, 60);
+        let (v240, _, calls240, fire240, last240, _, _) = arm_at(lambda, 240);
+        assert!(
+            v240 > v60 + 5.0,
+            "λ={lambda}: 4x budget WORSENS the unscreened value ({v240:.6} vs \
+             {v60:.6}) — the 12-02 slow-walk recovery pattern is INVERTED"
+        );
+        assert!(
+            fire240 < fire60,
+            "λ={lambda}: 4x budget fires the would-fire EARLIER (call \
+             {fire240} vs {fire60})"
+        );
+        assert!(
+            last240 < last60,
+            "λ={lambda}: 4x budget digs the terminal Gram DEEPER \
+             ({last240:.3e} vs {last60:.3e})"
+        );
+        assert!(
+            calls240 >= calls60,
+            "λ={lambda}: the deeper walk runs at least as many rounds"
+        );
+    }
+    // (iii) THE third terminal coordinate: every unscreened arm parks row 7
+    // at |Δt| ∈ (0.99, 1.01) — within 1e-3 of each other across BOTH seed
+    // windows (0.055 and 0.882), BOTH budgets — a terminal coordinate that
+    // is NEITHER the screened displaced basin's 1.262941 NOR the recovery's
+    // ~0. A THIRD outcome of the same seed slice.
+    for (lambda, budget, _, final_disp, ..) in &summary {
+        assert!(
+            *final_disp > 0.99 && *final_disp < 1.01,
+            "λ={lambda} budget {budget}: the unscreened terminal row-7 \
+             coordinate {final_disp:.6e} — the third outcome (not the \
+             displaced basin's 1.262941, not the recovery's ~0)"
+        );
+    }
+    // (iv) the would-firing PERSISTS: from atom B's first would-fire to the
+    // end, the screen stream records would-fires at (nearly) every call
+    // (26/26, 35/36, 34/36 atom-reads — both atoms). The crossing is not a
+    // one-call transient.
+    for lambda in [1.0_f64 / 16.0, 1.0_f64] {
+        for budget in [60_usize, 240_usize] {
+            let (_, _, calls, fire_call, .., count) = arm_at(lambda, budget);
+            assert!(
+                count >= calls - fire_call,
+                "λ={lambda} budget {budget}: {count} would-fire reads over \
+                 {calls} calls (atom B's would-fire at call {fire_call}) — the \
+                 would-firing persists to the end, not a transient"
+            );
+        }
+    }
+}

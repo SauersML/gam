@@ -6360,6 +6360,20 @@ impl SaeManifoldTerm {
         // Phase 2 (serial): apply the reparametrization to each atom in atom order.
         // Each mutation touches ONLY its own atom, but keep it serial so a failure
         // surfaces the deterministic (lowest-index) error.
+        // #4611 — the screen-suppression arm (tests_screen_probe_1117, 12-07):
+        // when armed on this thread, the plans are computed (and the
+        // observe-only probe above has recorded their spectra and the guards'
+        // firing decisions) but NONE is applied — every atom keeps its
+        // full-width basis, so the attribution test can contrast the
+        // unscreened walk's own convergence with the screened one's. The
+        // switch is cfg(test)-gated, thread-local, and RAII-cleared by its
+        // arming guard; release code never sees this path.
+        #[cfg(test)]
+        {
+            if crate::manifold::tests_screen_probe_1117::screen_suppression_armed() {
+                return Ok(());
+            }
+        }
         for (atom_idx, plan) in plans.into_iter().enumerate() {
             let Some(q) = plan else { continue };
             self.atoms[atom_idx]

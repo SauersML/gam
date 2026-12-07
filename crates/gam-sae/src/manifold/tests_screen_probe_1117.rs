@@ -32,18 +32,27 @@
 //! the heal-phase attribution instrument separating coordinate motion from
 //! logits/decoder reconditioning).
 //!
+//! A fourth, MUTATING stream (12-07): the SUPPRESSION switch
+//! (`arm_screen_suppression`) — the one part of this module that changes what
+//! the production code does, gated cfg(test) and thread-local like everything
+//! else. It lets a test run the same walk with the screen's reparametrization
+//! suppressed: the reads are still computed and recorded here, but no basis is
+//! ever reduced. It exists for exactly one attribution question (#4611's
+//! screen-suppressed arm): is the rank-2 basin the instrumented walks converge
+//! to the penalized objective's own optimum, or the protocol-with-reduction's?
+//!
 //! Thread discipline: the recorder is THREAD-LOCAL, so it only captures calls
 //! made on the arming test's own thread — concurrently running tests on other
 //! threads never record. The screen's per-atom plan phase takes its parallel
 //! branch only at `n_atoms >= SAE_LOSS_PARALLEL_ROW_MIN` (64, term.rs:21);
 //! the two-atom fixtures run it serially on the calling thread, so every
 //! observation of a fixture evaluation lands here, in atom order, on the
-//! arming thread.
+//! arming thread. The suppression switch follows the same discipline.
 //!
 //! Naming follows the ban-scanner exemption (see `mod.rs`): a bare `mod` with
 //! a `tests_` name under `#[cfg(test)]`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::*;
 
@@ -135,7 +144,10 @@ pub(crate) struct ScreenObservation {
     /// `SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF · λ_max`).
     pub retained: usize,
     /// Whether the reparametrization applied on this call (the screen reduced
-    /// this atom).
+    /// this atom). Under the cfg(test) SUPPRESSION arm
+    /// ([`arm_screen_suppression`]) this records the screen's DECISION — the
+    /// guards' would-fire — while the reduction itself is suppressed; the
+    /// atom's basis width is the test's direct authority on what applied.
     pub fired: bool,
     /// The symmetrised data Gram's eigenvalues, ascending (`λ_min` first).
     pub evals: Vec<f64>,
@@ -416,4 +428,58 @@ pub(crate) fn record_atom(
             evals: sorted,
         });
     });
+}
+
+// ---- #4611 — the SUPPRESSION switch (12-07), the one MUTATING stream ----
+//
+// The 12-03 → 12-06 instrumented walks all ran WITH the screen active, so
+// the rank-2 displaced basin they converge to is the PROTOCOL's attractor
+// (damped Newton + Armijo + refine re-entries + the screen's irreversible
+// contraction), not necessarily the penalized objective's own optimum. This
+// switch answers that: `reduce_atoms_to_data_supported_rank` still
+// accumulates its grams, eigendecomposes, and records every read through the
+// probe above (so the cutoff crossing is still OBSERVED, and the probe's
+// `fired` flags become the guards' would-fire decisions), but it applies
+// NONE of its phase-2 reparametrizations — every atom keeps its full-width
+// basis and the walk's own convergence decides the basin question.
+//
+// The switch is a SEPARATE thread-local cell from the recorder, so arming
+// and draining recorder windows cannot clear or set it by accident. The
+// ONLY way it turns on is [`arm_screen_suppression`], whose returned guard
+// clears it on drop — including drop-by-unwind, so a panicking test cannot
+// leak a suppressed screen onto a later test reusing the pooled thread.
+
+thread_local! {
+    static SCREEN_SUPPRESSION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Arm the screen-suppression on THIS thread: subsequent
+/// `reduce_atoms_to_data_supported_rank` calls on this thread (cfg(test)
+/// only) compute and record their reads but apply no reduction. Returns a
+/// guard that clears the switch when dropped — bind it for the window's
+/// scope (`let _guard = arm_screen_suppression();`).
+pub(crate) fn arm_screen_suppression() -> ScreenSuppressionGuard {
+    SCREEN_SUPPRESSION.with(|cell| cell.set(true));
+    ScreenSuppressionGuard { _private: () }
+}
+
+/// Whether the screen's reduction is suppressed on this thread — the cheap
+/// gate `reduce_atoms_to_data_supported_rank` checks (cfg(test) only) before
+/// applying its phase-2 reparametrizations. One thread-local read.
+pub(crate) fn screen_suppression_armed() -> bool {
+    SCREEN_SUPPRESSION.with(|cell| cell.get())
+}
+
+/// RAII clear for the screen-suppression switch. See
+/// [`arm_screen_suppression`] — dropping the guard (normally or by unwind)
+/// restores the screen's ordinary behavior on this thread.
+#[derive(Debug)]
+pub(crate) struct ScreenSuppressionGuard {
+    _private: (),
+}
+
+impl Drop for ScreenSuppressionGuard {
+    fn drop(&mut self) {
+        SCREEN_SUPPRESSION.with(|cell| cell.set(false));
+    }
 }
