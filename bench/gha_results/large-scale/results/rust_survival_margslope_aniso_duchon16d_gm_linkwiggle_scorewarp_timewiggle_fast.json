@@ -1,9 +1,9 @@
 {
-  "created_at_utc": "2026-12-06T16:55:23.098153+00:00",
+  "created_at_utc": "2026-12-07T21:18:26.789721+00:00",
   "status": "timeout",
   "method": "rust_survival_margslope_aniso_duchon16d_gm_linkwiggle_scorewarp_timewiggle_fast",
   "dataset": "survival",
   "family": "survival",
   "timeout_sec": 2400,
-  "error": "[HEARTBEAT] command-timeout rc=124 timeout_sec=2400 pid=2552 cmd='/home/runner/work/gam/gam/target/release/gam -v fit --survival-likelihood marginal-slope ...'"
+  "error": "[HEARTBEAT] command-timeout rc=124 timeout_sec=2400 pid=2377 cmd='/home/runner/work/gam/gam/target/release/gam -v fit --survival-likelihood marginal-slope ...'"
 }
