@@ -4496,3 +4496,486 @@ fn warm_start_screen_suppressed_1117() {
         }
     }
 }
+
+/// #4611 — the ONE-ROUND SEED PROBE (the remedy lane's remaining question,
+/// the 12-06 (a) hard core): every scalar guard tried so far dies on the
+/// non-monotone outcome map — a displacement CAP either misses the low
+/// window or blocks the recovery zone (12-05), a DEFERRED screen loses both
+/// windows (12-06: the low window's pre-fire walk never returns row 7 below
+/// 2x its seed). The untried guard shape prices the BASIN a seed would
+/// enter, and the 12-06/12-07 receipts nominate its observables: the
+/// contracting walks' first Newton iterate AMPLIFIES the seed (8.5x at
+/// λ=1/16) and their first refine round CRASHES the data-Gram conditioning
+/// (round-1 exit 2.161e-8 at λ=1/16) — orders below the recovery zone's
+/// settled ~1.2e-2 (the 12-03 in-vivo receipt). This test measures both
+/// observables on a FRESH seeded state for ALL ELEVEN ladder arms by
+/// running EXACTLY ONE round of the protocol — a direct
+/// `run_joint_fit_arrow_schur_for_quasi_laplace` call, the criterion's own
+/// initial-fit entry (same function, same budget 60, same fresh seeded
+/// state, and the same pre-entry `collapse_events` clear the criterion
+/// performs), so the probe's round 1 IS the full walk's round 1: pinned
+/// against the 12-06 mechanism test's own receipts (handed 2.528e-4, it-1
+/// |Δt7| 4.673e-1, round-1 exit 2.161e-8 at λ=1/16). MEASURED 12-08 — the
+/// round-1 EXIT CONDITIONING classifies the eleven arms EXACTLY as the
+/// full 64-call walks did, with ZERO misclassifications and a 12,500x gap:
+/// every CONTRACTING arm's round-1 exit sits in the cutoff-adjacent band
+/// (1.050e-9–2.161e-8 — at or just above the screen's own 1e-9 cutoff),
+/// every non-contracting arm's stays in the healthy band (2.711e-4–1.436e-3,
+/// ≥4 orders above). The row-7 coordinate corroborates (contracting arms
+/// are already at their ≈1.0 frozen coordinate within one round, 0.954–
+/// 1.002; non-contracting ≤0.079). And the first-iterate AMPLIFICATION is
+/// measured to be USELESS as the guard's scalar: the slow-recover arm
+/// amplifies 38.9x — MORE than every contracting arm — and the full dose's
+/// 1.10x is LESS than every recovery-zone arm's 1.72–4.98x, exactly the
+/// 12-06 (a) prediction that fate is not in the displacement magnitude.
+/// The probe costs ~0.2s per arm (2.1s for the ladder) vs ~7.6s per full
+/// walk, never fires the screen, and contracts nothing (sizes stay [3,3]):
+/// an acceptance guard can price the basin a seed would enter for the cost
+/// of ONE round — read the round's exit conditioning, reject at the healthy
+/// band's floor (a threshold anywhere in the measured 4-order gap, e.g.
+/// 1e-6), and the 64-call grind never starts. Scope: one fixture, one seed
+/// direction, eleven magnitudes; the threshold's transfer beyond the
+/// rank-deficient interval fixture class is untested.
+#[test]
+fn warm_start_one_round_seed_probe_1117() {
+    use crate::manifold::tests_screen_probe_1117::{
+        DisplacementObservation, EXIT_ITERATION, arm_with_displacement_reference, take,
+        take_displacements, take_iterates,
+    };
+    use std::time::Instant;
+
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let k_atoms = base.k_atoms();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|atom| atom.basis_size()).collect()
+    };
+    let reference: Vec<Array2<f64>> = base
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+    let row7_displacement = |term: &SaeManifoldTerm| -> f64 {
+        let mut d2 = 0.0_f64;
+        for atom in 0..k_atoms {
+            let now = term.assignment.coords[atom].as_matrix();
+            for axis in 0..reference[atom].ncols() {
+                let delta = now[[7, axis]] - reference[atom][[7, axis]];
+                d2 += delta * delta;
+            }
+        }
+        d2.sqrt()
+    };
+    // The encoder, computed once on the converged state exactly as the
+    // ladder computes it — the seed DIRECTION.
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+    assert!(
+        encodes.converged[7],
+        "row 7's encoder seed converged (the ladder's own receipt)"
+    );
+    let seed_row7_scaled = |term: &mut SaeManifoldTerm, lambda: f64| {
+        for atom in 0..term.k_atoms() {
+            let d = term.atoms[atom].latent_dim();
+            if d == 0 {
+                continue;
+            }
+            let mut coords = term.assignment.coords[atom].as_matrix();
+            for axis in 0..d {
+                let delta = encodes.coords[atom][[7, axis]] - reference[atom][[7, axis]];
+                coords[[7, axis]] = reference[atom][[7, axis]] + lambda * delta;
+            }
+            let flat = Array1::from_iter(coords.iter().copied());
+            term.assignment.coords[atom].set_flat(flat.view());
+        }
+        term.refresh_basis_from_current_coords()
+            .expect("the basis caches refresh at the scaled coords");
+    };
+
+    // One PROBE round per ladder arm: the direct initial-fit entry on the
+    // fresh seeded term, all three streams armed. The pre-entry state is
+    // made the criterion's own (collapse_events cleared — see
+    // construction_quasi_laplace.rs, the criterion clears them before its
+    // initial fit) so the probe's round 1 is the walk's round 1 exactly.
+    let lambdas = [
+        0.0_f64,
+        1.0 / 64.0,
+        1.0 / 32.0,
+        1.0 / 16.0,
+        1.0 / 8.0,
+        1.0 / 4.0,
+        3.0 / 8.0,
+        1.0 / 2.0,
+        5.0 / 8.0,
+        3.0 / 4.0,
+        1.0,
+    ];
+    struct ProbeArm {
+        lambda: f64,
+        seeded: f64,
+        priced: bool,
+        handed: f64,
+        peak: f64,
+        exit_ratio: f64,
+        exit_disp: f64,
+        it1_disp: Option<f64>,
+        iters: usize,
+        fired_round1: bool,
+        seconds: f64,
+    }
+    let mut arms: Vec<ProbeArm> = Vec::new();
+    let mut report: Vec<String> = Vec::new();
+    for &lambda in &lambdas {
+        let mut probe = base.clone();
+        seed_row7_scaled(&mut probe, lambda);
+        let seeded = row7_displacement(&probe);
+        probe.collapse_events.clear();
+        let mut rho_probe = rho.clone();
+        arm_with_displacement_reference(reference.clone());
+        let start = Instant::now();
+        let fit = probe.run_joint_fit_arrow_schur_for_quasi_laplace(
+            target.view(),
+            &mut rho_probe,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        );
+        let seconds = start.elapsed().as_secs_f64();
+        let priced = fit.is_ok();
+        let screen = take();
+        let iterates = take_iterates();
+        let displacements: Vec<DisplacementObservation> = take_displacements();
+
+        // Structural self-checks of the probe window: ONE round, ONE screen
+        // call, and the streams' round-1 alignment (call 1's handed read ==
+        // iteration 0's read — the 12-04 bitwise receipt).
+        let rounds = iterates.iter().map(|o| o.round).max().unwrap_or(0);
+        let calls = screen.iter().map(|o| o.call_index).max().unwrap_or(0);
+        assert_eq!(rounds, 1, "the probe runs exactly one joint-fit round");
+        assert_eq!(calls, 1, "the probe's screen reads exactly one call");
+        let fired_round1 = screen.iter().any(|o| o.fired);
+        let gram_at = |iteration: usize| -> Option<f64> {
+            iterates
+                .iter()
+                .find(|o| o.round == 1 && o.iteration == iteration && o.atom_idx == 1)
+                .map(|o| o.ratio())
+        };
+        let row7_total = |iteration: usize| -> Option<f64> {
+            let mut d2 = 0.0_f64;
+            for atom in 0..k_atoms {
+                let hit = displacements.iter().find(|o| {
+                    o.round == 1 && o.iteration == iteration && o.atom_idx == atom && o.row == 7
+                });
+                match hit {
+                    Some(o) => d2 += o.distance * o.distance,
+                    None => return None,
+                }
+            }
+            Some(d2.sqrt())
+        };
+        let handed = gram_at(0).expect("round 1 records an it-0 gram read");
+        let screen_handed = screen
+            .iter()
+            .find(|o| o.atom_idx == 1)
+            .expect("the probe's screen call reads atom B")
+            .ratio();
+        assert!(
+            (handed - screen_handed).abs() <= 1.0e-9 * handed.abs().max(screen_handed.abs()),
+            "λ={lambda}: round/screen alignment — it-0 ratio {handed:.6e} vs call-1 \
+             handed {screen_handed:.6e} (the 12-04 bitwise receipt)"
+        );
+        let iters = iterates
+            .iter()
+            .filter(|o| o.round == 1 && o.iteration != EXIT_ITERATION && o.atom_idx == 1)
+            .count();
+        let peak = (0..iters)
+            .filter_map(|it| gram_at(it))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let exit_ratio = gram_at(EXIT_ITERATION).expect("round 1 records an exit read");
+        let exit_disp = row7_total(EXIT_ITERATION).expect("round 1 records exit displacements");
+        let it1_disp = row7_total(1);
+        // The entry stages are coordinate-neutral on this fixture (the
+        // 12-05 receipt): it-0 IS the seeded displacement.
+        let it0_disp = row7_total(0).expect("round 1 records it-0 displacements");
+        assert!(
+            (it0_disp - seeded).abs() <= 1.0e-9,
+            "λ={lambda}: the it-0 displacement {it0_disp:.6e} is the seeded \
+             {seeded:.6e} (the entry stages are t-neutral — 12-05)"
+        );
+
+        report.push(format!(
+            "λ={lambda:.4} seeded={seeded:.6e} priced={priced} handed={handed:.3e} \
+             peak={peak:.3e} exit={exit_ratio:.3e} it1={} exit|Δt7|={exit_disp:.4e} \
+             iters={iters} fired={fired_round1} sizes={:?} {seconds:.2}s",
+            it1_disp
+                .map(|d| format!("{d:.4e}"))
+                .unwrap_or_else(|| "n/a".into()),
+            term_sizes(&probe),
+        ));
+        // The probe round is NON-DESTRUCTIVE: the screen's call-1 read is the
+        // HANDED state (above the cutoff for every arm — the firing in the
+        // full walks is at call 3–4), so nothing contracts in round 1. The
+        // guard READS the conditioning trajectory; it does not act on it.
+        assert_eq!(
+            term_sizes(&probe),
+            vec![3, 3],
+            "λ={lambda}: the probe round contracts NOTHING — the guard reads, \
+             it does not act"
+        );
+        arms.push(ProbeArm {
+            lambda,
+            seeded,
+            priced,
+            handed,
+            peak,
+            exit_ratio,
+            exit_disp,
+            it1_disp,
+            iters,
+            fired_round1,
+            seconds,
+        });
+    }
+    println!(
+        "[#4611 seed-probe] one-round probe on the row-7 ladder:\n  {}",
+        report.join("\n  ")
+    );
+
+    // ---- the separation readout, grouped by the 12-05 ladder's measured
+    // outcome classes (control / slow-recover / recovery zone / the two
+    // contraction windows): does EITHER one-round observable — the first
+    // iterate's amplification (it-1 displacement vs the seed) or the round-1
+    // exit conditioning — separate the contracting set from the recovering
+    // set the way the full walks did?
+    let class_of = |lambda: f64| -> &'static str {
+        if lambda == 0.0 {
+            "control"
+        } else if lambda == 1.0 / 64.0 {
+            "slow-recover"
+        } else if lambda >= 1.0 / 8.0 && lambda <= 1.0 / 2.0 {
+            "recovery-zone"
+        } else {
+            "contract"
+        }
+    };
+    let mut by_class: std::collections::BTreeMap<&'static str, Vec<&ProbeArm>> =
+        std::collections::BTreeMap::new();
+    for arm in &arms {
+        by_class.entry(class_of(arm.lambda)).or_default().push(arm);
+    }
+    let mut separation = String::new();
+    for (class, group) in &by_class {
+        let lines: Vec<String> = group
+            .iter()
+            .map(|a| {
+                format!(
+                    "λ={:.4} seeded={:.3e} it1={:.4e} (amp {:.2}x) peak={:.3e} \
+                     exit={:.3e} exit|Δt7|={:.4e} iters={} fired={} {:.2}s",
+                    a.lambda,
+                    a.seeded,
+                    a.it1_disp.unwrap_or(f64::NAN),
+                    a.it1_disp.unwrap_or(f64::NAN) / a.seeded.max(f64::MIN_POSITIVE),
+                    a.peak,
+                    a.exit_ratio,
+                    a.exit_disp,
+                    a.iters,
+                    a.fired_round1,
+                    a.seconds,
+                )
+            })
+            .collect();
+        separation.push_str(&format!("  {class}:\n    {}\n", lines.join("\n    ")));
+    }
+    println!("[#4611 seed-probe] separation readout by outcome class:\n{separation}");
+    let total_seconds: f64 = arms.iter().map(|a| a.seconds).sum();
+    println!(
+        "[#4611 seed-probe] 11 one-round probes cost {total_seconds:.2}s total \
+         (the full-walk ladder costs ~84s; the mechanism test's single full \
+         walk ~21s)"
+    );
+
+    // ---- THE CLASSIFIER, pinned. The 12-05 ladder measured each arm's
+    // outcome over a FULL criterion walk (sizes, firings, final
+    // coordinates); the probe reads ONE round. The pins below assert the
+    // one-round readout separates the classes exactly as the walks did.
+    let contracting: Vec<&ProbeArm> = arms
+        .iter()
+        .filter(|a| class_of(a.lambda) == "contract")
+        .collect();
+    let non_contracting: Vec<&ProbeArm> = arms
+        .iter()
+        .filter(|a| class_of(a.lambda) != "contract")
+        .collect();
+    assert_eq!(contracting.len(), 5, "the ladder's contraction set");
+    assert_eq!(
+        non_contracting.len(),
+        6,
+        "control + slow-recover + 4 recovery arms"
+    );
+    // (1) every CONTRACTING arm's round-1 exit is in the cutoff-adjacent
+    //     band — at or just above the screen's own 1e-9 cutoff (measured
+    //     1.050e-9, 1.633e-9, 1.907e-9, 4.017e-9, 2.161e-8).
+    for a in &contracting {
+        assert!(
+            a.exit_ratio < 1.0e-7,
+            "λ={:.4}: the contracting arm's round-1 exit {:.3e} is in the \
+             cutoff-adjacent band (< 1e-7; the full walk fires at call 3–4)",
+            a.lambda,
+            a.exit_ratio
+        );
+    }
+    // (2) every NON-contracting arm's round-1 exit stays in the healthy
+    //     band (measured 2.711e-4 — the control, the fixture's natural
+    //     conditioning — through 1.436e-3).
+    for a in &non_contracting {
+        assert!(
+            a.exit_ratio > 1.0e-5,
+            "λ={:.4}: the non-contracting arm's round-1 exit {:.3e} stays in \
+             the healthy band (> 1e-5)",
+            a.lambda,
+            a.exit_ratio
+        );
+    }
+    // (3) the GAP: the worst contracting exit is at least 1000x below the
+    //     best non-contracting exit (measured 2.161e-8 / 2.711e-4 = 8.0e-5
+    //     — a 12,500x separation; a guard threshold anywhere in the gap,
+    //     e.g. 1e-6, has ~2 orders of margin on BOTH sides).
+    let worst_contract_exit = contracting
+        .iter()
+        .map(|a| a.exit_ratio)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let best_noncontract_exit = non_contracting
+        .iter()
+        .map(|a| a.exit_ratio)
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        worst_contract_exit / best_noncontract_exit < 1.0e-3,
+        "the separation gap: worst contracting exit {:.3e} vs best \
+         non-contracting exit {:.3e} — ratio {:.3e} (measured 8.0e-5)",
+        worst_contract_exit,
+        best_noncontract_exit,
+        worst_contract_exit / best_noncontract_exit
+    );
+    // (4) the COORDINATE counterpart: the contracting arms are already AT
+    //     their ≈1.0 frozen coordinate within one round (measured
+    //     0.954–1.002 — the 12-06 frozen-coordinate regime, reached by
+    //     round-1's exit), while every non-contracting arm's row 7 is well
+    //     on its way back (measured ≤ 0.079).
+    for a in &contracting {
+        assert!(
+            a.exit_disp > 0.9,
+            "λ={:.4}: the contracting arm's round-1 exit coordinate {:.4} is \
+             already at the ≈1.0 frozen regime",
+            a.lambda,
+            a.exit_disp
+        );
+    }
+    for a in &non_contracting {
+        assert!(
+            a.exit_disp < 0.09,
+            "λ={:.4}: the non-contracting arm's round-1 exit coordinate {:.4} \
+             is on the recovery path (≤ 0.079 measured)",
+            a.lambda,
+            a.exit_disp
+        );
+    }
+    // (5) AMPLIFICATION is NOT a separator — the 12-06 (a) prediction,
+    //     measured both ways: the slow-recover arm amplifies MORE than
+    //     every contracting arm (38.9x vs ≤ 19.4x), and the full dose
+    //     amplifies LESS than every recovery-zone arm (1.10x vs ≥ 1.72x).
+    //     A displacement-magnitude guard, even one reading the POST-step
+    //     iterate, cannot separate these classes.
+    let amp_of = |a: &ProbeArm| -> f64 {
+        a.it1_disp
+            .map(|d| d / a.seeded.max(f64::MIN_POSITIVE))
+            .unwrap_or(f64::NAN)
+    };
+    let slow = arms
+        .iter()
+        .find(|a| a.lambda == 1.0 / 64.0)
+        .expect("the λ=1/64 probe arm");
+    let slow_amp = amp_of(slow);
+    let max_contract_amp = contracting
+        .iter()
+        .map(|a| amp_of(a))
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        slow_amp > max_contract_amp,
+        "the slow-recover arm's first-iterate amplification {slow_amp:.2}x \
+         EXCEEDS every contracting arm's (max {max_contract_amp:.2}x) — \
+         amplification cannot be the guard's scalar"
+    );
+    let full_dose = arms
+        .iter()
+        .find(|a| a.lambda == 1.0)
+        .expect("the λ=1 probe arm");
+    let full_amp = amp_of(full_dose);
+    let min_recovery_amp = arms
+        .iter()
+        .filter(|a| class_of(a.lambda) == "recovery-zone")
+        .map(|a| amp_of(a))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        full_amp < min_recovery_amp,
+        "the full dose's first-iterate amplification {full_amp:.2}x is BELOW \
+         every recovery-zone arm's (min {min_recovery_amp:.2}x) — the scalar \
+         inverts across the classes"
+    );
+    // (6) every seeded arm's round 1 runs the FULL inner budget (60
+    //     iterates; the control's round is the fixed point, 1 iterate) —
+    //     the guard's cost is exactly one budgeted round.
+    for a in &arms {
+        if a.lambda > 0.0 {
+            assert_eq!(
+                a.iters, 60,
+                "λ={:.4}: the seeded arm's round 1 runs the full inner budget",
+                a.lambda
+            );
+        } else {
+            assert_eq!(
+                a.iters, 1,
+                "the control's round is the fixed point (1 iterate)"
+            );
+        }
+    }
+
+    // ---- PREFIX IDENTITY: the probe's round 1 IS the full walk's round 1.
+    // The 12-06 mechanism test pinned the λ=1/16 walk's round-1 trajectory
+    // (handed 2.528e-4, it-1 |Δt7| 4.673e-1 — 8.5x the seed, round-1 exit
+    // 2.161e-8); the probe must reproduce those receipts.
+    let low = arms
+        .iter()
+        .find(|a| a.lambda == 1.0 / 16.0)
+        .expect("the λ=1/16 probe arm");
+    let low_handed = low.handed;
+    assert!(
+        (low_handed - 2.528e-4).abs() < 5.0e-6,
+        "the λ=1/16 probe's handed ratio {low_handed:.6e} matches the 12-06 \
+         mechanism receipt (2.528e-4) — the probe IS the walk's round 1"
+    );
+    let it1 = low.it1_disp.expect("the λ=1/16 probe records an it-1 read");
+    assert!(
+        (it1 - 4.673e-1).abs() < 5.0e-3,
+        "the λ=1/16 probe's it-1 displacement {it1:.6e} matches the 12-06 \
+         receipt (4.673e-1 — 8.5x the seed in one iterate)"
+    );
+    let low_exit = low.exit_ratio;
+    assert!(
+        (low_exit - 2.161e-8).abs() < 5.0e-10,
+        "the λ=1/16 probe's round-1 exit ratio {low_exit:.6e} matches \
+         the 12-06 receipt (2.161e-8) — one round deep before the crossing \
+         round even starts"
+    );
+    assert!(
+        low.priced,
+        "the λ=1/16 probe round returns a policy-legal termination (the \
+         criterion's initial fit prices)"
+    );
+}
