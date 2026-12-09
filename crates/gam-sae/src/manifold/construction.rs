@@ -10,6 +10,45 @@ use crate::identifiability::{
 };
 use gam_linalg::faer_ndarray::FaerEigh;
 
+/// #4611 — the walk-level verdict of
+/// [`SaeManifoldTerm::apply_warm_start_basin_guard`]: the decision a
+/// production drive's warm start now carries after its per-row SSE guard.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WarmStartSeedVerdict {
+    /// The probe round ran and no screen-actionable atom's data-Gram
+    /// conditioning collapsed within it: the criterion proceeds from the
+    /// seeded state exactly as it did before the guard existed (the probe
+    /// ran on a clone; the live term is byte-for-byte untouched).
+    Accepted {
+        /// The worst (largest) per-atom handed→exit drop factor — healthy
+        /// arms HEAL or move mildly (measured ≤ 3.4× on the fixture class;
+        /// the unseeded control is exactly 1.0×).
+        worst_drop: f64,
+        /// The minimum round-1 exit `λ_min/λ_max` over the guarded atoms.
+        min_exit_ratio: f64,
+    },
+    /// The probe round ran and at least one atom's data-Gram conditioning
+    /// collapsed within it by more than the guard's drop factor — the
+    /// data-mass WITHDRAWAL that commits the walk to the #1117 screen's
+    /// contraction basin. The seed is REVERTED (every row, every atom,
+    /// bitwise) and the criterion proceeds from the pre-warm state — the
+    /// same path a warm start that certified zero usable rows has always
+    /// taken.
+    Rejected {
+        /// The worst (largest) per-atom handed→exit drop factor.
+        worst_drop: f64,
+        /// The minimum round-1 exit `λ_min/λ_max` over the guarded atoms.
+        min_exit_ratio: f64,
+    },
+    /// The guard did not run, and the seed stands with today's semantics:
+    /// the evaluation routes to the streaming/matrix-free lane (the guard's
+    /// receipts are direct-route), no atom is in the screen's action class,
+    /// or the probe round itself refused — the criterion's own initial fit
+    /// is the same call on the same pre-state, so its refusal is not silent
+    /// and not the guard's to launder.
+    Unguarded,
+}
+
 /// #2822 — a term's tier-0 fit frame: the shared column mean μ and the per-column scale σ.
 ///
 /// A native fit runs on `(Z − μ)/σ` with decoders `B/σ`, installs this frame on the term it returns,
@@ -5004,6 +5043,313 @@ impl SaeManifoldTerm {
 
         let warm_started = accepted.iter().filter(|&&a| a).count();
         Ok(warm_started)
+    }
+
+    /// #4611 — the walk-level acceptance guard on the amortized latent warm
+    /// start: complete the warm-start contract ("changes basin entry, not
+    /// root") at the level the measured hazard lives.
+    ///
+    /// The per-row acceptance guard inside
+    /// [`Self::warm_start_latents_from_amortized_encoder`] is monotone in the
+    /// row's reconstruction SSE, but the encoder re-seeds coords toward the
+    /// UNPENALIZED per-row reconstruction optimum while the inner solve's
+    /// optimum is the PENALIZED one; on a rank-deficient atom's penalty those
+    /// differ materially, the SSE guard is penalty-blind, and the seeded walk
+    /// then commits to the #1117 data-supported rank screen's contraction —
+    /// the silent width loss that makes criterion values incommensurable
+    /// across ρ states (#4611, #2822). The walk-level guard prices the BASIN
+    /// the seed would enter before the refine loop pays for it:
+    ///
+    /// 1. Clone the freshly seeded term, clear the clone's `collapse_events`
+    ///    (the criterion's own pre-initial-fit state, construction_quasi_
+    ///    laplace.rs), and run EXACTLY ONE budgeted round — the criterion's
+    ///    own initial fit (`run_joint_fit_arrow_schur_for_quasi_laplace`),
+    ///    same function, same parameters, same seeded state, so the probe's
+    ///    round 1 IS the walk's round 1 (the #4620 prefix-identity receipts).
+    ///    The probe runs on a CLONE, so the live term is byte-for-byte
+    ///    untouched whether the seed is accepted or not — the accept path is
+    ///    today's walk bitwise, with no round shift (the in-place probe of
+    ///    #4620 consumed round 1; this shape pays it on the clone instead).
+    /// 2. Read the per-atom data-Gram conditioning `λ_min/λ_max` — the
+    ///    screen's own operand (`accumulate_decoder_gram` → symmetrise →
+    ///    `eigh`), over exactly the atoms the screen can act on (a second
+    ///    jet; `reduce_atoms_to_data_supported_rank` never reduces the
+    ///    others) — TWICE: the HANDED state (the clone pre-round, bitwise
+    ///    the live term the criterion's initial fit is handed — the entry
+    ///    stages are measured gram-neutral, #4619) and the EXIT state after
+    ///    the round (the post-round read equals the iterate stream's EXIT
+    ///    read: the post-loop machinery is measured bitwise gram-neutral on
+    ///    every round, #4619).
+    /// 3. Reject when any atom's conditioning COLLAPSES within the round by
+    ///    more than
+    ///    [`SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR`] — the
+    ///    data-mass WITHDRAWAL, the causal signature of the basin
+    ///    commitment (#4611's mechanism: at frozen coordinates the Gram's
+    ///    motion is the assignment weights' withdrawal of mass from the
+    ///    atom's weak direction). Revert every row's coords to the caller's
+    ///    pre-warm snapshot and refresh the basis — landing byte-for-byte
+    ///    at the pre-warm state, the same revert-and-refresh the zero-seed
+    ///    path already performs. The criterion then runs cold; on the
+    ///    fixture class that path is measured to stay full-width at the
+    ///    envelope value.
+    ///
+    /// Measured on the rank-deficient interval fixture class, two ladders.
+    /// #4620 (eleven arms, the criterion's own walk classes): atom B's
+    /// round-1 exit ratio classifies every arm exactly — contract arms exit
+    /// at `1.05e-9–2.16e-8`, healthy arms at `2.71e-4–1.44e-3`, 12,500×
+    /// apart — and the first-iterate amplification is useless in both
+    /// directions (38.9× recovering, 1.10× contracting). The 12-09
+    /// guard-aggregate ladder then measured the per-atom handed→exit PAIR
+    /// on every arm and FALSIFIED the absolute-band aggregate first tried
+    /// (min over atoms of the exit ratio, cutoff 1e-6): atom A's NATURAL
+    /// conditioning is 9.80e-7 — the unseeded CONTROL misfires below that
+    /// cutoff, and the recovery zone's atom-A exits sit at
+    /// `1.08e-6–4.43e-6`, only 1.1–4.4× above it. The withdrawal is the
+    /// transferable signal: contract arms crash their atoms `33×–65,000×`
+    /// within round 1 (weakest 1.17e4×), healthy arms heal or move mildly
+    /// (worst 3.37×, control exactly 1.0×) — ~3,500× separation, zero
+    /// misclassifications on all twelve arms (the ladder plus the
+    /// production 7/8-row seed). The probe costs one budgeted round (~1/64
+    /// of a full walk on the fixture class).
+    ///
+    /// Guard failure is monotone toward safety: a misfiring rejection costs
+    /// one warm start's acceleration (the cold path is the pre-warm-start
+    /// production behavior and still fits), never a value; a missed
+    /// rejection is exactly today's behavior. The guard never widens a
+    /// refusal: it only ever reverts a heuristic seeding, and the probe's
+    /// own refusals surface through the criterion's initial fit unchanged.
+    pub(crate) fn apply_warm_start_basin_guard(
+        &mut self,
+        target: ArrayView2<'_, f64>,
+        rho: &SaeManifoldRho,
+        pre_warm_coords: &[Array2<f64>],
+        analytic_penalties: Option<&AnalyticPenaltyRegistry>,
+        inner_max_iter: usize,
+        learning_rate: f64,
+        ridge_ext_coord: f64,
+        ridge_beta: f64,
+    ) -> Result<WarmStartSeedVerdict, String> {
+        // The guard's receipts are direct-route: the probe is the dense
+        // criterion's own initial fit, and the dense route is the lane whose
+        // 64-call walk the instruments measured. On the streaming /
+        // matrix-free lane the walk is chunked and the probe would be an
+        // approximation, and a full-batch clone is the storage the streaming
+        // route exists to avoid — so gate on the SAME admission the
+        // criterion's value dispatch uses (construction_quasi_laplace.rs)
+        // and leave streaming-route warm starts with today's semantics.
+        let admission = self.streaming_plan()?.admitted_or_error(
+            self.n_obs(),
+            self.output_dim(),
+            self.k_atoms(),
+        )?;
+        if !admission.direct_logdet_admitted() {
+            log::debug!(
+                "#4611 warm-start basin guard: streaming-route evaluation, seed stands \
+                 unguarded (direct-route receipts only)"
+            );
+            return Ok(WarmStartSeedVerdict::Unguarded);
+        }
+        // The probe: one budgeted round on a clone, pre-state matched to the
+        // criterion's own initial fit (same call, same params, same seeded
+        // state, collapse_events cleared as the criterion clears them).
+        let pre_probe_sizes: Vec<usize> = self.atoms.iter().map(|a| a.basis_size()).collect();
+        let mut probe_term = self.clone();
+        probe_term.collapse_events.clear();
+        // The per-atom conditioning read: the screen's own operand, over the
+        // screen's own action class. Used twice — HANDED (pre-round) and
+        // EXIT (post-round) — so the decision scalar is the round's DROP,
+        // not a fixture-relative absolute band.
+        let read_ratios = |term: &SaeManifoldTerm| -> Result<Vec<Option<f64>>, String> {
+            let mut grams = term.empty_decoder_gram_accumulator();
+            term.accumulate_decoder_gram(&mut grams)?;
+            let ratios = grams
+                .iter()
+                .enumerate()
+                .map(|(atom_idx, gram)| {
+                    let m = term.atoms[atom_idx].basis_size();
+                    if m == 0 || gram.dim() != (m, m) {
+                        return None;
+                    }
+                    // The screen never reduces an atom without an analytic
+                    // second jet to compose the reduced jets from; those
+                    // atoms keep the projector-free full-`B` path and are
+                    // not this hazard class.
+                    if term.atoms[atom_idx].basis_second_jet.is_none() {
+                        return None;
+                    }
+                    let mut data_gram = gram.clone();
+                    for i in 0..m {
+                        for j in 0..i {
+                            let sym = 0.5 * (data_gram[[i, j]] + data_gram[[j, i]]);
+                            data_gram[[i, j]] = sym;
+                            data_gram[[j, i]] = sym;
+                        }
+                    }
+                    let Ok((evals, _evecs)) = data_gram.eigh(Side::Lower) else {
+                        return None;
+                    };
+                    let mut sorted = evals.to_vec();
+                    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let lambda_max = sorted.last().copied().unwrap_or(f64::NAN);
+                    let lambda_min = sorted.first().copied().unwrap_or(f64::NAN);
+                    if !(lambda_max > 0.0) || !lambda_min.is_finite() {
+                        // An all-zero data Gram (no assignment mass) is the
+                        // fatal pre-fit audit's business, not a basis
+                        // reduction's — and not this guard's. Skip it
+                        // exactly as the screen's plan does.
+                        return None;
+                    }
+                    Some(lambda_min / lambda_max)
+                })
+                .collect();
+            Ok(ratios)
+        };
+        // The HANDED read: the state the criterion's initial fit is handed.
+        let handed_ratios = read_ratios(&probe_term)?;
+        let mut rho_probe = rho.clone();
+        let probed = probe_term.run_joint_fit_arrow_schur_for_quasi_laplace(
+            target,
+            &mut rho_probe,
+            analytic_penalties,
+            inner_max_iter,
+            learning_rate,
+            ridge_ext_coord,
+            ridge_beta,
+        );
+        if probed.is_err() {
+            // The criterion's own initial fit is this same call on the same
+            // pre-state: its refusal reaches the caller through the criterion
+            // unchanged, and is never silent. The guard must not launder it.
+            log::debug!(
+                "#4611 warm-start basin guard: the probe round refused, seed stands \
+                 unguarded ({:?})",
+                probed.err()
+            );
+            return Ok(WarmStartSeedVerdict::Unguarded);
+        }
+        let post_probe_sizes: Vec<usize> =
+            probe_term.atoms.iter().map(|a| a.basis_size()).collect();
+        if post_probe_sizes != pre_probe_sizes {
+            // The probe's own screen fired within round 1 — the handed state
+            // was already rank-deficient before any walk dynamics, a hazard
+            // class the round-1 withdrawal was not calibrated on (on the
+            // fixture class the handed state is always above the cutoff).
+            // Do not decide on an unmeasured class.
+            log::debug!(
+                "#4611 warm-start basin guard: the probe round reduced an atom \
+                 (sizes {:?} -> {:?}), the handed state is already rank-deficient; \
+                 seed stands unguarded",
+                pre_probe_sizes,
+                post_probe_sizes
+            );
+            return Ok(WarmStartSeedVerdict::Unguarded);
+        }
+        // The EXIT read: the state the round landed on.
+        let exit_ratios = read_ratios(&probe_term)?;
+        // The WITHDRAWAL: the worst per-atom handed→exit drop over the
+        // screen-actionable atoms, plus the min exit ratio for telemetry.
+        let mut worst_drop: Option<f64> = None;
+        let mut min_exit_ratio: Option<f64> = None;
+        for (handed, exit) in handed_ratios.iter().zip(exit_ratios.iter()) {
+            let (Some(handed), Some(exit)) = (handed, exit) else {
+                continue;
+            };
+            if !(*handed > 0.0) {
+                // A non-positive handed conditioning is a pre-crashed state
+                // — the seed's state landed at or past definiteness already,
+                // which the probe's screen (and the width arm above) owns.
+                continue;
+            }
+            // A non-positive exit against a positive handed read is a
+            // collapse past definiteness — the strongest withdrawal there
+            // is.
+            let drop = if *exit > 0.0 {
+                handed / exit
+            } else {
+                f64::INFINITY
+            };
+            worst_drop = Some(worst_drop.map_or(drop, |current| current.max(drop)));
+            min_exit_ratio = Some(min_exit_ratio.map_or(*exit, |current| current.min(*exit)));
+        }
+        let Some(worst_drop) = worst_drop else {
+            log::debug!(
+                "#4611 warm-start basin guard: no atoms in the screen's action class, \
+                 seed stands unguarded"
+            );
+            return Ok(WarmStartSeedVerdict::Unguarded);
+        };
+        let min_exit_ratio = min_exit_ratio.unwrap_or(f64::NAN);
+        if worst_drop > SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR {
+            // Reject the seed: revert EVERY row's coords to the pre-warm
+            // snapshot (the walk-level analogue of the per-row revert above)
+            // and refresh the basis caches, landing byte-for-byte at the
+            // pre-warm state — the same revert-and-refresh shape the
+            // zero-accepted-rows path performs.
+            for atom_idx in 0..self.k_atoms() {
+                let d = self.atoms[atom_idx].latent_dim();
+                if d == 0 {
+                    continue;
+                }
+                let mut coords = self.assignment.coords[atom_idx].as_matrix();
+                for row in 0..coords.nrows() {
+                    for axis in 0..d {
+                        coords[[row, axis]] = pre_warm_coords[atom_idx][[row, axis]];
+                    }
+                }
+                let flat = Array1::from_iter(coords.iter().copied());
+                self.assignment.coords[atom_idx].set_flat(flat.view());
+            }
+            self.refresh_basis_from_current_coords()?;
+            return Ok(WarmStartSeedVerdict::Rejected {
+                worst_drop,
+                min_exit_ratio,
+            });
+        }
+        Ok(WarmStartSeedVerdict::Accepted {
+            worst_drop,
+            min_exit_ratio,
+        })
+    }
+
+    /// [`Self::warm_start_latents_from_amortized_encoder`] with the #4611
+    /// walk-level basin guard applied: snapshot the pre-warm coords, warm
+    /// start, and — when at least one row was seeded — price the basin the
+    /// seed would enter with one budgeted probe round
+    /// ([`Self::apply_warm_start_basin_guard`]), reverting the whole seed on
+    /// a contraction-committed trajectory. Production drives call this
+    /// instead of the bare warm start; the bare entry stays available for
+    /// the mechanism receipts that must show the un-guarded contraction.
+    pub(crate) fn warm_start_latents_from_amortized_encoder_guarded(
+        &mut self,
+        target: ArrayView2<'_, f64>,
+        rho: &SaeManifoldRho,
+        analytic_penalties: Option<&AnalyticPenaltyRegistry>,
+        inner_max_iter: usize,
+        learning_rate: f64,
+        ridge_ext_coord: f64,
+        ridge_beta: f64,
+    ) -> Result<(usize, WarmStartSeedVerdict), String> {
+        let pre_warm_coords: Vec<Array2<f64>> = self
+            .assignment
+            .coords
+            .iter()
+            .map(|coords| coords.as_matrix())
+            .collect();
+        let seeded = self.warm_start_latents_from_amortized_encoder(target, rho)?;
+        if seeded == 0 {
+            return Ok((0, WarmStartSeedVerdict::Unguarded));
+        }
+        let verdict = self.apply_warm_start_basin_guard(
+            target,
+            rho,
+            &pre_warm_coords,
+            analytic_penalties,
+            inner_max_iter,
+            learning_rate,
+            ridge_ext_coord,
+            ridge_beta,
+        )?;
+        Ok((seeded, verdict))
     }
 
     pub fn loss(

@@ -1144,13 +1144,16 @@ fn assert_global_dispersion_complete_gradient_is_repriced_derivative(
 ///    re-prices the same value — the dense walk is stable from a converged
 ///    state, so the seam's state installation is sufficient, not just the
 ///    handoff's cached evaluation.
-/// 2. **The hazard is the single-trajectory drive.** `fit_at_fixed_rho`'s one
-///    authoritative inner drive CONTRACTS atom B (sizes [3, 2], value
-///    6.588791252543 > the envelope's 5.795637927011): the bundle keeps the
-///    un-contracted seeded member alive and prices it, which a
-///    single-trajectory lane cannot. A cold dense route from that contracted
-///    state then degrades further (12.18035167808) — bypassing the seam is
-///    not merely "a different basin", it is monotonically worse.
+/// 2. **The remedy (was: the hazard).** `fit_at_fixed_rho`'s one
+///    authoritative inner drive USED TO contract atom B (sizes [3, 2],
+///    value 6.588791252543 > the envelope's 5.795637927011, with a cold
+///    dense route from the contracted state degrading further to
+///    12.18035167808 — the 12-06 receipt, #4611 firing in vivo). Since the
+///    12-09 warm-start basin guard (`apply_warm_start_basin_guard`,
+///    construction.rs, wired at `evaluate_authoritative_inner`), the
+///    drive's seed is priced on a CLONE (one budgeted probe round — the
+///    criterion's own initial fit) and rejected before the walk can
+///    commit: the drive stays [3, 3] and re-prices the envelope basin.
 /// 3. **The trigger is the amortized-encoder warm start.** Replicated on the
 ///    term directly: the plain criterion entry from the fixture's converged
 ///    state prices 5.795637927011 ([3, 3], bit-identical to the envelope);
@@ -1241,8 +1244,14 @@ fn dense_vs_envelope_basin_divergence_decomposed_2822() {
         sizes(&o_env)
     );
 
-    // (2) The hazard: the single-trajectory drive contracts, and a cold dense
-    // route from the contracted state degrades further.
+    // (2) The remedy: the guarded single-trajectory drive stays full-width
+    // and re-prices the envelope. (The 12-06 receipt this block used to pin
+    // — the drive contracting atom B to [3, 2] at 6.588791252543, with a
+    // cold dense route from the contracted state degrading further to
+    // 12.18035167808 — was the #4611 hazard firing in vivo; the 12-09
+    // warm-start basin guard rejects the contraction-committed seed before
+    // the walk can commit, and the drive proceeds cold from the pre-warm
+    // state.)
     let mut o_cold = build();
     o_cold
         .fit_at_fixed_rho(flat.view())
@@ -1252,31 +1261,20 @@ fn dense_vs_envelope_basin_divergence_decomposed_2822() {
         .expect("the base arm prices a finite value");
     assert_eq!(
         sizes(&o_cold),
-        vec![3, 2],
-        "the single authoritative drive must contract atom B here — this pin \
-         is the #4611 firing on the two-atom fixture (got sizes {:?}, value \
-         {})",
+        vec![3, 3],
+        "the guarded single authoritative drive stays full-width — the #4611 \
+         firing on the two-atom fixture is remediated by the warm-start basin \
+         guard (got sizes {:?}, value {})",
         sizes(&o_cold),
         v_fit
     );
     assert!(
-        v_fit - v_env.cost > 0.5,
-        "the single-trajectory drive's contracted value {} must sit \
-         materially above the envelope's {} (the bundle is load-bearing)",
+        (v_fit - v_env.cost).abs() <= 1.0e-9 * v_env.cost.abs().max(1.0),
+        "the guarded single-trajectory drive's value {} must re-price the \
+         envelope's {} — the guard rejected the contraction-committed seed and \
+         the walk proceeded cold from the pre-warm state",
         v_fit,
         v_env.cost
-    );
-    let c_cold = o_cold
-        .evaluate_outer_criterion_route(&baseline, true, false)
-        .expect("the cold dense route prices the fitted state");
-    assert!(
-        c_cold.cost - v_fit > 2.0,
-        "the cold dense route from the contracted state priced {} against the \
-         contracted drive's {} — bypassing the seam is monotonically worse, \
-         not merely a different basin (sizes {:?})",
-        c_cold.cost,
-        v_fit,
-        sizes(&o_cold)
     );
 
     // (3) The trigger, on the term directly: the plain criterion entry prices
@@ -1352,15 +1350,15 @@ fn dense_vs_envelope_basin_divergence_decomposed_2822() {
     );
     println!(
         "[#2822 decomposition] envelope {} [3,3]; gradient lane {} (|Δ| \
-         {:.3e}); cold dense from argmin {}; single drive {} [3,2]; cold \
-         dense from contracted {}; plain entry {} [3,3]; warm-started entry \
-         {} [3,2] ({} rows seeded)",
+         {:.3e}); cold dense from argmin {}; guarded single drive {} [3,3] \
+         (the 12-06 hazard receipt it replaces: contracted 6.588791252543 \
+         [3,2], cold dense from contracted 12.18035167808); plain entry {} \
+         [3,3]; warm-started un-guarded entry {} [3,2] ({} rows seeded)",
         v_env.cost,
         v_grad.cost,
         (v_grad.cost - v_env.cost).abs(),
         e_cold.cost,
         v_fit,
-        c_cold.cost,
         g_plain.0,
         g_warm.0,
         warm_rows
@@ -4977,5 +4975,455 @@ fn warm_start_one_round_seed_probe_1117() {
         low.priced,
         "the λ=1/16 probe round returns a policy-legal termination (the \
          criterion's initial fit prices)"
+    );
+}
+
+/// #4611 — the warm-start basin guard's VERDICTS and BITWISE PATHS, at
+/// production shape: the guard method the authoritative drive now calls
+/// (`apply_warm_start_basin_guard`, construction.rs; wired at
+/// `evaluate_authoritative_inner`, outer_objective.rs), measured on the
+/// fixture's own seed classes and ladder.
+///
+/// 1. REJECT — the production warm start (7/8 rows seeded, the trigger
+///    receipt of `dense_vs_envelope_basin_divergence_decomposed_2822` role
+///    3): the probe round (the criterion's own initial fit on a CLONE,
+///    `collapse_events` cleared to match the criterion's pre-state)
+///    measures a round-1 WITHDRAWAL past the guard's drop factor and the
+///    verdict is `Rejected`. The revert is BITWISE (every atom's coords
+///    compare `to_bits`-equal to the pre-warm snapshot) and the criterion
+///    entry from the restored state re-prices the plain-entry envelope
+///    receipt BIT-IDENTICALLY (5.795637927011, [3, 3]) — the zero-seed
+///    path's byte-for-byte contract, now the reject path's.
+/// 2. The guard's OWN observable, measured across the whole ladder (all
+///    eleven arms + the control): the #4620 classifier was calibrated on
+///    ATOM B's exit ratio alone; production reads the per-atom
+///    handed→exit WITHDRAWAL, and the 12-09 first aggregate (min over
+///    atoms of the exit ratio, cutoff 1e-6) was FALSIFIED by this
+///    measurement — atom A's natural conditioning is 9.80e-7, so the
+///    unseeded control misfires below that cutoff. The withdrawal
+///    classifies all twelve arms exactly: every contract arm drops an atom
+///    ≥ 1.17e4×, no healthy arm drops one > 3.4×, the control is exactly
+///    1.0×.
+/// 3. ACCEPT — the recovery zone: the verdict is `Accepted`, and the LIVE
+///    term is untouched — coords bitwise-identical to the pre-guard seeded
+///    state, and the criterion entry from the accepted state prices
+///    BITWISE the same value as the same entry on an identically-seeded
+///    term that never met the guard. The accept path pays only the clone's
+///    probe round: zero walk shift (the in-place #4620 probe consumed
+///    round 1 of the live walk; the production shape cannot).
+///
+/// MEASURED 12-09 — the guard resolves the 12-06 (a) hard core in
+/// production shape: "predicting basin selection from the state is exactly
+/// the hard part" is answered by pricing the basin on a CLONE (one budgeted
+/// round, ~0.2 s on this fixture class) and deciding there, so the live
+/// walk is bitwise yesterday's walk when the seed is healthy and bitwise
+/// the cold walk when it is not.
+#[test]
+fn warm_start_basin_guard_verdicts_1117() {
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let k_atoms = base.k_atoms();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|atom| atom.basis_size()).collect()
+    };
+
+    // ---- (1) REJECT: the production warm start, then the guard. ----
+    let pre_warm: Vec<Array2<f64>> = base
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+    let mut t_reject = base.clone();
+    let seeded_rows = t_reject
+        .warm_start_latents_from_amortized_encoder(target.view(), &rho)
+        .expect("the production warm start runs on the fixture state");
+    assert!(
+        seeded_rows > 0,
+        "the warm start's per-row SSE guard must ACCEPT seeds on this fixture \
+         (the trigger receipt — 7 of 8 rows)"
+    );
+    let verdict = t_reject
+        .apply_warm_start_basin_guard(
+            target.view(),
+            &rho,
+            &pre_warm,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the guard's probe round prices the seeded state");
+    let WarmStartSeedVerdict::Rejected {
+        worst_drop,
+        min_exit_ratio,
+    } = verdict
+    else {
+        panic!(
+            "the production warm start's seed must be REJECTED (it is the \
+             #4611 contraction trigger), got {verdict:?}"
+        );
+    };
+    assert!(
+        worst_drop > SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR,
+        "the production warm start's round-1 withdrawal must exceed the \
+         guard's drop factor (got {worst_drop:.2}x, min exit conditioning \
+         {min_exit_ratio:.3e})"
+    );
+    assert!(
+        min_exit_ratio > 0.0 && min_exit_ratio < 1.0e-6,
+        "the rejected seed's round-1 exit conditioning must sit in the deep \
+         band (0, 1e-6); got {min_exit_ratio:.6e}"
+    );
+    // The revert is bitwise, every atom, every row, every axis.
+    for atom in 0..k_atoms {
+        let now = t_reject.assignment.coords[atom].as_matrix();
+        assert_eq!(
+            now.dim(),
+            pre_warm[atom].dim(),
+            "the revert preserves atom {atom}'s coordinate shape"
+        );
+        for row in 0..now.nrows() {
+            for axis in 0..now.ncols() {
+                assert_eq!(
+                    now[[row, axis]].to_bits(),
+                    pre_warm[atom][[row, axis]].to_bits(),
+                    "the rejected seed's revert must be BITWISE (atom {atom}, \
+                     row {row}, axis {axis})"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        term_sizes(&t_reject),
+        vec![3, 3],
+        "the guard itself never reduces an atom (the probe runs on the clone)"
+    );
+    // The restored entry re-prices the plain entry BITWISE: the guarded
+    // reject path is the cold path, bit-for-bit.
+    let restored = t_reject
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the restored entry prices the fixture state");
+    let (mut t_plain, target_plain, rho_plain) = converged_two_atom_rank_deficient_state();
+    let plain = t_plain
+        .penalized_quasi_laplace_criterion_with_cache(
+            target_plain.view(),
+            &rho_plain,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the plain criterion entry prices the fixture state");
+    assert_eq!(
+        restored.0.to_bits(),
+        plain.0.to_bits(),
+        "the guarded (restored) entry must re-price the plain entry BITWISE \
+         (got {:.12} vs {:.12})",
+        restored.0,
+        plain.0
+    );
+    assert!(
+        (plain.0 - 5.795637927011).abs() <= 1.0e-9 * 5.795637927011,
+        "the plain-entry envelope receipt holds (got {:.12})",
+        plain.0
+    );
+    assert_eq!(
+        term_sizes(&t_reject),
+        vec![3, 3],
+        "the restored walk stays full-width (the envelope basin)"
+    );
+
+    // ---- (2) The guard's OWN aggregate, measured across the ladder: the
+    // #4620 classifier was calibrated on ATOM B's round-1 exit ratio alone
+    // (the stream read `atom_idx == 1`); production reads the MIN over all
+    // screen-actionable atoms, and the first measurement of that aggregate
+    // (12-09) found atom A's exit ratio on the λ=1/8 recovery arm at
+    // 4.43e-6 — two and a half orders below atom B's 9.699e-4 — so the
+    // aggregate's separation must be measured before its threshold is
+    // trusted. One guard call per ladder arm, streams armed, per-atom
+    // handed→exit ratios printed.
+    let reference: Vec<Array2<f64>> = pre_warm.clone();
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+    assert!(
+        encodes.converged[7],
+        "row 7's encoder seed converged (the ladder's own receipt)"
+    );
+    let seed_row7_scaled = |term: &mut SaeManifoldTerm, lambda: f64| {
+        for atom in 0..term.k_atoms() {
+            let d = term.atoms[atom].latent_dim();
+            if d == 0 {
+                continue;
+            }
+            let mut coords = term.assignment.coords[atom].as_matrix();
+            for axis in 0..d {
+                let delta = encodes.coords[atom][[7, axis]] - reference[atom][[7, axis]];
+                coords[[7, axis]] = reference[atom][[7, axis]] + lambda * delta;
+            }
+            let flat = Array1::from_iter(coords.iter().copied());
+            term.assignment.coords[atom].set_flat(flat.view());
+        }
+        term.refresh_basis_from_current_coords()
+            .expect("the basis caches refresh at the scaled coords");
+    };
+    use crate::manifold::tests_screen_probe_1117::{
+        EXIT_ITERATION, arm_with_displacement_reference, take_iterates,
+    };
+    let lambdas = [
+        0.0_f64,
+        1.0 / 64.0,
+        1.0 / 32.0,
+        1.0 / 16.0,
+        1.0 / 8.0,
+        1.0 / 4.0,
+        3.0 / 8.0,
+        1.0 / 2.0,
+        5.0 / 8.0,
+        3.0 / 4.0,
+        1.0,
+    ];
+    let mut verdicts: Vec<(f64, WarmStartSeedVerdict, f64)> = Vec::new();
+    for &lambda in &lambdas {
+        let mut arm_term = base.clone();
+        if lambda > 0.0 {
+            seed_row7_scaled(&mut arm_term, lambda);
+        }
+        arm_with_displacement_reference(reference.clone());
+        let verdict = arm_term
+            .apply_warm_start_basin_guard(
+                target.view(),
+                &rho,
+                &reference,
+                None,
+                60,
+                0.4,
+                1.0e-8,
+                1.0e-8,
+            )
+            .expect("the guard's probe round prices the ladder arm");
+        let iterates = take_iterates();
+        let read = |atom: usize, iteration: usize| -> f64 {
+            iterates
+                .iter()
+                .find(|o| o.round == 1 && o.iteration == iteration && o.atom_idx == atom)
+                .map(|o| o.ratio())
+                .unwrap_or(f64::NAN)
+        };
+        let mut line = String::new();
+        let mut min_exit = f64::INFINITY;
+        for atom in 0..k_atoms {
+            let handed = read(atom, 0);
+            let exit = read(atom, EXIT_ITERATION);
+            min_exit = min_exit.min(exit);
+            line.push_str(&format!(" atom{atom}: {handed:.3e}->{exit:.3e}"));
+        }
+        println!("[guard ladder] λ={lambda:.4} verdict={verdict:?}{line}");
+        verdicts.push((lambda, verdict, min_exit));
+    }
+    let drop_of = |v: &WarmStartSeedVerdict| -> f64 {
+        match v {
+            WarmStartSeedVerdict::Accepted { worst_drop, .. }
+            | WarmStartSeedVerdict::Rejected { worst_drop, .. } => *worst_drop,
+            WarmStartSeedVerdict::Unguarded => f64::NAN,
+        }
+    };
+    // The verdict classes must match the 12-05 full-walk classes exactly:
+    // the two contraction windows (λ ∈ [1/32, 1/16] and λ ≥ 5/8) REJECTED,
+    // the control and the recovery zone ACCEPTED.
+    let class_of = |lambda: f64| -> &str {
+        if lambda == 0.0 {
+            "control"
+        } else if (lambda >= 1.0 / 32.0 && lambda <= 1.0 / 16.0) || lambda >= 5.0 / 8.0 {
+            "contract"
+        } else {
+            "recover"
+        }
+    };
+    let mut contract_weakest_drop = f64::INFINITY;
+    let mut recover_worst_drop = f64::NEG_INFINITY;
+    for (lambda, verdict, _min_exit) in &verdicts {
+        match class_of(*lambda) {
+            "contract" => {
+                assert!(
+                    matches!(verdict, WarmStartSeedVerdict::Rejected { .. }),
+                    "λ={:.4} (the full walk's CONTRACT class) must be REJECTED, got \
+                     {verdict:?}",
+                    lambda
+                );
+                contract_weakest_drop = contract_weakest_drop.min(drop_of(verdict));
+            }
+            "control" | "recover" => {
+                assert!(
+                    matches!(verdict, WarmStartSeedVerdict::Accepted { .. }),
+                    "λ={:.4} (the full walk's {} class) must be ACCEPTED, got \
+                     {verdict:?}",
+                    lambda,
+                    class_of(*lambda)
+                );
+                recover_worst_drop = recover_worst_drop.max(drop_of(verdict));
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert!(
+        contract_weakest_drop > SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR,
+        "the contract window's weakest withdrawal {contract_weakest_drop:.2}x must \
+         exceed the guard's drop factor"
+    );
+    assert!(
+        recover_worst_drop < SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR,
+        "the healthy zone's worst withdrawal {recover_worst_drop:.2}x must sit \
+         below the guard's drop factor — the aggregate's measured margin"
+    );
+    // The CONTROL's falsification receipt: the unseeded arm's min exit
+    // conditioning sits BELOW the 1e-6 absolute-band cutoff the first
+    // aggregate tried — the misfire that moved the guard to the withdrawal
+    // observable — yet the withdrawal classifies it healthy (exactly 1.0x).
+    let (_, control_verdict, control_min_exit) = verdicts
+        .iter()
+        .find(|(lambda, _, _)| *lambda == 0.0)
+        .expect("the control arm exists");
+    let WarmStartSeedVerdict::Accepted { worst_drop, .. } = control_verdict else {
+        unreachable!("the control's Accepted verdict is pinned above");
+    };
+    assert!(
+        *control_min_exit < 1.0e-6 && *control_min_exit > 0.0,
+        "the CONTROL's min exit conditioning must sit below the falsified \
+         absolute-band cutoff 1e-6 (got {control_min_exit:.3e}) — the 12-09 \
+         misfire receipt"
+    );
+    assert!(
+        (worst_drop - 1.0).abs() < 1.0e-12,
+        "the control's round is the fixed point: the withdrawal is exactly \
+         1.0x (got {worst_drop:.6})"
+    );
+    println!(
+        "[guard ladder] aggregate separation: contract weakest withdrawal \
+         {contract_weakest_drop:.2}x vs healthy worst withdrawal \
+         {recover_worst_drop:.2}x (drop factor \
+         {SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR:.0}x); the control's \
+         min exit {control_min_exit:.3e} sits below the falsified 1e-6 band"
+    );
+
+    // ---- (3) The accept path on the healthy zone's worst arm: bitwise
+    // non-mutation and walk identity. ----
+    let (worst_lambda, worst_verdict, worst_recorded_min_exit) = verdicts
+        .iter()
+        .filter(|(lambda, _, _)| matches!(class_of(*lambda), "control" | "recover"))
+        .max_by(|a, b| {
+            drop_of(&a.1)
+                .partial_cmp(&drop_of(&b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .copied()
+        .expect("the healthy arms exist");
+    let mut t_accept = base.clone();
+    seed_row7_scaled(&mut t_accept, worst_lambda);
+    // The seeded state, snapshotted before the guard: the accept path must
+    // leave it bitwise untouched.
+    let seeded_snapshot: Vec<Array2<f64>> = t_accept
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+    let verdict = t_accept
+        .apply_warm_start_basin_guard(
+            target.view(),
+            &rho,
+            &reference,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the guard's probe round prices the recovery arm");
+    let WarmStartSeedVerdict::Accepted {
+        worst_drop: rerun_drop,
+        min_exit_ratio: rerun_min_exit,
+    } = verdict
+    else {
+        panic!(
+            "the healthy zone's worst arm (λ={worst_lambda:.4}) must be \
+             ACCEPTED, got {verdict:?}"
+        );
+    };
+    assert_eq!(
+        rerun_drop.to_bits(),
+        drop_of(&worst_verdict).to_bits(),
+        "the re-run guard on the healthy zone's worst arm re-prices the \
+         ladder's withdrawal bitwise"
+    );
+    assert_eq!(
+        rerun_min_exit.to_bits(),
+        worst_recorded_min_exit.to_bits(),
+        "the re-run guard's min exit re-prices the ladder's min exit bitwise"
+    );
+    for atom in 0..k_atoms {
+        let now = t_accept.assignment.coords[atom].as_matrix();
+        for row in 0..now.nrows() {
+            for axis in 0..now.ncols() {
+                assert_eq!(
+                    now[[row, axis]].to_bits(),
+                    seeded_snapshot[atom][[row, axis]].to_bits(),
+                    "the ACCEPT path must not touch the live term (atom {atom}, \
+                     row {row}, axis {axis})"
+                );
+            }
+        }
+    }
+    // The walk identity: guarded-then-entry == straight entry, bitwise.
+    let guarded_walk = t_accept
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the accepted (seeded) entry prices");
+    let mut t_straight = base.clone();
+    seed_row7_scaled(&mut t_straight, worst_lambda);
+    let straight_walk = t_straight
+        .penalized_quasi_laplace_criterion_with_cache(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the un-guarded seeded entry prices");
+    assert_eq!(
+        guarded_walk.0.to_bits(),
+        straight_walk.0.to_bits(),
+        "the accept path must price BITWISE the un-guarded walk (got {:.12} \
+         vs {:.12}) — the guard ran on a clone and cannot shift the live walk",
+        guarded_walk.0,
+        straight_walk.0
+    );
+    assert_eq!(
+        term_sizes(&t_accept),
+        vec![3, 3],
+        "the recovery arm's walk stays full-width (the ladder receipt)"
     );
 }

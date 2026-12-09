@@ -640,9 +640,11 @@ pub use construction::{SaeCriterionError, VanishedAtoms};
 pub use construction::SaeDecrementAgainstResolution;
 // #2515 — the bundle-routed outer gradient's evidence geometry, named by variant.
 // #2267 — the dense evaluation's spectral block, which its derivative reads.
+// #4611 — the warm-start basin guard's verdict, consumed by the outer
+// objective's authoritative drive.
 pub(crate) use construction::{
     BundleEvidenceGeometry, DenseExactAGeometry, EvidenceOperator,
-    FittedResponseDivergenceEstimator,
+    FittedResponseDivergenceEstimator, WarmStartSeedVerdict,
 };
 // #2234 — the arrow orbit lane's elimination, which its streaming evaluation hands the gradient,
 // and the typed reason a `SaeCriterionError::OrbitCriterionUnavailableOnArrowRoute` carries.
