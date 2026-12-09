@@ -6246,6 +6246,13 @@ impl SaeManifoldTerm {
         if p == 0 || self.beta_dim() == 0 {
             return Ok(());
         }
+        // #4611 — the observe-only screen probe (tests_screen_probe_1117):
+        // every call on the arming test's thread is counted here so the
+        // interior reads (the initial entry's preparation plus each refine
+        // re-entry) can be attributed to a specific point of the criterion
+        // evaluation. cfg(test): no cost or code on the release path.
+        #[cfg(test)]
+        crate::manifold::tests_screen_probe_1117::begin_call();
         let mut grams = self.empty_decoder_gram_accumulator();
         self.accumulate_decoder_gram(&mut grams)?;
         // Phase 1 (parallel, READ-ONLY): each atom's rank-revealing eigendecomp
@@ -6295,6 +6302,22 @@ impl SaeManifoldTerm {
                             })
                             .collect();
                         let r = kept.len();
+                        // #4611 — the observe-only screen probe
+                        // (tests_screen_probe_1117): record this atom's
+                        // pre-reduction spectrum and the screen's decision.
+                        // `fires` MUST mirror the two guards below — the
+                        // `r == m || r == 0` degenerate bail and the
+                        // second-jet requirement — update it if those guards
+                        // change. cfg(test): observe-only, no mutation.
+                        #[cfg(test)]
+                        {
+                            let fires =
+                                r != m && r != 0 && atoms[atom_idx].basis_second_jet.is_some();
+                            let spectrum: Vec<f64> = evals.iter().copied().collect();
+                            crate::manifold::tests_screen_probe_1117::record_atom(
+                                atom_idx, m, &spectrum, r, fires,
+                            );
+                        }
                         // Full rank (`r == m`) → the well-conditioned path; leave it
                         // byte-for-byte unchanged. `r == 0` is a degenerate all-null Gram
                         // that the fatal pre-fit audit already rejects; do not reduce to a
@@ -6337,6 +6360,20 @@ impl SaeManifoldTerm {
         // Phase 2 (serial): apply the reparametrization to each atom in atom order.
         // Each mutation touches ONLY its own atom, but keep it serial so a failure
         // surfaces the deterministic (lowest-index) error.
+        // #4611 — the screen-suppression arm (tests_screen_probe_1117, 12-07):
+        // when armed on this thread, the plans are computed (and the
+        // observe-only probe above has recorded their spectra and the guards'
+        // firing decisions) but NONE is applied — every atom keeps its
+        // full-width basis, so the attribution test can contrast the
+        // unscreened walk's own convergence with the screened one's. The
+        // switch is cfg(test)-gated, thread-local, and RAII-cleared by its
+        // arming guard; release code never sees this path.
+        #[cfg(test)]
+        {
+            if crate::manifold::tests_screen_probe_1117::screen_suppression_armed() {
+                return Ok(());
+            }
+        }
         for (atom_idx, plan) in plans.into_iter().enumerate() {
             let Some(q) = plan else { continue };
             self.atoms[atom_idx]
@@ -6781,6 +6818,12 @@ impl SaeManifoldTerm {
         allow_heuristic_termination: bool,
     ) -> Result<JointFitOutcome, String> {
         let joint_fit_entered = std::time::Instant::now();
+        // #4611 — the iterate-level probe (tests_screen_probe_1117): one round
+        // per joint-fit entry (this entry plus every refine re-entry), so the
+        // per-iterate observations below can be attributed to a specific
+        // round. cfg(test): the counter only moves on the arming thread.
+        #[cfg(test)]
+        crate::manifold::tests_screen_probe_1117::begin_joint_fit_round();
         let mut setup_marks: Vec<(&'static str, f64)> = Vec::new();
         *rho = rho.clone().for_assignment(&self.assignment);
         self.assignment.validate_rho_domain(rho)?;
@@ -7189,6 +7232,41 @@ impl SaeManifoldTerm {
         let mut previous_iteration_end: Option<std::time::Instant> = None;
         for outer_iteration in 0..max_iter {
             let iteration_started = std::time::Instant::now();
+            // #4611 — the iterate-level probe (tests_screen_probe_1117): read
+            // the per-atom data Gram (the screen's own operand) at THIS
+            // iterate — the state the previous iteration's accepted step (or
+            // the entry sweep, for iteration 0) left, before the temperature
+            // schedule steps and before this iteration's assembly prices it.
+            // The armed gate is checked first so non-arming tests pay one
+            // thread-local read per iterate. cfg(test), observe-only: the
+            // accumulator and its eigendecomposition read `&self`.
+            #[cfg(test)]
+            if crate::manifold::tests_screen_probe_1117::iterate_recorder_armed() {
+                let mut grams = self.empty_decoder_gram_accumulator();
+                if self.accumulate_decoder_gram(&mut grams).is_ok() {
+                    crate::manifold::tests_screen_probe_1117::record_iterate_grams(
+                        outer_iteration,
+                        &grams,
+                    );
+                }
+                // #4611 — the displacement stream (12-05): the same iterate's
+                // latent-COORDINATE read, per row, against the reference the
+                // arming test registered — the heal-phase attribution
+                // instrument. Gated on its own flag so `arm()`-only windows
+                // pay nothing. cfg(test), observe-only: `as_matrix` copies.
+                if crate::manifold::tests_screen_probe_1117::displacement_recorder_armed() {
+                    let coords: Vec<Array2<f64>> = self
+                        .assignment
+                        .coords
+                        .iter()
+                        .map(|coords| coords.as_matrix())
+                        .collect();
+                    crate::manifold::tests_screen_probe_1117::record_iterate_displacements(
+                        outer_iteration,
+                        &coords,
+                    );
+                }
+            }
             let previous_tail_seconds = previous_iteration_end
                 .map_or(0.0, |end| end.elapsed().as_secs_f64());
             let temperature_before = self.assignment.mode.temperature();
@@ -8211,6 +8289,33 @@ impl SaeManifoldTerm {
                 iteration_started.elapsed().as_secs_f64(),
             );
             self.reclaim_arrow_assembly_workspace(&mut sys);
+        }
+        // #4611 — the iterate-level probe (tests_screen_probe_1117): the
+        // round's EXIT state — the iterate the walk finished on, read after
+        // the Newton loop and BEFORE the incumbent restore and the #1026
+        // decoder-LSQ polish, so the post-loop machinery's contribution to
+        // the Gram trajectory is separable from the walk's (compare this read
+        // with the NEXT round's screen read of the same joint state).
+        // cfg(test), observe-only.
+        #[cfg(test)]
+        if crate::manifold::tests_screen_probe_1117::iterate_recorder_armed() {
+            let mut grams = self.empty_decoder_gram_accumulator();
+            if self.accumulate_decoder_gram(&mut grams).is_ok() {
+                crate::manifold::tests_screen_probe_1117::record_exit_grams(&grams);
+            }
+            // The displacement stream's EXIT read — same placement, so the
+            // post-loop machinery's coordinate share (the 12-04 scope note:
+            // Gram-neutral could still hide t-moves within Gram level sets)
+            // is measured, not inferred. cfg(test), observe-only.
+            if crate::manifold::tests_screen_probe_1117::displacement_recorder_armed() {
+                let coords: Vec<Array2<f64>> = self
+                    .assignment
+                    .coords
+                    .iter()
+                    .map(|coords| coords.as_matrix())
+                    .collect();
+                crate::manifold::tests_screen_probe_1117::record_exit_displacements(&coords);
+            }
         }
         // #1117 — the rank-`r_k` oracle is already pinned: each rank-deficient
         // atom was reparametrized onto its data-supported subspace at fit entry
