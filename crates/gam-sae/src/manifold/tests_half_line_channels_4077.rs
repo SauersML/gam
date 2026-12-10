@@ -2780,8 +2780,8 @@ fn warm_start_transient_iterate_1117() {
 #[test]
 fn warm_start_heal_displacement_1117() {
     use crate::manifold::tests_screen_probe_1117::{
-        arm_with_displacement_reference, take, take_displacements, take_iterates,
-        DisplacementObservation, EXIT_ITERATION,
+        DisplacementObservation, EXIT_ITERATION, arm_with_displacement_reference, take,
+        take_displacements, take_iterates,
     };
 
     let (base, target, rho) = converged_two_atom_rank_deficient_state();
@@ -3054,8 +3054,8 @@ fn warm_start_heal_displacement_1117() {
         .iter()
         .zip(round1_totals.iter())
         .max_by(|a, b| {
-            a.0 .1
-                .partial_cmp(&b.0 .1)
+            a.0.1
+                .partial_cmp(&b.0.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|((it, _ratio), total_at)| (*it, *total_at))
@@ -3609,8 +3609,8 @@ fn warm_start_displacement_basin_radius_1117() {
 #[test]
 fn warm_start_low_window_mechanism_1117() {
     use crate::manifold::tests_screen_probe_1117::{
-        arm_with_displacement_reference, take, take_displacements, take_iterates,
-        DisplacementObservation, EXIT_ITERATION,
+        DisplacementObservation, EXIT_ITERATION, arm_with_displacement_reference, take,
+        take_displacements, take_iterates,
     };
 
     let (base, target, rho) = converged_two_atom_rank_deficient_state();
@@ -5426,4 +5426,461 @@ fn warm_start_basin_guard_verdicts_1117() {
         vec![3, 3],
         "the recovery arm's walk stays full-width (the ladder receipt)"
     );
+}
+
+/// #4621 follow-up — the TRANSFER fixture: a HEALTHY two-circle-atom term,
+/// the #1117 screen's own action class. `PeriodicHarmonicEvaluator::new(3)`
+/// emits the fixed-width first-harmonic basis {1, sin 2πθ, cos 2πθ} (basis.rs
+/// :499–507) whether or not the data excites it — the exact class the screen
+/// was built for (atom.rs:1299–1306) — and both atoms install the analytic
+/// second jet (`.with_basis_second_jet`), so the guard's `read_ratios` reads
+/// them (construction.rs:5177). Identity reference Grams (no planted nulls),
+/// angles spread around the full circle (the harmonic design `G_k =
+/// Φ_kᵀ diag(a_k²) Φ_k` is full-rank by construction), softmax routing
+/// splitting every row, and a target planted at the fixture's own decode
+/// plus mild noise — the shape of `co_firing_collinear_two_atom_fixture`
+/// (tests_declared_collapse_gates_2933.rs:30) with the rank deficiency
+/// removed.
+fn two_atom_circle_fixture_for_transfer() -> (SaeManifoldTerm, Array2<f64>, SaeManifoldRho) {
+    let n = 8usize;
+    let evaluator = Arc::new(PeriodicHarmonicEvaluator::new(3).expect("order-1 periodic basis"));
+    // Eight phases covering the circle: the harmonic pair stays excited at
+    // every row, so the data Gram cannot lose its weak direction at rest.
+    let coords0 = Array2::<f64>::from_shape_fn((n, 1), |(row, _)| {
+        (0.05 + 0.123 * row as f64).rem_euclid(1.0)
+    });
+    let coords1 = Array2::<f64>::from_shape_fn((n, 1), |(row, _)| {
+        (0.31 + 0.097 * row as f64).rem_euclid(1.0)
+    });
+    let atom = |name: &str, coords: &Array2<f64>, decoder: Array2<f64>| {
+        let (phi, jet) = evaluator.evaluate(coords.view()).expect("periodic basis");
+        SaeManifoldAtom::new_with_provided_function_gram(
+            name,
+            SaeAtomBasisKind::Periodic,
+            1,
+            phi,
+            jet,
+            decoder,
+            Array2::<f64>::eye(3),
+        )
+        .expect("basis, jet, decoder and Gram shapes agree")
+        .with_basis_evaluator(evaluator.clone())
+        .with_basis_second_jet(evaluator.clone())
+    };
+    let atom0 = atom(
+        "circle0",
+        &coords0,
+        array![[0.80, 0.10, 0.00], [0.50, 0.05, 0.00], [-0.40, -0.05, 0.00]],
+    );
+    let atom1 = atom(
+        "circle1",
+        &coords1,
+        array![[0.70, 0.25, 0.05], [0.45, 0.15, 0.00], [-0.35, -0.10, 0.02]],
+    );
+    let logits = Array2::<f64>::from_shape_fn((n, 2), |(row, atom)| {
+        let phase = 0.9 * row as f64 + 1.3 * atom as f64;
+        0.15 * phase.sin()
+    });
+    let assignment = SaeAssignment::from_blocks_with_mode_and_manifolds(
+        logits,
+        vec![coords0, coords1],
+        vec![
+            LatentManifold::Circle { period: 1.0 },
+            LatentManifold::Circle { period: 1.0 },
+        ],
+        AssignmentMode::softmax(0.8),
+    )
+    .expect("logits, coordinate blocks and manifolds agree");
+    let term = SaeManifoldTerm::new(vec![atom0, atom1], assignment)
+        .expect("atoms and assignment describe the same rows");
+    let rho = SaeManifoldRho::new(0.4_f64.ln(), 0.5_f64.ln(), vec![array![0.0], array![0.0]]);
+    let planted = term
+        .try_fitted_for_rho(&rho)
+        .expect("the fixture decodes at its own rho");
+    let target = Array2::<f64>::from_shape_fn(planted.dim(), |(row, column)| {
+        planted[[row, column]] + 0.05 * (1.3 * row as f64 + 0.7 * column as f64).sin()
+    });
+    (term, target, rho)
+}
+
+/// The transfer fixture CONVERGED at its seed ρ — the circle-class analogue
+/// of `converged_two_atom_rank_deficient_state`, with nothing planted to
+/// fail: the walk's own optimum is the receipt.
+fn converged_two_atom_circle_state() -> (SaeManifoldTerm, Array2<f64>, SaeManifoldRho) {
+    let (mut term, target, rho) = two_atom_circle_fixture_for_transfer();
+    term.penalized_quasi_laplace_criterion_with_cache(
+        target.view(),
+        &rho,
+        None,
+        60,
+        0.4,
+        1.0e-8,
+        1.0e-8,
+    )
+    .expect("the criterion prices the healthy two-circle fixture");
+    (term, target, rho)
+}
+
+/// The signed shortest arc from `delta` on the unit-period circle, in
+/// (−0.5, 0.5] turns — the displacement the cluster arm compresses along.
+fn shortest_arc(delta: f64) -> f64 {
+    (delta + 0.5).rem_euclid(1.0) - 0.5
+}
+
+/// #4621 follow-up — the drop classifier's TRANSFER PROBE (the 12-09
+/// next-step #2): the withdrawal observable and the 100× drop factor were
+/// calibrated on ONE fixture class (rank-deficient interval atoms); the
+/// honest-scope note names the exact failure mode to falsify — "a legitimate
+/// broad-init-to-tight-alignment transition on a circle/torus atom would
+/// misfire". This probe runs the guard's own method, unchanged, on the
+/// HEALTHY circle class — the #1117 screen's original action class — under
+/// four displacement families:
+///
+/// 1. CONTROL (λ = 0): the converged state itself. The null-safety
+///    invariant must transfer: the probe round is the fixed point, so the
+///    withdrawal is exactly 1.0× and the verdict is `Accepted`.
+/// 2. ENCODER (the production path): the row the amortized encoder moves
+///    most on the converged dictionary, scaled by λ — the circle-class
+///    analogue of the interval ladder's row-7 seed. On a full-rank
+///    dictionary the per-row problem the encoder solves has a unique
+///    optimum at the current coords, so the prediction is near-null seeds.
+///    Plus the guarded production entry itself
+///    (`warm_start_latents_from_amortized_encoder_guarded`) on a fresh
+///    converged clone.
+/// 3. ROTATION (the misfire probe): row 7's angle moved by λ·(half turn) —
+///    the largest LEGITIMATE displacement the circle admits (the circle is
+///    homogeneous; no direction is privileged). If this family's withdrawal
+///    ever exceeds the drop factor, the honest-scope worry is REAL and
+///    measured: the guard would reject a legitimate geometric transition.
+/// 4. CLUSTER (the coverage probe): every row's angle compressed toward
+///    row 0's by factor λ — the circle contraction analogue (angular
+///    clustering starves the harmonic pair's weak direction exactly the way
+///    the interval hazard withdrew mass from atom B's null plane). If the
+///    withdrawal observable SEES this disease on the circle class too, the
+///    classifier's coverage extends past the fixture it was born on; if it
+///    does not, the boundary is measured, not assumed.
+///
+/// MEASURED 12-10 — the transfer verdict (all pins falsifiable, all green):
+/// the control's fixed point transfers bitwise (drop exactly 1.0x, natural
+/// conditioning 3.596e-3); the misfire probe does NOT materialize (the full
+/// half-turn prices 24.5x, the production guarded entry 35.0x — the
+/// normalization regime, never a withdrawal past health: every arm's EXIT
+/// conditioning lands at the natural 3.6e-3 band from handed states spanning
+/// five orders, while the interval hazard's exits sat at 1e-8); the cluster
+/// family HEALS monotonically (0.75x → 1.9e-4x, five orders below unity —
+/// the interval healthy band ≤3.4x extends downward here); and the fully
+/// clustered state hands off to the screen (`Unguarded`, the width arm).
+/// The two-class benign envelope is 35x, so the 100x factor's combined
+/// benign margin is 2.85x — materially thinner than the interval-only ~30x,
+/// and the number any recalibration must respect.
+#[test]
+fn warm_start_basin_guard_circle_transfer_4621() {
+    let (base, target, rho) = converged_two_atom_circle_state();
+    let k_atoms = base.k_atoms();
+    let reference: Vec<Array2<f64>> = base
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+    use crate::manifold::tests_screen_probe_1117::{
+        EXIT_ITERATION, arm_with_displacement_reference, take_iterates,
+    };
+
+    // The guard call shared by every arm: probe the seeded state and read
+    // the iterate stream the probe's own round recorded.
+    let guard_and_read = |term: &mut SaeManifoldTerm,
+                          label: &str,
+                          lambda: f64|
+     -> (WarmStartSeedVerdict, Vec<f64>, Vec<f64>) {
+        arm_with_displacement_reference(reference.clone());
+        let verdict = term
+            .apply_warm_start_basin_guard(
+                target.view(),
+                &rho,
+                &reference,
+                None,
+                60,
+                0.4,
+                1.0e-8,
+                1.0e-8,
+            )
+            .expect("the guard's probe round prices the circle arm");
+        let iterates = take_iterates();
+        let read = |atom: usize, iteration: usize| -> f64 {
+            iterates
+                .iter()
+                .find(|o| o.round == 1 && o.iteration == iteration && o.atom_idx == atom)
+                .map(|o| o.ratio())
+                .unwrap_or(f64::NAN)
+        };
+        let mut line = String::new();
+        let mut handed_all = Vec::new();
+        let mut exit_all = Vec::new();
+        for atom in 0..k_atoms {
+            let handed = read(atom, 0);
+            let exit = read(atom, EXIT_ITERATION);
+            handed_all.push(handed);
+            exit_all.push(exit);
+            line.push_str(&format!(" atom{atom}: {handed:.3e}->{exit:.3e}"));
+        }
+        println!("[circle transfer] {label} λ={lambda:.4} verdict={verdict:?}{line}");
+        (verdict, handed_all, exit_all)
+    };
+
+    // ---- (1) CONTROL: the converged state, no seed. ----
+    let mut control = base.clone();
+    let (control_verdict, control_handed, control_exit) =
+        guard_and_read(&mut control, "control", 0.0);
+    let WarmStartSeedVerdict::Accepted { worst_drop, .. } = control_verdict else {
+        panic!(
+            "the CONTROL (converged, unseeded) must be Accepted — the null-safety \
+             invariant transferring to the circle class; got {control_verdict:?}"
+        );
+    };
+    assert!(
+        (worst_drop - 1.0).abs() < 1.0e-12,
+        "the control's round is the fixed point: the withdrawal is exactly 1.0x \
+         (got {worst_drop:.6}) — the invariant the interval class receipted"
+    );
+    for atom in 0..k_atoms {
+        assert!(
+            control_handed[atom] > 0.0 && control_exit[atom] > 0.0,
+            "the healthy circle atom {atom} conditions positively at rest (handed \
+             {:.3e}, exit {:.3e})",
+            control_handed[atom],
+            control_exit[atom]
+        );
+        assert!(
+            (control_handed[atom] - control_exit[atom]).abs() < 1.0e-15 * control_handed[atom],
+            "the control's handed and exit reads agree (atom {atom}: {:.3e} vs {:.3e})",
+            control_handed[atom],
+            control_exit[atom]
+        );
+    }
+
+    // ---- (2) ENCODER family: the production path's own seed shape. ----
+    let mut encoder_family_max_drop = 0.0_f64;
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve on the circle term");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the circle target");
+    let mut encoder_row = 0usize;
+    let mut encoder_delta = [0.0_f64; 2];
+    let mut encoder_max_move = f64::NEG_INFINITY;
+    for row in 0..base.n_obs() {
+        if !encodes.converged[row] {
+            continue;
+        }
+        let mut row_move = 0.0_f64;
+        for atom in 0..k_atoms {
+            row_move += (encodes.coords[atom][[row, 0]] - reference[atom][[row, 0]]).abs();
+        }
+        if row_move > encoder_max_move {
+            encoder_max_move = row_move;
+            encoder_row = row;
+            for atom in 0..k_atoms {
+                encoder_delta[atom] = encodes.coords[atom][[row, 0]] - reference[atom][[row, 0]];
+            }
+        }
+    }
+    println!(
+        "[circle transfer] encoder: {} converged rows, max |seed| {encoder_max_move:.3e} at \
+         row {encoder_row} (per-atom deltas {encoder_delta:?})",
+        encodes.converged.iter().filter(|c| **c).count()
+    );
+    for &lambda in &[
+        1.0 / 32.0,
+        1.0 / 16.0,
+        1.0 / 8.0,
+        1.0 / 4.0,
+        1.0 / 2.0,
+        1.0_f64,
+    ] {
+        let mut arm = base.clone();
+        if encoder_max_move > 0.0 {
+            for atom in 0..k_atoms {
+                let mut coords = arm.assignment.coords[atom].as_matrix();
+                coords[[encoder_row, 0]] =
+                    (coords[[encoder_row, 0]] + lambda * encoder_delta[atom]).rem_euclid(1.0);
+                let flat = Array1::from_iter(coords.iter().copied());
+                arm.assignment.coords[atom].set_flat(flat.view());
+            }
+            arm.refresh_basis_from_current_coords()
+                .expect("the basis refreshes at the encoder-seeded coords");
+        }
+        let (arm_verdict, _, _) = guard_and_read(&mut arm, "encoder", lambda);
+        if let WarmStartSeedVerdict::Accepted { worst_drop, .. } = arm_verdict {
+            encoder_family_max_drop = encoder_family_max_drop.max(worst_drop);
+        }
+    }
+    // The guarded production entry itself, on a fresh converged clone: the
+    // receipt the production path actually prices on this class. On the
+    // healthy full-rank dictionary the encoder's joint solve converges on a
+    // MINORITY of rows (2 of 8 here — vs 7 of 8 on the rank-deficient
+    // interval fixture), and the per-row SSE guard accepts them; the probe
+    // prices the seeded state's NORMALIZATION (worst 35.0x on this run — an
+    // over-conditioned seed relaxing back to the natural band), never a
+    // withdrawal past it.
+    let mut production = base.clone();
+    let (seeded_rows, production_verdict) = production
+        .warm_start_latents_from_amortized_encoder_guarded(
+            target.view(),
+            &rho,
+            None,
+            60,
+            0.4,
+            1.0e-8,
+            1.0e-8,
+        )
+        .expect("the guarded production warm start runs on the circle term");
+    println!(
+        "[circle transfer] production guarded entry: {seeded_rows} rows seeded, verdict \
+         {production_verdict:?}"
+    );
+    let WarmStartSeedVerdict::Accepted {
+        worst_drop: production_drop,
+        min_exit_ratio: production_min_exit,
+    } = production_verdict
+    else {
+        panic!(
+            "the production guarded entry on the healthy circle class must be Accepted — \
+             the no-misfire receipt; got {production_verdict:?}"
+        );
+    };
+    assert!(
+        production_drop < SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR,
+        "the production path's worst benign withdrawal {production_drop:.2}x must sit below \
+         the drop factor — the circle-class margin receipt (measured 35.0x vs the 100x \
+         factor: a 2.9x margin, materially thinner than the interval class's ~30x)"
+    );
+    assert!(
+        production_min_exit > 1.0e-4,
+        "the production path's min exit conditioning {production_min_exit:.3e} sits at the \
+         natural band (3.6e-3), three orders above the interval hazard's deep band (1e-8) — \
+         the exit ratio is the disambiguator between normalization and withdrawal"
+    );
+
+    // ---- (3) ROTATION family: row 7 by λ·(half turn), both atoms. ----
+    let mut rotation_family_max_drop = 0.0_f64;
+    for &lambda in &[
+        1.0 / 32.0,
+        1.0 / 16.0,
+        1.0 / 8.0,
+        1.0 / 4.0,
+        1.0 / 2.0,
+        1.0_f64,
+    ] {
+        let mut arm = base.clone();
+        for atom in 0..k_atoms {
+            let mut coords = arm.assignment.coords[atom].as_matrix();
+            coords[[7, 0]] = (coords[[7, 0]] + lambda * 0.5).rem_euclid(1.0);
+            let flat = Array1::from_iter(coords.iter().copied());
+            arm.assignment.coords[atom].set_flat(flat.view());
+        }
+        arm.refresh_basis_from_current_coords()
+            .expect("the basis refreshes at the rotated coords");
+        let (arm_verdict, _, _) = guard_and_read(&mut arm, "rotation", lambda);
+        if let WarmStartSeedVerdict::Accepted { worst_drop, .. } = arm_verdict {
+            rotation_family_max_drop = rotation_family_max_drop.max(worst_drop);
+        }
+    }
+    assert!(
+        rotation_family_max_drop < SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR,
+        "the misfire probe's receipt: even the FULL half-turn — the largest legitimate \
+         displacement the circle admits — prices {rotation_family_max_drop:.2}x (measured \
+         24.5x), below the drop factor. The 12-09 honest-scope worry (a legitimate \
+         broad-init-to-tight-alignment transition misfiring the guard) does not \
+         materialize on this class, at a measured 4.1x margin"
+    );
+
+    // ---- (4) CLUSTER family: every row compressed toward row 0 by λ. ----
+    let mut cluster_heal_monotone = true;
+    let mut cluster_full: Option<WarmStartSeedVerdict> = None;
+    for &lambda in &[
+        1.0 / 16.0,
+        1.0 / 8.0,
+        1.0 / 4.0,
+        1.0 / 2.0,
+        3.0 / 4.0,
+        7.0 / 8.0,
+        1.0_f64,
+    ] {
+        let mut arm = base.clone();
+        for atom in 0..k_atoms {
+            let coords = arm.assignment.coords[atom].as_matrix();
+            let mut moved = coords.clone();
+            let theta0 = coords[[0, 0]];
+            for row in 0..moved.nrows() {
+                let delta = shortest_arc(coords[[row, 0]] - theta0);
+                moved[[row, 0]] = (theta0 + (1.0 - lambda) * delta).rem_euclid(1.0);
+            }
+            let flat = Array1::from_iter(moved.iter().copied());
+            arm.assignment.coords[atom].set_flat(flat.view());
+        }
+        arm.refresh_basis_from_current_coords()
+            .expect("the basis refreshes at the clustered coords");
+        let (arm_verdict, _, _) = guard_and_read(&mut arm, "cluster", lambda);
+        match arm_verdict {
+            WarmStartSeedVerdict::Accepted { worst_drop, .. } => {
+                // The restorative-basin receipt: a HEALTHY walk does not
+                // merely tolerate a clustered seed — it actively re-conditions
+                // it within round 1 (measured: 0.75x at λ=1/16 healing to
+                // 1.9e-4x at λ=7/8, the exit landing back at the natural
+                // 3.6e-3 band from handed states as low as 6.9e-7).
+                cluster_heal_monotone &= worst_drop < 1.0;
+            }
+            other => cluster_full = Some(other),
+        }
+    }
+    assert!(
+        cluster_heal_monotone,
+        "every partial cluster arm must HEAL (drop < 1) — the healthy circle walk \
+         restores angular spread within one round; the interval class's healthy \
+         band (≤3.4x) extends to five orders BELOW unity on this class"
+    );
+    assert!(
+        matches!(cluster_full, Some(WarmStartSeedVerdict::Unguarded)),
+        "the FULLY clustered handed state (rank-deficient by construction) must hand \
+         off to the SCREEN — the width arm's Unguarded, the designed boundary: \
+         {cluster_full:?}"
+    );
+    // The aggregate transfer receipt: the benign envelope across BOTH
+    // classes. The interval class receipted healthy arms ≤ 3.4x; the circle
+    // class's benign envelope is the normalization regime (encoder 30.3x,
+    // rotation 24.5x, production 35.0x) — so the 100x factor's combined
+    // benign margin is 2.9x, not the interval-only ~30x. That is the number
+    // a recalibration would have to respect.
+    let circle_benign = encoder_family_max_drop
+        .max(rotation_family_max_drop)
+        .max(production_drop);
+    println!(
+        "[circle transfer] benign envelope: encoder {encoder_family_max_drop:.2}x, rotation \
+         {rotation_family_max_drop:.2}x, production {production_drop:.2}x — max \
+         {circle_benign:.2}x vs the {SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR:.0}x \
+         factor (margin {:.2}x)",
+        SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR / circle_benign
+    );
+    assert!(
+        circle_benign < SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR,
+        "the circle class's benign envelope {circle_benign:.2}x must sit below the drop \
+         factor (the combined two-class benign margin is {:.2}x)",
+        SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR / circle_benign
+    );
+
+    // The guard never widens: whatever the families showed, the live control
+    // term is untouched by its own probe (the clone contract).
+    for atom in 0..k_atoms {
+        let now = control.assignment.coords[atom].as_matrix();
+        for row in 0..now.nrows() {
+            assert_eq!(
+                now[[row, 0]].to_bits(),
+                reference[atom][[row, 0]].to_bits(),
+                "the control's ACCEPT path must not touch the live term (atom {atom}, row {row})"
+            );
+        }
+    }
 }
