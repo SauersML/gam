@@ -3,12 +3,12 @@
   "publish_job_status": "success",
   "publish_job_status_note": "status of the job that PUBLISHED these results, not the conclusion of run_id -- this job is part of that run, so the run has not concluded here",
   "publish_job_failed_steps": "",
-  "run_id": "48628079545",
-  "run_number": "2571",
+  "run_id": "48871001516",
+  "run_number": "2572",
   "run_attempt": "1",
   "event": "schedule",
   "ref": "refs/heads/main",
-  "sha": "8371d759cf10c28e9c248a2feeea313cb6ed7d5b",
-  "completed_utc": "2026-12-10T21:45:44Z",
-  "run_url": "https://github.com/SauersML/gam/actions/runs/48628079545"
+  "sha": "f0874446c799dbc18da1834691472afd79e702b4",
+  "completed_utc": "2026-12-11T22:41:39Z",
+  "run_url": "https://github.com/SauersML/gam/actions/runs/48871001516"
 }
