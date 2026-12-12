@@ -3,12 +3,12 @@
   "publish_job_status": "failure",
   "publish_job_status_note": "status of the job that PUBLISHED these results, not the conclusion of run_id -- this job is part of that run, so the run has not concluded here",
   "publish_job_failed_steps": "step 13: Run bench-package Python tests (#1512 orphans) | step 16: Triage full Python suite on the fresh wheel (#1512)",
-  "run_id": "48718215426",
-  "run_number": "480",
+  "run_id": "48933515760",
+  "run_number": "483",
   "run_attempt": "1",
   "event": "schedule",
   "ref": "refs/heads/main",
-  "sha": "0c55e3251e467341c9b2def16600cea8facf32d4",
-  "completed_utc": "2026-12-11T10:02:02Z",
-  "run_url": "https://github.com/SauersML/gam/actions/runs/48718215426"
+  "sha": "422bde6837a47fa959065f30db12845c4dd77ef1",
+  "completed_utc": "2026-12-12T09:06:01Z",
+  "run_url": "https://github.com/SauersML/gam/actions/runs/48933515760"
 }
