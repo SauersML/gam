@@ -2560,10 +2560,58 @@ impl SaeManifoldOuterObjective {
         // certify zero rows, but an actual encoder/atlas error aborts the
         // evaluation rather than silently selecting a different basin-entry path.
         if !probe_handoff_installed && !self.audit_installed_state {
-            let warm_start_outcome = self
+            // #4611 — the warm start now carries its walk-level basin guard:
+            // after the per-row SSE guard accepts a seed, one budgeted probe
+            // round (the criterion's own initial fit, on a CLONE) prices the
+            // basin the seed would enter, and a contraction-committed
+            // trajectory is reverted wholesale before the criterion runs —
+            // the silent #1117 width loss the SSE guard is penalty-blind to.
+            // The guard only ever reverts the seed: a rejection lands the
+            // term byte-for-byte at this block's pre-warm state, the same
+            // place a zero-seed warm start has always left it, and an
+            // acceptance never touched the live term at all.
+            let guarded = self
                 .term
-                .warm_start_latents_from_amortized_encoder(self.target.view(), &rho);
+                .warm_start_latents_from_amortized_encoder_guarded(
+                    self.target.view(),
+                    &rho,
+                    self.registry.as_ref(),
+                    self.inner_max_iter,
+                    self.learning_rate,
+                    self.ridge_ext_coord,
+                    self.ridge_beta,
+                );
+            let seed_verdict = match &guarded {
+                Ok((_seeded, verdict)) => *verdict,
+                Err(_) => WarmStartSeedVerdict::Unguarded,
+            };
+            let warm_start_outcome = guarded.map(|(seeded, _)| seeded);
             self.record_warm_start(warm_start_outcome)?;
+            match seed_verdict {
+                WarmStartSeedVerdict::Accepted {
+                    worst_drop,
+                    min_exit_ratio,
+                } => {
+                    log::debug!(
+                        "#4611 warm-start basin guard accepted the seed (worst round-1 \
+                         withdrawal {worst_drop:.2}x, min exit conditioning \
+                         {min_exit_ratio:.3e})"
+                    );
+                }
+                WarmStartSeedVerdict::Rejected {
+                    worst_drop,
+                    min_exit_ratio,
+                } => {
+                    log::debug!(
+                        "#4611 warm-start basin guard REJECTED the seed (worst round-1 \
+                         withdrawal {worst_drop:.2}x over the \
+                         {SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR:.0}x factor, min \
+                         exit conditioning {min_exit_ratio:.3e}); the walk proceeds from \
+                         the pre-warm state"
+                    );
+                }
+                WarmStartSeedVerdict::Unguarded => {}
+            }
         }
         self.declare_collapse_prevention_gates_on_term();
         let criterion = self

@@ -177,6 +177,32 @@ pub(crate) const SAE_DENSE_BETA_PENALTY_PROBE_MAX_DIM: usize = 4096;
 /// [`SaeManifoldTerm::symmetric_rank`] on the REML positive eigenspace instead.
 pub(crate) const SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF: f64 = 1.0e-9;
 
+/// #4611 — the warm-start basin guard's rejection threshold on the round-1
+/// data-mass WITHDRAWAL: reject the seed when any screen-actionable atom's
+/// data-Gram conditioning `λ_min/λ_max` (`G_k = Φ_kᵀ diag(a_k²) Φ_k`, the
+/// screen's own operand) COLLAPSES within the first budgeted round by more
+/// than this factor (exit ratio < handed ratio / 100).
+///
+/// Calibrated on the rank-deficient interval fixture class, two ladders:
+/// #4620's eleven arms (atom B's exit ratio alone: contract arms exit at
+/// `1.05e-9–2.16e-8`, healthy arms at `2.71e-4–1.44e-3`, 12,500× apart) and
+/// the 12-09 guard-aggregate ladder, which measured the per-atom
+/// handed→exit pair on every arm and FALSIFIED the absolute-band aggregate
+/// first tried (min over atoms of the exit ratio, cutoff 1e-6): atom A's
+/// NATURAL conditioning on this fixture is 9.80e-7 — the unseeded control
+/// misfires below that cutoff, and the whole recovery zone's atom-A exits
+/// sit at `1.08e-6–4.43e-6`, only 1.1–4.4× above it. The transferable
+/// signal is the WITHDRAWAL, not the landing band: the contract arms crash
+/// their atoms by factors `33×–65,000×` within round 1 (the weakest
+/// contract signal is atom B's 1.17e4× at λ=1/16), while every healthy arm
+/// HEALS or moves mildly — worst recovery-arm drop 3.37×, control exactly
+/// 1.0× — a ~3,500× separation with zero misclassifications on all twelve
+/// arms (eleven ladder + the production 7/8-row seed). A drop factor of
+/// 100 carries ~30× margin on the healthy side and ~117× on the contract
+/// side. Scope: the number is fixture-class-local; the transferable claim
+/// is the observable (the round-1 per-atom withdrawal), not the constant.
+pub(crate) const SAE_MANIFOLD_WARM_START_BASIN_GUARD_DROP_FACTOR: f64 = 100.0;
+
 /// Floor on the Levenberg-Marquardt ridge added to a per-row Hessian before
 /// Cholesky, so the first attempt is always strictly positive even when the
 /// caller passes a zero base ridge.
