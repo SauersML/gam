@@ -188,10 +188,10 @@ fn gam_multinomial_smooth_by_factor_recovers_truth() {
         family: Some("multinomial".to_string()),
         ..FitConfig::default()
     };
-    // The smooth-by-factor model carries one λ for the global `s(x)` plus one
-    // per group level, per active class. The native multinomial driver routes
-    // this large smoothing-parameter vector through the scalable exact-gradient
-    // outer path; convergence, not elapsed wall time, is the correctness gate.
+    // The smooth-by-factor model carries 27 smoothing coordinates: nine penalty
+    // components, each with one coordinate per class. The native multinomial
+    // driver declares the exact outer Hessian of that vector, as it does at
+    // every dimension; convergence, not elapsed wall time, is the correctness gate.
     let model = fit_penalized_multinomial_formula(&MultinomialFitRequest {
         data: &ds,
         formula: "y ~ s(x, bs='tps', k=5) + s(x, by=group, bs='tps', k=5)",
