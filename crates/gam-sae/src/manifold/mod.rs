@@ -336,6 +336,12 @@ mod tests_ard_constrained_partition_2933;
 #[cfg(test)]
 mod tests_interval_active_bound_3438;
 #[cfg(test)]
+mod tests_half_line_channels_4077;
+#[cfg(test)]
+mod tests_screen_probe_1117;
+#[cfg(test)]
+mod tests_midfit_contraction_stiff_1117;
+#[cfg(test)]
 mod tests_half_line_before_4077;
 #[cfg(test)]
 mod tests_topk_ard_active_slots_2933;
@@ -634,9 +640,11 @@ pub use construction::{SaeCriterionError, VanishedAtoms};
 pub use construction::SaeDecrementAgainstResolution;
 // #2515 — the bundle-routed outer gradient's evidence geometry, named by variant.
 // #2267 — the dense evaluation's spectral block, which its derivative reads.
+// #4611 — the warm-start basin guard's verdict, consumed by the outer
+// objective's authoritative drive.
 pub(crate) use construction::{
     BundleEvidenceGeometry, DenseExactAGeometry, EvidenceOperator,
-    FittedResponseDivergenceEstimator,
+    FittedResponseDivergenceEstimator, WarmStartSeedVerdict,
 };
 // #2234 — the arrow orbit lane's elimination, which its streaming evaluation hands the gradient,
 // and the typed reason a `SaeCriterionError::OrbitCriterionUnavailableOnArrowRoute` carries.
