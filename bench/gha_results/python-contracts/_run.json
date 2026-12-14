@@ -1,14 +1,14 @@
 {
   "workflow": "Python Contracts",
-  "publish_job_status": "cancelled",
+  "publish_job_status": "failure",
   "publish_job_status_note": "status of the job that PUBLISHED these results, not the conclusion of run_id -- this job is part of that run, so the run has not concluded here",
-  "publish_job_failed_steps": "",
-  "run_id": "49062948747",
-  "run_number": "484",
+  "publish_job_failed_steps": "step 13: Run bench-package Python tests (#1512 orphans) | step 16: Triage full Python suite on the fresh wheel (#1512)",
+  "run_id": "49202650047",
+  "run_number": "485",
   "run_attempt": "1",
   "event": "schedule",
   "ref": "refs/heads/main",
-  "sha": "a2ddc606b767028d00679a49cc1a9fa4b05c6afe",
-  "completed_utc": "2026-12-13T08:43:30Z",
-  "run_url": "https://github.com/SauersML/gam/actions/runs/49062948747"
+  "sha": "5e5e4cfedac0260e9c1f87312dd9d49cb2cde91d",
+  "completed_utc": "2026-12-14T06:33:38Z",
+  "run_url": "https://github.com/SauersML/gam/actions/runs/49202650047"
 }
