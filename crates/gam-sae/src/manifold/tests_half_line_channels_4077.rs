@@ -6332,3 +6332,505 @@ fn warm_start_basin_guard_narrow_arc_frontier_4622() {
          chaotic walk's exit conditioning per atom (the docstring's receipts)"
     );
 }
+
+/// #4611 — the ≈1.0000 terminal-coordinate identification, MEASURED 12-14:
+/// the coordinate is the interval's CENTER, reached by a WHOLE-GRID collapse
+/// of the plain descent — and the boundary pin is the REFERENCE, not the
+/// terminal.
+///
+/// The 12-07 suppressed-arms probe measured a third terminal row-7
+/// coordinate, |Δt| ≈ 1.0004–1.0009, and left its cause open; 12-08
+/// sharpened it (the coordinate is the round-1 plain descent's landing
+/// state, shared by both protocols' prefixes); 12-13 connected it to the
+/// narrow-arc collapse (which parks latents at 0/1 — on that scaffold's
+/// `Circle { period: 1.0 }`, where 0 and 1 are the SAME point) and
+/// conjectured "the same scaffold mechanism at different doses". This probe
+/// reads the ABSOLUTE coordinates against the interval's own bounds
+/// ([LO, HI] = [−1, 1]) and decides it.
+///
+/// The mechanism law, traced in the production code first: the walk's
+/// coordinate step retracts through the declared manifold
+/// (`fit_drivers.rs::apply_coordinate_step_from_rows` →
+/// `retract_flat_delta` → `LatentManifold::retract`), whose Interval arm is
+/// `(t + ξ).clamp(lo, hi)` — a HARD clamp; `set_flat` projects every write
+/// through the same clamp; `project_to_tangent` zeroes only the OUTWARD
+/// component at a bound (inward motion off a bound is free). The amortized
+/// encoder (`encode.rs`) solves the per-row problem on the free Euclidean
+/// field — its optimum is NOT box-constrained. So a terminal coordinate at
+/// a bound would mean an outward pull truncated by the clamp; an interior
+/// terminal means the walk's own landing state.
+///
+/// MEASURED, this probe (all three arms deterministic, budget 60, the
+/// suppressed arms with `arm_screen_suppression`):
+///
+/// 1. **The REFERENCE is the boundary pin.** The converged fixture pins
+///    row 7's atom-B coordinate at `LO` to 6.4e-12 (−0.9999999999936, the
+///    walk's own convergence tolerance approaching the active bound — 57405
+///    ULP short of the clamp's exact −1.0) — the only row of either atom at
+///    a bound (atom A's grid squeezed to |t| ≤ 0.063; atom B's rows 0–6
+///    live in [−0.26, −0.17]). The ≈1.0000 displacement was bound-to-center
+///    geometry all along: the reference's outlier row sat at the bound.
+/// 2. **The encoder optima are interior** (atom A −0.374, atom B −0.219):
+///    the free per-row optimum sits 0.781 INSIDE the box from the bound —
+///    the 12-02 "row 7's encoder optimum sits 0.78 away" receipt, now
+///    identified as the bound-to-interior gap. No seed is ever clamped.
+/// 3. **The unscreened terminal is the CENTER, both atoms, ALL ROWS.** The
+///    plain descent collapses the entire 8×2 latent grid to |t| ≤ 0.0075
+///    (the ARD prior's ½αt² minimum) in round 1 (95–100% of row 7's trip),
+///    the mixture amplitudes never die (½/½ at every row — the collapse is
+///    NOT amplitude-mediated), the bounds never engage (the pull is
+///    inward, off the reference's bound; the active-bound slot UNPINS),
+///    the walk terminates early (16–17 calls, not 64) at the rank-deficient
+///    full-width state, and the criterion prices it at 70.8–71.0 — 7× the
+///    screened arm. Row 7's |Δt| closes to the last digit: atom B's
+///    bound-to-center trip (0.99997) in QUADRATURE with atom A's small
+///    drift (0.028/0.043) — sqrt(1 + drift²) = 1.000367/1.000913, the
+///    12-07 receipts 1.0004–1.0009 exactly. Row 7 was the largest SYMPTOM
+///    of the grid-wide collapse: its reference at the bound makes its trip
+///    the interval's radius.
+/// 4. **The screened walk's grid stays SPREAD.** With the screen's atom-B
+///    reduction live (sizes [3, 2], the would-fire at call 3–4), the same
+///    seeded walk lands a spread grid (row 7 at (−0.102, +0.256), interior,
+///    atom-B displacement 1.256 — the displaced-basin class) at the ladder
+///    receipt's value 10.529880715873, over the full 64-call protocol. The
+///    reduction is the measured difference between spread and total
+///    collapse — the screen-as-rescuer receipt (12-07) at the grid level.
+///
+/// The 12-13 conjecture is thereby REFINED, not merely confirmed: the
+/// narrow-arc collapse (Circle, latents at 0 ≡ 1) and this collapse
+/// (Interval, latents at 0) are the same MODE — the plain descent's
+/// collapse-to-the-prior's-center — but on the Interval the terminal is
+/// strictly interior (the clamp is not the mechanism), while on the Circle
+/// the wrap identifies the center's neighborhood with the boundary print
+/// 0/1. What the two scaffolds share is the ARD-center attractor of the
+/// unsuppressed walk; what they differ in is whether a boundary exists to
+/// pin the CONVERGED state — and here the converged state's own bound pin
+/// is what the collapse destroys (the #4077 active-bound slot unpins
+/// mid-walk).
+#[test]
+fn warm_start_terminal_coordinate_identification_1117() {
+    use crate::manifold::tests_screen_probe_1117::{
+        EXIT_ITERATION, arm_screen_suppression, arm_with_displacement_reference,
+        screen_suppression_armed, take, take_displacements,
+    };
+
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let k_atoms = base.k_atoms();
+    let n = base.n_obs();
+    let reference: Vec<Array2<f64>> = base
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+    let term_sizes = |term: &SaeManifoldTerm| -> Vec<usize> {
+        term.atoms.iter().map(|atom| atom.basis_size()).collect()
+    };
+    let at_bound = |t: f64| (t - LO).abs() < 1.0e-12 || (t - HI).abs() < 1.0e-12;
+
+    // (0a) the reference's ABSOLUTE coordinates, every row, both atoms: the
+    // at-bound flag marks what the converged fit actually pinned — measured:
+    // ONLY atom B's row 7 sits at a bound (the reference's own boundary pin,
+    // the state the seeded walk then destroys).
+    for atom in 0..k_atoms {
+        let rows: Vec<String> = (0..n)
+            .map(|row| {
+                let t = reference[atom][[row, 0]];
+                format!("{t:+.6}{}", if at_bound(t) { "*" } else { "" })
+            })
+            .collect();
+        println!(
+            "[terminal id] reference atom {atom} (width {}): [{}]  (* = bitwise at a bound)",
+            base.atoms[atom].basis_size(),
+            rows.join(", ")
+        );
+    }
+
+    // (0b) the encoder's row-7 optimum, per atom: the free per-row solve's
+    // coordinates, read against the box. This is the direction the seed
+    // scales — if it points outside [LO, HI] the SEED itself is clamped.
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+    assert!(encodes.converged[7]);
+    for atom in 0..k_atoms {
+        let enc = encodes.coords[atom][[7, 0]];
+        let ref_t = reference[atom][[7, 0]];
+        println!(
+            "[terminal id] encoder row 7 atom {atom}: optimum {enc:+.9} (outside box: \
+             {}), reference {ref_t:+.9}, signed gap {:+.9}",
+            enc < LO || enc > HI,
+            enc - ref_t
+        );
+    }
+
+    // The seeding machinery, exactly as the suppressed-arms test computes it
+    // (the seed write goes through `set_flat`, so the seed itself is clamped
+    // into [LO, HI]).
+    let seed_row7_scaled = |term: &mut SaeManifoldTerm, lambda: f64| {
+        for atom in 0..term.k_atoms() {
+            let d = term.atoms[atom].latent_dim();
+            if d == 0 {
+                continue;
+            }
+            let mut coords = term.assignment.coords[atom].as_matrix();
+            for axis in 0..d {
+                let delta = encodes.coords[atom][[7, axis]] - reference[atom][[7, axis]];
+                coords[[7, axis]] = reference[atom][[7, axis]] + lambda * delta;
+            }
+            let flat = Array1::from_iter(coords.iter().copied());
+            term.assignment.coords[atom].set_flat(flat.view());
+        }
+        term
+            .refresh_basis_from_current_coords()
+            .expect("the basis caches refresh at the scaled coords");
+    };
+
+    // One arm: seed → arm the recorder (with displacement reference) →
+    // optionally arm the screen suppression → fit → drain. Returns the
+    // terminal row-7 coordinates, per-atom displacement, call count, and
+    // round-1 exit displacement per atom.
+    let run_arm = |lambda: f64, budget: usize, suppress: bool| {
+        let mut arm = base.clone();
+        seed_row7_scaled(&mut arm, lambda);
+        let seeded: Vec<f64> = (0..k_atoms)
+            .map(|atom| arm.assignment.coords[atom].as_matrix()[[7, 0]])
+            .collect();
+        arm_with_displacement_reference(reference.clone());
+        let _suppression = suppress.then(arm_screen_suppression);
+        assert_eq!(
+            screen_suppression_armed(),
+            suppress,
+            "the guard arms the switch iff requested"
+        );
+        let value = arm
+            .penalized_quasi_laplace_criterion_with_cache(
+                target.view(),
+                &rho,
+                None,
+                budget,
+                0.4,
+                1.0e-8,
+                1.0e-8,
+            )
+            .expect("the arm prices (the unscreened full-width basis never refuses)")
+            .0;
+        drop(_suppression);
+        assert!(
+            !screen_suppression_armed(),
+            "dropping the guard clears the switch (also by unwind)"
+        );
+        let screen = take();
+        let displacements = take_displacements();
+        let calls = screen.iter().map(|o| o.call_index).max().unwrap_or(0);
+        let terminal: Vec<f64> = (0..k_atoms)
+            .map(|atom| arm.assignment.coords[atom].as_matrix()[[7, 0]])
+            .collect();
+        let per_atom_disp: Vec<f64> = (0..k_atoms)
+            .map(|atom| (terminal[atom] - reference[atom][[7, 0]]).abs())
+            .collect();
+        let total_disp = per_atom_disp.iter().map(|d| d * d).sum::<f64>().sqrt();
+        let round1_exit: Vec<f64> = (0..k_atoms)
+            .map(|atom| {
+                displacements
+                    .iter()
+                    .find(|o| {
+                        o.round == 1
+                            && o.iteration == EXIT_ITERATION
+                            && o.atom_idx == atom
+                            && o.row == 7
+                    })
+                    .map(|o| o.distance)
+                    .unwrap_or(f64::NAN)
+            })
+            .collect();
+        let mut max_other_drift = 0.0_f64;
+        for atom in 0..k_atoms {
+            let now = arm.assignment.coords[atom].as_matrix();
+            for row in 0..n {
+                if row == 7 {
+                    continue;
+                }
+                let drift = (now[[row, 0]] - reference[atom][[row, 0]]).abs();
+                max_other_drift = max_other_drift.max(drift);
+            }
+        }
+        // The terminal mixture weights at row 7: if the walk kills atom B's
+        // assignment mass there, the row-7 atom-B coordinate is orphaned by
+        // the data and the ARD prior's Euclidean ½αt² energy owns it — its
+        // minimum is the CENTER, the measured terminal.
+        let terminal_amplitudes = arm
+            .fitted_assignment_amplitudes()
+            .expect("the terminal amplitudes resolve");
+        println!(
+            "[terminal id] λ={lambda:.4} budget {budget} {}: value {value:.6}, sizes \
+             {:?}, seeded row 7 ({:+.6}, {:+.6}), terminal row 7 ({:+.9}, {:+.9}), \
+             at-bound ({}, {}), per-atom |Δ| ({:.3e}, {:.3e}), total |Δt| {:.6e}, \
+             round-1 exit ({:.3e}, {:.3e}), max other-row drift {max_other_drift:.2e}, \
+             {calls} calls, terminal row-7 amplitudes ({:.6}, {:.6})",
+            if suppress { "(unscreened)" } else { "(screened)  " },
+            term_sizes(&arm),
+            seeded[0],
+            seeded[1],
+            terminal[0],
+            terminal[1],
+            at_bound(terminal[0]),
+            at_bound(terminal[1]),
+            per_atom_disp[0],
+            per_atom_disp[1],
+            total_disp,
+            round1_exit[0],
+            round1_exit[1],
+            terminal_amplitudes[[7, 0]],
+            terminal_amplitudes[[7, 1]],
+        );
+        if lambda == 1.0 / 16.0 {
+            for atom in 0..k_atoms {
+                let rows: Vec<String> = (0..n)
+                    .map(|row| {
+                        let t = arm.assignment.coords[atom].as_matrix()[[row, 0]];
+                        format!("{t:+.6}")
+                    })
+                    .collect();
+                println!(
+                    "[terminal id] terminal atom {atom} rows: [{}]",
+                    rows.join(", ")
+                );
+            }
+            let amp_rows: Vec<String> = (0..n)
+                .map(|row| format!("({:.4}, {:.4})", terminal_amplitudes[[row, 0]], terminal_amplitudes[[row, 1]]))
+                .collect();
+            println!(
+                "[terminal id] terminal amplitudes per row: [{}]",
+                amp_rows.join(", ")
+            );
+        }
+        let grid_spread = (0..k_atoms)
+            .flat_map(|atom| (0..n).map(move |row| (atom, row)))
+            .map(|(atom, row)| arm.assignment.coords[atom].as_matrix()[[row, 0]].abs())
+            .fold(0.0_f64, f64::max);
+        let amp_row7 = [terminal_amplitudes[[7, 0]], terminal_amplitudes[[7, 1]]];
+        (
+            terminal,
+            per_atom_disp,
+            calls,
+            round1_exit,
+            grid_spread,
+            amp_row7,
+        )
+    };
+
+    // (1) the SCREENED arm FIRST (no suppression has ever existed on this
+    // thread): the displaced-basin class's terminal coordinate — the
+    // ≈1.263 displacement, now in absolute terms.
+    let (screened_terminal, screened_disp, screened_calls, screened_r1, screened_spread, screened_amp) =
+        run_arm(1.0 / 16.0, 60, false);
+    // (2) the UNSCREENED arms (the suppression guard, dropped per arm).
+    let (low_terminal, low_disp, low_calls, low_r1, low_spread, low_amp) =
+        run_arm(1.0 / 16.0, 60, true);
+    let (full_terminal, full_disp, full_calls, full_r1, full_spread, full_amp) =
+        run_arm(1.0, 60, true);
+
+    // The identification verdict, printed from the same measurements the
+    // pins below assert.
+    let verdict = |label: &str, terminal: &[f64]| {
+        let pins: Vec<&str> = terminal
+            .iter()
+            .map(|&t| {
+                if (t - HI).abs() < 1.0e-12 {
+                    "AT hi"
+                } else if (t - LO).abs() < 1.0e-12 {
+                    "AT lo"
+                } else if (t - HI).abs() < 1.0e-6 || (t - LO).abs() < 1.0e-6 {
+                    "near-bound"
+                } else {
+                    "interior"
+                }
+            })
+            .collect();
+        println!(
+            "[terminal id] {label}: atom A {}, atom B {} — {}",
+            pins[0],
+            pins[1],
+            if pins.iter().any(|p| p.starts_with("AT")) {
+                "BOUNDARY PIN"
+            } else if pins.iter().any(|p| *p == "near-bound") {
+                "NEAR-BOUND"
+            } else {
+                "INTERIOR"
+            }
+        );
+    };
+    verdict("screened λ=1/16", &screened_terminal);
+    verdict("unscreened λ=1/16", &low_terminal);
+    verdict("unscreened λ=1", &full_terminal);
+
+    // ---- the pins, from the run's receipts ----
+
+    // (a) The REFERENCE is the boundary pin: row 7's atom-B coordinate sits
+    // at LO to the convergence tolerance's approach (measured 6.4e-12
+    // short — the walk converges TOWARD the active bound), the only
+    // bound-pinned row of either atom.
+    assert!(
+        (reference[1][[7, 0]] - LO).abs() < 1.0e-10,
+        "the converged reference pins row 7's atom-B coordinate at LO \
+         (measured −0.9999999999936, 6.4e-12 short of the clamp's exact \
+         −1.0) — the boundary pin is the REFERENCE, not the terminal"
+    );
+    for atom in 0..k_atoms {
+        for row in 0..n {
+            if atom == 1 && row == 7 {
+                continue;
+            }
+            assert!(
+                !at_bound(reference[atom][[row, 0]]),
+                "reference atom {atom} row {row} is interior (only atom B's \
+                 row 7 sits at a bound)"
+            );
+        }
+    }
+
+    // (b) The encoder's row-7 optima are interior; atom B's gap is the
+    // 12-02 0.78 receipt — the bound-to-interior gap.
+    for atom in 0..k_atoms {
+        let enc = encodes.coords[atom][[7, 0]];
+        assert!(
+            enc > LO && enc < HI,
+            "encoder row 7 atom {atom}: optimum {enc} is INSIDE the box"
+        );
+    }
+    let enc_gap_b = encodes.coords[1][[7, 0]] - reference[1][[7, 0]];
+    assert!(
+        (0.70..0.90).contains(&enc_gap_b),
+        "atom B's encoder gap {enc_gap_b:.6} is the 12-02 0.78 receipt — \
+         the free per-row optimum sits INSIDE the box from the bound"
+    );
+
+    // (c) The SCREENED arm: the ladder receipt, the displaced-basin class,
+    // and a SPREAD terminal grid.
+    assert!(
+        (60..=68).contains(&screened_calls),
+        "the screened arm grinds the protocol (measured {screened_calls} calls)"
+    );
+    assert!(
+        screened_disp[1] > 1.20 && screened_disp[1] < 1.30,
+        "the screened arm's row-7 atom-B displacement {:.6} is the \
+         displaced-basin class (measured 1.256)",
+        screened_disp[1]
+    );
+    assert!(
+        !at_bound(screened_terminal[0]) && !at_bound(screened_terminal[1]),
+        "the screened terminal row 7 is interior (measured (−0.102, +0.256))"
+    );
+    assert!(
+        screened_spread > 0.10,
+        "the screened walk's terminal grid stays SPREAD (max |t| = \
+         {screened_spread:.6}; measured 0.256) — the reduction blocks the \
+         collapse"
+    );
+    assert!(
+        (screened_r1[1] - low_r1[1]).abs() < 1.0e-12,
+        "the screened and unscreened walks SHARE round 1 (the 12-07 \
+         prefix-identity receipt, restated): row-7 atom-B round-1 exit \
+         {:+.6e} on both",
+        screened_r1[1]
+    );
+    for a in screened_amp {
+        assert!(
+            (0.49..0.51).contains(&a),
+            "the screened arm's row-7 amplitudes stay at ½/½ (measured \
+             {:.6})",
+            a
+        );
+    }
+
+    // (d) The UNSCREENED arms: the whole-grid collapse to the center.
+    for (label, terminal, disp, calls, r1, spread, amp) in [
+        (
+            "λ=1/16",
+            &low_terminal,
+            &low_disp,
+            low_calls,
+            &low_r1,
+            low_spread,
+            &low_amp,
+        ),
+        (
+            "λ=1",
+            &full_terminal,
+            &full_disp,
+            full_calls,
+            &full_r1,
+            full_spread,
+            &full_amp,
+        ),
+    ] {
+        assert!(
+            spread < 1.0e-2,
+            "{label}: the unscreened walk's terminal grid collapses to the \
+             center (max |t| = {spread:.6}; measured 0.0075) — the \
+             whole-grid collapse, not a row-7 event"
+        );
+        assert!(
+            terminal[0].abs() < 1.0e-2 && terminal[1].abs() < 1.0e-3,
+            "{label}: row 7's terminal coordinates are the CENTER (measured \
+             ({:.9}, {:.9})) — the 12-07 open question ANSWERED: interior, \
+             not a boundary pin",
+            terminal[0],
+            terminal[1]
+        );
+        assert!(
+            (terminal[0] - LO).abs() > 0.99
+                && (terminal[0] - HI).abs() > 0.99
+                && (terminal[1] - LO).abs() > 0.99
+                && (terminal[1] - HI).abs() > 0.99,
+            "{label}: the terminal row 7 is far from every bound — the \
+             clamp is NOT the mechanism"
+        );
+        assert!(
+            (disp[1] - 1.0).abs() < 5.0e-3,
+            "{label}: row 7's atom-B displacement {:.6} is the \
+             bound-to-center trip (measured 0.99997) — the ≈1.0000 \
+             receipt identified as interval geometry",
+            disp[1]
+        );
+        let total = (disp[0] * disp[0] + disp[1] * disp[1]).sqrt();
+        assert!(
+            (1.0002..1.0012).contains(&total),
+            "{label}: the total |Δt| {total:.6} closes the 12-07 receipt — \
+             atom B's trip in QUADRATURE with atom A's drift (measured \
+             1.000367 / 1.000913 = sqrt(1 + drift²))",
+        );
+        assert!(
+            disp[1] > disp[0] * 10.0,
+            "{label}: atom B carries the displacement (measured {:.3e} vs \
+             {:.3e})",
+            disp[1],
+            disp[0]
+        );
+        assert!(
+            r1[1] > 0.95,
+            "{label}: round 1 lands the center (measured exit displacement \
+             {:.4e} of the {:.4e} trip)",
+            r1[1],
+            disp[1]
+        );
+        assert!(
+            calls <= 20,
+            "{label}: the walk terminates early at the degenerate state \
+             (measured {calls} calls, not 64)"
+        );
+        for &a in amp {
+            assert!(
+                (0.49..0.51).contains(&a),
+                "{label}: the row-7 amplitudes stay at ½/½ (measured \
+                 {:.6}) — the collapse is NOT amplitude-mediated",
+                a
+            );
+        }
+    }
+}
