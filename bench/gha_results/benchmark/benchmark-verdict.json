@@ -1,12 +1,12 @@
 {
   "shard_outcome_schema": "benchmark-shard-outcome/v1",
-  "shard_outcomes_seen": 86,
+  "shard_outcomes_seen": 87,
   "censored_scenarios": [
     "geo_disease_eas3_matern_k24",
-    "geo_disease_eas_matern_k24",
-    "geo_disease_eas_tp_k6",
+    "geo_disease_shrinkage",
     "geo_disease_tp",
-    "medium"
+    "medium",
+    "pathological_ill_conditioned"
   ],
   "errored_scenarios": [
     "bone_gamair",
@@ -32,6 +32,7 @@
     "geo_disease_eas_duchon_k6_downsample10x",
     "geo_disease_eas_duchon_k6_downsample50x",
     "geo_disease_eas_matern_k12",
+    "geo_disease_eas_matern_k24",
     "geo_disease_eas_matern_k6",
     "geo_disease_matern",
     "geo_latlon_equatornoise_duchon_k12",
@@ -46,6 +47,7 @@
     "geo_latlon_superpopnoise_matern_k12",
     "geo_latlon_superpopnoise_matern_k24",
     "geo_latlon_superpopnoise_matern_k6",
+    "geo_latlon_superpopnoise_tp_k12",
     "geo_subpop16_duchon_k12",
     "geo_subpop16_duchon_k24",
     "geo_subpop16_duchon_k6",
@@ -69,7 +71,6 @@
     "papuan_oce_duchon_k12",
     "papuan_oce_matern_k12",
     "papuan_oce_tp_k12",
-    "pathological_ill_conditioned",
     "prostate_gamair",
     "small_dense",
     "thread3_admixture_cliff",
@@ -81,20 +82,18 @@
   ],
   "unreported_scenarios": [
     "cirrhosis_survival",
-    "geo_latlon_superpopnoise_tp_k12",
     "icu_survival_death",
     "icu_survival_los"
   ],
   "not_measured_scenarios": [
     "cirrhosis_survival",
     "geo_disease_eas3_matern_k24",
-    "geo_disease_eas_matern_k24",
-    "geo_disease_eas_tp_k6",
+    "geo_disease_shrinkage",
     "geo_disease_tp",
-    "geo_latlon_superpopnoise_tp_k12",
     "icu_survival_death",
     "icu_survival_los",
-    "medium"
+    "medium",
+    "pathological_ill_conditioned"
   ],
   "censored_with_results": [],
   "contract": {
@@ -134,8 +133,8 @@
     "geo_disease_eas_matern_k12",
     "geo_disease_eas_matern_k24",
     "geo_disease_eas_matern_k6",
-    "geo_disease_eas_tp_k6",
     "geo_disease_matern",
+    "geo_disease_shrinkage",
     "geo_disease_tp",
     "geo_latlon_equatornoise_duchon_k12",
     "geo_latlon_equatornoise_duchon_k24",
@@ -211,7 +210,7 @@
       "failure": "missing or failed matched contender"
     },
     {
-      "scenario_name": "geo_disease_shrinkage",
+      "scenario_name": "geo_disease_eas_tp_k6",
       "gam_contender": "rust_gam",
       "reference_contender": "r_mgcv",
       "gam_status": "ok",
@@ -230,16 +229,16 @@
       "performance": [
         {
           "measure": "fit_sec",
-          "gam": 0.6080792670000221,
-          "reference": 2.117,
-          "gam_over_reference": 0.2872363094001049,
+          "gam": 0.7214159260000201,
+          "reference": 2.202,
+          "gam_over_reference": 0.3276184950045505,
           "passed": true
         },
         {
           "measure": "predict_sec",
-          "gam": 0.0032858419999683974,
-          "reference": 0.0649999999999999,
-          "gam_over_reference": 0.050551415384129265,
+          "gam": 0.004720907999995916,
+          "reference": 0.0760000000000004,
+          "gam_over_reference": 0.06211721052626172,
           "passed": true
         }
       ],
@@ -257,8 +256,8 @@
           "measure": "nagelkerke_r2",
           "direction": "higher",
           "gam": -0.0008514212133288576,
-          "reference": -0.0011758420747578573,
-          "gam_minus_reference": 0.0003244208614289997,
+          "reference": -0.001175842074757725,
+          "gam_minus_reference": 0.00032442086142886743,
           "numerical_equivalence_tolerance": 1.4901161193847656e-08,
           "passed": true
         },
@@ -292,16 +291,16 @@
       "performance": [
         {
           "measure": "fit_sec",
-          "gam": 1.0480584639999933,
-          "reference": 2.337,
-          "gam_over_reference": 0.4484631852802709,
+          "gam": 1.1798321810000516,
+          "reference": 2.023,
+          "gam_over_reference": 0.5832091848739751,
           "passed": true
         },
         {
           "measure": "predict_sec",
-          "gam": 0.00494620599999962,
-          "reference": 0.07800000000000021,
-          "gam_over_reference": 0.0634128974358924,
+          "gam": 0.005571514999957117,
+          "reference": 0.0649999999999997,
+          "gam_over_reference": 0.08571561538395604,
           "passed": true
         }
       ],
@@ -319,8 +318,8 @@
           "measure": "nagelkerke_r2",
           "direction": "higher",
           "gam": -0.000911740787381533,
-          "reference": -0.001119936110729873,
-          "gam_minus_reference": 0.00020819532334833996,
+          "reference": -0.001119936110729675,
+          "gam_minus_reference": 0.00020819532334814198,
           "numerical_equivalence_tolerance": 1.4901161193847656e-08,
           "passed": true
         },
@@ -337,8 +336,8 @@
           "measure": "logloss",
           "direction": "lower",
           "gam": 0.20475688096204478,
-          "reference": 0.20479186667753643,
-          "gam_minus_reference": -3.49857154916533e-05,
+          "reference": 0.2047918666775362,
+          "gam_minus_reference": -3.498571549143126e-05,
           "numerical_equivalence_tolerance": 1.4901161193847656e-08,
           "passed": true
         }
@@ -354,16 +353,16 @@
       "performance": [
         {
           "measure": "fit_sec",
-          "gam": 0.46525495900002056,
-          "reference": 2.338,
-          "gam_over_reference": 0.19899698845167688,
+          "gam": 0.44783328899998764,
+          "reference": 2.005,
+          "gam_over_reference": 0.22335824887779934,
           "passed": true
         },
         {
           "measure": "predict_sec",
-          "gam": 0.0027392759999997907,
-          "reference": 0.0540000000000004,
-          "gam_over_reference": 0.05072733333332908,
+          "gam": 0.002503086999979587,
+          "reference": 0.0530000000000001,
+          "gam_over_reference": 0.04722805660338834,
           "passed": true
         }
       ],
@@ -416,16 +415,16 @@
       "performance": [
         {
           "measure": "fit_sec",
-          "gam": 1.4928506330000744,
-          "reference": 3.018,
-          "gam_over_reference": 0.4946489837641069,
+          "gam": 1.4466967520000935,
+          "reference": 2.787,
+          "gam_over_reference": 0.5190874603516662,
           "passed": true
         },
         {
           "measure": "predict_sec",
-          "gam": 0.0046701679999898715,
+          "gam": 0.004736183000034089,
           "reference": 0.02500000000000037,
-          "gam_over_reference": 0.1868067199995921,
+          "gam_over_reference": 0.18944732000136075,
           "passed": true
         }
       ],
@@ -478,16 +477,16 @@
       "performance": [
         {
           "measure": "fit_sec",
-          "gam": 0.7389680020000355,
-          "reference": 4.631,
-          "gam_over_reference": 0.15956985575470428,
+          "gam": 0.5677276200000136,
+          "reference": 2.192,
+          "gam_over_reference": 0.25899982664234195,
           "passed": true
         },
         {
           "measure": "predict_sec",
-          "gam": 0.004420792999951573,
-          "reference": 0.038999999999999944,
-          "gam_over_reference": 0.11335366666542511,
+          "gam": 0.0022732139999845913,
+          "reference": 0.02,
+          "gam_over_reference": 0.11366069999922956,
           "passed": true
         }
       ],
@@ -505,8 +504,8 @@
           "measure": "nagelkerke_r2",
           "direction": "higher",
           "gam": 0.0015273642508944582,
-          "reference": -0.006047377076055397,
-          "gam_minus_reference": 0.0075747413269498555,
+          "reference": -0.0060473770760872,
+          "gam_minus_reference": 0.007574741326981658,
           "numerical_equivalence_tolerance": 1.4901161193847656e-08,
           "passed": true
         },
@@ -514,8 +513,8 @@
           "measure": "brier",
           "direction": "lower",
           "gam": 0.04935379586327623,
-          "reference": 0.04946912773051946,
-          "gam_minus_reference": -0.00011533186724323186,
+          "reference": 0.04946912773051992,
+          "gam_minus_reference": -0.00011533186724368982,
           "numerical_equivalence_tolerance": 1.4901161193847656e-08,
           "passed": true
         },
@@ -523,8 +522,8 @@
           "measure": "logloss",
           "direction": "lower",
           "gam": 0.20434747280981466,
-          "reference": 0.20560919466839642,
-          "gam_minus_reference": -0.0012617218585817547,
+          "reference": 0.2056091946684016,
+          "gam_minus_reference": -0.001261721858586945,
           "numerical_equivalence_tolerance": 1.4901161193847656e-08,
           "passed": true
         }
@@ -567,11 +566,11 @@
   ],
   "worst_performance_measure": {
     "measure": "fit_sec",
-    "gam": 1.4928506330000744,
-    "reference": 3.018,
-    "gam_over_reference": 0.4946489837641069,
+    "gam": 1.1798321810000516,
+    "reference": 2.023,
+    "gam_over_reference": 0.5832091848739751,
     "passed": true,
-    "scenario_name": "geo_latlon_superpopnoise_tp_k24",
+    "scenario_name": "geo_latlon_superpopnoise_duchon_k24",
     "gam_contender": "rust_gam",
     "reference_contender": "r_mgcv"
   },
