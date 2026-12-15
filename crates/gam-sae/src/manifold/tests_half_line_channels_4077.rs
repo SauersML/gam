@@ -6834,3 +6834,659 @@ fn warm_start_terminal_coordinate_identification_1117() {
         }
     }
 }
+
+/// #4611 (12-15) — the collapse's CURVATURE DECOMPOSITION: which term's
+/// degeneracy admits the ARD center. The 12-14 identification probe
+/// (`warm_start_terminal_coordinate_identification_1117`) pinned the landing
+/// state — the unscreened terminal is the interval's CENTER, reached by a
+/// whole-grid collapse, interior, not amplitude-mediated — and left the
+/// objective-level attribution one step short: "the probe measures the
+/// landing, not the landscape's Hessian". This probe is that step.
+///
+/// The object measured is the coordinate block of the walk's own descent
+/// scalar: `penalized_objective_total` (fit_drivers.rs: the Armijo lane
+/// descends exactly this), finite-differenced over the 16 latent-coordinate
+/// slots (2 atoms × 8 rows, one axis each) with the decoders, logits and
+/// amplitudes FROZEN at the state — the block-frozen landscape the
+/// coordinate sweep acts on. The decomposition is exact by construction,
+/// not fitted: `loss_scaled` exposes the components, so the data-fit
+/// channel and the ARD channel are differenced SEPARATELY, and the ARD
+/// channel's analytic form is known (the Interval's axis is non-periodic,
+/// so `V(t) = ½αt²` with `α = e^{log_ard}` — constant curvature `α`, zero
+/// cross terms). The sparsity, smoothness, and gate channels are
+/// coordinate-constant on this fixture (logits, decoders, decoders,
+/// decoders), so `d(total)/dt = d(data)/dt + d(ard)/dt` exactly — a law
+/// the probe verifies rather than trusts.
+///
+/// Stencil discipline: central differences at interior slots; at a slot
+/// within one step of a bound the minus arm would be clamped away by
+/// `set_flat`'s projection (`LatentManifold::Interval::project_point` is a
+/// hard clamp), so those slots take one-sided second-order stencils
+/// INWARD. The reference's row-7 atom-B slot (the boundary pin) is the one
+/// place this fires; its one-sided gradient is the active-bound KKT read —
+/// the force balance `g_data + α·t ≤ 0` that the clamp is holding.
+///
+/// Three states, one decomposition each: the REFERENCE (the converged
+/// fixture, row 7's atom-B coordinate pinned at `LO`), the UNSCREENED
+/// terminal (the collapsed grid, all |t| ≤ 0.0075), and the SCREENED
+/// terminal (the spread grid the reduction's basin-selection lands).
+///
+/// The open question this probe answered (measured, this run): at the
+/// collapsed terminal the per-row data pull does NOT vanish and the data
+/// curvature does NOT degenerate — the 12-14 conjecture ("as the grid
+/// merges, the per-row data-pull degenerates and the prior's center is
+/// the only attractor that survives") is REFUTED at the curvature level
+/// and replaced by the PRODUCT GAUGE:
+///
+/// 1. **The collapsed terminal's coordinate block is steep and
+///    stationary.** Data-block eigenvalues [956 … 1.66e5] (the reference
+///    sits at [2.7 … 425]) — the data curvature at the merged grid is at
+///    its MAXIMUM, 1.9e4× the prior's α = 0.0498. The prior owns NOTHING
+///    there. ‖g_total‖∞ = 8.9e-4 with curvature ~1e3: the walk's early
+///    termination (17 calls) is NOT a coordinate-block event — the
+///    degeneracy that stops the walk lives in the JOINT system's decoder
+///    block (the merged grid makes the atom-B design rank-1, exactly the
+///    12-07 Gram-ratio 1e-12 receipt).
+/// 2. **The collapse is a gauge slide, not a prior victory.** The decode
+///    is `Σ_k a_k B_k[0,:] + a_k B_k[1,:]·t + O(t²)`; the row-VARYING
+///    part the data pins is the PRODUCT `B[1,:]·t`, invariant under
+///    `(t, B[1,:]) → (t/λ, λB[1,:])`. Measured: the atom-B decoder's
+///    linear row inflates 14.5× (‖B[1,:]‖ 56.06 → 812.05; atom A
+///    3.98 → 62.40), the grid collapses ~35× (spread 0.26 → 0.0075),
+///    and the data fit is preserved to 1.24e-10 — five orders BELOW the
+///    converged reference's 1.195e-5. The ARD prior `½αt²` is the
+///    slide's VALUE-level driver (it strictly decreases along the
+///    orbit); the #2822 planted smoothness nulls are the decoder's
+///    penalty-free inflation lanes; the quadratic term `B[2]·t²` and
+///    the two-atom sharing are why the orbit is only approximate (the
+///    invariant is the DECODE, not any single factor product — the
+///    variation is redistributed across atoms and basis orders).
+/// 3. **The screened terminal is the only prior-dominated state.** Its
+///    per-row weak curvature λ⁻ ≈ 1.4e-3–3.3e-3 is 15–37× BELOW α — the
+///    one place in the experiment where the ARD prior owns a direction
+///    of the coordinate landscape, and it is stationary there (‖g_total‖
+///    ≈ 1e-7 on atom B) — the #4622 weakly-data-supported null's home
+///    turf, now with the curvature ratio that defines "weakly
+///    supported": data curvature / prior curvature ≈ 0.03. The screen
+///    does not PREVENT the slide — the screened terminal's decoder rows
+///    are themselves partially inflated ([142.28, 222.30] vs the
+///    reference's [3.98, 56.06]) — it halts it partway, where the
+///    reduced basis's residual data curvature hands the weak direction
+///    to the prior.
+/// 4. **The reference's pin, quantified.** At the bound slot the data
+///    pulls OUT with 6.35e-2, the prior pulls IN with α·|t| = 4.98e-2 —
+///    a 1.28× contest, not a domination — and the KKT multiplier
+///    (g_total = 1.37e-2) puts the unconstrained axis optimum 4.2e-5
+///    BELOW `LO`: the clamp truncates a 4e-5 excursion. Every other
+///    slot is stationary to ≤ 4.8e-6. (This also sharpens the 12-14
+///    finding 8: the encoder's −0.219 optimum is a DIFFERENT basin of
+///    the same non-convex per-row quartic — the local basin's optimum is
+///    4e-5 outside the box, so the 0.78 "gap" was an inter-basin
+///    distance.)
+/// 5. **The analytic receipts.** The ARD channel's FD Hessian is exactly
+///    α·I (deviation 4.9e-8, off-diagonal 2.2e-8); the landscape law
+///    `d(total)/dt = d(data)/dt + d(ard)/dt` holds to 1.6e-11 (gradient)
+///    and 4.0e-7 (Hessian); the frozen-decoder coordinate landscape is
+///    per-row to 5.4e-12 (cross-row entries vanish) — the sparsity,
+///    smoothness, and gate channels are coordinate-constant, exactly as
+///    constructed.
+#[test]
+fn warm_start_collapse_curvature_decomposition_1117() {
+    use crate::manifold::tests_screen_probe_1117::{
+        arm_screen_suppression, arm_with_displacement_reference, take, take_displacements,
+    };
+
+    let (base, target, rho) = converged_two_atom_rank_deficient_state();
+    let k_atoms = base.k_atoms();
+    let n = base.n_obs();
+    let alpha = rho.log_ard[0][0].exp();
+    let eps = 1.0e-4_f64;
+    let reference: Vec<Array2<f64>> = base
+        .assignment
+        .coords
+        .iter()
+        .map(|coords| coords.as_matrix())
+        .collect();
+
+    // The seeding machinery, exactly as the 12-14 identification probe
+    // computes it: the encoder's row-7 optimum scaled onto the reference.
+    let encoder_state = base.clone();
+    let amplitudes = encoder_state
+        .fitted_assignment_amplitudes()
+        .expect("the fitted assignment amplitudes resolve");
+    let encodes = encoder_state
+        .amortized_encode_target(target.view(), amplitudes.view())
+        .expect("the amortized encoder prices the fixture target");
+
+    // One arm: seed row 7 at λ, run the walk (screened control or with the
+    // screen suppressed), return the term at its terminal.
+    let run_arm = |lambda: f64, suppress: bool| -> SaeManifoldTerm {
+        let mut arm = base.clone();
+        for atom in 0..k_atoms {
+            let d = arm.atoms[atom].latent_dim();
+            if d == 0 {
+                continue;
+            }
+            let mut coords = arm.assignment.coords[atom].as_matrix();
+            for axis in 0..d {
+                let delta = encodes.coords[atom][[7, axis]] - reference[atom][[7, axis]];
+                coords[[7, axis]] = reference[atom][[7, axis]] + lambda * delta;
+            }
+            let flat = Array1::from_iter(coords.iter().copied());
+            arm.assignment.coords[atom].set_flat(flat.view());
+        }
+        arm.refresh_basis_from_current_coords()
+            .expect("the basis caches refresh at the seeded coords");
+        arm_with_displacement_reference(reference.clone());
+        let suppression = suppress.then(arm_screen_suppression);
+        let value = arm
+            .penalized_quasi_laplace_criterion_with_cache(
+                target.view(),
+                &rho,
+                None,
+                60,
+                0.4,
+                1.0e-8,
+                1.0e-8,
+            )
+            .expect("the arm prices (the unscreened full-width basis never refuses)")
+            .0;
+        drop(suppression);
+        let screen = take();
+        let displacements = take_displacements();
+        let calls = screen.iter().map(|o| o.call_index).max().unwrap_or(0);
+        let spread = (0..k_atoms)
+            .flat_map(|atom| (0..n).map(move |row| (atom, row)))
+            .map(|(atom, row)| arm.assignment.coords[atom].as_matrix()[[row, 0]].abs())
+            .fold(0.0_f64, f64::max);
+        println!(
+            "[collapse fd] arm λ={lambda:.4} {}: criterion {value:.6}, {calls} screen calls, \
+             terminal grid spread {spread:.6}, row 7 ({:+.6}, {:+.6}), {} displacement reads",
+            if suppress { "(unscreened)" } else { "(screened)  " },
+            arm.assignment.coords[0].as_matrix()[[7, 0]],
+            arm.assignment.coords[1].as_matrix()[[7, 0]],
+            displacements.len()
+        );
+        arm
+    };
+
+    // The screened control FIRST (no suppression has ever existed on this
+    // thread), then the unscreened collapse — the 12-14 arm order.
+    let screened = run_arm(1.0 / 16.0, false);
+    let unscreened = run_arm(1.0 / 16.0, true);
+
+    // ── The finite-difference decomposition of one state's coordinate
+    // block ────────────────────────────────────────────────────────────
+    let slots: Vec<(usize, usize)> = (0..k_atoms)
+        .flat_map(|atom| (0..n).map(move |row| (atom, row)))
+        .collect();
+    let q = slots.len();
+    let flat_index = |atom: usize, row: usize| atom * n + row;
+
+    struct CollapseFd {
+        f0: [f64; 3],
+        g_data: Array1<f64>,
+        g_total: Array1<f64>,
+        decoder_row_norms: Vec<f64>,
+        row_blocks: Vec<(f64, f64)>,
+        worst_grad_law: f64,
+        worst_hess_law: f64,
+        worst_ard_diag: f64,
+        worst_ard_off: f64,
+        worst_cross_row: f64,
+        mean_curv_b: f64,
+        data_evals: Array1<f64>,
+    }
+
+    let decompose = |label: &str, state: &SaeManifoldTerm| -> CollapseFd {
+        let original: Vec<Array2<f64>> = state
+            .assignment
+            .coords
+            .iter()
+            .map(|coords| coords.as_matrix())
+            .collect();
+        // The probe clone: `SaeManifoldTerm::clone` resets the transient
+        // per-assembly gates, so reinstall the state's own frozen gates (the
+        // tests_collapse_prevention.rs finite-difference discipline).
+        let mut probe = state.clone();
+        probe.decoder_repulsion_gate = state.decoder_repulsion_gate.clone();
+        probe.barrier_coactivation_gate = state.barrier_coactivation_gate.clone();
+        probe.amplitude_barrier_gate = state.amplitude_barrier_gate;
+        probe.decoder_incoherence_gate = state.decoder_incoherence_gate.clone();
+
+        // Evaluate (data_fit, ard, total) at the original coordinates plus
+        // the listed per-slot deltas, restoring nothing (every read rewrites
+        // the full coordinate matrices from `original`).
+        let read_at = |probe: &mut SaeManifoldTerm,
+                       perturb: &[(usize, usize, f64)]|
+         -> [f64; 3] {
+            let mut applied: Vec<Array2<f64>> = original.clone();
+            for &(atom, row, delta) in perturb {
+                applied[atom][[row, 0]] += delta;
+            }
+            for atom in 0..applied.len() {
+                let flat = Array1::from_iter(applied[atom].iter().copied());
+                probe.assignment.coords[atom].set_flat(flat.view());
+            }
+            probe
+                .refresh_basis_from_current_coords()
+                .expect("the FD basis refresh resolves");
+            let loss = probe
+                .loss_scaled(target.view(), &rho, 1.0)
+                .expect("the loss prices the FD point");
+            let total = probe
+                .penalized_objective_total(target.view(), &rho, None, 1.0)
+                .expect("the objective prices the FD point");
+            [loss.data_fit, loss.ard, total]
+        };
+
+        // The stencil direction per slot: 0.0 = central; ±1.0 = one-sided
+        // INWARD at a bound (`set_flat` clamps, so a central minus arm that
+        // leaves the box would silently read a truncated stencil).
+        let direction: Vec<f64> = slots
+            .iter()
+            .map(|&(atom, row)| {
+                let t = original[atom][[row, 0]];
+                if t - LO < 2.0 * eps {
+                    1.0
+                } else if HI - t < 2.0 * eps {
+                    -1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        let mut g_data = Array1::<f64>::zeros(q);
+        let mut g_ard = Array1::<f64>::zeros(q);
+        let mut g_total = Array1::<f64>::zeros(q);
+        let mut h_data = Array2::<f64>::zeros((q, q));
+        let mut h_ard = Array2::<f64>::zeros((q, q));
+        let mut h_total = Array2::<f64>::zeros((q, q));
+
+        let f0 = read_at(&mut probe, &[]);
+
+        // Gradients and diagonals. At a one-sided slot `near` is f(t+s·ε)
+        // and `far` is f(t+2s·ε); at a central slot they are f(t±ε).
+        for (i, &(atom, row)) in slots.iter().enumerate() {
+            let s = direction[i];
+            let (near, far) = if s == 0.0 {
+                (
+                    read_at(&mut probe, &[(atom, row, eps)]),
+                    read_at(&mut probe, &[(atom, row, -eps)]),
+                )
+            } else {
+                (
+                    read_at(&mut probe, &[(atom, row, s * eps)]),
+                    read_at(&mut probe, &[(atom, row, 2.0 * s * eps)]),
+                )
+            };
+            let comps = [
+                (&mut g_data, &mut h_data),
+                (&mut g_ard, &mut h_ard),
+                (&mut g_total, &mut h_total),
+            ];
+            for (ci, (g, h)) in comps.into_iter().enumerate() {
+                if s == 0.0 {
+                    g[i] = (near[ci] - far[ci]) / (2.0 * eps);
+                    h[[i, i]] = (near[ci] - 2.0 * f0[ci] + far[ci]) / (eps * eps);
+                } else {
+                    g[i] = (-3.0 * f0[ci] + 4.0 * near[ci] - far[ci]) / (2.0 * s * eps);
+                    h[[i, i]] = (f0[ci] - 2.0 * near[ci] + far[ci]) / (eps * eps);
+                }
+            }
+        }
+
+        // Off-diagonals: the 4-point stencil at central-central pairs; a
+        // forward difference in the one-sided slot(s) otherwise (f(0) is a
+        // true zero offset there, not −ε).
+        for i in 0..q {
+            for j in (i + 1)..q {
+                let (ai, ri) = slots[i];
+                let (aj, rj) = slots[j];
+                let (si, sj) = (direction[i], direction[j]);
+                let i_off: [f64; 2] = if si == 0.0 { [eps, -eps] } else { [si * eps, 0.0] };
+                let j_off: [f64; 2] = if sj == 0.0 { [eps, -eps] } else { [sj * eps, 0.0] };
+                let hi = if si == 0.0 { 2.0 * eps } else { si * eps };
+                let hj = if sj == 0.0 { 2.0 * eps } else { sj * eps };
+                let f11 = read_at(&mut probe, &[(ai, ri, i_off[0]), (aj, rj, j_off[0])]);
+                let f10 = read_at(&mut probe, &[(ai, ri, i_off[0]), (aj, rj, j_off[1])]);
+                let f01 = read_at(&mut probe, &[(ai, ri, i_off[1]), (aj, rj, j_off[0])]);
+                let f00 = read_at(&mut probe, &[(ai, ri, i_off[1]), (aj, rj, j_off[1])]);
+                let blocks = [&mut h_data, &mut h_ard, &mut h_total];
+                for (ci, h) in blocks.into_iter().enumerate() {
+                    let v = (f11[ci] - f10[ci] - f01[ci] + f00[ci]) / (hi * hj);
+                    h[[i, j]] = v;
+                    h[[j, i]] = v;
+                }
+            }
+        }
+
+        // (a) the coordinate-landscape law: total − (data + ard) is
+        // coordinate-constant, so its gradient and Hessian vanish at FD
+        // precision.
+        let mut worst_grad_law = 0.0_f64;
+        let mut worst_hess_law = 0.0_f64;
+        for i in 0..q {
+            worst_grad_law = worst_grad_law.max((g_total[i] - g_data[i] - g_ard[i]).abs());
+            for j in 0..q {
+                worst_hess_law =
+                    worst_hess_law.max((h_total[[i, j]] - h_data[[i, j]] - h_ard[[i, j]]).abs());
+            }
+        }
+
+        // (b) the ARD block: exactly α on the diagonal, zero off it.
+        let mut worst_ard_diag = 0.0_f64;
+        let mut worst_ard_off = 0.0_f64;
+        for i in 0..q {
+            worst_ard_diag = worst_ard_diag.max((h_ard[[i, i]] - alpha).abs());
+            for j in 0..q {
+                if i != j {
+                    worst_ard_off = worst_ard_off.max(h_ard[[i, j]].abs());
+                }
+            }
+        }
+
+        // (c) the data block's structure: cross-row entries (the per-row
+        // independence of the frozen-decoder coordinate landscape) and the
+        // per-row 2×2 spectra.
+        let mut worst_cross_row = 0.0_f64;
+        for i in 0..q {
+            for j in 0..q {
+                if slots[i].1 != slots[j].1 {
+                    worst_cross_row = worst_cross_row.max(h_data[[i, j]].abs());
+                }
+            }
+        }
+        let row_blocks: Vec<(f64, f64)> = (0..n)
+            .map(|row| {
+                let a = h_data[[flat_index(0, row), flat_index(0, row)]];
+                let b = h_data[[flat_index(1, row), flat_index(1, row)]];
+                let c = h_data[[flat_index(0, row), flat_index(1, row)]];
+                let half = 0.5 * (a + b);
+                let disc = ((0.5 * (a - b)).powi(2) + c * c).sqrt();
+                (half - disc, half + disc)
+            })
+            .collect();
+
+        // The atom-B mean direction (the merge direction the collapse
+        // travels along) and the full data-block spectrum.
+        let ones_b: Array1<f64> = Array1::from_iter((0..q).map(|i| {
+            if slots[i].0 == 1 {
+                1.0 / (n as f64).sqrt()
+            } else {
+                0.0
+            }
+        }));
+        let mean_curv_b = ones_b.dot(&h_data.dot(&ones_b));
+        let mut h_data_sym = h_data.clone();
+        for i in 0..q {
+            for j in 0..i {
+                let v = 0.5 * (h_data_sym[[i, j]] + h_data_sym[[j, i]]);
+                h_data_sym[[i, j]] = v;
+                h_data_sym[[j, i]] = v;
+            }
+        }
+        let (data_evals, data_evecs) = h_data_sym
+            .eigh(Side::Lower)
+            .expect("the data Hessian eigendecomposes");
+        // The most-negative eigenvector's atom-B row profile: the
+        // degenerate direction's shape, read per slot.
+        let worst_vec = data_evecs.column(0).to_owned();
+
+        // ── prints ─────────────────────────────────────────────────────
+        // The decoder rows coupled to the linear basis function (row 1 of
+        // the patch basis `[1, t, t²]`) — the inflation lane of the
+        // product gauge. On the screened terminal atom B's basis is the
+        // REDUCED frame, so its row norm is not frame-comparable with the
+        // unreduced states.
+        let decoder_row_norms: Vec<f64> = (0..state.atoms.len())
+            .map(|atom| {
+                let decoder = state.atoms[atom].decoder_coefficients();
+                decoder
+                    .row(1)
+                    .iter()
+                    .map(|v| v * v)
+                    .sum::<f64>()
+                    .sqrt()
+            })
+            .collect();
+        println!(
+            "[collapse fd] {label}: f0 (data, ard, total) = ({:.3e}, {:.3e}, {:.3e}); \
+             α = {alpha:.9}; decoder linear-row norms {:?}",
+            f0[0],
+            f0[1],
+            f0[2],
+            decoder_row_norms
+        );
+        for i in 0..q {
+            let (atom, row) = slots[i];
+            println!(
+                "[collapse fd] {label} slot (atom {atom}, row {row}): t {:+.6}{}, \
+                 g_data {:+.6e}, g_ard {:+.6e}, g_total {:+.6e}, h_data {:+.6e}, \
+                 h_ard {:+.6e}",
+                original[atom][[row, 0]],
+                if direction[i] != 0.0 { " (one-sided)" } else { "" },
+                g_data[i],
+                g_ard[i],
+                g_total[i],
+                h_data[[i, i]],
+                h_ard[[i, i]]
+            );
+        }
+        for row in 0..n {
+            println!(
+                "[collapse fd] {label} row-block {row}: data eigenvalues \
+                 ({:+.6e}, {:+.6e})",
+                row_blocks[row].0, row_blocks[row].1
+            );
+        }
+        println!(
+            "[collapse fd] {label}: landscape-law residuals (grad {worst_grad_law:.2e}, \
+             hess {worst_hess_law:.2e}); ARD block (diag−α {worst_ard_diag:.2e}, off \
+             {worst_ard_off:.2e}); cross-row max {worst_cross_row:.2e}; atom-B \
+             mean-direction data curvature {mean_curv_b:+.6e}"
+        );
+        let evals_str: Vec<String> = data_evals.iter().map(|v| format!("{v:+.3e}")).collect();
+        println!("[collapse fd] {label}: data spectrum (ascending): [{}]", evals_str.join(", "));
+        let vec_str: Vec<String> = (0..q)
+            .map(|i| format!("{:+.3}", worst_vec[i]))
+            .collect();
+        println!(
+            "[collapse fd] {label}: most-negative eigenvector (atom-major, rows 0-7 per atom): \
+             [{}]",
+            vec_str.join(", ")
+        );
+
+        CollapseFd {
+            f0,
+            g_data,
+            g_total,
+            decoder_row_norms,
+            row_blocks,
+            worst_grad_law,
+            worst_hess_law,
+            worst_ard_diag,
+            worst_ard_off,
+            worst_cross_row,
+            mean_curv_b,
+            data_evals,
+        }
+    };
+
+    let reference_fd = decompose("reference", &base);
+    let unscreened_fd = decompose("unscreened terminal", &unscreened);
+    let screened_fd = decompose("screened terminal", &screened);
+
+    // The state-comparison summary: the decomposition's verdict table.
+    for (label, fd) in [
+        ("reference", &reference_fd),
+        ("unscreened terminal", &unscreened_fd),
+        ("screened terminal", &screened_fd),
+    ] {
+        let g_data_inf = fd.g_data.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+        let g_total_inf = fd.g_total.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+        let data_min = fd.data_evals[0];
+        let data_max = fd.data_evals[q - 1];
+        let min_block = fd
+            .row_blocks
+            .iter()
+            .map(|block| block.0)
+            .fold(f64::INFINITY, f64::min);
+        let hess_law = fd.worst_hess_law;
+        println!(
+            "[collapse fd] SUMMARY {label}: ‖g_data‖∞ {g_data_inf:.4e}, ‖g_total‖∞ \
+             {g_total_inf:.4e}, data λ_min {data_min:.4e}, data λ_max {data_max:.4e}, \
+             min per-row block λ⁻ {min_block:.4e}, atom-B mean-direction curvature \
+             {:+.4e}, hess-law residual {hess_law:.2e}",
+            fd.mean_curv_b
+        );
+    }
+
+    // ── pins (measured this session; the receipts are in the docstring) ─
+    assert_eq!(q, 16, "the fixture's coordinate block is 2 atoms × 8 rows");
+
+    // (0) the analytic receipts, at FD-noise level.
+    for fd in [&reference_fd, &unscreened_fd, &screened_fd] {
+        assert!(
+            fd.worst_ard_diag < 1.0e-6,
+            "the ARD channel's FD diagonal must be α (measured deviation {})",
+            fd.worst_ard_diag
+        );
+        assert!(
+            fd.worst_ard_off < 1.0e-6,
+            "the ARD channel's FD off-diagonal must vanish (measured {})",
+            fd.worst_ard_off
+        );
+        assert!(
+            fd.worst_grad_law < 1.0e-9,
+            "the coordinate-landscape law d(total)/dt = d(data)/dt + d(ard)/dt must hold \
+             (measured deviation {})",
+            fd.worst_grad_law
+        );
+        assert!(
+            fd.worst_hess_law < 1.0e-5,
+            "the Hessian form of the landscape law must hold (measured {})",
+            fd.worst_hess_law
+        );
+        assert!(
+            fd.worst_cross_row < 1.0e-8,
+            "the frozen-decoder coordinate landscape is per-row: cross-row data curvature \
+             must vanish (measured {})",
+            fd.worst_cross_row
+        );
+    }
+
+    // (1) the reference's pin: the force balance at the active bound.
+    let pin_slot = flat_index(1, 7);
+    assert!(
+        (0.05..0.08).contains(&reference_fd.g_data[pin_slot]),
+        "the pin's data pull points OUT of the box (measured {})",
+        reference_fd.g_data[pin_slot]
+    );
+    assert!(
+        (0.008..0.02).contains(&reference_fd.g_total[pin_slot]),
+        "the pin's KKT multiplier g_total > 0 — the clamp truncates a real outward pull \
+         (measured {})",
+        reference_fd.g_total[pin_slot]
+    );
+    let interior_max = (0..q)
+        .filter(|&i| i != pin_slot)
+        .map(|i| reference_fd.g_total[i].abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        interior_max < 1.0e-4,
+        "every interior slot of the reference is stationary (measured max {})",
+        interior_max
+    );
+    let reference_weak = reference_fd
+        .row_blocks
+        .iter()
+        .map(|block| block.0)
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        reference_weak > 2.0,
+        "the reference's row-block weak directions are data-dominated, ≫ α (measured {})",
+        reference_weak
+    );
+
+    // (2) THE INVERSION: the collapsed terminal's coordinate block is steep
+    //     and stationary — the prior owns nothing there.
+    assert!(
+        unscreened_fd.data_evals[0] > 100.0,
+        "the collapsed terminal's data λ_min dwarfs α = {alpha} (measured {})",
+        unscreened_fd.data_evals[0]
+    );
+    assert!(
+        unscreened_fd.data_evals[0] > 50.0 * reference_fd.data_evals[0],
+        "the collapse INFLATES the coordinate-block data curvature (measured {} vs the \
+         reference's {})",
+        unscreened_fd.data_evals[0],
+        reference_fd.data_evals[0]
+    );
+    let terminal_grad = unscreened_fd
+        .g_total
+        .iter()
+        .fold(0.0_f64, |m, &v| m.max(v.abs()));
+    assert!(
+        terminal_grad < 1.0e-2,
+        "the collapsed terminal is coordinate-block stationary — the walk's early stop is \
+         NOT a coordinate-block event (measured ‖g_total‖∞ {})",
+        terminal_grad
+    );
+
+    // (3) the product gauge: the decoder's linear row inflates as the grid
+    //     collapses, and the data fit is preserved.
+    assert!(
+        unscreened_fd.decoder_row_norms[1] > 10.0 * reference_fd.decoder_row_norms[1],
+        "the atom-B decoder's linear row inflates with the collapse (measured {} vs the \
+         reference's {})",
+        unscreened_fd.decoder_row_norms[1],
+        reference_fd.decoder_row_norms[1]
+    );
+    assert!(
+        unscreened_fd.f0[0] < reference_fd.f0[0],
+        "the gauge slide preserves the data fit exactly (measured {} vs the reference's {})",
+        unscreened_fd.f0[0],
+        reference_fd.f0[0]
+    );
+    assert!(
+        unscreened_fd.f0[0] < 1.0e-5,
+        "the collapsed terminal reconstructs the target to < 1e-5 (measured {})",
+        unscreened_fd.f0[0]
+    );
+    assert!(
+        unscreened_fd.mean_curv_b > 100.0 * reference_fd.mean_curv_b,
+        "the atom-B mean (merge) direction's data curvature inflates with the collapse \
+         (measured {} vs the reference's {})",
+        unscreened_fd.mean_curv_b,
+        reference_fd.mean_curv_b
+    );
+
+    // (4) the screened terminal: the only prior-dominated direction.
+    let screened_weak = screened_fd
+        .row_blocks
+        .iter()
+        .map(|block| block.0)
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        (1.0e-4..alpha / 10.0).contains(&screened_weak),
+        "the screened terminal's row-block weak direction is the experiment's only \
+         prior-dominated direction: below α/10 and above zero (measured {} vs α = {alpha})",
+        screened_weak
+    );
+    assert!(
+        screened_fd.f0[0] > 0.05,
+        "the screened (spread) state pays for its spread in data fit (measured {})",
+        screened_fd.f0[0]
+    );
+    let screened_b_grad = (0..n)
+        .map(|row| screened_fd.g_total[flat_index(1, row)].abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        screened_b_grad < 1.0e-5,
+        "the screened terminal is stationary on its prior-dominated atom-B block \
+         (measured {})",
+        screened_b_grad
+    );
+}
