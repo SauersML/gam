@@ -936,8 +936,13 @@
   An interval can also become narrower, where the chosen parameter smooths less than most of those
   the data allow, so a corrected standard error can lie below the conditional one. For a response
   that is not Gaussian the average rests on the quadratic approximation of the likelihood at the fit.
-  Other survival and location-scale models, and fits too large for a dense covariance, keep the
-  first-order correction. The corrected AIC counts the first-order one everywhere.
+  The corrected AIC counts the first-order correction everywhere.
+
+  **Not covered yet:** other survival models, models with several predictors (location-scale,
+  flexible-link and marginal-slope models) and fits too large for a dense covariance keep the
+  first-order correction. Their intervals are still too narrow where the data hardly support a term.
+  In a Gaussian location-scale fit with thirty weak groups the 95 % intervals hold the truth in 88 %
+  of cases, and in 63 % where the group variance is estimated at zero, exactly as before.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:
@@ -980,13 +985,12 @@
   the fit without the bound did in 89.9 %. The gap was in the tables whose group variance is
   estimated at zero, one in six, where they held it in 64 % of cases; in the others it was 95 %. The
   extra width had hidden it. With the average, on 200 tables of this kind, they hold the truth in
-  95.0 % of cases, with the bound and without it. The tables with a group variance of zero were not
-  counted separately again.
+  95.0 % of cases, with the bound and without it, and in 91 % where the group variance is estimated
+  at zero. Without the bound that was 65 % before, and with it 97 % at 1.8 times the width.
 
-  An increasing smooth with flat stretches still covers too little (gam#4633): with this change alone
-  its 95 % band held the truth in 80 % of cases, where the smooth without the constraint is at 95 %;
-  it was 81 % before. This was not measured again with the average. Of 400 increasing smooths, 9 had
-  no corrected interval before; with this change all have one.
+  An increasing smooth with flat stretches still covers too little (gam#4633): its 95 % band holds
+  the truth in 81 % of cases, as before, where the smooth without the constraint is at 95 %. Of 400
+  increasing smooths, 9 had no corrected interval before; now all have one.
 
 - **`curv()` recovers the sign of κ on data from its own kernel family, reports its range on the
   distance-kernel face when the profile reaches it, and certifies a κ̂ resting on a derived chart
