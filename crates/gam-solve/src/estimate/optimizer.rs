@@ -4,8 +4,8 @@
 //! The stages run in this order, each in its own module:
 //!
 //! 1. the response's units for a Gaussian search ([`response_units`]);
-//! 2. the outer search over ρ and any link shape ([`search`]), alternating with a
-//!    Negative-Binomial `θ` where that is estimated ([`negbin_theta`]);
+//! 2. the outer search over ρ and any parameter of the link or the likelihood
+//!    ([`search`]);
 //! 3. the accept fit at the certified point;
 //! 4. its inference ([`inference`], [`identified_rank`], [`smoothing_mixture`]),
 //!    from the certified factors in [`inference_factor`].
@@ -23,7 +23,6 @@ use std::sync::atomic::Ordering;
 mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
-mod negbin_theta;
 mod response_units;
 mod search;
 mod smoothing_mixture;
@@ -35,7 +34,6 @@ pub(crate) use search::freeze_lambda_search_nuisance_at_canonical_anchor;
 use inference::{
     AcceptedFit, CoefficientCovariance, FittedDispersion, ModeFactors, reserve_inference_memory,
 };
-use negbin_theta::{NegbinAlternation, NegbinRound};
 use search::{Restart, SearchProblem, ShapeSearch, install_shape};
 
 /// Fit an external design. `heuristic_log_lambdas` is where the smoothing search
@@ -120,6 +118,7 @@ pub(crate) fn optimize_external_design_with_specs(
         None,
         constraints.clone(),
     )?;
+    install_shape(&mut state, &cfg);
     reject_prefit_unpenalized_rank_deficiency(
         w,
         state.x(),
@@ -137,19 +136,6 @@ pub(crate) fn optimize_external_design_with_specs(
         .likelihood
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    let mut negbin = None;
-    if let gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
-        theta,
-        estimated: true,
-    } = scale
-    {
-        // The estimated family's `θ` is where the alternation starts, so a
-        // checkpoint of an exhausted one can be resumed.
-        state
-            .frozen_negbin_theta
-            .store(theta.value().to_bits(), Ordering::Relaxed);
-        negbin = Some(NegbinAlternation::new(opts.max_iter));
-    }
     // Before any warm start can reach the state (#2363).
     freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, k, heuristic_log_lambdas, 0)?;
     // `W` is the working weight at the cold P-IRLS start under the frozen
@@ -182,37 +168,37 @@ pub(crate) fn optimize_external_design_with_specs(
         domain,
     };
 
+    let mut cfg = cfg;
     let mut restart: Option<Restart> = None;
     let mut lower_face_probe = None;
-    let (mut outer, joint_fit) = loop {
-        let mut outer = if let Some(shape) = &shape {
-            search.over_rho_and_shape(&mut state, shape)?
-        } else {
-            let (outer, probe) = search.over_rho(&mut state, restart.as_ref())?;
-            lower_face_probe = probe.or(lower_face_probe);
-            outer
-        };
-        let mut joint_fit = None;
-        if let Some(alternation) = &mut negbin {
-            match alternation.judge(&state, y, w, &search.domain, &mut outer)? {
-                NegbinRound::Certified(fit) => joint_fit = Some(fit),
-                NegbinRound::ThetaMoved => {
-                    restart = Some(Restart {
-                        rho: outer.rho,
-                        ..restart.unwrap_or_default()
-                    });
-                    continue;
-                }
+    let mut outer = loop {
+        let outer = match &shape {
+            Some(shape) if restart.is_none() => {
+                let (mut outer, probe) = search.over_rho_and_shape(&mut state, shape)?;
+                lower_face_probe = probe;
+                cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
+                install_shape(&mut state, &cfg);
+                // The curvature in ρ at this shape.
+                outer.final_hessian = outer
+                    .final_hessian
+                    .map(|hessian| hessian.slice(s![..k, ..k]).to_owned());
+                outer
             }
-        }
+            _ => {
+                let (outer, probe) = search.over_rho(&mut state, restart.as_ref())?;
+                lower_face_probe = probe.or(lower_face_probe);
+                outer
+            }
+        };
         // An admitted correction changes the criterion, so the search goes on
         // under it from this optimum (#1082). The band the certificate judged
         // the criterion in is what the correction is resolved to (#3004).
-        if shape.is_none()
+        let rho = outer.rho.slice(s![..k]).to_owned();
+        if shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
             && certified_optimum(&outer)
             && state.block_correction_admission_deferred()
             && state.decide_block_correction_admission(
-                &outer.rho,
+                &rho,
                 outer
                     .criterion_certificate
                     .as_ref()
@@ -221,13 +207,12 @@ pub(crate) fn optimize_external_design_with_specs(
             )?
         {
             restart = Some(Restart {
-                rho: outer.rho,
-                corrected: true,
+                rho,
                 curvature: outer.final_hessian,
             });
             continue;
         }
-        break (outer, joint_fit);
+        break outer;
     };
     if !outer.rho.is_empty() && !certified_optimum(&outer) {
         return Err(EstimationError::RemlDidNotConverge {
@@ -249,10 +234,6 @@ pub(crate) fn optimize_external_design_with_specs(
     // The rest reads the criterion and its inner state at the certified point
     // itself: a search's last evaluation can be a refused trial.
     let rho = outer.rho.slice(s![..k]).to_owned();
-    let cfg = match &shape {
-        Some(shape) => Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?),
-        None => cfg,
-    };
     install_shape(&mut state, &cfg);
     let mut finalgrad_norm = 0.0;
     if k > 0 {
@@ -268,10 +249,7 @@ pub(crate) fn optimize_external_design_with_specs(
         outer.final_grad_norm = Some(finalgrad_norm);
     }
 
-    let accepted = match joint_fit {
-        Some(fit) => fit,
-        None => accept_fit(&state, &cfg, units, constraints.as_ref(), y, w, offset, &rho)?,
-    };
+    let accepted = accept_fit(&state, &cfg, units, constraints.as_ref(), y, w, offset, &rho)?;
     // A row of zero weight is an absent row, so it is not counted (#584).
     let rows = w.iter().filter(|&&weight| weight > 0.0).count();
     let gaussian = cfg.likelihood.spec.is_gaussian_identity();
@@ -542,7 +520,18 @@ fn accept_fit(
             Some(units) => Arc::new(units.restore(&cache)),
             None => cache,
         });
-    let config = cfg.as_pirls_config();
+    let mut config = cfg.as_pirls_config();
+    // The outer search estimated `θ`; the solve holds it there.
+    let searched_theta = match config.likelihood.spec.response {
+        ResponseFamily::NegativeBinomial {
+            theta,
+            theta_fixed: false,
+        } => Some(theta),
+        _ => None,
+    };
+    if let Some(theta) = searched_theta {
+        config.likelihood = config.likelihood.with_negbin_theta_frozen_for_search(theta);
+    }
     let rho = LogSmoothingParamsView::new(rho.view())?;
     let solve = |start: Option<&Coefficients>| {
         pirls::fit_model_for_fixed_rho_configured(
@@ -567,6 +556,12 @@ fn accept_fit(
             true,
             None,
         )
+        .map(|(mut fit, _)| {
+            if searched_theta.is_some() {
+                fit.likelihood = cfg.likelihood.clone();
+            }
+            fit
+        })
     };
     // The search's last mode is at this ρ, in the units the search read.
     if units.is_none() {
@@ -576,13 +571,13 @@ fn accept_fit(
             .expect("warm-start beta lock poisoned")
             .clone();
         if let Some(mode) = mode
-            && let Ok((fit, _)) = solve(Some(&mode))
+            && let Ok(fit) = solve(Some(&mode))
             && fit.status.is_converged()
         {
             return Ok(fit);
         }
     }
-    Ok(solve(None)?.0)
+    solve(None)
 }
 
 /// `Σ w(y − η)²`, exactly zero where every residual is the rounding of the `terms`

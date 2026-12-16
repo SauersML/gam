@@ -3274,22 +3274,28 @@ impl<'a> RemlState<'a> {
         self.invalidate_link_dependent_state();
     }
 
-    /// Take the next evaluation at the Student-t `(σ, ν)` of `likelihood`; a no-op
+    /// Take the next evaluation at the parameters of `likelihood` that are searched
+    /// with ρ, the Student-t `(σ, ν)` or an estimated negative-binomial `θ`; a no-op
     /// for every other family. They are outer hyperparameters on the same footing
     /// as a flexible link's shape, so a change invalidates exactly what
     /// [`Self::set_link_states`] does.
-    pub(crate) fn set_student_t_state(&mut self, likelihood: &GlmLikelihoodSpec) {
-        let (Some(Ok(current)), Some(Ok((sigma, nu)))) = (
-            self.config.likelihood.student_t_parameters(),
-            likelihood.student_t_parameters(),
-        ) else {
-            return;
-        };
-        if current == (sigma, nu) {
+    pub(crate) fn set_likelihood_parameters(&mut self, likelihood: &GlmLikelihoodSpec) {
+        match likelihood.spec.response {
+            ResponseFamily::StudentT { .. } => {}
+            // Every inner solve holds `θ` where this pins it.
+            ResponseFamily::NegativeBinomial {
+                theta,
+                theta_fixed: false,
+            } => self
+                .frozen_negbin_theta
+                .store(theta.to_bits(), Ordering::Relaxed),
+            _ => return,
+        }
+        if self.config.likelihood.spec.response == likelihood.spec.response {
             return;
         }
         let mut config = self.config.as_ref().clone();
-        config.likelihood = config.likelihood.clone().with_student_t(sigma, nu);
+        config.likelihood = likelihood.clone();
         self.config = Arc::new(config);
         *self
             .persistent_warm_start_key
@@ -3954,20 +3960,8 @@ impl<'a> RemlState<'a> {
         let resolved_likelihood_scale = likelihood
             .resolved_scale()
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        // Negative-Binomial λ-search θ freeze (#1082). With θ estimated,
-        // the inner solver re-derives θ from each outer iterate's warm-start
-        // η, so the NB working response / deviance / penalty-logdet — and
-        // thus the REML criterion — drift every outer evaluation, defeating
-        // the projected-gradient convergence test and grinding the loop to
-        // max_iter. Once the first non-screening solve has fixed a
-        // data-driven θ (captured into `frozen_negbin_theta` by
-        // `execute_pirls_if_needed`), pin every subsequent λ-search inner
-        // solve to that value so
-        // `F(ρ) = REML(ρ, θ_frozen)` is a stationary function of ρ. θ is
-        // still ML-refreshed at the single final reported fit (the
-        // `refine_dispersion_at_converged_eta = true` accept-fit in
-        // `optimizer.rs`), exactly as the dispersion-at-converged-η contract
-        // requires. No effect on non-NB or user-fixed-θ specs.
+        // The criterion is a function of (ρ, θ), so an inner solve holds θ where the
+        // search put it (#1082).
         apply_frozen_search_scale(
             likelihood,
             matches!(
@@ -7317,8 +7311,7 @@ impl<'a> RemlState<'a> {
             .likelihood
             .resolved_scale()
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        // Capture the data-driven NB θ from the first converged λ-search solve
-        // and freeze it for the rest of the search (#1082).
+        // A search over ρ alone takes θ from its first converged solve (#1082).
         if matches!(
             resolved_likelihood_scale,
             gam_problem::ResolvedLikelihoodScale::NegativeBinomial {

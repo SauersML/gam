@@ -476,9 +476,6 @@ fn estimation_error_to_pyerr_with_message(err: &EstimationError, message: String
         EstimationError::BlockRemlDidNotConverge { .. } => {
             RemlConvergenceError::new_err(message)
         }
-        EstimationError::NegativeBinomialAlternationDidNotConverge { .. } => {
-            RemlConvergenceError::new_err(message)
-        }
         // The post-REML (beta, phi) alternation is an inner mean re-solve at a
         // refreshed precision; its failure is a P-IRLS certification failure.
         EstimationError::BetaPrecisionRefinementDidNotConverge { .. } => {

@@ -161,6 +161,6 @@ mod score_test_working_residual_3832_tests;
 #[cfg(test)]
 mod smoothing_correction_refusal_1561_tests;
 #[cfg(test)]
-mod student_t_laml_tests;
+mod likelihood_parameter_laml_tests;
 #[cfg(test)]
 mod wide_design_reml_derivatives_tests;

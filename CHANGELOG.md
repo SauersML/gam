@@ -1098,22 +1098,15 @@
   gone. The ring rung is unchanged: it keeps its EM, its fixed-point certificate and its
   Schwarz price, and the shared `bic_half` column now carries a Laplace `−ln Z` for the
   free rung beside a Schwarz value for the ring one, which its doc states.
-- **The negative-binomial joint certificate names the component of its theta bound it
-  could not derive, instead of pricing it at zero** (#4560). The `(theta, rho, beta)`
-  certificate judges the theta-score Newton residual against the score's own rounding band
-  plus the displacement the rho and beta certificates still leave the theta root in. Every
-  piece of that displacement that could not be formed silently became `0.0`: a missing
-  eta-gradient, a mode that does not move by the assumed law, an unrecorded inner KKT
-  tolerance, an unavailable rho curvature, an indefinite judged curvature, and a non-finite
-  sum all collapsed to the same value, and so did a log-theta curvature that is not finite
-  and positive. A zero there is not conservative. It shrinks the resolution the certificate
-  demands, so a round refuses a point it has no evidence against, and the refusal
-  `NegativeBinomialAlternationDidNotConverge` could not tell a stalled alternation from an
-  allowance that was never formed. The displacement is now derived or named:
-  `negbin_theta_joint_bound` returns the missing `NegbinRootDisplacementGap`, a round whose
-  resolution has an underived component neither certifies nor competes for the best
-  checkpoint, and the refusal reports the rounding band and the displacement separately, the
-  latter as a value or as the component that is absent.
+- **A negative-binomial fit estimates `theta` with the smoothing parameters, as one optimum of
+  the LAML criterion** (#1448, #3349, #4560). `theta` was the maximum-likelihood value at the
+  fitted mean, found in turns with the smoothing parameters, and the certificate for the pair
+  could not be formed where the counts hardly inform a smoothing direction or a shape
+  constraint binds. Of 30 `te(x, z, k=7)` fits on 300 simulated rows, 19 were refused after 200
+  rounds. `ln theta` is now a coordinate of the outer search with exact first and second
+  derivatives, under the same certificate as the smoothing parameters. **Behavior change:**
+  `theta` is the LAML estimate, which charges for the degrees of freedom the mean uses, as
+  mgcv's `nb()` does under REML. The error `NegativeBinomialAlternationDidNotConverge` is gone.
 
 - **A pure-Duchon closed-form penalty refuses a centre set with no separation, where the cause
   is visible** (gam#2469). Outside the regimes `closed_form_penalty::self_pair_bundle` covers,

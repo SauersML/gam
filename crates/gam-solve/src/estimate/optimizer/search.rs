@@ -1,5 +1,5 @@
 //! The outer searches of a standard fit: over ρ alone, or over ρ and the shape
-//! coordinates of a flexible link or a Student-t response.
+//! parameters of a flexible link or of the likelihood.
 
 use super::*;
 use crate::estimate::evaluation::materialize_link_outer_hessian;
@@ -30,26 +30,35 @@ pub(super) struct SearchProblem<'a> {
     pub(super) domain: ResolvabilityDomain,
 }
 
-/// An earlier search's end that the next one continues from.
-#[derive(Default)]
+/// The certified Laplace optimum a search continues from under the #784
+/// correction admitted there (#1082).
 pub(super) struct Restart {
     pub(super) rho: Array1<f64>,
-    /// The #784 correction was admitted at a certified Laplace optimum, so the
-    /// criterion now carries it (#1082).
-    pub(super) corrected: bool,
-    /// That optimum's exact outer Hessian, for the corrected search's BFGS.
+    /// The exact outer Hessian there, for the corrected search's BFGS.
     pub(super) curvature: Option<Array2<f64>>,
 }
 
 impl SearchProblem<'_> {
-    fn outer_problem(
-        &self,
-        state: &RemlState<'_>,
-        lower: Array1<f64>,
-        upper: Array1<f64>,
-    ) -> OuterProblem {
-        OuterProblem::new(lower.len())
+    /// The search over ρ and, behind it, the coordinates of `shape`.
+    fn outer_problem(&self, state: &RemlState<'_>, shape: Option<&ShapeSearch>) -> OuterProblem {
+        let domain = &self.domain;
+        let tail = shape.map_or(0, ShapeSearch::dim);
+        let (lower, upper) = shape.map_or_else(Default::default, |shape| {
+            shape.bounds(self.cfg.link_function())
+        });
+        let limits = |of_rho: &[bool]| [of_rho, &vec![false; tail]].concat();
+        OuterProblem::new(domain.lower.len() + tail)
+            .with_psi_dim(tail)
             .with_gradient(Derivative::Analytic)
+            .with_hessian(if shape.is_some() || state.declares_analytic_outer_hessian() {
+                DeclaredHessianForm::Either
+            } else {
+                DeclaredHessianForm::Unavailable
+            })
+            // The EFS step models the penalty traces of the gradient. The
+            // constrained Laplace term adds a part that is no penalty trace, so
+            // its fixed point belongs to another criterion (gam#2765).
+            .with_disable_fixed_point(state.fit_prices_constrained_laplace())
             .with_barrier(BarrierConfig::from_constraints(self.constraints))
             .with_tolerance(self.cfg.reml_convergence_tolerance)
             .with_inner_progress_feedback(InnerProgressFeedback {
@@ -62,7 +71,13 @@ impl SearchProblem<'_> {
             })
             .with_problem_size(self.weights.len(), self.columns)
             .with_information_count(outer_information_count(self.scale, self.weights))
-            .with_bounds(lower, upper)
+            .with_bounds(joint(&domain.lower, lower), joint(&domain.upper, upper))
+            .with_limit_faces(limits(&domain.lower_is_limit), limits(&domain.upper_is_limit))
+            // One coordinate layout for every order the terms and tensor margins
+            // may be written in (#1538, #1539). The shape stays behind ρ.
+            .with_rho_canonical_keys(state.canonical_rho_keys(domain.lower.len()).map(|keys| {
+                keys.into_iter().chain(std::iter::repeat_n(u64::MAX, tail)).collect()
+            }))
     }
 
     /// Search ρ from one start, then from the least-penalized face when the
@@ -75,26 +90,11 @@ impl SearchProblem<'_> {
     ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
         let domain = &self.domain;
         let analytic_hessian = state.declares_analytic_outer_hessian();
-        let corrected = restart.is_some_and(|restart| restart.corrected);
-        let mut problem = self
-            .outer_problem(state, domain.lower.clone(), domain.upper.clone())
-            .with_hessian(if analytic_hessian {
-                DeclaredHessianForm::Either
-            } else {
-                DeclaredHessianForm::Unavailable
-            })
-            // The EFS step models the penalty traces of the gradient. The
-            // constrained Laplace term adds a part that is no penalty trace, so
-            // its fixed point belongs to another criterion (gam#2765).
-            .with_disable_fixed_point(state.fit_prices_constrained_laplace())
-            .with_limit_faces(domain.lower_is_limit.clone(), domain.upper_is_limit.clone())
-            // One coordinate layout for every order the terms and tensor margins
-            // may be written in (#1538, #1539).
-            .with_rho_canonical_keys(state.canonical_rho_keys(domain.lower.len()));
+        let corrected = restart.is_some();
+        let mut problem = self.outer_problem(state, None);
         if let Some(Restart {
             rho,
             curvature: Some(hessian),
-            ..
         }) = restart
         {
             problem = problem.with_initial_curvature(rho.clone(), hessian.clone());
@@ -107,7 +107,7 @@ impl SearchProblem<'_> {
             first = first.with_cache_session(session);
         }
         let certified = run_over_rho(state, &first, analytic_hessian, corrected)?;
-        if restart.is_some() || domain.lower.is_empty() {
+        if corrected || domain.lower.is_empty() {
             return Ok((certified, None));
         }
         probe_face_for_a_lower_basin(
@@ -148,45 +148,71 @@ impl SearchProblem<'_> {
             .unwrap_or(anchor))
     }
 
-    /// Search `(ρ, shape)` jointly on the LAML, with no prior on the shape.
+    /// Search `(ρ, shape)` jointly on the LAML, with no prior on the shape, and
+    /// probe the least-penalized face as [`Self::over_rho`] does.
     pub(super) fn over_rho_and_shape(
         &self,
         state: &mut RemlState<'_>,
         shape: &ShapeSearch,
+    ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
+        let k = self.domain.lower.len();
+        let problem = self.outer_problem(state, Some(shape));
+        let mut first = problem
+            .clone()
+            .with_initial_rho(joint(&self.start_rho(state, None)?, shape.start()));
+        if let Some(session) = state.outer_cache_session() {
+            first = first.with_cache_session(session);
+        }
+        let certified = self.run_over_rho_and_shape(state, &first, shape)?;
+        if k == 0 {
+            return Ok((certified, None));
+        }
+        let face = joint(&self.domain.lower, certified.rho.slice(s![k..]).to_vec());
+        probe_face_for_a_lower_basin(
+            state,
+            certified,
+            face,
+            |state, theta| self.criterion_at_shape(state, shape, theta),
+            |state, start| {
+                self.run_over_rho_and_shape(state, &problem.clone().with_initial_rho(start), shape)
+            },
+        )
+    }
+
+    /// The joint criterion at `theta = (ρ, shape)`, from the evaluator that forms
+    /// its gradient: both carry the inner-KKT envelope term `−½·rᵀH⁻¹r` (#1876).
+    fn criterion_at_shape(
+        &self,
+        state: &mut RemlState<'_>,
+        shape: &ShapeSearch,
+        theta: &Array1<f64>,
+    ) -> Result<f64, EstimationError> {
+        let (rho, coordinates) = theta.view().split_at(Axis(0), self.domain.lower.len());
+        install_shape(state, &shape.config_at(&self.cfg, coordinates)?);
+        Ok(state
+            .evaluate_unified_with_link_ext(&rho.to_owned(), EvalMode::ValueOnly)?
+            .cost)
+    }
+
+    /// One certified search of the joint criterion from `search`'s start.
+    fn run_over_rho_and_shape(
+        &self,
+        state: &mut RemlState<'_>,
+        search: &OuterProblem,
+        shape: &ShapeSearch,
     ) -> Result<OuterResult, EstimationError> {
         let k = self.domain.lower.len();
         let dim = k + shape.dim();
-        let joint = |rho: ArrayView1<'_, f64>, tail: Vec<f64>| {
-            Array1::from_iter(rho.iter().copied().chain(tail))
-        };
-        let (lower, upper) = shape.bounds(self.cfg.link_function());
-        let mut problem = self
-            .outer_problem(
-                state,
-                joint(self.domain.lower.view(), lower),
-                joint(self.domain.upper.view(), upper),
-            )
-            .with_hessian(DeclaredHessianForm::Either)
-            .with_psi_dim(shape.dim())
-            .with_initial_rho(joint(self.start_rho(state, None)?.view(), shape.start()));
-        if let Some(session) = state.outer_cache_session() {
-            problem = problem.with_cache_session(session);
-        }
         let at = |state: &mut RemlState<'_>, theta: &Array1<f64>| {
             let (rho, coordinates) = theta.view().split_at(Axis(0), k);
             install_shape(state, &shape.config_at(&self.cfg, coordinates)?);
             Ok::<_, EstimationError>(rho.to_owned())
         };
-        let mut objective = problem
+        let mut objective = search
             .build_objective(
                 state,
-                // The value comes from the evaluator that forms the gradient, so
-                // both carry the inner-KKT envelope term `−½·rᵀH⁻¹r` (#1876).
                 |state: &mut &mut RemlState<'_>, theta: &Array1<f64>| {
-                    let rho = at(state, theta)?;
-                    Ok(state
-                        .evaluate_unified_with_link_ext(&rho, EvalMode::ValueOnly)?
-                        .cost)
+                    self.criterion_at_shape(state, shape, theta)
                 },
                 |state: &mut &mut RemlState<'_>, theta: &Array1<f64>| {
                     let rho = at(state, theta)?;
@@ -218,8 +244,13 @@ impl SearchProblem<'_> {
                 state.criterion_invariant_directions(rho)
             })
             .with_seed_inner_state(seed_inner_beta);
-        problem.run(&mut objective, shape.context())
+        search.run(&mut objective, shape.context())
     }
+}
+
+/// `(ρ, shape)` as one outer coordinate vector.
+fn joint(rho: &Array1<f64>, shape: Vec<f64>) -> Array1<f64> {
+    rho.iter().copied().chain(shape).collect()
 }
 
 /// One certified search of the standard criterion from `search`'s start.
@@ -292,6 +323,9 @@ pub(super) enum ShapeSearch {
     /// derivative in `ln σ` alone and makes the coordinate, its box and its zero
     /// start equivariant under `y ↦ a·y`.
     StudentT(f64),
+    /// `ln(θ/θ₀)` of an estimated negative binomial, from its start `θ₀`
+    /// ([`pirls::negbin_start_theta`]).
+    NegativeBinomial(f64),
 }
 
 impl ShapeSearch {
@@ -317,15 +351,29 @@ impl ShapeSearch {
             Some(Self::StudentT(pirls::student_t_reference_scale(
                 y, offset, w,
             )?))
+        } else if let ResponseFamily::NegativeBinomial {
+            theta_fixed: false, ..
+        } = cfg.likelihood.spec.response
+        {
+            Some(Self::NegativeBinomial(pirls::negbin_start_theta(
+                y, offset, w,
+            )?))
         } else {
             None
         })
+    }
+
+    /// Whether the #784 correction is derived for this likelihood, so that its
+    /// admission is decided at the joint optimum.
+    pub(super) fn takes_block_correction(&self) -> bool {
+        matches!(self, Self::NegativeBinomial(_))
     }
 
     fn dim(&self) -> usize {
         match self {
             Self::Mixture(spec) => spec.initial_rho.len(),
             Self::Sas(_) | Self::StudentT(_) => 2,
+            Self::NegativeBinomial(_) => 1,
         }
     }
 
@@ -334,6 +382,7 @@ impl ShapeSearch {
             Self::Mixture(spec) => spec.initial_rho.to_vec(),
             Self::Sas(spec) => vec![spec.initial_epsilon, spec.initial_log_delta],
             Self::StudentT(_) => vec![0.0, 0.0],
+            Self::NegativeBinomial(_) => vec![0.0],
         }
     }
 
@@ -354,6 +403,7 @@ impl ShapeSearch {
     fn context(&self) -> &'static str {
         match self {
             Self::StudentT(_) => "Student-t scale and degrees of freedom",
+            Self::NegativeBinomial(_) => "negative-binomial overdispersion",
             Self::Mixture(_) | Self::Sas(_) => "mixture/SAS flexible link",
         }
     }
@@ -391,18 +441,21 @@ impl ShapeSearch {
                     .likelihood
                     .with_student_t(reference * at[0].exp(), at[1].exp());
             }
+            Self::NegativeBinomial(start) => {
+                cfg.likelihood = cfg.likelihood.with_negbin_theta(start * at[0].exp());
+            }
         }
         Ok(cfg)
     }
 }
 
-/// Take every later evaluation at `cfg`'s link and Student-t shape.
+/// Take every later evaluation at `cfg`'s link shape and likelihood parameters.
 pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
     state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
         cfg.link_kind.sas_state().copied(),
     );
-    state.set_student_t_state(&cfg.likelihood);
+    state.set_likelihood_parameters(&cfg.likelihood);
 }
 
 /// Pin the λ-search nuisance freeze to a canonical, cache-independent anchor
@@ -451,8 +504,8 @@ pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
 /// they cache a deterministic computation at a ρ the caller is about to evaluate
 /// again.
 ///
-/// Negative-Binomial θ is not handled here: [`NegbinAlternation`] drives it to a
-/// joint optimum with ρ, which is a function of the data alone.
+/// Negative-Binomial θ is not handled here: it is searched with ρ
+/// ([`ShapeSearch::NegativeBinomial`]).
 ///
 /// `external_hyper_count` is the number of design-moving coordinates the caller
 /// searches with ρ, so that the anchor memoizes no value under another
