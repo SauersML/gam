@@ -8,7 +8,6 @@ use super::closed_form_penalty::{
     radial_derivatives_of_isotropic_duchon_kappa_partial2, schoenberg_self_pair_bundle,
     schwinger_radial_is_convergent, use_duchon_small_chi_riesz_series,
 };
-use gam_linalg::faer_ndarray::FaerEigh as _;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::f64::consts::PI;

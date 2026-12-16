@@ -5,12 +5,13 @@ use crate::common::{dataset, term_spec};
 use gam::data::EncodedDataset;
 use gam::estimate::{FitOptions, PenaltySpec, fit_gam_with_penalty_specs};
 use gam::smooth::{
-    CoefficientGroupSpec, CoefficientSelector, FittedTermCollection, build_term_collection_design,
+    CoefficientGroupSpec, CoefficientSelector, build_term_collection_design,
     fit_term_collection_with_coefficient_groups,
 };
 use gam::types::{
     CoefficientGroupPrior, InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink,
 };
+use gam_models::fit_orchestration::drivers::FittedTermCollection;
 use ndarray::{Array1, Array2};
 
 const TWO_LINES: &str = "y ~ linear(a, double_penalty=false) + linear(b, double_penalty=false)";

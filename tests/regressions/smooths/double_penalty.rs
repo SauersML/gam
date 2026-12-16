@@ -121,8 +121,10 @@ fn a_clear_slope_is_kept_1371() {
     for seed in 7000..7016 {
         let mut rng = StdRng::seed_from_u64(seed);
         let (x, y): (Vec<f64>, Vec<f64>) = (0..800)
-            .map(|_| unit.sample(&mut rng))
-            .map(|x| (x, 2.0 + 3.0 * x + noise.sample(&mut rng)))
+            .map(|_| {
+                let x = unit.sample(&mut rng);
+                (x, 2.0 + 3.0 * x + noise.sample(&mut rng))
+            })
             .unzip();
         let fit = fit_standard("y ~ s(x)", &dataset(&[("x", &x), ("y", &y)]), &config("gaussian"));
         let slope = slope(&fit, &x);

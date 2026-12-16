@@ -90,8 +90,10 @@ fn wave_on_the_curve() -> EncodedDataset {
     let unit = Uniform::new(0.0, 1.0).expect("a range");
     let noise = Normal::new(0.0, 0.1).expect("a deviation");
     let (along, y): (Vec<f64>, Vec<f64>) = (0..1500)
-        .map(|_| unit.sample(&mut rng))
-        .map(|t: f64| (t, wave(&t) + noise.sample(&mut rng)))
+        .map(|_| {
+            let t: f64 = unit.sample(&mut rng);
+            (t, wave(&t) + noise.sample(&mut rng))
+        })
         .unzip();
     let [a, b, c] = curve(&along);
     dataset(&[("x0", &a), ("x1", &b), ("x2", &c), ("y", &y)])
