@@ -1887,7 +1887,7 @@ fn penalty_candidates_under_collection_gauge(
 /// A kernel smooth is constrained in its coefficients at the centers, which leaves a nearly
 /// constant part on the rows for the intercept to fight over (#531, #532). B-spline and
 /// tensor bases are centered on the rows when they are built, harmonics start at degree one,
-/// and PCA loadings take no transform after their build. Only the polynomial null spaces
+/// and PCA scores are centred on the rows unless asked not to be. Only the polynomial null spaces
 /// contain the constant exactly, so whether the direction is deleted or projected out is
 /// decided from the design (#2747).
 fn smooth_requires_parametric_orthogonality(basis: &SmoothBasisSpec) -> bool {

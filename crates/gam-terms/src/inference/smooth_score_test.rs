@@ -29,8 +29,8 @@
 //!
 //! The fit estimates that prior, and `φ`, from the data. Of the ten group means behind a
 //! covariate that is constant within ten groups, a slope leaves eight degrees of freedom for the
-//! variance between groups, however many rows a group has. Taken as known, that variance rejects
-//! 8% of true nulls at the 5% level. So the reference law has the degrees of freedom of the
+//! variance between groups, however many rows a group has. Taking that variance as known would
+//! reject too many true nulls. So the reference law has the degrees of freedom of the
 //! variance `v = φ/tr(K C)` that the fit judges the score by (Satterthwaite), with `ρ_k` the log
 //! strengths of the random effects' priors and `P_k` their shares of `P`:
 //!

@@ -100,7 +100,7 @@
 
 - **A covariate that is constant within few groups is tested on the groups, not on the rows.** Beside
   `group(g)`, the slope or curve of such a covariate took the fitted variance between the groups as
-  known. In simulated balanced data with ten groups that rejects 8% of true nulls at the 5% level.
+  known. By calculation, that rejects 8% of true nulls at the 5% level with ten balanced groups.
   The test now counts how precisely the fit knows that variance; for a slope in a balanced design it
   is the `t` test of the group means. Where the variance between groups is fitted at zero nothing is
   corrected.
