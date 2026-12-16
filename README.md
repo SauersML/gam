@@ -528,7 +528,7 @@ instead of mixing context or handle ownership across implementations.
 | `gamfit/` | Python public API on top of the bindings. |
 | `docs/` | MkDocs/Material documentation sources. |
 | `tests/` | Rust and Python integration tests. |
-| `bench/` | Benchmark harness, configs, datasets, plots. |
+| `bench/` | Speed benchmark against mgcv and pyGAM, convergence fuzzer, p-value calibration, test data sets. |
 | `examples/` | Python and Rust demos, including SAE and topology examples. |
 | `scripts/` | Documentation figure, gallery, and diagnostic scripts. |
 
@@ -536,7 +536,7 @@ instead of mixing context or handle ownership across implementations.
 
 - Full Python documentation: <https://gamfit.readthedocs.io/>.
 - Real-data tour: [docs/tour.md](docs/tour.md).
-- Benchmarks against pyGAM: [docs/benchmarks.md](docs/benchmarks.md).
+- Speed against mgcv and pyGAM: [docs/benchmarks.md](docs/benchmarks.md).
 - Cookbook: [docs/cookbook.md](docs/cookbook.md).
 - Manifold smooths gallery: [docs/manifold-smooths.md](docs/manifold-smooths.md).
 - Manifold SAE dictionary: [docs/manifold-sae.md](docs/manifold-sae.md).
