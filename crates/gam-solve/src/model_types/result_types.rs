@@ -1411,14 +1411,6 @@ pub struct CriterionErrorBound {
     pub value_band: f64,
 }
 
-impl CriterionErrorBound {
-    /// The reported value's error below its exact minimum is at most
-    /// `value_band`; above it, at most `decrease_left + value_band`.
-    pub fn above_minimum(&self) -> f64 {
-        self.decrease_left + self.value_band
-    }
-}
-
 /// The Newton polish a mint took before certifying (#2954).
 ///
 /// The mint's Newton-decrement verdict is stricter than any search stop, so the
