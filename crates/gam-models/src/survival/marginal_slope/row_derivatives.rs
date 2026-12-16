@@ -619,7 +619,6 @@ fn add_log_index_rate(
 mod tests {
     use super::*;
     use crate::test_support::skewed_grid;
-    use gam_math::jet_scalar::JetScalar;
     use gam_math::jet_tower::Tower4;
 
     fn inputs<'a>(event: f64, wi_entry: f64, anchor: Option<AnchorRowContext<'a>>) -> RigidRowInputs<'a> {
