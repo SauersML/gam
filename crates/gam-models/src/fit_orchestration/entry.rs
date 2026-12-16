@@ -234,12 +234,7 @@ pub(crate) fn family_requests_transformation_normal(family: Option<&str>) -> boo
         == Some("transformation-normal")
 }
 
-/// Refuse `firth=true` on a route whose fit reads no Firth setting.
-///
-/// Only the standard route passes `config.firth` to the solver; the survival,
-/// transformation-normal and location-scale fits run with Firth off. The CLI
-/// refused `--firth` on those routes itself, so `gamfit.fit(..., firth=True)`
-/// and a Rust caller got a fit without Firth instead of the refusal.
+/// Refuse `firth=true` where the fit reads no Firth setting: only the standard route does.
 fn refuse_unread_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
     if config.firth {
         return Err(WorkflowError::InvalidConfig {
@@ -247,6 +242,32 @@ fn refuse_unread_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowEr
         });
     }
     Ok(())
+}
+
+/// Refuse a family that belongs to the other kind of response. A `Surv(...)`
+/// response selects the survival fit, which reads no family.
+fn refuse_family_of_the_other_response(
+    config: &FitConfig,
+    survival: bool,
+) -> Result<(), WorkflowError> {
+    let Some(family) = config.family.as_deref() else {
+        return Ok(());
+    };
+    let name = family.trim().to_ascii_lowercase().replace('_', "-");
+    let names_survival = matches!(name.as_str(), "survival" | "royston-parmar");
+    if names_survival == survival {
+        return Ok(());
+    }
+    Err(WorkflowError::InvalidConfig {
+        reason: if survival {
+            format!(
+                "family `{family}` conflicts with a Surv(...) response; choose the survival \
+                 model with survival_likelihood"
+            )
+        } else {
+            format!("family `{family}` requires a Surv(entry, exit, event) response")
+        },
+    })
 }
 
 /// Build the design/request geometry for a formula against a dataset. This is the
@@ -302,10 +323,7 @@ pub(super) fn materialize_resolved<'a>(
         family_requests_transformation_normal(config.family.as_deref());
     let transformation_normal_config;
     let effective_config = if family_transformation_normal && !config.transformation_normal {
-        // `family="transformation-normal"` is a documented spelling of the CTN
-        // model class, not a Gaussian identity likelihood. Normalize it into the
-        // same orchestration flag used by `transformation_normal=true` before any
-        // dispatch/validation branch can silently treat the request as standard.
+        // The family name is another spelling of `transformation_normal=true`.
         transformation_normal_config = FitConfig {
             transformation_normal: true,
             ..config.clone()
@@ -323,6 +341,7 @@ pub(super) fn materialize_resolved<'a>(
                 conflict: TransformationNormalConflict::SurvIntervalResponse,
             });
         }
+        refuse_family_of_the_other_response(effective_config, true)?;
         refuse_unread_firth(effective_config, "survival models")?;
         // Interval censoring `T ∈ (L, R]` is only defined for the latent
         // hazard-window survival likelihood, whose kernel carries the
@@ -348,6 +367,7 @@ pub(super) fn materialize_resolved<'a>(
                 conflict: TransformationNormalConflict::SurvResponse,
             });
         }
+        refuse_family_of_the_other_response(effective_config, true)?;
         refuse_unread_firth(effective_config, "survival models")?;
         if !effective_config.residual_columns.is_empty() {
             return Err(WorkflowError::InvalidConfig {
@@ -356,10 +376,6 @@ pub(super) fn materialize_resolved<'a>(
                     .to_string(),
             });
         }
-        // `materialize_*` now return `WorkflowError` directly so the typed
-        // `ColumnNotFound` payload (and any future variant-typed leaf
-        // errors) survive the dispatcher hop instead of being flattened
-        // into `IntegrationFailed { reason: String }`.
         materialize_survival(
             &parsed,
             data,
@@ -372,29 +388,11 @@ pub(super) fn materialize_resolved<'a>(
             structural_only,
         )
     } else {
-        // Non-survival response: `timewiggle(...)` and `survmodel(...)` are
-        // structurally meaningless (there is no baseline hazard / time axis to
-        // wiggle and no survival likelihood to configure). They are parsed into
-        // `ParsedFormula` but consumed *only* by `materialize_survival`; without
-        // this guard every non-survival materializer below would silently drop
-        // them, fitting an ordinary GAM while the user believes they requested a
-        // time-varying / survival model (#371). Reject here — the single
-        // chokepoint for all non-survival paths — mirroring the symmetric
-        // auxiliary-formula rejection in `validate_auxiliary_formula_controls`.
+        // Only `materialize_survival` reads these terms and settings (#371, #1767).
         reject_survival_only_terms_for_nonsurvival(&parsed)?;
-        // Symmetrically, the `config.survival_likelihood` *knob* selects a
-        // survival likelihood mode read only by `materialize_survival`. On this
-        // non-survival branch a non-default value (e.g. "weibull") would be
-        // discarded and the fit would silently degrade to an ordinary GAM
-        // (#1767). Reject it at the same chokepoint.
         reject_survival_only_config_for_nonsurvival(effective_config)?;
+        refuse_family_of_the_other_response(effective_config, false)?;
         if effective_config.transformation_normal {
-            // Issue #789A: a Bernoulli marginal-slope request with
-            // `transformation_normal=true` used to dispatch as a CTN fit while
-            // retaining marginal-slope controls, leaving the transformation path
-            // in a non-advancing loop. CTN score calibration now uses the
-            // explicit `ctn_stage1` recipe instead, so the legacy boolean is a
-            // hard configuration error for marginal-slope requests.
             reject_marginal_slope_controls_for_transformation_normal(effective_config)?;
             if effective_config.noise_formula.is_some() {
                 return Err(WorkflowError::TransformationNormalConflict {
@@ -597,6 +595,24 @@ mod unread_firth_and_family_refusal_tests {
             message.contains("transformation_normal conflicts with family `poisson`"),
             "got: {message}"
         );
+    }
+
+    #[test]
+    fn a_family_of_the_other_response_is_refused() {
+        let config = |family: &str| FitConfig {
+            family: Some(family.to_string()),
+            ..FitConfig::default()
+        };
+        for family in ["gaussian", "bernoulli-marginal-slope"] {
+            let message = refusal("Surv(t, e) ~ x", config(family));
+            assert!(message.contains("conflicts with a Surv(...) response"), "{message}");
+        }
+        for family in ["royston-parmar", "survival"] {
+            let message = refusal("y ~ x", config(family));
+            assert!(message.contains("requires a Surv(entry, exit, event)"), "{message}");
+            materialize("Surv(t, e) ~ x", &dataset(), &config(family))
+                .unwrap_or_else(|error| panic!("{family} names the survival fit: {error}"));
+        }
     }
 
     #[test]
