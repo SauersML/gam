@@ -45,7 +45,6 @@ SUBMODULES = {
     "cuda",
     "diagnostics",
     "errors",
-    "geometry",
     "inference",
     "kernels",
     "manifolds",

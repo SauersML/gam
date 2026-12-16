@@ -161,6 +161,6 @@ def test_gradients_through_maps_without_a_derivative_are_refused() -> None:
     torch = pytest.importorskip("torch")
     p = torch.tensor([0.1, 0.2], dtype=torch.float64, requires_grad=True)
     ball = manifolds.Poincare(dim=2)
-    for result in (ball.exp(p, p), ball.distance(p, 2 * p), manifolds.Euclidean(2).log(p, 2 * p)):
+    for result in (ball.metric(p), ball.distance(p, 2 * p), manifolds.Euclidean(2).log(p, 2 * p)):
         with pytest.raises(NotImplementedError, match="no derivative"):
             result.sum().backward()

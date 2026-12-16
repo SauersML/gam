@@ -1,8 +1,3 @@
-use manifold_pyclasses::{
-    CircleManifold, EuclideanManifold, GrassmannManifold, ProductManifold, SpdManifold,
-    SphereManifold, StiefelManifold, TorusManifold,
-};
-
 use sklearn_metadata::sklearn_fit_metadata;
 
 use survival_prediction::{

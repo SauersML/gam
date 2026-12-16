@@ -1131,28 +1131,6 @@ pub(crate) fn geometry_error_to_pyerr(err: EngineGeometryError) -> PyErr {
     GeometryError::new_err(err.to_string())
 }
 
-/// Detach the GIL, run a closure returning a typed `GeometryError`, and
-/// preserve the variant across the Python boundary via
-/// `geometry_error_to_pyerr` — the principled engine→Python adaptor for
-/// every Poincaré / Lorentz / manifold primitive. Replaces the
-/// `.map_err(|e| e.to_string())` flattening that used to surface as a
-/// bare `PyValueError` (issue #343).
-pub(crate) fn detach_geometry_result<T, F>(
-    py: Python<'_>,
-    context: &'static str,
-    f: F,
-) -> PyResult<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, EngineGeometryError> + Send + 'static,
-{
-    match detach_catching(py, f) {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(err)) => Err(geometry_error_to_pyerr(err)),
-        Err(payload) => Err(py_panic_error(context, payload)),
-    }
-}
-
 // -------------------------------------------------------------------------
 // Engine error → typed `PyErr` adaptors (issue #343).
 //

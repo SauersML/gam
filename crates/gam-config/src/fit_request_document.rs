@@ -271,10 +271,6 @@ pub struct LatentCoordinateDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init: Option<JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manifold: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retraction: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_prior: Option<JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dim_selection: Option<JsonValue>,

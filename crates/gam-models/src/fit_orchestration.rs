@@ -73,10 +73,6 @@ use crate::fit_orchestration::drivers::{
 // #1521: relocated DOWN into gam_terms::smooth (was drivers::build_term_collection_design).
 use gam_terms::smooth::build_term_collection_design;
 
-use gam_problem::LatentRetractionRegistry;
-
-use gam_problem::riemannian_retraction::{ProductRetraction, RetractionKind};
-
 use crate::survival::PenaltyBlock;
 
 use gam_terms::latent::{

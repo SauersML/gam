@@ -326,18 +326,6 @@ class LatentCoord:
         Combines cleanly with ``aux_prior``: the
         gauge fix pins which axes are interpretable, ARD prunes which axes
         are needed. ARD alone does not identify a coordinate system.
-    manifold : str | dict, default ``"auto"``
-        Per-row update manifold. ``"auto"`` infers from the consuming basis:
-        periodic/cyclic smooths use ``"circle"``, spherical smooths use
-        ``"sphere"``, tensor periodic margins form a torus/cylinder product,
-        and ordinary Duchon/Matérn/TPS smooths stay Euclidean. Explicit
-        values include ``"euclidean"``, ``"circle"``, ``"sphere"``,
-        ``"torus"``, ``"cylinder"``, or ``{"type": "interval", "lo": ...,
-        "hi": ...}``.
-    retraction : str | dict | list, default ``"euclidean"``
-        Per-row latent update retraction. Values are passed to the Rust
-        workflow as strings such as ``"euclidean"``, ``"circle"``, or
-        ``"sphere"``, or as products like ``{"type": "product", "parts": [...]}``.
 
     Examples
     --------
@@ -353,8 +341,6 @@ class LatentCoord:
     init: Any = "pca"
     aux_prior: Mapping[str, Any] | None = None
     dim_selection: bool = False
-    manifold: Any = "auto"
-    retraction: Any = "euclidean"
     name: str | None = None
 
 

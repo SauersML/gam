@@ -18,13 +18,6 @@ pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for
 
 pub(crate) use gam::geometry::manifold::GeometryError as EngineGeometryError;
 
-pub(crate) use gam::geometry::poincare::{
-    distance_batch as poincare_distance_batch_impl, exp_map_batch as poincare_exp_map_batch_impl,
-    log_map_batch as poincare_log_map_batch_impl,
-    metric_tensor_batch as poincare_metric_tensor_batch_impl,
-    project_into_ball_batch as poincare_project_into_ball_batch_impl,
-};
-
 pub(crate) use gam::geometry::simplex::{closure as simplex_closure, simplex_frechet_mean};
 
 pub(crate) use gam::sample::{NutsConfig, NutsResult};

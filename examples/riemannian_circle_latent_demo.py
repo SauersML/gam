@@ -24,8 +24,6 @@ def main() -> None:
                 d=1,
                 init=theta[:, None],
                 aux_prior={"u": theta[:, None], "family": "ridge", "strength": 1.0},
-                manifold="circle",
-                retraction="circle",
             )
         },
     )

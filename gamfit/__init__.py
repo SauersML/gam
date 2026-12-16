@@ -17,8 +17,8 @@ attribute access:
 - ``gamfit.smooth`` / ``gamfit.penalties`` -- smooth terms and their bases, and
   analytic penalties
 - ``gamfit.reml`` -- array-level REML / ridge primitives
-- ``gamfit.topology`` / ``gamfit.manifolds`` / ``gamfit.geometry`` -- latent
-  topologies, topology selection, and manifold descriptors
+- ``gamfit.topology`` -- topology selection and stacking
+- ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
 - ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.diagnostics``,
   ``gamfit.kernels``, ``gamfit.cuda``, ``gamfit.sklearn``
 
@@ -89,7 +89,6 @@ _SUBMODULES = frozenset(
         "cuda",
         "diagnostics",
         "errors",
-        "geometry",
         "inference",
         "kernels",
         "manifolds",
@@ -111,7 +110,6 @@ if _TYPE_CHECKING:
         cuda,
         diagnostics,
         errors,
-        geometry,
         inference,
         kernels,
         manifolds,

@@ -1,89 +1,3 @@
-#[pyfunction]
-fn poincare_distance_batch<'py>(
-    py: Python<'py>,
-    left: PyReadonlyArray2<'py, f64>,
-    right: PyReadonlyArray2<'py, f64>,
-    dimension: usize,
-    curvature: f64,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let left_owned = left.as_array().to_owned();
-    let right_owned = right.as_array().to_owned();
-    let out = detach_geometry_result(py, "poincare_distance_batch", move || {
-        poincare_distance_batch_impl(left_owned.view(), right_owned.view(), dimension, curvature)
-    })?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
-#[pyfunction]
-fn poincare_exp_map_batch<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    tangents: PyReadonlyArray2<'py, f64>,
-    dimension: usize,
-    curvature: f64,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let points_owned = points.as_array().to_owned();
-    let tangents_owned = tangents.as_array().to_owned();
-    let out = detach_geometry_result(py, "poincare_exp_map_batch", move || {
-        poincare_exp_map_batch_impl(
-            points_owned.view(),
-            tangents_owned.view(),
-            dimension,
-            curvature,
-        )
-    })?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
-#[pyfunction]
-fn poincare_log_map_batch<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    targets: PyReadonlyArray2<'py, f64>,
-    dimension: usize,
-    curvature: f64,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let points_owned = points.as_array().to_owned();
-    let targets_owned = targets.as_array().to_owned();
-    let out = detach_geometry_result(py, "poincare_log_map_batch", move || {
-        poincare_log_map_batch_impl(
-            points_owned.view(),
-            targets_owned.view(),
-            dimension,
-            curvature,
-        )
-    })?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
-#[pyfunction]
-fn poincare_project_into_ball_batch<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    dimension: usize,
-    curvature: f64,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let points_owned = points.as_array().to_owned();
-    let out = detach_geometry_result(py, "poincare_project_into_ball_batch", move || {
-        poincare_project_into_ball_batch_impl(points_owned.view(), dimension, curvature)
-    })?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
-#[pyfunction]
-fn poincare_metric_tensor_batch<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    dimension: usize,
-    curvature: f64,
-) -> PyResult<Py<PyArray3<f64>>> {
-    let points_owned = points.as_array().to_owned();
-    let out = detach_geometry_result(py, "poincare_metric_tensor_batch", move || {
-        poincare_metric_tensor_batch_impl(points_owned.view(), dimension, curvature)
-    })?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
 #[pyfunction(signature = (values, base, coordinates, reference = -1))]
 fn response_geometry_simplex_log_map<'py>(
     py: Python<'py>,
@@ -550,14 +464,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         }
     }
 
-    module.add_class::<EuclideanManifold>()?;
-    module.add_class::<CircleManifold>()?;
-    module.add_class::<SphereManifold>()?;
-    module.add_class::<TorusManifold>()?;
-    module.add_class::<GrassmannManifold>()?;
-    module.add_class::<StiefelManifold>()?;
-    module.add_class::<SpdManifold>()?;
-    module.add_class::<ProductManifold>()?;
+    module.add_class::<manifold::PyManifold>()?;
     module.add_class::<PyEncodedTable>()?;
     module.add_function(wrap_pyfunction!(
         predict_multinomial_formula_pyfunc,
@@ -644,12 +551,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<reml::BlockGaussianRemlState>()?;
     module.add_function(wrap_pyfunction!(analytic_penalty_value_grad, module)?)?;
     module.add_function(wrap_pyfunction!(analytic_penalty_hvp, module)?)?;
-    module.add_function(wrap_pyfunction!(manifold_exp_map, module)?)?;
-    module.add_function(wrap_pyfunction!(manifold_exp_map_vjp, module)?)?;
-    module.add_function(wrap_pyfunction!(manifold_log_map, module)?)?;
-    module.add_function(wrap_pyfunction!(manifold_metric_tensor, module)?)?;
-    module.add_function(wrap_pyfunction!(manifold_dimension, module)?)?;
-    module.add_function(wrap_pyfunction!(manifold_ambient_dimension, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_frechet_mean, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_closure, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_clr, module)?)?;
@@ -659,11 +560,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         response_geometry_simplex_frechet_mean,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(poincare_distance_batch, module)?)?;
-    module.add_function(wrap_pyfunction!(poincare_exp_map_batch, module)?)?;
-    module.add_function(wrap_pyfunction!(poincare_log_map_batch, module)?)?;
-    module.add_function(wrap_pyfunction!(poincare_project_into_ball_batch, module)?)?;
-    module.add_function(wrap_pyfunction!(poincare_metric_tensor_batch, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_simplex_log_map, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_simplex_exp_map, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_sphere_log_map, module)?)?;

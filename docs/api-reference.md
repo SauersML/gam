@@ -26,7 +26,7 @@ Everything else lives in a public submodule, imported on first access
 | `gamfit.penalties` | analytic latent-coordinate penalties |
 | `gamfit.reml` | array-level Gaussian / GLM REML and ridge primitives |
 | `gamfit.topology` | topology selection and stacking |
-| `gamfit.manifolds`, `gamfit.geometry` | manifold descriptors |
+| `gamfit.manifolds` | Riemannian manifolds: exponential and logarithm maps, metrics, distances |
 | `gamfit.inference` | conformal, Bartlett, and shared-precision inference helpers |
 | `gamfit.response_geometry` | compositional / spherical response transforms |
 | `gamfit.cuda` | CUDA runtime diagnostics |
@@ -531,48 +531,6 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
       heading_level: 3
 
 ::: gamfit.errors.SchemaMismatchError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Manifolds
-
-::: gamfit.geometry.CircleManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.EuclideanManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.GrassmannManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.ProductManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.SpdManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.SphereManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.StiefelManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.TorusManifold
     options:
       show_root_heading: true
       heading_level: 3

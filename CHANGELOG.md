@@ -23,7 +23,15 @@
     and gradients come from the library's own differentiation. The `*_backward`, `*_positions` and
     `*_latent` functions are gone; `gaussian_reml_optimize_latent` stays.
   - **Penalties.** `value`, `value_grad` and `hvp` work on arrays of the three libraries.
-    `CompositePenalty` is `PenaltySum`, which `+` makes.
+    `CompositePenalty` is `PenaltySum`, which `+` makes. `IsometryPenalty` is gone: no fit could
+    use it, since it needs the derivatives of a decoder that a fit does not have.
+  - **Manifolds.** `gamfit.geometry` is gone; `gamfit.manifolds` has every manifold once, with
+    `Product(...)` for products and cylinders. All of them have `distance`, and torch and JAX can
+    differentiate `exp` on `Poincare` too. `Poincare.project` is gone.
+  - **Latent coordinates.** `LatentCoord` has no `manifold=` and no `retraction=`: the smooth that
+    takes the latent says where its coordinates repeat. A latent of a sphere smooth was kept on the
+    unit circle instead of on latitudes and longitudes, and one of a smooth with several periodic
+    axes was not wrapped.
   - `FormulaValidation` has plain fields. `SurvivalPrediction` has `columns` and
     `survival_interval_at`, and no `failure_at`: that is `1 - survival_at(...)`.
   - Fixed on the way: `Matern(centers=...)` in a fit pinned `nu` and `length_scale` at defaults of

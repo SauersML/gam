@@ -676,7 +676,7 @@ impl ConstantCurvature {
             gam_linalg::roundoff::accumulation_band(x.len() + 2, 1.0 + self.kappa.abs() * xx);
         if gauge <= band {
             return Err(GeometryError::InvalidPoint(
-                "constant-curvature point outside the κ-stereographic chart",
+                "the point is outside the open ball ‖x‖² < −1/κ of hyperbolic space",
             ));
         }
         Ok(gauge)
@@ -728,18 +728,6 @@ impl ConstantCurvature {
         Ok(out)
     }
 
-    /// Geodesic distance `d_κ(x, y) = 2·‖w‖·T(κ‖w‖²)`, `w = (−x) ⊕_κ y`.
-    pub fn distance(&self, x: ArrayView1<'_, f64>, y: ArrayView1<'_, f64>) -> GeometryResult<f64> {
-        self.check_len("constant-curvature distance x", x.len())?;
-        self.check_len("constant-curvature distance y", y.len())?;
-        self.chart_gauge(x)?;
-        self.chart_gauge(y)?;
-        let neg_x = x.mapv(|v| -v);
-        let w = self.mobius_add(neg_x.view(), y)?;
-        let nw2 = w.dot(&w);
-        Ok(2.0 * nw2.sqrt() * t0(self.kappa * nw2))
-    }
-
     /// `tn_κ(t) = sn(t)/cs(t) = t·S(κt²)/C(κt²)` — the generalized tangent.
     fn tn(&self, t: f64) -> GeometryResult<f64> {
         let u = self.kappa * t * t;
@@ -779,8 +767,19 @@ impl RiemannianManifold for ConstantCurvature {
 
     fn tangent_basis(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
         self.check_len("constant-curvature tangent_basis point", point.len())?;
-        self.chart_gauge(point)?;
-        Ok(Array2::eye(self.dim))
+        Ok(Array2::eye(self.dim) / self.conformal_factor(point)?)
+    }
+
+    /// Geodesic distance `d_κ(x, y) = 2·‖w‖·T(κ‖w‖²)`, `w = (−x) ⊕_κ y`.
+    fn distance(&self, x: ArrayView1<'_, f64>, y: ArrayView1<'_, f64>) -> GeometryResult<f64> {
+        self.check_len("constant-curvature distance x", x.len())?;
+        self.check_len("constant-curvature distance y", y.len())?;
+        self.chart_gauge(x)?;
+        self.chart_gauge(y)?;
+        let neg_x = x.mapv(|v| -v);
+        let w = self.mobius_add(neg_x.view(), y)?;
+        let nw2 = w.dot(&w);
+        Ok(2.0 * nw2.sqrt() * t0(self.kappa * nw2))
     }
 
     /// `exp_x(v) = x ⊕_κ [ tn_κ(λ_x‖v‖/2) · v̂ ]` — exact geodesic flow.

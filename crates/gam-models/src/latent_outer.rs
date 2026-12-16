@@ -52,14 +52,14 @@ impl LatentSpace {
 
     fn manifold(self, rows: usize, dim: usize) -> GeometryResult<Box<dyn RiemannianManifold>> {
         let manifold = match self {
-            Self::Euclidean => ManifoldSpec::Euclidean(rows * dim),
+            Self::Euclidean => ManifoldSpec::Euclidean { dim: rows * dim },
             Self::Torus => ManifoldSpec::Torus { dim: rows * dim },
-            Self::Sphere => ManifoldSpec::Product(vec![
+            Self::Sphere => ManifoldSpec::Product { parts: vec![
                 ManifoldSpec::Sphere {
                     intrinsic_dim: dim - 1,
                 };
                 rows
-            ]),
+            ] },
         };
         manifold.build()
     }

@@ -12,9 +12,8 @@
 // Concern modules are grouped into a submodule tree on disk (issue #1521
 // navigability carve): `ffi/` (foundation prelude/errors), `inference/` (inference instruments),
 // `io/` (summary render, survival predictions, survival-surface I/O),
-// `sklearn/` (sklearn-compat metadata), and `manifold/` (manifold
-// descriptor `#[pyclass]`es alongside the geometry/posterior entrypoint
-// fragments). The five large engine-entrypoint files are `include!`d at the
+// `sklearn/` (sklearn-compat metadata), and `manifold/` (the maps of a manifold,
+// alongside the geometry/posterior entrypoint fragments). The five large engine-entrypoint files are `include!`d at the
 // crate root (textually flat), so they share one namespace and the
 // `#[pymodule] _rust` registration in `manifold/geometry_ffi.rs` lives at the
 // crate root.
@@ -72,7 +71,6 @@ pub(crate) use ffi::ffi_prelude::*;
 pub(crate) use ffi::ffi_prelude;
 pub(crate) use inference::inference_instruments;
 pub(crate) use io::{summary_render, survival_prediction, survival_surface_io};
-pub(crate) use manifold::manifold_pyclasses;
 pub(crate) use sklearn::sklearn_metadata;
 
 include!("model/model_ffi.rs");

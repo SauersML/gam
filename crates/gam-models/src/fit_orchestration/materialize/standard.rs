@@ -112,14 +112,8 @@ pub(crate) fn materialize_standard<'a>(
                     .to_string()
             })?;
         coord.term_index = gam_problem::SmoothTermIdx::new(resolved_idx);
-        if coord.manifold_auto {
-            let inferred = natural_latent_manifold_for_basis(
-                &spec.smooth_terms[coord.term_index.get()].basis,
-                coord.feature_cols.len(),
-            );
-            coord.manifold = inferred.clone();
-            coord.values = Arc::new(coord.values.with_manifold(inferred));
-        }
+        let manifold = latent_manifold_of_basis(&spec.smooth_terms[resolved_idx].basis);
+        coord.values = Arc::new(coord.values.with_manifold(manifold));
     }
 
     let offset = resolve_offset_column(data, col_map, config.offset_column.as_deref())?;

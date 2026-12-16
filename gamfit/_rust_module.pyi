@@ -21,13 +21,11 @@ from . import _rust
 class RustModule(Protocol):
     BasisError: type[_rust.BasisError]
     CalibratorError: type[_rust.CalibratorError]
-    CircleManifold: type[_rust.CircleManifold]
     ColumnNotFoundError: type[_rust.ColumnNotFoundError]
     ConvergenceError: type[_rust.ConvergenceError]
     DataError: type[_rust.DataError]
     DictionaryConvergenceError: type[_rust.DictionaryConvergenceError]
     EigendecompositionError: type[_rust.EigendecompositionError]
-    EuclideanManifold: type[_rust.EuclideanManifold]
     FitConvergenceError: type[_rust.FitConvergenceError]
     FitInputError: type[_rust.FitInputError]
     FitInvariantError: type[_rust.FitInvariantError]
@@ -37,7 +35,6 @@ class RustModule(Protocol):
     GamfitError: type[_rust.GamfitError]
     GeometryError: type[_rust.GeometryError]
     GradientUnavailableError: type[_rust.GradientUnavailableError]
-    GrassmannManifold: type[_rust.GrassmannManifold]
     HessianNotPositiveDefiniteError: type[_rust.HessianNotPositiveDefiniteError]
     IllConditionedError: type[_rust.IllConditionedError]
     InnerModeConvergenceError: type[_rust.InnerModeConvergenceError]
@@ -58,14 +55,9 @@ class RustModule(Protocol):
     PirlsConvergenceError: type[_rust.PirlsConvergenceError]
     PredictInputError: type[_rust.PredictInputError]
     PredictionError: type[_rust.PredictionError]
-    ProductManifold: type[_rust.ProductManifold]
     RESPONSE_GEOMETRY_SCHEMA: str
     RemlConvergenceError: type[_rust.RemlConvergenceError]
     SchemaMismatchError: type[_rust.SchemaMismatchError]
-    SpdManifold: type[_rust.SpdManifold]
-    SphereManifold: type[_rust.SphereManifold]
-    StiefelManifold: type[_rust.StiefelManifold]
-    TorusManifold: type[_rust.TorusManifold]
     _BatchedGaussianRemlState: type[_rust._BatchedGaussianRemlState]
     _BlockGaussianRemlState: type[_rust._BlockGaussianRemlState]
     _ConstrainedGaussianRemlState: type[_rust._ConstrainedGaussianRemlState]
@@ -76,6 +68,7 @@ class RustModule(Protocol):
     _FixedBasis: type[_rust._FixedBasis]
     _GaussianRemlState: type[_rust._GaussianRemlState]
     _JointEventModel: type[_rust._JointEventModel]
+    _Manifold: type[_rust._Manifold]
     __version__: str
     @staticmethod
     def affine_design_array(model: _rust._FittedModel, x: ArrayLike) -> dict[Any, Any]: ...
@@ -186,18 +179,6 @@ class RustModule(Protocol):
     @staticmethod
     def log_loss_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
     @staticmethod
-    def manifold_ambient_dimension(manifold_json: str) -> int: ...
-    @staticmethod
-    def manifold_dimension(manifold_json: str) -> int: ...
-    @staticmethod
-    def manifold_exp_map(manifold_json: str, points: NDArray[np.float64], vecs: NDArray[np.float64]) -> NDArray[np.float64]: ...
-    @staticmethod
-    def manifold_exp_map_vjp(manifold_json: str, points: NDArray[np.float64], vecs: NDArray[np.float64], grad_output: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-    @staticmethod
-    def manifold_log_map(manifold_json: str, p_from: NDArray[np.float64], p_to: NDArray[np.float64]) -> NDArray[np.float64]: ...
-    @staticmethod
-    def manifold_metric_tensor(manifold_json: str, point: NDArray[np.float64]) -> NDArray[np.float64]: ...
-    @staticmethod
     def model_debiased_functional_json(model: _rust._FittedModel, headers: Sequence[str], rows: _rust._EncodedTable, target_spec_json: str) -> str: ...
     @staticmethod
     def model_deployment_extensions(model: _rust._FittedModel) -> Any: ...
@@ -215,16 +196,6 @@ class RustModule(Protocol):
     def multinomial_summary_text_pyfunc(model_bytes: Sequence[int]) -> str: ...
     @staticmethod
     def nagelkerke_r2_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float], null_mean: float) -> float | None: ...
-    @staticmethod
-    def poincare_distance_batch(left: NDArray[np.float64], right: NDArray[np.float64], dimension: int, curvature: float) -> NDArray[np.float64]: ...
-    @staticmethod
-    def poincare_exp_map_batch(points: NDArray[np.float64], tangents: NDArray[np.float64], dimension: int, curvature: float) -> NDArray[np.float64]: ...
-    @staticmethod
-    def poincare_log_map_batch(points: NDArray[np.float64], targets: NDArray[np.float64], dimension: int, curvature: float) -> NDArray[np.float64]: ...
-    @staticmethod
-    def poincare_metric_tensor_batch(points: NDArray[np.float64], dimension: int, curvature: float) -> NDArray[np.float64]: ...
-    @staticmethod
-    def poincare_project_into_ball_batch(points: NDArray[np.float64], dimension: int, curvature: float) -> NDArray[np.float64]: ...
     @staticmethod
     def positional_prediction_headers(model: _rust._FittedModel, width: int) -> list[str]: ...
     @staticmethod
