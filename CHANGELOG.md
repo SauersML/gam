@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
+  wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
+  threw away the lowest range it had visited when no search could certify it. On five test curves
+  the fitted range moved by at most 2% on four, and from 1.59 to 2.73 on the fifth; the error
+  changed by at most 0.2%, and fell from 0.0120 to 0.0109. The fits of four more tests stopped with
+  an error and now finish. The damping floor of a short range is set by the number of centers and
+  can be about 20 times higher than before, so such a fit can change more; none of the five curves
+  has a short range.
+
 - **A cyclic smooth fitted on more rows than fit in one in-memory matrix predicts the right curve.**
   Above the memory limit of the fitting machine the cyclic design was evaluated in chunks, with its
   columns in a different order from the in-memory design: rotated by the spline degree. New rows are
@@ -17,11 +26,17 @@
 - **A by-factor smooth with a boundary anchor adds nothing for an unknown level.** Its fixed offset
   was still added to rows whose level the model had never seen, although the curve itself was zero
   there.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
+
+- **A multinomial model predicts new rows by their factor labels.** It read the new table's own
+  level numbers as the training ones, so one row with group "c" was scored as group "a", and so
+  was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
+  Saved multinomial models have to be fitted again.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
