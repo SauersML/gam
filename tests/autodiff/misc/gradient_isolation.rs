@@ -1,4 +1,6 @@
-use gam::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
+use gam::estimate::{
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
+};
 use gam::mixture_link::state_from_sasspec;
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, SasLinkSpec, StandardLink};
@@ -41,21 +43,13 @@ fn make_binary_external_problem(
 
 fn default_logit_opts() -> ExternalOptimOptions {
     ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: binomial_logit_spec(),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        tol: 1e-10,
-        max_iter: 500,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            tol: 1e-10,
+            max_iter: 500,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     }
 }
 
@@ -166,7 +160,7 @@ fn sas_helpercost_depends_on_link_state() {
         initial_log_delta: 0.0,
     };
     opts_a.family = binomial_sas_spec(sas_link_a);
-    opts_a.sas_link = Some(sas_link_a);
+    opts_a.fit.sas_link = Some(sas_link_a);
 
     let mut opts_b = opts_a.clone();
     let sas_link_b = SasLinkSpec {
@@ -174,7 +168,7 @@ fn sas_helpercost_depends_on_link_state() {
         initial_log_delta: -0.6,
     };
     opts_b.family = binomial_sas_spec(sas_link_b);
-    opts_b.sas_link = Some(sas_link_b);
+    opts_b.fit.sas_link = Some(sas_link_b);
 
     let cost_a = evaluate_externalcost(
         y.view(),

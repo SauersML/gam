@@ -1,5 +1,5 @@
 use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
 };
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -9,24 +9,16 @@ use rand::{RngExt, SeedableRng};
 
 fn opts(nullspace_dims: Vec<usize>) -> ExternalOptimOptions {
     ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Gaussian,
             InverseLink::Standard(StandardLink::Identity),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 500,
-        tol: 1e-12,
-        nullspace_dims,
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 500,
+            tol: 1e-12,
+            nullspace_dims,
+            ..FitOptions::default()
+        },
     }
 }
 

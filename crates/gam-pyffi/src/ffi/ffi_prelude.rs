@@ -11,7 +11,7 @@ pub(crate) use csv::StringRecord;
 pub(crate) use faer::Side;
 
 pub(crate) use gam::solver::estimate::{
-    EstimationError, ExternalOptimOptions,
+    EstimationError, ExternalOptimOptions, FitOptions,
     optimize_external_designwith_heuristic_log_lambdas,
 };
 
@@ -129,7 +129,7 @@ pub(crate) use gam::terms::{
     SheafConsistencyPenalty as CoreSheafConsistencyPenalty,
 };
 
-pub(crate) use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink};
+pub(crate) use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 
 pub(crate) use gam::families::fit_orchestration::{
     FitConfig, FitRequest, WorkflowError, materialize, materialize_structural,

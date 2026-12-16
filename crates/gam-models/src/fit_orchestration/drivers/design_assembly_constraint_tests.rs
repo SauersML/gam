@@ -50,7 +50,6 @@ fn remap_test_bspline(feature_col: usize) -> SmoothBasisSpec {
 #[test]
 fn superseded_fit_options_skip_only_rho_posterior_inference() {
     let options = FitOptions {
-        compute_inference: true,
         max_iter: 17,
         ..FitOptions::default()
     };

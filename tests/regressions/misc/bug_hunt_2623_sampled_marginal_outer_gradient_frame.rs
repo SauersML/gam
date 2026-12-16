@@ -31,7 +31,7 @@
 
 use gam::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
 use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
 };
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -76,24 +76,16 @@ fn fixture(n: usize, k: usize, amp: f64) -> Fixture {
         BlockwisePenalty::new((1 + k)..p, gam::test_support::coefficient_difference_penalty(k, 2)),
     ];
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 300,
-        tol: 1.0e-12,
-        nullspace_dims: vec![2, 2],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1.0e-12,
+            nullspace_dims: vec![2, 2],
+            ..FitOptions::default()
+        },
     };
     Fixture {
         y,

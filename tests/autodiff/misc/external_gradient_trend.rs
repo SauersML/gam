@@ -1,5 +1,5 @@
 use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
 };
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -47,24 +47,16 @@ fn analytic_gradient_matchescost_trend() {
     let (x, y, w, s_list) = make_binary_external_problem(31);
     let offset = Array1::<f64>::zeros(y.len());
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        tol: 1e-10,
-        max_iter: 500,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            tol: 1e-10,
+            max_iter: 500,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     };
 
     let analytic = evaluate_externalgradient(
@@ -136,24 +128,16 @@ fn hypothesis_analytic_gradient_matchescost_trend() {
     let (x, y, w, s_list) = make_binary_external_problem(31);
     let offset = Array1::<f64>::zeros(y.len());
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        tol: 1e-10,
-        max_iter: 500,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            tol: 1e-10,
+            max_iter: 500,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     };
 
     let mut same_sign = 0usize;

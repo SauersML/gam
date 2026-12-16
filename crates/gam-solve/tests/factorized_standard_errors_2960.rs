@@ -14,7 +14,8 @@
 
 use gam_problem::LikelihoodSpec;
 use gam_solve::estimate::{
-    ExternalOptimOptions, ExternalOptimResult, optimize_external_designwith_heuristic_log_lambdas,
+    ExternalOptimOptions, ExternalOptimResult, FitOptions,
+    optimize_external_designwith_heuristic_log_lambdas,
 };
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
@@ -52,20 +53,13 @@ fn fit(y: &Array1<f64>, x: &Array2<f64>) -> ExternalOptimResult {
     )];
     let options = ExternalOptimOptions {
         family: LikelihoodSpec::gaussian_identity(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        skip_rho_posterior_inference: true,
-        max_iter: 80,
-        tol: 1e-7,
-        nullspace_dims: vec![0],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            skip_rho_posterior_inference: true,
+            max_iter: 80,
+            tol: 1e-7,
+            nullspace_dims: vec![0],
+            ..FitOptions::default()
+        },
     };
     optimize_external_designwith_heuristic_log_lambdas(
         y.view(),

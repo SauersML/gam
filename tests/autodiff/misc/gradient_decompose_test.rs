@@ -19,7 +19,7 @@
 
 use faer::Side;
 use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
 };
 use gam::faer_ndarray::{FaerCholesky, FaerEigh};
 use gam::smooth::BlockwisePenalty;
@@ -476,24 +476,16 @@ fn test_single_penalty_logit_gradient() {
     let s_list = blockwise_penalties(vec![s1]);
 
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 200,
+            tol: 1e-12,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     };
     let rho = array![2.0];
     let w = Array1::ones(n);
@@ -548,24 +540,16 @@ fn test_two_overlapping_penalties_logit_gradient() {
     let s_list = blockwise_penalties(vec![s1, s2]);
 
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        nullspace_dims: vec![1, 0],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 200,
+            tol: 1e-12,
+            nullspace_dims: vec![1, 0],
+            ..FitOptions::default()
+        },
     };
     let rho = array![2.0, -1.0];
     let w = Array1::ones(n);
@@ -616,24 +600,17 @@ fn test_two_nonoverlapping_penalties_logit_gradient() {
     let s_list = blockwise_penalties(vec![s1, s2]);
 
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        nullspace_dims: vec![1, 0], // S1 has nullspace of 1 (intercept)
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 200,
+            tol: 1e-12,
+            // S1 has nullspace of 1 (intercept)
+            nullspace_dims: vec![1, 0],
+            ..FitOptions::default()
+        },
     };
     let rho = array![2.0, -1.0];
     let w = Array1::ones(n);
@@ -699,24 +676,16 @@ fn test_gaussian_gradient_vs_fd() {
     let s_list = blockwise_penalties(vec![s1, s2]);
 
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Gaussian,
             InverseLink::Standard(StandardLink::Identity),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 120,
-        tol: 1e-10,
-        nullspace_dims: vec![1, 0],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 120,
+            tol: 1e-10,
+            nullspace_dims: vec![1, 0],
+            ..FitOptions::default()
+        },
     };
     let rho = array![1.5, 0.8];
     let w = Array1::ones(n);
@@ -756,24 +725,16 @@ fn test_probit_single_penalty_gradient() {
     let s_list = blockwise_penalties(vec![s1]);
 
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Probit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 200,
+            tol: 1e-12,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     };
     let rho = array![2.0];
     let w = Array1::ones(n);
@@ -813,24 +774,16 @@ fn test_probit_overlapping_penalties_gradient() {
     let s_list = blockwise_penalties(vec![s1, s2]);
 
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Probit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        nullspace_dims: vec![1, 0],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 200,
+            tol: 1e-12,
+            nullspace_dims: vec![1, 0],
+            ..FitOptions::default()
+        },
     };
     let rho = array![2.0, -1.0];
     let w = Array1::ones(n);

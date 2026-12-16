@@ -136,7 +136,7 @@ pub fn gaussian_identity_outer_response_conditioning(
     let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(x, &specs);
     let (cfg, _) = resolved_external_config(opts)?;
-    let has_linear_constraints = opts.linear_constraints.is_some();
+    let has_linear_constraints = opts.fit.linear_constraints.is_some();
     let center = crate::estimate::optimizer::gaussian_identity_response_center(
         &cfg,
         &conditioning,
@@ -214,7 +214,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
                 PenaltySpec::Block { local, .. } => local.nrows(),
                 PenaltySpec::Dense(matrix) => matrix.nrows(),
             };
-            if let Some(&declared_nullity) = opts.nullspace_dims.get(idx) {
+            if let Some(&declared_nullity) = opts.fit.nullspace_dims.get(idx) {
                 let declared_rank = block_dim.saturating_sub(declared_nullity);
                 if declared_rank < *rank {
                     log::debug!(
@@ -229,15 +229,15 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         let (canonical, active_nullspace_dims) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,
-                &opts.nullspace_dims,
+                &opts.fit.nullspace_dims,
                 &frozen_penalty_ranks,
                 p,
                 context,
             )?;
         let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(x, &specs);
         let x_fit = conditioning.apply_to_design(x);
-        let fit_linear_constraints =
-            conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
+        let fit_linear_constraints = conditioning
+            .transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
         let (mut config, _) = resolved_external_config(opts)?;
         // Every entry that builds a REML state certifies binomial separation up
         // front, as the scalar-rho route does: a separated unpenalized design has
@@ -261,12 +261,12 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             None,
             fit_linear_constraints.clone(),
         )?;
-        reml_state.set_rho_prior(opts.rho_prior.clone());
+        reml_state.set_rho_prior(opts.fit.rho_prior.clone());
         reml_state.set_link_states(
             config.link_kind.mixture_state().cloned(),
             config.link_kind.sas_state().copied(),
         );
-        if let Some(store) = opts.persistent_warm_start_store.clone() {
+        if let Some(store) = opts.fit.persistent_warm_start_store.clone() {
             reml_state.attach_persistent_warm_start_store(store);
         }
 

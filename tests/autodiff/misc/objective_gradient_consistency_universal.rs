@@ -75,7 +75,7 @@ use gam::custom_family::{
     ParameterBlockState, PenaltyMatrix,
 };
 use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
 };
 use gam::families::custom_family::{
     CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, EvalMode,
@@ -162,21 +162,13 @@ struct GlmFixture {
 
 fn glm_opts(family: LikelihoodSpec, nullspace_dims: Vec<usize>) -> ExternalOptimOptions {
     ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family,
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: INNER_MAX_ITER,
-        tol: INNER_TOL,
-        nullspace_dims,
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: INNER_MAX_ITER,
+            tol: INNER_TOL,
+            nullspace_dims,
+            ..FitOptions::default()
+        },
     }
 }
 
@@ -627,8 +619,8 @@ fn glm_objective_gradient_consistent_noncanonical_binomial_with_firth() {
 
     for link in [StandardLink::Probit, StandardLink::CLogLog] {
         let mut opts = glm_opts(standard_spec(ResponseFamily::Binomial, link), vec![1]);
-        opts.firth_bias_reduction = Some(true);
-        opts.tol = 1e-10;
+        opts.fit.firth_bias_reduction = true;
+        opts.fit.tol = 1e-10;
         for rho in [
             Array1::from(vec![-0.3_f64]),
             Array1::from(vec![0.4_f64]),

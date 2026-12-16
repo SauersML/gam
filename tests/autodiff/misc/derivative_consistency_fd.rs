@@ -15,7 +15,9 @@
 //! (`pub(crate)` only). See the module-level NOTE blocks on the Hessian
 //! and IFT tests for the workaround and the limitation.
 
-use gam::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
+use gam::estimate::{
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
+};
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2};
@@ -43,21 +45,13 @@ fn gaussian_identity_spec() -> LikelihoodSpec {
 
 fn gaussian_opts(nullspace_dims: Vec<usize>) -> ExternalOptimOptions {
     ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: gaussian_identity_spec(),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: INNER_MAX_ITER,
-        tol: INNER_TOL,
-        nullspace_dims,
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: INNER_MAX_ITER,
+            tol: INNER_TOL,
+            nullspace_dims,
+            ..FitOptions::default()
+        },
     }
 }
 

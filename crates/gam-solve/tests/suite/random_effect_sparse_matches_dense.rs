@@ -13,7 +13,7 @@ use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::LikelihoodSpec;
 use gam_solve::estimate::{
-    ExternalOptimOptions, ExternalOptimResult, evaluate_externalcost,
+    ExternalOptimOptions, ExternalOptimResult, FitOptions, evaluate_externalcost,
     optimize_external_designwith_heuristic_log_lambdas,
 };
 use gam_terms::smooth::BlockwisePenalty;
@@ -92,20 +92,14 @@ fn problem() -> Problem {
 fn options() -> ExternalOptimOptions {
     ExternalOptimOptions {
         family: LikelihoodSpec::gaussian_identity(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: false,
-        skip_rho_posterior_inference: true,
-        max_iter: 200,
-        tol: 1e-9,
-        nullspace_dims: vec![2, 2, 0],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            compute_inference: false,
+            skip_rho_posterior_inference: true,
+            max_iter: 200,
+            tol: 1e-9,
+            nullspace_dims: vec![2, 2, 0],
+            ..FitOptions::default()
+        },
     }
 }
 

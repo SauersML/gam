@@ -5,7 +5,6 @@ use ndarray::{Array1, Array2, array};
 
 fn base_opts() -> FitOptions {
     FitOptions {
-        compute_inference: true,
         max_iter: 40,
         nullspace_dims: vec![0],
         ..FitOptions::default()

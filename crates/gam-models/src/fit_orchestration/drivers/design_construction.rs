@@ -281,23 +281,9 @@ fn fit_term_collection_on_realized_design(
 
 fn adaptive_fit_options_base(options: &FitOptions, design: &TermCollectionDesign) -> FitOptions {
     FitOptions {
-        resource_policy: options.resource_policy.clone(),
-        latent_cloglog: options.latent_cloglog,
-        mixture_link: options.mixture_link.clone(),
-        optimize_mixture: options.optimize_mixture,
-        sas_link: options.sas_link,
-        optimize_sas: options.optimize_sas,
-        compute_inference: options.compute_inference,
-        skip_rho_posterior_inference: options.skip_rho_posterior_inference,
-        max_iter: options.max_iter,
-        tol: options.tol,
         nullspace_dims: design.nullspace_dims.clone(),
         linear_constraints: design.linear_constraints.clone(),
-        firth_bias_reduction: options.firth_bias_reduction,
-        // Propagate user-supplied rho_prior so the baseline/refit and the
-        // joint optimizer minimize the same REML objective.
-        rho_prior: options.rho_prior.clone(),
-        persistent_warm_start_store: options.persistent_warm_start_store.clone(),
+        ..options.clone()
     }
 }
 
@@ -3953,20 +3939,7 @@ fn external_opts_for_design(
 ) -> ExternalOptimOptions {
     ExternalOptimOptions {
         family: family.clone(),
-        latent_cloglog: options.latent_cloglog,
-        mixture_link: options.mixture_link.clone(),
-        optimize_mixture: options.optimize_mixture,
-        sas_link: options.sas_link,
-        optimize_sas: options.optimize_sas,
-        compute_inference: options.compute_inference,
-        skip_rho_posterior_inference: options.skip_rho_posterior_inference,
-        max_iter: options.max_iter,
-        tol: options.tol,
-        nullspace_dims: design.nullspace_dims.clone(),
-        linear_constraints: design.linear_constraints.clone(),
-        firth_bias_reduction: Some(options.firth_bias_reduction),
-        rho_prior: options.rho_prior.clone(),
-        persistent_warm_start_store: options.persistent_warm_start_store.clone(),
+        fit: adaptive_fit_options_base(options, design),
     }
 }
 
