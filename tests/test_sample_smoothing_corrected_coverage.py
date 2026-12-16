@@ -3,7 +3,7 @@ bands (gam#3398, the acceptance test of the superseded #3131).
 
 ``predict`` prices its bands off the published smoothing-corrected covariance
 ``V_c`` (first-order ``Vb + J V_rho J^T`` or its cubature form). For binomial
-and Poisson fits ``sample`` runs an exact sampler (Polya-Gamma Gibbs or NUTS)
+and Poisson fits ``sample`` runs an exact sampler (HMC)
 on ``beta | rho-hat``, whose Laplace covariance is the conditional ``Vb``, and
 then maps every draw through the linear optimal-transport map
 ``T = Vb^{-1/2} (Vb^{1/2} V_c Vb^{1/2})^{1/2} Vb^{-1/2}``

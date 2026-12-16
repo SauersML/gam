@@ -3534,41 +3534,6 @@ impl<'a> RemlState<'a> {
         .expect("Saturate policy never errors")
     }
 
-    /// The amount by which a consumer needing a ρ *distribution* must correct
-    /// the criterion's ρ-prior contribution (#2450).
-    ///
-    /// [`evaluate_configured_rho_prior`](Self::evaluate_configured_rho_prior)
-    /// evaluates an unset coordinate as exactly flat. That is right for the
-    /// deterministic REML/LAML criterion and wrong for anything that has to be
-    /// a density: a flat ρ posterior is improper on a finite λ=∞ face.
-    ///
-    /// `RHO_DISTRIBUTION_PC_UPPER` and `RHO_DISTRIBUTION_PC_TAIL_PROB` calibrate
-    /// the weak PC default for exactly this purpose. Explicit Gamma precision
-    /// priors also need the log-precision Jacobian. Every distribution consumer
-    /// adds the same correction to the fitting criterion.
-    ///
-    /// The samplers consume the cost and gradient; the curvature (diagonal,
-    /// since every term is per-coordinate) is what places them on the sampled
-    /// density's own Laplace geometry (#3293).
-    pub(crate) fn rho_prior_distribution_correction(
-        &self,
-        rho: &Array1<f64>,
-    ) -> Result<crate::rho_prior_eval::DistributionCorrection, EstimationError> {
-        // The SAME weight anchoring the criterion's own prior evaluation uses
-        // (#877), so the correction is taken at the coordinate the terms it
-        // corrects were evaluated at.
-        let anchor = self.rho_weight_anchor();
-        let theta = crate::rho_prior_eval::pc_prior_rate(
-            RHO_DISTRIBUTION_PC_UPPER,
-            RHO_DISTRIBUTION_PC_TAIL_PROB,
-        );
-        let anchored = rho.mapv(|r| r - anchor);
-        crate::rho_prior_eval::distribution_correction(&self.rho_prior, &anchored, theta)
-            .map_err(|error| EstimationError::TrialPointRefused {
-                reason: format!("invalid smoothing posterior prior: {error:?}"),
-            })
-    }
-
     /// Emit the configured ρ-prior as a criterion atom after every REML/LAML
     /// prior policy has been applied. Callers project cost, gradient, and
     /// Hessian from this one object instead of making separate evaluator calls.
@@ -3671,6 +3636,17 @@ impl<'a> RemlState<'a> {
             let scale = (rounding * spread).max(1.0e-8 * to_explain) / UNIT_ROUNDOFF;
             if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
         })
+    }
+
+    /// The residual variance of the least-squares fit, and the energy `β̂ᵀSβ̂` it gives to each
+    /// penalty. `None` for a fit without products, so for every family but the Gaussian.
+    pub(crate) fn least_squares_energies(&self) -> Option<(f64, Vec<f64>)> {
+        let products = self.gaussian_fixed_cache_if_eligible()?;
+        let fit = products.reference.as_ref()?;
+        let (deviance, ..) =
+            crate::estimate::smooth_floor_dp(fit.weighted_rss, self.gaussian_dp_floor_scale());
+        let energies = self.canonical_penalties.iter().map(|penalty| penalty.quadratic(&fit.beta, 1.0));
+        Some((deviance / self.positive_weight_observation_count() as f64, energies.collect()))
     }
 
     /// The weighted sum of squares of `y − offset` that a least-squares fit on the columns outside
