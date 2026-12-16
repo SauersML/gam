@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **`y ~ 0 + year` fits for counts and for yes/no data.** Without an intercept, the first covariate
+  of a model started with the coefficient that is meant for one. With values as far from zero as a
+  year, the first linear predictor was in the thousands and the fit was refused.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
