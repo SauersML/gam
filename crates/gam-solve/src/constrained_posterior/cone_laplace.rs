@@ -1937,20 +1937,20 @@ mod tests {
     /// the horizon and does not enter.
     #[test]
     fn rows_with_independent_normals_have_the_exact_term_2765() {
-        let root = array![
+        let root: Array2<f64> = array![
             [1.4, 0.0, 0.0, 0.0],
             [0.3, 1.2, 0.0, 0.0],
             [-0.2, 0.4, 1.1, 0.0],
             [0.1, 0.0, 0.3, 0.9]
         ];
         let m = root.dot(&root.t());
-        let scales = array![1.3, 1.0, 0.5, 2.0];
+        let scales: Array1<f64> = array![1.3, 1.0, 0.5, 2.0];
         let rows = Array2::from_shape_fn((4, 4), |(i, j)| scales[i] * root[[j, i]]);
         let beta = array![0.5, -0.2, 0.4, 0.1];
         let half_log_det = root.diag().iter().map(|pivot| pivot.ln()).sum::<f64>();
         for (multiplier, slack) in [(0.7, 0.0), (1e-7, 0.0), (0.0, 0.0), (0.0, 1e-7), (0.0, 0.4)] {
-            let multipliers = array![1.3, multiplier, 0.0, 0.0];
-            let slacks = array![0.0, slack, 0.35, 1.0e3];
+            let multipliers: Array1<f64> = array![1.3, multiplier, 0.0, 0.0];
+            let slacks: Array1<f64> = array![0.0, slack, 0.35, 1.0e3];
             let bounds = rows.dot(&beta) - &slacks;
             let gradient = rows.t().dot(&multipliers);
             let term = ConeLaplace::evaluate(&rows, &bounds, &beta, &gradient, &m)
