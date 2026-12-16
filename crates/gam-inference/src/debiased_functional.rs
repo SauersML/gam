@@ -7,7 +7,7 @@ use gam_models::fit_orchestration::resolve_offset_column;
 use gam_models::inference::model::FittedModel;
 use gam_models::survival::predict::{resolve_termspec_for_prediction, saved_fit_result};
 use gam_problem::types::{InverseLink, ResponseFamily, StandardLink};
-use gam_solve::inference::riesz::{RieszInput, SmoothFunctional, debias_with_dense_hessian};
+use gam_solve::inference::riesz::{SmoothFunctional, debias_with_penalty};
 use gam_terms::smooth::{
     TermCollectionSpec, build_term_collection_derivative_design, build_term_collection_design,
     build_term_collection_prediction_design, smooth_term_feature_cols,
@@ -83,6 +83,7 @@ pub struct DebiasedFunctionalReport {
     pub target: &'static str,
     pub theta_plugin: f64,
     pub theta_debiased: f64,
+    /// The standard error of `theta_debiased`.
     pub se: f64,
     pub penalty_bias: f64,
     pub ci_lower: f64,
@@ -146,7 +147,7 @@ pub fn debiased_functional(
         Some(gram) => gram.into_owned(),
         None => by_row(request.weights.view()).t().dot(&*x),
     };
-    let penalty_beta = (&*hessian - &gram).dot(&beta);
+    let penalty = &*hessian - &gram;
     // The scores of `½ Σ w_i (y_i − η_i)²`, whose Hessian `XᵀWX` is, so with the prior weights
     // (#3542).
     let residual = x.dot(&beta) + &offset - &*request.y;
@@ -186,15 +187,13 @@ pub fn debiased_functional(
         }
     };
 
-    let report = debias_with_dense_hessian(
-        &RieszInput {
-            beta: beta.view(),
-            functional_gradient: gradient.view(),
-            row_scores: row_scores.view(),
-            penalty_beta: penalty_beta.view(),
-            leverage: None,
-        },
+    let report = debias_with_penalty(
+        beta.view(),
+        gradient.view(),
+        row_scores.view(),
+        None,
         hessian.view(),
+        penalty.view(),
     )
     .map_err(|error| format!("debiased_functional: {error}"))?;
     let theta_debiased = report.theta_onestep + constant;

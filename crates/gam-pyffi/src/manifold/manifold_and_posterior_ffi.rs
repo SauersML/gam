@@ -37,7 +37,7 @@ fn sample_impl(
     samples: Option<usize>,
     seed: Option<u64>,
 ) -> Result<SamplePayload, String> {
-    let cfg = resolve_nuts_config(&model, samples, seed);
+    let cfg = resolve_nuts_config(samples, seed);
     let col_map = dataset.column_map();
     let training_headers = model.training_headers.as_ref();
     let nuts = gam::inference::sample::sample_saved_model(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::model_types::PosteriorCenter;
 
 const KAHAN_SWITCH_ELEMS: usize = 10_000;
 
@@ -417,6 +418,9 @@ impl ParametricColumnConditioning {
             return Ok(result);
         }
         result.beta = self.backtransform_beta(&result.beta);
+        if let PosteriorCenter::Shifted(shift) = &mut result.artifacts.posterior_center {
+            *shift = self.backtransform_beta(shift);
+        }
         result.covariance_conditional = result
             .covariance_conditional
             .take()
