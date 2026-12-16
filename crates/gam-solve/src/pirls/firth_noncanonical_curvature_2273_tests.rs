@@ -346,7 +346,7 @@ fn saturated_binomial_variance_is_positive_past_the_mu_rounding_point_2273() {
                 &inverse_link,
                 ResidualKind::Pearson,
             )
-            .unwrap_or_else(|error| panic!("#2273: {link:?} at eta={eta}: {error}"));
+            .expect("#2273: a saturated row has a representable Pearson residual");
             assert!(
                 residual[0] < -1.0e6,
                 "#2273: {link:?} at eta={eta} has Pearson residual {}",

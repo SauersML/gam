@@ -2086,27 +2086,24 @@ fn full_log_likelihood_row(
         return Ok(0.0);
     }
     let response = &likelihood.spec.response;
-    match response {
-        ResponseFamily::NegativeBinomial { .. } | ResponseFamily::Beta { .. }
-            if weight != weight.round() =>
-        {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                row,
-                "fully-normalized frequency weight (exact positive integer required)",
-                eta,
-                weight,
-            ));
-        }
-        // The weighted log-mass `w·(y·η − e^η − ln Γ(y+1))` holds at any real
-        // weight, so a fractional one is a precision weight (gam#4572).
-        ResponseFamily::Poisson => {
-            let saturated = poisson_saturated_log_likelihood(y);
-            return saturated_less_half_deviance(row, eta, weight, saturated, deviance);
-        }
-        ResponseFamily::Tweedie { p } => {
-            return tweedie_exact_series_loglik_from_eta(row, y, eta, weight, *p, -log_measure_scale);
-        }
-        _ => {}
+    if weight != weight.round()
+        && matches!(response, ResponseFamily::NegativeBinomial { .. } | ResponseFamily::Beta { .. })
+    {
+        return Err(EstimationError::pirls_row_geometry_unrepresentable(
+            row,
+            "fully-normalized frequency weight (exact positive integer required)",
+            eta,
+            weight,
+        ));
+    }
+    if let ResponseFamily::Tweedie { p } = response {
+        return tweedie_exact_series_loglik_from_eta(row, y, eta, weight, *p, -log_measure_scale);
+    }
+    // The weighted log-mass `w·(y·η − e^η − ln Γ(y+1))` holds at any real weight,
+    // so a fractional one is a precision weight (gam#4572).
+    if matches!(response, ResponseFamily::Poisson) {
+        let saturated = poisson_saturated_log_likelihood(y);
+        return saturated_less_half_deviance(row, eta, weight, saturated, deviance);
     }
     let link = &likelihood.spec.link;
     let omitted = omitted_log_likelihood_row(row, y, eta, weight, response, link, deviance)?;
