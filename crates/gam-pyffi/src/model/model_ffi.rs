@@ -1469,7 +1469,7 @@ fn is_multinomial_family_name(family: &str) -> bool {
 /// are not JSON, is `"gam"`, whose loader refuses it by name.
 #[pyfunction]
 fn saved_model_kind(model_bytes: Vec<u8>) -> String {
-    if let Ok(header) = gam_model_api::saved_model::saved_model_header(&model_bytes)
+    if let Ok(header) = gam_problem::saved_model::saved_model_header(&model_bytes)
         && let Some(kind) = header.kind
     {
         return kind;
@@ -1503,7 +1503,7 @@ fn write_saved_model_file(
     path: std::path::PathBuf,
     model_bytes: Vec<u8>,
 ) -> PyResult<()> {
-    py.detach(move || gam_model_api::saved_model::write_saved_model(&path, &model_bytes))
+    py.detach(move || gam_problem::saved_model::write_saved_model(&path, &model_bytes))
         .map_err(crate::ffi::ffi_errors::saved_document_error_to_pyerr)
 }
 

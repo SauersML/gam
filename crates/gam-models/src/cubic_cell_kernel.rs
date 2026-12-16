@@ -1,0 +1,6885 @@
+use gam_math::bivariate_normal::{BoundedProbability, bivariate_normal_interval_probability};
+use gam_math::probability::{normal_cdf, normal_logcdf, signed_probit_logcdf_and_mills_ratio};
+use gam_math::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
+use gam_math::special::{CertifiedGaussLegendreRule, gauss_legendre_certified, logaddexp};
+use gam_runtime::resource::{ByteLruCache, ResidentBytes};
+use smallvec::{SmallVec, smallvec};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Typed errors raised by the de-nested cubic transport kernel.
+///
+/// Sibling families (`bernoulli_marginal_slope`, `survival_marginal_slope`,
+/// `marginal_slope_shared`) currently consume the kernel's public surface via
+/// `Result<_, String>`. To stay source-compatible, the kernel converts errors
+/// to `String` at the boundary via `From<CubicCellKernelError> for String` and
+/// keeps the public function signatures returning `Result<_, String>`.
+/// `Display` is exact-byte-equivalent to the previous `format!(...)` strings.
+#[derive(Clone, Debug)]
+pub enum CubicCellKernelError {
+    /// Interval probe / cell-bounds preconditions (ordered bounds, supported
+    /// infinity patterns, positive finite width).
+    InvalidInterval { reason: String },
+    /// Cell-shape / branch-classification failure: tail cells not affine,
+    /// finite cells with non-positive width, non-finite affine coefficients,
+    /// non-affine cell with infinite bounds, leading-coefficient degeneracy
+    /// in the moment recurrence, etc.
+    InvalidCellShape { reason: String },
+    /// Reduced moment vector (or polynomial-convolution scratch) is shorter
+    /// than the polynomial degree the leaf needs to evaluate.
+    InsufficientMoments { reason: String },
+}
+
+gam_linalg::impl_reason_error_boilerplate! {
+    CubicCellKernelError {
+        InvalidInterval,
+        InvalidCellShape,
+        InsufficientMoments,
+    }
+}
+
+impl CubicCellKernelError {
+    #[inline]
+    fn invalid_interval(reason: impl Into<String>) -> Self {
+        CubicCellKernelError::InvalidInterval {
+            reason: reason.into(),
+        }
+    }
+    #[inline]
+    fn invalid_cell_shape(reason: impl Into<String>) -> Self {
+        CubicCellKernelError::InvalidCellShape {
+            reason: reason.into(),
+        }
+    }
+    #[inline]
+    fn insufficient_moments(reason: impl Into<String>) -> Self {
+        CubicCellKernelError::InsufficientMoments {
+            reason: reason.into(),
+        }
+    }
+}
+
+// De-nested cubic transport kernel.
+//
+// This module implements the de-nested flexible-link/score-warp model
+//
+//   eta(z) = a + b*z + b*delta_h(z) + delta_w(a + b*z)
+//
+// where delta_h is the score warp and delta_w is the link deviation.
+// This is not the literal nested composition L(a + b*H(z)); it is an
+// additive-correction model around the affine core a + b*z.
+//
+// On each partition cell, both deviations are cubic polynomials, so eta is
+// at most sextic in z and q(z) = 0.5*(z^2 + eta^2) is at most degree 12.
+// The integral of exp(-q(z)) is evaluated by transporting from the affine
+// anchor (c2=c3=0, where q is Gaussian and the integral reduces to BVN)
+// to the target non-affine cell via the polynomial moment recurrence.
+//
+// The partition covers (-∞, +∞) with:
+//   • two semi-infinite affine TAIL cells (outside all deviation support),
+//   • finitely many interior cells (each a sextic microcell).
+// Because tail cells have constant deviations (c2=c3=0), their bounds
+// are parameter-independent, so no Leibniz boundary-motion corrections
+// appear in the derivatives.
+//
+// Shared by bernoulli_marginal_slope and survival_marginal_slope families.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalSpanCubic {
+    pub left: f64,
+    pub right: f64,
+    pub c0: f64,
+    pub c1: f64,
+    pub c2: f64,
+    pub c3: f64,
+}
+
+impl LocalSpanCubic {
+    #[inline]
+    pub fn evaluate(self, x: f64) -> f64 {
+        let t = x - self.left;
+        self.c0 + self.c1 * t + self.c2 * t * t + self.c3 * t * t * t
+    }
+
+    #[inline]
+    pub fn first_derivative(self, x: f64) -> f64 {
+        let t = x - self.left;
+        self.c1 + 2.0 * self.c2 * t + 3.0 * self.c3 * t * t
+    }
+
+    #[inline]
+    pub fn second_derivative(self, x: f64) -> f64 {
+        let t = x - self.left;
+        2.0 * self.c2 + 6.0 * self.c3 * t
+    }
+}
+
+pub const ANCHORED_DEVIATION_KERNEL: &str = "DenestedCubicTransport";
+
+const INV_TWO_PI: f64 = 1.0 / std::f64::consts::TAU;
+
+/// Node count of the terminal Gauss–Legendre rung: the rule every non-affine
+/// cell value falls back to when the progressive ladder does not certify, and
+/// the rule the GPU cubic-cell kernel embeds.
+pub const TERMINAL_GL_ORDER: usize = 384;
+
+/// The terminal `TERMINAL_GL_ORDER`-point Gauss–Legendre rule on `[-1, 1]`,
+/// built once per process by gam-math's certified construction. Its node and
+/// weight errors are the residual certificate's (about one ulp each), so the
+/// rule itself contributes nothing above rounding to a cell value; a
+/// hand-transcribed table carried weights 3.05e-12 relative off the true rule
+/// (#3315).
+fn terminal_gl_rule() -> &'static CertifiedGaussLegendreRule {
+    static RULE: std::sync::OnceLock<CertifiedGaussLegendreRule> = std::sync::OnceLock::new();
+    RULE.get_or_init(|| gauss_legendre_certified(TERMINAL_GL_ORDER))
+}
+
+/// Terminal Gauss–Legendre nodes, for the GPU cubic-cell kernel
+/// (`gpu_kernels/cubic_cell/kernel_src.rs`) to embed as `__constant__` device
+/// memory. Linux-only because the kernel emitter is Linux-only.
+#[cfg(target_os = "linux")]
+pub fn gl_nodes_for_gpu_kernel() -> &'static [f64] {
+    &terminal_gl_rule().nodes
+}
+/// Companion weights to [`gl_nodes_for_gpu_kernel`].
+#[cfg(target_os = "linux")]
+pub fn gl_weights_for_gpu_kernel() -> &'static [f64] {
+    &terminal_gl_rule().weights
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExactCellBranch {
+    Affine,
+    Quartic,
+    Sextic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DenestedCubicCell {
+    pub left: f64,
+    pub right: f64,
+    pub c0: f64,
+    pub c1: f64,
+    pub c2: f64,
+    pub c3: f64,
+}
+
+impl DenestedCubicCell {
+    #[inline]
+    pub fn eta(self, z: f64) -> f64 {
+        self.c0 + self.c1 * z + self.c2 * z * z + self.c3 * z * z * z
+    }
+
+    #[inline]
+    pub fn q(self, z: f64) -> f64 {
+        let eta = self.eta(z);
+        0.5 * (z * z + eta * eta)
+    }
+
+    /// The cell with its index negated, `η ↦ −η`. Its value is the
+    /// complementary mass `∫φ(z)Φ(−η(z)) dz`, summed from positive terms, and
+    /// its moments `∫zᵏ·e^{−q(z)} dz` are this cell's, since `q` is even in `η`.
+    #[inline]
+    pub fn negated(self) -> Self {
+        Self {
+            c0: -self.c0,
+            c1: -self.c1,
+            c2: -self.c2,
+            c3: -self.c3,
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DenestedPartitionCell {
+    pub cell: DenestedCubicCell,
+    pub score_span: LocalSpanCubic,
+    pub link_span: LocalSpanCubic,
+    /// Provenance of the cell's boundaries: a fixed z location (score break
+    /// or ±∞ tail) or a link-knot crossing `z = (τ - a)/b`. Together with
+    /// `(score_span, link_span)` this identifies the cell's two-parameter
+    /// family in `(a, b)` across rows (see
+    /// [`crate::cell_moment_family`]).
+    pub left_edge: PartitionEdge,
+    pub right_edge: PartitionEdge,
+}
+
+impl DenestedPartitionCell {}
+
+/// Provenance of one boundary of a denested partition cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PartitionEdge {
+    /// A z location independent of the row scalars: a score-spline break,
+    /// or ±∞ for tail cells.
+    Fixed(f64),
+    /// A link-knot crossing: the boundary sits at `z = (τ - a)/b` for the
+    /// row's `(a, b)`.
+    Crossing { tau: f64 },
+}
+
+impl PartitionEdge {
+    /// The boundary's z location at the row scalars `(a, b)`.
+    #[inline]
+    pub(crate) fn z_at(self, a: f64, b: f64) -> f64 {
+        match self {
+            Self::Fixed(z) => z,
+            Self::Crossing { tau } => (tau - a) / b,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct TailCellMomentCacheKey {
+    c0_bits: u64,
+    c1_bits: u64,
+    endpoint_bits: u64,
+    side: i8,
+    max_degree: usize,
+}
+
+const TAIL_CELL_MOMENT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const TAIL_CELL_MOMENT_CACHE_MAX_ENTRIES: usize = 262_144;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TailCellMomentCacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub entries: usize,
+}
+
+impl TailCellMomentCacheStats {
+    #[inline]
+    pub fn requests(self) -> usize {
+        self.hits + self.misses
+    }
+
+    #[inline]
+    pub fn hit_rate(self) -> f64 {
+        let requests = self.requests();
+        if requests == 0 {
+            0.0
+        } else {
+            self.hits as f64 / requests as f64
+        }
+    }
+}
+
+/// Affine-tail cell-moment memo.
+///
+/// Stand-alone instances (`TailCellMomentCache::default()`) are useful when a
+/// caller needs deterministic hit/miss bookkeeping that is not polluted by
+/// concurrent traffic on the global memo. The production path uses the
+/// global instance behind [`evaluate_cell_moments`].
+///
+/// All methods take `&self`: the LRU is internally synchronized (sharded for
+/// the concurrent global memo) and the counters are atomics, so the global
+/// instance needs no outer `Mutex`. The previous `OnceLock<Mutex<…>>` wrapper
+/// serialized every tail-cell evaluation across all rayon workers of the
+/// marginal-slope exact-cache build — the same contention class the sharded
+/// per-family cell-moment LRU fix removed.
+#[derive(Debug)]
+pub(crate) struct TailCellMomentCache {
+    moments: ByteLruCache<TailCellMomentCacheKey, CellMomentState>,
+    in_flight: std::sync::Mutex<
+        std::collections::HashMap<
+            TailCellMomentCacheKey,
+            Arc<std::sync::OnceLock<Result<CellMomentState, String>>>,
+        >,
+    >,
+    hits: std::sync::atomic::AtomicUsize,
+    misses: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for TailCellMomentCache {
+    fn default() -> Self {
+        // Tail-cell entries are small (a short moment vector), so sharding
+        // the byte/entry budgets is harmless; size the shard count off the
+        // worker pool exactly like the per-family cell-moment LRU.
+        let shard_count = std::thread::available_parallelism()
+            .map(|workers| workers.get().saturating_mul(8))
+            .unwrap_or(32)
+            .clamp(8, 256);
+        Self {
+            moments: ByteLruCache::with_max_entries_sharded(
+                TAIL_CELL_MOMENT_CACHE_MAX_BYTES,
+                TAIL_CELL_MOMENT_CACHE_MAX_ENTRIES,
+                shard_count,
+            ),
+            in_flight: std::sync::Mutex::new(std::collections::HashMap::new()),
+            hits: std::sync::atomic::AtomicUsize::new(0),
+            misses: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl TailCellMomentCache {
+    /// Reset the cache to its empty state. Existing entries are dropped and
+    /// the hit/miss counters are zeroed.
+    #[inline]
+    pub fn clear(&self) {
+        self.moments.clear();
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.hits.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.misses.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Snapshot of the cache's current usage stats.
+    #[inline]
+    pub fn stats(&self) -> TailCellMomentCacheStats {
+        TailCellMomentCacheStats {
+            hits: self.hits.load(std::sync::atomic::Ordering::Relaxed),
+            misses: self.misses.load(std::sync::atomic::Ordering::Relaxed),
+            entries: self.moments.len(),
+        }
+    }
+
+    /// Look up `cell` at `max_degree`, computing and inserting the result on
+    /// miss. Cells outside the affine-tail keyset bypass the cache and run
+    /// the uncached evaluator directly without touching the counters.
+    ///
+    /// Stat semantics: every request served from an existing resident entry,
+    /// or from a concurrently published entry for the same key, increments
+    /// `hits`; a **miss** is counted only for the caller that actually
+    /// computes a cold key. The compute happens outside the LRU shard lock,
+    /// but an in-flight table coalesces same-key cold races so followers reuse
+    /// the leader's published value instead of duplicating work.
+    pub fn evaluate(
+        &self,
+        cell: DenestedCubicCell,
+        max_degree: usize,
+    ) -> Result<CellMomentState, String> {
+        let Some(key) = tail_cell_cache_key(cell, max_degree) else {
+            return evaluate_cell_moments_uncached(cell, max_degree);
+        };
+        if let Some(state) = self.moments.get(&key) {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(state);
+        }
+
+        let (slot, leader) = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = in_flight.get(&key) {
+                (Arc::clone(slot), false)
+            } else {
+                let slot = Arc::new(std::sync::OnceLock::new());
+                in_flight.insert(key, Arc::clone(&slot));
+                (slot, true)
+            }
+        };
+
+        if !leader {
+            let state = slot.wait().clone()?;
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(state);
+        }
+
+        let state = evaluate_cell_moments_uncached(cell, max_degree);
+        if let Ok(state) = &state {
+            self.moments.insert(key, state.clone());
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.misses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Err(existing_state) = slot.set(state.clone()) {
+            std::mem::drop(existing_state);
+        }
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        state
+    }
+}
+
+static TAIL_CELL_MOMENT_CACHE: std::sync::OnceLock<TailCellMomentCache> =
+    std::sync::OnceLock::new();
+
+fn tail_cell_moment_cache() -> &'static TailCellMomentCache {
+    TAIL_CELL_MOMENT_CACHE.get_or_init(TailCellMomentCache::default)
+}
+
+#[inline]
+fn tail_cell_cache_key(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+) -> Option<TailCellMomentCacheKey> {
+    if cell.c2 != 0.0 || cell.c3 != 0.0 {
+        return None;
+    }
+    match (!cell.left.is_finite(), !cell.right.is_finite()) {
+        (true, false) if cell.right.is_finite() => Some(TailCellMomentCacheKey {
+            c0_bits: cell.c0.to_bits(),
+            c1_bits: cell.c1.to_bits(),
+            endpoint_bits: cell.right.to_bits(),
+            side: -1,
+            max_degree,
+        }),
+        (false, true) if cell.left.is_finite() => Some(TailCellMomentCacheKey {
+            c0_bits: cell.c0.to_bits(),
+            c1_bits: cell.c1.to_bits(),
+            endpoint_bits: cell.left.to_bits(),
+            side: 1,
+            max_degree,
+        }),
+        _ => None,
+    }
+}
+
+pub fn reset_tail_cell_moment_cache() {
+    tail_cell_moment_cache().clear();
+}
+
+pub fn tail_cell_moment_cache_stats() -> TailCellMomentCacheStats {
+    tail_cell_moment_cache().stats()
+}
+
+#[derive(Clone, Copy, Debug, Eq)]
+pub struct CellFingerprint {
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    c3: u64,
+    left: u64,
+    right: u64,
+}
+
+impl CellFingerprint {
+    #[inline]
+    pub fn new(cell: DenestedCubicCell) -> Self {
+        Self {
+            c0: cell.c0.to_bits(),
+            c1: cell.c1.to_bits(),
+            c2: cell.c2.to_bits(),
+            c3: cell.c3.to_bits(),
+            left: cell.left.to_bits(),
+            right: cell.right.to_bits(),
+        }
+    }
+}
+
+impl PartialEq for CellFingerprint {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.c0 == other.c0
+            && self.c1 == other.c1
+            && self.c2 == other.c2
+            && self.c3 == other.c3
+            && self.left == other.left
+            && self.right == other.right
+    }
+}
+
+impl Hash for CellFingerprint {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.c0.hash(state);
+        self.c1.hash(state);
+        self.c2.hash(state);
+        self.c3.hash(state);
+        self.left.hash(state);
+        self.right.hash(state);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CachedCellMoments {
+    /// Regular (value) cell moments, populated by
+    /// `evaluate_cell_moments_cached`. None when only derivative moments
+    /// have been cached for this cell. Wrapped in `Arc` so `ByteLruCache`
+    /// returns lookups through cheap refcount bumps instead of deep-cloning
+    /// the inline `SmallVec<[f64; 10]>` (which spills on every degree-`>= 10`
+    /// request) on every hot-path LRU hit.
+    state: Option<Arc<CellMomentState>>,
+    /// Derivative moments, populated by
+    /// `evaluate_cell_derivative_moments_cached`. None when only value
+    /// moments have been cached for this cell. Both variants share the
+    /// same `CellFingerprint` key so derivative-only callers do not evict
+    /// pre-cached value entries and vice versa. Same `Arc` wrapping rationale
+    /// as `state` above.
+    derivative_state: Option<Arc<CellDerivativeMomentState>>,
+}
+
+impl CachedCellMoments {
+    #[inline]
+    pub fn new(state: Arc<CellMomentState>) -> Self {
+        Self {
+            state: Some(state),
+            derivative_state: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn new_derivative(state: Arc<CellDerivativeMomentState>) -> Self {
+        Self {
+            state: None,
+            derivative_state: Some(state),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn state_for_degree(&self, max_degree: usize) -> Option<CellMomentState> {
+        let state = self.state.as_ref()?;
+        if state.moments.len().saturating_sub(1) < max_degree {
+            return None;
+        }
+        // Cached `Arc<CellMomentState>` is shared across LRU hits, so we
+        // cannot reuse the inner vector in place. Clone the underlying state
+        // and (rarely) truncate down to the requested degree to honour the
+        // public moment-length contract.
+        let mut state = (**state).clone();
+        state.moments.truncate(max_degree + 1);
+        Some(state)
+    }
+
+    #[inline]
+    pub(crate) fn derivative_state_for_degree(
+        &self,
+        max_degree: usize,
+    ) -> Option<CellDerivativeMomentState> {
+        let state = self.derivative_state.as_ref()?;
+        if state.moments.len().saturating_sub(1) < max_degree {
+            return None;
+        }
+        // See `state_for_degree`: shared `Arc` forces an inner clone here.
+        let mut state = (**state).clone();
+        state.moments.truncate(max_degree + 1);
+        Some(state)
+    }
+
+    #[inline]
+    pub fn with_value(mut self, state: Arc<CellMomentState>) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn with_derivative(mut self, state: Arc<CellDerivativeMomentState>) -> Self {
+        self.derivative_state = Some(state);
+        self
+    }
+}
+
+impl ResidentBytes for CachedCellMoments {
+    fn resident_bytes(&self) -> usize {
+        let value_bytes = self
+            .state
+            .as_ref()
+            .map_or(0, |state| state.resident_bytes());
+        let derivative_bytes = self
+            .derivative_state
+            .as_ref()
+            .map_or(0, |state| state.resident_bytes());
+        std::mem::size_of::<Self>()
+            .saturating_add(value_bytes)
+            .saturating_add(derivative_bytes)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CellMomentCacheStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl CellMomentCacheStats {
+    #[inline]
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+
+    #[inline]
+    pub fn hit_rate_delta(&self, before: (u64, u64)) -> (u64, u64, f64) {
+        let (hits, misses) = self.snapshot();
+        let dh = hits.saturating_sub(before.0);
+        let dm = misses.saturating_sub(before.1);
+        let total = dh + dm;
+        let rate = if total == 0 {
+            0.0
+        } else {
+            dh as f64 / total as f64
+        };
+        (dh, dm, rate)
+    }
+}
+
+pub type CellMomentLruCache = ByteLruCache<CellFingerprint, CachedCellMoments>;
+
+pub const CELL_MOMENT_INLINE_CAPACITY: usize = 10;
+
+pub type CellMomentVec = SmallVec<[f64; CELL_MOMENT_INLINE_CAPACITY]>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellMomentState {
+    pub branch: ExactCellBranch,
+    pub value: f64,
+    /// A bound on `value`'s absolute error at the cell's computed coefficients
+    /// (gam#3216, from PR #3374). It scales with `value` however small that
+    /// is, so a sum of cell values keeps its relative accuracy in a deep tail
+    /// and a caller resolving a calibration there in log space can charge it.
+    pub value_rounding: f64,
+    pub moments: CellMomentVec,
+}
+
+impl ResidentBytes for CellMomentState {
+    fn resident_bytes(&self) -> usize {
+        let spilled_bytes = if self.moments.spilled() {
+            self.moments
+                .capacity()
+                .saturating_mul(std::mem::size_of::<f64>())
+        } else {
+            0
+        };
+        std::mem::size_of::<Self>().saturating_add(spilled_bytes)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellDerivativeMomentState {
+    pub branch: ExactCellBranch,
+    pub moments: CellMomentVec,
+}
+
+impl ResidentBytes for CellDerivativeMomentState {
+    fn resident_bytes(&self) -> usize {
+        let spilled_bytes = if self.moments.spilled() {
+            self.moments
+                .capacity()
+                .saturating_mul(std::mem::size_of::<f64>())
+        } else {
+            0
+        };
+        std::mem::size_of::<Self>().saturating_add(spilled_bytes)
+    }
+}
+
+/// Provenance-tagged breakpoint dedup: sorts ascending and merges equal
+/// entries, but when a fixed score break and a link-knot
+/// crossing coincide (the kink configuration), the surviving entry keeps
+/// the `Fixed` tag — a deterministic choice; the z location is identical
+/// either way.
+fn dedup_sorted_tagged_breakpoints(points: &mut Vec<(f64, PartitionEdge)>) {
+    points.sort_by(|lhs, rhs| {
+        lhs.0
+            .partial_cmp(&rhs.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    points.dedup_by(|lhs, rhs| {
+        let coincide = lhs.0 == rhs.0;
+        if coincide && matches!(lhs.1, PartitionEdge::Fixed(_)) {
+            // `dedup_by` keeps `rhs` (the earlier element) — propagate the
+            // Fixed tag onto the survivor.
+            rhs.1 = lhs.1;
+        }
+        coincide
+    });
+}
+
+#[inline]
+pub fn interval_probe_point(left: f64, right: f64) -> Result<f64, String> {
+    if !(left < right) {
+        return Err(CubicCellKernelError::invalid_interval(format!(
+            "interval probe requires ordered bounds, got [{left}, {right}]"
+        ))
+        .into());
+    }
+    if left.is_finite() && right.is_finite() {
+        Ok(0.5 * (left + right))
+    } else if left == f64::NEG_INFINITY && right == f64::INFINITY {
+        Ok(0.0)
+    } else if left == f64::NEG_INFINITY && right.is_finite() {
+        Ok(right - 1.0)
+    } else if left.is_finite() && right == f64::INFINITY {
+        Ok(left + 1.0)
+    } else {
+        Err(CubicCellKernelError::invalid_interval(format!(
+            "interval probe requires finite bounds or full infinities, got [{left}, {right}]"
+        ))
+        .into())
+    }
+}
+
+#[inline]
+pub fn cell_first_derivative_from_moments(
+    derivative_coefficients: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    let value = moment_dot_with_coefficients(derivative_coefficients, moments, "first derivative")?;
+    Ok(value * INV_TWO_PI)
+}
+
+/// Maximum moment index required by `cell_second_derivative_from_moments`.
+///
+/// Mirrors the kernel's internal `needed = max(second_deg, product_deg) + 1`
+/// computation, but returned as `max_degree` (i.e. `needed - 1`) so it lines
+/// up with the `evaluate_cell_moments(cell, max_degree)` argument convention.
+/// The contraction folds an inner cubic `eta` (always degree 3) with the two
+/// first-coefficient slices and the second-coefficient slice; the +3 below is
+/// the cubic-cell eta polynomial.
+#[inline]
+pub fn cell_second_derivative_required_max_degree(
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    second_coefficients_rs: &[f64],
+) -> usize {
+    let second_degree = second_coefficients_rs.len().saturating_sub(1);
+    let product_degree = first_coefficients_r.len().saturating_sub(1)
+        + first_coefficients_s.len().saturating_sub(1)
+        + 3;
+    second_degree.max(product_degree)
+}
+
+/// Whether the running x86_64 CPU executes FMAs as instructions.
+///
+/// Off an `fma` target, `f64::mul_add` lowers to a call into the runtime `fma`. The
+/// cell-derivative contractions and the non-affine moment rule are chains of `mul_add`,
+/// and those calls took 52% of the sampled CPU of the flex marginal-slope smoke fit
+/// (#979). Each kernel below therefore runs a copy compiled with the `fma` feature when
+/// the CPU has it. The copy is bit-identical: an FMA is correctly rounded whether an
+/// instruction or the runtime library computes it. `is_x86_feature_detected!` caches its
+/// probe in a process-wide static, so the check is a load and a bit test.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn fma_available() -> bool {
+    std::arch::is_x86_feature_detected!("fma")
+}
+
+#[inline]
+pub fn cell_second_derivative_from_moments(
+    cell: DenestedCubicCell,
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    second_coefficients_rs: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    #[cfg(target_arch = "x86_64")]
+    if fma_available() {
+        // SAFETY: `fma_available` is the cached CPU probe for exactly the `fma` feature
+        // this variant enables.
+        return unsafe {
+            cell_second_derivative_from_moments_fma(
+                cell,
+                first_coefficients_r,
+                first_coefficients_s,
+                second_coefficients_rs,
+                moments,
+            )
+        };
+    }
+    cell_second_derivative_from_moments_body(
+        cell,
+        first_coefficients_r,
+        first_coefficients_s,
+        second_coefficients_rs,
+        moments,
+    )
+}
+
+/// [`cell_second_derivative_from_moments_body`] compiled with the `fma` target feature,
+/// so its `mul_add`s are instructions instead of calls.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn cell_second_derivative_from_moments_fma(
+    cell: DenestedCubicCell,
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    second_coefficients_rs: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    cell_second_derivative_from_moments_body(
+        cell,
+        first_coefficients_r,
+        first_coefficients_s,
+        second_coefficients_rs,
+        moments,
+    )
+}
+
+#[inline(always)]
+fn cell_second_derivative_from_moments_body(
+    cell: DenestedCubicCell,
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    second_coefficients_rs: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    let second_degree = second_coefficients_rs.len().saturating_sub(1);
+    let product_degree = first_coefficients_r.len().saturating_sub(1)
+        + first_coefficients_s.len().saturating_sub(1)
+        + 3;
+    let needed = second_degree.max(product_degree) + 1;
+    if needed > moments.len() {
+        return Err(CubicCellKernelError::insufficient_moments(format!(
+            "insufficient reduced moments for second derivative: need {}, have {}",
+            needed,
+            moments.len()
+        ))
+        .into());
+    }
+    let second_term = moment_dot_with_coefficients_unchecked(second_coefficients_rs, moments);
+    // Fold `Σ_{e,i,j} eta[e]·r[i]·s[j]·moments[e+i+j]` into a single dot
+    // against `moments`. Convolving `eta ⊗ r ⊗ s` first turns the original
+    // `len(eta)·len(r)·len(s)` triple loop (typically 4·4·4 = 64 mul-adds
+    // per call) into `len(eta)·len(r) + (len(eta)+len(r)-1)·len(s) +
+    // len(out)` ≈ 16 + 28 + 10 = 54 mul-adds, with the inner loops now in
+    // straight-line FMA-friendly form.
+    let cubic = [cell.c0, cell.c1, cell.c2, cell.c3];
+    // Capacity bound: cubic (4) + first_r (≤MAX) + first_s (≤MAX) - 2.
+    // First-coefficient slices are passed in as `[f64; 4]` from every
+    // production caller; sizing to 32 covers any realistic test input.
+    const SCRATCH: usize = 32;
+    let mut eta_r = [0.0_f64; SCRATCH];
+    let mut eta_rs = [0.0_f64; SCRATCH];
+    let er_len = poly_conv_into(&cubic, first_coefficients_r, &mut eta_r);
+    let ers_len = poly_conv_into(&eta_r[..er_len], first_coefficients_s, &mut eta_rs);
+    let mut eta_term = 0.0;
+    for k in 0..ers_len {
+        eta_term = eta_rs[k].mul_add(moments[k], eta_term);
+    }
+    Ok((second_term - eta_term) * INV_TWO_PI)
+}
+
+#[inline]
+fn moment_dot_with_coefficients(
+    coefficients: &[f64],
+    moments: &[f64],
+    label: &str,
+) -> Result<f64, String> {
+    if coefficients.len() > moments.len() {
+        return Err(CubicCellKernelError::insufficient_moments(format!(
+            "insufficient reduced moments for {label}: need {}, have {}",
+            coefficients.len(),
+            moments.len()
+        ))
+        .into());
+    }
+    Ok(moment_dot_with_coefficients_unchecked(
+        coefficients,
+        moments,
+    ))
+}
+
+/// Always inlined, so its `mul_add`s take the target features of the kernel copy that
+/// calls it (#979).
+#[inline(always)]
+fn moment_dot_with_coefficients_unchecked(coefficients: &[f64], moments: &[f64]) -> f64 {
+    let mut acc = 0.0;
+    for (idx, &coeff) in coefficients.iter().enumerate() {
+        acc = coeff.mul_add(moments[idx], acc);
+    }
+    acc
+}
+
+/// Convolve two polynomial coefficient slices into a fixed-capacity output
+/// buffer. Returns the populated length (`lhs.len() + rhs.len() - 1` when
+/// both are non-empty). The buffer's tail (beyond the returned length) is
+/// not zeroed; callers must use only the returned prefix.
+///
+/// Used by the multi-derivative reductions to fold `eta · r · s · …` triple
+/// and quadruple sums into a single moment dot, eliminating the
+/// `O(deg^3)`/`O(deg^4)` inner-loop work that dominated the
+/// `cell_*_derivative_from_moments` hot leaves on large-scale fits.
+///
+/// Always inlined: the `fma` copies of those kernels reach its `mul_add`s only through
+/// inlining, and an out-of-line copy is compiled without the feature (#979).
+#[inline(always)]
+fn poly_conv_into(lhs: &[f64], rhs: &[f64], out: &mut [f64]) -> usize {
+    if lhs.is_empty() || rhs.is_empty() {
+        return 0;
+    }
+    let len = lhs.len() + rhs.len() - 1;
+    assert!(out.len() >= len);
+    for slot in out[..len].iter_mut() {
+        *slot = 0.0;
+    }
+    for (i, &lv) in lhs.iter().enumerate() {
+        for (j, &rv) in rhs.iter().enumerate() {
+            out[i + j] = lv.mul_add(rv, out[i + j]);
+        }
+    }
+    len
+}
+
+/// `⟨eta ⊗ first ⊗ second, moments⟩`: one `eta · first · second` triple sum folded into a
+/// single moment dot through two convolutions into the scratch buffers.
+///
+/// This and [`weighted_triple_product_moment_dot`] are always-inlined functions, not
+/// closures in the kernel bodies. A closure is a function of its own, and it joins a
+/// kernel's `fma` copy only if LLVM inlines it. The third-derivative closure stayed out of
+/// line: it took 28% of the sampled CPU of the flex marginal-slope smoke fit, and the runtime
+/// `fma` took another 8.7% (#979).
+#[inline(always)]
+fn eta_product_moment_dot(
+    eta: &[f64],
+    first: &[f64],
+    second: &[f64],
+    moments: &[f64],
+    buf_a: &mut [f64],
+    buf_b: &mut [f64],
+) -> f64 {
+    let first_second_len = poly_conv_into(first, second, buf_a);
+    let product_len = poly_conv_into(eta, &buf_a[..first_second_len], buf_b);
+    moment_dot_with_coefficients_unchecked(&buf_b[..product_len], moments)
+}
+
+/// `⟨weight ⊗ a ⊗ b ⊗ c, moments⟩`, folded into a single moment dot through three
+/// convolutions into the scratch buffers. Always inlined, for the reason
+/// [`eta_product_moment_dot`] gives.
+#[inline(always)]
+fn weighted_triple_product_moment_dot(
+    weight: &[f64],
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    moments: &[f64],
+    buf_a: &mut [f64],
+    buf_b: &mut [f64],
+    buf_c: &mut [f64],
+) -> f64 {
+    let ab_len = poly_conv_into(a, b, buf_a);
+    let abc_len = poly_conv_into(&buf_a[..ab_len], c, buf_b);
+    let final_len = poly_conv_into(weight, &buf_b[..abc_len], buf_c);
+    moment_dot_with_coefficients_unchecked(&buf_c[..final_len], moments)
+}
+
+#[inline]
+fn require_moments_degree(
+    required_degree: usize,
+    moments: &[f64],
+    label: &str,
+) -> Result<(), String> {
+    if required_degree >= moments.len() {
+        return Err(CubicCellKernelError::insufficient_moments(format!(
+            "insufficient reduced moments for {label}: need {}, have {}",
+            required_degree + 1,
+            moments.len()
+        ))
+        .into());
+    }
+    Ok::<(), _>(())
+}
+
+#[inline]
+fn require_scratch_capacity(
+    required_len: usize,
+    capacity: usize,
+    label: &str,
+) -> Result<(), String> {
+    if required_len > capacity {
+        return Err(CubicCellKernelError::insufficient_moments(format!(
+            "{label} polynomial convolution scratch too small: need {required_len}, have {capacity}"
+        ))
+        .into());
+    }
+    Ok::<(), _>(())
+}
+
+#[inline]
+fn convolution_chain_len(lengths: &[usize]) -> usize {
+    if lengths.is_empty() || lengths.contains(&0) {
+        0
+    } else {
+        lengths.iter().sum::<usize>() - (lengths.len() - 1)
+    }
+}
+
+#[inline]
+fn first_coefficients_degree(label: &str, coefficients: &[f64]) -> Result<usize, String> {
+    coefficients
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| format!("{label} first-derivative coefficients must be non-empty"))
+}
+
+#[inline]
+pub fn cell_third_derivative_from_moments(
+    cell: DenestedCubicCell,
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    first_coefficients_t: &[f64],
+    second_coefficients_rs: &[f64],
+    second_coefficients_rt: &[f64],
+    second_coefficients_st: &[f64],
+    third_coefficients_rst: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    #[cfg(target_arch = "x86_64")]
+    if fma_available() {
+        // SAFETY: `fma_available` is the cached CPU probe for exactly the `fma` feature
+        // this variant enables.
+        return unsafe {
+            cell_third_derivative_from_moments_fma(
+                cell,
+                first_coefficients_r,
+                first_coefficients_s,
+                first_coefficients_t,
+                second_coefficients_rs,
+                second_coefficients_rt,
+                second_coefficients_st,
+                third_coefficients_rst,
+                moments,
+            )
+        };
+    }
+    cell_third_derivative_from_moments_body(
+        cell,
+        first_coefficients_r,
+        first_coefficients_s,
+        first_coefficients_t,
+        second_coefficients_rs,
+        second_coefficients_rt,
+        second_coefficients_st,
+        third_coefficients_rst,
+        moments,
+    )
+}
+
+/// [`cell_third_derivative_from_moments_body`] compiled with the `fma` target feature,
+/// so its `mul_add`s are instructions instead of calls.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn cell_third_derivative_from_moments_fma(
+    cell: DenestedCubicCell,
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    first_coefficients_t: &[f64],
+    second_coefficients_rs: &[f64],
+    second_coefficients_rt: &[f64],
+    second_coefficients_st: &[f64],
+    third_coefficients_rst: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    cell_third_derivative_from_moments_body(
+        cell,
+        first_coefficients_r,
+        first_coefficients_s,
+        first_coefficients_t,
+        second_coefficients_rs,
+        second_coefficients_rt,
+        second_coefficients_st,
+        third_coefficients_rst,
+        moments,
+    )
+}
+
+#[inline(always)]
+fn cell_third_derivative_from_moments_body(
+    cell: DenestedCubicCell,
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    first_coefficients_t: &[f64],
+    second_coefficients_rs: &[f64],
+    second_coefficients_rt: &[f64],
+    second_coefficients_st: &[f64],
+    third_coefficients_rst: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    let eta = [cell.c0, cell.c1, cell.c2, cell.c3];
+    let r_degree = first_coefficients_degree("r", first_coefficients_r)?;
+    let s_degree = first_coefficients_degree("s", first_coefficients_s)?;
+    let t_degree = first_coefficients_degree("t", first_coefficients_t)?;
+    let second_sum_degree = [
+        second_coefficients_rs.len() + first_coefficients_t.len(),
+        second_coefficients_rt.len() + first_coefficients_s.len(),
+        second_coefficients_st.len() + first_coefficients_r.len(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0)
+    .saturating_sub(1);
+    let triple_product_degree = r_degree + s_degree + t_degree;
+    let needed = (third_coefficients_rst.len().saturating_sub(1))
+        .max(3 + second_sum_degree)
+        .max(6 + triple_product_degree);
+    require_moments_degree(needed, moments, "third derivative")?;
+
+    let third_term = moment_dot_with_coefficients_unchecked(third_coefficients_rst, moments);
+
+    // This is a deliberately serial leaf kernel: each call performs only a
+    // handful of fixed-size polynomial convolutions, so Rayon fan-out belongs
+    // at the surrounding row/cell batch level rather than inside this hot path.
+    const SCRATCH: usize = 32;
+    let max_linear_conv_len = [
+        convolution_chain_len(&[
+            eta.len(),
+            second_coefficients_rs.len(),
+            first_coefficients_t.len(),
+        ]),
+        convolution_chain_len(&[
+            eta.len(),
+            second_coefficients_rt.len(),
+            first_coefficients_s.len(),
+        ]),
+        convolution_chain_len(&[
+            eta.len(),
+            second_coefficients_st.len(),
+            first_coefficients_r.len(),
+        ]),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let max_cubic_conv_len = convolution_chain_len(&[
+        7,
+        first_coefficients_r.len(),
+        first_coefficients_s.len(),
+        first_coefficients_t.len(),
+    ]);
+    require_scratch_capacity(
+        max_linear_conv_len.max(max_cubic_conv_len),
+        SCRATCH,
+        "third derivative",
+    )?;
+    let mut buf_a = [0.0_f64; SCRATCH];
+    let mut buf_b = [0.0_f64; SCRATCH];
+
+    // eta_second_term = Σ over (rs⊗t, rt⊗s, st⊗r) of eta⊗product · moments.
+    // Fold each of the three triple sums into a single moment dot.
+    let mut eta_second_term = 0.0;
+    eta_second_term += eta_product_moment_dot(
+        &eta,
+        second_coefficients_rs,
+        first_coefficients_t,
+        moments,
+        &mut buf_a,
+        &mut buf_b,
+    );
+    eta_second_term += eta_product_moment_dot(
+        &eta,
+        second_coefficients_rt,
+        first_coefficients_s,
+        moments,
+        &mut buf_a,
+        &mut buf_b,
+    );
+    eta_second_term += eta_product_moment_dot(
+        &eta,
+        second_coefficients_st,
+        first_coefficients_r,
+        moments,
+        &mut buf_a,
+        &mut buf_b,
+    );
+
+    // cubic_coeff_term = Σ_{e,i,j,k} (eta·eta − 1)[e] · r[i] · s[j] · t[k] · moments[e+i+j+k].
+    // Convolve r⊗s, then ⊗t, then ⊗(eta·eta − 1), giving a single dot.
+    let mut eta_sq_minus_one = [0.0_f64; 7];
+    for (i, &eta_i) in eta.iter().enumerate() {
+        for (j, &eta_j) in eta.iter().enumerate() {
+            eta_sq_minus_one[i + j] = eta_i.mul_add(eta_j, eta_sq_minus_one[i + j]);
+        }
+    }
+    eta_sq_minus_one[0] -= 1.0;
+
+    let rs_len = poly_conv_into(first_coefficients_r, first_coefficients_s, &mut buf_a);
+    let rst_len = poly_conv_into(&buf_a[..rs_len], first_coefficients_t, &mut buf_b);
+    // buf_a now reused for (eta_sq_minus_one ⊗ rst).
+    let final_len = poly_conv_into(&eta_sq_minus_one, &buf_b[..rst_len], &mut buf_a);
+    let mut cubic_coeff_term = 0.0;
+    for k in 0..final_len {
+        cubic_coeff_term = buf_a[k].mul_add(moments[k], cubic_coeff_term);
+    }
+
+    Ok((third_term - eta_second_term + cubic_coeff_term) * INV_TWO_PI)
+}
+
+#[inline]
+pub fn cell_fourth_derivative_from_moments(
+    cell: DenestedCubicCell,
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    first_coefficients_t: &[f64],
+    first_coefficients_u: &[f64],
+    second_coefficients_rs: &[f64],
+    second_coefficients_rt: &[f64],
+    second_coefficients_ru: &[f64],
+    second_coefficients_st: &[f64],
+    second_coefficients_su: &[f64],
+    second_coefficients_tu: &[f64],
+    third_coefficients_rst: &[f64],
+    third_coefficients_rsu: &[f64],
+    third_coefficients_rtu: &[f64],
+    third_coefficients_stu: &[f64],
+    fourth_coefficients_rstu: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    #[cfg(target_arch = "x86_64")]
+    if fma_available() {
+        // SAFETY: `fma_available` is the cached CPU probe for exactly the `fma` feature
+        // this variant enables.
+        return unsafe {
+            cell_fourth_derivative_from_moments_fma(
+                cell,
+                first_coefficients_r,
+                first_coefficients_s,
+                first_coefficients_t,
+                first_coefficients_u,
+                second_coefficients_rs,
+                second_coefficients_rt,
+                second_coefficients_ru,
+                second_coefficients_st,
+                second_coefficients_su,
+                second_coefficients_tu,
+                third_coefficients_rst,
+                third_coefficients_rsu,
+                third_coefficients_rtu,
+                third_coefficients_stu,
+                fourth_coefficients_rstu,
+                moments,
+            )
+        };
+    }
+    cell_fourth_derivative_from_moments_body(
+        cell,
+        first_coefficients_r,
+        first_coefficients_s,
+        first_coefficients_t,
+        first_coefficients_u,
+        second_coefficients_rs,
+        second_coefficients_rt,
+        second_coefficients_ru,
+        second_coefficients_st,
+        second_coefficients_su,
+        second_coefficients_tu,
+        third_coefficients_rst,
+        third_coefficients_rsu,
+        third_coefficients_rtu,
+        third_coefficients_stu,
+        fourth_coefficients_rstu,
+        moments,
+    )
+}
+
+/// [`cell_fourth_derivative_from_moments_body`] compiled with the `fma` target feature,
+/// so its `mul_add`s are instructions instead of calls.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn cell_fourth_derivative_from_moments_fma(
+    cell: DenestedCubicCell,
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    first_coefficients_t: &[f64],
+    first_coefficients_u: &[f64],
+    second_coefficients_rs: &[f64],
+    second_coefficients_rt: &[f64],
+    second_coefficients_ru: &[f64],
+    second_coefficients_st: &[f64],
+    second_coefficients_su: &[f64],
+    second_coefficients_tu: &[f64],
+    third_coefficients_rst: &[f64],
+    third_coefficients_rsu: &[f64],
+    third_coefficients_rtu: &[f64],
+    third_coefficients_stu: &[f64],
+    fourth_coefficients_rstu: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    cell_fourth_derivative_from_moments_body(
+        cell,
+        first_coefficients_r,
+        first_coefficients_s,
+        first_coefficients_t,
+        first_coefficients_u,
+        second_coefficients_rs,
+        second_coefficients_rt,
+        second_coefficients_ru,
+        second_coefficients_st,
+        second_coefficients_su,
+        second_coefficients_tu,
+        third_coefficients_rst,
+        third_coefficients_rsu,
+        third_coefficients_rtu,
+        third_coefficients_stu,
+        fourth_coefficients_rstu,
+        moments,
+    )
+}
+
+#[inline(always)]
+fn cell_fourth_derivative_from_moments_body(
+    cell: DenestedCubicCell,
+    first_coefficients_r: &[f64],
+    first_coefficients_s: &[f64],
+    first_coefficients_t: &[f64],
+    first_coefficients_u: &[f64],
+    second_coefficients_rs: &[f64],
+    second_coefficients_rt: &[f64],
+    second_coefficients_ru: &[f64],
+    second_coefficients_st: &[f64],
+    second_coefficients_su: &[f64],
+    second_coefficients_tu: &[f64],
+    third_coefficients_rst: &[f64],
+    third_coefficients_rsu: &[f64],
+    third_coefficients_rtu: &[f64],
+    third_coefficients_stu: &[f64],
+    fourth_coefficients_rstu: &[f64],
+    moments: &[f64],
+) -> Result<f64, String> {
+    let eta = [cell.c0, cell.c1, cell.c2, cell.c3];
+    let r_degree = first_coefficients_degree("r", first_coefficients_r)?;
+    let s_degree = first_coefficients_degree("s", first_coefficients_s)?;
+    let t_degree = first_coefficients_degree("t", first_coefficients_t)?;
+    let u_degree = first_coefficients_degree("u", first_coefficients_u)?;
+    let linear_sum_degree = [
+        third_coefficients_rst.len() + first_coefficients_u.len(),
+        third_coefficients_rsu.len() + first_coefficients_t.len(),
+        third_coefficients_rtu.len() + first_coefficients_s.len(),
+        third_coefficients_stu.len() + first_coefficients_r.len(),
+        second_coefficients_rs.len() + second_coefficients_tu.len(),
+        second_coefficients_rt.len() + second_coefficients_su.len(),
+        second_coefficients_ru.len() + second_coefficients_st.len(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0)
+    .saturating_sub(1);
+    let quad_sum_degree = [
+        second_coefficients_rs.len() + first_coefficients_t.len() + first_coefficients_u.len(),
+        second_coefficients_rt.len() + first_coefficients_s.len() + first_coefficients_u.len(),
+        second_coefficients_ru.len() + first_coefficients_s.len() + first_coefficients_t.len(),
+        second_coefficients_st.len() + first_coefficients_r.len() + first_coefficients_u.len(),
+        second_coefficients_su.len() + first_coefficients_r.len() + first_coefficients_t.len(),
+        second_coefficients_tu.len() + first_coefficients_r.len() + first_coefficients_s.len(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0)
+    .saturating_sub(2);
+    let quartic_product_degree = r_degree + s_degree + t_degree + u_degree;
+    let needed = (fourth_coefficients_rstu.len().saturating_sub(1))
+        .max(3 + linear_sum_degree)
+        .max(6 + quad_sum_degree)
+        .max(9 + quartic_product_degree);
+    require_moments_degree(needed, moments, "fourth derivative")?;
+
+    let fourth_term = moment_dot_with_coefficients_unchecked(fourth_coefficients_rstu, moments);
+
+    // This is a deliberately serial leaf kernel: each call performs only a
+    // handful of fixed-size polynomial convolutions, so Rayon fan-out belongs
+    // at the surrounding row/cell batch level rather than inside this hot path.
+    const SCRATCH: usize = 32;
+    let max_linear_conv_len = [
+        convolution_chain_len(&[
+            eta.len(),
+            third_coefficients_rst.len(),
+            first_coefficients_u.len(),
+        ]),
+        convolution_chain_len(&[
+            eta.len(),
+            third_coefficients_rsu.len(),
+            first_coefficients_t.len(),
+        ]),
+        convolution_chain_len(&[
+            eta.len(),
+            third_coefficients_rtu.len(),
+            first_coefficients_s.len(),
+        ]),
+        convolution_chain_len(&[
+            eta.len(),
+            third_coefficients_stu.len(),
+            first_coefficients_r.len(),
+        ]),
+        convolution_chain_len(&[
+            eta.len(),
+            second_coefficients_rs.len(),
+            second_coefficients_tu.len(),
+        ]),
+        convolution_chain_len(&[
+            eta.len(),
+            second_coefficients_rt.len(),
+            second_coefficients_su.len(),
+        ]),
+        convolution_chain_len(&[
+            eta.len(),
+            second_coefficients_ru.len(),
+            second_coefficients_st.len(),
+        ]),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let max_quad_conv_len = [
+        convolution_chain_len(&[
+            7,
+            second_coefficients_rs.len(),
+            first_coefficients_t.len(),
+            first_coefficients_u.len(),
+        ]),
+        convolution_chain_len(&[
+            7,
+            second_coefficients_rt.len(),
+            first_coefficients_s.len(),
+            first_coefficients_u.len(),
+        ]),
+        convolution_chain_len(&[
+            7,
+            second_coefficients_ru.len(),
+            first_coefficients_s.len(),
+            first_coefficients_t.len(),
+        ]),
+        convolution_chain_len(&[
+            7,
+            second_coefficients_st.len(),
+            first_coefficients_r.len(),
+            first_coefficients_u.len(),
+        ]),
+        convolution_chain_len(&[
+            7,
+            second_coefficients_su.len(),
+            first_coefficients_r.len(),
+            first_coefficients_t.len(),
+        ]),
+        convolution_chain_len(&[
+            7,
+            second_coefficients_tu.len(),
+            first_coefficients_r.len(),
+            first_coefficients_s.len(),
+        ]),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let max_quartic_conv_len = convolution_chain_len(&[
+        10,
+        first_coefficients_r.len(),
+        first_coefficients_s.len(),
+        first_coefficients_t.len(),
+        first_coefficients_u.len(),
+    ]);
+    require_scratch_capacity(
+        max_linear_conv_len
+            .max(max_quad_conv_len)
+            .max(max_quartic_conv_len),
+        SCRATCH,
+        "fourth derivative",
+    )?;
+    let mut buf_a = [0.0_f64; SCRATCH];
+    let mut buf_b = [0.0_f64; SCRATCH];
+
+    // eta_linear_term = Σ over seven (rst⊗u, rsu⊗t, rtu⊗s, stu⊗r, rs⊗tu,
+    // rt⊗su, ru⊗st) of eta⊗product · moments. Fold each triple sum into
+    // a single moment dot.
+    let mut eta_linear_term = 0.0;
+    for (first, second) in [
+        (third_coefficients_rst, first_coefficients_u),
+        (third_coefficients_rsu, first_coefficients_t),
+        (third_coefficients_rtu, first_coefficients_s),
+        (third_coefficients_stu, first_coefficients_r),
+        (second_coefficients_rs, second_coefficients_tu),
+        (second_coefficients_rt, second_coefficients_su),
+        (second_coefficients_ru, second_coefficients_st),
+    ] {
+        eta_linear_term +=
+            eta_product_moment_dot(&eta, first, second, moments, &mut buf_a, &mut buf_b);
+    }
+
+    let mut eta_sq_minus_one = [0.0_f64; 7];
+    for (i, &eta_i) in eta.iter().enumerate() {
+        for (j, &eta_j) in eta.iter().enumerate() {
+            eta_sq_minus_one[i + j] = eta_i.mul_add(eta_j, eta_sq_minus_one[i + j]);
+        }
+    }
+    eta_sq_minus_one[0] -= 1.0;
+
+    // quad_coeff_term: six (eta²−1)⊗A⊗B⊗C · moments sums, where the (A,B,C)
+    // factors are: (rs,t,u), (rt,s,u), (ru,s,t), (st,r,u), (su,r,t), (tu,r,s).
+    let mut buf_c = [0.0_f64; SCRATCH];
+    let mut quad_coeff_term = 0.0;
+    for (a, b, c) in [
+        (second_coefficients_rs, first_coefficients_t, first_coefficients_u),
+        (second_coefficients_rt, first_coefficients_s, first_coefficients_u),
+        (second_coefficients_ru, first_coefficients_s, first_coefficients_t),
+        (second_coefficients_st, first_coefficients_r, first_coefficients_u),
+        (second_coefficients_su, first_coefficients_r, first_coefficients_t),
+        (second_coefficients_tu, first_coefficients_r, first_coefficients_s),
+    ] {
+        quad_coeff_term += weighted_triple_product_moment_dot(
+            &eta_sq_minus_one,
+            a,
+            b,
+            c,
+            moments,
+            &mut buf_a,
+            &mut buf_b,
+            &mut buf_c,
+        );
+    }
+
+    // cubic_weight = 3·eta − eta³ (same as the prior expansion: eta_sq*eta
+    // negated, plus the 3·eta linear correction).
+    let mut eta_sq = [0.0_f64; 7];
+    for (i, &eta_i) in eta.iter().enumerate() {
+        for (j, &eta_j) in eta.iter().enumerate() {
+            eta_sq[i + j] = eta_i.mul_add(eta_j, eta_sq[i + j]);
+        }
+    }
+    let mut cubic_weight = [0.0_f64; 10];
+    for (i, &eta_sq_i) in eta_sq.iter().enumerate() {
+        for (j, &eta_j) in eta.iter().enumerate() {
+            cubic_weight[i + j] = (-eta_sq_i).mul_add(eta_j, cubic_weight[i + j]);
+        }
+    }
+    for (idx, &eta_coeff) in eta.iter().enumerate() {
+        cubic_weight[idx] += 3.0 * eta_coeff;
+    }
+
+    // quartic_coeff_term: cubic_weight ⊗ r ⊗ s ⊗ t ⊗ u · moments. The
+    // original quintuple loop did 10·4·4·4·4 = 2560 mul-adds per call;
+    // four sequential convolutions plus one moment dot drop this to
+    // ~16+28+40+52+16 ≈ 152 mul-adds.
+    let rs_len = poly_conv_into(first_coefficients_r, first_coefficients_s, &mut buf_a);
+    let rst_len = poly_conv_into(&buf_a[..rs_len], first_coefficients_t, &mut buf_b);
+    let rstu_len = poly_conv_into(&buf_b[..rst_len], first_coefficients_u, &mut buf_a);
+    let final_len = poly_conv_into(&cubic_weight, &buf_a[..rstu_len], &mut buf_b);
+    let mut quartic_coeff_term = 0.0;
+    for k in 0..final_len {
+        quartic_coeff_term = buf_b[k].mul_add(moments[k], quartic_coeff_term);
+    }
+
+    Ok((fourth_term - eta_linear_term + quad_coeff_term + quartic_coeff_term) * INV_TWO_PI)
+}
+
+/// One cell integral `∫_cell φ(z)·Φ(η(z)) dz` prepared for contracted
+/// derivatives of any order through five, by Faà di Bruno over set partitions.
+///
+/// A partition of the derivative slots into `b` blocks contributes
+/// `⟨W_b ⊗ Π_blocks c_block, moments⟩/2π`, where `c_block` is the z-polynomial of
+/// the index coefficients' mixed partial over that block's slots and
+/// `W_b = Φ⁽ᵇ⁾(η)/φ(η)` is `1, −η, η² − 1, 3η − η³, η⁴ − 6η² + 3` through the
+/// cell's cubic `η(z)`. Every block polynomial is cubic, so `b` blocks read
+/// moments through degree `6b − 3`: degree 21 for order four, 27 for order five.
+/// The weights are folded into the moments once per cell, leaving one dot per
+/// partition term.
+#[derive(Clone, Debug)]
+pub struct CellPartitionMoments {
+    /// `weighted[b − 1][s] = Σ_t W_b[t]·moments[s + t] / 2π` for `s ≤ 3b`.
+    weighted: [[f64; 16]; 5],
+    max_blocks: usize,
+}
+
+impl CellPartitionMoments {
+    pub fn new(
+        cell: DenestedCubicCell,
+        moments: &[f64],
+        max_blocks: usize,
+    ) -> Result<Self, String> {
+        if !(1..=5).contains(&max_blocks) {
+            return Err(CubicCellKernelError::insufficient_moments(format!(
+                "cell partition moments cover one to five blocks, got {max_blocks}"
+            ))
+            .into());
+        }
+        require_moments_degree(6 * max_blocks - 3, moments, "cell partition moments")?;
+        let eta = [cell.c0, cell.c1, cell.c2, cell.c3];
+        let mut eta_sq = [0.0_f64; 7];
+        poly_conv_into(&eta, &eta, &mut eta_sq);
+        let mut eta_cube = [0.0_f64; 10];
+        poly_conv_into(&eta_sq, &eta, &mut eta_cube);
+        let mut eta_fourth = [0.0_f64; 13];
+        poly_conv_into(&eta_sq, &eta_sq, &mut eta_fourth);
+        let mut hermite = [[0.0_f64; 13]; 5];
+        hermite[0][0] = 1.0;
+        for (slot, &coefficient) in eta.iter().enumerate() {
+            hermite[1][slot] = -coefficient;
+            hermite[3][slot] = 3.0 * coefficient;
+        }
+        hermite[2][..7].copy_from_slice(&eta_sq);
+        hermite[2][0] -= 1.0;
+        for (slot, &coefficient) in eta_cube.iter().enumerate() {
+            hermite[3][slot] -= coefficient;
+        }
+        hermite[4] = eta_fourth;
+        for (slot, &coefficient) in eta_sq.iter().enumerate() {
+            hermite[4][slot] -= 6.0 * coefficient;
+        }
+        hermite[4][0] += 3.0;
+        let mut weighted = [[0.0_f64; 16]; 5];
+        for blocks in 1..=max_blocks {
+            let weight = &hermite[blocks - 1][..3 * (blocks - 1) + 1];
+            for (shift, target) in weighted[blocks - 1][..=3 * blocks].iter_mut().enumerate() {
+                let folded = moment_dot_with_coefficients_unchecked(weight, &moments[shift..]);
+                *target = folded * INV_TWO_PI;
+            }
+        }
+        Ok(Self {
+            weighted,
+            max_blocks,
+        })
+    }
+
+    /// Contracted derivative over `order` slots. `subset_coefficients[S]` is the
+    /// z-polynomial of the index coefficients' mixed partial over the slot subset
+    /// `S`, a bitmask over the slots (index 0 is unused). The set partitions come
+    /// from a table built once per process, and a partition with a vanishing block
+    /// is skipped by one mask test.
+    pub fn derivative(
+        &self,
+        order: usize,
+        subset_coefficients: &[[f64; 4]; 32],
+    ) -> Result<f64, String> {
+        if order == 0 || order > self.max_blocks {
+            return Err(CubicCellKernelError::insufficient_moments(format!(
+                "cell partition derivative of order {order} needs moments folded through {order} blocks, have {}",
+                self.max_blocks
+            ))
+            .into());
+        }
+        let mut nonzero = 0_u32;
+        for (mask, polynomial) in subset_coefficients.iter().enumerate().take(1 << order).skip(1) {
+            if polynomial.iter().any(|&value| value != 0.0) {
+                nonzero |= 1 << mask;
+            }
+        }
+        let mut total = 0.0;
+        for (masks, blocks) in slot_partitions(order) {
+            let masks = &masks[..*blocks];
+            if masks.iter().all(|&mask| nonzero & (1 << mask) != 0) {
+                total += self.partition_term(masks, subset_coefficients);
+            }
+        }
+        Ok(total)
+    }
+
+    fn partition_term(&self, masks: &[usize], subset_coefficients: &[[f64; 4]; 32]) -> f64 {
+        let mut product = [0.0_f64; 16];
+        product[..4].copy_from_slice(&subset_coefficients[masks[0]]);
+        let mut len = 4_usize;
+        for &mask in &masks[1..] {
+            let factor = &subset_coefficients[mask];
+            let mut next = [0.0_f64; 16];
+            for (i, &left) in product[..len].iter().enumerate() {
+                for (j, &right) in factor.iter().enumerate() {
+                    next[i + j] += left * right;
+                }
+            }
+            product = next;
+            len += 3;
+        }
+        moment_dot_with_coefficients_unchecked(&product[..len], &self.weighted[masks.len() - 1])
+    }
+}
+
+/// Every set partition of `order ≤ 5` derivative slots, as its block masks and
+/// block count, built once per process.
+fn slot_partitions(order: usize) -> &'static [([usize; 5], usize)] {
+    static PARTITIONS: std::sync::OnceLock<Vec<Vec<([usize; 5], usize)>>> =
+        std::sync::OnceLock::new();
+    &PARTITIONS.get_or_init(|| (0..=5).map(enumerate_slot_partitions).collect())[order]
+}
+
+/// The set partitions of `order` slots, each visited once as a restricted growth
+/// string: `block[0] = 0` and `block[i] ≤ 1 + max(block[..i])`.
+fn enumerate_slot_partitions(order: usize) -> Vec<([usize; 5], usize)> {
+    let mut partitions = Vec::new();
+    if order == 0 {
+        return partitions;
+    }
+    let mut block = [0_usize; 5];
+    loop {
+        let mut masks = [0_usize; 5];
+        let mut blocks = 0_usize;
+        for (slot, &index) in block[..order].iter().enumerate() {
+            masks[index] |= 1 << slot;
+            blocks = blocks.max(index + 1);
+        }
+        partitions.push((masks, blocks));
+        let mut position = order;
+        loop {
+            if position <= 1 {
+                return partitions;
+            }
+            position -= 1;
+            let ceiling = 1 + block[..position].iter().copied().max().unwrap_or(0);
+            if block[position] < ceiling {
+                block[position] += 1;
+                for later in block[position + 1..order].iter_mut() {
+                    *later = 0;
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn global_cubic_from_local(span: LocalSpanCubic) -> (f64, f64, f64, f64) {
+    let left = span.left;
+    let q0 = span.c0 - span.c1 * left + span.c2 * left * left - span.c3 * left * left * left;
+    let q1 = span.c1 - 2.0 * span.c2 * left + 3.0 * span.c3 * left * left;
+    let q2 = span.c2 - 3.0 * span.c3 * left;
+    let q3 = span.c3;
+    (q0, q1, q2, q3)
+}
+
+/// Return the cubic polynomial coefficients (in `z`) of
+/// `f(z) = link_span.evaluate(a + b*z)`.
+///
+/// `link_span.evaluate` is a cubic in its argument, so `f(z)` is also a cubic
+/// in `z` and can be written exactly as
+///
+/// ```text
+///     f(z) = d0 + d1·z + d2·z² + d3·z³
+/// ```
+///
+/// where `(d0, d1, d2, d3)` are the values returned by this function. These
+/// are **polynomial coefficients**, *not* derivatives of `f` at `z = 0`. The
+/// relationship to Taylor derivatives is
+///
+/// ```text
+///     d_k = f^(k)(0) / k!
+/// ```
+///
+/// so `d0 = f(0)`, `d1 = f'(0)`, `d2 = ½·f''(0)`, `d3 = ⅙·f'''(0)`. Callers
+/// such as [`denested_cell_coefficients`] and [`link_basis_cell_coefficients`]
+/// rely on the polynomial-coefficient convention, since they propagate the
+/// values directly as the `(c0, c1, c2, c3)` slots of a downstream polynomial
+/// in `z`.
+#[inline]
+pub fn transformed_link_cubic(link_span: LocalSpanCubic, a: f64, b: f64) -> (f64, f64, f64, f64) {
+    let shift = a - link_span.left;
+    let d0 = link_span.c0
+        + link_span.c1 * shift
+        + link_span.c2 * shift * shift
+        + link_span.c3 * shift * shift * shift;
+    let d1 = b * (link_span.c1 + 2.0 * link_span.c2 * shift + 3.0 * link_span.c3 * shift * shift);
+    let d2 = b * b * (link_span.c2 + 3.0 * link_span.c3 * shift);
+    let d3 = link_span.c3 * b * b * b;
+    (d0, d1, d2, d3)
+}
+
+#[inline]
+pub fn denested_cell_coefficients(
+    score_span: LocalSpanCubic,
+    link_span: LocalSpanCubic,
+    a: f64,
+    b: f64,
+) -> [f64; 4] {
+    let (h0, h1, h2, h3) = global_cubic_from_local(score_span);
+    let (d0, d1, d2, d3) = transformed_link_cubic(link_span, a, b);
+    [a + b * h0 + d0, b + b * h1 + d1, b * h2 + d2, b * h3 + d3]
+}
+
+#[inline]
+pub fn denested_cell_coefficient_partials(
+    score_span: LocalSpanCubic,
+    link_span: LocalSpanCubic,
+    a: f64,
+    b: f64,
+) -> ([f64; 4], [f64; 4]) {
+    let (h0, h1, h2, h3) = global_cubic_from_local(score_span);
+    let shift = a - link_span.left;
+    let alpha1 = link_span.c1;
+    let alpha2 = link_span.c2;
+    let alpha3 = link_span.c3;
+    let dc_da = [
+        1.0 + alpha1 + 2.0 * alpha2 * shift + 3.0 * alpha3 * shift * shift,
+        b * (2.0 * alpha2 + 6.0 * alpha3 * shift),
+        3.0 * alpha3 * b * b,
+        0.0,
+    ];
+    let dc_db = [
+        h0,
+        1.0 + h1 + alpha1 + 2.0 * alpha2 * shift + 3.0 * alpha3 * shift * shift,
+        h2 + 2.0 * b * (alpha2 + 3.0 * alpha3 * shift),
+        h3 + 3.0 * alpha3 * b * b,
+    ];
+    (dc_da, dc_db)
+}
+
+#[inline]
+fn link_cubic_second_partials(
+    link_span: LocalSpanCubic,
+    a: f64,
+    b: f64,
+) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    let shift = a - link_span.left;
+    let alpha2 = link_span.c2;
+    let alpha3 = link_span.c3;
+    let dc_daa = [
+        2.0 * alpha2 + 6.0 * alpha3 * shift,
+        6.0 * alpha3 * b,
+        0.0,
+        0.0,
+    ];
+    let dc_dab = [
+        0.0,
+        2.0 * alpha2 + 6.0 * alpha3 * shift,
+        6.0 * alpha3 * b,
+        0.0,
+    ];
+    let dc_dbb = [
+        0.0,
+        0.0,
+        2.0 * (alpha2 + 3.0 * alpha3 * shift),
+        6.0 * alpha3 * b,
+    ];
+    (dc_daa, dc_dab, dc_dbb)
+}
+
+#[inline]
+pub fn denested_cell_second_partials(
+    score_span: LocalSpanCubic,
+    link_span: LocalSpanCubic,
+    a: f64,
+    b: f64,
+) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    let score_left = score_span.left;
+    if !score_left.is_finite() {
+        return ([f64::NAN; 4], [f64::NAN; 4], [f64::NAN; 4]);
+    }
+    link_cubic_second_partials(link_span, a, b)
+}
+
+#[inline]
+fn link_cubic_third_partials(
+    link_span: LocalSpanCubic,
+) -> ([f64; 4], [f64; 4], [f64; 4], [f64; 4]) {
+    let alpha3 = link_span.c3;
+    (
+        [6.0 * alpha3, 0.0, 0.0, 0.0],
+        [0.0, 6.0 * alpha3, 0.0, 0.0],
+        [0.0, 0.0, 6.0 * alpha3, 0.0],
+        [0.0, 0.0, 0.0, 6.0 * alpha3],
+    )
+}
+
+#[inline]
+pub fn denested_cell_third_partials(
+    link_span: LocalSpanCubic,
+) -> ([f64; 4], [f64; 4], [f64; 4], [f64; 4]) {
+    link_cubic_third_partials(link_span)
+}
+
+#[inline]
+pub fn score_basis_cell_coefficients(score_basis_span: LocalSpanCubic, b: f64) -> [f64; 4] {
+    let (h0, h1, h2, h3) = global_cubic_from_local(score_basis_span);
+    [b * h0, b * h1, b * h2, b * h3]
+}
+
+#[inline]
+pub fn link_basis_cell_coefficients(link_basis_span: LocalSpanCubic, a: f64, b: f64) -> [f64; 4] {
+    let (d0, d1, d2, d3) = transformed_link_cubic(link_basis_span, a, b);
+    [d0, d1, d2, d3]
+}
+
+#[inline]
+pub fn link_basis_cell_coefficient_partials(
+    link_basis_span: LocalSpanCubic,
+    a: f64,
+    b: f64,
+) -> ([f64; 4], [f64; 4]) {
+    let shift = a - link_basis_span.left;
+    let alpha1 = link_basis_span.c1;
+    let alpha2 = link_basis_span.c2;
+    let alpha3 = link_basis_span.c3;
+    let dc_da = [
+        alpha1 + 2.0 * alpha2 * shift + 3.0 * alpha3 * shift * shift,
+        b * (2.0 * alpha2 + 6.0 * alpha3 * shift),
+        3.0 * alpha3 * b * b,
+        0.0,
+    ];
+    let dc_db = [
+        0.0,
+        alpha1 + 2.0 * alpha2 * shift + 3.0 * alpha3 * shift * shift,
+        2.0 * b * (alpha2 + 3.0 * alpha3 * shift),
+        3.0 * alpha3 * b * b,
+    ];
+    (dc_da, dc_db)
+}
+
+#[inline]
+pub fn link_basis_cell_second_partials(
+    link_basis_span: LocalSpanCubic,
+    a: f64,
+    b: f64,
+) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    link_cubic_second_partials(link_basis_span, a, b)
+}
+
+#[inline]
+pub fn link_basis_cell_third_partials(
+    link_basis_span: LocalSpanCubic,
+) -> ([f64; 4], [f64; 4], [f64; 4], [f64; 4]) {
+    link_cubic_third_partials(link_basis_span)
+}
+
+pub fn build_denested_partition_cells<FS, FL>(
+    a: f64,
+    b: f64,
+    score_breaks: &[f64],
+    link_breaks: &[f64],
+    score_span_at: FS,
+    link_span_at: FL,
+) -> Result<Vec<DenestedPartitionCell>, String>
+where
+    FS: FnMut(f64) -> Result<LocalSpanCubic, String>,
+    FL: FnMut(f64) -> Result<LocalSpanCubic, String>,
+{
+    build_denested_partition_cells_with_tails(
+        a,
+        b,
+        score_breaks,
+        link_breaks,
+        score_span_at,
+        link_span_at,
+    )
+}
+
+/// Build a partition covering `(-∞, +∞)` with parameter-independent outer
+/// bounds.  Interior cells use the same finite-cell polynomial algebra.
+/// The two tail cells are guaranteed affine (c2=c3=0) because both
+/// deviations saturate to constants outside their knot support.
+///
+/// The tail cells' score/link spans come from the same closures evaluated
+/// at a representative point in the tail region — the closures must return
+/// constant (c1=c2=c3=0) cubics for points outside support.
+pub fn build_denested_partition_cells_with_tails<FS, FL>(
+    a: f64,
+    b: f64,
+    score_breaks: &[f64],
+    link_breaks: &[f64],
+    mut score_span_at: FS,
+    mut link_span_at: FL,
+) -> Result<Vec<DenestedPartitionCell>, String>
+where
+    FS: FnMut(f64) -> Result<LocalSpanCubic, String>,
+    FL: FnMut(f64) -> Result<LocalSpanCubic, String>,
+{
+    // Collect all INTERNAL split points (finite), each tagged with its
+    // provenance: a fixed score break or a link-knot crossing. Provenance
+    // identifies the cell's `(a, b)` family for the Chebyshev moment-family
+    // layer; the z coordinates alone cannot distinguish the two kinds.
+    let mut split_points: Vec<(f64, PartitionEdge)> = score_breaks
+        .iter()
+        .map(|&sigma| (sigma, PartitionEdge::Fixed(sigma)))
+        .collect();
+    if b != 0.0 {
+        for &tau in link_breaks {
+            let z = (tau - a) / b;
+            if z.is_finite() {
+                split_points.push((z, PartitionEdge::Crossing { tau }));
+            }
+        }
+    }
+    dedup_sorted_tagged_breakpoints(&mut split_points);
+
+    let mut out = Vec::new();
+
+    if split_points.is_empty() {
+        let score_span = score_span_at(0.0)?;
+        let link_span = link_span_at(a)?;
+        let coeffs = denested_cell_coefficients(score_span, link_span, a, b);
+        return Ok(vec![DenestedPartitionCell {
+            cell: DenestedCubicCell {
+                left: f64::NEG_INFINITY,
+                right: f64::INFINITY,
+                c0: coeffs[0],
+                c1: coeffs[1],
+                c2: 0.0,
+                c3: 0.0,
+            },
+            score_span,
+            link_span,
+            left_edge: PartitionEdge::Fixed(f64::NEG_INFINITY),
+            right_edge: PartitionEdge::Fixed(f64::INFINITY),
+        }]);
+    }
+
+    // ── Left tail cell: (-∞, leftmost_split] ──
+    let (leftmost, leftmost_edge) = split_points[0];
+    // Evaluate spans at a point just left of the leftmost split.  The
+    // closures return constant tail cubics for this region.
+    let left_probe = interval_probe_point(f64::NEG_INFINITY, leftmost)?;
+    let left_score_span = score_span_at(left_probe)?;
+    let left_link_span = link_span_at(a + b * left_probe)?;
+    let left_coeffs = denested_cell_coefficients(left_score_span, left_link_span, a, b);
+    if left_coeffs[2] != 0.0 || left_coeffs[3] != 0.0 {
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "left tail cell must be affine (deviations constant outside support), \
+             got c2={:.3e}, c3={:.3e}",
+            left_coeffs[2], left_coeffs[3]
+        ))
+        .into());
+    }
+    out.push(DenestedPartitionCell {
+        cell: DenestedCubicCell {
+            left: f64::NEG_INFINITY,
+            right: leftmost,
+            c0: left_coeffs[0],
+            c1: left_coeffs[1],
+            c2: 0.0,
+            c3: 0.0,
+        },
+        score_span: left_score_span,
+        link_span: left_link_span,
+        left_edge: PartitionEdge::Fixed(f64::NEG_INFINITY),
+        right_edge: leftmost_edge,
+    });
+
+    // ── Interior cells (all finite) ──
+    for window in split_points.windows(2) {
+        let (left, left_edge) = window[0];
+        let (right, right_edge) = window[1];
+        if !left.is_finite() || !right.is_finite() || right <= left {
+            continue;
+        }
+        let mid = interval_probe_point(left, right)?;
+        let score_span = score_span_at(mid)?;
+        let link_span = link_span_at(a + b * mid)?;
+        let coeffs = denested_cell_coefficients(score_span, link_span, a, b);
+        out.push(DenestedPartitionCell {
+            cell: DenestedCubicCell {
+                left,
+                right,
+                c0: coeffs[0],
+                c1: coeffs[1],
+                c2: coeffs[2],
+                c3: coeffs[3],
+            },
+            score_span,
+            link_span,
+            left_edge,
+            right_edge,
+        });
+    }
+
+    // ── Right tail cell: [rightmost_split, +∞) ──
+    let (rightmost, rightmost_edge) = *split_points
+        .last()
+        .expect("split_points is non-empty here; the empty case returned at the guard above");
+    let right_probe = interval_probe_point(rightmost, f64::INFINITY)?;
+    let right_score_span = score_span_at(right_probe)?;
+    let right_link_span = link_span_at(a + b * right_probe)?;
+    let right_coeffs = denested_cell_coefficients(right_score_span, right_link_span, a, b);
+    if right_coeffs[2] != 0.0 || right_coeffs[3] != 0.0 {
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "right tail cell must be affine (deviations constant outside support), \
+             got c2={:.3e}, c3={:.3e}",
+            right_coeffs[2], right_coeffs[3]
+        ))
+        .into());
+    }
+    out.push(DenestedPartitionCell {
+        cell: DenestedCubicCell {
+            left: rightmost,
+            right: f64::INFINITY,
+            c0: right_coeffs[0],
+            c1: right_coeffs[1],
+            c2: 0.0,
+            c3: 0.0,
+        },
+        score_span: right_score_span,
+        link_span: right_link_span,
+        left_edge: rightmost_edge,
+        right_edge: PartitionEdge::Fixed(f64::INFINITY),
+    });
+
+    Ok(out)
+}
+
+#[inline]
+pub fn branch_cell(cell: DenestedCubicCell) -> Result<ExactCellBranch, String> {
+    validate_cell_inputs(cell)?;
+    if !cell.left.is_finite() || !cell.right.is_finite() {
+        if cell.c2 == 0.0 && cell.c3 == 0.0 {
+            return Ok(ExactCellBranch::Affine);
+        }
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "non-affine cells require finite bounds, got [{}, {}] with c2={:.6e}, c3={:.6e}",
+            cell.left, cell.right, cell.c2, cell.c3
+        ))
+        .into());
+    }
+    if cell.right <= cell.left {
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "finite cell must have left < right, got [{}, {}]",
+            cell.left, cell.right
+        ))
+        .into());
+    }
+    // These are exact polynomial classes, not approximation bands. Numerical
+    // conditioning is handled inside the evaluator without erasing terms.
+    if cell.c2 == 0.0 && cell.c3 == 0.0 {
+        Ok(ExactCellBranch::Affine)
+    } else if cell.c3 == 0.0 {
+        Ok(ExactCellBranch::Quartic)
+    } else {
+        Ok(ExactCellBranch::Sextic)
+    }
+}
+
+fn exp_neg_half_square(x: f64) -> f64 {
+    if x.is_infinite() {
+        0.0
+    } else {
+        (-0.5 * x * x).exp()
+    }
+}
+
+/// Zeroth truncated standard-normal moment `T_0(a, b) = ∫_a^b e^(−z²/2) dz
+/// = √(2π)·(Φ(b) − Φ(a))`, evaluated without catastrophic cancellation in
+/// either tail.
+///
+/// Writing `T_0 = √(π/2)·[erf(b/√2) − erf(a/√2)]`, the naive form collapses
+/// to `0.0` whenever both endpoints lie in the *same* far tail: `erf`
+/// saturates at the IEEE-754 values `±1.0` for `|x| ≳ 8.3·√2`, so the
+/// difference of two saturated values is exactly zero even though the
+/// integral is a strictly positive number well inside the f64 normal range
+/// (e.g. `∫_{-12}^{-10} ≈ 1.9e-23`). The fix is to reduce the erf difference
+/// to complementary tail probabilities — `erfc` is evaluated with a dedicated
+/// tail series, *not* as `1 − erf` — and to pick, by the sign of the
+/// endpoints, the algebraically-equivalent form whose terms do not cancel
+/// against one another:
+///
+/// ```text
+/// both ≥ 0 (upper tail):  erf(b/√2) − erf(a/√2) = erfc(a/√2) − erfc(b/√2)
+/// both ≤ 0 (lower tail):  erf(b/√2) − erf(a/√2) = erfc(−b/√2) − erfc(−a/√2)
+/// straddling zero:        erf(b/√2) − erf(a/√2)
+///                        = erf(b/√2) + erf(−a/√2)       near the anchor
+///                        = 2 − erfc(b/√2) − erfc(−a/√2) otherwise
+/// ```
+///
+/// In each branch every `erfc` argument is `≥ 0`, so the terms are small
+/// positive tail values, while narrow straddling intervals add two
+/// non-negative `erf` masses measured outward from the anchor. That avoids
+/// the `2 − erfc(b/√2) − erfc(−a/√2)` cancellation when both erfc terms round
+/// to `1.0`, but keeps the erfc-tail form for ordinary/full-line straddling
+/// intervals. No large quantities cancel and full f64 precision survives down
+/// to the underflow boundary in either tail and around the affine anchor.
+///
+/// Uses `libm::erfc` (msun double-precision implementation, ≤ 1 ulp) rather
+/// than `statrs::function::erf::erfc` (a 6-term rational approximation that
+/// carries ~3·10⁻¹¹ relative error around `|x| ≈ 1/√2`). That
+/// statrs error propagates directly into `T_0`, then through every higher
+/// moment `T_n` (the recurrence `T_n = a^{n-1}e^{-a²/2} − b^{n-1}e^{-b²/2}
+/// + (n-1)·T_{n-2}` walks `T_0` up two steps at a time), then through every
+/// affine-cell moment via `affine_anchor_moment_vector` (whose `out[n]` is a
+/// linear combination of `T_0..=T_n`), and is the dominant source of error
+/// in the affine-cell branch of the cubic-cell substrate (CPU/GPU parity
+/// reference for transformation-normal, bernoulli-marginal-slope, and the
+/// BMS flex-row higher-derivative reuse path).
+fn truncated_gaussian_zeroth_moment(a: f64, b: f64) -> f64 {
+    let inv_sqrt2 = 1.0 / std::f64::consts::SQRT_2;
+    let za = a * inv_sqrt2;
+    let zb = b * inv_sqrt2;
+    let erf_diff = if za >= 0.0 {
+        libm::erfc(za) - libm::erfc(zb)
+    } else if zb <= 0.0 {
+        libm::erfc(-zb) - libm::erfc(-za)
+    } else if zb <= 0.5 && -za <= 0.5 {
+        // Near the affine anchor, erfc(zb) and erfc(-za) are both close to
+        // one; subtracting them from 2.0 can round a tiny but representable
+        // cell mass to zero. The equivalent erf sum adds small positive
+        // quantities directly.
+        libm::erf(zb) + libm::erf(-za)
+    } else {
+        2.0 - libm::erfc(zb) - libm::erfc(-za)
+    };
+    // √(2π)·½ = √(π/2).
+    (std::f64::consts::PI / 2.0).sqrt() * erf_diff
+}
+
+/// Fill `out[0..=max_degree]` with the raw truncated standard-normal moments
+///
+/// ```text
+/// T_n(a, b) = ∫_a^b z^n exp(-z²/2) dz
+/// ```
+///
+/// using the integration-by-parts recurrence
+///
+/// ```text
+/// T_0(a, b) = √(2π) (Φ(b) − Φ(a))
+/// T_1(a, b) = exp(−a²/2) − exp(−b²/2)
+/// T_n(a, b) = a^(n−1) e^{−a²/2} − b^(n−1) e^{−b²/2} + (n−1) T_{n−2}(a, b)
+/// ```
+///
+/// Computed in one forward sweep so each call evaluates `erf` and
+/// `exp(−x²/2)` exactly twice (once at `a`, once at `b`) regardless of the
+/// requested degree. The naive form — calling `T_n` recursively for each
+/// `n = 0..=max_degree` — re-evaluated `erf`/`exp` about `max_degree²/4`
+/// times per affine cell, which dominated the wall time of the
+/// transformation-normal and bernoulli-marginal-slope inner solves with
+/// `max_degree = 64` (the transport order's required degree budget).
+///
+/// The sweep is forward-stable only where `T_n` grows like the recurrence's
+/// homogeneous solution `(n−1)!!`, as it does on a semi-infinite interval. On a
+/// finite interval inside the Gaussian bulk `T_n` shrinks instead and the
+/// roundoff in `T_0` and `T_1` swamps it within about ten degrees, so
+/// `affine_cell_moments` routes finite cells to quadrature and calls this only
+/// for tails.
+fn fill_truncated_gaussian_moments(a: f64, b: f64, out: &mut [f64]) {
+    if out.is_empty() {
+        return;
+    }
+    out[0] = truncated_gaussian_zeroth_moment(a, b);
+    if out.len() == 1 {
+        return;
+    }
+    let ea = exp_neg_half_square(a);
+    let eb = exp_neg_half_square(b);
+    out[1] = ea - eb;
+    if out.len() == 2 {
+        return;
+    }
+    let a_finite = a.is_finite();
+    let b_finite = b.is_finite();
+    // For n in 2..=max_degree we need a^{n-1} e^{-a²/2} (resp. b). Carry the
+    // running powers a^{n-1}, b^{n-1} forward by a single multiply per step.
+    // Infinite endpoints contribute 0 (the integrand decays at the rate of
+    // exp(−x²/2)), matching the prior `is_infinite` branch in the recursive
+    // implementation; we still update the running power so the iteration
+    // stays branchless when both endpoints are finite.
+    let mut a_pow_n_minus_1 = a; // a^1, used at n = 2
+    let mut b_pow_n_minus_1 = b;
+    for n in 2..out.len() {
+        let boundary = |x: f64, finite: bool, power: f64, exponential: f64| {
+            if !finite {
+                0.0
+            } else if exponential < f64::MIN_POSITIVE {
+                // Form the product in log space when its exponential alone
+                // loses precision or vanishes. x^(n-1) can restore a
+                // representable boundary term, and at huge finite x this
+                // avoids the indeterminate product infinity * zero.
+                let magnitude =
+                    (((n - 1) as f64) * x.abs().ln() - 0.5 * x * x).exp();
+                if x < 0.0 && (n - 1) % 2 == 1 { -magnitude } else { magnitude }
+            } else {
+                power * exponential
+            }
+        };
+        let left = boundary(a, a_finite, a_pow_n_minus_1, ea);
+        let right = boundary(b, b_finite, b_pow_n_minus_1, eb);
+        out[n] = left - right + (n as f64 - 1.0) * out[n - 2];
+        a_pow_n_minus_1 *= a;
+        b_pow_n_minus_1 *= b;
+    }
+}
+
+/// Stack-array bound for `affine_anchor_moment_vector_into`. Public callers
+/// use up to ~24 (largest is the bernoulli-margslope outer-step degree-21
+/// reduction); 64 leaves comfortable headroom without growing the per-call
+/// stack footprint meaningfully.
+const MAX_AFFINE_ANCHOR_DEGREE: usize = 64;
+
+pub fn affine_anchor_moment_vector(
+    alpha: f64,
+    beta: f64,
+    left: f64,
+    right: f64,
+    max_degree: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0; max_degree + 1];
+    affine_anchor_moment_vector_into(alpha, beta, left, right, max_degree, &mut out);
+    out
+}
+
+fn affine_anchor_moment_vector_into(
+    alpha: f64,
+    beta: f64,
+    left: f64,
+    right: f64,
+    max_degree: usize,
+    out: &mut [f64],
+) {
+    assert_eq!(out.len(), max_degree + 1);
+    let s = beta.hypot(1.0);
+    let alpha_over_s = alpha / s;
+    let mu = -alpha_over_s * (beta / s);
+    let y_left = if left.is_infinite() {
+        if left.is_sign_positive() {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        }
+    } else {
+        s * (left - mu)
+    };
+    let y_right = if right.is_infinite() {
+        if right.is_sign_positive() {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        }
+    } else {
+        s * (right - mu)
+    };
+    let anchor = exp_neg_half_square(alpha_over_s) / s;
+    let tiny_anchor = anchor < f64::MIN_POSITIVE;
+    let inv_s = 1.0 / s;
+    // A small anchor can multiply a large polynomial moment into a perfectly
+    // representable result. Normalize the affine polynomial before summing,
+    // then combine its scale with the anchor in log space on this stratum.
+    let moment_scale = if tiny_anchor { mu.abs().max(inv_s) } else { 1.0 };
+    let log_anchor = if tiny_anchor {
+        -0.5 * alpha_over_s * alpha_over_s - s.ln()
+    } else {
+        0.0
+    };
+    let log_moment_scale = if tiny_anchor { moment_scale.ln() } else { 0.0 };
+    let scaled_mu = mu / moment_scale;
+    let scaled_inv_s = inv_s / moment_scale;
+    assert!(
+        max_degree <= MAX_AFFINE_ANCHOR_DEGREE,
+        "affine_anchor_moment_vector max_degree {} exceeds compile-time bound {}",
+        max_degree,
+        MAX_AFFINE_ANCHOR_DEGREE
+    );
+    let mut t = [0.0_f64; MAX_AFFINE_ANCHOR_DEGREE + 1];
+    fill_truncated_gaussian_moments(y_left, y_right, &mut t[..=max_degree]);
+    // Build mu^k and s^{-k} tables once. The inner sum is the binomial
+    // expansion of the affine change-of-variables, and computing the
+    // binomial coefficient via Pascal's row recurrence + carrying mu/s
+    // powers eliminates the per-(n, k) `powi` and binomial calls that
+    // otherwise dominated the inner loop at large `max_degree`.
+    let mut mu_pow = [1.0_f64; MAX_AFFINE_ANCHOR_DEGREE + 1];
+    for k in 1..=max_degree {
+        mu_pow[k] = mu_pow[k - 1] * scaled_mu;
+    }
+    let mut inv_s_pow = [1.0_f64; MAX_AFFINE_ANCHOR_DEGREE + 1];
+    for k in 1..=max_degree {
+        inv_s_pow[k] = inv_s_pow[k - 1] * scaled_inv_s;
+    }
+    out.fill(0.0);
+    for n in 0..=max_degree {
+        let mut acc = 0.0;
+        // C(n, k+1) = C(n, k) · (n − k) / (k + 1).
+        let mut binom = 1.0;
+        for k in 0..=n {
+            let term = binom * mu_pow[n - k] * inv_s_pow[k];
+            acc = term.mul_add(t[k], acc);
+            if k < n {
+                binom = binom * (n - k) as f64 / (k + 1) as f64;
+            }
+        }
+        out[n] = if tiny_anchor && acc != 0.0 {
+            (log_anchor + n as f64 * log_moment_scale + acc.abs().ln()).exp().copysign(acc)
+        } else {
+            anchor * acc
+        };
+    }
+}
+
+fn affine_value_from_moment_primitive(
+    alpha: f64,
+    beta: f64,
+    left: f64,
+    right: f64,
+) -> Result<BoundedProbability, String> {
+    // Exact formula via bivariate normal CDF.
+    //
+    // V(α,β,l,r) = ∫_l^r Φ(α+βz)φ(z)dz
+    //            = P(U ≤ α+βZ, l ≤ Z ≤ r)    where U,Z iid N(0,1)
+    //            = Φ₂(h, r; ρ) − Φ₂(h, l; ρ)
+    //
+    // with h = α/√(1+β²) and ρ = −β/√(1+β²).
+    //
+    // The one owner, gam_math::bivariate_normal, carries a derived error
+    // contract over every correlation. That includes the steep-slope limit
+    // |β| → ∞, where ρ → ∓1 and a fixed-order rule loses digits.
+    let s = beta.hypot(1.0);
+    let h = alpha / s;
+    let rho = -beta / s;
+    bivariate_normal_interval_probability(h, left, right, rho).map_err(String::from)
+}
+
+fn validate_cell_inputs(cell: DenestedCubicCell) -> Result<(), String> {
+    for (name, value) in [
+        ("c0", cell.c0),
+        ("c1", cell.c1),
+        ("c2", cell.c2),
+        ("c3", cell.c3),
+    ] {
+        if !value.is_finite() {
+            return Err(CubicCellKernelError::invalid_cell_shape(format!(
+                "cell coefficient {name} must be finite, got {value}"
+            ))
+            .into());
+        }
+    }
+    if cell.left.is_nan() || cell.right.is_nan() || cell.left >= cell.right {
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "cell bounds must satisfy left < right without NaN, got [{}, {}]",
+            cell.left, cell.right
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_affine_cell_inputs(cell: DenestedCubicCell, max_degree: usize) -> Result<(), String> {
+    validate_cell_inputs(cell)?;
+    if cell.c2 != 0.0 || cell.c3 != 0.0 {
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "affine cell requires c2=c3=0 exactly, got c2={:.6e}, c3={:.6e}",
+            cell.c2, cell.c3
+        ))
+        .into());
+    }
+    if max_degree > MAX_AFFINE_ANCHOR_DEGREE {
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "affine cell moment degree {max_degree} exceeds supported maximum {MAX_AFFINE_ANCHOR_DEGREE}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Evaluate an affine cell (c2=c3=0): the value from the bivariate-normal closed
+/// form, the moments from `affine_cell_moments`.
+pub(crate) fn evaluate_affine_cell_state(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+) -> Result<CellMomentState, String> {
+    validate_affine_cell_inputs(cell, max_degree)?;
+    let value = affine_value_from_moment_primitive(cell.c0, cell.c1, cell.left, cell.right)?;
+    Ok(CellMomentState {
+        branch: ExactCellBranch::Affine,
+        value: value.value,
+        value_rounding: value.rounding,
+        moments: affine_cell_moments(cell, max_degree),
+    })
+}
+
+fn evaluate_affine_cell_derivative_state(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+) -> Result<CellDerivativeMomentState, String> {
+    validate_affine_cell_inputs(cell, max_degree)?;
+    Ok(CellDerivativeMomentState {
+        branch: ExactCellBranch::Affine,
+        moments: affine_cell_moments(cell, max_degree),
+    })
+}
+
+/// The moment vector of a validated affine cell: the affine anchor on a
+/// semi-infinite interval, the certified Gauss–Legendre ladder on a finite one.
+///
+/// The anchor's `T_n` recurrence amplifies the roundoff in `T_0` and `T_1` like
+/// `(n−1)!!`. On a semi-infinite interval `T_n` grows at that same rate, so no
+/// precision is lost; on a finite interval inside the Gaussian bulk `T_n` shrinks
+/// instead. On the cell `[−0.3, 0.2]`, `η = 0.4 − 0.7z`, the anchor's relative
+/// error was 2.0e-2 at degree 15 and 8.3e4 at degree 21 (pool job 580277),
+/// degrees the BMS row Hessians read. A finite affine cell is an ordinary instance
+/// of the ladder's integrand `zᵏ·e^{−½(z² + η²)}`. It arises where a deviation
+/// runtime splits the line at knots and a span is locally linear, and those rows
+/// already evaluate their curved cells through the same ladder. Rigid rows have no
+/// split points, so their single whole-line cell keeps the anchor.
+fn affine_cell_moments(cell: DenestedCubicCell, max_degree: usize) -> CellMomentVec {
+    if cell.left.is_finite() && cell.right.is_finite() {
+        evaluate_non_affine_cell_simd::<false>(cell, max_degree).0
+    } else {
+        affine_anchor_moment_vector(cell.c0, cell.c1, cell.left, cell.right, max_degree).into()
+    }
+}
+
+/// Accumulate `mw * z^k` into `moments[k]` for k=0..moments.len(). The
+/// "unrolled4" name is historical — this is the plain scalar accumulator
+/// that the SIMD outer loop calls per lane. Moment counts are small enough
+/// (max_degree + 1 <= ~10) that explicit 4-way unrolling does not measurably
+/// improve throughput over the iterator path; the wide::f64x4::exp savings
+/// in the SIMD outer dominate the kernel's runtime.
+#[inline]
+fn accumulate_moments_unrolled4(moments: &mut [f64], mw: f64, z: f64) {
+    let mut z_pow = 1.0_f64;
+    for slot in moments.iter_mut() {
+        *slot = mw.mul_add(z_pow, *slot);
+        z_pow *= z;
+    }
+}
+
+// Shared SIMD Gauss-Legendre core for non-affine cells. The const generic
+// `COMPUTE_VALUE` selects whether the cell value integral
+// `∫ φ(η(z)) · exp(-½z²) dz / √(2π)` is accumulated alongside the moments.
+// Monomorphization collapses the const-generic branches at compile time, so
+// `COMPUTE_VALUE = false` emits the moment-only path verbatim.
+//
+// Single source of truth for the moment SIMD lane ordering, the Horner-with-FMA
+// pattern for η(z), the `0.5 * (z² + η²)` quadratic-form evaluation order, the
+// unscaled per-node GL moment weights, the post-loop half-width fold, and the
+// per-lane `accumulate_moments_unrolled4` call. The previous duplicated code paths
+// drifted by 1 ULP whenever any of these details diverged; here both paths
+// share the same instructions, eliminating an entire class of regressions
+// where a tweak to the quadrature order or the FMA pattern would silently
+// re-introduce divergence between the value- and derivative-only callers.
+//
+// Gauss-Legendre on [left, right] converges geometrically for the analytic
+// integrand exp(-q(z)) with quartic/sextic q on a bounded cell; the prior
+// adaptive transport path expanded basis_moments via the forward 3-/5-step
+// recurrences in reduce_quartic/sextic_moments, which amplify roundoff by
+// (1/lead)^n with lead = 2c2²/3c3² and overflow to NaN for small c2/c3 cells
+// that arise naturally in production.
+//
+// The fixed 384-node rule that replaced the transport path is accurate but
+// pays ~384 exp evaluations per cell unconditionally. Production cells are
+// narrow spline-knot subdivisions where a 12- or 24-node rule is already
+// converged to machine precision, and the flex marginal-slope row calculus
+// evaluates O(100) such cells per row across n=10⁵–10⁶ rows per criterion
+// evaluation — the fixed rule was the dominant cost of the whole fit (#979).
+// `evaluate_non_affine_cell_simd` therefore walks a progressive ladder of
+// rules (12, 24, 48, 96, 192, 384 nodes) and returns as soon as two
+// consecutive rules agree to `NON_AFFINE_LADDER_RTOL` relative to the moment
+// vector's own scale. Unlike the old fixed rule — whose error was real but
+// uncertified — every accepted ladder result carries an embedded two-rule
+// agreement certificate; a cell that never certifies falls through to the
+// same 384-node answer the fixed rule produced.
+//
+// SIMD path: process 4 GL nodes per outer iteration, batching the two scalar
+// `exp` calls into single 4-wide `wide::f64x4::exp` invocations. All ladder
+// rule sizes are divisible by 4, so no scalar tail is needed for the GL
+// sweep. The inner moment accumulation is then run scalar per-lane but with
+// a 4-way unrolled slab over the moment slots to break the `z_pow *= z`
+// serial dependency chain.
+#[inline(always)]
+fn evaluate_non_affine_cell_with_rule<const COMPUTE_VALUE: bool>(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+    gl_nodes: &[f64],
+    gl_weights: &[f64],
+) -> (CellMomentVec, f64) {
+    let mut moments: CellMomentVec = smallvec![0.0_f64; max_degree + 1];
+    let mut value_integral = 0.0_f64;
+    let center = 0.5 * (cell.left + cell.right);
+    let half_width = 0.5 * (cell.right - cell.left);
+    let c0 = cell.c0;
+    let c1 = cell.c1;
+    let c2 = cell.c2;
+    let c3 = cell.c3;
+    let moments_slice: &mut [f64] = &mut moments;
+    assert_eq!(gl_nodes.len(), gl_weights.len());
+    use wide::f64x4;
+    let center_v = f64x4::splat(center);
+    let half_width_v = f64x4::splat(half_width);
+    let c0_v = f64x4::splat(c0);
+    let c1_v = f64x4::splat(c1);
+    let c2_v = f64x4::splat(c2);
+    let c3_v = f64x4::splat(c3);
+    let neg_half_v = f64x4::splat(-0.5);
+    let n_total = gl_nodes.len();
+    let n_simd = n_total - (n_total % 4);
+    let mut i = 0;
+    while i < n_simd {
+        let node_v = f64x4::from([
+            gl_nodes[i],
+            gl_nodes[i + 1],
+            gl_nodes[i + 2],
+            gl_nodes[i + 3],
+        ]);
+        let weight_v = f64x4::from([
+            gl_weights[i],
+            gl_weights[i + 1],
+            gl_weights[i + 2],
+            gl_weights[i + 3],
+        ]);
+        let z_v = half_width_v.mul_add(node_v, center_v);
+        // Horner: ((c3*z + c2)*z + c1)*z + c0
+        let eta_v = c3_v
+            .mul_add(z_v, c2_v)
+            .mul_add(z_v, c1_v)
+            .mul_add(z_v, c0_v);
+        let z2_v = z_v * z_v;
+        let neg_q_v = neg_half_v * (z2_v + eta_v * eta_v);
+        let exp_negq_v = neg_q_v.exp();
+        let moment_weight_v = weight_v * exp_negq_v;
+        let z_arr = z_v.to_array();
+        let mw_arr = moment_weight_v.to_array();
+        if COMPUTE_VALUE {
+            for lane in 0..4 {
+                let z = z_arr[lane];
+                let mw = mw_arr[lane];
+                accumulate_moments_unrolled4(moments_slice, mw, z);
+                // The value integrand carries Φ(η)'s erfc, whose systematic
+                // per-z error is ~1e-13. To honor the cell-value accuracy
+                // contract the value term must be assembled bit-for-bit like
+                // the scalar reference: a non-fused node map
+                // `z_ref = center + half_width·node`, the expanded
+                // `η = c0 + c1·z + c2·z² + c3·z³` (NOT the SIMD Horner-FMA used
+                // for the moments), the unscaled GL weight, a scalar `exp(-½z²)`,
+                // and a plain `+=`. The SIMD `z_v`/`eta_v` above (fused) feed
+                // ONLY the moments and are left untouched. Any single ULP slip
+                // here (FMA node map, Horner η, per-term half_width, SIMD exp,
+                // FMA accumulation) drifts the 384-node sum by ~1.4e-13 and
+                // breaks the contract.
+                let node = gl_nodes[i + lane];
+                let weight = gl_weights[i + lane];
+                let z_ref = center + half_width * node;
+                let eta_ref = c0 + c1 * z_ref + c2 * z_ref * z_ref + c3 * z_ref * z_ref * z_ref;
+                value_integral += weight * (-0.5 * z_ref * z_ref).exp() * normal_cdf(eta_ref);
+            }
+        } else {
+            for lane in 0..4 {
+                let z = z_arr[lane];
+                let mw = mw_arr[lane];
+                accumulate_moments_unrolled4(moments_slice, mw, z);
+            }
+        }
+        i += 4;
+    }
+    while i < n_total {
+        let node = gl_nodes[i];
+        let weight = gl_weights[i];
+        let z = center + half_width * node;
+        let eta = c3.mul_add(z, c2).mul_add(z, c1).mul_add(z, c0);
+        let q = 0.5 * (z * z + eta * eta);
+        let moment_weight = weight * (-q).exp();
+        accumulate_moments_unrolled4(moments_slice, moment_weight, z);
+        if COMPUTE_VALUE {
+            // Bit-for-bit the reference value structure (see SIMD branch): the
+            // node map `z = center + half_width·node` here already matches the
+            // reference (non-fused), but η must use the expanded reference form
+            // rather than the moment path's Horner-FMA.
+            let eta_ref = c0 + c1 * z + c2 * z * z + c3 * z * z * z;
+            value_integral += weight * (-0.5 * z * z).exp() * normal_cdf(eta_ref);
+        }
+        i += 1;
+    }
+    // Apply the cell half-width to both moment and value integrals ONCE at the
+    // end, mirroring the prefold reference. Folding half_width per-term changes
+    // f64 rounding enough to show up at the 1e-13 contract.
+    for moment in moments_slice.iter_mut() {
+        *moment *= half_width;
+    }
+    let value = if COMPUTE_VALUE {
+        value_integral * half_width
+    } else {
+        value_integral
+    };
+    (moments, value)
+}
+
+/// Relative agreement threshold for the progressive non-affine quadrature
+/// ladder: two consecutive Gauss-Legendre rules must agree on every moment
+/// slot to this tolerance relative to the moment vector's own max magnitude
+/// before the finer rule's result
+/// is accepted. Gauss-Legendre error decays geometrically in the node count
+/// for the analytic integrand `exp(-q(z))`, so agreement between an n-node
+/// and a 2n-node rule certifies that both are converged: the coarse rule's
+/// true error is bounded by the observed difference plus the (much smaller)
+/// fine-rule error.
+///
+/// History (#979): a roundoff-floor relaxation of this test (accept when
+/// successive rungs agree to `≈ n·ε·scale` rather than the bare `3e-15`) was
+/// tried to let smooth cells certify below the terminal 384-node rung. It was
+/// reverted: the value-bearing path carries `∫ φ(z)·Φ(η(z)) dz`, and `Φ`'s
+/// `erfc` implementation has a *systematic per-z* error of order `1e-13` that
+/// each rung's node set samples differently. Only the exact 384-node rule
+/// reproduces the reference's erfc-noise realization, so any sub-384 rung
+/// drifts from the 384 value by `≈ 1e-13` — a drift that is NOT truncation,
+/// does NOT shrink with rung, and is NOT bounded by rung-to-rung agreement.
+/// The moment ladder remains independent of the value integral so value- and
+/// derivative-only evaluators keep returning bit-identical moments. The scalar
+/// value now evaluates on the terminal 384-node rule directly, preserving the
+/// `non_affine_cell_state_matches_prefold_reference_to_1e_minus_13` value
+/// contract without forcing every derivative-moment caller to use the terminal
+/// rung.
+///
+/// Public so a consumer can bound what the certificate admits. The certificate
+/// scales every slot by the largest one, so a cell built through a higher
+/// degree can certify a different rung and move its low moments inside this
+/// band (gam#932). The tolerance itself is not derived.
+pub const NON_AFFINE_LADDER_RTOL: f64 = 1e-15;
+
+/// Node counts of the progressive ladder below the 384-node terminal rung.
+/// All divisible by 4 so the SIMD sweep needs no scalar tail.
+const NON_AFFINE_LADDER_RUNGS: [usize; 5] = [12, 24, 48, 96, 192];
+
+/// Remove only tails whose entire moment contribution rounds to zero in f64.
+/// For z >= R > sqrt(k), log(z^k exp(-z²/2)) is concave, so its tangent at R
+/// bounds the tail integral by R^k exp(-R²/2)/(R-k/R). With R >= 1 this also
+/// bounds every lower absolute moment. The factor two covers both tails.
+/// Since exp(-eta²/2) <= 1, this is independent of the cell coefficients.
+///
+/// This keeps remote link-knot crossings from dilating a quadrature rule until
+/// all its nodes miss the Gaussian mass. The original mathematical cell and
+/// moving-edge geometry remain unchanged; only unrepresentable integration
+/// tails are removed from the numerical rule's interval.
+fn representable_non_affine_interval(
+    mut cell: DenestedCubicCell,
+    max_degree: usize,
+) -> Option<DenestedCubicCell> {
+    let radius = (max_degree as f64 + 1.0).sqrt();
+    if cell.left >= -radius && cell.right <= radius {
+        return Some(cell);
+    }
+    let radius = gaussian_moment_underflow_radius(max_degree);
+    cell.left = cell.left.max(-radius);
+    cell.right = cell.right.min(radius);
+    (cell.left < cell.right).then_some(cell)
+}
+
+/// Gaussian envelope radius beyond which the sum of both absolute moment
+/// tails, through `max_degree`, rounds to zero in f64. Shared with CUDA source
+/// emission so CPU and device quadrature use the same numerical interval.
+pub fn gaussian_moment_underflow_radius(max_degree: usize) -> f64 {
+    let degree = max_degree as f64;
+    let mut radius = (degree + 1.0).sqrt();
+    let zero_rounding_log = f64::from_bits(1).ln() - std::f64::consts::LN_2;
+    loop {
+        let tail_bound_log =
+            degree * radius.ln() - 0.5 * radius * radius - (radius - degree / radius).ln()
+                + std::f64::consts::LN_2;
+        if tail_bound_log < zero_rounding_log {
+            break;
+        }
+        radius *= 2.0;
+    }
+    radius
+}
+
+/// Runtime-generated Gauss-Legendre rules for the ladder rungs, computed
+/// once per process by Newton iteration on the Legendre polynomial roots
+/// (standard `gauleg`: cosine initial guess, 3-4 Newton steps to machine
+/// precision). The terminal rung is the certified [`terminal_gl_rule`],
+/// which is also the single source for the GPU kernel.
+fn non_affine_ladder_rules() -> &'static [(Vec<f64>, Vec<f64>)] {
+    static RULES: std::sync::OnceLock<Vec<(Vec<f64>, Vec<f64>)>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        NON_AFFINE_LADDER_RUNGS
+            .iter()
+            .map(|&n| gauss_legendre_rule(n))
+            .collect()
+    })
+}
+
+use gam_math::special::gauss_legendre as gauss_legendre_rule;
+
+/// Two-rule agreement certificate for the progressive ladder. `true` when
+/// every MOMENT slot agrees to `NON_AFFINE_LADDER_RTOL` relative to the fine
+/// result's max magnitude. Non-finite results never certify, so they fall
+/// through to the terminal 384-node rung and reproduce the fixed rule's
+/// behavior exactly.
+///
+/// The decision is deliberately moment-only and independent of whether the
+/// caller also computed the cell value: the value- and derivative-only
+/// evaluators MUST select the same ladder rung so they accumulate the moment
+/// vector over the same nodes and return bit-identical moments (the
+/// `derivative_moment_evaluator_matches_value_evaluator_moments` invariant).
+/// Value-bearing callers evaluate the scalar cell probability separately on
+/// the terminal 384-node rule; this certificate governs only the reusable
+/// derivative moment vector.
+fn non_affine_ladder_converged(coarse: &CellMomentVec, fine: &CellMomentVec) -> bool {
+    let mut scale = 0.0_f64;
+    let mut err = 0.0_f64;
+    for (&c, &f) in coarse.iter().zip(fine.iter()) {
+        // f64::max discards a NaN operand, so checking only the reduced
+        // maxima would silently certify a corrupted moment vector.
+        if !(c.is_finite() && f.is_finite()) {
+            return false;
+        }
+        scale = scale.max(f.abs());
+        err = err.max((c - f).abs());
+    }
+    if !(scale.is_finite() && err.is_finite()) {
+        return false;
+    }
+    err <= NON_AFFINE_LADDER_RTOL * scale
+}
+
+/// Per-rung certification histogram for the non-affine ladder, indexed by the
+/// rung that certified (`NON_AFFINE_LADDER_RUNGS[i]` at index `i`), with the
+/// final slot counting cells that fell through to the terminal 384-node rule.
+/// Incremented once per non-affine cell evaluation; the BMS exact-cache build
+/// logs the distribution so the ladder's real cost (early-certify win vs.
+/// terminal-fallthrough cost) is observable on every large-scale fit rather
+/// than assumed. `+1` length for the terminal bucket.
+pub(crate) static NON_AFFINE_LADDER_CERT_COUNTS: [AtomicU64; NON_AFFINE_LADDER_RUNGS.len() + 1] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Snapshot the ladder certification histogram as `(rung_node_count, count)`
+/// pairs plus the terminal-fallthrough count, for logging/inspection.
+pub fn non_affine_ladder_cert_histogram() -> (Vec<(usize, u64)>, u64) {
+    let per_rung = NON_AFFINE_LADDER_RUNGS
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| (n, NON_AFFINE_LADDER_CERT_COUNTS[i].load(Ordering::Relaxed)))
+        .collect();
+    let terminal =
+        NON_AFFINE_LADDER_CERT_COUNTS[NON_AFFINE_LADDER_RUNGS.len()].load(Ordering::Relaxed);
+    (per_rung, terminal)
+}
+
+/// Progressive-ladder evaluation of a non-affine cell: walk the rule ladder
+/// from 12 nodes upward and return the first result certified by two-rule
+/// agreement; a cell that never certifies returns the terminal 384-node
+/// result, byte-identical to the previous fixed-rule implementation.
+#[inline]
+fn evaluate_non_affine_cell_simd<const COMPUTE_VALUE: bool>(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+) -> (CellMomentVec, f64) {
+    #[cfg(target_arch = "x86_64")]
+    if fma_available() {
+        // SAFETY: `fma_available` is the cached CPU probe for exactly the `fma` feature
+        // this variant enables.
+        return unsafe { evaluate_non_affine_cell_simd_fma::<COMPUTE_VALUE>(cell, max_degree) };
+    }
+    evaluate_non_affine_cell_simd_body::<COMPUTE_VALUE>(cell, max_degree)
+}
+
+/// [`evaluate_non_affine_cell_simd_body`] compiled with the `fma` target feature, so the
+/// rule's `mul_add`s are instructions instead of calls.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn evaluate_non_affine_cell_simd_fma<const COMPUTE_VALUE: bool>(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+) -> (CellMomentVec, f64) {
+    evaluate_non_affine_cell_simd_body::<COMPUTE_VALUE>(cell, max_degree)
+}
+
+#[inline(always)]
+fn evaluate_non_affine_cell_simd_body<const COMPUTE_VALUE: bool>(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+) -> (CellMomentVec, f64) {
+    let Some(cell) = representable_non_affine_interval(cell, max_degree) else {
+        return (smallvec![0.0; max_degree + 1], 0.0);
+    };
+    let mut prev: Option<(CellMomentVec, f64)> = None;
+    for (i, (nodes, weights)) in non_affine_ladder_rules().iter().enumerate() {
+        let cur =
+            evaluate_non_affine_cell_with_rule::<COMPUTE_VALUE>(cell, max_degree, nodes, weights);
+        if let Some(prev) = prev.as_ref()
+            && non_affine_ladder_converged(&prev.0, &cur.0)
+        {
+            NON_AFFINE_LADDER_CERT_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+            return cur;
+        }
+        prev = Some(cur);
+    }
+    NON_AFFINE_LADDER_CERT_COUNTS[NON_AFFINE_LADDER_RUNGS.len()].fetch_add(1, Ordering::Relaxed);
+    let terminal = terminal_gl_rule();
+    evaluate_non_affine_cell_with_rule::<COMPUTE_VALUE>(
+        cell,
+        max_degree,
+        &terminal.nodes,
+        &terminal.weights,
+    )
+}
+
+/// Rounded operations in one node term of the terminal-rule value sum of a
+/// curved cell (`evaluate_non_affine_cell_value_terminal`) beyond its accumulation: the node
+/// map (2), the expanded cubic (6), `exp` and `Φ` (one ulp each, 2), the two
+/// products (2), then the trailing `half_width` and `√τ` (2).
+pub const NON_AFFINE_VALUE_TERM_OPERATIONS: usize = 14;
+
+/// Value-only evaluation of a non-affine cell on the terminal 384-node rule.
+///
+/// Returns the cell probability integral `∫ exp(-½z²)·Φ(η(z)) dz` (pre the
+/// `1/√τ` normalization) computed bit-for-bit like the value branch of
+/// [`evaluate_non_affine_cell_with_rule`]: the non-fused node map
+/// `z = center + half_width·node`, the expanded (non-Horner)
+/// `η = c0 + c1·z + c2·z² + c3·z³`, the unscaled GL weight, a scalar
+/// `exp(-½z²)`, a plain `+=` in ascending node order, and a single trailing
+/// `·half_width`. The terminal rule has 384 nodes (divisible by 4), so the
+/// general kernel's value path never takes its scalar tail — this loop walks
+/// the same nodes in the same order and therefore reproduces the reference
+/// erfc-noise realization the `1e-13` value contract pins down.
+///
+/// Computing this through `evaluate_non_affine_cell_with_rule::<true>` at
+/// `max_degree = 0` would additionally run the 4-wide SIMD `exp(-q)` moment
+/// sweep and a moment accumulation on every node only to discard the moment
+/// vector. The survival marginal-slope fit evaluates a value per non-affine
+/// partition cell, so that discarded moment work is the dominant waste in the
+/// per-cell pass; this evaluator does only the work the value needs.
+fn evaluate_non_affine_cell_value_terminal(cell: DenestedCubicCell) -> f64 {
+    let Some(cell) = representable_non_affine_interval(cell, 0) else {
+        return 0.0;
+    };
+    let center = 0.5 * (cell.left + cell.right);
+    let half_width = 0.5 * (cell.right - cell.left);
+    let c0 = cell.c0;
+    let c1 = cell.c1;
+    let c2 = cell.c2;
+    let c3 = cell.c3;
+    let mut value_integral = 0.0_f64;
+    let terminal = terminal_gl_rule();
+    for (&node, &weight) in terminal.nodes.iter().zip(terminal.weights.iter()) {
+        let z = center + half_width * node;
+        let eta = c0 + c1 * z + c2 * z * z + c3 * z * z * z;
+        value_integral += weight * (-0.5 * z * z).exp() * normal_cdf(eta);
+    }
+    value_integral * half_width
+}
+
+fn evaluate_non_affine_cell_state(
+    cell: DenestedCubicCell,
+    branch: ExactCellBranch,
+    max_degree: usize,
+) -> Result<CellMomentState, String> {
+    let (moments, _) = evaluate_non_affine_cell_simd::<false>(cell, max_degree);
+    let value_integral = evaluate_non_affine_cell_value_terminal(cell);
+    // Reference structure: `value_integral * half_width / sqrt(TAU)`. The
+    // half_width factor is already applied inside the rule evaluator, so divide
+    // by sqrt(TAU) here (a true division, NOT multiply-by-reciprocal) to
+    // reproduce the reference's final rounding bit-for-bit.
+    let value = value_integral / (std::f64::consts::TAU).sqrt();
+    // Every node term `w·exp(−z²/2)·Φ(η)` is non-negative and formed to a few
+    // ulps of itself (the node map, the cubic, `exp`, `Φ` and two products), so
+    // the rule's sum, its `half_width` and the `√τ` division keep the value's
+    // relative accuracy: Wilkinson's `γ` over the nodes plus those per-term
+    // operations bounds it (gam#3216).
+    Ok(CellMomentState {
+        branch,
+        value,
+        value_rounding: accumulation_growth(
+            TERMINAL_GL_ORDER + NON_AFFINE_VALUE_TERM_OPERATIONS,
+        ) * value,
+        moments,
+    })
+}
+
+fn evaluate_non_affine_cell_derivative_state(
+    cell: DenestedCubicCell,
+    branch: ExactCellBranch,
+    max_degree: usize,
+) -> Result<CellDerivativeMomentState, String> {
+    let (moments, _) = evaluate_non_affine_cell_simd::<false>(cell, max_degree);
+    Ok(CellDerivativeMomentState { branch, moments })
+}
+
+/// A cell's value `∫φ(z)Φ(η(z)) dz` as a quadrature held in log units
+/// (gam#4504). Visits `(z_j, log ω_j)` for the nodes of the terminal
+/// Gauss–Legendre rule on a window `[l, r]` of the cell, with
+/// `log ω_j = log(w_j·(r − l)/2) − ½log τ − z_j²/2`, so the value is
+/// `Σ_j ω_j·Φ(η(z_j))` and each derivative channel is the same node sum
+/// against `φ(η)` (a moment contraction `Σ_k ∂c_k·M_k/τ` is that same sum,
+/// taken on this rule). No weight, value or moment is formed in linear
+/// probability, so a cell below `f64::MIN_POSITIVE` keeps its logarithm and
+/// its ratios; the caller sums the nodes by log-sum-exp.
+///
+/// `cell` is the cell whose value is wanted, negated on the survival side,
+/// because the window follows its integrand. Returns the log of a bound on
+/// the mass outside the window (`−∞` when the window is the whole cell),
+/// which the caller charges to the tail's rounding.
+///
+/// * An affine cell, finite or semi-infinite, is windowed by
+///   `affine_log_window`: its log integrand is concave, and the window is
+///   the super-level set that drops at most one unit roundoff of the cell's
+///   value. This form sums positive node terms, so it has no orthant
+///   difference to lose where the value underflows.
+/// * A curved cell is finite. Its window is the cell clipped to the radius the
+///   linear value clips to, [`gaussian_moment_underflow_radius`]`(0)`. Beyond
+///   that radius `φ(z)Φ(η) ≤ φ(z)`, so the dropped mass is at most `2Φ(−R)`.
+pub fn visit_cell_log_quadrature(
+    cell: DenestedCubicCell,
+    mut visit: impl FnMut(f64, f64),
+) -> Result<f64, String> {
+    validate_cell_inputs(cell)?;
+    let (left, right, log_dropped) = if cell.c2 == 0.0 && cell.c3 == 0.0 {
+        affine_log_window(cell)?
+    } else {
+        if !(cell.left.is_finite() && cell.right.is_finite()) {
+            return Err(CubicCellKernelError::invalid_cell_shape(format!(
+                "semi-infinite cell [{}, {}] must be affine (c2=c3=0), got c2={:.3e}, c3={:.3e}",
+                cell.left, cell.right, cell.c2, cell.c3
+            ))
+            .into());
+        }
+        let radius = gaussian_moment_underflow_radius(0);
+        let (left, right) = (cell.left.max(-radius), cell.right.min(radius));
+        let log_dropped = if left > cell.left || right < cell.right {
+            std::f64::consts::LN_2 + normal_logcdf(-radius)
+        } else {
+            f64::NEG_INFINITY
+        };
+        (left, right, log_dropped)
+    };
+    if !(left < right) {
+        return Ok(log_dropped);
+    }
+    let center = 0.5 * (left + right);
+    let half_width = 0.5 * (right - left);
+    let log_scale = half_width.ln() - 0.5 * std::f64::consts::TAU.ln();
+    let terminal = terminal_gl_rule();
+    for (&node, &weight) in terminal.nodes.iter().zip(terminal.weights.iter()) {
+        let z = center + half_width * node;
+        visit(z, weight.ln() + log_scale - 0.5 * z * z);
+    }
+    Ok(log_dropped)
+}
+
+/// The quadrature window `(l, r, log dropped)` of an affine cell in log units
+/// (gam#4504).
+///
+/// The cell's integrand is `e^{g(z)}/√τ` with
+/// `g(z) = −z²/2 + log Φ(c0 + c1·z)`. `log Φ` is concave with second
+/// derivative in `(−1, 0)`, so `−κ < g″ < −1` with `κ = 1 + c1²`, and `g′` is
+/// strictly decreasing. Let `ẑ` be the maximizer of `g` on the cell
+/// ([`affine_log_peak`]).
+///
+/// * Lower bound. Stepping `t ≤ δ` into the cell from `ẑ`,
+///   `g ≥ g(ẑ) − |g′(ẑ)|·t − κt²/2`. With `δ = min(w, 1/(|g′(ẑ)| + √κ))` and
+///   `w` the cell's width on the wider side of `ẑ`, that is at least
+///   `g(ẑ) − 3/2`, so the value is at least `δ·e^{g(ẑ) − 3/2}/√τ`.
+/// * Upper bound on what the window drops. Past an edge `e` where `g(e) ≤ ℓ`,
+///   `g′` points back toward `ẑ` and `g″ < −1`, so `g ≤ g(e) − t²/2`. The mass
+///   beyond `e` is then at most `e^{g(e)}/2`, and both sides together are at
+///   most `e^ℓ`.
+///
+/// With the level `ℓ = g(ẑ) − L` and
+/// `L = −log u − log δ + 3/2 + ½log τ`, the dropped mass is at most `u` times
+/// the value. The returned bound is the computed `e^{g(e)}/2` at each clipped
+/// edge, not this worst case.
+fn affine_log_window(cell: DenestedCubicCell) -> Result<(f64, f64, f64), String> {
+    let log_integrand = |z: f64| {
+        let (log_cdf, mills) = signed_probit_logcdf_and_mills_ratio(cell.c0 + cell.c1 * z);
+        (log_cdf - 0.5 * z * z, cell.c1 * mills - z)
+    };
+    let peak = affine_log_peak(cell, |z| log_integrand(z).1);
+    let (log_peak, slope) = log_integrand(peak);
+    if !(log_peak.is_finite() && slope.is_finite()) {
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "affine cell [{}, {}] with c0={:.6e}, c1={:.6e} has no finite log integrand at its \
+             maximizer z={peak:e}: log value {log_peak:e}, slope {slope:e}",
+            cell.left, cell.right, cell.c0, cell.c1
+        ))
+        .into());
+    }
+    let curvature = 1.0 + cell.c1 * cell.c1;
+    let inward_width = (peak - cell.left).max(cell.right - peak);
+    let step = inward_width.min(1.0 / (slope.abs() + curvature.sqrt()));
+    let depth = -UNIT_ROUNDOFF.ln() - step.ln() + 1.5 + 0.5 * std::f64::consts::TAU.ln();
+    let level = log_peak - depth;
+    let log_value = |z: f64| log_integrand(z).0;
+    let (left, left_dropped) = affine_log_window_edge(cell.left, peak, -1.0, level, log_value);
+    let (right, right_dropped) = affine_log_window_edge(cell.right, peak, 1.0, level, log_value);
+    Ok((left, right, logaddexp(left_dropped, right_dropped)))
+}
+
+/// The maximizer of the concave `g` on the cell from its strictly decreasing
+/// slope `g′`: the cell edge where `g′` keeps one sign on the whole cell, else
+/// the root of `g′` bracketed by doubling steps from the finite probe nearest
+/// zero and bisected to adjacent floats. The doubling ends because
+/// `g″ < −1` makes `|g′|` fall by at least the step.
+fn affine_log_peak(cell: DenestedCubicCell, slope: impl Fn(f64) -> f64) -> f64 {
+    let probe = 0.0_f64.clamp(cell.left, cell.right);
+    let at_probe = slope(probe);
+    if at_probe == 0.0 {
+        return probe;
+    }
+    let direction = if at_probe > 0.0 { 1.0 } else { -1.0 };
+    let edge = if at_probe > 0.0 { cell.right } else { cell.left };
+    let mut inner = probe;
+    let mut step = 1.0;
+    let mut outer = loop {
+        let candidate = probe + direction * step;
+        if edge.is_finite() && (candidate - edge) * direction >= 0.0 {
+            if slope(edge) * direction >= 0.0 {
+                return edge;
+            }
+            break edge;
+        }
+        if !(slope(candidate) * direction > 0.0) {
+            break candidate;
+        }
+        inner = candidate;
+        step *= 2.0;
+    };
+    loop {
+        let mid = inner + 0.5 * (outer - inner);
+        if mid == inner || mid == outer {
+            return inner;
+        }
+        if slope(mid) * direction > 0.0 {
+            inner = mid;
+        } else {
+            outer = mid;
+        }
+    }
+}
+
+/// One edge of [`affine_log_window`] on the side `direction` of `peak`: the
+/// cell's own edge where `g` is still at or above `level` there, dropping
+/// nothing; otherwise the crossing of `level`, bracketed by doubling steps
+/// (which end because `g ≤ g(ẑ) − t²/2` outward) and bisected to adjacent
+/// floats, returned as the outer float of the pair, with the log of the mass
+/// it drops, `g(e) − log 2`.
+fn affine_log_window_edge(
+    cell_edge: f64,
+    peak: f64,
+    direction: f64,
+    level: f64,
+    log_value: impl Fn(f64) -> f64,
+) -> (f64, f64) {
+    if cell_edge.is_finite() && log_value(cell_edge) >= level {
+        return (cell_edge, f64::NEG_INFINITY);
+    }
+    let mut inner = peak;
+    let mut step = 1.0;
+    let mut outer = loop {
+        let candidate = peak + direction * step;
+        if cell_edge.is_finite() && (candidate - cell_edge) * direction >= 0.0 {
+            break cell_edge;
+        }
+        if !(log_value(candidate) >= level) {
+            break candidate;
+        }
+        inner = candidate;
+        step *= 2.0;
+    };
+    loop {
+        let mid = inner + 0.5 * (outer - inner);
+        if mid == inner || mid == outer {
+            break;
+        }
+        if log_value(mid) >= level {
+            inner = mid;
+        } else {
+            outer = mid;
+        }
+    }
+    (outer, log_value(outer) - std::f64::consts::LN_2)
+}
+
+/// De-nested cubic cell evaluator.
+///
+/// Affine cells use the closed-form affine anchor; non-affine cells (Quartic
+/// and Sextic branches) are evaluated in a single pass over a fixed
+/// high-order Gauss-Legendre rule on `[left, right]`.
+pub fn evaluate_cell_moments(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+) -> Result<CellMomentState, String> {
+    tail_cell_moment_cache().evaluate(cell, max_degree)
+}
+
+/// Evaluate cell moments without consulting the global affine-tail memo.
+///
+/// This is retained for regression tests and before/after microbenchmarks;
+/// production callers should use [`evaluate_cell_moments`].
+pub(crate) fn evaluate_cell_moments_uncached(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+) -> Result<CellMomentState, String> {
+    evaluate_cell_state_dispatched(
+        cell,
+        max_degree,
+        evaluate_affine_cell_state,
+        evaluate_non_affine_cell_state,
+    )
+}
+
+/// Evaluate only the moment vector needed by derivative contractions.
+///
+/// This deliberately does not compute the cell probability value
+/// `∫ φ(z) Φ(η(z)) dz`. Derivative contractions consume
+/// `∫ z^k exp(-q(z)) dz` moments only, so keeping the value out of the return
+/// type prevents this cheaper evaluator from satisfying value-bearing calls.
+pub fn evaluate_cell_derivative_moments_uncached(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+) -> Result<CellDerivativeMomentState, String> {
+    evaluate_cell_state_dispatched(
+        cell,
+        max_degree,
+        evaluate_affine_cell_derivative_state,
+        evaluate_non_affine_cell_derivative_state,
+    )
+}
+
+/// Shared branch dispatch for the value-bearing and derivative-only cell
+/// evaluators. Both walk the same decision tree (semi-infinite tail → must
+/// be affine; finite cell → branch-by-coefficients with the sextic
+/// degenerate-lowering path), differing only in which pair of
+/// `(affine, non_affine)` evaluator helpers to delegate to.  The two helpers
+/// are passed as `fn` pointers so the dispatch monomorphizes per `S` and
+/// keeps the existing pre-condition errors / unreachable branch handling
+/// in lockstep across both evaluators.
+fn evaluate_cell_state_dispatched<S>(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+    affine: fn(DenestedCubicCell, usize) -> Result<S, String>,
+    non_affine: fn(DenestedCubicCell, ExactCellBranch, usize) -> Result<S, String>,
+) -> Result<S, String> {
+    validate_cell_inputs(cell)?;
+    let left_inf = !cell.left.is_finite();
+    let right_inf = !cell.right.is_finite();
+    if left_inf || right_inf {
+        // Semi-infinite tail cells must be affine: the deviation saturates
+        // to a constant outside support, so c2=c3=0.  Both the BVN CDF
+        // and the truncated-Gaussian moment vector handle infinite bounds.
+        if cell.c2 != 0.0 || cell.c3 != 0.0 {
+            return Err(CubicCellKernelError::invalid_cell_shape(format!(
+                "semi-infinite cell [{}, {}] must be affine (c2=c3=0), got c2={:.3e}, c3={:.3e}",
+                cell.left, cell.right, cell.c2, cell.c3
+            ))
+            .into());
+        }
+        return affine(cell, max_degree);
+    }
+    if cell.right <= cell.left {
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "finite cell must have left < right, got [{}, {}]",
+            cell.left, cell.right
+        ))
+        .into());
+    }
+    let branch = branch_cell(cell)?;
+    if branch == ExactCellBranch::Affine {
+        return affine(cell, max_degree);
+    }
+    non_affine(cell, branch, max_degree)
+}
+
+/// Evaluate a de-nested cubic cell through a fit-lifetime byte-limited LRU cache.
+///
+/// The fingerprint is an exact bit-cast of `(c0, c1, c2, c3, left, right)`, so
+/// eviction and reuse cannot alias nearby-but-different cells.  A cached entry
+/// computed to a higher degree may satisfy a lower-degree request by truncating
+/// the moment vector, preserving the public [`evaluate_cell_moments`] contract.
+pub fn evaluate_cell_moments_cached(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+    cache: &CellMomentLruCache,
+    stats: Option<&CellMomentCacheStats>,
+) -> Result<CellMomentState, String> {
+    // Affine cells bypass the LRU. Every rigid-path cell and every tail cell is
+    // semi-infinite and evaluates through the closed-form anchor, which is
+    // cheaper than a single LRU probe. A finite affine cell takes the quadrature
+    // ladder (`affine_cell_moments`), but it only arises under an active deviation
+    // runtime, whose callers skip this cache anyway. The
+    // LRU exists only to amortize the EXPENSIVE non-affine transport across
+    // recurring cells; at large n the row scalars `(a, b)` are unique per
+    // row, so affine cells never recur and routing them through the sharded
+    // mutex was pure cost (320k lock+insert+evict ops per gradient eval, ~0%
+    // hit — the dominant cost of the rigid n=320k fit, #979). Bypass the
+    // cache entirely for them.
+    if matches!(branch_cell(cell), Ok(ExactCellBranch::Affine)) {
+        if let Some(stats) = stats {
+            stats.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        return evaluate_cell_moments_uncached(cell, max_degree);
+    }
+    let key = CellFingerprint::new(cell);
+    let existing_derivative = match cache.get(&key) {
+        Some(cached) => {
+            if let Some(state) = cached.state_for_degree(max_degree) {
+                if let Some(stats) = stats {
+                    stats.hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(state);
+            }
+            // `cached.derivative_state` is `Option<Arc<_>>`; `.clone()` here
+            // is the cheap refcount bump the audit-39 fix targets, not a
+            // full moment-vector deep clone.
+            cached.derivative_state.clone()
+        }
+        None => None,
+    };
+    if let Some(stats) = stats {
+        stats.misses.fetch_add(1, Ordering::Relaxed);
+    }
+    let state = evaluate_cell_moments(cell, max_degree)?;
+    // Wrap the freshly-computed state in `Arc` once, share it with the cache
+    // through `Arc::clone`, and return the underlying value by unwrapping the
+    // unique-reference (caller-side) `Arc`. This replaces the prior
+    // `state.clone()` deep copy at the insert site.
+    let shared = Arc::new(state);
+    let mut entry = CachedCellMoments::new(Arc::clone(&shared));
+    if let Some(derivative) = existing_derivative {
+        entry = entry.with_derivative(derivative);
+    }
+    cache.insert(key, entry);
+    Ok(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))
+}
+
+/// Derivative-moment counterpart to [`evaluate_cell_moments_cached`]. Shares
+/// the value-moment LRU by storing both moment kinds in a single
+/// [`CachedCellMoments`] entry keyed on the cell fingerprint — derivative
+/// insertions preserve any pre-existing value state and vice versa, so the
+/// two callers never evict each other's work.
+pub fn evaluate_cell_derivative_moments_cached(
+    cell: DenestedCubicCell,
+    max_degree: usize,
+    cache: &CellMomentLruCache,
+    stats: Option<&CellMomentCacheStats>,
+) -> Result<CellDerivativeMomentState, String> {
+    // Affine cells bypass the LRU — see `evaluate_cell_moments_cached` for
+    // why the sharded-mutex memo is pure overhead on the closed-form affine
+    // path at large n (#979).
+    if matches!(branch_cell(cell), Ok(ExactCellBranch::Affine)) {
+        if let Some(stats) = stats {
+            stats.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        return evaluate_cell_derivative_moments_uncached(cell, max_degree);
+    }
+    let key = CellFingerprint::new(cell);
+    let existing_value = match cache.get(&key) {
+        Some(cached) => {
+            if let Some(state) = cached.derivative_state_for_degree(max_degree) {
+                if let Some(stats) = stats {
+                    stats.hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(state);
+            }
+            // `cached.state` is `Option<Arc<_>>`; `.clone()` here is the cheap
+            // refcount bump the audit-39 fix targets, not a full moment-vector
+            // deep clone.
+            cached.state.clone()
+        }
+        None => None,
+    };
+    if let Some(stats) = stats {
+        stats.misses.fetch_add(1, Ordering::Relaxed);
+    }
+    let state = evaluate_cell_derivative_moments_uncached(cell, max_degree)?;
+    // Wrap the freshly-computed state in `Arc` once, share it with the cache
+    // through `Arc::clone`, and return the underlying value by unwrapping the
+    // unique-reference (caller-side) `Arc`. This replaces the prior
+    // `state.clone()` deep copy at the insert site.
+    let shared = Arc::new(state);
+    let mut entry = CachedCellMoments::new_derivative(Arc::clone(&shared));
+    if let Some(value) = existing_value {
+        entry = entry.with_value(value);
+    }
+    cache.insert(key, entry);
+    Ok(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gam_math::probability::normal_pdf;
+
+    /// #3315: the terminal rung is the certified 384-point rule, not a
+    /// transcribed table. Its certificate bounds every node within a few ulps
+    /// of the true root and every weight within a few ulps relative of the
+    /// true weight (the transcribed table's weights were 3.05e-12 relative
+    /// off), and it integrates `z^{2k}` exactly through the rule's degree
+    /// `2·384 − 1` to that same rounding level.
+    #[test]
+    fn terminal_rule_is_the_certified_gauss_legendre_rule_3315() {
+        let rule = terminal_gl_rule();
+        assert_eq!(rule.nodes.len(), TERMINAL_GL_ORDER);
+        assert_eq!(rule.weights.len(), TERMINAL_GL_ORDER);
+        let certified = gauss_legendre_certified(TERMINAL_GL_ORDER);
+        assert_eq!(rule, &certified);
+        let ulp_budget = 8.0 * f64::EPSILON;
+        assert!(
+            rule.node_error <= ulp_budget,
+            "certified node error {:e}",
+            rule.node_error
+        );
+        assert!(
+            rule.weight_relative_error <= ulp_budget,
+            "certified weight relative error {:e}",
+            rule.weight_relative_error
+        );
+        // ∫_{-1}^{1} z^{2k} dz = 2/(2k+1), exact for 2k ≤ 2·384 − 1. The sum of
+        // positive terms carries relative rounding ≤ n·u, the weights their
+        // certificate, and each `z^{2k}` (|z| ≤ 1) moves by at most `2k` times
+        // the node error plus its own rounding, which the weights (summing to
+        // 2) carry to `2k(2k+1)` of that relative to `2/(2k+1)`.
+        let summation = TERMINAL_GL_ORDER as f64 * f64::EPSILON;
+        for k in [0usize, 1, 5, 50, 200] {
+            let power = (2 * k * (2 * k + 1)) as f64 * (rule.node_error + f64::EPSILON);
+            let quad: f64 = rule
+                .nodes
+                .iter()
+                .zip(&rule.weights)
+                .map(|(&z, &w)| w * z.powi(2 * k as i32))
+                .sum();
+            let exact = 2.0 / (2 * k + 1) as f64;
+            assert!(
+                ((quad - exact) / exact).abs() <= summation + rule.weight_relative_error + power,
+                "∫z^{} : {quad:e} vs {exact:e}",
+                2 * k
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) fn polynomial_value(coefficients: &[f64], z: f64) -> f64 {
+        coefficients
+            .iter()
+            .rev()
+            .fold(0.0, |acc, &coeff| acc * z + coeff)
+    }
+
+    fn assert_close_rel(label: &str, actual: f64, expected: f64, tol: f64) {
+        let denom = expected.abs().max(1.0);
+        let rel = (actual - expected).abs() / denom;
+        assert!(
+            rel <= tol,
+            "{label}: actual={actual:.17e} expected={expected:.17e} rel={rel:.3e} tol={tol:.3e}"
+        );
+    }
+
+    // The link-basis cell coefficient `transformed_link_cubic(span, a, b)` is, in
+    // each of its four output components, a polynomial of TOTAL degree exactly 3 in
+    // (a, b):
+    //   d0 = c0 + c1·s + c2·s² + c3·s³            (s = a − left; deg 3 in a)
+    //   d1 = b·(c1 + 2c2·s + 3c3·s²)              (a²·b → total deg 3)
+    //   d2 = b²·(c2 + 3c3·s)                       (a·b² → total deg 3)
+    //   d3 = c3·b³                                 (b³  → total deg 3)
+    // Therefore EVERY 4th-order total (a,b)-partial (∂⁴/∂aⁱ∂b^{4−i}) is identically
+    // zero, while the 3rd-order partials (∂³/∂aⁱ∂b^{3−i}) are the highest nonzero
+    // ones. This is the exact algebraic fact the bidirectional flex jet relies on:
+    // a "second mixed derivative of a third-a-partial" slot, etc., demands a 4th
+    // total (a,b)-partial and must be hard-zero — substituting a (nonzero) 3rd
+    // partial there is a bug. This test certifies BOTH facts by central FD so the
+    // hard-coded `0.0` fixes are provably correct and provably necessary.
+    #[test]
+    fn link_basis_cell_fourth_ab_partials_vanish_third_are_nonzero() {
+        let span = LocalSpanCubic {
+            left: -0.4,
+            right: 1.6,
+            c0: 0.37,
+            c1: -0.81,
+            c2: 0.53,
+            c3: -0.29,
+        };
+        let a0 = 0.23_f64;
+        let b0 = 0.61_f64;
+        let h = 1e-2_f64;
+
+        // Generic central-difference stencils per derivative order.
+        let stencil = |order: usize| -> &'static [(i64, f64)] {
+            match order {
+                0 => &[(0, 1.0)],
+                1 => &[(-1, -0.5), (1, 0.5)],
+                2 => &[(-1, 1.0), (0, -2.0), (1, 1.0)],
+                3 => &[(-2, -0.5), (-1, 1.0), (1, -1.0), (2, 0.5)],
+                4 => &[(-2, 1.0), (-1, -4.0), (0, 6.0), (1, -4.0), (2, 1.0)],
+                _ => &[(0, 1.0)],
+            }
+        };
+        // FD of component `k` of the cell coefficient: ∂^{na+nb}/∂a^{na}∂b^{nb}.
+        let fd = |k: usize, na: usize, nb: usize| -> f64 {
+            let mut acc = 0.0;
+            for &(ia, wa) in stencil(na) {
+                for &(ib, wb) in stencil(nb) {
+                    let a = a0 + (ia as f64) * h;
+                    let b = b0 + (ib as f64) * h;
+                    acc += wa * wb * link_basis_cell_coefficients(span, a, b)[k];
+                }
+            }
+            acc / h.powi((na + nb) as i32)
+        };
+
+        let (p3_aaa, p3_aab, p3_abb, p3_bbb) = link_basis_cell_third_partials(span);
+
+        // (1) The analytic 3rd partials match FD (within FD truncation) — and at
+        // least one is appreciably nonzero, so these are real signal that a wrong
+        // slot would inject.
+        let mut max_third = 0.0_f64;
+        for k in 0..4 {
+            for (label, (na, nb), analytic) in [
+                ("aaa", (3usize, 0usize), p3_aaa[k]),
+                ("aab", (2, 1), p3_aab[k]),
+                ("abb", (1, 2), p3_abb[k]),
+                ("bbb", (0, 3), p3_bbb[k]),
+            ] {
+                let got = fd(k, na, nb);
+                assert!(
+                    (got - analytic).abs() <= 1e-4 + 1e-3 * analytic.abs(),
+                    "3rd partial {label}[{k}] analytic {analytic:+.6e} vs FD {got:+.6e}"
+                );
+                max_third = max_third.max(analytic.abs());
+            }
+        }
+        assert!(
+            max_third > 1e-1,
+            "expected an appreciable nonzero 3rd (a,b)-partial; max |analytic| = {max_third:.3e}"
+        );
+
+        // (2) EVERY 4th-order total (a,b)-partial vanishes (degree-3 polynomial),
+        // certifying that the hard-coded `0.0` in the bidirectional d12 slots is the
+        // mathematically required value, not an approximation.
+        for k in 0..4 {
+            for (na, nb) in [(4usize, 0usize), (3, 1), (2, 2), (1, 3), (0, 4)] {
+                let got = fd(k, na, nb);
+                assert!(
+                    got.abs() <= 1e-2,
+                    "4th (a,b)-partial ∂^{na}_a∂^{nb}_b of cell coeff[{k}] must vanish, FD = {got:+.6e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_affine_cell_state_grid_matches_public_cell_moments_reference() {
+        let cells = [
+            DenestedCubicCell {
+                left: -1.25,
+                right: -0.2,
+                c0: -0.35,
+                c1: 0.85,
+                c2: 0.04,
+                c3: -0.015,
+            },
+            DenestedCubicCell {
+                left: -0.2,
+                right: 0.55,
+                c0: 0.12,
+                c1: -0.65,
+                c2: -0.025,
+                c3: 0.02,
+            },
+            DenestedCubicCell {
+                left: 0.55,
+                right: 1.6,
+                c0: 0.42,
+                c1: 0.35,
+                c2: 0.018,
+                c3: 0.012,
+            },
+        ];
+        for cell in cells {
+            let branch = branch_cell(cell).expect("branch");
+            assert_ne!(branch, ExactCellBranch::Affine);
+            for max_degree in [0usize, 2, 4, 9, 16] {
+                let direct = evaluate_non_affine_cell_state(cell, branch, max_degree)
+                    .expect("direct non-affine transport");
+                let public = evaluate_cell_moments(cell, max_degree).expect("public evaluator");
+                assert_eq!(direct.branch, public.branch);
+                assert_eq!(direct.moments.len(), public.moments.len());
+                let value_scale = direct.value.abs().max(public.value.abs()).max(1.0);
+                assert!(
+                    (direct.value - public.value).abs() <= 1e-10 * value_scale,
+                    "value mismatch for {cell:?} degree {max_degree}: direct={} public={}",
+                    direct.value,
+                    public.value
+                );
+                for (degree, (lhs, rhs)) in
+                    direct.moments.iter().zip(public.moments.iter()).enumerate()
+                {
+                    let scale = lhs.abs().max(rhs.abs()).max(1.0);
+                    assert!(
+                        (lhs - rhs).abs() <= 1e-10 * scale,
+                        "moment {degree} mismatch for {cell:?} degree {max_degree}: {lhs} vs {rhs}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn affine_tail_cell_memo_matches_uncached_grid_and_records_hits() {
+        // Use a dedicated local cache so the test's hit/miss/entry counters
+        // are not perturbed by concurrent tests that drive the shared
+        // global memo through `evaluate_cell_moments`. Asserting on the
+        // global counters made this test race-flaky when the suite ran in
+        // parallel.
+        let cache = TailCellMomentCache::default();
+        let c0s = [-2.0, -0.25, 0.0, 1.5];
+        let c1s = [-1.2, -0.05, 0.0, 0.8];
+        let endpoints = [-4.0, -1.0, 0.0, 2.5, 6.0];
+        let degrees = [0_usize, 4, 9, 16, 24];
+
+        for &c0 in &c0s {
+            for &c1 in &c1s {
+                for &endpoint in &endpoints {
+                    for &max_degree in &degrees {
+                        for &(left, right) in
+                            &[(f64::NEG_INFINITY, endpoint), (endpoint, f64::INFINITY)]
+                        {
+                            let cell = DenestedCubicCell {
+                                left,
+                                right,
+                                c0,
+                                c1,
+                                c2: 0.0,
+                                c3: 0.0,
+                            };
+                            let expected = evaluate_cell_moments_uncached(cell, max_degree)
+                                .expect("uncached affine tail moments");
+                            let actual = cache
+                                .evaluate(cell, max_degree)
+                                .expect("cached affine tail moments miss");
+                            let repeat = cache
+                                .evaluate(cell, max_degree)
+                                .expect("cached affine tail moments hit");
+                            assert_eq!(actual.branch, expected.branch);
+                            assert_eq!(repeat.branch, expected.branch);
+                            assert_close_rel(
+                                "tail value miss",
+                                actual.value,
+                                expected.value,
+                                1e-14,
+                            );
+                            assert_close_rel("tail value hit", repeat.value, expected.value, 1e-14);
+                            assert_eq!(actual.moments.len(), expected.moments.len());
+                            assert_eq!(repeat.moments.len(), expected.moments.len());
+                            for (idx, ((a, r), e)) in actual
+                                .moments
+                                .iter()
+                                .zip(repeat.moments.iter())
+                                .zip(expected.moments.iter())
+                                .enumerate()
+                            {
+                                assert_close_rel(
+                                    &format!("tail moment miss[{idx}]"),
+                                    *a,
+                                    *e,
+                                    1e-14,
+                                );
+                                assert_close_rel(&format!("tail moment hit[{idx}]"), *r, *e, 1e-14);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let stats = cache.stats();
+        assert_eq!(stats.misses, stats.entries);
+        assert!(
+            stats.hits >= stats.misses,
+            "expected repeat hits: {stats:?}"
+        );
+        assert!(
+            stats.hit_rate() >= 0.5,
+            "unexpected low hit rate: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn non_affine_cell_state_reference_grid_matches_public_moments() {
+        let c0s = [-0.4, 0.0, 0.35];
+        let c1s = [-0.8, 0.25, 1.1];
+        let c2s = [-0.12, 0.08];
+        let c3s = [-0.04, 0.03];
+        let intervals = [(-1.25, -0.2), (-0.5, 0.75), (0.1, 1.4)];
+        let degrees = [3usize, 6, 9, 12];
+
+        for &c0 in &c0s {
+            for &c1 in &c1s {
+                for &c2 in &c2s {
+                    for &c3 in &c3s {
+                        for &(left, right) in &intervals {
+                            let cell = DenestedCubicCell {
+                                left,
+                                right,
+                                c0,
+                                c1,
+                                c2,
+                                c3,
+                            };
+                            let branch = branch_cell(cell).expect("branch");
+                            assert_ne!(branch, ExactCellBranch::Affine);
+                            for &degree in &degrees {
+                                let direct = evaluate_non_affine_cell_state(cell, branch, degree)
+                                    .expect("direct non-affine state");
+                                let public = evaluate_cell_moments(cell, degree)
+                                    .expect("public non-affine state");
+                                assert_eq!(direct.branch, public.branch);
+                                let value_scale =
+                                    direct.value.abs().max(public.value.abs()).max(1.0);
+                                assert!(
+                                    (direct.value - public.value).abs() / value_scale <= 1.0e-15,
+                                    "value mismatch for {cell:?}, degree {degree}: direct={:.17e}, public={:.17e}",
+                                    direct.value,
+                                    public.value
+                                );
+                                assert_eq!(direct.moments.len(), public.moments.len());
+                                for (idx, (&a, &b)) in
+                                    direct.moments.iter().zip(public.moments.iter()).enumerate()
+                                {
+                                    let scale = a.abs().max(b.abs()).max(1.0);
+                                    assert!(
+                                        (a - b).abs() / scale <= 1.0e-15,
+                                        "moment {idx} mismatch for {cell:?}, degree {degree}: direct={a:.17e}, public={b:.17e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn simpson_integral<F>(left: f64, right: f64, steps: usize, f: F) -> f64
+    where
+        F: Fn(f64) -> f64,
+    {
+        let n = if steps.is_multiple_of(2) {
+            steps
+        } else {
+            steps + 1
+        };
+        let h = (right - left) / n as f64;
+        let mut acc = f(left) + f(right);
+        for k in 1..n {
+            let x = left + h * k as f64;
+            let w = if k % 2 == 0 { 2.0 } else { 4.0 };
+            acc += w * f(x);
+        }
+        acc * h / 3.0
+    }
+
+    #[test]
+    fn global_transform_preserves_local_span_polynomial() {
+        let span = LocalSpanCubic {
+            left: -1.2,
+            right: 0.8,
+            c0: 0.3,
+            c1: -0.25,
+            c2: 0.11,
+            c3: -0.04,
+        };
+        let (g0, g1, g2, g3) = global_cubic_from_local(span);
+        for &x in &[-1.2, -0.7, -0.1, 0.4, 0.8] {
+            let local = span.evaluate(x);
+            let global = g0 + g1 * x + g2 * x * x + g3 * x * x * x;
+            assert!((local - global).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn evaluate_affine_cell_state_matches_numeric_integrals() {
+        let cell = DenestedCubicCell {
+            left: -0.9,
+            right: 0.8,
+            c0: 0.15,
+            c1: -0.35,
+            c2: 0.0,
+            c3: 0.0,
+        };
+        let state = evaluate_affine_cell_state(cell, 6).expect("affine cell");
+        let value_numeric = simpson_integral(cell.left, cell.right, 4000, |z| {
+            super::normal_cdf(cell.eta(z)) * normal_pdf(z)
+        });
+        assert_eq!(state.branch, ExactCellBranch::Affine);
+        assert!((state.value - value_numeric).abs() < 1e-9);
+        for degree in 0..=6 {
+            let target = simpson_integral(cell.left, cell.right, 4000, |z| {
+                z.powi(degree as i32) * (-cell.q(z)).exp()
+            });
+            assert!((state.moments[degree] - target).abs() < 1e-9);
+        }
+    }
+
+    /// #932: an affine cell's moments must equal the integrals they define through
+    /// degree 34, the highest moment the order-five flex base-moment jet reads, on
+    /// a narrow cell inside the Gaussian bulk, a narrow off-centre cell and a wide
+    /// cell. The anchor's upward recurrence
+    /// `T_n = a^{n−1}e^{−a²/2} − b^{n−1}e^{−b²/2} + (n−1)·T_{n−2}` amplifies the
+    /// roundoff in `T_0` and `T_1` like `(n−1)!!`, while `T_n` on a finite interval
+    /// shrinks relative to it. On `narrow_bulk` it reached relative error 2.0e-2 at
+    /// degree 15 and 2.1e20 at degree 34 (pool job 580277), which is why finite
+    /// affine cells now take the quadrature ladder. The Simpson reference with
+    /// 20 000 panels carries a truncation error below 1e-11 relative on these
+    /// cells, far under the 1e-8 bar. Every cell is measured and printed before any
+    /// assertion.
+    #[test]
+    fn affine_anchor_moments_match_quadrature_through_degree_34_932() {
+        let cells = [
+            (
+                "narrow_bulk",
+                DenestedCubicCell {
+                    left: -0.3,
+                    right: 0.2,
+                    c0: 0.4,
+                    c1: -0.7,
+                    c2: 0.0,
+                    c3: 0.0,
+                },
+            ),
+            (
+                "narrow_offset",
+                DenestedCubicCell {
+                    left: 1.1,
+                    right: 1.6,
+                    c0: -0.2,
+                    c1: 0.5,
+                    c2: 0.0,
+                    c3: 0.0,
+                },
+            ),
+            (
+                "wide",
+                DenestedCubicCell {
+                    left: -2.5,
+                    right: 3.0,
+                    c0: 0.1,
+                    c1: 1.3,
+                    c2: 0.0,
+                    c3: 0.0,
+                },
+            ),
+        ];
+        let measured: Vec<(&str, Vec<f64>)> = cells
+            .into_iter()
+            .map(|(label, cell)| {
+                let state = evaluate_affine_cell_state(cell, 34).expect("affine cell");
+                let relative_errors: Vec<f64> = (0..=34)
+                    .map(|degree| {
+                        let target = simpson_integral(cell.left, cell.right, 20_000, |z| {
+                            z.powi(degree as i32) * (-cell.q(z)).exp()
+                        });
+                        (state.moments[degree] - target).abs() / target.abs()
+                    })
+                    .collect();
+                eprintln!(
+                    "AFFINE-ANCHOR-932 {label} relative_error_by_degree={}",
+                    relative_errors
+                        .iter()
+                        .map(|error| format!("{error:.1e}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                (label, relative_errors)
+            })
+            .collect();
+        for (label, relative_errors) in &measured {
+            for (degree, error) in relative_errors.iter().enumerate() {
+                assert!(
+                    *error <= 1e-8,
+                    "{label}: affine cell moment {degree} is off by {error:.3e} relative"
+                );
+            }
+        }
+    }
+
+    /// #932: `affine_cell_moments` keeps the anchor on semi-infinite and whole-line
+    /// cells. There `T_n` either grows at the `(n−1)!!` rate the upward recurrence
+    /// amplifies roundoff by, or is dominated by the boundary term
+    /// `a^{n−1}e^{−a²/2}`, so no precision should be lost.
+    /// `affine_anchor_moments_match_quadrature_through_degree_34_932` measures only
+    /// finite cells. This measures the cells the anchor still serves, through
+    /// degree 34: a right tail from inside the bulk, a far right tail at 8, a left
+    /// tail and the whole line. The Simpson reference integrates the cell clipped to
+    /// `[−40, 40]`: past `|z| = 40` the integrand is below `40^34·e^{−800}`, which
+    /// underflows to zero, so the clip drops nothing representable. On the far tail
+    /// the integrand decays on a scale near 1/9, and 80 000 panels put the Simpson
+    /// error near 1e-12 relative, under the 1e-8 bar. Every cell is measured and
+    /// printed before any assertion.
+    #[test]
+    fn affine_anchor_tail_moments_match_quadrature_through_degree_34_932() {
+        let cells = [
+            (
+                "right_tail_bulk",
+                DenestedCubicCell {
+                    left: -0.3,
+                    right: f64::INFINITY,
+                    c0: 0.4,
+                    c1: -0.7,
+                    c2: 0.0,
+                    c3: 0.0,
+                },
+            ),
+            (
+                "right_tail_far",
+                DenestedCubicCell {
+                    left: 8.0,
+                    right: f64::INFINITY,
+                    c0: -0.2,
+                    c1: 0.5,
+                    c2: 0.0,
+                    c3: 0.0,
+                },
+            ),
+            (
+                "left_tail_bulk",
+                DenestedCubicCell {
+                    left: f64::NEG_INFINITY,
+                    right: 0.2,
+                    c0: 0.1,
+                    c1: 1.3,
+                    c2: 0.0,
+                    c3: 0.0,
+                },
+            ),
+            (
+                "whole_line",
+                DenestedCubicCell {
+                    left: f64::NEG_INFINITY,
+                    right: f64::INFINITY,
+                    c0: 0.3,
+                    c1: -0.4,
+                    c2: 0.0,
+                    c3: 0.0,
+                },
+            ),
+        ];
+        let measured: Vec<(&str, Vec<f64>)> = cells
+            .into_iter()
+            .map(|(label, cell)| {
+                let state = evaluate_affine_cell_state(cell, 34).expect("affine tail cell");
+                let lower = cell.left.max(-40.0);
+                let upper = cell.right.min(40.0);
+                let relative_errors: Vec<f64> = (0..=34)
+                    .map(|degree| {
+                        let target = simpson_integral(lower, upper, 80_000, |z| {
+                            z.powi(degree as i32) * (-cell.q(z)).exp()
+                        });
+                        (state.moments[degree] - target).abs() / target.abs()
+                    })
+                    .collect();
+                eprintln!(
+                    "AFFINE-TAIL-932 {label} relative_error_by_degree={}",
+                    relative_errors
+                        .iter()
+                        .map(|error| format!("{error:.1e}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                (label, relative_errors)
+            })
+            .collect();
+        for (label, relative_errors) in &measured {
+            for (degree, error) in relative_errors.iter().enumerate() {
+                assert!(
+                    *error <= 1e-8,
+                    "{label}: affine tail moment {degree} is off by {error:.3e} relative"
+                );
+            }
+        }
+    }
+
+    /// #2293 regression at the exact failure boundary: the affine primitive
+    /// must propagate a BVN-domain error instead of substituting the plausible
+    /// probability `0.0`. This calls the private primitive directly so the
+    /// public cell validator below cannot intercept the malformed state first;
+    /// restoring `unwrap_or(0.0)` would make these cases return `Ok(0.0)` and
+    /// fail this test.
+    #[test]
+    fn affine_value_primitive_propagates_bvn_errors_2293() {
+        for (case, result) in [
+            (
+                "non-finite standardized threshold",
+                affine_value_from_moment_primitive(f64::NAN, -0.35, -0.9, 0.8),
+            ),
+            (
+                "non-finite integration bound",
+                affine_value_from_moment_primitive(0.15, -0.35, f64::NAN, 0.8),
+            ),
+        ] {
+            let error = result.expect_err(case);
+            assert!(!error.is_empty(), "{case} must retain its BVN diagnostic");
+        }
+    }
+
+    /// Public evaluators must reject malformed cells at their validation
+    /// boundary. This is intentionally separate from
+    /// `affine_value_primitive_propagates_bvn_errors_2293`, which bypasses that
+    /// boundary to pin the internal `Result` propagation itself.
+    #[test]
+    fn affine_cell_errors_are_never_substituted_with_probability_zero_2293() {
+        let base = DenestedCubicCell {
+            left: -0.9,
+            right: 0.8,
+            c0: 0.15,
+            c1: -0.35,
+            c2: 0.0,
+            c3: 0.0,
+        };
+        for (field, invalid) in [
+            ("c0", f64::NAN),
+            ("c0", f64::INFINITY),
+            ("c1", f64::NEG_INFINITY),
+            ("c2", f64::NAN),
+            ("c3", f64::INFINITY),
+        ] {
+            let cell = match field {
+                "c0" => DenestedCubicCell {
+                    c0: invalid,
+                    ..base
+                },
+                "c1" => DenestedCubicCell {
+                    c1: invalid,
+                    ..base
+                },
+                "c2" => DenestedCubicCell {
+                    c2: invalid,
+                    ..base
+                },
+                "c3" => DenestedCubicCell {
+                    c3: invalid,
+                    ..base
+                },
+                _ => unreachable!(),
+            };
+            assert!(evaluate_affine_cell_state(cell, 3).is_err());
+            assert!(evaluate_cell_moments_uncached(cell, 3).is_err());
+        }
+        for cell in [
+            DenestedCubicCell {
+                left: f64::NAN,
+                ..base
+            },
+            DenestedCubicCell {
+                right: f64::NAN,
+                ..base
+            },
+            DenestedCubicCell {
+                left: 1.0,
+                right: 0.0,
+                ..base
+            },
+        ] {
+            assert!(evaluate_affine_cell_state(cell, 3).is_err());
+            assert!(evaluate_cell_moments_uncached(cell, 3).is_err());
+        }
+    }
+
+    #[test]
+    fn semi_infinite_cells_require_structurally_affine_coefficients_2293() {
+        let tiny_curvature = 5.0e-11;
+        for cell in [
+            DenestedCubicCell {
+                left: f64::NEG_INFINITY,
+                right: 0.5,
+                c0: 0.2,
+                c1: -0.1,
+                c2: tiny_curvature,
+                c3: 0.0,
+            },
+            DenestedCubicCell {
+                left: -0.5,
+                right: f64::INFINITY,
+                c0: 0.2,
+                c1: -0.1,
+                c2: 0.0,
+                c3: -tiny_curvature,
+            },
+        ] {
+            assert!(branch_cell(cell).is_err());
+            assert!(evaluate_cell_moments_uncached(cell, 3).is_err());
+            assert!(tail_cell_cache_key(cell, 3).is_none());
+        }
+    }
+
+    #[test]
+    fn large_affine_anchor_cannot_hide_finite_cell_curvature_2321() {
+        let cell = DenestedCubicCell {
+            left: -1.0,
+            right: 1.0,
+            c0: 1.0e8,
+            c1: -2.0e7,
+            c2: -7.895_512e-3,
+            c3: -2.973_499e-3,
+        };
+
+        assert_eq!(branch_cell(cell).unwrap(), ExactCellBranch::Sextic);
+        assert_ne!(
+            evaluate_cell_moments_uncached(cell, 9).unwrap().branch,
+            ExactCellBranch::Affine
+        );
+    }
+
+    #[test]
+    fn affine_cell_value_matches_zero_moment_derivative() {
+        let cell = DenestedCubicCell {
+            left: -1.1,
+            right: 0.7,
+            c0: 0.23,
+            c1: -0.41,
+            c2: 0.0,
+            c3: 0.0,
+        };
+        let h = 1e-6;
+        let plus = evaluate_affine_cell_state(
+            DenestedCubicCell {
+                c0: cell.c0 + h,
+                ..cell
+            },
+            0,
+        )
+        .expect("affine plus");
+        let minus = evaluate_affine_cell_state(
+            DenestedCubicCell {
+                c0: cell.c0 - h,
+                ..cell
+            },
+            0,
+        )
+        .expect("affine minus");
+        let center = evaluate_affine_cell_state(cell, 0).expect("affine center");
+        let d_value = (plus.value - minus.value) / (2.0 * h);
+        let target = INV_TWO_PI * center.moments[0];
+        assert!((d_value - target).abs() < 1e-8);
+    }
+
+    #[test]
+    fn coefficient_partials_match_exact_span_derivatives() {
+        let score_span = LocalSpanCubic {
+            left: -0.75,
+            right: 0.25,
+            c0: 0.08,
+            c1: -0.03,
+            c2: 0.02,
+            c3: -0.01,
+        };
+        let link_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: -0.05,
+            c1: 0.04,
+            c2: -0.02,
+            c3: 0.015,
+        };
+        let a = 0.3;
+        let b = -0.7;
+        let (dc_da, dc_db) = denested_cell_coefficient_partials(score_span, link_span, a, b);
+        for &z in &[-0.75, -0.4, -0.1, 0.2] {
+            let u = a + b * z;
+            let eta_a = 1.0 + link_span.first_derivative(u);
+            let eta_b = z + score_span.evaluate(z) + z * link_span.first_derivative(u);
+            assert!((polynomial_value(&dc_da, z) - eta_a).abs() < 1e-12);
+            assert!((polynomial_value(&dc_db, z) - eta_b).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn second_coefficient_partials_match_exact_span_derivatives() {
+        let score_span = LocalSpanCubic {
+            left: -0.75,
+            right: 0.25,
+            c0: 0.08,
+            c1: -0.03,
+            c2: 0.02,
+            c3: -0.01,
+        };
+        let link_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: -0.05,
+            c1: 0.04,
+            c2: -0.02,
+            c3: 0.015,
+        };
+        let a = 0.3;
+        let b = -0.7;
+        let second_partials = denested_cell_second_partials(score_span, link_span, a, b);
+        let dc_daa = second_partials.0;
+        let dc_dab = second_partials.1;
+        let dc_dbb = second_partials.2;
+        for &z in &[-0.75, -0.4, -0.1, 0.2] {
+            let u = a + b * z;
+            let eta_aa = link_span.second_derivative(u);
+            let eta_ab = z * link_span.second_derivative(u);
+            let eta_bb = z * z * link_span.second_derivative(u);
+            assert!((polynomial_value(&dc_daa, z) - eta_aa).abs() < 1e-12);
+            assert!((polynomial_value(&dc_dab, z) - eta_ab).abs() < 1e-12);
+            assert!((polynomial_value(&dc_dbb, z) - eta_bb).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn higher_derivative_moment_helpers_reject_empty_first_coefficients() {
+        let cell = DenestedCubicCell {
+            left: -1.0,
+            right: 1.0,
+            c0: 0.0,
+            c1: 1.0,
+            c2: 0.0,
+            c3: 0.0,
+        };
+        let moments = [1.0; 16];
+
+        let third_err = cell_third_derivative_from_moments(
+            cell,
+            &[],
+            &[1.0],
+            &[1.0],
+            &[],
+            &[],
+            &[],
+            &[],
+            &moments,
+        )
+        .expect_err("empty first coefficients should be rejected");
+        assert!(third_err.contains("r first-derivative coefficients must be non-empty"));
+
+        let fourth_err = cell_fourth_derivative_from_moments(
+            cell,
+            &[1.0],
+            &[],
+            &[1.0],
+            &[1.0],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &moments,
+        )
+        .expect_err("empty first coefficients should be rejected");
+        assert!(fourth_err.contains("s first-derivative coefficients must be non-empty"));
+    }
+
+    #[test]
+    fn fourth_derivative_rejects_overlong_scratch_convolutions() {
+        let cell = DenestedCubicCell {
+            left: -1.0,
+            right: 1.0,
+            c0: 0.0,
+            c1: 1.0,
+            c2: 0.0,
+            c3: 0.0,
+        };
+        let long_first = [1.0; 10];
+        let zero = [0.0; 1];
+        let moments = [1.0; 64];
+
+        let err = cell_fourth_derivative_from_moments(
+            cell,
+            &long_first,
+            &long_first,
+            &long_first,
+            &long_first,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &moments,
+        )
+        .expect_err("oversized convolution should be rejected before writing scratch");
+        assert!(err.contains("fourth derivative polynomial convolution scratch too small"));
+    }
+
+    #[test]
+    fn score_and_link_basis_cell_coefficients_match_direct_construction() {
+        let score_basis_span = LocalSpanCubic {
+            left: -0.7,
+            right: 0.4,
+            c0: 0.2,
+            c1: -0.04,
+            c2: 0.03,
+            c3: -0.01,
+        };
+        let link_basis_span = LocalSpanCubic {
+            left: -0.5,
+            right: 1.1,
+            c0: -0.03,
+            c1: 0.05,
+            c2: -0.02,
+            c3: 0.01,
+        };
+        let a = 0.25;
+        let b = -0.8;
+        let score_coeffs = score_basis_cell_coefficients(score_basis_span, b);
+        let link_coeffs = link_basis_cell_coefficients(link_basis_span, a, b);
+        for &z in &[-0.7, -0.1, 0.2, 0.4] {
+            let score_poly = polynomial_value(&score_coeffs, z);
+            let link_poly = polynomial_value(&link_coeffs, z);
+            assert!((score_poly - b * score_basis_span.evaluate(z)).abs() < 1e-12);
+            assert!((link_poly - link_basis_span.evaluate(a + b * z)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn link_basis_partials_match_exact_span_derivatives() {
+        let link_basis_span = LocalSpanCubic {
+            left: -0.5,
+            right: 1.1,
+            c0: -0.03,
+            c1: 0.05,
+            c2: -0.02,
+            c3: 0.01,
+        };
+        let a = 0.25;
+        let b = -0.8;
+        let (dc_da, dc_db) = link_basis_cell_coefficient_partials(link_basis_span, a, b);
+        let (dc_daa, dc_dab, dc_dbb) = link_basis_cell_second_partials(link_basis_span, a, b);
+        for &z in &[-0.6, -0.2, 0.15, 0.5] {
+            let u = a + b * z;
+            let eta_a = link_basis_span.first_derivative(u);
+            let eta_b = z * link_basis_span.first_derivative(u);
+            let eta_aa = link_basis_span.second_derivative(u);
+            let eta_ab = z * link_basis_span.second_derivative(u);
+            let eta_bb = z * z * link_basis_span.second_derivative(u);
+            assert!((polynomial_value(&dc_da, z) - eta_a).abs() < 1e-12);
+            assert!((polynomial_value(&dc_db, z) - eta_b).abs() < 1e-12);
+            assert!((polynomial_value(&dc_daa, z) - eta_aa).abs() < 1e-12);
+            assert!((polynomial_value(&dc_dab, z) - eta_ab).abs() < 1e-12);
+            assert!((polynomial_value(&dc_dbb, z) - eta_bb).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn denested_third_partials_match_exact_span_derivatives() {
+        let link_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: -0.05,
+            c1: 0.04,
+            c2: -0.02,
+            c3: 0.015,
+        };
+        let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) = denested_cell_third_partials(link_span);
+        let link_third = 6.0 * link_span.c3;
+        for &z in &[-0.75, -0.4, -0.1, 0.2] {
+            let eta_aaa = link_third;
+            let eta_aab = z * link_third;
+            let eta_abb = z * z * link_third;
+            let eta_bbb = z * z * z * link_third;
+            assert!((polynomial_value(&dc_daaa, z) - eta_aaa).abs() < 1e-12);
+            assert!((polynomial_value(&dc_daab, z) - eta_aab).abs() < 1e-12);
+            assert!((polynomial_value(&dc_dabb, z) - eta_abb).abs() < 1e-12);
+            assert!((polynomial_value(&dc_dbbb, z) - eta_bbb).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn link_basis_third_partials_match_exact_span_derivatives() {
+        let link_basis_span = LocalSpanCubic {
+            left: -0.5,
+            right: 1.1,
+            c0: -0.03,
+            c1: 0.05,
+            c2: -0.02,
+            c3: 0.01,
+        };
+        let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) = link_basis_cell_third_partials(link_basis_span);
+        let link_third = 6.0 * link_basis_span.c3;
+        for &z in &[-0.6, -0.2, 0.15, 0.5] {
+            let eta_aaa = link_third;
+            let eta_aab = z * link_third;
+            let eta_abb = z * z * link_third;
+            let eta_bbb = z * z * z * link_third;
+            assert!((polynomial_value(&dc_daaa, z) - eta_aaa).abs() < 1e-12);
+            assert!((polynomial_value(&dc_daab, z) - eta_aab).abs() < 1e-12);
+            assert!((polynomial_value(&dc_dabb, z) - eta_abb).abs() < 1e-12);
+            assert!((polynomial_value(&dc_dbbb, z) - eta_bbb).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn branch_selection_uses_exact_polynomial_degree() {
+        let affine = DenestedCubicCell {
+            left: -1.0,
+            right: 1.0,
+            c0: 0.1,
+            c1: -0.4,
+            c2: 0.0,
+            c3: 0.0,
+        };
+        let quartic = DenestedCubicCell {
+            c2: 2e-4,
+            c3: 0.0,
+            ..affine
+        };
+        let sextic = DenestedCubicCell {
+            c2: 2e-4,
+            c3: -1e-13,
+            ..affine
+        };
+        assert_eq!(branch_cell(affine).unwrap(), ExactCellBranch::Affine);
+        assert_eq!(branch_cell(quartic).unwrap(), ExactCellBranch::Quartic);
+        assert_eq!(branch_cell(sextic).unwrap(), ExactCellBranch::Sextic);
+    }
+
+    #[test]
+    fn affine_anchor_moments_match_whole_line_closed_forms() {
+        let out = affine_anchor_moment_vector(0.0, 0.0, f64::NEG_INFINITY, f64::INFINITY, 4);
+        // `affine_anchor_moment_vector` returns the RAW substrate moments
+        // `T_n = ∫ z^n exp(-½z²) dz` (the cubic-cell `∫ z^n exp(-q) dz`
+        // convention that every production consumer and the GPU parity path
+        // share; the `1/√(2π)` is folded in downstream via `INV_TWO_PI`). At
+        // the affine identity the anchor is the *unnormalized* standard normal,
+        // so M0 = M2 = √(2π) and M1 = 0 — the normalized {1, 0, 1} moments
+        // scaled by the whole-line mass √(2π).
+        let sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt();
+        assert!((out[0] - sqrt_2pi).abs() < 1e-12);
+        assert!(out[1].abs() < 1e-12);
+        assert!((out[2] - sqrt_2pi).abs() < 1e-12);
+    }
+
+    #[test]
+    fn affine_anchor_moments_match_shifted_gaussian_whole_line() {
+        let alpha = 0.7;
+        let beta = -0.4;
+        let out = affine_anchor_moment_vector(alpha, beta, f64::NEG_INFINITY, f64::INFINITY, 4);
+        let s = (1.0 + beta * beta).sqrt();
+        let mu = -alpha * beta / (1.0 + beta * beta);
+        // RAW (unnormalized) whole-line moments of the affine anchor
+        // `exp(-½(alpha + beta·z)²)·exp(-½z²)`, an unnormalized Gaussian with
+        // mean `mu` and variance `1/s²`. Its raw moments carry the `√(2π)` mass
+        // factor: M0 = √(2π)·scale, M1 = √(2π)·scale·mu,
+        // M2 = √(2π)·scale·(mu² + 1/s²), where the anchor amplitude
+        // `scale = exp(-alpha² / 2s²) / s`.
+        let scale = (-alpha * alpha / (2.0 * s * s)).exp() / s;
+        let sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt();
+        assert!((out[0] - scale * sqrt_2pi).abs() < 1e-12);
+        assert!((out[1] - scale * sqrt_2pi * mu).abs() < 1e-12);
+        assert!((out[2] - scale * sqrt_2pi * (mu * mu + 1.0 / (s * s))).abs() < 1e-10);
+    }
+
+    #[test]
+    fn affine_anchor_handles_large_finite_slope_and_intercept() {
+        let scale = 1.0e200;
+        let mass = std::f64::consts::TAU.sqrt() * (-0.5_f64).exp() / scale;
+        for beta in [scale, -scale] {
+            let mu = -beta.signum();
+            for (left, right) in [(f64::NEG_INFINITY, f64::INFINITY), (mu - 1.0, mu + 1.0)] {
+                let moments = affine_anchor_moment_vector(scale, beta, left, right, 4);
+                for (degree, moment) in moments.iter().enumerate() {
+                    let expected = mass * mu.powi(degree as i32);
+                    assert!((moment / expected - 1.0).abs() < 4.0e-15,
+                        "degree {degree}: {moment} vs {expected}");
+                }
+            }
+            let value = affine_value_from_moment_primitive(scale, beta,
+                f64::NEG_INFINITY, f64::INFINITY).unwrap().value;
+            assert!((value - normal_cdf(1.0)).abs() < 2.0 * f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn affine_anchor_retains_high_moments_after_anchor_underflow() {
+        let alpha = 40.0 * std::f64::consts::SQRT_2;
+        let moments = affine_anchor_moment_vector(alpha, 1.0,
+            f64::NEG_INFINITY, f64::INFINITY, 64);
+        assert_eq!(moments[0], 0.0);
+
+        // Independent whole-line Gaussian recurrence in log space:
+        // |E Z^n| = |mu| |E Z^(n-1)| + (n-1) variance |E Z^(n-2)|.
+        // All summands have the same sign for a fixed n, so no binomial
+        // expansion or affine-anchor implementation is reused by the oracle.
+        let mean_magnitude = alpha / 2.0;
+        let log_mean = mean_magnitude.ln();
+        let log_variance = 0.5_f64.ln();
+        let mut log_moments = [0.0_f64; 65];
+        log_moments[1] = log_mean;
+        for degree in 2..=64 {
+            let a = log_mean + log_moments[degree - 1];
+            let b = ((degree - 1) as f64).ln() + log_variance + log_moments[degree - 2];
+            let largest = a.max(b);
+            log_moments[degree] = largest + ((a.min(b) - largest).exp()).ln_1p();
+        }
+        let log_mass = -alpha * alpha / 4.0 + 0.5 * std::f64::consts::PI.ln();
+        for degree in [24, 63, 64] {
+            let expected = (log_mass + log_moments[degree]).exp()
+                * if degree % 2 == 0 { 1.0 } else { -1.0 };
+            assert!(expected != 0.0 && moments[degree].is_finite());
+            assert!((moments[degree] / expected - 1.0).abs() < 3.0e-11,
+                "degree {degree}: {} vs {expected}", moments[degree]);
+        }
+    }
+
+    #[test]
+    fn moment_reduced_third_derivative_matches_numeric_integral() {
+        let cell = DenestedCubicCell {
+            left: -0.85,
+            right: 0.7,
+            c0: -0.12,
+            c1: 0.18,
+            c2: 0.09,
+            c3: -0.11,
+        };
+        let moments = evaluate_cell_moments(cell, 12).expect("cell moments");
+        let r = [0.35, -0.12, 0.08];
+        let s = [0.17, 0.09];
+        let t = [-0.21, 0.14, -0.04];
+        let rs = [0.11, -0.07, 0.05];
+        let rt = [-0.06, 0.03];
+        let st = [0.08, -0.02, 0.01];
+        let rst = [0.04, -0.05, 0.02];
+
+        let exact_third = cell_third_derivative_from_moments(
+            cell,
+            &r,
+            &s,
+            &t,
+            &rs,
+            &rt,
+            &st,
+            &rst,
+            &moments.moments,
+        )
+        .expect("third derivative");
+        let numeric_third = simpson_integral(cell.left, cell.right, 4000, |z| {
+            let eta = cell.eta(z);
+            let rz = polynomial_value(&r, z);
+            let sz = polynomial_value(&s, z);
+            let tz = polynomial_value(&t, z);
+            let rsz = polynomial_value(&rs, z);
+            let rtz = polynomial_value(&rt, z);
+            let stz = polynomial_value(&st, z);
+            let rstz = polynomial_value(&rst, z);
+            (rstz - eta * (rsz * tz + rtz * sz + stz * rz) + (eta * eta - 1.0) * rz * sz * tz)
+                * (-cell.q(z)).exp()
+                / (2.0 * std::f64::consts::PI)
+        });
+
+        assert!((exact_third - numeric_third).abs() < 1e-7);
+    }
+
+    #[test]
+    fn moment_reduced_fourth_derivative_matches_numeric_integral() {
+        let cell = DenestedCubicCell {
+            left: -0.8,
+            right: 0.65,
+            c0: 0.11,
+            c1: -0.22,
+            c2: 0.07,
+            c3: 0.13,
+        };
+        let moments = evaluate_cell_moments(cell, 16).expect("cell moments");
+        let r = [0.21, -0.13, 0.06];
+        let s = [-0.18, 0.04];
+        let t = [0.09, 0.07, -0.03];
+        let u = [-0.14, 0.05];
+        let rs = [0.08, -0.03, 0.02];
+        let rt = [-0.05, 0.01];
+        let ru = [0.04, -0.02, 0.01];
+        let st = [0.03, 0.02];
+        let su = [-0.02, 0.05, -0.01];
+        let tu = [0.07, -0.04];
+        let rst = [0.03, -0.01, 0.02];
+        let rsu = [-0.02, 0.04];
+        let rtu = [0.01, 0.02, -0.01];
+        let stu = [-0.03, 0.02];
+        let rstu = [0.02, -0.01, 0.01];
+
+        let exact_fourth = cell_fourth_derivative_from_moments(
+            cell,
+            &r,
+            &s,
+            &t,
+            &u,
+            &rs,
+            &rt,
+            &ru,
+            &st,
+            &su,
+            &tu,
+            &rst,
+            &rsu,
+            &rtu,
+            &stu,
+            &rstu,
+            &moments.moments,
+        )
+        .expect("fourth derivative");
+        let numeric_fourth = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let rz = polynomial_value(&r, z);
+            let sz = polynomial_value(&s, z);
+            let tz = polynomial_value(&t, z);
+            let uz = polynomial_value(&u, z);
+            let rsz = polynomial_value(&rs, z);
+            let rtz = polynomial_value(&rt, z);
+            let ruz = polynomial_value(&ru, z);
+            let stz = polynomial_value(&st, z);
+            let suz = polynomial_value(&su, z);
+            let tuz = polynomial_value(&tu, z);
+            let rstz = polynomial_value(&rst, z);
+            let rsuz = polynomial_value(&rsu, z);
+            let rtuz = polynomial_value(&rtu, z);
+            let stuz = polynomial_value(&stu, z);
+            let rstuz = polynomial_value(&rstu, z);
+            let linear =
+                rstz * uz + rsuz * tz + rtuz * sz + stuz * rz + rsz * tuz + rtz * suz + ruz * stz;
+            let quadratic = rsz * tz * uz
+                + rtz * sz * uz
+                + ruz * sz * tz
+                + stz * rz * uz
+                + suz * rz * tz
+                + tuz * rz * sz;
+            let quartic = rz * sz * tz * uz;
+            (rstuz - eta * linear
+                + (eta * eta - 1.0) * quadratic
+                + (-eta * eta * eta + 3.0 * eta) * quartic)
+                * (-cell.q(z)).exp()
+                / (2.0 * std::f64::consts::PI)
+        });
+
+        assert!((exact_fourth - numeric_fourth).abs() < 2e-7);
+    }
+
+    /// The cell kernels run a copy compiled with the `fma` feature when the CPU has it and
+    /// their portable bodies otherwise (#979). A CPU without `fma` runs only the portable
+    /// body, so the dispatch is correct only if both copies return the same bits on every
+    /// input. This compares each portable body, the public dispatcher and, where the CPU can
+    /// run it, the `fma` copy on non-affine cells at three operating points.
+    #[test]
+    fn fma_cell_kernel_copies_match_their_portable_bodies_bit_for_bit_979() {
+        let score_span = LocalSpanCubic {
+            left: -0.75,
+            right: 0.25,
+            c0: 0.08,
+            c1: -0.03,
+            c2: 0.02,
+            c3: -0.01,
+        };
+        let link_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: -0.05,
+            c1: 0.04,
+            c2: -0.02,
+            c3: 0.015,
+        };
+        let bits = |values: &[f64]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+        for (a, b) in [(0.3, -0.7), (-1.1, 0.45), (0.05, 1.6)] {
+            let coeffs = denested_cell_coefficients(score_span, link_span, a, b);
+            let cell = DenestedCubicCell {
+                left: score_span.left,
+                right: score_span.right,
+                c0: coeffs[0],
+                c1: coeffs[1],
+                c2: coeffs[2],
+                c3: coeffs[3],
+            };
+            let moments = evaluate_cell_moments(cell, 24).expect("cell moments").moments;
+            let (dc_da, dc_db) = denested_cell_coefficient_partials(score_span, link_span, a, b);
+            let (dc_daa, dc_dab, dc_dbb) =
+                denested_cell_second_partials(score_span, link_span, a, b);
+            let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) = denested_cell_third_partials(link_span);
+            let zero = [0.0; 4];
+
+            let second_portable =
+                cell_second_derivative_from_moments_body(cell, &dc_da, &dc_db, &dc_dab, &moments)
+                    .expect("portable second");
+            let second_dispatched =
+                cell_second_derivative_from_moments(cell, &dc_da, &dc_db, &dc_dab, &moments)
+                    .expect("dispatched second");
+            assert_eq!(second_dispatched.to_bits(), second_portable.to_bits(), "second at a={a}");
+
+            let third_portable = cell_third_derivative_from_moments_body(
+                cell, &dc_da, &dc_db, &dc_db, &dc_dab, &dc_dab, &dc_dbb, &dc_dabb, &moments,
+            )
+            .expect("portable third");
+            let third_dispatched = cell_third_derivative_from_moments(
+                cell, &dc_da, &dc_db, &dc_db, &dc_dab, &dc_dab, &dc_dbb, &dc_dabb, &moments,
+            )
+            .expect("dispatched third");
+            assert_eq!(third_dispatched.to_bits(), third_portable.to_bits(), "third at a={a}");
+
+            let fourth_portable = cell_fourth_derivative_from_moments_body(
+                cell, &dc_da, &dc_da, &dc_db, &dc_db, &dc_daa, &dc_dab, &dc_dab, &dc_dab,
+                &dc_dab, &dc_dbb, &dc_daaa, &dc_daab, &dc_dabb, &dc_dbbb, &zero, &moments,
+            )
+            .expect("portable fourth");
+            let fourth_dispatched = cell_fourth_derivative_from_moments(
+                cell, &dc_da, &dc_da, &dc_db, &dc_db, &dc_daa, &dc_dab, &dc_dab, &dc_dab,
+                &dc_dab, &dc_dbb, &dc_daaa, &dc_daab, &dc_dabb, &dc_dbbb, &zero, &moments,
+            )
+            .expect("dispatched fourth");
+            assert_eq!(fourth_dispatched.to_bits(), fourth_portable.to_bits(), "fourth at a={a}");
+            assert!(
+                second_portable.is_finite() && third_portable.is_finite() && fourth_portable.is_finite(),
+                "the operating point a={a}, b={b} gives finite contractions"
+            );
+
+            let (moments_portable, value_portable) =
+                evaluate_non_affine_cell_simd_body::<true>(cell, 24);
+            let (moments_dispatched, value_dispatched) =
+                evaluate_non_affine_cell_simd::<true>(cell, 24);
+            assert_eq!(
+                bits(&moments_dispatched[..]),
+                bits(&moments_portable[..]),
+                "rule moments at a={a}"
+            );
+            assert_eq!(value_dispatched.to_bits(), value_portable.to_bits(), "rule value at a={a}");
+
+            #[cfg(target_arch = "x86_64")]
+            if fma_available() {
+                // SAFETY: `fma_available` is the cached CPU probe for exactly the `fma`
+                // feature these copies enable.
+                let (second_fma, third_fma, fourth_fma, (moments_fma, value_fma)) = unsafe {
+                    (
+                        cell_second_derivative_from_moments_fma(
+                            cell, &dc_da, &dc_db, &dc_dab, &moments,
+                        ),
+                        cell_third_derivative_from_moments_fma(
+                            cell, &dc_da, &dc_db, &dc_db, &dc_dab, &dc_dab, &dc_dbb, &dc_dabb,
+                            &moments,
+                        ),
+                        cell_fourth_derivative_from_moments_fma(
+                            cell, &dc_da, &dc_da, &dc_db, &dc_db, &dc_daa, &dc_dab, &dc_dab,
+                            &dc_dab, &dc_dab, &dc_dbb, &dc_daaa, &dc_daab, &dc_dabb, &dc_dbbb,
+                            &zero, &moments,
+                        ),
+                        evaluate_non_affine_cell_simd_fma::<true>(cell, 24),
+                    )
+                };
+                assert_eq!(second_fma.expect("fma second").to_bits(), second_portable.to_bits());
+                assert_eq!(third_fma.expect("fma third").to_bits(), third_portable.to_bits());
+                assert_eq!(fourth_fma.expect("fma fourth").to_bits(), fourth_portable.to_bits());
+                assert_eq!(bits(&moments_fma[..]), bits(&moments_portable[..]), "fma rule moments");
+                assert_eq!(value_fma.to_bits(), value_portable.to_bits(), "fma rule value");
+            }
+        }
+    }
+
+    #[test]
+    fn denested_cell_parameter_derivatives_match_exact_integrands() {
+        let score_span = LocalSpanCubic {
+            left: -0.75,
+            right: 0.25,
+            c0: 0.08,
+            c1: -0.03,
+            c2: 0.02,
+            c3: -0.01,
+        };
+        let link_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: -0.05,
+            c1: 0.04,
+            c2: -0.02,
+            c3: 0.015,
+        };
+        let a = 0.3;
+        let b = -0.7;
+        let coeffs = denested_cell_coefficients(score_span, link_span, a, b);
+        let cell = DenestedCubicCell {
+            left: score_span.left,
+            right: score_span.right,
+            c0: coeffs[0],
+            c1: coeffs[1],
+            c2: coeffs[2],
+            c3: coeffs[3],
+        };
+        let state = evaluate_cell_moments(cell, 24).expect("cell moments");
+        let (dc_da, dc_db) = denested_cell_coefficient_partials(score_span, link_span, a, b);
+        let (dc_daa, dc_dab, dc_dbb) = denested_cell_second_partials(score_span, link_span, a, b);
+        let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) = denested_cell_third_partials(link_span);
+        let zero = [0.0; 4];
+        let link_third = 6.0 * link_span.c3;
+
+        let eta_a = |z: f64| 1.0 + link_span.first_derivative(a + b * z);
+        let eta_b = |z: f64| z + score_span.evaluate(z) + z * link_span.first_derivative(a + b * z);
+        let eta_aa = |z: f64| link_span.second_derivative(a + b * z);
+        let eta_ab = |z: f64| z * link_span.second_derivative(a + b * z);
+        let eta_bb = |z: f64| z * z * link_span.second_derivative(a + b * z);
+        let eta_aaa = |z: f64| link_third + 0.0 * z;
+        let eta_aab = |z: f64| z * link_third;
+        let eta_abb = |z: f64| z * z * link_third;
+        let eta_bbb = |z: f64| z * z * z * link_third;
+
+        let exact_a = cell_first_derivative_from_moments(&dc_da, &state.moments).expect("a");
+        let exact_b = cell_first_derivative_from_moments(&dc_db, &state.moments).expect("b");
+        let exact_aa =
+            cell_second_derivative_from_moments(cell, &dc_da, &dc_da, &dc_daa, &state.moments)
+                .expect("aa");
+        let exact_ab =
+            cell_second_derivative_from_moments(cell, &dc_da, &dc_db, &dc_dab, &state.moments)
+                .expect("ab");
+        let exact_bb =
+            cell_second_derivative_from_moments(cell, &dc_db, &dc_db, &dc_dbb, &state.moments)
+                .expect("bb");
+        let exact_aaa = cell_third_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &dc_da,
+            &dc_daa,
+            &dc_daa,
+            &dc_daa,
+            &dc_daaa,
+            &state.moments,
+        )
+        .expect("aaa");
+        let exact_aab = cell_third_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &dc_db,
+            &dc_daa,
+            &dc_dab,
+            &dc_dab,
+            &dc_daab,
+            &state.moments,
+        )
+        .expect("aab");
+        let exact_abb = cell_third_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_db,
+            &dc_db,
+            &dc_dab,
+            &dc_dab,
+            &dc_dbb,
+            &dc_dabb,
+            &state.moments,
+        )
+        .expect("abb");
+        let exact_bbb = cell_third_derivative_from_moments(
+            cell,
+            &dc_db,
+            &dc_db,
+            &dc_db,
+            &dc_dbb,
+            &dc_dbb,
+            &dc_dbb,
+            &dc_dbbb,
+            &state.moments,
+        )
+        .expect("bbb");
+        let exact_aaaa = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &dc_da,
+            &dc_da,
+            &dc_daa,
+            &dc_daa,
+            &dc_daa,
+            &dc_daa,
+            &dc_daa,
+            &dc_daa,
+            &dc_daaa,
+            &dc_daaa,
+            &dc_daaa,
+            &dc_daaa,
+            &zero,
+            &state.moments,
+        )
+        .expect("aaaa");
+        let exact_aaab = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &dc_da,
+            &dc_db,
+            &dc_daa,
+            &dc_daa,
+            &dc_dab,
+            &dc_daa,
+            &dc_dab,
+            &dc_dab,
+            &dc_daaa,
+            &dc_daab,
+            &dc_daab,
+            &dc_daab,
+            &zero,
+            &state.moments,
+        )
+        .expect("aaab");
+        let exact_aabb = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &dc_db,
+            &dc_db,
+            &dc_daa,
+            &dc_dab,
+            &dc_dab,
+            &dc_dab,
+            &dc_dab,
+            &dc_dbb,
+            &dc_daab,
+            &dc_daab,
+            &dc_dabb,
+            &dc_dabb,
+            &zero,
+            &state.moments,
+        )
+        .expect("aabb");
+        let exact_abbb = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_db,
+            &dc_db,
+            &dc_db,
+            &dc_dab,
+            &dc_dab,
+            &dc_dab,
+            &dc_dbb,
+            &dc_dbb,
+            &dc_dbb,
+            &dc_dabb,
+            &dc_dabb,
+            &dc_dabb,
+            &dc_dbbb,
+            &zero,
+            &state.moments,
+        )
+        .expect("abbb");
+        let exact_bbbb = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_db,
+            &dc_db,
+            &dc_db,
+            &dc_db,
+            &dc_dbb,
+            &dc_dbb,
+            &dc_dbb,
+            &dc_dbb,
+            &dc_dbb,
+            &dc_dbb,
+            &dc_dbbb,
+            &dc_dbbb,
+            &dc_dbbb,
+            &dc_dbbb,
+            &zero,
+            &state.moments,
+        )
+        .expect("bbbb");
+
+        let numeric_a = simpson_integral(cell.left, cell.right, 5000, |z| {
+            eta_a(z) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_b = simpson_integral(cell.left, cell.right, 5000, |z| {
+            eta_b(z) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_aa = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (eta_aa(z) - cell.eta(z) * eta_a(z) * eta_a(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_ab = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (eta_ab(z) - cell.eta(z) * eta_a(z) * eta_b(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_bb = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (eta_bb(z) - cell.eta(z) * eta_b(z) * eta_b(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_aaa = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (eta_aaa(z) - 3.0 * eta * eta_aa(z) * eta_a(z) + (eta * eta - 1.0) * eta_a(z).powi(3))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_aab = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let b_z = eta_b(z);
+            (eta_aab(z) - eta * (eta_aa(z) * b_z + 2.0 * eta_ab(z) * a_z)
+                + (eta * eta - 1.0) * a_z * a_z * b_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_abb = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let b_z = eta_b(z);
+            (eta_abb(z) - eta * (2.0 * eta_ab(z) * b_z + eta_bb(z) * a_z)
+                + (eta * eta - 1.0) * a_z * b_z * b_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bbb = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (eta_bbb(z) - 3.0 * eta * eta_bb(z) * eta_b(z) + (eta * eta - 1.0) * eta_b(z).powi(3))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_aaaa = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let eta_a_z = eta_a(z);
+            let eta_aa_z = eta_aa(z);
+            let eta_aaa_z = eta_aaa(z);
+            (-eta * (4.0 * eta_aaa_z * eta_a_z + 3.0 * eta_aa_z * eta_aa_z)
+                + (eta * eta - 1.0) * (6.0 * eta_aa_z * eta_a_z * eta_a_z)
+                + (-eta * eta * eta + 3.0 * eta) * eta_a_z.powi(4))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_aaab = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let b_z = eta_b(z);
+            let aa_z = eta_aa(z);
+            let ab_z = eta_ab(z);
+            let aaa_z = eta_aaa(z);
+            let aab_z = eta_aab(z);
+            (-eta * (aaa_z * b_z + 3.0 * aab_z * a_z + 3.0 * aa_z * ab_z)
+                + (eta * eta - 1.0) * (3.0 * aa_z * a_z * b_z + 3.0 * ab_z * a_z * a_z)
+                + (-eta * eta * eta + 3.0 * eta) * a_z.powi(3) * b_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_aabb = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let b_z = eta_b(z);
+            let aa_z = eta_aa(z);
+            let ab_z = eta_ab(z);
+            let bb_z = eta_bb(z);
+            let aab_z = eta_aab(z);
+            let abb_z = eta_abb(z);
+            (-eta * (2.0 * aab_z * b_z + 2.0 * abb_z * a_z + aa_z * bb_z + 2.0 * ab_z * ab_z)
+                + (eta * eta - 1.0)
+                    * (aa_z * b_z * b_z + 4.0 * ab_z * a_z * b_z + bb_z * a_z * a_z)
+                + (-eta * eta * eta + 3.0 * eta) * a_z * a_z * b_z * b_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_abbb = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let b_z = eta_b(z);
+            let ab_z = eta_ab(z);
+            let bb_z = eta_bb(z);
+            let abb_z = eta_abb(z);
+            let bbb_z = eta_bbb(z);
+            (-eta * (3.0 * abb_z * b_z + bbb_z * a_z + 3.0 * ab_z * bb_z)
+                + (eta * eta - 1.0) * (3.0 * ab_z * b_z * b_z + 3.0 * bb_z * a_z * b_z)
+                + (-eta * eta * eta + 3.0 * eta) * a_z * b_z.powi(3))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bbbb = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let eta_b_z = eta_b(z);
+            let eta_bb_z = eta_bb(z);
+            let eta_bbb_z = eta_bbb(z);
+            (-eta * (4.0 * eta_bbb_z * eta_b_z + 3.0 * eta_bb_z * eta_bb_z)
+                + (eta * eta - 1.0) * (6.0 * eta_bb_z * eta_b_z * eta_b_z)
+                + (-eta * eta * eta + 3.0 * eta) * eta_b_z.powi(4))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+
+        assert!((exact_a - numeric_a).abs() < 1e-8);
+        assert!((exact_b - numeric_b).abs() < 1e-8);
+        assert!((exact_aa - numeric_aa).abs() < 1e-8);
+        assert!((exact_ab - numeric_ab).abs() < 1e-8);
+        assert!((exact_bb - numeric_bb).abs() < 1e-8);
+        assert!((exact_aaa - numeric_aaa).abs() < 2e-7);
+        assert!((exact_aab - numeric_aab).abs() < 2e-7);
+        assert!((exact_abb - numeric_abb).abs() < 2e-7);
+        assert!((exact_bbb - numeric_bbb).abs() < 2e-7);
+        assert!((exact_aaaa - numeric_aaaa).abs() < 2e-6);
+        assert!((exact_aaab - numeric_aaab).abs() < 2e-6);
+        assert!((exact_aabb - numeric_aabb).abs() < 2e-6);
+        assert!((exact_abbb - numeric_abbb).abs() < 2e-6);
+        assert!((exact_bbbb - numeric_bbbb).abs() < 2e-6);
+    }
+
+    #[test]
+    fn link_basis_cell_derivatives_match_exact_integrands() {
+        let score_span = LocalSpanCubic {
+            left: -0.75,
+            right: 0.25,
+            c0: 0.08,
+            c1: -0.03,
+            c2: 0.02,
+            c3: -0.01,
+        };
+        let link_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: -0.05,
+            c1: 0.04,
+            c2: -0.02,
+            c3: 0.015,
+        };
+        let link_basis_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: 0.02,
+            c1: -0.01,
+            c2: 0.03,
+            c3: -0.02,
+        };
+        let a = 0.3;
+        let b = -0.7;
+        let coeffs = denested_cell_coefficients(score_span, link_span, a, b);
+        let cell = DenestedCubicCell {
+            left: score_span.left,
+            right: score_span.right,
+            c0: coeffs[0],
+            c1: coeffs[1],
+            c2: coeffs[2],
+            c3: coeffs[3],
+        };
+        let state = evaluate_cell_moments(cell, 24).expect("cell moments");
+        let (dc_da, dc_db) = denested_cell_coefficient_partials(score_span, link_span, a, b);
+        let second_partials = denested_cell_second_partials(score_span, link_span, a, b);
+        let dc_daa = second_partials.0;
+        let dc_dab = second_partials.1;
+        let dc_dbb = second_partials.2;
+        let denested_third = denested_cell_third_partials(link_span);
+        let dc_daaa = denested_third.0;
+        let dc_dbbb = denested_third.3;
+
+        let coeff_w = link_basis_cell_coefficients(link_basis_span, a, b);
+        let (coeff_aw, coeff_bw) = link_basis_cell_coefficient_partials(link_basis_span, a, b);
+        let (coeff_aaw, coeff_abw, coeff_bbw) =
+            link_basis_cell_second_partials(link_basis_span, a, b);
+        let link_basis_third = link_basis_cell_third_partials(link_basis_span);
+        let coeff_aaaw = link_basis_third.0;
+        let coeff_bbbw = link_basis_third.3;
+        let zero = [0.0; 4];
+        let basis_third = 6.0 * link_basis_span.c3;
+
+        let eta_a = |z: f64| 1.0 + link_span.first_derivative(a + b * z);
+        let eta_b = |z: f64| z + score_span.evaluate(z) + z * link_span.first_derivative(a + b * z);
+        let eta_aa = |z: f64| link_span.second_derivative(a + b * z);
+        let eta_ab = |z: f64| z * link_span.second_derivative(a + b * z);
+        let eta_bb = |z: f64| z * z * link_span.second_derivative(a + b * z);
+        let eta_w = |z: f64| link_basis_span.evaluate(a + b * z);
+        let eta_aw = |z: f64| link_basis_span.first_derivative(a + b * z);
+        let eta_bw = |z: f64| z * link_basis_span.first_derivative(a + b * z);
+        let eta_aaw = |z: f64| link_basis_span.second_derivative(a + b * z);
+        let eta_abw = |z: f64| z * link_basis_span.second_derivative(a + b * z);
+        let eta_bbw = |z: f64| z * z * link_basis_span.second_derivative(a + b * z);
+        let eta_aaaw = |z: f64| basis_third + 0.0 * z;
+        let eta_bbbw = |z: f64| z * z * z * basis_third;
+
+        let exact_w = cell_first_derivative_from_moments(&coeff_w, &state.moments).expect("w");
+        let exact_aw =
+            cell_second_derivative_from_moments(cell, &dc_da, &coeff_w, &coeff_aw, &state.moments)
+                .expect("aw");
+        let exact_bw =
+            cell_second_derivative_from_moments(cell, &dc_db, &coeff_w, &coeff_bw, &state.moments)
+                .expect("bw");
+        let exact_ww =
+            cell_second_derivative_from_moments(cell, &coeff_w, &coeff_w, &zero, &state.moments)
+                .expect("ww");
+        let exact_aaw = cell_third_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &coeff_w,
+            &dc_daa,
+            &coeff_aw,
+            &coeff_aw,
+            &coeff_aaw,
+            &state.moments,
+        )
+        .expect("aaw");
+        let exact_abw = cell_third_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_db,
+            &coeff_w,
+            &dc_dab,
+            &coeff_aw,
+            &coeff_bw,
+            &coeff_abw,
+            &state.moments,
+        )
+        .expect("abw");
+        let exact_bbw = cell_third_derivative_from_moments(
+            cell,
+            &dc_db,
+            &dc_db,
+            &coeff_w,
+            &dc_dbb,
+            &coeff_bw,
+            &coeff_bw,
+            &coeff_bbw,
+            &state.moments,
+        )
+        .expect("bbw");
+        let exact_www = cell_third_derivative_from_moments(
+            cell,
+            &coeff_w,
+            &coeff_w,
+            &coeff_w,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("www");
+        let exact_aaaw = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &dc_da,
+            &coeff_w,
+            &dc_daa,
+            &dc_daa,
+            &coeff_aw,
+            &dc_daa,
+            &coeff_aw,
+            &coeff_aw,
+            &dc_daaa,
+            &coeff_aaw,
+            &coeff_aaw,
+            &coeff_aaw,
+            &coeff_aaaw,
+            &state.moments,
+        )
+        .expect("aaaw");
+        let exact_aaww = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &coeff_w,
+            &coeff_w,
+            &dc_daa,
+            &coeff_aw,
+            &coeff_aw,
+            &coeff_aw,
+            &coeff_aw,
+            &zero,
+            &coeff_aaw,
+            &coeff_aaw,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("aaww");
+        let exact_abww = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_db,
+            &coeff_w,
+            &coeff_w,
+            &dc_dab,
+            &coeff_aw,
+            &coeff_aw,
+            &coeff_bw,
+            &coeff_bw,
+            &zero,
+            &coeff_abw,
+            &coeff_abw,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("abww");
+        let exact_bbww = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_db,
+            &dc_db,
+            &coeff_w,
+            &coeff_w,
+            &dc_dbb,
+            &coeff_bw,
+            &coeff_bw,
+            &coeff_bw,
+            &coeff_bw,
+            &zero,
+            &coeff_bbw,
+            &coeff_bbw,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("bbww");
+        let exact_bbbw = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_db,
+            &dc_db,
+            &dc_db,
+            &coeff_w,
+            &dc_dbb,
+            &dc_dbb,
+            &coeff_bw,
+            &dc_dbb,
+            &coeff_bw,
+            &coeff_bw,
+            &dc_dbbb,
+            &coeff_bbw,
+            &coeff_bbw,
+            &coeff_bbw,
+            &coeff_bbbw,
+            &state.moments,
+        )
+        .expect("bbbw");
+        let exact_wwww = cell_fourth_derivative_from_moments(
+            cell,
+            &coeff_w,
+            &coeff_w,
+            &coeff_w,
+            &coeff_w,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("wwww");
+
+        let numeric_w = simpson_integral(cell.left, cell.right, 5000, |z| {
+            eta_w(z) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_aw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (eta_aw(z) - cell.eta(z) * eta_a(z) * eta_w(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_bw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (eta_bw(z) - cell.eta(z) * eta_b(z) * eta_w(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_ww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (-cell.eta(z) * eta_w(z) * eta_w(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_aaw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let w_z = eta_w(z);
+            let a_z = eta_a(z);
+            (eta_aaw(z) - eta * (eta_aa(z) * w_z + 2.0 * eta_aw(z) * a_z)
+                + (eta * eta - 1.0) * a_z * a_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_abw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let w_z = eta_w(z);
+            let a_z = eta_a(z);
+            let b_z = eta_b(z);
+            (eta_abw(z) - eta * (eta_ab(z) * w_z + eta_aw(z) * b_z + eta_bw(z) * a_z)
+                + (eta * eta - 1.0) * a_z * b_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bbw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let w_z = eta_w(z);
+            let b_z = eta_b(z);
+            (eta_bbw(z) - eta * (eta_bb(z) * w_z + 2.0 * eta_bw(z) * b_z)
+                + (eta * eta - 1.0) * b_z * b_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_www = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let w_z = eta_w(z);
+            ((eta * eta - 1.0) * w_z * w_z * w_z) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_aaaw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let w_z = eta_w(z);
+            let aa_z = eta_aa(z);
+            let aw_z = eta_aw(z);
+            (eta_aaaw(z)
+                - eta * ((dc_daaa[0] + 0.0 * z) * w_z + 3.0 * eta_aaw(z) * a_z + 3.0 * aa_z * aw_z)
+                + (eta * eta - 1.0) * (3.0 * aa_z * a_z * w_z + 3.0 * aw_z * a_z * a_z)
+                + (-eta * eta * eta + 3.0 * eta) * a_z * a_z * a_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_aaww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let w_z = eta_w(z);
+            let aw_z = eta_aw(z);
+            (-(2.0 * eta * (eta_aaw(z) * w_z + aw_z * aw_z))
+                + (eta * eta - 1.0) * (eta_aa(z) * w_z * w_z + 4.0 * aw_z * a_z * w_z)
+                + (-eta * eta * eta + 3.0 * eta) * a_z * a_z * w_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_abww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let b_z = eta_b(z);
+            let w_z = eta_w(z);
+            let aw_z = eta_aw(z);
+            let bw_z = eta_bw(z);
+            (-(2.0 * eta * (eta_abw(z) * w_z + aw_z * bw_z))
+                + (eta * eta - 1.0)
+                    * (eta_ab(z) * w_z * w_z + 2.0 * aw_z * b_z * w_z + 2.0 * bw_z * a_z * w_z)
+                + (-eta * eta * eta + 3.0 * eta) * a_z * b_z * w_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bbww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let b_z = eta_b(z);
+            let w_z = eta_w(z);
+            let bw_z = eta_bw(z);
+            (-(2.0 * eta * (eta_bbw(z) * w_z + bw_z * bw_z))
+                + (eta * eta - 1.0) * (eta_bb(z) * w_z * w_z + 4.0 * bw_z * b_z * w_z)
+                + (-eta * eta * eta + 3.0 * eta) * b_z * b_z * w_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bbbw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let b_z = eta_b(z);
+            let w_z = eta_w(z);
+            let bb_z = eta_bb(z);
+            let bw_z = eta_bw(z);
+            (eta_bbbw(z)
+                - eta
+                    * ((dc_dbbb[3] * z * z * z) * w_z + 3.0 * eta_bbw(z) * b_z + 3.0 * bb_z * bw_z)
+                + (eta * eta - 1.0) * (3.0 * bb_z * b_z * w_z + 3.0 * bw_z * b_z * b_z)
+                + (-eta * eta * eta + 3.0 * eta) * b_z * b_z * b_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_wwww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let w_z = eta_w(z);
+            ((-eta * eta * eta + 3.0 * eta) * w_z * w_z * w_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+
+        assert!((exact_w - numeric_w).abs() < 1e-8);
+        assert!((exact_aw - numeric_aw).abs() < 1e-7);
+        assert!((exact_bw - numeric_bw).abs() < 1e-7);
+        assert!((exact_ww - numeric_ww).abs() < 1e-7);
+        assert!((exact_aaw - numeric_aaw).abs() < 2e-6);
+        assert!((exact_abw - numeric_abw).abs() < 2e-6);
+        assert!((exact_bbw - numeric_bbw).abs() < 2e-6);
+        assert!((exact_www - numeric_www).abs() < 2e-6);
+        assert!((exact_aaaw - numeric_aaaw).abs() < 3e-6);
+        assert!((exact_aaww - numeric_aaww).abs() < 3e-6);
+        assert!((exact_abww - numeric_abww).abs() < 3e-6);
+        assert!((exact_bbww - numeric_bbww).abs() < 3e-6);
+        assert!((exact_bbbw - numeric_bbbw).abs() < 3e-6);
+        assert!((exact_wwww - numeric_wwww).abs() < 3e-6);
+    }
+
+    #[test]
+    fn score_basis_cell_derivatives_match_exact_integrands() {
+        let score_span = LocalSpanCubic {
+            left: -0.75,
+            right: 0.25,
+            c0: 0.08,
+            c1: -0.03,
+            c2: 0.02,
+            c3: -0.01,
+        };
+        let score_basis_span = LocalSpanCubic {
+            left: -0.75,
+            right: 0.25,
+            c0: -0.04,
+            c1: 0.06,
+            c2: -0.01,
+            c3: 0.02,
+        };
+        let link_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: -0.05,
+            c1: 0.04,
+            c2: -0.02,
+            c3: 0.015,
+        };
+        let a = 0.3;
+        let b = -0.7;
+        let coeffs = denested_cell_coefficients(score_span, link_span, a, b);
+        let cell = DenestedCubicCell {
+            left: score_span.left,
+            right: score_span.right,
+            c0: coeffs[0],
+            c1: coeffs[1],
+            c2: coeffs[2],
+            c3: coeffs[3],
+        };
+        let state = evaluate_cell_moments(cell, 24).expect("cell moments");
+        let (dc_da, dc_db) = denested_cell_coefficient_partials(score_span, link_span, a, b);
+        let second_partials = denested_cell_second_partials(score_span, link_span, a, b);
+        let dc_daa = second_partials.0;
+        let dc_dab = second_partials.1;
+        let dc_dbb = second_partials.2;
+        let denested_third = denested_cell_third_partials(link_span);
+        let dc_dbbb = denested_third.3;
+
+        let coeff_h = score_basis_cell_coefficients(score_basis_span, b);
+        let coeff_bh = score_basis_cell_coefficients(score_basis_span, 1.0);
+        let zero = [0.0; 4];
+
+        let eta_a = |z: f64| 1.0 + link_span.first_derivative(a + b * z);
+        let eta_b = |z: f64| z + score_span.evaluate(z) + z * link_span.first_derivative(a + b * z);
+        let eta_ab = |z: f64| z * link_span.second_derivative(a + b * z);
+        let eta_bb = |z: f64| z * z * link_span.second_derivative(a + b * z);
+        let eta_h = |z: f64| b * score_basis_span.evaluate(z);
+        let eta_bh = |z: f64| score_basis_span.evaluate(z);
+
+        let exact_h = cell_first_derivative_from_moments(&coeff_h, &state.moments).expect("h");
+        let exact_ah =
+            cell_second_derivative_from_moments(cell, &dc_da, &coeff_h, &zero, &state.moments)
+                .expect("ah");
+        let exact_bh =
+            cell_second_derivative_from_moments(cell, &dc_db, &coeff_h, &coeff_bh, &state.moments)
+                .expect("bh");
+        let exact_hh =
+            cell_second_derivative_from_moments(cell, &coeff_h, &coeff_h, &zero, &state.moments)
+                .expect("hh");
+        let exact_abh = cell_third_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_db,
+            &coeff_h,
+            &dc_dab,
+            &zero,
+            &coeff_bh,
+            &zero,
+            &state.moments,
+        )
+        .expect("abh");
+        let exact_bbh = cell_third_derivative_from_moments(
+            cell,
+            &dc_db,
+            &dc_db,
+            &coeff_h,
+            &dc_dbb,
+            &coeff_bh,
+            &coeff_bh,
+            &zero,
+            &state.moments,
+        )
+        .expect("bbh");
+        let exact_bhh = cell_third_derivative_from_moments(
+            cell,
+            &dc_db,
+            &coeff_h,
+            &coeff_h,
+            &coeff_bh,
+            &coeff_bh,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("bhh");
+        let exact_hhh = cell_third_derivative_from_moments(
+            cell,
+            &coeff_h,
+            &coeff_h,
+            &coeff_h,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("hhh");
+        let exact_bbbh = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_db,
+            &dc_db,
+            &dc_db,
+            &coeff_h,
+            &dc_dbb,
+            &dc_dbb,
+            &coeff_bh,
+            &dc_dbb,
+            &coeff_bh,
+            &coeff_bh,
+            &dc_dbbb,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("bbbh");
+        let exact_aahh = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &coeff_h,
+            &coeff_h,
+            &dc_daa,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("aahh");
+        let exact_abhh = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_db,
+            &coeff_h,
+            &coeff_h,
+            &dc_dab,
+            &zero,
+            &zero,
+            &coeff_bh,
+            &coeff_bh,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("abhh");
+        let exact_bbhh = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_db,
+            &dc_db,
+            &coeff_h,
+            &coeff_h,
+            &dc_dbb,
+            &coeff_bh,
+            &coeff_bh,
+            &coeff_bh,
+            &coeff_bh,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("bbhh");
+        let exact_bhhh = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_db,
+            &coeff_h,
+            &coeff_h,
+            &coeff_h,
+            &coeff_bh,
+            &coeff_bh,
+            &coeff_bh,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("bhhh");
+        let exact_hhhh = cell_fourth_derivative_from_moments(
+            cell,
+            &coeff_h,
+            &coeff_h,
+            &coeff_h,
+            &coeff_h,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("hhhh");
+
+        let numeric_h = simpson_integral(cell.left, cell.right, 5000, |z| {
+            eta_h(z) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_ah = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (-cell.eta(z) * eta_a(z) * eta_h(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_bh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (eta_bh(z) - cell.eta(z) * eta_b(z) * eta_h(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_hh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (-cell.eta(z) * eta_h(z) * eta_h(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_abh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (-(eta * (eta_ab(z) * eta_h(z) + eta_bh(z) * eta_a(z)))
+                + (eta * eta - 1.0) * eta_a(z) * eta_b(z) * eta_h(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bbh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (-(eta * (eta_bb(z) * eta_h(z) + 2.0 * eta_bh(z) * eta_b(z)))
+                + (eta * eta - 1.0) * eta_b(z) * eta_b(z) * eta_h(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bhh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (-(2.0 * eta * eta_bh(z) * eta_h(z))
+                + (eta * eta - 1.0) * eta_b(z) * eta_h(z) * eta_h(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_hhh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            ((eta * eta - 1.0) * eta_h(z) * eta_h(z) * eta_h(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_bbbh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let b_z = eta_b(z);
+            let h_z = eta_h(z);
+            let bb_z = eta_bb(z);
+            let bh_z = eta_bh(z);
+            (-(eta * ((dc_dbbb[3] * z * z * z) * h_z + 3.0 * bb_z * bh_z))
+                + (eta * eta - 1.0) * (3.0 * bb_z * b_z * h_z + 3.0 * bh_z * b_z * b_z)
+                + (-eta * eta * eta + 3.0 * eta) * b_z * b_z * b_z * h_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_aahh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let h_z = eta_h(z);
+            ((eta * eta - 1.0) * polynomial_value(&dc_daa, z) * h_z * h_z
+                + (-eta * eta * eta + 3.0 * eta) * a_z * a_z * h_z * h_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_abhh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let a_z = eta_a(z);
+            let b_z = eta_b(z);
+            let h_z = eta_h(z);
+            ((eta * eta - 1.0) * (eta_ab(z) * h_z * h_z + 2.0 * eta_bh(z) * a_z * h_z)
+                + (-eta * eta * eta + 3.0 * eta) * a_z * b_z * h_z * h_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bbhh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let b_z = eta_b(z);
+            let h_z = eta_h(z);
+            let bh_z = eta_bh(z);
+            (-(2.0 * eta * bh_z * bh_z)
+                + (eta * eta - 1.0) * (eta_bb(z) * h_z * h_z + 4.0 * bh_z * b_z * h_z)
+                + (-eta * eta * eta + 3.0 * eta) * b_z * b_z * h_z * h_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bhhh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let h_z = eta_h(z);
+            (-(eta * (3.0 * eta_bh(z) * h_z * h_z))
+                + (eta * eta - 1.0) * (3.0 * eta_bh(z) * h_z * h_z)
+                + (-eta * eta * eta + 3.0 * eta) * eta_b(z) * h_z * h_z * h_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_hhhh = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let h_z = eta_h(z);
+            ((-eta * eta * eta + 3.0 * eta) * h_z * h_z * h_z * h_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+
+        assert!((exact_h - numeric_h).abs() < 1e-8);
+        assert!((exact_ah - numeric_ah).abs() < 1e-7);
+        assert!((exact_bh - numeric_bh).abs() < 1e-7);
+        assert!((exact_hh - numeric_hh).abs() < 1e-7);
+        assert!((exact_abh - numeric_abh).abs() < 2e-6);
+        assert!((exact_bbh - numeric_bbh).abs() < 2e-6);
+        assert!((exact_bhh - numeric_bhh).abs() < 2e-6);
+        assert!((exact_hhh - numeric_hhh).abs() < 2e-6);
+        assert!((exact_bbbh - numeric_bbbh).abs() < 3e-6);
+        assert!((exact_aahh - numeric_aahh).abs() < 3e-6);
+        assert!((exact_abhh - numeric_abhh).abs() < 3e-6);
+        assert!((exact_bbhh - numeric_bbhh).abs() < 3e-6);
+        assert!((exact_bhhh - numeric_bhhh).abs() < 3e-6);
+        assert!((exact_hhhh - numeric_hhhh).abs() < 3e-6);
+    }
+
+    #[test]
+    fn cross_basis_cell_derivatives_match_exact_integrands() {
+        let score_span = LocalSpanCubic {
+            left: -0.75,
+            right: 0.25,
+            c0: 0.08,
+            c1: -0.03,
+            c2: 0.02,
+            c3: -0.01,
+        };
+        let score_basis_span = LocalSpanCubic {
+            left: -0.75,
+            right: 0.25,
+            c0: -0.04,
+            c1: 0.06,
+            c2: -0.01,
+            c3: 0.02,
+        };
+        let link_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: -0.05,
+            c1: 0.04,
+            c2: -0.02,
+            c3: 0.015,
+        };
+        let link_basis_span = LocalSpanCubic {
+            left: -0.6,
+            right: 0.9,
+            c0: 0.02,
+            c1: -0.01,
+            c2: 0.03,
+            c3: -0.02,
+        };
+        let a = 0.3;
+        let b = -0.7;
+        let coeffs = denested_cell_coefficients(score_span, link_span, a, b);
+        let cell = DenestedCubicCell {
+            left: score_span.left,
+            right: score_span.right,
+            c0: coeffs[0],
+            c1: coeffs[1],
+            c2: coeffs[2],
+            c3: coeffs[3],
+        };
+        let state = evaluate_cell_moments(cell, 24).expect("cell moments");
+        let (dc_da, dc_db) = denested_cell_coefficient_partials(score_span, link_span, a, b);
+        let (dc_daa, dc_dab, _) = denested_cell_second_partials(score_span, link_span, a, b);
+
+        let coeff_h = score_basis_cell_coefficients(score_basis_span, b);
+        let coeff_bh = score_basis_cell_coefficients(score_basis_span, 1.0);
+        let coeff_w = link_basis_cell_coefficients(link_basis_span, a, b);
+        let (coeff_aw, coeff_bw) = link_basis_cell_coefficient_partials(link_basis_span, a, b);
+        let (coeff_aaw, coeff_abw, _) = link_basis_cell_second_partials(link_basis_span, a, b);
+        let zero = [0.0; 4];
+
+        let eta_a = |z: f64| 1.0 + link_span.first_derivative(a + b * z);
+        let eta_b = |z: f64| z + score_span.evaluate(z) + z * link_span.first_derivative(a + b * z);
+        let eta_h = |z: f64| b * score_basis_span.evaluate(z);
+        let eta_bh = |z: f64| score_basis_span.evaluate(z);
+        let eta_w = |z: f64| link_basis_span.evaluate(a + b * z);
+        let eta_ab = |z: f64| z * link_span.second_derivative(a + b * z);
+        let eta_aw = |z: f64| link_basis_span.first_derivative(a + b * z);
+        let eta_bw = |z: f64| z * link_basis_span.first_derivative(a + b * z);
+
+        let exact_hw =
+            cell_second_derivative_from_moments(cell, &coeff_h, &coeff_w, &zero, &state.moments)
+                .expect("hw");
+        let exact_ahw = cell_third_derivative_from_moments(
+            cell,
+            &dc_da,
+            &coeff_h,
+            &coeff_w,
+            &zero,
+            &coeff_aw,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("ahw");
+        let exact_bhw = cell_third_derivative_from_moments(
+            cell,
+            &dc_db,
+            &coeff_h,
+            &coeff_w,
+            &coeff_bh,
+            &coeff_bw,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("bhw");
+        let exact_hhw = cell_third_derivative_from_moments(
+            cell,
+            &coeff_h,
+            &coeff_h,
+            &coeff_w,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("hhw");
+        let exact_hww = cell_third_derivative_from_moments(
+            cell,
+            &coeff_h,
+            &coeff_w,
+            &coeff_w,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("hww");
+        let exact_aahw = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_da,
+            &coeff_h,
+            &coeff_w,
+            &dc_daa,
+            &zero,
+            &coeff_aw,
+            &zero,
+            &coeff_aw,
+            &zero,
+            &zero,
+            &coeff_aaw,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("aahw");
+        let exact_hhww = cell_fourth_derivative_from_moments(
+            cell,
+            &coeff_h,
+            &coeff_h,
+            &coeff_w,
+            &coeff_w,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("hhww");
+        let exact_hhhw = cell_fourth_derivative_from_moments(
+            cell,
+            &coeff_h,
+            &coeff_h,
+            &coeff_h,
+            &coeff_w,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("hhhw");
+        let exact_abhw = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &dc_db,
+            &coeff_h,
+            &coeff_w,
+            &dc_dab,
+            &zero,
+            &coeff_aw,
+            &coeff_bh,
+            &coeff_bw,
+            &zero,
+            &zero,
+            &coeff_abw,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("abhw");
+        let exact_ahww = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_da,
+            &coeff_h,
+            &coeff_w,
+            &coeff_w,
+            &zero,
+            &coeff_aw,
+            &coeff_aw,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("ahww");
+        let exact_bhww = cell_fourth_derivative_from_moments(
+            cell,
+            &dc_db,
+            &coeff_h,
+            &coeff_w,
+            &coeff_w,
+            &coeff_bh,
+            &coeff_bw,
+            &coeff_bw,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("bhww");
+        let exact_hwww = cell_fourth_derivative_from_moments(
+            cell,
+            &coeff_h,
+            &coeff_w,
+            &coeff_w,
+            &coeff_w,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &zero,
+            &state.moments,
+        )
+        .expect("hwww");
+
+        let numeric_hw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            (-cell.eta(z) * eta_h(z) * eta_w(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_ahw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (-(eta * eta_aw(z) * eta_h(z)) + (eta * eta - 1.0) * eta_a(z) * eta_h(z) * eta_w(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bhw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (-(eta * (eta_bh(z) * eta_w(z) + eta_bw(z) * eta_h(z)))
+                + (eta * eta - 1.0) * eta_b(z) * eta_h(z) * eta_w(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_hhw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            ((eta * eta - 1.0) * eta_h(z) * eta_h(z) * eta_w(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_hww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            ((eta * eta - 1.0) * eta_h(z) * eta_w(z) * eta_w(z)) * (-cell.q(z)).exp() * INV_TWO_PI
+        });
+        let numeric_aahw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (-(eta * polynomial_value(&coeff_aaw, z) * eta_h(z))
+                + (eta * eta - 1.0)
+                    * (polynomial_value(&dc_daa, z) * eta_h(z) * eta_w(z)
+                        + 2.0 * eta_aw(z) * eta_a(z) * eta_h(z))
+                + (-eta * eta * eta + 3.0 * eta) * eta_a(z) * eta_a(z) * eta_h(z) * eta_w(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_hhww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            ((-eta * eta * eta + 3.0 * eta) * eta_h(z) * eta_h(z) * eta_w(z) * eta_w(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_hhhw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            ((-eta * eta * eta + 3.0 * eta) * eta_h(z) * eta_h(z) * eta_h(z) * eta_w(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_abhw = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (-(eta * polynomial_value(&coeff_abw, z) * eta_h(z) + eta * eta_aw(z) * eta_bh(z))
+                + (eta * eta - 1.0)
+                    * (eta_ab(z) * eta_h(z) * eta_w(z)
+                        + eta_aw(z) * eta_b(z) * eta_h(z)
+                        + eta_bh(z) * eta_a(z) * eta_w(z)
+                        + eta_bw(z) * eta_a(z) * eta_h(z))
+                + (-eta * eta * eta + 3.0 * eta) * eta_a(z) * eta_b(z) * eta_h(z) * eta_w(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_ahww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            (2.0 * (eta * eta - 1.0) * eta_aw(z) * eta_h(z) * eta_w(z)
+                + (-eta * eta * eta + 3.0 * eta) * eta_a(z) * eta_h(z) * eta_w(z) * eta_w(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_bhww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            let h_z = eta_h(z);
+            let w_z = eta_w(z);
+            ((eta * eta - 1.0) * (eta_bh(z) * w_z * w_z + 2.0 * eta_bw(z) * h_z * w_z)
+                + (-eta * eta * eta + 3.0 * eta) * eta_b(z) * h_z * w_z * w_z)
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+        let numeric_hwww = simpson_integral(cell.left, cell.right, 5000, |z| {
+            let eta = cell.eta(z);
+            ((-eta * eta * eta + 3.0 * eta) * eta_h(z) * eta_w(z) * eta_w(z) * eta_w(z))
+                * (-cell.q(z)).exp()
+                * INV_TWO_PI
+        });
+
+        assert!((exact_hw - numeric_hw).abs() < 1e-7);
+        assert!((exact_ahw - numeric_ahw).abs() < 2e-6);
+        assert!((exact_bhw - numeric_bhw).abs() < 2e-6);
+        assert!((exact_hhw - numeric_hhw).abs() < 2e-6);
+        assert!((exact_hww - numeric_hww).abs() < 2e-6);
+        assert!((exact_aahw - numeric_aahw).abs() < 3e-6);
+        assert!((exact_hhww - numeric_hhww).abs() < 3e-6);
+        assert!((exact_hhhw - numeric_hhhw).abs() < 3e-6);
+        assert!((exact_abhw - numeric_abhw).abs() < 3e-6);
+        assert!((exact_ahww - numeric_ahww).abs() < 3e-6);
+        assert!((exact_bhww - numeric_bhww).abs() < 3e-6);
+        assert!((exact_hwww - numeric_hwww).abs() < 3e-6);
+    }
+
+    #[test]
+    fn evaluate_cell_moments_matches_numeric_integrals() {
+        let cell = DenestedCubicCell {
+            left: -0.9,
+            right: 0.8,
+            c0: 0.15,
+            c1: -0.35,
+            c2: 0.11,
+            c3: -0.07,
+        };
+        let state = evaluate_cell_moments(cell, 6).expect("cell moments");
+        let value_numeric = simpson_integral(cell.left, cell.right, 4000, |z| {
+            super::normal_cdf(cell.eta(z)) * normal_pdf(z)
+        });
+        assert!((state.value - value_numeric).abs() < 1e-9);
+        for degree in 0..=6 {
+            let target = simpson_integral(cell.left, cell.right, 4000, |z| {
+                z.powi(degree as i32) * (-cell.q(z)).exp()
+            });
+            assert!((state.moments[degree] - target).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn nonaffine_ladder_rejects_nonfinite_moments_932() {
+        let finite: CellMomentVec = (0..=32).map(|k| 1.0 / (k + 1) as f64).collect();
+        assert!(non_affine_ladder_converged(&finite, &finite));
+        let zero = smallvec![0.0; finite.len()];
+        assert!(non_affine_ladder_converged(&zero, &zero));
+        for slot in 0..finite.len() {
+            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut corrupted = finite.clone();
+                corrupted[slot] = invalid;
+                assert!(
+                    !non_affine_ladder_converged(&corrupted, &finite),
+                    "coarse moment {slot}={invalid} must not certify convergence"
+                );
+                assert!(
+                    !non_affine_ladder_converged(&finite, &corrupted),
+                    "fine moment {slot}={invalid} must not certify convergence"
+                );
+                assert!(
+                    !non_affine_ladder_converged(&corrupted, &corrupted),
+                    "matching nonfinite moments at {slot} must not certify convergence"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_nonaffine_cell_preserves_moments_under_partition_932() {
+        // Small nonzero survival slopes send link-knot crossings far into the
+        // Gaussian tails. Splitting such a cell changes neither its polynomial
+        // nor its integral. Two quadrature rules that both miss the mass must
+        // not certify a zero moment vector.
+        let cell = DenestedCubicCell {
+            left: 3.0,
+            right: 10_000.0,
+            c0: 0.2,
+            c1: 0.0003,
+            c2: 0.000001,
+            c3: 0.000000001,
+        };
+        let whole = evaluate_cell_moments_uncached(cell, 32).expect("wide cell");
+        let breaks = [3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 10_000.0];
+        let mut partitioned = vec![0.0; 33];
+        let mut partitioned_value = 0.0;
+        for interval in breaks.windows(2) {
+            let part = evaluate_cell_moments_uncached(
+                DenestedCubicCell {
+                    left: interval[0],
+                    right: interval[1],
+                    ..cell
+                },
+                32,
+            )
+            .expect("partition cell");
+            partitioned_value += part.value;
+            for (sum, contribution) in partitioned.iter_mut().zip(&part.moments) {
+                *sum += contribution;
+            }
+        }
+        assert!(
+            partitioned[0] > 0.001,
+            "the Gaussian tail carries real mass"
+        );
+        assert!(
+            whole.value.is_finite()
+                && (whole.value - partitioned_value).abs() <= 1e-10 * partitioned_value.abs(),
+            "cell value: whole={:.17e}, partitioned={partitioned_value:.17e}",
+            whole.value
+        );
+        for (degree, (&whole, &split)) in whole.moments.iter().zip(&partitioned).enumerate() {
+            assert!(
+                whole.is_finite() && (whole - split).abs() <= 1e-10 * split.abs(),
+                "moment {degree}: whole={whole:.17e}, partitioned={split:.17e}"
+            );
+        }
+    }
+
+    #[test]
+    fn partition_builder_without_breaks_returns_single_global_cell() {
+        let cells = build_denested_partition_cells_with_tails(
+            0.3,
+            -0.4,
+            &[],
+            &[],
+            |z| {
+                if z.is_nan() {
+                    return Err("probe z is NaN".to_string());
+                }
+                Ok(LocalSpanCubic {
+                    left: 0.0,
+                    right: 1.0,
+                    c0: 0.0,
+                    c1: 0.0,
+                    c2: 0.0,
+                    c3: 0.0,
+                })
+            },
+            |u| {
+                if u.is_nan() {
+                    return Err("probe u is NaN".to_string());
+                }
+                Ok(LocalSpanCubic {
+                    left: 0.0,
+                    right: 1.0,
+                    c0: 0.0,
+                    c1: 0.0,
+                    c2: 0.0,
+                    c3: 0.0,
+                })
+            },
+        )
+        .expect("global cell");
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].cell.left, f64::NEG_INFINITY);
+        assert_eq!(cells[0].cell.right, f64::INFINITY);
+        assert!(cells[0].cell.c2.abs() < 1e-12);
+        assert!(cells[0].cell.c3.abs() < 1e-12);
+    }
+
+    #[test]
+    fn batched_cell_moment_max_degree_matches_direct_non_affine_grid() {
+        let cells = [
+            DenestedCubicCell {
+                left: -2.0,
+                right: -0.25,
+                c0: -0.7,
+                c1: 0.8,
+                c2: 0.015,
+                c3: -0.004,
+            },
+            DenestedCubicCell {
+                left: -0.5,
+                right: 0.75,
+                c0: 0.2,
+                c1: -0.35,
+                c2: -0.025,
+                c3: 0.0,
+            },
+            DenestedCubicCell {
+                left: 0.1,
+                right: 1.6,
+                c0: 0.4,
+                c1: 0.25,
+                c2: 0.01,
+                c3: 0.006,
+            },
+            DenestedCubicCell {
+                left: -1.25,
+                right: 2.25,
+                c0: -0.1,
+                c1: 0.55,
+                c2: -0.012,
+                c3: 0.003,
+            },
+        ];
+        for cell in cells {
+            let branch = branch_cell(cell).expect("branch");
+            if branch == ExactCellBranch::Affine {
+                continue;
+            }
+            let batched =
+                evaluate_non_affine_cell_state(cell, branch, 21).expect("degree-21 state");
+            for degree in [9usize, 15, 21] {
+                let direct =
+                    evaluate_non_affine_cell_state(cell, branch, degree).expect("direct state");
+                assert_eq!(batched.branch, direct.branch);
+                let denom = direct.value.abs().max(1.0);
+                assert!(((batched.value - direct.value).abs() / denom) < 1e-10);
+                for k in 0..=degree {
+                    let denom = direct.moments[k].abs().max(1.0);
+                    let rel = (batched.moments[k] - direct.moments[k]).abs() / denom;
+                    assert!(
+                        rel < 1e-10,
+                        "cell={cell:?} degree={degree} moment={k} rel={rel:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn derivative_moment_evaluator_matches_value_evaluator_moments() {
+        let cells = [
+            DenestedCubicCell {
+                left: -2.0,
+                right: -0.4,
+                c0: 0.15,
+                c1: -0.8,
+                c2: 0.0,
+                c3: 0.0,
+            },
+            DenestedCubicCell {
+                left: -0.75,
+                right: 1.4,
+                c0: -0.25,
+                c1: 0.6,
+                c2: 0.12,
+                c3: 0.0,
+            },
+            DenestedCubicCell {
+                left: -1.1,
+                right: 0.9,
+                c0: 0.35,
+                c1: -0.3,
+                c2: 0.05,
+                c3: -0.015,
+            },
+        ];
+        for cell in cells {
+            for degree in [4usize, 9, 15, 21] {
+                let full = evaluate_cell_moments_uncached(cell, degree).expect("full moments");
+                let derivative = evaluate_cell_derivative_moments_uncached(cell, degree)
+                    .expect("derivative moments");
+                assert_eq!(full.branch, derivative.branch);
+                assert_eq!(full.moments.len(), derivative.moments.len());
+                for k in 0..full.moments.len() {
+                    assert_eq!(full.moments[k].to_bits(), derivative.moments[k].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cell_moment_lru_matches_uncached_non_affine_grid() {
+        let cache = CellMomentLruCache::new(16 * 1024 * 1024);
+        let stats = CellMomentCacheStats::default();
+        let c0s = [-0.75, 0.0, 0.5];
+        let c1s = [-1.2, 0.25, 1.1];
+        let c2s = [-0.18, 0.07];
+        let c3s = [0.0, 0.025];
+        let bounds = [(-2.0, -0.5), (-0.25, 1.5)];
+        let degrees = [4usize, 9, 15, 21];
+        for &c0 in &c0s {
+            for &c1 in &c1s {
+                for &c2 in &c2s {
+                    for &c3 in &c3s {
+                        for &(left, right) in &bounds {
+                            for &max_degree in &degrees {
+                                let cell = DenestedCubicCell {
+                                    left,
+                                    right,
+                                    c0,
+                                    c1,
+                                    c2,
+                                    c3,
+                                };
+                                let branch = branch_cell(cell).expect("branch");
+                                if branch == ExactCellBranch::Affine {
+                                    continue;
+                                }
+                                let expected =
+                                    evaluate_non_affine_cell_state(cell, branch, max_degree)
+                                        .expect("uncached non-affine moments");
+                                let got = evaluate_cell_moments_cached(
+                                    cell,
+                                    max_degree,
+                                    &cache,
+                                    Some(&stats),
+                                )
+                                .expect("cached moments");
+                                assert_eq!(got.branch, expected.branch);
+                                assert_eq!(got.moments.len(), max_degree + 1);
+                                let denom = expected.value.abs().max(1.0);
+                                assert!(
+                                    ((got.value - expected.value).abs() / denom) < 1e-10,
+                                    "value mismatch for {cell:?} degree {max_degree}: got {} expected {}",
+                                    got.value,
+                                    expected.value
+                                );
+                                for (idx, (&lhs, &rhs)) in
+                                    got.moments.iter().zip(expected.moments.iter()).enumerate()
+                                {
+                                    let denom = rhs.abs().max(1.0);
+                                    assert!(
+                                        ((lhs - rhs).abs() / denom) < 1e-10,
+                                        "moment {idx} mismatch for {cell:?} degree {max_degree}: got {lhs} expected {rhs}"
+                                    );
+                                }
+                                let warm = evaluate_cell_moments_cached(
+                                    cell,
+                                    max_degree,
+                                    &cache,
+                                    Some(&stats),
+                                )
+                                .expect("warm cached moments");
+                                assert_eq!(warm, got);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (hits, misses) = stats.snapshot();
+        assert!(hits > 0, "expected warm LRU hits");
+        assert!(misses > 0, "expected cold LRU misses");
+    }
+
+    /// Locks in numerical equivalence of the optimized
+    /// `evaluate_non_affine_cell_state` against an inline reference
+    /// implementation that mirrors the prior pre-fold structure
+    /// (separate `cell.eta(z)` / `cell.q(z)` calls; post-loop
+    /// `* half_width`; trailing `value_integral * half_width / sqrt(TAU)`).
+    /// Any drift larger than 1e-13 relative would indicate the hot-path
+    /// rewrite changed the math.
+    #[test]
+    fn non_affine_cell_state_matches_prefold_reference_to_1e_minus_13() {
+        // Reference: byte-for-byte the structure of the previous
+        // implementation. Kept local to this test to avoid leaking a second
+        // public surface.
+        fn reference(
+            cell: DenestedCubicCell,
+            branch: ExactCellBranch,
+            max_degree: usize,
+        ) -> CellMomentState {
+            let mut moments: CellMomentVec = smallvec![0.0_f64; max_degree + 1];
+            let mut value_integral = 0.0_f64;
+            let center = 0.5 * (cell.left + cell.right);
+            let half_width = 0.5 * (cell.right - cell.left);
+            let terminal = terminal_gl_rule();
+            for (&node, &weight) in terminal.nodes.iter().zip(terminal.weights.iter()) {
+                let z = center + half_width * node;
+                let eta = cell.eta(z);
+                let moment_weight = weight * (-cell.q(z)).exp();
+                let mut z_pow = 1.0_f64;
+                for moment in &mut moments {
+                    *moment = moment_weight.mul_add(z_pow, *moment);
+                    z_pow *= z;
+                }
+                value_integral += weight * (-0.5 * z * z).exp() * normal_cdf(eta);
+            }
+            for moment in &mut moments {
+                *moment *= half_width;
+            }
+            let value = value_integral * half_width / (std::f64::consts::TAU).sqrt();
+            CellMomentState {
+                branch,
+                value,
+                value_rounding: accumulation_growth(
+                    TERMINAL_GL_ORDER + NON_AFFINE_VALUE_TERM_OPERATIONS,
+                ) * value,
+                moments,
+            }
+        }
+
+        // Hand-rolled inputs that cross both Quartic and Sextic branches and
+        // exercise positive/negative coefficients, asymmetric intervals, and
+        // a wide degree range (matches survival_marginal_slope's degree=9
+        // production call as well as the bernoulli outer-step degree=24).
+        let cells = [
+            DenestedCubicCell {
+                left: -1.25,
+                right: -0.2,
+                c0: -0.35,
+                c1: 0.85,
+                c2: 0.04,
+                c3: -0.015,
+            },
+            DenestedCubicCell {
+                left: -0.2,
+                right: 0.55,
+                c0: 0.12,
+                c1: -0.65,
+                c2: -0.025,
+                c3: 0.02,
+            },
+            DenestedCubicCell {
+                left: 0.55,
+                right: 1.6,
+                c0: 0.42,
+                c1: 0.35,
+                c2: 0.018,
+                c3: 0.012,
+            },
+            DenestedCubicCell {
+                left: -3.0,
+                right: -1.0,
+                c0: 1.7,
+                c1: -0.4,
+                c2: 0.11,
+                c3: -0.07,
+            },
+        ];
+        let degrees = [0_usize, 4, 9, 16, 24];
+        for cell in cells {
+            let branch = branch_cell(cell).expect("branch");
+            assert_ne!(branch, ExactCellBranch::Affine);
+            for max_degree in degrees {
+                let actual = evaluate_non_affine_cell_state(cell, branch, max_degree)
+                    .expect("optimized non-affine");
+                let expected = reference(cell, branch, max_degree);
+                assert_eq!(actual.branch, expected.branch);
+                assert_eq!(actual.moments.len(), expected.moments.len());
+                let denom_v = expected.value.abs().max(1.0);
+                let rel_v = (actual.value - expected.value).abs() / denom_v;
+                let actual_v = actual.value;
+                let expected_v = expected.value;
+                assert!(
+                    rel_v <= 1e-13,
+                    "value rel mismatch for {cell:?} degree {max_degree}: \
+                     actual={actual_v:.17e} expected={expected_v:.17e} rel={rel_v:.3e}"
+                );
+                for (k, (lhs, rhs)) in actual
+                    .moments
+                    .iter()
+                    .zip(expected.moments.iter())
+                    .enumerate()
+                {
+                    let denom = rhs.abs().max(1.0);
+                    let rel = (lhs - rhs).abs() / denom;
+                    assert!(
+                        rel <= 1e-13,
+                        "moment {k} rel mismatch for {cell:?} degree {max_degree}: \
+                         actual={lhs:.17e} expected={rhs:.17e} rel={rel:.3e}"
+                    );
+                }
+
+                // Also lock in the derivative-state path on the same
+                // inputs so the (parallel) edit there can't drift.
+                let actual_deriv =
+                    evaluate_non_affine_cell_derivative_state(cell, branch, max_degree)
+                        .expect("optimized derivative");
+                for (k, (lhs, rhs)) in actual_deriv
+                    .moments
+                    .iter()
+                    .zip(expected.moments.iter())
+                    .enumerate()
+                {
+                    let denom = rhs.abs().max(1.0);
+                    let rel = (lhs - rhs).abs() / denom;
+                    assert!(
+                        rel <= 1e-13,
+                        "deriv moment {k} rel mismatch for {cell:?} degree {max_degree}: \
+                         actual={lhs:.17e} expected={rhs:.17e} rel={rel:.3e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// DECISIVE: the third-derivative kernel must equal the FD of the
+    /// second-derivative kernel w.r.t. a parameter that perturbs `eta`,
+    /// RE-EVALUATING the moments at each step (the moments depend on `eta`
+    /// via the `exp(-q)` weight). This isolates the kernel from all survival
+    /// partition/cross machinery (gam#979 f_uv_dir localization).
+    #[test]
+    fn third_derivative_kernel_matches_fd_of_second_with_eta_perturbation() {
+        // A finite, non-affine cell.
+        let base = DenestedCubicCell {
+            left: -0.6,
+            right: 0.9,
+            c0: 0.30,
+            c1: 0.45,
+            c2: -0.20,
+            c3: 0.12,
+        };
+        // Synthetic parameter directions as cubic-in-z perturbations of eta:
+        //   eta_u = ∂eta/∂u, eta_v = ∂eta/∂v, eta_t = ∂eta/∂t (the dir).
+        let eta_u = [0.11_f64, -0.07, 0.05, 0.02];
+        let eta_v = [-0.09_f64, 0.13, -0.04, 0.03];
+        let eta_t = [0.17_f64, 0.06, -0.10, 0.04]; // the "b-like" direction
+        // Second crosses ∂²eta/∂{·}{·} (pick small non-zero cubics).
+        let eta_uv = [0.02_f64, 0.01, -0.015, 0.005];
+        let eta_ut = [-0.01_f64, 0.02, 0.007, -0.003];
+        let eta_vt = [0.015_f64, -0.008, 0.01, 0.004];
+        // Third cross ∂³eta/∂u∂v∂t.
+        let eta_uvt = [0.003_f64, -0.002, 0.001, 0.0005];
+
+        let neg = |a: &[f64; 4]| a.map(|v| -v);
+        let max_degree = 15usize;
+
+        // f_uv(s) where param s shifts eta by s·(eta_t + ½ s²... ) — here we
+        // build the cell at eta + s·eta_t + s²·eta_vt-style is NOT needed; we
+        // only need the t-direction to first order for ∂/∂t. To FD ∂(f_uv)/∂t
+        // we perturb eta along eta_t AND carry the s-dependence of the u,v
+        // crosses: eta_u(s)=eta_u + s·eta_ut, eta_v(s)=eta_v + s·eta_vt,
+        // eta_uv(s)=eta_uv + s·eta_uvt. The cell cubic shifts by s·eta_t.
+        let f_uv_at = |s: f64| -> f64 {
+            let cell_s = DenestedCubicCell {
+                c0: base.c0 + s * eta_t[0],
+                c1: base.c1 + s * eta_t[1],
+                c2: base.c2 + s * eta_t[2],
+                c3: base.c3 + s * eta_t[3],
+                ..base
+            };
+            // Moments MUST be recomputed at the perturbed eta.
+            let st = evaluate_cell_moments(cell_s, max_degree).unwrap();
+            let neg_cell = DenestedCubicCell {
+                c0: -cell_s.c0,
+                c1: -cell_s.c1,
+                c2: -cell_s.c2,
+                c3: -cell_s.c3,
+                ..cell_s
+            };
+            let u_s = [
+                eta_u[0] + s * eta_ut[0],
+                eta_u[1] + s * eta_ut[1],
+                eta_u[2] + s * eta_ut[2],
+                eta_u[3] + s * eta_ut[3],
+            ];
+            let v_s = [
+                eta_v[0] + s * eta_vt[0],
+                eta_v[1] + s * eta_vt[1],
+                eta_v[2] + s * eta_vt[2],
+                eta_v[3] + s * eta_vt[3],
+            ];
+            let uv_s = [
+                eta_uv[0] + s * eta_uvt[0],
+                eta_uv[1] + s * eta_uvt[1],
+                eta_uv[2] + s * eta_uvt[2],
+                eta_uv[3] + s * eta_uvt[3],
+            ];
+            cell_second_derivative_from_moments(
+                neg_cell,
+                &neg(&u_s),
+                &neg(&v_s),
+                &neg(&uv_s),
+                &st.moments,
+            )
+            .unwrap()
+        };
+
+        let h = 1e-5;
+        let fd = (f_uv_at(h) - f_uv_at(-h)) / (2.0 * h);
+
+        // Analytic third via the kernel (negated cell + negated crosses, as the
+        // survival path does).
+        let st0 = evaluate_cell_moments(base, max_degree).unwrap();
+        let neg_cell0 = DenestedCubicCell {
+            c0: -base.c0,
+            c1: -base.c1,
+            c2: -base.c2,
+            c3: -base.c3,
+            ..base
+        };
+        let analytic = cell_third_derivative_from_moments(
+            neg_cell0,
+            &neg(&eta_u),
+            &neg(&eta_v),
+            &neg(&eta_t),
+            &neg(&eta_uv),
+            &neg(&eta_ut),
+            &neg(&eta_vt),
+            &neg(&eta_uvt),
+            &st0.moments,
+        )
+        .unwrap();
+
+        let denom = fd.abs().max(1e-3);
+        let rel = (analytic - fd).abs() / denom;
+        assert!(
+            rel <= 1e-5,
+            "third kernel vs FD-of-second mismatch: analytic={analytic:.12e} fd={fd:.12e} rel={rel:.3e}"
+        );
+    }
+
+    // gam#1454 resolution. The reported defect ("survival flex directional
+    // third[g,w0] wrong: candidate f_au_dir/f_aa_dir missing self-flux") posited
+    // a MISSING third-order Leibniz self-flux at the moving link-knot crossings.
+    // This regression establishes the two facts that, together, prove the
+    // implicit-intercept third-order tower
+    // (`row_primary_third_contracted_recompute*`) is CORRECT to add no such flux:
+    //
+    //   (1) The third-derivative integrand `F_rst` genuinely DOES jump across a
+    //       C²-link knot — its third coefficient slice carries `c_rst ∝ 6·α₃`,
+    //       and `α₃` (the spline's third `z`-derivative) is the one piece a C²
+    //       cubic spline leaves discontinuous. So the jump is real and the
+    //       third-derivative boundary integrand's flux formula is exact
+    //       (verified by FD of a direct ∂/∂edge of the third-integral sum —
+    //       a FOURTH-order scenario that pins the integrand, not the tower).
+    //
+    //   (2) Every boundary term in the Leibniz expansion of a THIRD derivative,
+    //       however, evaluates an integrand of order ≤ 2 at the moving edge
+    //       (one of the three differentiations is spent moving the boundary).
+    //       The second-derivative integrand `F_rs` is CONTINUOUS across the same
+    //       C² knot (its slices reach at most `α₂ + 3α₃·shift`, i.e. ½·η''(u*),
+    //       which a C² spline keeps continuous). Hence the shared-edge flux
+    //       `velocity·(F_rs^L − F_rs^R)` telescopes to ZERO, and the tower's
+    //       third-order self-flux is a genuine no-op. The real residual lives in
+    //       the interior implicit-intercept assembly, not at the boundary.
+
+    /// The set-partition kernel is the enumerated first-through-fourth order
+    /// kernels, summed in a different order: every slot subset carries its own
+    /// polynomial so no term can hide behind a repeated slice.
+    #[test]
+    fn cell_partition_moments_match_the_enumerated_kernels_through_fourth_order() {
+        let cell = DenestedCubicCell {
+            left: -0.7,
+            right: 0.9,
+            c0: 0.2,
+            c1: 0.8,
+            c2: -0.15,
+            c3: 0.07,
+        };
+        let state = evaluate_cell_derivative_moments_uncached(cell, 21)
+            .expect("degree-21 moments of a non-affine cell");
+        let partition = CellPartitionMoments::new(cell, &state.moments, 4)
+            .expect("four-block partition moments");
+        let mut subsets = [[0.0_f64; 4]; 32];
+        for (mask, polynomial) in subsets.iter_mut().enumerate().take(16).skip(1) {
+            let seed = mask as f64;
+            *polynomial = [
+                0.31 - 0.07 * seed,
+                0.12 + 0.05 * seed,
+                -0.09 + 0.02 * seed,
+                0.04 - 0.01 * seed,
+            ];
+        }
+        let s = &subsets;
+        let moments = &state.moments;
+        assert_close_rel(
+            "first",
+            partition.derivative(1, s).expect("partition first"),
+            cell_first_derivative_from_moments(&s[1], moments).expect("enumerated first"),
+            1e-12,
+        );
+        assert_close_rel(
+            "second",
+            partition.derivative(2, s).expect("partition second"),
+            cell_second_derivative_from_moments(cell, &s[1], &s[2], &s[3], moments)
+                .expect("enumerated second"),
+            1e-12,
+        );
+        assert_close_rel(
+            "third",
+            partition.derivative(3, s).expect("partition third"),
+            cell_third_derivative_from_moments(
+                cell, &s[1], &s[2], &s[4], &s[3], &s[5], &s[6], &s[7], moments,
+            )
+            .expect("enumerated third"),
+            1e-12,
+        );
+        assert_close_rel(
+            "fourth",
+            partition.derivative(4, s).expect("partition fourth"),
+            cell_fourth_derivative_from_moments(
+                cell, &s[1], &s[2], &s[4], &s[8], &s[3], &s[5], &s[9], &s[6], &s[10], &s[12],
+                &s[7], &s[11], &s[13], &s[14], &s[15], moments,
+            )
+            .expect("enumerated fourth"),
+            1e-12,
+        );
+        assert!(
+            partition.derivative(5, s).is_err(),
+            "a four-block fold must refuse a fifth-order contraction"
+        );
+    }
+
+    /// The five-block fold differentiates the enumerated fourth-order kernel. Along
+    /// a fifth coefficient direction, with slot 1's first slice moving too, the
+    /// set-partition fifth derivative matches a Richardson difference of the fourth
+    /// derivative over moments re-evaluated at every shifted cell.
+    #[test]
+    fn cell_partition_moments_fifth_order_differentiates_the_fourth_kernel() {
+        let base = DenestedCubicCell {
+            left: -1.9,
+            right: 1.4,
+            c0: 0.3,
+            c1: 0.7,
+            c2: -0.2,
+            c3: 0.09,
+        };
+        let directions = [
+            [0.4, -0.3, 0.12, 0.05],
+            [-0.2, 0.5, -0.07, 0.03],
+            [0.15, 0.1, 0.2, -0.04],
+            [0.35, -0.05, -0.1, 0.06],
+            [-0.25, 0.3, 0.08, -0.02],
+        ];
+        let cross = [0.1, -0.2, 0.05, 0.01];
+        let state = evaluate_cell_derivative_moments_uncached(base, 27)
+            .expect("degree-27 moments of a non-affine cell");
+        let partition = CellPartitionMoments::new(base, &state.moments, 5)
+            .expect("five-block partition moments");
+        let mut subsets = [[0.0_f64; 4]; 32];
+        for (slot, direction) in directions.iter().enumerate() {
+            subsets[1 << slot] = *direction;
+        }
+        subsets[0b10001] = cross;
+        let fifth = partition.derivative(5, &subsets).expect("partition fifth");
+        let fourth_at = |step: f64| -> f64 {
+            let shifted = DenestedCubicCell {
+                c0: base.c0 + step * directions[4][0],
+                c1: base.c1 + step * directions[4][1],
+                c2: base.c2 + step * directions[4][2],
+                c3: base.c3 + step * directions[4][3],
+                ..base
+            };
+            let moments = evaluate_cell_derivative_moments_uncached(shifted, 21)
+                .expect("degree-21 moments of the shifted cell");
+            let moving: Vec<f64> = directions[0]
+                .iter()
+                .zip(cross.iter())
+                .map(|(first, second)| first + step * second)
+                .collect();
+            let zero = [0.0_f64; 4];
+            cell_fourth_derivative_from_moments(
+                shifted,
+                &moving,
+                &directions[1],
+                &directions[2],
+                &directions[3],
+                &zero,
+                &zero,
+                &zero,
+                &zero,
+                &zero,
+                &zero,
+                &zero,
+                &zero,
+                &zero,
+                &zero,
+                &zero,
+                &moments.moments,
+            )
+            .expect("enumerated fourth at the shifted cell")
+        };
+        let central = |step: f64| (fourth_at(step) - fourth_at(-step)) / (2.0 * step);
+        let richardson = (4.0 * central(5e-4) - central(1e-3)) / 3.0;
+        assert_close_rel("fifth along slot 5", fifth, richardson, 1e-7);
+    }
+}

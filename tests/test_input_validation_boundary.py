@@ -1,7 +1,7 @@
 """Data validation at the Rust fit boundary (pyGAM audit F3 + F7).
 
 Every rule below lives in Rust (``gam-data`` ``validate_fit_boundary``, the
-family-owned ``ResponseFamily`` support/degeneracy rules in ``gam-spec``, and
+family-owned ``ResponseFamily`` support/degeneracy rules in ``gam-problem``, and
 the prior-weight check in the formula materializer), so the CLI and Python
 share one definition. Python only forwards the table; these tests pin what the
 caller sees.
