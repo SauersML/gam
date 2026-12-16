@@ -3,6 +3,7 @@
 
 use crate::common::{config, dataset, eta_at, fit_standard};
 use faer::Side;
+use gam::basis::{SPATIAL_CENTER_CENTER_MAX_BYTES, default_num_centers};
 use gam::faer_ndarray::FaerCholesky;
 use gam::solver::residual_cascade::{
     ResidualCascadeDesign, ResidualCascadeError, ResidualCascadeFit, ResidualCascadeState,
@@ -259,9 +260,11 @@ fn only_a_scattered_smooth_with_many_rows_goes_to_the_cascade() {
 /// because they lie almost in a plane.
 #[test]
 fn a_refusal_of_the_cascade_is_the_answer_for_many_rows() {
+    let n = 525_000;
+    assert!(8 * n * default_num_centers(n, 3) > SPATIAL_CENTER_CENTER_MAX_BYTES);
     let mut rng = TestRng::new(3149);
     let [x, z, y, u] = [1.0, 1.0, 1.0, 1e-5]
-        .map(|width| (0..525_000).map(|_| width * rng.unit()).collect::<Vec<f64>>());
+        .map(|width| (0..n).map(|_| width * rng.unit()).collect::<Vec<f64>>());
     let data = dataset(&[("x", &x), ("z", &z), ("u", &u), ("y", &y)]);
     match fit_from_formula("y ~ duchon(x, z, u)", &data, &config("gaussian")) {
         Ok(_) => panic!("fitted in another way"),

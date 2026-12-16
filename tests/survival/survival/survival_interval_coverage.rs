@@ -52,6 +52,8 @@ fn survival_probability_band_covers_truth_at_nominal() {
             censor(time, between(rng, 0.3..2.7))
         };
         let (time, event): (Vec<f64>, Vec<f64>) = x.iter().map(observe).unzip();
+        let events = event.iter().sum::<f64>() / 150.0;
+        assert!((0.25..0.95).contains(&events), "the share of events is {events}");
         write_csv(&train, &[("x", &x), ("time", &time), ("event", &event)]);
         cli_fit(&train, "Surv(time, event) ~ s(x)", &[], &model);
         cli_predict(&model, &query, &["--uncertainty", "--level", "0.95"], &out);
