@@ -24,6 +24,7 @@ use gam_models::survival::construction::SurvivalLikelihoodMode;
 use gam_models::survival::predict::{
     require_saved_survival_likelihood_mode, saved_fit_result,
 };
+use gam_problem::LinkFunction;
 use gam_solve::model_types::UnifiedFitResult;
 use ndarray::{Array1, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -406,7 +407,7 @@ impl RowPass<'_> {
         let input = self.inputs.of(rows.clone())?;
         // Over the raw rows: the design input is clipped to the training ranges.
         let extrapolation_variance =
-            if self.bands.is_some() || model.prediction_uses_posterior_mean() {
+            if self.bands.is_some() || model.likelihood().link_function() != LinkFunction::Identity {
                 model.extrapolation_variance(
                     self.inputs.table.values.slice(s![rows.clone(), ..]),
                     self.inputs.col_map,
