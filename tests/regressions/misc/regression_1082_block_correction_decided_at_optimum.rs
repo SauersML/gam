@@ -100,7 +100,9 @@ fn grouped_binomial_fixture() -> Fixture {
         ("g4", [(0.954, 0), (0.406, 1), (0.666, 1), (0.365, 1), (0.413, 1)]),
     ];
     let rows = groups.iter().flat_map(|(group, rows)| {
-        rows.iter().map(|(x, y)| StringRecord::from(vec![x.to_string(), group.to_string(), y.to_string()]))
+        rows.iter().map(move |(x, y)| {
+            StringRecord::from(vec![x.to_string(), group.to_string(), y.to_string()])
+        })
     });
     let link = InverseLink::Standard(StandardLink::Logit);
     let likelihood = LikelihoodSpec::new(ResponseFamily::Binomial, link);
