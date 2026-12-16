@@ -1271,14 +1271,16 @@ fn moments_match_draws(draws: &[Vec<f64>], mean: &[f64], spread: &[f64]) -> Resu
 /// normal `N(E_π[β], Σ_π)`, whose nodes leave the cone where the model has no hazard.
 #[test]
 fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
-    // `log T = 0.4x + e^{−0.3 + 0.4x}·ε` with independent censoring: a linear log-scale, as in the
-    // report.
+    // `h(T) = 0.4x + e^{−0.3 + 0.4x}·ε`, a linear log-scale as in the report. The warp `h` is a
+    // logarithm of slope one on either side of the times between 0.2 and 4.5 and constant between
+    // them. No event falls there, and the coefficients of the fitted warp lie on their bound.
     let mut rng = Lcg3038(0x3038);
     let records = (0..400)
         .map(|_| {
             let x = rng.normal();
-            let event_time = (0.4 * x + (-0.3 + 0.4 * x).exp() * rng.normal()).exp();
-            let censor = (-0.5 + 2.5 * rng.unit()).exp();
+            let index: f64 = 0.4 * x + (-0.3 + 0.4 * x).exp() * rng.normal();
+            let event_time = (index + 1.5_f64.copysign(index)).exp();
+            let censor = (-1.5 + 6.0 * rng.unit()).exp();
             record(event_time.min(censor), u8::from(event_time <= censor), x)
         })
         .collect();
@@ -1294,7 +1296,7 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
     );
     let frame = ndarray::array![[1.0, 0.0, -1.5], [1.0, 0.0, 0.0], [1.0, 0.0, 1.5]];
     let zeros = Array1::<f64>::zeros(frame.nrows());
-    let times = [0.25, 0.5, 1.0, 2.0, 4.0];
+    let times = [0.1, 0.25, 1.0, 4.0, 10.0];
     let request = SurvivalPredictRequest {
         model: &model,
         data: frame.view(),

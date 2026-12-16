@@ -2258,14 +2258,6 @@ pub(crate) fn single_linear_term_collection(name: &str, col: usize) -> TermColle
     }
 }
 
-pub(crate) fn spatial_kappa_options() -> SpatialLengthScaleOptimizationOptions {
-    SpatialLengthScaleOptimizationOptions {
-        enabled: true,
-        max_outer_iter: 4,
-        rel_tol: 1e-4,
-    }
-}
-
 pub(crate) fn spatial_fit_smoke_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         // The location-scale-wiggle spatial smoke test can need more than
@@ -2804,7 +2796,7 @@ pub(crate) fn gaussian_location_scale_terms_reject_invalidweights_early() {
         data.view(),
         spec,
         &BlockwiseFitOptions::default(),
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     ) {
         Ok(_) => panic!("term API should reject negative weights"),
         Err(err) => err,
@@ -2836,7 +2828,7 @@ pub(crate) fn binomial_location_scale_terms_reject_invalid_response_early() {
         data.view(),
         spec,
         &BlockwiseFitOptions::default(),
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     ) {
         Ok(_) => panic!("term API should reject invalid binomial responses"),
         Err(err) => err,
@@ -2873,7 +2865,7 @@ pub(crate) fn binomial_location_scale_terms_reject_unidentified_log_sigma_early(
             data.view(),
             spec,
             &BlockwiseFitOptions::default(),
-            &spatial_kappa_options(),
+            &SpatialLengthScaleOptimizationOptions::default(),
         ) {
             Ok(_) => panic!("must be refused: {reason}"),
             Err(err) => err,
@@ -2901,7 +2893,7 @@ pub(crate) fn binomial_location_scale_terms_reject_datarow_mismatch_early() {
         data.view(),
         spec,
         &BlockwiseFitOptions::default(),
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     ) {
         Ok(_) => panic!("term API should reject data/y row mismatches"),
         Err(err) => err,
@@ -2972,7 +2964,7 @@ pub(crate) fn gaussian_location_scale_termswith_matern_spatial_blocks_fit_finite
         data.view(),
         spec,
         &options,
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     )
     .expect("gaussian location-scale spatial fit");
     assert!(fit.fit.penalized_objective().is_some_and(f64::is_finite));
@@ -3096,7 +3088,7 @@ pub(crate) fn binomial_location_scale_termswith_matern_spatial_blocks_fit_finite
         data.view(),
         spec,
         &spatial_fit_smoke_options(),
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     )
     .expect("binomial location-scale spatial fit");
     assert!(fit.fit.penalized_objective().is_some_and(f64::is_finite));
