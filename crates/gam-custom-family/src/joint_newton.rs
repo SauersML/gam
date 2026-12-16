@@ -1507,27 +1507,11 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
         && family.joint_jeffreys_information_matches_observed_hessian();
     let outer_jeffreys_precheck_skips = match preferred_workspace.as_ref() {
         Some(ws) if outer_precheck_eligible && ws.hessian_matvec_available() => {
-            // Display boundary (gam#2689): the gam-solve Jeffreys pre-check
-            // entry points are declared over `Result<_, String>`.
-            let hv = |v: &Array1<f64>| -> Result<Array1<f64>, String> {
-                match ws.hessian_matvec(v)? {
-                    Some(out) if out.len() == total => Ok(out),
-                    // Workspace declined this matvec ⇒ cannot certify ⇒ do not skip.
-                    // Return a non-finite sentinel so the cheap estimator bails to
-                    // the conservative `false` (never skip on an unresolved apply).
-                    _ => Ok(Array1::from_elem(total, f64::NAN)),
-                }
-            };
-            // When the bounds cannot certify, form H once and run the EXACT
-            // conditioning gate — the same #1389 fix as the inner-Newton skip,
-            // applied to the OUTER LAML logdet H_Φ so the per-outer-eval Jeffreys
-            // all-axes sweep is also skipped on a well-conditioned fit (the
-            // constant-scale survival location-scale non-termination paid this term
-            // on every outer eval as well as every inner cycle). H comes from the
-            // workspace's structural dense build, else from one batched multi-RHS
-            // sweep `H · I`, never `total` single products that each re-walk every
-            // row. A declined, misshapen or non-finite formation cannot certify, so
-            // the exact term runs: the conservative never-skip-on-unresolved contract.
+            // A well-conditioned fit skips the per-outer-eval Jeffreys all-axes sweep, as the inner
+            // Newton cycle does (#1389). H comes from the workspace's structural dense build, else
+            // from one batched multi-RHS sweep `H · I`, never `total` single products that each
+            // re-walk every row. A declined, misshapen or non-finite formation proves nothing, so
+            // the exact term runs.
             let dense = || -> Result<Option<Array2<f64>>, String> {
                 let h = match ws.hessian_dense_forced()? {
                     Some(h) => h,
@@ -1543,7 +1527,7 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
                     h.dim() == (total, total) && h.iter().all(|value| value.is_finite());
                 Ok(certifiable.then_some(h))
             };
-            gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(hv, total, dense)
+            gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(total, dense)
                 .unwrap_or(false)
         }
         _ => false,
