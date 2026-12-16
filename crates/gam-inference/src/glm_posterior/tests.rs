@@ -41,8 +41,6 @@ struct Case {
     jeffreys: bool,
     /// One row's log density at `(y, η)`, for a unit weight.
     row: Box<dyn Fn(f64, f64) -> f64>,
-    /// Half-width of the quadrature box in posterior standard deviations.
-    half_width: f64,
 }
 
 impl Case {
@@ -149,24 +147,29 @@ impl Case {
             (precision[0][0] / det).sqrt(),
         ];
         let cells = 900;
-        let node = |axis: usize, k: usize| {
-            mode[axis]
-                + sd[axis] * self.half_width * (2.0 * (k as f64 + 0.5) / cells as f64 - 1.0)
-        };
         let peak = self.log_posterior(mode);
+        let node = |half_width: f64, axis: usize, k: usize| {
+            mode[axis] + sd[axis] * half_width * (2.0 * (k as f64 + 0.5) / cells as f64 - 1.0)
+        };
+        // Widen the box until the density is negligible all along its edge.
+        let mut half_width = 14.0;
+        while (0..cells).any(|k| {
+            [(0, k), (cells - 1, k), (k, 0), (k, cells - 1)]
+                .iter()
+                .any(|&(i, j)| {
+                    let edge = [node(half_width, 0, i), node(half_width, 1, j)];
+                    self.log_posterior(edge) - peak > -14.0
+                })
+        }) {
+            half_width *= 1.25;
+            assert!(half_width < 100.0, "{}: no box holds the posterior", self.name);
+        }
         let mut mass = 0.0;
         let mut moments = [[0.0_f64; 4]; 3];
         for i in 0..cells {
             for j in 0..cells {
-                let beta = [node(0, i), node(1, j)];
-                let log_density = self.log_posterior(beta) - peak;
-                let edge = i == 0 || j == 0 || i + 1 == cells || j + 1 == cells;
-                assert!(
-                    !edge || log_density < -14.0,
-                    "{}: the box is too small, {log_density} at {beta:?}",
-                    self.name
-                );
-                let density = log_density.exp();
+                let beta = [node(half_width, 0, i), node(half_width, 1, j)];
+                let density = (self.log_posterior(beta) - peak).exp();
                 mass += density;
                 for (moment, value) in moments.iter_mut().zip([
                     beta[0] - mode[0],
@@ -256,7 +259,6 @@ fn case(
         penalty: array![[0.05, 0.02], [0.02, 0.4]],
         jeffreys: false,
         row: Box::new(row),
-        half_width: 14.0,
     }
 }
 
@@ -339,7 +341,7 @@ fn dispersed_family_draws_match_quadrature() {
     )
     .check();
     let phi = 3.0;
-    let mut beta = case(
+    case(
         "beta",
         ResponseFamily::Beta { phi },
         StandardLink::Logit,
@@ -349,9 +351,8 @@ fn dispersed_family_draws_match_quadrature() {
             let (a, b) = (phi * (-softplus(-eta)).exp(), phi * (-softplus(eta)).exp());
             a * y.ln() + b * (-y).ln_1p() - ln_gamma(a) - ln_gamma(b)
         },
-    );
-    beta.half_width = 20.0;
-    beta.check();
+    )
+    .check();
     let (p, phi) = (1.5, 0.8);
     case(
         "Tweedie",
@@ -400,7 +401,7 @@ fn draws_from_non_concave_families_match_quadrature() {
         move |y, eta| -0.5 * (y - eta.exp()).powi(2) / phi,
     )
     .check();
-    let mut cauchit = case(
+    case(
         "cauchit",
         ResponseFamily::Binomial,
         StandardLink::Cauchit,
@@ -410,9 +411,8 @@ fn draws_from_non_concave_families_match_quadrature() {
             let signed = if y > 0.5 { eta } else { -eta };
             (0.5 + signed.atan() / std::f64::consts::PI).ln()
         },
-    );
-    cauchit.half_width = 40.0;
-    cauchit.check();
+    )
+    .check();
 }
 
 /// The penalty of a profiled Gaussian carries the residual variance that its
@@ -458,7 +458,6 @@ fn jeffreys_draws_on_separated_data_match_quadrature() {
     separated.offset.fill(0.0);
     separated.penalty.fill(0.0);
     separated.jeffreys = true;
-    separated.half_width = 40.0;
     separated.check();
 }
 

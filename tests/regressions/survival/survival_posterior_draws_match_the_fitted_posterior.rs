@@ -118,7 +118,7 @@ fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
             .sum::<f64>()
             .ln()
     };
-    let nodes: Vec<(f64, f64, f64)> = (1..=8000)
+    let nodes: Vec<(f64, f64, f64)> = (1..=20_000)
         .map(|i| {
             let k = i as f64 * 5e-4;
             let log_g = log_exposure(k);
@@ -187,7 +187,7 @@ fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
 #[test]
 fn royston_parmar_draws_stay_in_the_fitted_cone() {
     init_parallelism();
-    let dataset = encode(&rows(300, true));
+    let dataset = encode(&rows(300, false));
     let model = fit("Surv(entry, exit, event) ~ x", "transformation", &dataset);
     let fit = model.unified().expect("a saved fit").clone();
     let covariates = 2; // the intercept and x
