@@ -1519,144 +1519,6 @@ pub fn gaussian_reml_multi_closed_form(
     gaussian_reml_multi_closed_form_with_nullspace_dim(x, y, penalty, None, weights, init_rho)
 }
 
-/// Closed-form multi-response Gaussian REML with one SHARED dispersion across
-/// all response columns.
-///
-/// This is the appropriate likelihood when the columns are coordinates of one
-/// vector-valued observation rather than unrelated responses with independently
-/// estimable noise scales.  The coefficient matrix and smoothing parameter are
-/// still shared exactly as in [`gaussian_reml_multi_closed_form`], but the
-/// profiled deviance is pooled before taking its logarithm:
-///
-/// `dp = sum_j dp_j`, `nu = d * (n_eff - nullity)`.
-///
-/// Pooling is essential for coordinate-chart races.  A chart made from a linear
-/// projection of the response reconstructs those projection axes tautologically;
-/// independently profiling each output dispersion lets one exact axis drive its
-/// variance to zero and dominate evidence even when another ambient direction is
-/// badly missed.  A shared ambient dispersion scores the reconstruction of the
-/// vector as one object and cannot be gamed by that coordinate leakage.
-pub fn gaussian_reml_multi_shared_dispersion_closed_form(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_rho: Option<f64>,
-) -> Result<GaussianRemlMultiResult, EstimationError> {
-    if y.ncols() == 0 {
-        crate::bail_invalid_estim!(
-            "shared-dispersion Gaussian REML requires at least one response column"
-        );
-    }
-    let prepared = prepare_gaussian_reml(x, y, penalty, None, weights, None)?;
-    let init_rho = init_rho
-        .map(f64::exp)
-        .map(validate_initial_lambda)
-        .transpose()?
-        .map(f64::ln);
-    let d = prepared.n_outputs;
-    let mut pooled_ywy = Array1::<f64>::zeros(1);
-    pooled_ywy[0] = prepared.ywy.iter().copied().sum();
-    let mut pooled_unpenalized_residual = Array1::<f64>::zeros(1);
-    pooled_unpenalized_residual[0] = prepared.unpenalized_residual.iter().copied().sum();
-    let mut pooled_projected_rhs_squared =
-        Array2::<f64>::zeros((prepared.cache.penalty_eigenvalues.len(), 1));
-    for eig in 0..prepared.cache.penalty_eigenvalues.len() {
-        pooled_projected_rhs_squared[[eig, 0]] = prepared
-            .projected_rhs_squared
-            .row(eig)
-            .iter()
-            .copied()
-            .sum();
-    }
-    let per_output_nu = prepared.n_effective as f64 - prepared.cache.nullity as f64;
-    let shared_nu = (d as f64) * per_output_nu;
-    let (rho_lower, rho_upper) = prepared.cache.resolvability_rho_domain();
-    validate_reml_profile_residuals(
-        &prepared.cache,
-        pooled_ywy.view(),
-        pooled_unpenalized_residual.view(),
-        pooled_projected_rhs_squared.view(),
-        prepared.n_effective,
-        rho_lower,
-    )?;
-    let eval = |rho: f64| {
-        let mut value = evaluate_reml_profile(
-            &prepared.cache,
-            pooled_ywy.view(),
-            pooled_unpenalized_residual.view(),
-            pooled_projected_rhs_squared.view(),
-            d,
-            shared_nu,
-            rho,
-        );
-        value += prepared.observation_measure;
-        value
-    };
-    let rho = if prepared.cache.penalty_rank == 0 {
-        init_rho.unwrap_or(0.0).clamp(rho_lower, rho_upper)
-    } else {
-        let enclose = |a: f64, b: f64| {
-            reml_deriv_enclosure_profile(
-                &prepared.cache,
-                pooled_unpenalized_residual.view(),
-                pooled_projected_rhs_squared.view(),
-                d,
-                shared_nu,
-                a,
-                b,
-            )
-        };
-        enumerate_and_select_rho(
-            eval,
-            enclose,
-            init_rho,
-            prepared.cache.resolvability_rho_domain(),
-            None,
-        )?
-        .rho
-    };
-    let objective = eval(rho);
-    let lambda = gam_problem::checked_exp_log_strength(rho)
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    let coefficients = prepared.coefficients(lambda);
-    let fitted = dense_ab(x, coefficients.view());
-    // `σ̂²·ν` is `dp(ρ̂)` through the decomposition the objective reads, so the two share
-    // one range/null classification of the spectrum (#2740) and neither subtracts `Σc²`
-    // from `ywy`.
-    let DispersionResidualParts {
-        unpenalized_residual,
-        penalized_residual,
-        ..
-    } = dispersion_residual_parts(
-        &prepared.cache,
-        pooled_unpenalized_residual.view(),
-        pooled_projected_rhs_squared.view(),
-        0,
-        rho,
-    );
-    let shared_sigma2 = (unpenalized_residual + penalized_residual) / shared_nu;
-    let (reml_grad_lambda, reml_hess_lambda) =
-        rho_derivatives_to_lambda(lambda, objective.grad, objective.hess);
-    Ok(GaussianRemlMultiResult {
-        rho_domain: prepared.cache.resolvability_rho_domain(),
-        lambda,
-        rho,
-        coefficients,
-        fitted,
-        reml_score: objective.cost,
-        reml_score_roundoff: Some(objective.cost_roundoff),
-        reml_grad_lambda,
-        reml_hess_lambda,
-        reml_grad_rho: objective.grad,
-        reml_hess_rho: objective.hess,
-        reml_hess_rho_roundoff: Some(objective.hess_roundoff),
-        edf: objective.edf,
-        sigma2: Array1::from_elem(d, shared_sigma2),
-        cache: prepared.cache,
-    })
-}
-
 pub(crate) fn gaussian_reml_multi_closed_form_with_nullspace_dim(
     x: ArrayView2<'_, f64>,
     y: ArrayView2<'_, f64>,
@@ -2265,150 +2127,6 @@ pub fn gaussian_reml_blocks_orthogonal_shared_scale(
             + gaussian_reml_observation_measure(weight.view(), d).value,
         edf,
     })
-}
-
-/// Exact envelope derivative of shared-dispersion Gaussian REML with respect
-/// to its symmetric penalty matrix at a converged inner fit.
-///
-/// The coefficient matrix and log smoothing strength are stationary in
-/// [`gaussian_reml_multi_shared_dispersion_closed_form`], so their implicit
-/// derivatives vanish from the outer derivative. What remains is the explicit
-/// penalty derivative of the restricted determinant and the single pooled
-/// deviance. This is the authority for continuously optimized reference-metric
-/// parameters: a metric supplies `dS/dtheta`, and the outer derivative is the
-/// Frobenius contraction `<dV/dS, dS/dtheta>`.
-pub fn gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    fit: &GaussianRemlMultiResult,
-) -> Result<Array2<f64>, EstimationError> {
-    validate_gaussian_reml_forward_fit(x, y, penalty, weights, fit)?;
-    let n = x.nrows();
-    let p = x.ncols();
-    let d = y.ncols();
-    if d == 0 {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient requires at least one response column"
-        );
-    }
-    let weight = gaussian_reml_weights(n, weights)?;
-    let n_effective = effective_observation_count(weight.view());
-    let per_output_nu = n_effective.checked_sub(fit.cache.nullity).ok_or_else(|| {
-        EstimationError::InvalidInput(
-            "shared-dispersion REML penalty gradient has non-positive residual degrees of freedom"
-                .to_string(),
-        )
-    })?;
-    if per_output_nu == 0 {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient requires positive residual degrees of freedom"
-        );
-    }
-    let shared_nu = (d as f64) * (per_output_nu as f64);
-    // Use the deviance represented by the forward fit itself.  Reconstructing
-    // the mathematically equivalent quantity as RSS + lambda * beta' S beta
-    // follows a different floating-point path from the modal decomposition used
-    // by `gaussian_reml_multi_shared_dispersion_closed_form`.  On a nearly
-    // interpolating chart the two paths lose different low bits, making this
-    // gradient disagree with value probes even though both formulas are exact
-    // over the reals.  A nested metric optimizer then follows the mismatched
-    // derivative until every Armijo step is rejected.  The shared forward fit
-    // stores its single profiled dispersion in every output slot, so recover
-    // the authoritative pooled deviance from that state instead.
-    let shared_sigma2 = fit.sigma2[0];
-    if fit
-        .sigma2
-        .iter()
-        .any(|sigma2| sigma2.to_bits() != shared_sigma2.to_bits())
-    {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient requires one shared forward dispersion"
-        );
-    }
-    let pooled_deviance = shared_sigma2 * shared_nu;
-    // DENOMINATE THE BAR IN WHAT PRODUCED THE QUANTITY.  The forward fit forms
-    // this pooled deviance as `r0 + sum_k c_k^2*u_k` from the components of the
-    // rotated response `Q'W^(1/2)y` (see `rotated_weighted_response`), whose
-    // squares sum to the pooled weighted response energy.  That rotation rounds
-    // relative to the whole energy, so on the nearly interpolating chart the
-    // comment above describes, a deviance at the arithmetic floor carries no
-    // digit, and a bare `> 0.0` accepts it: a positive value at the floor is
-    // indistinguishable from a real deviance to that predicate, and it then
-    // enters `deviance_scale` as a DENOMINATOR, so the accepted debris is
-    // amplified by `1/floor` into every entry the nested metric optimizer follows.
-    //
-    // The floor below is the standard `gamma_m` forward-error bound on those
-    // accumulations, in the form `validate_weighted_block_orthogonality` uses:
-    // two multiplications and one accumulation per weighted response entry
-    // (`n*d` of them), one reciprocal-scale multiply and one accumulation per
-    // penalty eigendirection (`p` of them), and the final addition.  It is
-    // derived from the machine epsilon, the problem dimensions and the measured
-    // response energy; there is no tolerance to tune.  Below it, the pooled
-    // deviance carries no significant digit, `1/pooled_deviance` has no
-    // meaning, and there is no finite limit to substitute -- `deviance_scale`
-    // diverges as the chart approaches interpolation -- so the honest branch is
-    // a named refusal rather than a fabricated derivative.
-    let mut pooled_response_energy = 0.0_f64;
-    for output in 0..d {
-        for row in 0..n {
-            let value = y[[row, output]];
-            pooled_response_energy += weight[row] * value * value;
-        }
-    }
-    let gamma = accumulation_growth(
-        n.saturating_mul(d)
-            .saturating_mul(3)
-            .saturating_add(p.saturating_mul(2))
-            .saturating_add(1),
-    );
-    if !gamma.is_finite() {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient has no finite floating-point error bound for {n} rows, {d} responses and {p} coefficients"
-        );
-    }
-    let deviance_roundoff = gamma * pooled_response_energy;
-    if !(pooled_deviance.is_finite()
-        && deviance_roundoff.is_finite()
-        && pooled_deviance > deviance_roundoff)
-    {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient requires a forward deviance resolved above the roundoff of its own formation; the chart is interpolating to arithmetic precision: pooled deviance {pooled_deviance:.6e} does not exceed the forward bound {deviance_roundoff:.6e} on its formation from pooled response energy {pooled_response_energy:.6e}"
-        );
-    }
-
-    let inverse_hessian = gaussian_reml_inverse_hessian_from_cache(&fit.cache, fit.lambda)?;
-    let penalty_pseudoinverse = gaussian_reml_penalty_pseudoinverse_from_cache(&fit.cache)?;
-    let mut gradient = Array2::<f64>::zeros((p, p));
-    for row in 0..p {
-        for col in 0..p {
-            gradient[[row, col]] = 0.5
-                * (d as f64)
-                * (fit.lambda * inverse_hessian[[col, row]] - penalty_pseudoinverse[[col, row]]);
-        }
-    }
-    let deviance_scale = 0.5 * shared_nu * fit.lambda / pooled_deviance;
-    for output in 0..d {
-        add_rank_one_penalty_vjp(
-            deviance_scale,
-            fit.coefficients.column(output),
-            &mut gradient,
-        );
-    }
-    for row in 0..p {
-        for col in (row + 1)..p {
-            let mean = 0.5 * (gradient[[row, col]] + gradient[[col, row]]);
-            gradient[[row, col]] = mean;
-            gradient[[col, row]] = mean;
-        }
-    }
-    if gradient.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient produced a non-finite value"
-        );
-    }
-    Ok(gradient)
 }
 
 fn gaussian_reml_multi_closed_form_from_parts(
@@ -3634,88 +3352,6 @@ fn dense_xt_diag_y(
     fast_xt_diag_y(&x, &w, &y)
 }
 
-/// Build eigen caches for K problems that share the same penalty matrix in a
-/// single phased pipeline. X'WX construction is batched by the caller; each
-/// cache then uses the same Cholesky/eigendecomposition implementation as the
-/// single-fit path.
-pub fn build_gaussian_reml_eigen_cache_batched(
-    xtwx_matrices: Vec<Array2<f64>>,
-    penalty: ArrayView2<'_, f64>,
-    nullspace_dim: Option<usize>,
-) -> Vec<Result<GaussianRemlEigenCache, EstimationError>> {
-    let penalty_owned = canonicalize_penalty(penalty);
-    let penalty = penalty_owned.view();
-    let k = xtwx_matrices.len();
-    if k == 0 {
-        return Vec::new();
-    }
-    let fingerprints: Vec<u64> = xtwx_matrices.iter().map(array2_bits_fingerprint).collect();
-
-    let p = xtwx_matrices[0].nrows();
-    let uniform_square = p > 0 && xtwx_matrices.iter().all(|matrix| matrix.dim() == (p, p));
-    if uniform_square && k > 1 {
-        let mut lower_matrices = xtwx_matrices.clone();
-        // A `NotPositiveDefinite` batch verdict falls to the per-block path so
-        // each block gets its own definiteness verdict instead of one block
-        // failing every other block.
-        if gam_gpu::try_cholesky_batched_lower_inplace(&mut lower_matrices)
-            == Some(gam_gpu::CholeskyVerdict::Factored)
-        {
-            // The batched penalty transform is an optional accelerator. On
-            // failure we must NOT fabricate an empty Vec (indexing it per-block
-            // would silently drop the transform for every block and could index
-            // out of range) — instead route every block through the same
-            // no-GPU-transform path used when the batched transform is
-            // unavailable, which recomputes the whitened penalty on CPU from the
-            // already-valid Cholesky factor `lower`.
-            let transforms = batched_whitened_penalty_transforms(&lower_matrices, penalty);
-            return lower_matrices
-                .into_iter()
-                .enumerate()
-                .map(|(b, lower)| {
-                    let precomputed_transform = transforms.as_ref().map(|t| t[b].clone());
-                    gaussian_reml_eigen_cache_from_lower_with_transform(
-                        lower,
-                        penalty,
-                        nullspace_dim,
-                        fingerprints[b],
-                        precomputed_transform,
-                    )
-                })
-                .collect();
-        }
-    }
-
-    xtwx_matrices.into_iter()
-        .map(|xtwx| gaussian_reml_eigen_cache_from_xtwx(xtwx, penalty, nullspace_dim))
-        .collect()
-}
-
-fn batched_whitened_penalty_transforms(
-    lowers: &[Array2<f64>],
-    penalty: ArrayView2<'_, f64>,
-) -> Option<Vec<Array2<f64>>> {
-    let first = lowers.first()?;
-    let p = first.nrows();
-    if p == 0 || first.ncols() != p || lowers.iter().any(|lower| lower.dim() != (p, p)) {
-        return None;
-    }
-    let mut linv_stack = Array3::<f64>::zeros((lowers.len(), p, p));
-    for (idx, lower) in lowers.iter().enumerate() {
-        let l_inv = invert_lower_triangular(lower).ok()?;
-        linv_stack.slice_mut(s![idx, .., ..]).assign(&l_inv);
-    }
-    let penalty_in_metric = gam_gpu::try_fast_ab_broadcast_b_batched(linv_stack.view(), penalty)?;
-    let transformed =
-        gam_gpu::try_fast_abt_strided_batched(penalty_in_metric.view(), linv_stack.view())?;
-    Some(
-        transformed
-            .axis_iter(Axis(0))
-            .map(|matrix| matrix.to_owned())
-            .collect(),
-    )
-}
-
 pub(crate) fn build_gaussian_reml_eigen_cache_with_nullspace_dim(
     x: ArrayView2<'_, f64>,
     penalty: ArrayView2<'_, f64>,
@@ -4077,43 +3713,12 @@ fn gaussian_reml_weights(
     }
 }
 
-fn gaussian_reml_eigen_cache_from_xtwx(
-    xtwx: Array2<f64>,
-    penalty: ArrayView2<'_, f64>,
-    nullspace_dim: Option<usize>,
-) -> Result<GaussianRemlEigenCache, EstimationError> {
-    let xtwx_fingerprint = array2_bits_fingerprint(&xtwx);
-    let lower = gaussian_reml_cholesky_lower(xtwx)?;
-    gaussian_reml_eigen_cache_from_lower(lower, penalty, nullspace_dim, xtwx_fingerprint)
-}
-
-/// Cache-build entry point for callers that have already computed `L =
-/// chol(X'WX, lower)`. Used by the batched K-way fit path so a single
-/// `cusolverDnDpotrfBatched` call factors all K matrices, then each cache
-/// finishes per-fit without re-doing the Cholesky.
+/// The eigen cache of `X'WX = L·Lᵀ`, from its lower factor `L`.
 pub(crate) fn gaussian_reml_eigen_cache_from_lower(
     lower: Array2<f64>,
     penalty: ArrayView2<'_, f64>,
     nullspace_dim: Option<usize>,
     xtwx_fingerprint: u64,
-) -> Result<GaussianRemlEigenCache, EstimationError> {
-    gaussian_reml_eigen_cache_from_lower_with_transform(
-        lower,
-        penalty,
-        nullspace_dim,
-        xtwx_fingerprint,
-        None,
-    )
-}
-
-/// Cache-build variant that accepts a pre-computed whitened penalty
-/// `L⁻¹·S·L⁻ᵀ`. Callers pass `None` to compute it from the Cholesky factor.
-fn gaussian_reml_eigen_cache_from_lower_with_transform(
-    lower: Array2<f64>,
-    penalty: ArrayView2<'_, f64>,
-    nullspace_dim: Option<usize>,
-    xtwx_fingerprint: u64,
-    precomputed_transform: Option<Array2<f64>>,
 ) -> Result<GaussianRemlEigenCache, EstimationError> {
     let p = lower.nrows();
     if lower.ncols() != p {
@@ -4135,37 +3740,28 @@ fn gaussian_reml_eigen_cache_from_lower_with_transform(
         .filter(|&&value| value > natural_tolerance)
         .count();
     let nullity = p - penalty_rank;
-    let (mut penalty_eigenvalues, eigenvectors) = match precomputed_transform {
-        Some(transformed) => transformed
-            .eigh(Side::Lower)
-            .map_err(EstimationError::EigendecompositionFailed)?,
-        None => {
-            // S = C'C. Singular values of C L^-T preserve relative accuracy
-            // without forming the ill-conditioned squared operator L^-1 S L^-T.
-            let root_transpose = Array2::from_shape_fn((p, p), |(row, col)| {
-                if col < nullity {
-                    0.0
-                } else {
-                    natural_eigenvectors[[row, col]] * natural_eigenvalues[col].sqrt()
-                }
-            });
-            let whitened_root = solve_lower_triangular_matrix(&lower, &root_transpose)?;
-            let (_, singular, vt) = whitened_root
-                .t()
-                .svd(false, true)
-                .map_err(EstimationError::EigendecompositionFailed)?;
-            let vt = vt.ok_or_else(|| {
-                EstimationError::FitResultInvariantViolated(
-                    "the whitened penalty root's SVD returned no right factor although one \
-                     was requested"
-                        .to_string(),
-                )
-            })?;
-            let values = Array1::from_shape_fn(p, |col| singular[p - 1 - col].powi(2));
-            let vectors = Array2::from_shape_fn((p, p), |(row, col)| vt[[p - 1 - col, row]]);
-            (values, vectors)
+    // S = C'C. Singular values of C L^-T preserve relative accuracy
+    // without forming the ill-conditioned squared operator L^-1 S L^-T.
+    let root_transpose = Array2::from_shape_fn((p, p), |(row, col)| {
+        if col < nullity {
+            0.0
+        } else {
+            natural_eigenvectors[[row, col]] * natural_eigenvalues[col].sqrt()
         }
-    };
+    });
+    let whitened_root = solve_lower_triangular_matrix(&lower, &root_transpose)?;
+    let (_, singular, vt) = whitened_root
+        .t()
+        .svd(false, true)
+        .map_err(EstimationError::EigendecompositionFailed)?;
+    let vt = vt.ok_or_else(|| {
+        EstimationError::FitResultInvariantViolated(
+            "the whitened penalty root's SVD returned no right factor although one was requested"
+                .to_string(),
+        )
+    })?;
+    let mut penalty_eigenvalues = Array1::from_shape_fn(p, |col| singular[p - 1 - col].powi(2));
+    let eigenvectors = Array2::from_shape_fn((p, p), |(row, col)| vt[[p - 1 - col, row]]);
     // Rank tolerance must be RELATIVE to the largest eigenvalue — never
     // floored at an absolute value. The old `.max(1.0)` clamped the
     // tolerance up whenever max|eig| < 1, classifying genuine modes as
@@ -4216,29 +3812,6 @@ fn gaussian_reml_eigen_cache_from_lower_with_transform(
         penalty_rank,
         nullity,
     })
-}
-
-fn gaussian_reml_cholesky_lower(xtwx: Array2<f64>) -> Result<Array2<f64>, EstimationError> {
-    // The cache whitens by X'WX, so X'WX itself must factor. A failed Cholesky
-    // means the unpenalized Gram is numerically singular, which is the same
-    // verdict `weighted_design_qr` reaches from the design. Adding a diagonal
-    // ridge here would build the cache of `X'WX + δI`, a different model whose
-    // `logdet_xtwx` is the log of δ (#3090), so the failure is reported.
-    let mut gpu_candidate = xtwx.clone();
-    match gam_gpu::try_cholesky_lower_inplace(&mut gpu_candidate) {
-        Some(gam_gpu::CholeskyVerdict::Factored) => return Ok(gpu_candidate),
-        Some(gam_gpu::CholeskyVerdict::NotPositiveDefinite) => {
-            return Err(EstimationError::ModelIsUnidentified {
-                context: "the unpenalized Gram X'WX is not positive definite",
-            });
-        }
-        None => {}
-    }
-    xtwx.cholesky(Side::Lower)
-        .map(|chol| chol.lower_triangular())
-        .map_err(|_| EstimationError::ModelIsUnidentified {
-            context: "the unpenalized Gram X'WX is not positive definite",
-        })
 }
 
 fn validate_gaussian_reml_eigen_cache(
@@ -5611,15 +5184,6 @@ fn evaluate_reml_profile(
     eval
 }
 
-fn invert_lower_triangular(lower: &Array2<f64>) -> Result<Array2<f64>, EstimationError> {
-    let n = lower.nrows();
-    if lower.ncols() != n {
-        crate::bail_invalid_estim!("lower-triangular solve requires a square matrix");
-    }
-    let eye = Array2::eye(n);
-    solve_lower_triangular_matrix(lower, &eye)
-}
-
 fn solve_lower_triangular_matrix(
     lower: &Array2<f64>,
     rhs: &Array2<f64>,
@@ -6730,115 +6294,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shared_dispersion_pools_projection_exact_and_missed_outputs() {
-        let n = 12usize;
-        let mut x = Array2::<f64>::zeros((n, 2));
-        let mut y = Array2::<f64>::zeros((n, 2));
-        for row in 0..n {
-            let t = row as f64 - 5.5;
-            x[[row, 0]] = 1.0;
-            x[[row, 1]] = t;
-            // The first ambient output is exactly the chart coordinate: this is
-            // the tautological zero-residual channel a PCA chart creates.
-            y[[row, 0]] = t;
-            // The second output is deliberately outside the linear chart.
-            y[[row, 1]] = if row % 2 == 0 { -2.0 } else { 3.0 };
-        }
-        let penalty = Array2::<f64>::zeros((2, 2));
-        let fit = gaussian_reml_multi_shared_dispersion_closed_form(
-            x.view(),
-            y.view(),
-            penalty.view(),
-            None,
-            None,
-        )
-        .expect("shared-dispersion vector REML fit");
-
-        assert_eq!(fit.sigma2[0].to_bits(), fit.sigma2[1].to_bits());
-        let mut pooled_rss = 0.0_f64;
-        for row in 0..n {
-            for output in 0..2 {
-                let residual = y[[row, output]] - fit.fitted[[row, output]];
-                pooled_rss += residual * residual;
-            }
-        }
-        let shared_nu = (2 * (n - fit.cache.nullity)) as f64;
-        let expected_sigma2 = pooled_rss / shared_nu;
-        assert!(expected_sigma2 > 0.0);
-        assert!(
-            (fit.sigma2[0] - expected_sigma2).abs()
-                <= f64::EPSILON.sqrt() * expected_sigma2.max(1.0),
-            "shared sigma2 {} must equal pooled vector deviance / shared dof {}",
-            fit.sigma2[0],
-            expected_sigma2
-        );
-    }
-
-    #[test]
-    fn shared_dispersion_penalty_envelope_gradient_matches_refitted_direction() {
-        let n = 24usize;
-        let mut x = Array2::<f64>::zeros((n, 3));
-        let mut y = Array2::<f64>::zeros((n, 2));
-        for row in 0..n {
-            let t = -1.0 + 2.0 * row as f64 / (n - 1) as f64;
-            x[[row, 0]] = 1.0;
-            x[[row, 1]] = t;
-            x[[row, 2]] = t * t;
-            y[[row, 0]] = 0.3 + 1.2 * t - 0.8 * t * t + 0.04 * (7.0 * t).sin();
-            y[[row, 1]] = -0.2 + 0.5 * t + 0.4 * t * t + 0.03 * (5.0 * t).cos();
-        }
-        let penalty = array![[0.0, 0.0, 0.0], [0.0, 0.7, 0.1], [0.0, 0.1, 1.4]];
-        let direction = array![[0.0, 0.0, 0.0], [0.0, 0.3, -0.08], [0.0, -0.08, 0.6]];
-        let fit = gaussian_reml_multi_shared_dispersion_closed_form(
-            x.view(),
-            y.view(),
-            penalty.view(),
-            None,
-            None,
-        )
-        .unwrap();
-        let gradient = gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit(
-            x.view(),
-            y.view(),
-            penalty.view(),
-            None,
-            &fit,
-        )
-        .unwrap();
-        let analytic = gradient
-            .iter()
-            .zip(direction.iter())
-            .map(|(gradient, direction)| gradient * direction)
-            .sum::<f64>();
-
-        let step = f64::EPSILON.cbrt();
-        let plus_penalty = &penalty + &(direction.mapv(|value| step * value));
-        let minus_penalty = &penalty - &(direction.mapv(|value| step * value));
-        let plus = gaussian_reml_multi_shared_dispersion_closed_form(
-            x.view(),
-            y.view(),
-            plus_penalty.view(),
-            None,
-            Some(fit.rho),
-        )
-        .unwrap();
-        let minus = gaussian_reml_multi_shared_dispersion_closed_form(
-            x.view(),
-            y.view(),
-            minus_penalty.view(),
-            None,
-            Some(fit.rho),
-        )
-        .unwrap();
-        let numerical = (plus.reml_score - minus.reml_score) / (2.0 * step);
-        let scale = analytic.abs().max(numerical.abs()).max(1.0);
-        assert!(
-            (analytic - numerical).abs() <= 2.0e-5 * scale,
-            "shared-dispersion penalty envelope derivative mismatch: analytic={analytic}, refitted={numerical}"
-        );
-    }
-
     /// A block's eigen cache and projected response from an algebraic Gram `G = L·Lᵀ`
     /// and right-hand side `XᵀWy = L·head`, the form a design's Householder factor
     /// hands [`block_orthogonal_eval`]. Returns them with `‖head‖²` per output, the
@@ -6848,7 +6303,7 @@ mod tests {
         rhs: &Array2<f64>,
         penalty: &Array2<f64>,
     ) -> (GaussianRemlEigenCache, Array2<f64>, Array1<f64>) {
-        let lower = gaussian_reml_cholesky_lower(gram.clone()).unwrap();
+        let lower = gram.cholesky(Side::Lower).unwrap().lower_triangular();
         let head = solve_lower_triangular_matrix(&lower, rhs).unwrap();
         let cache = gaussian_reml_eigen_cache_from_lower(
             lower,
@@ -7368,8 +6823,10 @@ mod tests {
                 let rhs = dense_xt_diag_y(design.view(), weight.view(), y.view());
                 let ridge = Array2::<f64>::eye(p_block) * lambda;
                 let hessian = canonicalize_penalty((&gram + &ridge).view());
-                let lower =
-                    gaussian_reml_cholesky_lower(hessian).expect("the block Hessian factors");
+                let lower = hessian
+                    .cholesky(Side::Lower)
+                    .expect("the block Hessian factors")
+                    .lower_triangular();
                 let forward = solve_lower_triangular_matrix(&lower, &rhs).unwrap();
                 let beta = solve_upper_triangular_matrix(&lower.t().to_owned(), &forward).unwrap();
                 explained += (&rhs * &beta).sum();
@@ -8170,100 +7627,16 @@ mod tests {
     }
 
     #[test]
-    fn batched_eigen_cache_matches_per_fit_build() {
-        // Three K=3 problems sharing the same penalty matrix. The batched
-        // pipeline must produce caches that are bit-exact identical to what
-        // the per-fit `gaussian_reml_eigen_cache_from_xtwx` builder produces,
-        // regardless of whether the GPU batched Cholesky kicks in or the
-        // helper falls through to per-fit Cholesky.
-        let xtwx_a = array![[4.0, 1.0], [1.0, 3.0]];
-        let xtwx_b = array![[2.5, -0.5], [-0.5, 1.7]];
-        let xtwx_c = array![[7.2, 0.3], [0.3, 5.1]];
-        let penalty = array![[0.0, 0.0], [0.0, 1.0]];
-
-        let batched = build_gaussian_reml_eigen_cache_batched(
-            vec![xtwx_a.clone(), xtwx_b.clone(), xtwx_c.clone()],
-            penalty.view(),
-            None,
-        );
-        assert_eq!(batched.len(), 3);
-
-        for (xtwx, batched_cache) in [&xtwx_a, &xtwx_b, &xtwx_c].into_iter().zip(batched.iter()) {
-            let single = gaussian_reml_eigen_cache_from_xtwx(xtwx.clone(), penalty.view(), None)
-                .expect("per-fit cache");
-            let batched_cache = batched_cache.as_ref().expect("batched cache");
-            assert_eq!(batched_cache.penalty_rank, single.penalty_rank);
-            assert_eq!(batched_cache.nullity, single.nullity);
-            assert_eq!(batched_cache.xtwx_fingerprint, single.xtwx_fingerprint);
-            assert_eq!(
-                batched_cache.penalty_fingerprint,
-                single.penalty_fingerprint
-            );
-            assert!((batched_cache.logdet_xtwx - single.logdet_xtwx).abs() <= 1.0e-12);
-            assert!(
-                (batched_cache.logdet_penalty_positive - single.logdet_penalty_positive).abs()
-                    <= 1.0e-12
-            );
-            for (a, b) in batched_cache
-                .penalty_eigenvalues
-                .iter()
-                .zip(single.penalty_eigenvalues.iter())
-            {
-                assert!((a - b).abs() <= 1.0e-12);
-            }
-            for ((a, b), _) in batched_cache
-                .coefficient_basis
-                .iter()
-                .zip(single.coefficient_basis.iter())
-                .zip(0..)
-            {
-                assert!((a - b).abs() <= 1.0e-12);
-            }
-        }
-    }
-
-    #[test]
-    fn batched_eigen_cache_rejects_singular_gram_instead_of_ridging_it() {
-        // #3090: a Gram whose Cholesky fails used to be retried at
-        // `X'WX + δI` for a geometric δ schedule, and the cache of that
-        // different model came back as `Ok`. Its `logdet_xtwx` is then the log
-        // of the invented ridge, not of the data. The Gram-only batched path
-        // has no design to rank-reveal, so it must refuse a singular Gram
-        // rather than invent a ridge, and its well-posed siblings must be
-        // unaffected. (The design-based builder resolves an identified
-        // singular Gram exactly through the penalty pencil, #3366; with a
-        // penalty that vanishes on null(X) the design is unidentified and it
-        // refuses too.)
-        let singular = array![[1.0, 1.0], [1.0, 1.0]];
-        let regular = array![[4.0, 1.0], [1.0, 3.0]];
-        let penalty = array![[0.0, 0.0], [0.0, 1.0]];
+    fn an_unidentified_design_has_no_eigen_cache_3090() {
+        // The penalty vanishes on null(X), so no smoothing parameter identifies the
+        // coefficients. The build refuses; it must not add a ridge to X'WX, whose
+        // logdet would then be the log of the ridge.
         let design = array![[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]];
         let blind_penalty = array![[1.0, 1.0], [1.0, 1.0]];
         assert!(matches!(
             build_gaussian_reml_eigen_cache_with_nullspace_dim(
                 design.view(), blind_penalty.view(), None, None,
             ),
-            Err(EstimationError::ModelIsUnidentified { .. })
-        ));
-
-        let batched = build_gaussian_reml_eigen_cache_batched(
-            vec![singular.clone(), regular.clone()],
-            penalty.view(),
-            None,
-        );
-        assert_eq!(batched.len(), 2);
-        match &batched[0] {
-            Err(EstimationError::ModelIsUnidentified { .. }) => {}
-            Err(other) => panic!("singular Gram gave the wrong error: {other}"),
-            Ok(cache) => panic!(
-                "singular Gram produced a cache with logdet_xtwx={:.6e}",
-                cache.logdet_xtwx
-            ),
-        }
-        let regular_cache = batched[1].as_ref().expect("regular Gram factors");
-        assert!((regular_cache.logdet_xtwx - 11.0_f64.ln()).abs() <= 1.0e-12);
-        assert!(matches!(
-            gaussian_reml_eigen_cache_from_xtwx(singular, penalty.view(), None),
             Err(EstimationError::ModelIsUnidentified { .. })
         ));
     }
@@ -9870,7 +9243,6 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
             nullity: 3,
         }
     }
-
 
     /// The classification and the rank are the same question asked once.
     #[test]
