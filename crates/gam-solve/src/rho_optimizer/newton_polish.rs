@@ -388,10 +388,10 @@ pub(super) fn polish_the_mint(
 /// one problem may stop anywhere inside that, so a row of weight `k` and `k` copies of it, or
 /// two starts, published fits that differed in the fourth digit. In Newton's quadratic region
 /// a step or two removes the difference. So the mint takes full Newton steps while `λ̂²` is
-/// above the criterion's own rounding `band_f` and falls at the quadratic rate, which it does
-/// not on a flat tail. The point is certified already: where a step raises the criterion,
-/// enters a rail margin or does not certify, the point stays (`None`), and `probes_ran` says
-/// that the evaluator has left it.
+/// above the criterion's own rounding `band_f` and falls at the quadratic rate. On an
+/// exponential tail it does not: one step of one e-fold shows that, and it is the last. The
+/// point is certified already: where a step raises the criterion, enters a rail margin or does
+/// not certify, the point stays (`None`), and `probes_ran` says that the evaluator has left it.
 pub(super) fn settle_the_mint(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -460,6 +460,10 @@ pub(super) fn settle_the_mint(
                  from it does not certify: {error}"
             ),
         }
+    }
+    // The point is evaluated again as it was judged, not from the trial's inner mode.
+    if super::run::terminal_state_is_reset(obj, config) {
+        obj.reset();
     }
     Ok(None)
 }
