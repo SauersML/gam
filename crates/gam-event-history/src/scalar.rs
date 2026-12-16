@@ -7,7 +7,37 @@
 //! derivative stack of the outer real function, so no derivative channel is
 //! ever approximated.
 
+use gam_math::jet_scalar::{OneSeed, TwoSeed};
 use gam_math::nested_dual::JetField;
+
+/// A jet that states the highest total order of the derivatives it carries. A jet
+/// minus its own value is nilpotent of that degree, so a polynomial through real
+/// nodes needs no more Taylor terms than that at a jet point.
+pub(crate) trait Jet: JetField {
+    const ORDER: usize;
+
+    /// `self += factor · other` in the channels of total order at most `order`: all
+    /// that is left of a term which a nilpotent factor of degree `ORDER − order` goes
+    /// on to multiply. This one adds every channel, which is right for any jet and
+    /// costs a small one nothing.
+    #[inline]
+    fn accumulate(&mut self, other: &Self, factor: f64, order: usize) {
+        debug_assert!(order <= Self::ORDER);
+        *self = self.add(&other.scale(factor));
+    }
+}
+
+impl Jet for f64 {
+    const ORDER: usize = 0;
+}
+
+impl Jet for OneSeed<0> {
+    const ORDER: usize = 1;
+}
+
+impl Jet for TwoSeed<0> {
+    const ORDER: usize = 2;
+}
 
 /// `W` independent tangent directions over another jet, every channel itself
 /// an `S`. One level carries a block of first derivatives. Two levels,
@@ -27,6 +57,20 @@ impl<S: JetField, const W: usize> Rows<S, W> {
     pub fn seed(base: S, tangents: [f64; W]) -> Self {
         let rows = std::array::from_fn(|k| base.constant_like(tangents[k]));
         Self { base, rows }
+    }
+}
+
+impl<S: Jet, const W: usize> Jet for Rows<S, W> {
+    const ORDER: usize = S::ORDER + 1;
+
+    #[inline]
+    fn accumulate(&mut self, other: &Self, factor: f64, order: usize) {
+        self.base.accumulate(&other.base, factor, order.min(S::ORDER));
+        if order > 0 {
+            for (row, term) in self.rows.iter_mut().zip(&other.rows) {
+                row.accumulate(term, factor, order - 1);
+            }
+        }
     }
 }
 
@@ -153,6 +197,10 @@ impl<const W: usize> Tangent<W> {
     pub(crate) fn seeded(value: f64, grad: [f64; W]) -> Self {
         Self { value, grad }
     }
+}
+
+impl<const W: usize> Jet for Tangent<W> {
+    const ORDER: usize = 1;
 }
 
 impl<const W: usize> JetField for Tangent<W> {

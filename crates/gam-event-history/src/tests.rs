@@ -1,6 +1,6 @@
 use super::chain::{
-    AtomTransition, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor, SplitDensity,
-    backward_axis_bases, interpolate_at_inner_points,
+    AtomTransition, BackwardKernel, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor,
+    SplitDensity, axis_order,
 };
 use super::cohort::{
     CovariateSegment, Event, EventHistoryCohort, MarkKind, SubjectHistory, SubjectNodes,
@@ -48,8 +48,7 @@ fn gaussian(x: f64, mean: f64, variance: f64) -> f64 {
 fn rank_stop_explanation(
     path: &[RankStep],
     certified_order: usize,
-    max_nodes: usize,
-    tolerance: f64,
+    size: crate::family::EvaluationSize,
 ) -> Result<String, String> {
     let Some(last) = path.last() else {
         return Ok("no proposal at rank 0".to_string());
@@ -68,15 +67,10 @@ fn rank_stop_explanation(
                     growth.gauss_hermite_order
                 ));
             }
-            // The raised rung `2·order − 1` is certifiable iff its own check,
-            // `2·(2·order − 1) − 1`, keeps the interpolant's roundoff within the
-            // tolerance over the longest subject.
             let raised = 2 * certified_order - 1;
-            // Over the incumbent's axes and the proposed factor's (gam#4585).
-            let checkable = crate::family::certifiable(raised, last.rank + 1, max_nodes, tolerance);
-            if checkable {
+            if crate::family::certifiable(raised, size) {
                 return Err(format!(
-                    "order {raised} is certifiable over {max_nodes} nodes, so growth did not stop at the top rung"
+                    "order {raised} is certifiable, so growth did not stop at the top rung"
                 ));
             }
             Ok(format!(
@@ -101,12 +95,11 @@ fn rank_stop_explanation(
 }
 
 /// The fit's stop is explained, and the fit-level accessor agrees with its path.
-fn assert_rank_stop_explained(fit: &EventHistoryFit, spec: &EventHistorySpec) -> String {
+fn assert_rank_stop_explained(fit: &EventHistoryFit) -> String {
     let stop = rank_stop_explanation(
         &fit.rank_path,
         fit.quadrature.gauss_hermite_order,
-        fit.nodes.max_subject_nodes(),
-        spec.quadrature_tolerance,
+        crate::family::EvaluationSize::grown(&fit.family),
     )
     .expect("the rank path's stop must be explained");
     assert_eq!(
@@ -119,14 +112,15 @@ fn assert_rank_stop_explained(fit: &EventHistoryFit, spec: &EventHistorySpec) ->
 
 /// The mutant control for [`rank_stop_explanation`]: a stop at the top
 /// certifiable rung with its verdict is explained, and the same step with the
-/// verdict dropped is not. At 449 nodes order 11 is the top certifiable rung
-/// (job 1150580: its check at order 21 held, and order 21's check at order 41,
-/// Lebesgue constant 1.154e13, did not).
+/// verdict dropped is not. The size is grown until order 11 is the top
+/// certifiable rung: order 21's check, at order 41, is over the memory budget,
+/// and order 17's, at order 33, is not.
 #[test]
 fn a_rank_stop_with_its_verdict_dropped_is_unexplained() {
-    let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
-    // Rank 0: the rank-1 proposal's curvature is read over one latent axis, the axis
-    // count at which order 11 is the top certifiable rung at 449 nodes (gam#4585).
+    let mut size = crate::family::EvaluationSize { axes: 1, nodes: 1, marks: 1, width: 3 };
+    while crate::family::certifiable(21, size) {
+        size.nodes += size.nodes / 10 + 1;
+    }
     let step = RankStep {
         rank: 0,
         score_eigenvalue: 2.9636,
@@ -145,15 +139,15 @@ fn a_rank_stop_with_its_verdict_dropped_is_unexplained() {
             reason: "no Gauss-Hermite rung above order 11 checks the added-factor curvature".to_string(),
         }),
     };
-    assert!(rank_stop_explanation(std::slice::from_ref(&step), 11, 449, tolerance).is_ok());
+    assert!(rank_stop_explanation(std::slice::from_ref(&step), 11, size).is_ok());
     let mut dropped = step.clone();
     dropped.growth_unresolved = None;
-    assert!(rank_stop_explanation(&[dropped], 11, 449, tolerance).is_err());
+    assert!(rank_stop_explanation(&[dropped], 11, size).is_err());
     let mut wrong_rung = step;
     if let Some(growth) = wrong_rung.growth_unresolved.as_mut() {
         growth.gauss_hermite_order = 9;
     }
-    assert!(rank_stop_explanation(&[wrong_rung], 9, 449, tolerance).is_err());
+    assert!(rank_stop_explanation(&[wrong_rung], 9, size).is_err());
 }
 
 fn subject(times: &[f64], exposures: &[f64], counts: &[Vec<f64>]) -> SubjectNodes {
@@ -220,9 +214,9 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
     let mut previous_error = f64::INFINITY;
     for order in [9, 15, 21] {
         let gh = GaussHermite::new(order).expect("rule");
-        let from = Grid::new(&gh, &[0.0], &[1.0], &0.0);
+        let from = Grid::standard(&gh, vec![0], &0.0);
         // The next node's grid, at the predicted moments.
-        let to = Grid::new(&gh, &[phi * mean], &[(phi * phi * variance + q).sqrt()], &0.0);
+        let to = from.at(&gh, vec![phi * mean], &[phi * phi * variance + q]);
         let density = SplitDensity {
             smooth: (0..from.size())
                 .map(|i| gaussian(*from.coordinate(i, 0), 0.0, 1.0).ln() - log_c)
@@ -238,7 +232,7 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
             },
         };
         let kernel = ForwardKernel::new(&gh, &from, &density, &to, &[AtomTransition::new(&kappa)]);
-        let predicted = kernel.log_predicted(to.size());
+        let predicted = kernel.log_predicted();
         let mut error = 0.0_f64;
         for (j, &log_p) in predicted.iter().enumerate() {
             let z = *to.coordinate(j, 0);
@@ -259,8 +253,8 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
 #[test]
 fn forward_kernel_is_exact_on_a_gaussian() {
     let gh = GaussHermite::new(15).expect("rule");
-    let from = Grid::new(&gh, &[0.1], &[0.9], &0.0);
-    let to = Grid::new(&gh, &[0.4], &[0.5], &0.0);
+    let from = Grid::new(&gh, vec![0.1], vec![0.9], vec![0], &0.0);
+    let to = Grid::new(&gh, vec![0.4], vec![0.5], vec![0], &0.0);
     let kappa = 0.35;
     let transition = AtomTransition::new(&kappa);
     let phi = (-kappa).exp();
@@ -277,9 +271,9 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         .collect();
     let kernel =
         ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &[transition.clone()]);
-    let predicted = kernel.log_predicted(to.size());
+    let predicted = kernel.log_predicted();
     let tau2 = phi * phi * sigma0 * sigma0 + q;
-    for j in 0..to.size() {
+    for (j, row) in kernel.rows().enumerate() {
         let z = *to.coordinate(j, 0);
         let exact = gaussian(z, phi * mu0, tau2).ln();
         assert!(
@@ -289,8 +283,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         );
         // The row's conditional expectation of z is the exact posterior mean
         // of the source given the target.
-        let row = kernel.row(j);
-        let transfer = kernel.transfer(j, &row.weights);
+        let transfer = row.transfer();
         let mean: f64 = (0..from.size())
             .map(|i| transfer[i] * from.coordinate(i, 0))
             .sum();
@@ -302,11 +295,13 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     }
     // The backward interpolation reproduces a constant at every inner point
     // and a linear function wherever the inner point lies inside the hull.
-    let bases = backward_axis_bases(&gh, &from, &to, &[transition]);
+    let transitions = [transition];
+    let backward = BackwardKernel::new(&gh, &to, &transitions);
+    let (inner, _) = gh.normal_rule(q.sqrt() / to.factor[0]);
     let ones = vec![1.0; to.size()];
     for i in 0..from.size() {
-        let at_inner = interpolate_at_inner_points(gh.order, &bases, &ones, i);
-        assert_eq!(at_inner.len(), to.size());
+        let at_inner = backward.read(&from.state(i), &ones);
+        assert_eq!(at_inner.len(), inner.len());
         for v in at_inner {
             assert!((v - 1.0).abs() < 1e-9, "constant at inner point {i}: {v}");
         }
@@ -315,12 +310,12 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         .map(|j| 0.5 + 0.3 * to.coordinate(j, 0))
         .collect();
     let spread = (2.0 * q).sqrt();
-    let hull = gh.nodes[gh.order - 1] * std::f64::consts::SQRT_2 * to.axes[0].sigma;
+    let hull = gh.nodes[gh.order - 1] * std::f64::consts::SQRT_2 * to.factor[0];
     for i in 0..from.size() {
-        let at_inner = interpolate_at_inner_points(gh.order, &bases, &linear, i);
-        for (l, &x) in gh.nodes.iter().enumerate() {
+        let at_inner = backward.read(&from.state(i), &linear);
+        for (l, &x) in inner.iter().enumerate() {
             let zeta = phi * from.coordinate(i, 0) + spread * x;
-            if (zeta - to.axes[0].mu).abs() < hull {
+            if (zeta - to.centre[0]).abs() < hull {
                 let exact = 0.5 + 0.3 * zeta;
                 let got = at_inner[l];
                 assert!(
@@ -328,6 +323,55 @@ fn forward_kernel_is_exact_on_a_gaussian() {
                     "linear at ({i}, {l}): {got} vs {exact}"
                 );
             }
+        }
+    }
+}
+
+/// Two correlated atoms, one of which does not move: the prediction, the source's
+/// conditional mean and the innovation's are those of the bivariate normal law.
+#[test]
+fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
+    let gh = GaussHermite::new(21).expect("rule");
+    let transitions = [AtomTransition::new(&0.35), AtomTransition::new(&0.0)];
+    let from = Grid::standard(&gh, axis_order(&[0.35, 0.0]), &0.0)
+        .at(&gh, vec![0.1, -0.1], &[0.55, -0.15, -0.15, 0.45]);
+    assert_eq!(from.atoms, [1, 0], "the static atom's axis comes first");
+    let (mean, cov) = ([0.3, -0.2], [0.5, -0.2, -0.2, 0.4]);
+    let phi = [transitions[0].phi, transitions[1].phi];
+    let q = transitions[0].innovation;
+    let next = [phi[0] * phi[0] * cov[0] + q, phi[0] * cov[1], phi[0] * cov[2], cov[3]];
+    let to = from.at(&gh, vec![phi[0] * mean[0], mean[1]], &next);
+    // `ln N(z; m, v)` and `v⁻¹ (z − m)` in two dimensions.
+    let solve = |z: [f64; 2], m: [f64; 2], v: [f64; 4]| {
+        let (det, d) = (v[0] * v[3] - v[1] * v[2], [z[0] - m[0], z[1] - m[1]]);
+        [(v[3] * d[0] - v[1] * d[1]) / det, (v[0] * d[1] - v[2] * d[0]) / det]
+    };
+    let log_normal = |z: [f64; 2], m: [f64; 2], v: [f64; 4]| {
+        let s = solve(z, m, v);
+        let square = s[0] * (z[0] - m[0]) + s[1] * (z[1] - m[1]);
+        -0.5 * square - 0.5 * (v[0] * v[3] - v[1] * v[2]).ln() - (2.0 * std::f64::consts::PI).ln()
+    };
+    let point = |grid: &Grid<f64>, i: usize| [*grid.coordinate(i, 0), *grid.coordinate(i, 1)];
+    let log_alpha: Vec<f64> = (0..from.size()).map(|i| log_normal(point(&from, i), mean, cov)).collect();
+    let kernel = ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &transitions);
+    let predicted = kernel.log_predicted();
+    for (j, row) in kernel.rows().enumerate() {
+        let target = point(&to, j);
+        let next_mean = [phi[0] * mean[0], mean[1]];
+        let exact = log_normal(target, next_mean, next);
+        assert!((predicted[j] - exact).abs() < 1e-8, "node {j}: {} against {exact}", predicted[j]);
+        let s = solve(target, next_mean, next);
+        let transfer = row.transfer();
+        for k in 0..2 {
+            let exact = mean[k] + cov[2 * k] * phi[0] * s[0] + cov[2 * k + 1] * phi[1] * s[1];
+            let carried: f64 = transfer.iter().enumerate().map(|(i, t)| t * from.coordinate(i, k)).sum();
+            assert!((carried - exact).abs() < 1e-8, "node {j}, atom {k}: {carried} against {exact}");
+            let (u, z) = row.weights.iter().zip(kernel.innovations(j, k)).fold((0.0, 0.0), |sum, (w, (u, z))| {
+                (sum.0 + w * u, sum.1 + w * z)
+            });
+            assert!((z - exact).abs() < 1e-8, "node {j}, atom {k}: {z} against {exact}");
+            let innovation = if k == 0 { (target[0] - phi[0] * exact) / q.sqrt() } else { 0.0 };
+            assert!((u - innovation).abs() < 1e-7, "node {j}, atom {k}: {u} against {innovation}");
         }
     }
 }
@@ -1183,7 +1227,7 @@ fn fit_recovers_the_covariate_effect_and_a_positive_shared_risk_loading() {
     let mut spec = EventHistorySpec::new(vec![linear_spec()]);
     spec.gauss_hermite_order = 11;
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
-    assert_rank_stop_explained(&fit, &spec);
+    assert_rank_stop_explained(&fit);
     let beta = fit.mark_coefficients(0);
     println!(
         "[fit] {:.1}s outer_iterations={} gh_order={} beta={:?} loading={} rate={} log_lambda={:?}",
@@ -2029,7 +2073,7 @@ fn the_smoothed_latent_state_tracks_the_simulated_path() {
     let mut spec = EventHistorySpec::new(vec![linear_spec()]);
     spec.gauss_hermite_order = 11;
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
-    assert_rank_stop_explained(&fit, &spec);
+    assert_rank_stop_explained(&fit);
     assert!(
         fit.rank() >= 1,
         "the shared risk was not grown: {:?}",
@@ -2251,29 +2295,29 @@ fn lagrange_basis_keeps_its_derivative_within_roundoff_of_a_node() {
     for hit in 0..gh.order {
         let x = gh.nodes[hit];
         let step = 1e-6;
-        let plus = gh.lagrange_basis(&OneSeed::<0>::seeded(x + step, 1.0, 0.0));
-        let minus = gh.lagrange_basis(&OneSeed::<0>::seeded(x - step, 1.0, 0.0));
+        let plus = gh.lagrange_basis(&[x + step], 0);
+        let minus = gh.lagrange_basis(&[x - step], 0);
         for offset in [0.0, 1e-17, -1e-17, 1e-13] {
-            let on = gh.lagrange_basis(&OneSeed::<0>::seeded(x + offset, 1.0, 0.0));
+            let on = gh.lagrange_basis(&[x + offset], 1);
             for i in 0..gh.order {
-                let fd_first = (plus[i].value() - minus[i].value()) / (2.0 * step);
+                let fd_first = (plus[i] - minus[i]) / (2.0 * step);
                 let expected_value = if i == hit { 1.0 } else { 0.0 } + fd_first * offset;
                 assert!(
-                    (on[i].value() - expected_value).abs() < 1e-12 + 1e-6 * offset.abs(),
+                    (on[i] - expected_value).abs() < 1e-12 + 1e-6 * offset.abs(),
                     "node {hit} basis {i} at offset {offset}: value {} vs {expected_value}",
-                    on[i].value()
+                    on[i]
                 );
                 assert!(
-                    (on[i].eps() - fd_first).abs() < 1e-6 * (1.0 + fd_first.abs()),
+                    (on[gh.order + i] - fd_first).abs() < 1e-6 * (1.0 + fd_first.abs()),
                     "node {hit} basis {i} at offset {offset}: derivative {} vs finite difference {fd_first}",
-                    on[i].eps()
+                    on[gh.order + i]
                 );
             }
         }
     }
     // Partition of unity and exact reproduction of x^m for m below the order.
     let x = 0.371;
-    let basis = gh.lagrange_basis(&x);
+    let basis = gh.lagrange_basis(&[x], 0);
     for m in 0..gh.order {
         let reproduced: f64 = basis
             .iter()
@@ -2616,7 +2660,7 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     // Exact on linear data, inside and beyond the hull.
     let linear: Vec<f64> = gh.nodes.iter().map(|x| 0.4 - 0.7 * x).collect();
     for &x in &[-9.0, -5.0, -1.3, 0.0, 0.27, 2.9, 5.6, 8.0] {
-        let basis = gh.spline_basis(&x);
+        let basis = gh.spline_basis(&[x], 0);
         let value: f64 = basis.iter().zip(linear.iter()).map(|(b, f)| b * f).sum();
         assert!(
             (value - (0.4 - 0.7 * x)).abs() < 1e-12,
@@ -2637,7 +2681,7 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     for step in 0..200 {
         let x = gh.nodes[0] + (gh.nodes[g - 1] - gh.nodes[0]) * step as f64 / 199.0;
         let value: f64 = gh
-            .spline_basis(&x)
+            .spline_basis(&[x], 0)
             .iter()
             .zip(cubic.iter())
             .map(|(b, f)| b * f)
@@ -2648,6 +2692,16 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
             "cubic at {x}: {value} vs {exact}"
         );
     }
+    // The Taylor table is that of the same piecewise cubic: its terms give the
+    // basis at a point of the same piece, inside and beyond the hull.
+    let inside = [0, 7, 12, g - 2].map(|m| (0.5 * (gh.nodes[m] + gh.nodes[m + 1]), 0.2 * (gh.nodes[m + 1] - gh.nodes[m])));
+    for (x, step) in inside.into_iter().chain([(-9.0, 0.5), (8.0, 0.5)]) {
+        let (table, moved) = (gh.spline_basis(&[x], 4), gh.spline_basis(&[x + step], 0));
+        for (j, exact) in moved.iter().enumerate() {
+            let value: f64 = (0..5).map(|k| table[k * g + j] * step.powi(k as i32)).sum();
+            assert!((value - exact).abs() < 1e-12, "basis {j} from {x} by {step}: {value} vs {exact}");
+        }
+    }
     // Interpolates the nodal values exactly.
     let data: Vec<f64> = gh
         .nodes
@@ -2655,7 +2709,7 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
         .map(|x| (-(x * x) / 3.0).exp() * (1.0 + x))
         .collect();
     for j in 0..g {
-        let basis = gh.spline_basis(&gh.nodes[j]);
+        let basis = gh.spline_basis(&[gh.nodes[j]], 0);
         let value: f64 = basis.iter().zip(data.iter()).map(|(b, f)| b * f).sum();
         assert!(
             (value - data[j]).abs() < 1e-12,
@@ -2674,8 +2728,8 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     let mut lagrange_norm = 1.0_f64;
     for step in 0..2000 {
         let x = gh.nodes[0] + (gh.nodes[g - 1] - gh.nodes[0]) * step as f64 / 1999.0;
-        spline_norm = spline_norm.max(gh.spline_basis(&x).iter().map(|b| b.abs()).sum());
-        lagrange_norm = lagrange_norm.max(gh.lagrange_basis(&x).iter().map(|b| b.abs()).sum());
+        spline_norm = spline_norm.max(gh.spline_basis(&[x], 0).iter().map(|b| b.abs()).sum());
+        lagrange_norm = lagrange_norm.max(gh.lagrange_basis(&[x], 0).iter().map(|b| b.abs()).sum());
     }
     assert!(
         spline_norm < 3.0,
@@ -2685,7 +2739,6 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
         lagrange_norm > 100.0,
         "Lagrange operator norm {lagrange_norm}"
     );
-    assert!((gh.lebesgue_constant - lagrange_norm).abs() < 0.05 * lagrange_norm);
     let steep: Vec<f64> = gh
         .nodes
         .iter()
@@ -2703,14 +2756,14 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     for step in 0..400 {
         let x = gh.nodes[0] + (gh.nodes[g - 1] - gh.nodes[0]) * step as f64 / 399.0;
         let spline: f64 = gh
-            .spline_basis(&x)
+            .spline_basis(&[x], 0)
             .iter()
             .zip(steep.iter())
             .map(|(b, f)| b * f)
             .sum();
         spline_overshoot = spline_overshoot.max((spline - hi).max(lo - spline));
         let lagrange: f64 = gh
-            .lagrange_basis(&x)
+            .lagrange_basis(&[x], 0)
             .iter()
             .zip(steep.iter())
             .map(|(b, f)| b * f)
@@ -2733,28 +2786,203 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     );
 }
 
-#[test]
-fn lebesgue_constant_grows_with_the_order_and_is_recorded() {
-    let mut previous = 0.0;
-    for order in [5usize, 9, 17, 33] {
-        let gh = GaussHermite::new(order).expect("rule");
-        assert!(
-            gh.lebesgue_constant > previous,
-            "order {order}: {}",
-            gh.lebesgue_constant
-        );
-        previous = gh.lebesgue_constant;
+/// The log-likelihood of one mark's chain with constant gaps, by dense
+/// trapezoid quadrature: every atom has loading `loading`, an event node has no
+/// exposure and every other node has `exposure`.
+fn dense_chain_loglik(atoms: usize, loading: f64, kappa: f64, events: &[bool], exposure: f64) -> f64 {
+    let points: usize = if atoms == 1 { 801 } else { 161 };
+    let h = 18.0 / (points - 1) as f64;
+    let z: Vec<f64> = (0..points).map(|i| -9.0 + h * i as f64).collect();
+    let phi = (-kappa).exp();
+    let q = 1.0 - phi * phi;
+    let step: Vec<f64> = z
+        .iter()
+        .flat_map(|&to| z.iter().map(move |&from| gaussian(to, phi * from, q) * h))
+        .collect();
+    let size = points.pow(atoms as u32);
+    let state = |flat: usize| (0..atoms).map(move |k| (flat / points.pow(k as u32)) % points);
+    let mut p: Vec<f64> =
+        (0..size).map(|i| state(i).map(|j| gaussian(z[j], 0.0, 1.0) * h).product()).collect();
+    let mut total = 0.0;
+    for (n, &event) in events.iter().enumerate() {
+        for k in (0..atoms).filter(|_| n > 0) {
+            let stride = points.pow(k as u32);
+            p = (0..size)
+                .map(|i| {
+                    let j = (i / stride) % points;
+                    let line = i - j * stride;
+                    (0..points).map(|from| step[j * points + from] * p[line + from * stride]).sum()
+                })
+                .collect();
+        }
+        for (i, value) in p.iter_mut().enumerate() {
+            let eta = state(i).map(|j| loading * z[j]).sum::<f64>()
+                - 0.5 * atoms as f64 * loading * loading;
+            *value *= if event { eta.exp() } else { (-exposure * eta.exp()).exp() };
+        }
+        let mass: f64 = p.iter().sum();
+        total += mass.ln();
+        p.iter_mut().for_each(|value| *value /= mass);
     }
-    assert!(
-        previous > 1e3,
-        "the Lebesgue constant at order 33 is {previous}"
-    );
-    let g9 = GaussHermite::new(9).expect("rule");
-    assert!(
-        g9.lebesgue_constant < 50.0,
-        "order 9: {}",
-        g9.lebesgue_constant
-    );
+    total
+}
+
+/// The filter converges to the dense integral as the order grows, on chains
+/// whose predicted density falls off a compensator wall and is carried from
+/// grid to grid across short gaps (gam#4594). Interpolating the log density
+/// without its concavity bounds diverged on the one-atom chains at order 33.
+#[test]
+fn a_long_chain_converges_to_the_dense_integral_as_the_order_grows_4594() {
+    for (atoms, loading, kappa, exposure, orders) in [
+        (1, 2.0, 0.005, 0.05, &[9, 17, 33, 65][..]),
+        (1, 2.0, 0.02, 1.0, &[9, 17, 33, 65]),
+        (1, 3.0, 0.1, 0.3, &[9, 17, 33, 65]),
+        (2, 1.5, 0.1, 0.3, &[9, 17]),
+    ] {
+        let events: Vec<bool> = (0..30).map(|n| n % 7 == 3).collect();
+        let times: Vec<f64> = (0..events.len()).map(|n| n as f64).collect();
+        let exposures: Vec<f64> = events.iter().map(|&e| if e { 0.0 } else { exposure }).collect();
+        let counts: Vec<Vec<f64>> = events.iter().map(|&e| vec![f64::from(u8::from(e))]).collect();
+        let nodes = subject(&times, &exposures, &counts);
+        let exact = dense_chain_loglik(atoms, loading, kappa, &events, exposure);
+        let errors: Vec<f64> = orders
+            .iter()
+            .map(|&order| {
+                let inputs = SubjectInputs {
+                    nodes: &nodes,
+                    eta0: &vec![0.0; events.len()],
+                    loadings: &vec![loading; atoms],
+                    rates: &vec![kappa; atoms],
+                    time_scale: 1.0,
+                    gh: &GaussHermite::new(order).expect("rule"),
+                    continuation_gap: 0.0,
+                    designs: None,
+                    log_normaliser: None,
+                };
+                let loglik = subject_marginal(&inputs, Evaluation::Value).expect("marginal").loglik;
+                (loglik - exact).abs()
+            })
+            .collect();
+        emit(&format!("[4594] atoms {atoms} loading {loading} kappa {kappa}: errors {errors:?}"));
+        assert!(errors[1] < errors[0], "order 17 is no better than order 9: {errors:?}");
+        assert!(errors[1..].iter().all(|error| *error < 0.05), "{errors:?}");
+    }
+}
+
+/// The shorter inner rule of a small spread gives the expectation the full rule
+/// gives, on the kind of function a gap integrates: an exponential of the state
+/// inside a Poisson term.
+#[test]
+fn a_small_spread_takes_fewer_points_and_loses_nothing() {
+    let gh = GaussHermite::new(21).expect("rule");
+    let mut fewest = gh.order;
+    for spread in [0.02, 0.1, 0.3, 0.7, 1.0] {
+        let expectation = |(nodes, weights): (&[f64], &[f64])| -> f64 {
+            let integrand = |x: f64| {
+                let eta = 0.4 + 2.0 * spread * std::f64::consts::SQRT_2 * x;
+                (eta - 0.1 * eta.exp()).exp()
+            };
+            nodes.iter().zip(weights).map(|(&x, w)| w * integrand(x)).sum()
+        };
+        let short = gh.normal_rule(spread);
+        fewest = fewest.min(short.0.len());
+        let full = &gh.normal_rules[gh.order - 1];
+        let (short, full) = (expectation(short), expectation((&full.0, &full.1)));
+        assert!((short / full - 1.0).abs() < 1e-10, "spread {spread}: {short} against {full}");
+    }
+    assert!(fewest < gh.order / 2, "the smallest spread took {fewest} points");
+}
+
+/// Atoms of one rate that load on one mark are, together, one atom of loading
+/// `|a|`. The events pin their weighted sum and leave the rest free, so their
+/// joint law is a ridge. Axes of the atoms' own spreads step over it, and a higher order
+/// made the likelihood worse (gam#4594).
+#[test]
+fn two_atoms_on_one_mark_are_one_atom_of_their_joint_loading_4594() {
+    let (count, dt, rate): (usize, f64, f64) = (120, 0.05, 0.4);
+    let loadings: [f64; 2] = [1.07, 1.6];
+    let events: Vec<bool> = (0..count).map(|n| n % 4 == 3).collect();
+    let times: Vec<f64> = (0..count).map(|n| n as f64 * dt).collect();
+    let exposures: Vec<f64> = events.iter().map(|&e| if e { 0.0 } else { dt }).collect();
+    let counts: Vec<Vec<f64>> = events.iter().map(|&e| vec![f64::from(u8::from(e))]).collect();
+    let nodes = subject(&times, &exposures, &counts);
+    let loglik = |loadings: &[f64], order: usize| {
+        let inputs = SubjectInputs {
+            nodes: &nodes,
+            eta0: &vec![1.0; count],
+            loadings,
+            rates: &vec![rate; loadings.len()],
+            time_scale: 1.0,
+            gh: &GaussHermite::new(order).expect("rule"),
+            continuation_gap: 0.0,
+            designs: None,
+            log_normaliser: None,
+        };
+        subject_marginal(&inputs, Evaluation::Value).expect("marginal").loglik
+    };
+    let exact = loglik(&[loadings[0].hypot(loadings[1])], 41);
+    for order in [11, 15] {
+        let two = loglik(&loadings, order);
+        emit(&format!("[4594] two atoms at order {order}: {two}, one atom {exact}"));
+        assert!((two - exact).abs() < 0.01, "order {order}: {two} against {exact}");
+    }
+}
+
+/// Measured against the square root of the envelope, one interpolation on
+/// Hermite nodes amplifies nodal errors by a small factor at every order, where
+/// its plain norm grows exponentially.
+#[test]
+fn the_weighted_interpolation_norm_stays_small_as_the_order_grows() {
+    for order in [5usize, 9, 17, 33, 65] {
+        let norm = GaussHermite::new(order).expect("rule").interpolation_norm;
+        emit(&format!("[4594] order {order}: weighted interpolation norm {norm}"));
+        assert!(norm < 10.0, "order {order}: {norm}");
+    }
+}
+
+/// At zero loading the curvature in the loading is a quadratic form in the
+/// residuals `s = y − μ`, `Σ_{nm} s_n s_m e^{−κ|n−m|} − Σ_n y_n`, and every order
+/// integrates it exactly. The density is then linear in every bound the filter
+/// holds it to, so a bound that acted on rounding would change the curvature
+/// (gam#4594).
+#[test]
+fn the_curvature_at_zero_loading_is_exact_at_every_order_4594() {
+    use super::scalar::Rows;
+    type Second = Rows<Rows<f64, 1>, 1>;
+    let constant = |value: f64| -> Second { Rows::seed(Rows::seed(value, [0.0]), [0.0]) };
+    let count = 40;
+    let events: Vec<f64> = (0..count).map(|n| f64::from(u8::from(n % 7 == 3))).collect();
+    let exposures: Vec<f64> = events.iter().map(|y| 0.3 * (1.0 - y)).collect();
+    let times: Vec<f64> = (0..count).map(|n| n as f64).collect();
+    let nodes = subject(&times, &exposures, &events.iter().map(|&y| vec![y]).collect::<Vec<_>>());
+    let residuals: Vec<f64> = events.iter().zip(&exposures).map(|(y, mean)| y - mean).collect();
+    for kappa in [0.005, 0.1, 0.7] {
+        let mut exact = -events.iter().sum::<f64>();
+        for (n, a) in residuals.iter().enumerate() {
+            for (m, b) in residuals.iter().enumerate() {
+                exact += a * b * (-kappa * n.abs_diff(m) as f64).exp();
+            }
+        }
+        for order in [5, 9, 17, 33] {
+            let inputs = SubjectInputs {
+                nodes: &nodes,
+                eta0: &vec![constant(0.0); count],
+                loadings: &[Rows::seed(Rows::seed(0.0, [1.0]), [1.0])],
+                rates: &[constant(kappa)],
+                time_scale: 1.0,
+                gh: &GaussHermite::new(order).expect("rule"),
+                continuation_gap: 0.0,
+                designs: None,
+                log_normaliser: None,
+            };
+            let loglik = subject_marginal(&inputs, Evaluation::Value).expect("marginal").loglik;
+            let curvature = loglik.rows[0].rows[0];
+            assert!(
+                (curvature - exact).abs() < 1e-8 * (1.0 + exact.abs()),
+                "kappa {kappa}, order {order}: curvature {curvature}, exact {exact}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3378,7 +3606,7 @@ fn forecast_tiers_population_score_and_history_are_one_model_conditioned_on_more
     spec.gauss_hermite_order = 11;
     let started = std::time::Instant::now();
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
-    assert_rank_stop_explained(&fit, &spec);
+    assert_rank_stop_explained(&fit);
     let beta = fit.mark_coefficients(0);
     emit(&format!(
         "[tiers] {:.1}s beta={:?} loading={} rate={}",
@@ -5405,7 +5633,7 @@ fn finite_combined_log_rate_preserves_value_and_derivatives() {
     use super::scalar::Tangent;
     let like = Tangent::<1>::seeded(0.0, [0.0]);
     let grid = Grid::new(&GaussHermite::new(3).unwrap(),
-        &[like.constant_like(800.0)], &[like.constant_like(1.0)], &like);
+        vec![like.constant_like(800.0)], vec![like.constant_like(1.0)], vec![0], &like);
     let value = node_likelihood(&grid, &[like.constant_like(-800.0)],
         &[Tangent::seeded(1.0, [1.0])], &[0.0], &[1.0], None,
         Some(&[like]), 1, 1, false);
@@ -6401,12 +6629,9 @@ fn a_finer_rule_resolves_a_static_factor_forecasts_change_from_the_coarser_one()
 }
 
 /// A dynamic factor's order-17 forecast stays within the order-9 checked
-/// error of the oracle. Probe 1230171 measured the defect this pins: charged
-/// order 33's roundoff floor, the order-17 window stopped refining its mesh
-/// while time dominated, 5.1e-6 from the oracle where order 9 was 4.4e-8. Its
-/// own checked error is not asserted to resolve the change: the dynamic
-/// filter's roundoff is charged at order 17's Lebesgue constant, as the fit's
-/// certificate charges it, and that model is the certificate's question.
+/// error of the oracle. Charged order 33's roundoff floor, the order-17 window
+/// once stopped refining its mesh while time dominated, 5.1e-6 from the oracle
+/// where order 9 was 4.4e-8.
 #[test]
 fn a_finer_rule_keeps_a_dynamic_factor_forecast_within_the_coarser_ones_error() {
     install_test_logger();
