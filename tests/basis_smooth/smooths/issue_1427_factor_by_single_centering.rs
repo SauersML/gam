@@ -46,6 +46,10 @@ fn three_group_dataset(seed: u64, n_per_group: usize) -> gam::data::EncodedDatas
             ]));
         }
     }
+    encode(rows)
+}
+
+fn encode(rows: Vec<StringRecord>) -> gam::data::EncodedDataset {
     encode_recordswith_inferred_schema(
         ["x", "g", "y"].into_iter().map(String::from).collect(),
         rows,
@@ -60,6 +64,46 @@ fn ncols(fit: &FitResult) -> usize {
         panic!("expected a Standard Gaussian fit");
     };
     std_fit.fit.beta_flat().len()
+}
+
+/// The smooth of a level with one row, or with all its rows at one `x`, has no function that the
+/// column of the level does not have. What rounding left of it was taken for one, and the model was
+/// refused.
+#[test]
+fn a_level_at_a_single_place_has_no_curve() {
+    init_parallelism();
+    let noise = Normal::new(0.0, 0.1).expect("normal");
+    for rows_of_c in [1, 10] {
+        let mut rng = StdRng::seed_from_u64(1427);
+        let places = (0..80 + rows_of_c).map(|i| match i {
+            0..40 => ("a", i as f64 / 39.0),
+            40..80 => ("b", (i - 40) as f64 / 39.0),
+            _ => ("c", 0.3),
+        });
+        let mut truth = Vec::new();
+        let rows = places.map(|(level, x)| {
+            let angle = 2.0 * std::f64::consts::PI * x;
+            truth.push(match level {
+                "a" => angle.sin(),
+                "b" => angle.cos(),
+                _ => 2.0,
+            });
+            let y = truth[truth.len() - 1] + noise.sample(&mut rng);
+            StringRecord::from(vec![x.to_string(), level.to_string(), y.to_string()])
+        });
+        let data = encode(rows.collect());
+        let fit = fit_from_formula(&format!("y ~ s(x, by=g, k={K})"), &data, &FitConfig::default())
+            .unwrap_or_else(|error| panic!("{rows_of_c} rows at one place: {error}"));
+        // The intercept, a column for each level, and the curves of `a` and `b`.
+        assert_eq!(ncols(&fit), 1 + 3 + 2 * (K - 1), "{rows_of_c} rows at one place");
+        let FitResult::Standard(fit) = &fit else {
+            panic!("expected a Standard Gaussian fit");
+        };
+        let fitted = fit.design.design.to_dense().dot(&fit.fit.beta_flat());
+        for (row, (fitted, truth)) in fitted.iter().zip(&truth).enumerate() {
+            assert!((fitted - truth).abs() < 0.3, "row {row}: {fitted}, the truth is {truth}");
+        }
+    }
 }
 
 #[test]

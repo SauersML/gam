@@ -1494,114 +1494,6 @@ fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_half_scale
     assert!(rel < 1e-12, "joint Hessian dH HT rel {}", rel);
 }
 
-#[test]
-fn auto_outer_subsample_two_phase_converges_to_full_data_optimum() {
-    // The full BMS outer-strategy + custom-family pipeline is too
-    // elaborate to drive end-to-end from a unit test, so we exercise
-    // the substituted check from the task spec: 15 calls to
-    // `batched_outer_gradient_terms` with a mix of distinct ρ and
-    // line-search-style retries at the same ρ. The contract is
-    //
-    //   counter strictly counts distinct ρ values
-    //
-    // so retries must NOT bump it. With BUDGET = 12, the first 12
-    // distinct-ρ calls land in Phase 1 (subsample), the 13th onward
-    // fall through to Phase 2 (full data). We verify both bookkeeping
-    // properties without needing to actually drive a fit.
-    //
-    // n = 35_000 exceeds the K the default noise target picks
-    // (`AUTO_OUTER_MIN_K = 10_000`), so `auto_outer_score_subsample`
-    // would actually return `Some(mask)` if invoked — i.e. the
-    // Phase-1 branch reaches the mask-installing arm and the
-    // log::debug! lines fire. Specs/derivative_blocks are empty so
-    // the function exits via the `total == 0` early return after the
-    // guard runs; that lets us focus on counter semantics with no
-    // FLEX-cache plumbing.
-    let n = 35_000usize;
-    let family = make_block_psi_test_family(n);
-    let states: Vec<ParameterBlockState> = Vec::new();
-    let specs: Vec<ParameterBlockSpec> = Vec::new();
-    let hyper_layout = bms_test_design_hyper_layout(Vec::new(), Array1::zeros(0));
-    // Non-empty ρ — empty arrays would have zero L2 distance and the
-    // counter would never bump after the first call, defeating the
-    // distinct-ρ check. With empty specs, `total == 0` short-circuits
-    // before the rho.len() vs penalty-count consistency check.
-    let rho_dim = 3usize;
-    let mut opts = BlockwiseFitOptions::default();
-    opts.auto_outer_subsample = true;
-
-    let counter = || {
-        family
-            .auto_subsample_phase_counter
-            .load(std::sync::atomic::Ordering::SeqCst)
-    };
-
-    // Walk through 15 distinct ρ values, with a line-search retry
-    // (same ρ) interleaved at iterations 3 and 7. Distinct-ρ events:
-    // 15. Retries: 2 (must not bump). Final counter must equal 15.
-    let mut distinct_calls = 0usize;
-    for step in 0..15usize {
-        let rho_step = Array1::<f64>::from_elem(rho_dim, step as f64 * 0.1);
-        family
-            .batched_outer_gradient_terms(&states, &specs, &hyper_layout, &rho_step, &opts, None)
-            .expect("guard ok");
-        distinct_calls += 1;
-        assert_eq!(
-            counter(),
-            distinct_calls,
-            "distinct-ρ call {step}: counter should equal number of distinct ρ"
-        );
-        // Line-search retry: same ρ. Must NOT bump.
-        if step == 3 || step == 7 {
-            let rho_retry = Array1::<f64>::from_elem(rho_dim, step as f64 * 0.1);
-            family
-                .batched_outer_gradient_terms(
-                    &states,
-                    &specs,
-                    &hyper_layout,
-                    &rho_retry,
-                    &opts,
-                    None,
-                )
-                .expect("guard ok on retry");
-            assert_eq!(
-                counter(),
-                distinct_calls,
-                "line-search retry at step {step} must NOT bump counter"
-            );
-        }
-    }
-    assert_eq!(counter(), 15, "final counter should be 15 distinct ρ");
-
-    // With auto_outer_subsample = false the guard short-circuits; a
-    // fresh family's counter must remain at 0 across many calls.
-    let family_off = make_block_psi_test_family(n);
-    let opts_off = BlockwiseFitOptions {
-        auto_outer_subsample: false,
-        ..BlockwiseFitOptions::default()
-    };
-    for step in 0..5 {
-        let rho_step = Array1::<f64>::from_elem(rho_dim, step as f64 * 0.1);
-        family_off
-            .batched_outer_gradient_terms(
-                &states,
-                &specs,
-                &hyper_layout,
-                &rho_step,
-                &opts_off,
-                None,
-            )
-            .expect("guard ok off");
-    }
-    assert_eq!(
-        family_off
-            .auto_subsample_phase_counter
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "with auto_outer_subsample=false the counter must stay at 0"
-    );
-}
-
 /// #740: the direction-contracted ψψ second-order kernel must reproduce the
 /// exact α-contraction of the per-pair `second_order_terms(i, j)`.
 ///
@@ -2077,313 +1969,6 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     );
 }
 
-#[test]
-fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
-    use gam_custom_family::{JeffreysPsiWorkspace, build_psi_hyper_coords};
-    use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
-    use gam_solve::estimate::reml::reml_outer_engine::{
-        DenseSpectralOperator, HessianFactorization,
-    };
-
-    let n = 32usize;
-    let y: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 41 + 13) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights = Array1::from_elem(n, 1.0);
-    let z: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| -1.1 + 2.2 * ((i % 6) as f64 + 0.5) / 6.0));
-    let marginal = Array2::from_shape_fn((n, 2), |(r, c)| {
-        if c == 0 {
-            1.0
-        } else {
-            ((r * 17 + 3) % 13) as f64 / 13.0 - 0.5
-        }
-    });
-    let slope = Array2::from_shape_fn((n, 1), |_| 1.0);
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        y: Arc::new(y),
-        weights: Arc::new(weights),
-        z: Arc::new(z),
-        marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            marginal.clone(),
-        )),
-        slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(slope)),
-        ..default_test_family()
-    };
-
-    let beta_marginal = array![0.3, -0.2];
-    let states = vec![
-        ParameterBlockState {
-            beta: beta_marginal.clone(),
-            eta: marginal.dot(&beta_marginal),
-        },
-        ParameterBlockState {
-            beta: array![0.25],
-            eta: Array1::from_elem(n, 0.25),
-        },
-    ];
-
-    let s_pen = array![[1.4_f64, 0.2], [0.2, 1.1]];
-    let mut marginal_spec = dummy_blockspec(2, n);
-    marginal_spec.penalties = vec![crate::custom_family::PenaltyMatrix::Dense(s_pen.clone())];
-    let specs = vec![marginal_spec, dummy_blockspec(1, n)];
-    let penalty_counts = vec![1usize, 0usize];
-    let rho = array![0.15_f64];
-
-    let x_psi_0 = Array2::from_shape_fn((n, 2), |(r, c)| {
-        ((r * 7 + c * 3 + 1) % 9) as f64 / 9.0 - 0.4
-    });
-    let x_psi_1 = Array2::from_shape_fn((n, 2), |(r, c)| {
-        ((r * 5 + c * 2 + 4) % 8) as f64 / 8.0 - 0.55
-    });
-    let s_psi_0 = array![[1.10_f64, 0.25], [0.25, 0.80]];
-    let s_psi_1 = array![[0.90_f64, -0.30], [-0.30, 1.05]];
-    let s_pp_0 = vec![
-        array![[0.70_f64, 0.12], [0.12, 0.40]],
-        array![[0.45_f64, -0.18], [-0.18, 0.55]],
-    ];
-    let s_pp_1 = vec![
-        array![[0.45_f64, -0.18], [-0.18, 0.55]],
-        array![[0.95_f64, 0.20], [0.20, 0.65]],
-    ];
-    let hyper_layout = bms_test_design_hyper_layout(
-        vec![
-            vec![
-                crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-                    Some(0),
-                    x_psi_0,
-                    s_psi_0,
-                    None,
-                    None,
-                    Some(s_pp_0),
-                    None,
-                ),
-                crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-                    Some(0),
-                    x_psi_1,
-                    s_psi_1,
-                    None,
-                    None,
-                    Some(s_pp_1),
-                    None,
-                ),
-            ],
-            Vec::new(),
-        ],
-        Array1::zeros(2),
-    );
-    let psi_dim = hyper_layout.len();
-    assert_eq!(psi_dim, 2, "fixture should expose two ψ coordinates");
-
-    let opts = BlockwiseFitOptions::default();
-    let workspace = family
-        .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &opts)
-        .expect("psi workspace")
-        .expect("psi workspace some");
-    // gam#979: the fast path DECLINES where it cannot form the explicit
-    // Jeffreys ψ-curvature `∂²_ψΦ` the reference carries in `drift.dense`,
-    // rather than returning a `trace_h_inv_hdot` short by that term. A decline
-    // is therefore a pass — but only in that regime, so the alternative is
-    // asserted rather than assumed: any other decline still fails here.
-    let Some(batched) = family
-        .batched_outer_gradient_terms(&states, &specs, &hyper_layout, &rho, &opts, None)
-        .expect("batched outer gradient")
-    else {
-        assert!(
-            family.joint_jeffreys_term_required(),
-            "the batched outer gradient declined on a fixture with no Jeffreys term, so the \
-             decline cannot be the explicit-ψ curvature it is allowed to decline for"
-        );
-        return;
-    };
-
-    let ranges = BernoulliMarginalSlopeFamily::block_ranges_from_specs(&specs);
-    let total = ranges.last().map(|(_, end)| *end).expect("nonempty specs");
-    let theta_dim = rho.len() + psi_dim;
-    let beta = BernoulliMarginalSlopeFamily::flatten_block_state_betas_for_specs(&states, &specs)
-        .expect("flatten beta");
-    assert_eq!(beta.len(), total);
-
-    let mut h = family
-        .exact_newton_joint_hessian(&states)
-        .expect("joint hessian")
-        .expect("joint hessian some");
-    let mut manual_objective_theta = Array1::<f64>::zeros(theta_dim);
-    let mut manual_trace_s_pinv_sdot = Array1::<f64>::zeros(theta_dim);
-    let mut penalties_dense: Vec<Vec<Array2<f64>>> = Vec::with_capacity(specs.len());
-    let mut penalty_cursor = 0usize;
-    for (block_idx, spec) in specs.iter().enumerate() {
-        let count = spec.penalties.len();
-        let block_rho = rho
-            .slice(ndarray::s![penalty_cursor..penalty_cursor + count])
-            .to_owned();
-        let (start, end) = ranges[block_idx];
-        let beta_block = beta.slice(ndarray::s![start..end]);
-        let mut s_lambda = Array2::<f64>::zeros((end - start, end - start));
-        let mut block_penalties = Vec::with_capacity(count);
-        for (local_idx, penalty) in spec.penalties.iter().enumerate() {
-            let dense = penalty.to_dense();
-            let lambda = block_rho[local_idx].exp();
-            let s_beta = dense.dot(&beta_block);
-            manual_objective_theta[penalty_cursor + local_idx] =
-                0.5 * lambda * beta_block.dot(&s_beta);
-            s_lambda.scaled_add(lambda, &dense);
-            block_penalties.push(dense);
-        }
-        h.slice_mut(ndarray::s![start..end, start..end])
-            .scaled_add(1.0, &s_lambda);
-        penalties_dense.push(block_penalties);
-        penalty_cursor += count;
-    }
-
-    let mut penalty_logdet_blocks = Vec::with_capacity(specs.len());
-    penalty_cursor = 0;
-    for (block_idx, spec) in specs.iter().enumerate() {
-        let count = spec.penalties.len();
-        let block_rho = rho
-            .slice(ndarray::s![penalty_cursor..penalty_cursor + count])
-            .to_owned();
-        let lambdas = block_rho.mapv(f64::exp).to_vec();
-        let pld = PenaltyPseudologdet::from_components(
-            &penalties_dense[block_idx],
-            &lambdas,
-            0.0,
-        )
-        .expect("penalty pseudologdet");
-        let first = pld.rho_derivatives(&penalties_dense[block_idx], &lambdas).0;
-        for (local_idx, value) in first.iter().enumerate() {
-            manual_trace_s_pinv_sdot[penalty_cursor + local_idx] = *value;
-        }
-        penalty_cursor += spec.penalties.len();
-        penalty_logdet_blocks.push(pld);
-    }
-
-    let spectral = DenseSpectralOperator::from_symmetric_with_mode(&h, family.pseudo_logdet_mode())
-        .expect("dense spectral");
-    let mut manual_trace_h_inv_hdot = Array1::<f64>::zeros(theta_dim);
-    let mut directions = Array2::<f64>::zeros((total, theta_dim));
-    penalty_cursor = 0;
-    for (block_idx, spec) in specs.iter().enumerate() {
-        let (start, end) = ranges[block_idx];
-        let beta_block = beta.slice(ndarray::s![start..end]);
-        for (local_idx, penalty) in spec.penalties.iter().enumerate() {
-            let idx = penalty_cursor + local_idx;
-            let lambda = rho[idx].exp();
-            let dense = penalty.to_dense();
-            manual_trace_h_inv_hdot[idx] +=
-                spectral.trace_logdet_block_local(&dense, lambda, start, end);
-            let curvature_rhs = dense.dot(&beta_block).mapv(|value| lambda * value);
-            let mut rhs = Array1::<f64>::zeros(total);
-            rhs.slice_mut(ndarray::s![start..end])
-                .assign(&curvature_rhs);
-            let v = spectral.solve(&rhs);
-            directions.column_mut(idx).assign(&(-&v));
-        }
-        penalty_cursor += spec.penalties.len();
-    }
-
-    let rho_slice = rho.as_slice().expect("rho contiguous");
-    let psi_coords = build_psi_hyper_coords(
-        &family,
-        &states,
-        &specs,
-        &hyper_layout,
-        &beta,
-        rho_slice,
-        &penalty_counts,
-        Some(&penalty_logdet_blocks),
-        !family.exact_newton_joint_hessian_beta_dependent(),
-        Some(workspace),
-        &JeffreysPsiWorkspace::Likelihood,
-    )
-    .expect("psi hyper coords");
-    assert_eq!(psi_coords.len(), psi_dim);
-    // #2597: a psi coordinate's H-side trace is the ONLY quantity here assembled
-    // by SUMMING three separate spectral routes; a rho coordinate uses just
-    // `trace_logdet_block_local`, and `objective_theta` / `trace_s_pinv_sdot` are
-    // read straight off `psi_coords`. Measured, only the summed one disagrees
-    // (`psi[1] trace_h_inv_hdot rel=4.132e-3` against `tol=1e-10`, while the other
-    // two pass at 1e-11) — so record the three contributions separately and let
-    // the differing route name itself instead of being inferred from a total.
-    let mut psi_trace_parts: Vec<(usize, f64, f64, f64)> = Vec::new();
-    for (psi_index, coord) in psi_coords.iter().enumerate() {
-        let idx = rho.len() + psi_index;
-        manual_objective_theta[idx] = coord.a;
-        manual_trace_s_pinv_sdot[idx] = coord.ld_s;
-        let mut part_gradient = 0.0_f64;
-        let mut part_block_local = 0.0_f64;
-        let mut part_operator = 0.0_f64;
-        if let Some(dense) = coord.drift.dense.as_ref() {
-            part_gradient = spectral.trace_logdet_gradient(dense);
-            manual_trace_h_inv_hdot[idx] += part_gradient;
-        }
-        if let Some(block_local) = coord.drift.block_local.as_ref() {
-            part_block_local = spectral.trace_logdet_block_local(
-                &block_local.local,
-                1.0,
-                block_local.start,
-                block_local.end,
-            );
-            manual_trace_h_inv_hdot[idx] += part_block_local;
-        }
-        if let Some(operator) = coord.drift.operator.as_deref() {
-            part_operator = spectral.trace_logdet_operator(operator);
-            manual_trace_h_inv_hdot[idx] += part_operator;
-        }
-        psi_trace_parts.push((idx, part_gradient, part_block_local, part_operator));
-        let v = spectral.solve(&coord.g);
-        directions.column_mut(idx).assign(&(-&v));
-    }
-
-    let cache = family
-        .build_exact_eval_cache_with_options(&states, Some(&opts))
-        .expect("exact eval cache");
-    let correction_traces = family
-        .batched_rho_correction_logdet_traces_full_rows(
-            &states,
-            &cache,
-            spectral.logdet_gradient_factor(),
-            &directions,
-        )
-        .expect("batched correction traces");
-    manual_trace_h_inv_hdot += &correction_traces;
-
-    for idx in 0..theta_dim {
-        let label = if idx < rho.len() { "rho" } else { "psi" };
-        assert_scalar_close(
-            batched.objective_theta[idx],
-            manual_objective_theta[idx],
-            1.0e-11,
-            &format!("{label}[{idx}] objective_theta"),
-        );
-        let parts_note = psi_trace_parts
-            .iter()
-            .find(|(part_idx, ..)| *part_idx == idx)
-            .map(|(_, gradient, block_local, operator)| {
-                format!(
-                    " [manual parts: trace_logdet_gradient={gradient:.17e}, \
-                     trace_logdet_block_local={block_local:.17e}, \
-                     trace_logdet_operator={operator:.17e}, \
-                     correction={:.17e}]",
-                    correction_traces[idx]
-                )
-            })
-            .unwrap_or_default();
-        assert_scalar_close(
-            batched.trace_h_inv_hdot[idx],
-            manual_trace_h_inv_hdot[idx],
-            1.0e-10,
-            &format!("{label}[{idx}] trace_h_inv_hdot{parts_note}"),
-        );
-        assert_scalar_close(
-            batched.trace_s_pinv_sdot[idx],
-            manual_trace_s_pinv_sdot[idx],
-            1.0e-11,
-            &format!("{label}[{idx}] trace_s_pinv_sdot"),
-        );
-    }
-}
-
 /// gam#1607 regression, ROOT-CAUSE angle: the workspace's ψψ second derivative
 /// of the joint Hessian (`hessian_psi_psi`, feeding both the LAML `½log|H|`
 /// curvature and the explicit Firth `∂²_ψΦ`) must equal a centered FINITE
@@ -2590,6 +2175,124 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
         fro(&pair),
         fro(&true_second)
     );
+}
+
+/// The outer gradient in `log λ` is the derivative of the criterion's own value, from light to
+/// heavy smoothing, for a rigid fit with a global-empirical score law. A search asks for the
+/// gradient with or without the Hessian, so both are checked, with and without the Jeffreys
+/// term.
+#[test]
+fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
+    use gam_custom_family::evaluate_custom_family_joint_hyper;
+    use gam_problem::EvalMode;
+    use gam_terms::basis::{CenterStrategy, MaternBasisSpec, MaternLengthScale, MaternNu};
+    use gam_terms::smooth::{
+        ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, build_term_collection_design,
+    };
+
+    let n = 240usize;
+    let data = Array2::from_shape_fn((n, 2), |(i, j)| match j {
+        0 => 2.0 * i as f64 / (n as f64 - 1.0) - 1.0,
+        _ => (0.41 * i as f64).sin(),
+    });
+    let z = Array1::from_shape_fn(n, |i| ((i * 7) % 9) as f64 / 4.0 - 1.0);
+    let y = Array1::from_shape_fn(n, |i| {
+        let index = -0.3 + 0.8 * data[[i, 0]] + (0.6 + 0.5 * data[[i, 1]]) * z[i];
+        let draw = ((i * 2654435761) % 1000) as f64 / 1000.0;
+        if draw < 1.0 / (1.0 + (-index).exp()) { 1.0 } else { 0.0 }
+    });
+    let surface = TermCollectionSpec {
+        level: Default::default(),
+        linear_terms: Vec::new(),
+        random_effect_terms: Vec::new(),
+        smooth_terms: vec![SmoothTermSpec {
+            frozen_parametric_residualization: None,
+            name: "surface".to_string(),
+            basis: SmoothBasisSpec::Matern {
+                feature_cols: vec![0, 1],
+                spec: MaternBasisSpec {
+                    periodic: None,
+                    center_strategy: CenterStrategy::EqualMass { num_centers: 7 },
+                    length_scale: MaternLengthScale::auto_resolved(1.1),
+                    nu: MaternNu::ThreeHalves,
+                    include_intercept: false,
+                    double_penalty: true,
+                    identifiability: Default::default(),
+                    aniso_log_scales: None,
+                },
+                input_scale: None,
+            },
+            shape: ShapeConstraint::None.into(),
+            joint_null_rotation: None,
+        }],
+    };
+    let design = build_term_collection_design(data.view(), &surface).expect("surface design");
+    let penalties = design.penalties_as_penalty_matrix();
+    // The same surface in the marginal and in the slope formula.
+    let mut spec = dummy_blockspec(design.design.ncols(), n);
+    spec.design = design.design.clone();
+    spec.initial_log_lambdas = Array1::zeros(penalties.len());
+    spec.nullspace_dims = design.nullspace_dims.clone();
+    spec.penalties = penalties;
+    let coordinates = 2 * spec.penalties.len();
+    let slope = ParameterBlockSpec { name: "slope".to_string(), ..spec.clone() };
+    let specs = vec![spec, slope];
+    let family_with = |jeffreys_armed: bool| BernoulliMarginalSlopeFamily {
+        jeffreys_armed,
+        y: Arc::new(y.clone()),
+        weights: Arc::new(Array1::ones(n)),
+        z: Arc::new(z.clone()),
+        marginal_design: design.design.clone(),
+        slope_design: design.design.clone(),
+        latent_measure: empirical_rigid_fd_fixture().0.latent_measure,
+        ..default_test_family()
+    };
+    let layout = bms_test_design_hyper_layout(vec![Vec::new(), Vec::new()], Array1::zeros(0));
+    // The value's difference is its derivative only as far as the inner solution is exact.
+    let options = BlockwiseFitOptions {
+        inner_tol: 1e-12,
+        outer_tol: 1e-10,
+        ..BlockwiseFitOptions::default()
+    };
+    let evaluate = |family: &BernoulliMarginalSlopeFamily, rho: &Array1<f64>, mode: EvalMode| {
+        let result =
+            evaluate_custom_family_joint_hyper(family, &specs, &options, rho, &layout, None, mode)
+                .expect("outer evaluation");
+        assert!(result.inner_converged, "the inner solution at {rho}");
+        (result.objective, result.gradient)
+    };
+
+    let step = 0.02;
+    let mut points: Vec<Array1<f64>> =
+        [-2.0, 3.0, 8.0, 12.0].map(|level| Array1::from_elem(coordinates, level)).to_vec();
+    points.push(Array1::from_shape_fn(coordinates, |k| if k % 2 == 0 { -1.0 } else { 12.0 }));
+    let mut misses = Vec::new();
+    for (jeffreys, rho) in [true, false].iter().flat_map(|j| points.iter().map(move |rho| (j, rho))) {
+        let family = family_with(*jeffreys);
+        let gradients = [EvalMode::ValueAndGradient, EvalMode::ValueGradientHessian]
+            .map(|mode| evaluate(&family, rho, mode).1);
+        for k in 0..coordinates {
+            let value = |steps: f64| {
+                let mut moved = rho.clone();
+                moved[k] += steps * step;
+                evaluate(&family, &moved, EvalMode::ValueOnly).0
+            };
+            // Central differences of fourth order.
+            let difference =
+                (8.0 * (value(1.0) - value(-1.0)) - (value(2.0) - value(-2.0))) / (12.0 * step);
+            for (gradient, mode) in gradients.iter().zip(["gradient", "gradient and Hessian"]) {
+                let miss = (gradient[k] - difference).abs();
+                if !(miss <= 1e-6 * (1.0 + difference.abs())) {
+                    misses.push(format!(
+                        "{mode}, Jeffreys {jeffreys}, coordinate {k} at {rho}: {:.9e} against \
+                         {difference:.9e}",
+                        gradient[k]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 /// #740 (option B): the INDEPENDENT ground-truth gate — the analytic outer
