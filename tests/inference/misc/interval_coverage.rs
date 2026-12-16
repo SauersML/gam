@@ -2,26 +2,30 @@
 //! observation (#1870, #1871, #1875, #1878, #1891).
 
 use crate::common::coverage::{
-    Interval, LEVELS, assert_coverage, interior_row, pick, smooth, wave,
+    Interval, LEVELS, assert_coverage, between, interior_row, pick, smooth, wave,
 };
 use crate::common::{
-    cli_fit, cli_predict, config, dataset, design_at, fit_standard, grid, read_column, saved,
-    write_csv,
+    cli_fit, cli_predict, config, dataset, design_at, fit_standard, grid, marginal_slope,
+    prediction_input, read_column, saved, write_csv,
 };
 use csv::StringRecord;
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
     predict_multinomial_formula_with_intervals, predict_multinomial_formula_with_intervals_in_mode,
 };
+use gam::hmc::NutsConfig;
 use gam::matrix::DesignMatrix;
+use gam::sample::sample_saved_model;
 use gam::test_support::calibration::{CalibrationRng, standard_normal_quantile};
 use gam::test_support::rng::Distributions;
 use gam::{FitConfig, StandardFitResult, encode_recordswith_inferred_schema};
+use gam_math::probability::normal_cdf;
 use gam_math::special::logistic;
 use gam_predict::partial_effect::{PartialDependenceGrid, partial_effect};
 use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, PredictUncertaintyResult,
-    predict_gamwith_uncertainty,
+    FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions,
+    PredictUncertaintyOptions, PredictUncertaintyResult, predict_gamwith_uncertainty,
+    predict_posterior_draws,
 };
 use ndarray::{Array1, array};
 use std::f64::consts::TAU;
@@ -169,6 +173,57 @@ fn the_band_of_a_term_covers_its_curve() {
             (first(place) - mean, LEVELS.iter().map(interval).collect())
         });
     }
+}
+
+/// The bands from the covariance and from draws of the coefficients, for one row (#1049).
+#[test]
+fn the_bands_of_a_marginal_slope_model_cover_the_probability() {
+    let mut design = CalibrationRng::new(0x1049);
+    let x: Vec<f64> = (0..400).map(|_| design.unit()).collect();
+    let z: Vec<f64> = (0..400).map(|_| design.normal()).collect();
+    let interior: Vec<usize> = (0..400).filter(|&row| 0.1 < x[row] && x[row] < 0.9).collect();
+    let data = |y: &[f64]| dataset(&[("x", &x), ("z", &z), ("y", y)]);
+    assert_coverage("marginal slope", 0x1049_C0DE, 80, |rng| {
+        let risk = smooth(rng, -0.6..0.3, 0.4..0.8, 0.6..1.2);
+        let slope = between(rng, 0.4..0.9);
+        let probability = |row: usize| normal_cdf(risk(x[row]) + slope * z[row]);
+        let y: Vec<f64> = (0..400).map(|row| bernoulli(probability(row), rng)).collect();
+        let data = data(&y);
+        let model = saved("y ~ s(x)", &data, &marginal_slope::settings("1"));
+        let row = interior[pick(rng, interior.len())];
+        let point = dataset(&[("x", &[x[row]]), ("z", &[z[row]])]);
+
+        let predictor = model.predictor().expect("a predictor");
+        let (input, fit) = (prediction_input(&model, &point), model.unified().expect("a fit"));
+        let from_covariance = |&claim: &f64| {
+            let options = PosteriorMeanOptions {
+                confidence_level: Some(claim),
+                ..PosteriorMeanOptions::point_only()
+            };
+            let band = predictor.predict_posterior_mean(&input, fit, &options).expect("a band");
+            let [lower, upper] =
+                [band.mean_lower, band.mean_upper].map(|bound| bound.expect("a bound")[0]);
+            Interval { lower, upper, claim }
+        };
+
+        let headers = model.training_headers.as_ref();
+        let nuts = NutsConfig { n_samples: 999, seed: 1049 };
+        let rows = data.values.view();
+        let draws = sample_saved_model(&model, rows, &data.column_map(), headers, &nuts)
+            .expect("draws")
+            .samples;
+        let (rows, columns) = (point.values.view(), point.column_map());
+        let drawn = predict_posterior_draws(&model, rows, &columns, headers, draws.view());
+        let mut drawn = drawn.expect("predictions").into_matrices().mean.column(0).to_vec();
+        drawn.sort_by(f64::total_cmp);
+        let from_draws = |&claim: &f64| {
+            let outside = ((1.0 - claim) / 2.0 * (drawn.len() + 1) as f64).round() as usize;
+            let (lower, upper) = (drawn[outside - 1], drawn[drawn.len() - outside]);
+            Interval { lower, upper, claim }
+        };
+        let bands = LEVELS.iter().map(from_covariance).chain(LEVELS.iter().map(from_draws));
+        (probability(row), bands.collect())
+    });
 }
 
 /// `y ~ s(x)` on a grid, with a mean `inverse_link(eta(x))`.

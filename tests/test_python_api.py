@@ -724,7 +724,7 @@ def test_predict_can_passthrough_id_column() -> None:
 # marginal-slope on the calibrated score, and survival prediction surfaces.
 # They go through the Python binding (``gamfit.fit`` / ``model.predict``), not
 # the CLI — the CLI contract is covered separately by
-# ``tests/integration_pit_pipeline.py``.
+# ``tests/test_marginal_slope_commands.py``.
 # ---------------------------------------------------------------------------
 
 
