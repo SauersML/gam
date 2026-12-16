@@ -3546,7 +3546,6 @@ fn fit_bounded_term_collection_with_design(
                 // Boundary adapter: `penalized_hessian` storage is now
                 // `UnscaledPrecision`.
                 penalized_hessian: penalized_hessian.clone().into(),
-                reparam_qs: None,
                 dispersion,
                 factorized_standard_errors: None,
                 smoothing_correction_factorized: None,

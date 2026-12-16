@@ -615,7 +615,6 @@ fn deterministic_gaussian_standard_fit(
         smoothing_correction_method_first_order: None,
         smoothing_correction_absence: None,
         penalized_hessian: penalized_hessian_precision.clone(),
-        reparam_qs: None,
         // Exact fit ⇒ residual variance is exactly zero.
         dispersion: gam_solve::estimate::Dispersion::ZERO_ESTIMATE,
         factorized_standard_errors: None,

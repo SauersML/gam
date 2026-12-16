@@ -1362,13 +1362,6 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
                 rescale_influence_coordinates(influence, &row_factors);
             }
         }
-        // `β_saved = Qs·θ` puts the rows of the stabilizing reparameterization
-        // in the saved coefficient frame: Qs_raw = D·Qs.
-        if let Some(qs) = inference.reparam_qs.as_mut() {
-            for (mut row, &factor) in qs.rows_mut().into_iter().zip(row_factors.iter()) {
-                row.mapv_inplace(|v| v * factor);
-            }
-        }
     }
 
     // The residual-scale summary `standard_deviation` is a response-units
@@ -2892,7 +2885,6 @@ fn survival_unified_fit_result(
             .map(|(_, method)| *method),
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
-        reparam_qs: None,
         dispersion: gam_solve::estimate::Dispersion::UNIT,
         factorized_standard_errors: None,
         smoothing_correction_factorized: None,

@@ -4567,7 +4567,6 @@ where
         smoothing_correction_method_first_order,
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone().into(),
-        reparam_qs: Some(pirls_res.reparam_result.qs.clone()),
         dispersion,
         factorized_standard_errors,
         smoothing_correction_factorized,

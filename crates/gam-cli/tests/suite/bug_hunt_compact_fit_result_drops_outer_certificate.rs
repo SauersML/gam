@@ -8,14 +8,8 @@
 //! even though the printed fit summary reports `status=Converged` and the
 //! outer smoothing-parameter search genuinely certified before assembly.
 //!
-//! ROOT CAUSE: `compact_fit_result_for_batch` (run_fit.rs) resets the whole
-//! `FitArtifacts` struct to `Default` to reclaim memory from the heavy
-//! `pirls` diagnostic payload, but that also wipes the small
-//! `criterion_certificate` field. `save_to_path` immediately re-validates the
-//! compacted fit via `validate_numeric_finiteness`, which requires a present
-//! certificate whenever `outer_iterations > 0` (#934) — so every standard
-//! `--out` fit with a real smoothing-parameter search failed at save time
-//! despite having converged and certified moments earlier.
+//! The save path had reset the fit's artifacts, and with them the certificate
+//! that saving requires of every fit whose outer search ran (#934).
 //!
 //! This test fits a plain `y ~ s(x)` Gaussian model to `--out` and asserts
 //! the CLI succeeds and actually writes the model file.
@@ -56,8 +50,8 @@ fn standard_smooth_fit_saves_successfully_with_out() {
     );
     assert!(
         !stderr.contains("without an analytic stationarity certificate"),
-        "compact_fit_result_for_batch regressed: the outer criterion \
-         certificate was dropped before save-time revalidation.\nstderr tail: {}",
+        "the outer criterion certificate \
+          was dropped before save-time revalidation.\nstderr tail: {}",
         stderr.lines().rev().take(10).collect::<Vec<_>>().join("\n")
     );
 
