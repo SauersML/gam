@@ -3261,6 +3261,13 @@ impl SaeManifoldTerm {
         self.ensure_decoder_frames_active_for_current_decoder()
     }
 
+    /// The entry stages of an evidence refine re-entry: the zero-decoder refusal and the frame
+    /// activation, on the basis [`Self::prepare_entry_stages`] already decided (#4611).
+    pub(crate) fn prepare_entry_stages_on_held_basis(&mut self) -> Result<(), String> {
+        self.refuse_identically_zero_decoders()?;
+        self.ensure_decoder_frames_active_for_current_decoder()
+    }
+
     /// #2822 — an entry refuses an atom whose decoder is identically zero. Such a decoder has no
     /// column space: the atom's coordinates receive exactly zero gradient, and the decoder-frame
     /// stage has no data-supported frame to install. On small_n's zero-seeded fixture (lane probe

@@ -6235,8 +6235,8 @@ impl SaeManifoldTerm {
     /// wrapped so the reduction survives every basis refresh. The inner solve no
     /// longer descends a flat valley and the outer penalized quasi-Laplace log-det is well-posed —
     /// no step-time deflation, ridge floor, or post-fit projection needed for
-    /// the deficiency. The depth decision is made ONCE here, before the outer
-    /// loop, so it is held fixed across the inner Newton walk.
+    /// the deficiency. The depth is decided on the state a fit is handed and held
+    /// fixed from there on: the evidence lane's refine re-entries never call this (#4611).
     ///
     /// A full-rank atom (`base`/`step_2300`, `r_k == M_k`) is SKIPPED entirely —
     /// its basis, decoder, penalty, and evaluator are left byte-for-byte the
@@ -6849,43 +6849,18 @@ impl SaeManifoldTerm {
                 moved_at: None,
             });
         }
-        // #1117 root-cause fix — rank-revealing adaptive basis depth, applied
-        // FIRST (before frame activation, the identifiability audit, and the
-        // outer loop) so every downstream stage sees a full-rank design. A
-        // fixed-width decoder basis (e.g. the periodic circle's
-        // `[1, sin2πt, cos2πt, sin4πt, cos4πt]`) emits `M_k` columns whether or
-        // not the fitted `t`/assignment excite them; on a near-degenerate
-        // checkpoint (OLMo `stage1-step0` PCA-32: data Gram rank `3/5`) the
-        // unexcited columns make the decoder design rank-deficient BY
-        // CONSTRUCTION, flattening the outer penalized quasi-Laplace surface so BFGS stalls. We
-        // discover the data-supported subspace `Q_k = range(G_k)` ONCE here from
-        // the bare data Gram and, for any rank-deficient atom, REPARAMETRIZE its
-        // basis onto that subspace (`Φ̃ = Φ Q_k`, `B̃ = Q_kᵀ B`, `S̃ = Q_kᵀ S Q_k`,
-        // and a `SubspaceReducedEvaluator` so the reduction survives every
-        // refresh). The reduced design is full-rank, so the identifiability audit
-        // passes, the frame profiles the reduced block, the inner solve needs no
-        // step-time deflation, and the outer penalized quasi-Laplace log-det is well-conditioned —
-        // this SUPERSEDES the prior data-null projector deflation + post-fit
-        // range projection for the rank-deficiency case. The depth decision is
-        // made once here and held FIXED across the inner Newton walk. A full-rank
-        // atom (`base`/`step_2300`, `r_k == M_k`) is left untouched, so its
-        // design, decoder, and penalized quasi-Laplace criterion are byte-for-byte the historical
-        // full-`B` path.
-        //
-        // #972 / #977 T1 — magic-by-default decoder-frame activation. Before the
-        // outer loop, auto-derive and install the low-rank Grassmann frames
-        // (each atom independently, only when the factorization materially
-        // shrinks its border and leaves a positive Grassmann dimension). No
-        // flag: small-`p` / full-rank atoms stay on the bit-for-bit full-`B`
-        // path, so the small-model fits are unchanged; large-ambient-`p`,
-        // low-decoder-rank atoms collapse their border `M_k·p → M_k·r_k` and the
-        // joint solve runs in the factored coordinate space.
-        //
-        // Both stages run through `prepare_entry_stages`, the one preparation point that the
-        // entries building a criterion over a supplied state also call, so a joint fit and
-        // those entries price the same prepared state.
-        self.prepare_entry_stages()
-            .map_err(|err| format!("SaeManifoldTerm::run_joint_fit_arrow_schur: {err}"))?;
+        // The entry stages decide each atom's data-supported basis from the state the caller
+        // supplies. The evidence lane re-enters here once per refine round on a state its own walk
+        // has moved, so it holds the basis fixed (#4611): a coordinate collapse the walk passes
+        // through would otherwise narrow the atom for good, and criterion values at two ρ would
+        // price two different models. Every route that builds an evidence objective runs
+        // `prepare_entry_stages` on the supplied state first.
+        if allow_heuristic_termination {
+            self.prepare_entry_stages()
+        } else {
+            self.prepare_entry_stages_on_held_basis()
+        }
+        .map_err(|err| format!("SaeManifoldTerm::run_joint_fit_arrow_schur: {err}"))?;
         setup_marks.push(("entry_stages", joint_fit_entered.elapsed().as_secs_f64()));
         // #976 Layer-1 guard ledger is per joint fit for ORDINARY fits: each
         // standalone inner solve gets a fresh re-seed budget and reports only
