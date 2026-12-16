@@ -37,6 +37,23 @@
   rounding. Far below that its size is used, which stays finite where the fit leaves the constraint.
   Fits whose curvature lies above -1/72 keep their numbers.
 
+- **A Duchon smooth with a half-integer power works in an odd number of dimensions**, for example
+  `duchon(x, y, z, power=0.5)`. Its kernel is `r² log r` there, and gam left out the logarithm:
+  what remained was a multiple of `r²`, about 10¹⁴ times too large, which the smooth's side
+  conditions remove, so its curved part was rounding error. Affected are smooths without a length
+  scale in `d` = 3, 5, 7, … dimensions with `power` = 0.5, 1.5, … below `d/2`. The default power,
+  whole powers and even dimensions do not change.
+
+- **A latent-coordinate Duchon smooth follows the gradient of its own kernel in an even number of
+  dimensions.** The default power is fractional there (one half in two dimensions), and the
+  derivative with respect to the latent coordinates rounded the kernel's order down to an integer.
+  In two dimensions the design used `r³` while its gradient was that of `r² log r`.
+
+- **A periodic one-dimensional Duchon smooth predicts with the kernel it was fitted with.**
+  `duchon(x, periodic=true)` fits with the periodic spline kernel of the requested order (2 by
+  default), but the fitted model recorded order 1, so every prediction evaluated a different
+  kernel under the fitted coefficients. The wrong curve still wrapped at the seam, which is all
+  the existing tests checked. Models saved before this fix must be refitted.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
