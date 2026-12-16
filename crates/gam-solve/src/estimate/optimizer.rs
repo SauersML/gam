@@ -2800,51 +2800,70 @@ where
                 )),
             }
         });
-        let pirls_res_pair = pirls::fit_model_for_fixed_rho_configured(
-            LogSmoothingParamsView::new(final_rho.view())?,
-            pirls::PirlsProblem {
-                x: reml_state.x(),
-                offset: offset_o.view(),
-                y: y_o.view(),
-                priorweights: w_o.view(),
-                gaussian_fixed_cache: final_cache_handle.as_deref(),
-                // The final reported fit must be exact at the converged ρ/ψ — never
-                // serve the frozen-W first-step approximation here.
-                glm_first_step_gram: None,
-            },
-            pirls::PenaltyConfig {
-                canonical_penalties: reml_state.canonical_penalties(),
-                reparam_invariant: None,
-                p,
-                coefficient_lower_bounds: None,
-                linear_constraints_original: fit_linear_constraints.as_ref(),
-            },
-            &pirls::PirlsConfig {
-                link_kind: if let Some(state) = final_mixture_state.clone() {
-                    InverseLink::Mixture(state)
-                } else if let Some(state) = final_sas_state {
-                    if matches!(cfg.link_function(), LinkFunction::BetaLogistic) {
-                        InverseLink::BetaLogistic(state)
-                    } else {
-                        InverseLink::Sas(state)
-                    }
+        let accept_config = pirls::PirlsConfig {
+            link_kind: if let Some(state) = final_mixture_state.clone() {
+                InverseLink::Mixture(state)
+            } else if let Some(state) = final_sas_state {
+                if matches!(cfg.link_function(), LinkFunction::BetaLogistic) {
+                    InverseLink::BetaLogistic(state)
                 } else {
-                    cfg.link_kind.clone()
-                },
-                ..cfg.as_pirls_config()
+                    InverseLink::Sas(state)
+                }
+            } else {
+                cfg.link_kind.clone()
             },
-            None,
-            // Final, reported fit at the REML-selected λ: refine the family's
-            // estimated dispersion nuisance at the converged η. For Gamma this
-            // re-estimates the shape so `dispersion_phi()` and every SE / interval
-            // reflect the conditional noise, not the spread of μ (#678); for Beta
-            // it drives the precision φ and the mean β̂ to their joint fixed point,
-            // undoing the slope attenuation from a φ frozen at the null predictor
-            // (#769). λ is fixed here, so there is no scale↔λ feedback.
-            true,
-            None,
-        )?;
-        pirls_res = pirls_res_pair.0;
+            ..cfg.as_pirls_config()
+        };
+        let accept_rho = LogSmoothingParamsView::new(final_rho.view())?;
+        let accept = |start: Option<&Coefficients>| {
+            pirls::fit_model_for_fixed_rho_configured(
+                accept_rho,
+                pirls::PirlsProblem {
+                    x: reml_state.x(),
+                    offset: offset_o.view(),
+                    y: y_o.view(),
+                    priorweights: w_o.view(),
+                    gaussian_fixed_cache: final_cache_handle.as_deref(),
+                    // The final reported fit must be exact at the converged ρ/ψ — never
+                    // serve the frozen-W first-step approximation here.
+                    glm_first_step_gram: None,
+                },
+                pirls::PenaltyConfig {
+                    canonical_penalties: reml_state.canonical_penalties(),
+                    reparam_invariant: None,
+                    p,
+                    coefficient_lower_bounds: None,
+                    linear_constraints_original: fit_linear_constraints.as_ref(),
+                },
+                &accept_config,
+                start,
+                // Final, reported fit at the REML-selected λ: refine the family's
+                // estimated dispersion nuisance at the converged η. For Gamma this
+                // re-estimates the shape so `dispersion_phi()` and every SE / interval
+                // reflect the conditional noise, not the spread of μ (#678); for Beta
+                // it drives the precision φ and the mean β̂ to their joint fixed point,
+                // undoing the slope attenuation from a φ frozen at the null predictor
+                // (#769). λ is fixed here, so there is no scale↔λ feedback.
+                true,
+                None,
+            )
+        };
+        // The search's last converged `β̂` is at `ρ̂` or one certified step from it.
+        // It is in the conditioned response's units, so it starts only a fit of the
+        // response the search itself read.
+        let search_beta = if response_center.is_none() && response_scale.is_none() {
+            reml_state
+                .warm_start_beta
+                .read()
+                .expect("warm-start beta lock poisoned")
+                .clone()
+        } else {
+            None
+        };
+        pirls_res = match search_beta.as_ref().map(|beta| accept(Some(beta))) {
+            Some(Ok((fit, _))) if fit.status.is_converged() => fit,
+            _ => accept(None)?.0,
+        };
 
         break;
     } // negative-binomial joint-coordinate loop
