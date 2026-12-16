@@ -6,9 +6,8 @@ use gam_linalg::matrix::LinearOperator;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_terms::smooth::build_term_collection_design;
 
-/// Fits `formula` to `rows`, whose last column is `y`. Returns the root mean squared error over the
-/// standard deviation of `y`.
-fn relative_error(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<f64, String> {
+/// Fits `formula` to `rows`, whose last column is `y`. Returns the fitted values.
+fn fitted(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<Vec<f64>, String> {
     let records = rows
         .iter()
         .map(|row| StringRecord::from(row.iter().map(f64::to_string).collect::<Vec<_>>()))
@@ -24,18 +23,24 @@ fn relative_error(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<
     let design = build_term_collection_design(data.values.view(), &result.resolvedspec)
         .expect("rebuild the design")
         .design;
-    let fitted = design.apply(&result.fit.beta);
+    println!(
+        "{formula}: EDF {:?}, {} outer iterations, lambdas {:?}",
+        result.fit.edf_total(),
+        result.fit.outer_iterations,
+        result.fit.lambdas.to_vec()
+    );
+    Ok(design.apply(&result.fit.beta).to_vec())
+}
+
+/// The root mean squared error over the standard deviation of `y`, the last column.
+fn relative_error(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<f64, String> {
+    let fitted = fitted(formula, headers, rows)?;
     let y: Vec<f64> = rows.iter().map(|row| *row.last().expect("y")).collect();
     let mean = y.iter().sum::<f64>() / y.len() as f64;
     let spread: f64 = y.iter().map(|value| (value - mean).powi(2)).sum();
     let missed: f64 = fitted.iter().zip(&y).map(|(fit, value)| (fit - value).powi(2)).sum();
     let error = (missed / spread).sqrt();
-    eprintln!(
-        "{formula}: relative error {error:.3e}, EDF {:?}, {} outer iterations, lambdas {:?}",
-        result.fit.edf_total(),
-        result.fit.outer_iterations,
-        result.fit.lambdas.to_vec()
-    );
+    eprintln!("{formula}: relative error {error:.3e}");
     Ok(error)
 }
 
@@ -55,15 +60,23 @@ fn a_response_without_noise_is_fitted() {
         })
         .collect();
     let plane: Vec<Vec<f64>> = points.iter().map(|&(x, z)| vec![x, z, 1.0 + 2.0 * x - z]).collect();
+    let flat: Vec<Vec<f64>> = points.iter().map(|&(x, z)| vec![x, z, 1.0 + 2.0 * x]).collect();
+    let flat_beside_two: Vec<Vec<f64>> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, z))| vec![x, z, (0.5 + 0.324_717_957_244_746 * i as f64).fract(), 1.0 + 2.0 * x])
+        .collect();
     let square: Vec<Vec<f64>> = points.iter().map(|&(x, _)| vec![x, x * x]).collect();
     let line: Vec<Vec<f64>> = points.iter().map(|&(x, _)| vec![x, 1.0 + 2.0 * x]).collect();
 
     let (on_globe, in_plane, on_axis) = (["lat", "lon", "y"], ["x", "z", "y"], ["x", "y"]);
-    let cases: [(&str, &[&str], &[Vec<f64>]); 11] = [
+    let cases: [(&str, &[&str], &[Vec<f64>]); 13] = [
         ("y ~ sphere(lat, lon, method=harmonic, max_degree=4)", &on_globe, &globe),
         ("y ~ sphere(lat, lon, k=10)", &on_globe, &globe),
         ("y ~ s(x) + s(z)", &in_plane, &plane),
         ("y ~ x + s(z)", &in_plane, &plane),
+        ("y ~ x + s(z)", &in_plane, &flat),
+        ("y ~ x + matern(z, w)", &["x", "z", "w", "y"], &flat_beside_two),
         ("y ~ s(x, z)", &in_plane, &plane),
         ("y ~ te(x, z)", &in_plane, &plane),
         ("y ~ matern(x, z)", &in_plane, &plane),
@@ -80,5 +93,26 @@ fn a_response_without_noise_is_fitted() {
             Err(refusal) => failures.push(format!("{formula}: {refusal}")),
         }
     }
-    assert!(failures.is_empty(), "{} of 11 failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(failures.is_empty(), "{} of 13 failed:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The smooth finds the same wave, whatever the slope of the linear term beside it.
+#[test]
+fn a_steep_linear_term_leaves_the_smooth_beside_it_alone() {
+    for slope in [0.0, 1.0e3, 1.0e5] {
+        let truth = |x: f64, z: f64| slope * x + (std::f64::consts::TAU * z).sin();
+        let rows: Vec<Vec<f64>> = (0..200)
+            .map(|i| {
+                let step = |size: f64| (0.5 + size * i as f64).fract();
+                let (x, z) = (step(0.754_877_666_246_693), step(0.569_840_290_998_053));
+                let noise = 0.1 * ((i * 7919 % 101) as f64 / 50.0 - 1.0);
+                vec![x, z, truth(x, z) + noise]
+            })
+            .collect();
+        let fitted = fitted("y ~ x + s(z)", &["x", "z", "y"], &rows).expect("the fit");
+        let missed: f64 = fitted.iter().zip(&rows).map(|(fit, row)| (fit - truth(row[0], row[1])).powi(2)).sum();
+        let error = (missed / rows.len() as f64).sqrt();
+        println!("slope {slope:e}: error {error:.3e} against the true curve");
+        assert!(error < 0.05, "slope {slope:e}: error {error:.3e}, the wave has 0.7 and the noise 0.06");
+    }
 }
