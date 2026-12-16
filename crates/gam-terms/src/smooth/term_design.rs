@@ -70,10 +70,6 @@ fn build_planned_term_collection(
     let p_intercept = usize::from(term_collection_has_global_intercept(spec));
     let p_lin = spec.linear_terms.len();
 
-    // Smooth construction, random-effect construction, and linear-column
-    // extraction are independent at this stage. Run them concurrently, but keep
-    // each result in spec order so the final global layout remains stable:
-    // [intercept | linear | random_effects | smooth].
     let (smooth_raw_result, (random_blocks_result, linear_block_result)) = rayon::join(
         || {
             let mut ws = crate::basis::BasisWorkspace::with_policy(policy.clone());
@@ -92,24 +88,10 @@ fn build_planned_term_collection(
                         return Ok(None);
                     }
 
-                    // Fill the final block one column at a time. Collecting all
-                    // realised columns first retained a second O(n * p_lin)
-                    // dense payload while `out` was allocated.
                     let mut out = Array2::<f64>::zeros((n, p_lin));
                     for (j, linear) in spec.linear_terms.iter().enumerate() {
-                            // `:` interactions carry multiple feature columns; the
-                            // materialized column is their elementwise product
-                            // (a plain main effect has a single column), gated by
-                            // any categorical-level indicators for a factor-aware
-                            // `factor:x` expansion. `realized_design_column`
-                            // validates bounds and is the single authority every
-                            // design path (this one, the incremental realizer in
-                            // `build_term_collection_fixed_blocks`, and the
-                            // marginal-slope rank check) shares so they agree on
-                            // every interaction.
-                            let column = linear
-                                .realized_design_column(data)
-                                .map_err(BasisError::InvalidInput)?;
+                        let column =
+                            linear.realized_design_column(data).map_err(BasisError::InvalidInput)?;
                         out.column_mut(j).assign(&column);
                     }
                     Ok(Some(out))
@@ -121,16 +103,8 @@ fn build_planned_term_collection(
     let smooth_raw = smooth_raw_result?;
     let random_blocks = random_blocks_result?;
     let linear_block = linear_block_result?;
-    // Reuse the TRAINING-time mass when this spec has already been through
-    // `freeze_term_collection_from_design` (predict/rebuild calls always pass
-    // the frozen `resolvedspec`). Recomputing from `block.column(j)` here would
-    // use whatever rows THIS call happens to be building over — a held-out
-    // grid, a handful of group/class anchors, a single test row — where a
-    // covariate that varies fine across the training set can easily look
-    // constant by chance. Only the very first, fit-time build (before the
-    // spec is frozen, so `frozen_function_mass` is still `None`) computes the
-    // mass fresh from `data`, which is right: at fit time `data` IS the
-    // training rows, so a genuine identifiability failure is real (#1561).
+    // A frozen spec keeps the mass of its training rows: a covariate that varies over those
+    // can be constant on the rows of a prediction (#1561).
     let linear_function_masses = match linear_block.as_ref() {
         Some(block) => spec
             .linear_terms
@@ -161,16 +135,13 @@ fn build_planned_term_collection(
     let p_smooth = smooth.total_smooth_cols();
     let p_total = p_intercept + p_lin + p_rand + p_smooth;
 
-    let mut linear_ranges = Vec::<(String, Range<usize>)>::with_capacity(p_lin);
-    for (j, linear) in spec.linear_terms.iter().enumerate() {
-        let col = p_intercept + j;
-        // Column ranges are in the global (full) coordinate system:
-        // [intercept | linear | random_effects | smooth]
-        linear_ranges.push((linear.name.clone(), col..(col + 1)));
-    }
-
-    // Track random-effect column ranges in the global coordinate system.
-    // Global layout: [intercept(p_intercept) | linear(p_lin) | RE_0(q0) | RE_1(q1) | … | smooth(p_smooth)]
+    // Columns: [intercept | linear | random effects | smooths].
+    let linear_ranges = spec
+        .linear_terms
+        .iter()
+        .enumerate()
+        .map(|(j, linear)| (linear.name.clone(), p_intercept + j..p_intercept + j + 1))
+        .collect::<Vec<_>>();
     let mut random_effect_ranges =
         Vec::<(String, Range<usize>)>::with_capacity(random_blocks.len());
     let mut random_effect_levels = Vec::<(String, Vec<u64>)>::with_capacity(random_blocks.len());
@@ -195,137 +166,76 @@ fn build_planned_term_collection(
         }
     }
 
-    // ── Assemble the full DesignMatrix ────────────────────────────────
-    //
-    // Always use a BlockDesignOperator with per-term blocks.  The full
-    // (n, p_total) dense matrix is NEVER materialized:
-    //
-    //   Block 0:     Intercept — zero storage, implicit all-ones column
-    //   Block 1:     Linear terms — (n, p_lin) extracted from data
-    //   Blocks 2..k: Random-effect operators — O(n) one-hot, no dense storage
-    //   Blocks k+1..: Per-smooth-term dense blocks — each (n, p_term)
-    //
-    // Splitting smooth terms into per-term blocks means cross-block grams
-    // are small O(p_i × p_j) BLAS operations.  Tensor product terms with
-    // Kronecker structure become DesignBlock::Operator, avoiding the full
-    // n × ∏q_j materialization.
-
+    // One block per term: the n×p matrix is never formed, and the cross products between
+    // blocks stay small.
     let mut blocks = Vec::<DesignBlock>::new();
-
-    // Block 0: intercept — zero storage.
     if p_intercept == 1 {
         blocks.push(DesignBlock::Intercept(n));
     }
-
-    // Block 1: linear terms.
     if let Some(lin_block) = linear_block {
         blocks.push(DesignBlock::Dense(
             gam_linalg::matrix::DenseDesignMatrix::from(lin_block),
         ));
     }
-
-    // Blocks: random-effect operators — O(n) implicit one-hot.
     for block in &random_blocks {
         let re_op = RandomEffectOperator::new(block.group_ids.clone(), block.num_groups);
         blocks.push(DesignBlock::RandomEffect(Arc::new(re_op)));
     }
-
-    // Blocks: per-smooth-term.  Each smooth term gets its own block so that
-    // cross-block grams are tiny. Tensor terms can stay operator-backed all
-    // the way from basis construction; dense smooth terms stay dense.
     if p_smooth > 0 {
-        for term_design in &smooth.term_designs {
-            match term_design {
-                DesignMatrix::Dense(dense) => blocks.push(DesignBlock::Dense(dense.clone())),
-                DesignMatrix::Sparse(sparse) => blocks.push(DesignBlock::Sparse(sparse.clone())),
-            }
-        }
+        blocks.extend(smooth.term_designs.iter().map(|design| match design {
+            DesignMatrix::Dense(dense) => DesignBlock::Dense(dense.clone()),
+            DesignMatrix::Sparse(sparse) => DesignBlock::Sparse(sparse.clone()),
+        }));
     }
-
     let design = assemble_term_collection_design_matrix(n, blocks)?;
 
-    let mut penalties = Vec::<BlockwisePenalty>::new();
-    let mut nullspace_dims = Vec::<usize>::new();
-    let mut penaltyinfo = Vec::<PenaltyBlockInfo>::new();
-    let mut dropped_penaltyinfo = Vec::<DroppedPenaltyBlockInfo>::new();
-    // Every non-intercept effect owns one independent REML coordinate. For a
-    // scalar linear basis `b_j`, the physical null-recovery penalty is its
-    // empirical function Gram `G_j = n⁻¹b_jᵀb_j`, so `β_j²G_j` is exactly the
-    // mean squared fitted effect. Under a harmless rescaling `b_j -> c b_j`,
-    // `β_j -> β_j/c`, the quadratic functional is unchanged. Keeping each
-    // term in its own one-column block also lets REML remove unsupported
-    // effects independently instead of forcing unrelated slopes to share λ.
+    let mut penalties = Vec::new();
+    let mut nullspace_dims = Vec::new();
+    let mut penaltyinfo = Vec::new();
+    let mut own = |penalty: BlockwisePenalty, nullity: usize, name: Option<String>, info| {
+        penaltyinfo.push(PenaltyBlockInfo {
+            global_index: penalties.len(),
+            termname: name,
+            penalty: info,
+        });
+        penalties.push(penalty);
+        nullspace_dims.push(nullity);
+    };
+    // A ridge is its own matrix, not an accumulated Gram, so it has no factor to carry.
+    let ridge_info = |source: String, original_index: usize, effective_rank: usize| {
+        ActivePenaltyInfo {
+            source: PenaltySource::Other(source),
+            original_index,
+            effective_rank,
+            normalization_scale: 1.0,
+            kronecker_factors: None,
+            structural_null_frame: None,
+            energy_factor: None,
+        }
+    };
+    // Every linear effect has a smoothing parameter of its own, so REML can remove one
+    // without the others. Its penalty is the mean squared effect `β²·n⁻¹bᵀb`, which does not
+    // depend on the units of `b`. A `bounded()` coefficient instead has a unit ridge on its
+    // logit, which has no units, and the bounded fit applies it there.
     //
-    // A `bounded()` coefficient under the default shrinkage prior instead owns
-    // a unit ridge on its latent logit coordinate, centred at the null. The
-    // latent coordinate is dimensionless, so the unit scale carries no
-    // covariate units; the bounded fit applies this block in latent space.
-    //
-    // `LinearTermSpec::owns_penalty_block` is the one statement of which
-    // terms own a block here; `TermCollectionSpec::random_effect_penalty_index`
-    // reads the same predicate to locate a random-effect ridge in a saved fit.
+    // `TermCollectionSpec::random_effect_penalty_index` finds a random effect's ridge in a
+    // saved fit by counting the terms that `owns_penalty_block` names here.
     for (j, linear) in spec.linear_terms.iter().enumerate() {
         if !linear.owns_penalty_block() {
             continue;
         }
-        // A `double_penalty` term always has its function mass here; the
-        // remaining owners are bounded-shrinkage coefficients.
-        let (mass, source) = match linear_function_masses.get(j).copied().flatten() {
+        let (mass, source) = match linear_function_masses[j] {
             Some(function_mass) => (function_mass, "LinearTermRidge"),
-            None if !linear.double_penalty => (1.0, BOUNDED_SHRINKAGE_PENALTY_SOURCE),
-            None => {
-                return Err(BasisError::InvalidInput(format!(
-                    "linear term '{}' owns a function-mass ridge but its mass was not realized",
-                    linear.name,
-                )));
-            }
+            None => (1.0, BOUNDED_SHRINKAGE_PENALTY_SOURCE),
         };
-        let col = p_intercept + j;
-        let global_index = penalties.len();
-        penalties.push(BlockwisePenalty::new(
-            col..(col + 1),
-            Array2::from_elem((1, 1), mass),
-        ));
-        nullspace_dims.push(0);
-        penaltyinfo.push(PenaltyBlockInfo {
-            global_index,
-            termname: Some(linear.name.clone()),
-            penalty: ActivePenaltyInfo {
-                source: PenaltySource::Other(source.to_string()),
-                original_index: j,
-                effective_rank: 1,
-                normalization_scale: 1.0,
-                kronecker_factors: None,
-                structural_null_frame: None,
-                // A unit ridge is its own authoritative matrix, not an
-                // accumulated Gram, so there is no factor missing here.
-                energy_factor: None,
-            },
-        });
+        let penalty =
+            BlockwisePenalty::new(linear_ranges[j].1.clone(), Array2::from_elem((1, 1), mass));
+        own(penalty, 0, Some(linear.name.clone()), ridge_info(source.to_string(), j, 1));
     }
-
-    for (re_idx, (name, range)) in random_effect_ranges.iter().enumerate() {
-        let block_size = range.len();
-        let global_index = penalties.len();
-        penalties.push(BlockwisePenalty::ridge(range.clone(), 1.0));
-        nullspace_dims.push(0);
-        penaltyinfo.push(PenaltyBlockInfo {
-            global_index,
-            termname: Some(name.clone()),
-            penalty: ActivePenaltyInfo {
-                source: PenaltySource::Other(format!("RandomEffectRidge({name})")),
-                original_index: re_idx,
-                effective_rank: block_size,
-                normalization_scale: 1.0,
-                kronecker_factors: None,
-                structural_null_frame: None,
-                // A unit ridge is its own authoritative matrix, not an
-                // accumulated Gram, so there is no factor missing here.
-                energy_factor: None,
-            },
-        });
+    for (j, (name, range)) in random_effect_ranges.iter().enumerate() {
+        let info = ridge_info(format!("RandomEffectRidge({name})"), j, range.len());
+        own(BlockwisePenalty::ridge(range.clone(), 1.0), 0, Some(name.clone()), info);
     }
-
     if smooth.penaltyinfo.len() != smooth.penalties.len() {
         gam_problem::bail_invalid_basis!(
             "smooth penalty metadata mismatch: penalties={}, metadata={}",
@@ -334,46 +244,18 @@ fn build_planned_term_collection(
         );
     }
     let smooth_start = p_intercept + p_lin + p_rand;
-    for ((bp_smooth, &ns), localinfo) in smooth
-        .penalties
-        .iter()
-        .zip(smooth.nullspace_dims.iter())
-        .zip(smooth.penaltyinfo.iter())
+    for ((penalty, &nullity), info) in
+        smooth.penalties.iter().zip(&smooth.nullspace_dims).zip(&smooth.penaltyinfo)
     {
-        let global_index = penalties.len();
-        // Offset the per-term block range from smooth-local to model-global.
-        let offset_range =
-            (bp_smooth.col_range.start + smooth_start)..(bp_smooth.col_range.end + smooth_start);
-        let bp = if let Some(factors) = localinfo.penalty.kronecker_factors.as_ref() {
-            BlockwisePenalty::kronecker(offset_range, bp_smooth.local.clone(), factors.clone())
-        } else if matches!(
-            localinfo.penalty.source,
-            PenaltySource::Other(ref s) if s.starts_with("RandomEffectRidge")
-        ) {
-            BlockwisePenalty::ridge(offset_range, 1.0)
-        } else {
-            BlockwisePenalty::new(offset_range, bp_smooth.local.clone())
+        let columns =
+            smooth_start + penalty.col_range.start..smooth_start + penalty.col_range.end;
+        let local = penalty.local.clone();
+        let penalty = match &info.penalty.kronecker_factors {
+            Some(factors) => BlockwisePenalty::kronecker(columns, local, factors.clone()),
+            None => BlockwisePenalty::new(columns, local),
         };
-        penalties.push(bp);
-        nullspace_dims.push(ns);
-        penaltyinfo.push(PenaltyBlockInfo {
-            global_index,
-            termname: localinfo.termname.clone(),
-            penalty: localinfo.penalty.clone(),
-        });
+        own(penalty, nullity, info.termname.clone(), info.penalty.clone());
     }
-    dropped_penaltyinfo.extend(smooth.dropped_penaltyinfo.iter().cloned());
-
-    assert_eq!(
-        penalties.len(),
-        nullspace_dims.len(),
-        "term-collection penalty/nullspace bookkeeping diverged"
-    );
-    assert_eq!(
-        penalties.len(),
-        penaltyinfo.len(),
-        "term-collection penalty metadata bookkeeping diverged"
-    );
 
     let linear_constraints =
         collection_linear_constraints(&spec.linear_terms, p_intercept, &smooth, p_total);
@@ -384,7 +266,7 @@ fn build_planned_term_collection(
         penalties,
         nullspace_dims,
         penaltyinfo,
-        dropped_penaltyinfo,
+        dropped_penaltyinfo: smooth.dropped_penaltyinfo.clone(),
         linear_constraints,
         intercept_range: 0..p_intercept,
         linear_ranges,
