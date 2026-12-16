@@ -3622,7 +3622,6 @@ dependencies = [
  "gam-linalg",
  "gam-math",
  "gam-workspace-hack",
- "libm",
  "ndarray 0.17.2",
  "opt",
  "serde_json",
@@ -3652,9 +3651,7 @@ dependencies = [
 name = "gam-identifiability"
 version = "0.3.157"
 dependencies = [
- "cudarc",
  "faer",
- "gam-gpu",
  "gam-linalg",
  "gam-math",
  "gam-problem",
@@ -3663,8 +3660,6 @@ dependencies = [
  "log",
  "ndarray 0.17.2",
  "rayon",
- "serde",
- "serde_json",
 ]
 
 [[package]]
