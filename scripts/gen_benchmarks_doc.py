@@ -26,7 +26,6 @@ OUT = ROOT / "docs" / "benchmarks.md"
 LIVE_QUALITY = ROOT / "bench" / "gha_results" / "reference-quality"
 AUDIT_URL = "https://github.com/SauersML/gam/tree/4a84d11a5b37b705551f758f473eb68fe08bf8b0/bench/pygam_audit"
 DATA_URL = "https://github.com/SauersML/gam/tree/main/bench/pygam_comparison"
-PYGAM_TEST = re.compile(r"^(families|misc|smooths)::quality_vs_(interpret_ml_)?pygam_")
 
 
 def read_tsv(name: str) -> list[dict[str, str]]:
@@ -324,16 +323,18 @@ def render() -> str:
 
 
 def refresh_reference_quality() -> None:
-    source = LIVE_QUALITY / "quality_results.tsv"
-    with source.open(encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        fieldnames = reader.fieldnames
-        rows = [row for row in reader if PYGAM_TEST.match(row["test"])]
+    source = LIVE_QUALITY / "quality.json"
+    rows = []
+    for case in json.loads(source.read_text(encoding="utf-8"))["cases"]:
+        pairs = [r for r in case["records"] if r["kind"] == "versus" and r["tool"] == "pygam"]
+        metrics = [f"{r['metric']}={sum(r[side]) / len(r[side]):.4g}" for r in pairs for side in ("gam", "reference")]
+        if pairs:
+            rows.append([case["outcome"].upper(), case["case"], f"{case['seconds']:.0f}", " ".join(metrics), ""])
     if not rows:
         raise SystemExit(f"{source}: no pyGAM comparison rows")
     with (DATA / "reference_quality_pygam.tsv").open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t", lineterminator="\n")
-        writer.writeheader()
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(["outcome", "test", "dur_s", "metric", "reason"])
         writer.writerows(rows)
     shutil.copyfile(LIVE_QUALITY / "_run.json", DATA / "reference_quality_run.json")
 

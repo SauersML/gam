@@ -10,5 +10,4 @@ mod derived_index_vs_emitted_layout_sweep_2315;
 mod no_production_finite_differences;
 mod owed_1440;
 mod owed_cli_categorical_roles;
-mod quality_workflow_classifier_test;
 mod row_chunk_target_bytes_single_source_2704;
