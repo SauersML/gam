@@ -159,7 +159,6 @@ fn gradient_is_differential_contract_gate() {
 }
 
 fn glm_reml_outer_row() -> Vec<GradientChannel> {
-    gam::init_parallelism();
     let n = 96usize;
     let k = 6usize;
     let p = 1 + 2 * k;
@@ -265,7 +264,6 @@ fn glm_reml_outer_row() -> Vec<GradientChannel> {
 /// inner PIRLS solve is well conditioned; the residual O(1e-7..1e-8) noise floor
 /// on V(ρ) is cleared by the wider `PROBIT_REML_FD_STEP`.
 fn glm_reml_binomial_noncanonical_outer_row() -> Vec<GradientChannel> {
-    gam::init_parallelism();
     let n = 240usize;
     let k = 6usize;
     let p = 1 + 2 * k;

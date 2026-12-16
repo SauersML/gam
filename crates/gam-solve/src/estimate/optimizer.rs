@@ -1727,10 +1727,10 @@ where
         .unwrap_or(0);
     let sas_dim = if sas_optspec.is_some() { 2 } else { 0 };
     let student_t_dim = if student_t_reference_scale.is_some() { 2 } else { 0 };
-    reml_state.require_hooks(
-        mixture_dim == 0 && sas_dim == 0 && student_t_dim == 0,
-        opts.compute_inference && !opts.skip_rho_posterior_inference,
-    )?;
+    if opts.compute_inference && !opts.skip_rho_posterior_inference && k > 0 {
+        // Asked for after the search; without it that fit is refused before it.
+        reml::eval::registered_escalator()?;
+    }
     // Estimated Negative-Binomial theta and smoothing rho are solved by block
     // coordinate optimization, but acceptance is JOINT: both analytic partials
     // are measured at the identical fixed-theta PIRLS solution. The outer

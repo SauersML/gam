@@ -43,6 +43,8 @@ pub(crate) use std::sync::Arc;
 
 #[path = "block_correction_hessian.rs"]
 mod block_correction_hessian;
+#[path = "block_quadrature.rs"]
+mod block_quadrature;
 #[path = "block_quadrature_correction.rs"]
 mod block_quadrature_correction;
 #[path = "gradient_hessian.rs"]

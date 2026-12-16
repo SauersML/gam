@@ -3811,7 +3811,6 @@ dependencies = [
  "gam-geometry",
  "gam-gpu",
  "gam-identifiability",
- "gam-inference",
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",

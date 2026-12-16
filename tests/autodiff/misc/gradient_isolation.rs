@@ -75,7 +75,6 @@ fn binomial_sas_spec(sas_link: SasLinkSpec) -> LikelihoodSpec {
 
 #[test]
 fn analytic_gradient_sign_matches_localcost_trend() {
-    gam::init_parallelism();
     let (x, y, w, s_list) = make_binary_external_problem(11, 120, 8);
     let offset = Array1::<f64>::zeros(y.len());
     let opts = default_logit_opts();
@@ -131,7 +130,6 @@ fn analytic_gradient_sign_matches_localcost_trend() {
 
 #[test]
 fn gradient_components_remain_finite_across_rho_sweep() {
-    gam::init_parallelism();
     let (x, y, w, s_list) = make_binary_external_problem(13, 160, 9);
     let offset = Array1::<f64>::zeros(y.len());
     let opts = default_logit_opts();
@@ -155,7 +153,6 @@ fn gradient_components_remain_finite_across_rho_sweep() {
 
 #[test]
 fn sas_helpercost_depends_on_link_state() {
-    gam::init_parallelism();
     let (x, y, w, s_list) = make_binary_external_problem(21, 120, 6);
     let offset = Array1::<f64>::zeros(y.len());
     let rho = array![0.7];

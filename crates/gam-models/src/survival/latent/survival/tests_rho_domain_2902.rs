@@ -75,7 +75,6 @@ fn loaded_vs_unloaded_rows() -> gam_data::EncodedDataset {
 /// through the builders `fit_latent_survival_terms` uses.
 #[test]
 fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902() {
-    gam_inference::register_fit_hooks();
     let data = loaded_vs_unloaded_rows();
     let cfg = FitConfig {
         survival_likelihood: Some("latent".to_string()),

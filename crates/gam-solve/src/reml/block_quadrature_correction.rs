@@ -12,19 +12,13 @@
 //! Nothing here changed in the move - same `impl RemlState`, same visibility,
 //! so every call site is untouched.
 
+use super::block_quadrature::BlockQuadrature;
 use super::*;
+use gam_problem::laplace_sampler_contract::LaplaceMarginalCorrector;
 
-/// Only the corrector can say that a fit needs no correction, so a fit without one is refused,
-/// not scored as if it needed none.
-fn registered_corrector()
--> Result<&'static dyn gam_problem::laplace_sampler_contract::LaplaceMarginalCorrector, EstimationError>
-{
-    gam_problem::laplace_sampler_contract::laplace_marginal_corrector().ok_or(
-        EstimationError::HookUnregistered {
-            computation: "the block correction of the smoothing criterion",
-        },
-    )
-}
+#[cfg(test)]
+#[path = "block_quadrature_correction_tests.rs"]
+mod stand_in_tests;
 
 impl<'a> RemlState<'a> {
     /// Adaptive, block-local Laplace-to-sampling fallback for the inner
@@ -154,6 +148,7 @@ impl<'a> RemlState<'a> {
                 n_ext,
                 want_hessian,
                 own_value_band,
+                &BlockQuadrature,
             )?;
             publish(quadrature_error);
             return Ok(terms);
@@ -175,6 +170,7 @@ impl<'a> RemlState<'a> {
             n_ext,
             want_hessian,
             own_value_band,
+            &BlockQuadrature,
         )?;
         publish(quadrature_error);
         bundle
@@ -195,25 +191,6 @@ impl<'a> RemlState<'a> {
         self.block_correction_decision
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Refuses before its search a fit that a missing hook would refuse at its optimum, where
-    /// the block correction is decided and the smoothing parameters' posterior is checked.
-    pub(crate) fn require_hooks(
-        &self,
-        decides_correction: bool,
-        checks_posterior: bool,
-    ) -> Result<(), EstimationError> {
-        if self.canonical_penalties.is_empty() {
-            return Ok(());
-        }
-        if decides_correction && self.block_correction_family_decline().is_none() {
-            registered_corrector()?;
-        }
-        if checks_posterior {
-            super::eval::registered_escalator()?;
-        }
-        Ok(())
     }
 
     /// Price the Laplace criterion until the search certifies its optimum, and
@@ -355,12 +332,8 @@ impl<'a> RemlState<'a> {
         n_ext: usize,
         want_hessian: bool,
         own_value_band: f64,
+        corrector: &dyn LaplaceMarginalCorrector,
     ) -> Result<(CriterionCorrection, f64), EstimationError> {
-        // #1521 trait-inversion: the #784 importance-sampling correction and its
-        // eigen-diagnostic live UP in the gam-inference `hmc_io` tier; gam-solve
-        // calls them through the neutral `gam_problem` sampler contract instead
-        // of a back-edge into the inference SCC. The pure threshold math
-        // (`laplace_trustworthiness_from_skewness`) moved down outright.
         use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
         use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
 
@@ -447,8 +420,6 @@ impl<'a> RemlState<'a> {
             );
             return Ok((zero(), 0.0));
         }
-
-        let corrector = registered_corrector()?;
 
         // The eigensystem every step below reads: the block's directions `v_r`,
         // their curvatures `λ_r`, and the resolvent the mode and gap terms are

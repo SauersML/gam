@@ -24,7 +24,6 @@ fn subset(full: &EncodedDataset, rows: &[usize]) -> EncodedDataset {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    gam_inference::register_fit_hooks();
     let args: Vec<_> = std::env::args().collect();
     if !(3..=4).contains(&args.len()) {
         return Err("expected PROSTATE_CSV PREDICTIONS_CSV [FOLD]".into());

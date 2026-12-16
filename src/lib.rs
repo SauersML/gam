@@ -90,7 +90,11 @@ pub fn init_parallelism() {
         gam_linalg::gpu_hook::register_gpu_dispatch(Box::new(
             crate::gpu::linalg_dispatch::CudaGemmDispatch,
         ));
-        gam_inference::register_fit_hooks();
+        // gam-solve calls the check of the smoothing parameters' posterior through this hook,
+        // because it samples.
+        drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
+            Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
+        ));
     });
 }
 

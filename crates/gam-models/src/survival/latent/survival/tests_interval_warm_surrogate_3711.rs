@@ -77,7 +77,6 @@ fn all_interval_rows() -> gam_data::EncodedDataset {
 fn fit_interval_fixture(
     edit: impl FnOnce(&mut LatentSurvivalTermSpec),
 ) -> Result<LatentSurvivalTermFitResult, FitFailure> {
-    gam_inference::register_fit_hooks();
     let data = all_interval_rows();
     let cfg = FitConfig {
         survival_likelihood: Some("latent".to_string()),
