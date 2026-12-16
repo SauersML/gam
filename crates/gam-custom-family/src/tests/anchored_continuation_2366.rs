@@ -272,17 +272,11 @@ fn an_agreement_that_a_refinement_leaves_does_not_settle_the_path_2612() {
 
 fn double_well_spec(initial_beta: f64) -> ParameterBlockSpec {
     ParameterBlockSpec {
-        name: "well".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![initial_beta]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("well", array![[1.0]])
     }
 }
 
@@ -818,17 +812,10 @@ impl CustomFamily for RoundedQuadraticFamily {
 /// direction is declared.
 fn rounded_quadratic_spec() -> ParameterBlockSpec {
     ParameterBlockSpec {
-        name: "rounded".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::eye(2))),
-        offset: Array1::zeros(2),
         penalties: vec![PenaltyMatrix::Dense(array![[1.0, -3.0], [-3.0, 9.0]])],
         nullspace_dims: vec![1],
         initial_log_lambdas: array![0.0],
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("rounded", Array2::eye(2))
     }
 }
 

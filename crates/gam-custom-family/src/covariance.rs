@@ -907,6 +907,7 @@ mod required_covariance_tests {
     //! knife-edge), so the assertion is deterministic and load-independent.
     use super::*;
     use gam_linalg::matrix::SymmetricMatrix;
+    use gam_problem::test_support::spec_from_dense;
     use ndarray::array;
 
     /// A saturated λ direction whose curvature sits under the certificate's
@@ -978,19 +979,10 @@ mod required_covariance_tests {
     #[test]
     fn smoothing_correction_spans_family_hyperparameters_2677() {
         let specs = vec![ParameterBlockSpec {
-            name: "owned-mode-theta".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 2)),
-            )),
-            offset: Array1::zeros(1),
             penalties: vec![PenaltyMatrix::Dense(array![[2.0, 0.0], [0.0, 1.0]])],
             nullspace_dims: vec![0],
             initial_log_lambdas: array![0.0],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("owned-mode-theta", Array2::zeros((1, 2)))
         }];
         let states = vec![ParameterBlockState {
             beta: array![1.0, -1.0],
@@ -1062,7 +1054,7 @@ mod required_covariance_tests {
             let kept = 1.0 - shrinkage;
             let strength = shrinkage / kept;
             let size = kept / shrinkage.sqrt();
-            let mut spec = gam_problem::test_support::spec_from_dense(
+            let mut spec = spec_from_dense(
                 "groups",
                 Array2::zeros((1, groups + 1)),
             );
@@ -1200,19 +1192,8 @@ mod required_covariance_tests {
     #[test]
     fn terminal_covariance_includes_exact_jeffreys_completion_2612() {
         let spec = ParameterBlockSpec {
-            name: "completion-only-jeffreys".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 1)),
-            )),
-            offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("completion-only-jeffreys", Array2::zeros((1, 1)))
         };
         let options =
             BlockwiseFitOptions { compute_covariance: true, ..BlockwiseFitOptions::default() };
@@ -1317,19 +1298,11 @@ mod required_covariance_tests {
         let unpenalized = array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, 0.0]];
         let beta = array![1.0, -1.0, 3.0];
         let spec = ParameterBlockSpec {
-            name: "degenerate".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 3)),
-            )),
-            offset: Array1::zeros(1),
             penalties: vec![PenaltyMatrix::Dense(s)],
             nullspace_dims: vec![1],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("degenerate", Array2::zeros((1, 3)))
         };
         let state = ParameterBlockState {
             beta,
@@ -1369,19 +1342,11 @@ mod required_covariance_tests {
         let unpenalized = array![[1.0, 3.0], [3.0, 1.0]];
         let beta = array![0.25, 0.5];
         let spec = ParameterBlockSpec {
-            name: "indefinite-ambient".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 2)),
-            )),
-            offset: Array1::zeros(1),
             penalties: vec![PenaltyMatrix::Dense(Array2::zeros((2, 2)))],
             nullspace_dims: vec![2],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("indefinite-ambient", Array2::zeros((1, 2)))
         };
         let state = ParameterBlockState {
             beta,
@@ -1663,19 +1628,11 @@ mod required_covariance_tests {
         let unpenalized = array![[1.0, 0.0], [0.0, -2.0]];
         let beta = array![0.0, 0.5];
         let spec = ParameterBlockSpec {
-            name: "cone-improper".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 2)),
-            )),
-            offset: Array1::zeros(1),
             penalties: vec![PenaltyMatrix::Dense(Array2::zeros((2, 2)))],
             nullspace_dims: vec![2],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("cone-improper", Array2::zeros((1, 2)))
         };
         let state = ParameterBlockState {
             beta,
@@ -1747,19 +1704,11 @@ mod required_covariance_tests {
         let unpenalized = array![[4.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 3.0]];
         let beta = array![0.5, -0.5, 0.25];
         let spec = ParameterBlockSpec {
-            name: "identified".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 3)),
-            )),
-            offset: Array1::zeros(1),
             penalties: vec![PenaltyMatrix::Dense(s)],
             nullspace_dims: vec![0],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("identified", Array2::zeros((1, 3)))
         };
         let states = vec![ParameterBlockState {
             beta,
@@ -1843,19 +1792,11 @@ mod required_covariance_tests {
         let unpenalized =
             1.0e6 * (Array2::<f64>::eye(p) - Array2::<f64>::from_elem((p, p), 1.0 / p as f64));
         let spec = ParameterBlockSpec {
-            name: "second-difference".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, p)),
-            )),
-            offset: Array1::zeros(1),
             penalties: vec![PenaltyMatrix::Dense(differences.t().dot(&differences))],
             nullspace_dims: vec![2],
             initial_log_lambdas: array![0.01_f64.ln()],
             initial_beta: Some(Array1::zeros(p)),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("second-difference", Array2::zeros((1, p)))
         };
         let posterior = posterior_at(
             &TrivialFamily,
@@ -1904,19 +1845,8 @@ mod required_covariance_tests {
     #[test]
     fn inequality_reports_the_truncated_mean_and_nonzero_normal_variance() {
         let spec = ParameterBlockSpec {
-            name: "lower-bounded".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 1)),
-            )),
-            offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: array![],
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("lower-bounded", Array2::zeros((1, 1)))
         };
         let states = vec![ParameterBlockState {
             beta: array![0.0],

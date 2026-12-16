@@ -712,17 +712,10 @@ impl CustomFamily for OneBlockCovarianceErrorFamily {
 pub(crate) fn inner_block_accepts_penalty_improving_step_even_if_loglik_drops() {
     let family = OneBlockGaussianFamily { y: array![1.0] };
     let spec = ParameterBlockSpec {
-        name: "b0".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![10.0_f64.ln()],
         initial_beta: Some(array![1.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("b0", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles: 20,
@@ -764,19 +757,9 @@ pub(crate) fn outergradient_matches_finite_difference_for_one_block() {
     let n = 8usize;
     let y = Array1::from_vec(vec![0.4, -0.2, 0.8, 1.0, -0.5, 0.3, 0.1, -0.7]);
     let spec = ParameterBlockSpec {
-        name: "b0".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::from_elem((n, 1), 1.0),
-        )),
-        offset: Array1::zeros(n),
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.2],
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("b0", Array2::from_elem((n, 1), 1.0))
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
@@ -853,17 +836,9 @@ pub(crate) fn outergradient_matches_finite_difference_for_one_block() {
 #[test]
 pub(crate) fn outergradient_matches_finite_difference_with_active_inequality_face_2366() {
     let spec = ParameterBlockSpec {
-        name: "cone".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::eye(2))),
-        offset: Array1::zeros(2),
         penalties: vec![PenaltyMatrix::Dense(array![[2.0, -1.0], [-1.0, 2.0]])],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.2],
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("cone", Array2::eye(2))
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
@@ -921,17 +896,9 @@ pub(crate) fn outergradient_matches_finite_difference_with_active_inequality_fac
 #[test]
 pub(crate) fn outergradient_matches_finite_difference_on_active_face_joint_exact_2366() {
     let spec_for = |name: &str, seed_log_lambda: f64| ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![seed_log_lambda],
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense(name, array![[1.0]])
     };
     let specs = vec![spec_for("face_a", 0.2), spec_for("face_b", -0.1)];
     let options = BlockwiseFitOptions {
@@ -984,17 +951,10 @@ pub(crate) fn outergradient_matches_finite_difference_on_active_face_joint_exact
 #[test]
 pub(crate) fn outergradient_prefers_joint_exact_pathwhen_available() {
     let spec = ParameterBlockSpec {
-        name: "joint_exact".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("joint_exact", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
@@ -1021,30 +981,12 @@ pub(crate) fn outergradient_prefers_joint_exact_pathwhen_available() {
 #[test]
 pub(crate) fn innerfit_uses_joint_exact_path_for_multiblock_constraints() {
     let spec0 = ParameterBlockSpec {
-        name: "block0".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block0", array![[1.0]])
     };
     let spec1 = ParameterBlockSpec {
-        name: "block1".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block1", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
@@ -1075,30 +1017,12 @@ pub(crate) fn innerfit_uses_joint_exact_path_for_multiblock_constraints() {
 #[test]
 pub(crate) fn joint_newton_budget_exhaustion_refuses_coupled_exact_inner() {
     let spec0 = ParameterBlockSpec {
-        name: "block0".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block0", array![[1.0]])
     };
     let spec1 = ParameterBlockSpec {
-        name: "block1".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block1", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
@@ -1171,30 +1095,12 @@ pub(crate) fn joint_newton_budget_exhaustion_refuses_coupled_exact_inner() {
 pub(crate) fn bms_flex_marginal_slope_coupled_exact_inner_stall_is_deterministically_bounded_gam1794()
  {
     let spec0 = ParameterBlockSpec {
-        name: "block0".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block0", array![[1.0]])
     };
     let spec1 = ParameterBlockSpec {
-        name: "block1".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block1", array![[1.0]])
     };
     // The PRODUCTION ceiling — the scale of the reported #1794 overrun. The
     // deterministic bound must hold here regardless of how large the budget is;
@@ -1248,17 +1154,8 @@ pub(crate) fn bms_flex_marginal_slope_coupled_exact_inner_stall_is_deterministic
 #[test]
 pub(crate) fn a_falling_objective_does_not_keep_a_flat_residual_running_gam979() {
     let make_spec = |name: &str| ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense(name, array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles: DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
@@ -1306,30 +1203,12 @@ pub(crate) fn a_falling_objective_does_not_keep_a_flat_residual_running_gam979()
 #[test]
 pub(crate) fn non_finite_curvature_exits_joint_newton_far_below_budget() {
     let spec0 = ParameterBlockSpec {
-        name: "block0".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block0", array![[1.0]])
     };
     let spec1 = ParameterBlockSpec {
-        name: "block1".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block1", array![[1.0]])
     };
     // The PRODUCTION ceiling: the bug is that all 1200 cycles are burned.
     // The guard must make the solve exit immediately regardless of how
@@ -1507,36 +1386,16 @@ const JOINT_TRUST_MAX_ATTEMPTS_FOR_TEST: usize = 24;
 #[test]
 pub(crate) fn outergradient_uses_joint_surrogate_formultiblock_diagonal_family() {
     let spec0 = ParameterBlockSpec {
-        name: "block0".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0],
-            [1.0]
-        ])),
-        offset: array![0.0, 0.0],
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block0", array![[1.0], [1.0]])
     };
     let spec1 = ParameterBlockSpec {
-        name: "block1".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0],
-            [1.0]
-        ])),
-        offset: array![0.0, 0.0],
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("block1", array![[1.0], [1.0]])
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
@@ -1564,17 +1423,8 @@ pub(crate) fn outergradient_uses_joint_surrogate_formultiblock_diagonal_family()
 #[test]
 pub(crate) fn exact_newton_pseudo_laplace_objective_uses_logdet_h_without_logdet_s() {
     let spec = ParameterBlockSpec {
-        name: "pseudo_laplace".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("pseudo_laplace", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
@@ -1599,17 +1449,8 @@ pub(crate) fn exact_newton_pseudo_laplace_objective_uses_logdet_h_without_logdet
 #[test]
 pub(crate) fn exact_newton_joint_psi_hook_can_supply_fixed_beta_termswithout_quadratic_spsi() {
     let spec = ParameterBlockSpec {
-        name: "psi_hook".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("psi_hook", array![[1.0]])
     };
     let deriv = CustomFamilyBlockPsiDerivative {
         penalty_index: None,
@@ -1662,17 +1503,8 @@ pub(crate) fn pseudo_laplace_exact_newton_rejects_indefinite_hessian() {
     // δ-shifted surface. The fit therefore now ERRORS where it formerly
     // returned a masked result.
     let spec = ParameterBlockSpec {
-        name: "indefinite".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("indefinite", array![[1.0]])
     };
     let result = fit_custom_family(
         &OneBlockIndefinitePseudoLaplaceFamily,
@@ -1697,20 +1529,8 @@ pub(crate) fn pseudo_laplace_exact_newton_rejects_indefinite_hessian() {
 #[test]
 pub(crate) fn pseudo_laplace_exact_newton_symmetrizes_nearly_symmetrichessian() {
     let spec = ParameterBlockSpec {
-        name: "nearly_symmetric".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, 0.0],
-            [0.0, 1.0]
-        ])),
-        offset: array![0.0, 0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0, 0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("nearly_symmetric", array![[1.0, 0.0], [0.0, 1.0]])
     };
     let fit = fit_custom_family(
         &OneBlockNearlySymmetricPseudoLaplaceFamily,
@@ -1826,17 +1646,8 @@ pub(crate) fn block_solve_falls_backwhen_llt_rejects_indefinite_system() {
 #[test]
 pub(crate) fn exact_newton_block_enforces_linear_constraints() {
     let spec = ParameterBlockSpec {
-        name: "exact_block".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![1.5]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("exact_block", array![[1.0]])
     };
     let family = OneBlockConstrainedExactFamily {
         target: 0.0,
@@ -2258,17 +2069,8 @@ pub(crate) fn rank_reduce_preserves_full_rank_matrix() {
 #[test]
 pub(crate) fn a_constrained_block_refuses_a_non_finite_hessian_by_name_1088() {
     let spec = ParameterBlockSpec {
-        name: "exact_block".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("exact_block", array![[1.0]])
     };
     let refusal = inner_blockwise_fit(
         &OneBlockConstrainedNaNHessianFamily,
@@ -2290,20 +2092,10 @@ pub(crate) fn outerobjective_failure_context_is_preserved() {
     // One penalty forces the outer rho optimizer to run, which should now preserve
     // the real evaluation error instead of returning an opaque line-search failure.
     let spec = ParameterBlockSpec {
-        name: "err_block".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0],
-            [1.0]
-        ])),
-        offset: array![0.0, 0.0],
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("err_block", array![[1.0], [1.0]])
     };
     let options = BlockwiseFitOptions {
         outer_max_iter: 3,
@@ -2354,20 +2146,10 @@ pub(crate) fn trial_point_refusal_is_not_prefixed_twice_2667() {
     // regraded recoverable. The assertion below is the observable that the
     // typed error, not its rendering, now crosses that boundary (gam#2667).
     let spec = ParameterBlockSpec {
-        name: "err_block".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0],
-            [1.0]
-        ])),
-        offset: array![0.0, 0.0],
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("err_block", array![[1.0], [1.0]])
     };
     let options = BlockwiseFitOptions {
         outer_max_iter: 3,
@@ -2398,20 +2180,8 @@ pub(crate) fn trial_point_refusal_is_not_prefixed_twice_2667() {
 #[test]
 pub(crate) fn fit_fails_when_requested_covariance_cannot_be_computed() {
     let spec = ParameterBlockSpec {
-        name: "cov_block".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0],
-            [1.0]
-        ])),
-        offset: array![0.0, 0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("cov_block", array![[1.0], [1.0]])
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: false,
@@ -2503,34 +2273,12 @@ impl CustomFamily for TwoBlockFiniteHessianFamily {
 fn make_two_block_specs(n: usize) -> Vec<ParameterBlockSpec> {
     vec![
         ParameterBlockSpec {
-            name: "mu".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::from_elem((n, 1), 1.0),
-            )),
-            offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("mu", Array2::from_elem((n, 1), 1.0))
         },
         ParameterBlockSpec {
-            name: "log_sigma".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::from_elem((n, 2), 1.0),
-            )),
-            offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![0.0, 0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("log_sigma", Array2::from_elem((n, 2), 1.0))
         },
     ]
 }
@@ -2656,19 +2404,8 @@ pub(crate) fn a_non_finite_hessian_drift_is_refused() {
 
     let family = OneBlockNonFiniteJointDhFamily;
     let specs = vec![ParameterBlockSpec {
-        name: "beta".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::from_elem((2, 1), 1.0),
-        )),
-        offset: Array1::zeros(2),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("beta", Array2::from_elem((2, 1), 1.0))
     }];
     let states = vec![ParameterBlockState {
         beta: array![0.0],
@@ -2869,34 +2606,12 @@ pub(crate) fn uniform_eta_lengths_do_not_panic() {
     // Both blocks have n rows — no shape mismatch possible.
     let specs = vec![
         ParameterBlockSpec {
-            name: "block_a".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::from_elem((n, 2), 1.0),
-            )),
-            offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(Array1::from_elem(2, 1.0)),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("block_a", Array2::from_elem((n, 2), 1.0))
         },
         ParameterBlockSpec {
-            name: "block_b".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::from_elem((n, 2), 1.0),
-            )),
-            offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(Array1::from_elem(2, 1.0)),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("block_b", Array2::from_elem((n, 2), 1.0))
         },
     ];
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
@@ -3870,20 +3585,12 @@ pub(crate) fn per_penalty_edf_uses_realized_penalty_rank_2288() {
             stacked_offset: None,
         },
         ParameterBlockSpec {
-            name: "second_two_penalty_block".to_string(),
-            design: DesignMatrix::from(Array2::<f64>::zeros((2, 3))),
-            offset: Array1::zeros(2),
             penalties: vec![
                 PenaltyMatrix::Dense(array![[4.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],]),
                 PenaltyMatrix::Dense(array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0],]),
             ],
-            nullspace_dims: vec![],
             initial_log_lambdas: array![0.25_f64.ln(), 2.0_f64.ln()],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("second_two_penalty_block", Array2::<f64>::zeros((2, 3)))
         },
     ];
     let h = Array2::from_diag(&array![4.0, 5.0, 10.0, 8.0, 10.0, 20.0]);
@@ -4307,17 +4014,11 @@ impl CustomFamily for FadingInformationFamily {
 #[test]
 fn a_step_into_the_jeffreys_gate_is_judged_with_the_term() {
     let spec = ParameterBlockSpec {
-        name: "fading".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("fading", array![[1.0]])
     };
     let mut objective = 0.0;
     let mut converged = false;
