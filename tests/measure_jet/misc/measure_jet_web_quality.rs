@@ -785,11 +785,11 @@ fn measure_jet_eiv_input_variance_matches_fitted_surface_2225() {
         panic!("frozen identifiability transform")
     };
 
-    // Lift the term's fitted reduced coefficients to raw representer+head space. The realized
+    // Take the term's fitted coefficients to center values and head weights. The realized
     // columns are `(B·Z)·Q·T`: the frozen spec keeps the local chart `Z` in the basis, the
     // joint-null rotation `Q` on the term and the collection's chart `T` on its residualization
     // chart, and the design applies them in that order, so a realized coefficient reaches the
-    // raw representers as `Z·Q·T·β`. Lifting through `Z` alone read one column past the term.
+    // center values as `Z·Q·T·β`. Lifting through `Z` alone read one column past the term.
     let full_cols = fit.design.design.ncols();
     assert_eq!(fit.fit.beta.len(), full_cols, "β length vs design columns");
     let realized_cols = fit.design.smooth.total_smooth_cols();
@@ -816,8 +816,14 @@ fn measure_jet_eiv_input_variance_matches_fitted_surface_2225() {
     // included (#2751), so the reconstruction has to rebuild the same object
     // the design was built from: the affine lift, acting on `[1 | x]`.
     let head_width = transform.nrows() - m;
-    let rep = z_full.slice(ndarray::s![..m]).to_owned();
-    let head_coeffs = z_full.slice(ndarray::s![m..]).to_owned();
+    let weights = gam::basis::measure_jet_function_weights(
+        centers.view(),
+        frozen.masses.view(),
+        spec.length_scale,
+        z_full.view().insert_axis(ndarray::Axis(1)),
+    )
+    .expect("representer and head weights");
+    let (representers, head_coeffs) = weights.column(0).split_at(ndarray::Axis(0), m);
     let head_t = (head_width > 0)
         .then(|| gam::basis::measure_jet_affine_head_lift(centers.view(), frozen.masses.view()));
     if let Some(t) = head_t.as_ref() {
@@ -854,10 +860,10 @@ fn measure_jet_eiv_input_variance_matches_fitted_surface_2225() {
         let grad = gam::basis::measure_jet_ambient_gradient(
             q_std.view(),
             centers.view(),
-            rep.view(),
+            representers,
             spec.length_scale,
             head_t.as_ref().map(|t| t.view()),
-            head_coeffs.view(),
+            head_coeffs,
         )
         .expect("analytic ambient gradient");
 
