@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::inference::model_payload_builders::standard_fit_comparable_reml_score;
+use gam_linalg::matrix::LinearOperator;
 use gam_problem::FailureCategory;
 use gam_solve::model_types::NEGLIGIBLE_MOVE;
 use gam_terms::smooth::AdaptiveResolution;
