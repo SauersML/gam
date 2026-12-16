@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A constraint is no longer dropped without a word.** `nonnegative()`, `nonpositive()`, `bounded()`,
+  `linear(min=, max=)` and `shape=` are read by standard fits only. Location-scale, survival,
+  marginal-slope, transformation and link-wiggle models accepted them and fitted the term as if it
+  were free. They now refuse it and name the term.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
