@@ -219,58 +219,6 @@ where
     Ok(local)
 }
 
-/// The saved penalized precision and, when it lives on active coordinates, the
-/// coefficient gauge section that lifts it. A saved precision is `H_θ` on the
-/// active coordinates of `β = T·θ + a` (`FitGeometry`); prediction rows are on
-/// the saved coefficients, whose covariance is `T·Cov(θ)·Tᵀ` (#1561).
-fn usable_penalized_hessian<'a>(
-    fit: &'a UnifiedFitResult,
-    expected_dim: usize,
-    label: &str,
-) -> Option<(&'a Array2<f64>, Option<ArrayView2<'a, f64>>)> {
-    let gauge = fit
-        .geometry
-        .as_ref()
-        .map(|geometry| &geometry.coefficient_gauge)
-        .filter(|gauge| !gauge.is_identity());
-    let (active_dim, lift) = match gauge {
-        Some(gauge) => {
-            if let Err(reason) = gauge.validate() {
-                log::debug!(
-                    "{label}: ignoring penalized Hessian behind an invalid coefficient gauge: {reason}"
-                );
-                return None;
-            }
-            if gauge.raw_total() != expected_dim {
-                log::debug!(
-                    "{label}: ignoring penalized Hessian whose coefficient gauge lifts to {} \
-                     coefficients; expected {expected_dim}",
-                    gauge.raw_total()
-                );
-                return None;
-            }
-            (gauge.reduced_total(), Some(gauge.t_full.view()))
-        }
-        None => (expected_dim, None),
-    };
-    let hessian = fit.penalized_hessian()?;
-    if hessian.nrows() != active_dim || hessian.ncols() != active_dim {
-        log::debug!(
-            "{label}: ignoring penalized Hessian with shape {}x{}; expected {}x{}",
-            hessian.nrows(),
-            hessian.ncols(),
-            active_dim,
-            active_dim
-        );
-        return None;
-    }
-    if !hessian.iter().any(|value| value.abs() > 0.0) {
-        log::debug!("{label}: ignoring zero penalized Hessian placeholder");
-        return None;
-    }
-    Some((hessian, lift))
-}
-
 /// Refuse an interval for a fit that withheld its covariance
 /// (`FitArtifacts::covariance_declined`, gam#2718), with the fit's own reason.
 /// The penalized Hessian such a fit still ships would re-derive exactly the
@@ -319,7 +267,10 @@ fn conditional_prediction_backend<'a>(
             Err(reason) => log::debug!("{label}: ignoring invalid conditional {reason}"),
         }
     }
-    if let Some((hessian, gauge_lift)) = usable_penalized_hessian(fit, expected_dim, label) {
+    let precision = fit
+        .coefficient_precision(expected_dim)
+        .inspect_err(|reason| log::debug!("{label}: {reason}"));
+    if let Ok((hessian, gauge_lift)) = precision {
         // The penalized Hessian is the *unscaled* precision `H = X'WX + S`,
         // and the conditional covariance the predict path expects is
         // `Vb = coefficient_covariance_scale · H^{-1}` — exactly the scale the
@@ -350,7 +301,7 @@ fn conditional_prediction_backend<'a>(
             constrained_correction,
         )
         .and_then(|backend| match gauge_lift {
-            Some(lift) => backend.with_gauge_lift(lift),
+            Some(lift) => backend.with_gauge_lift(lift.view()),
             None => Ok(backend),
         })
         .map(Some)
@@ -446,10 +397,10 @@ pub fn smoothing_corrected_factorized_backend<'a>(
     };
     fit.require_posterior_mean(label)?;
     let (hessian, gauge_lift) =
-        usable_penalized_hessian(fit, expected_dim, label).ok_or_else(|| {
+        fit.coefficient_precision(expected_dim).map_err(|reason| {
             EstimationError::InvalidInput(format!(
                 "{label}: the fit carries a factorized smoothing correction but no usable \
-                 penalized Hessian to apply it with"
+                 penalized Hessian to apply it with: {reason}"
             ))
         })?;
     if let Some(posterior) = fit
@@ -485,7 +436,7 @@ pub fn smoothing_corrected_factorized_backend<'a>(
     )
     .and_then(|backend| backend.with_smoothing_correction(active_factor))
     .and_then(|backend| match gauge_lift {
-        Some(lift) => backend.with_gauge_lift(lift),
+        Some(lift) => backend.with_gauge_lift(lift.view()),
         None => Ok(backend),
     })
     .map_err(|reason| {
@@ -507,7 +458,7 @@ fn smoothing_mixture_backend<'a>(
     mixture: &gam_solve::constrained_posterior::SmoothingMixture,
     hessian: &Array2<f64>,
     posterior: &ConstrainedPosteriorGeometry,
-    gauge_lift: Option<ArrayView2<'a, f64>>,
+    gauge_lift: Option<&'a Array2<f64>>,
 ) -> Result<PredictionCovarianceBackend<'a>, String> {
     struct NodeFactor(Box<dyn gam_linalg::matrix::FactorizedSystem>);
     impl gam_solve::constrained_posterior::NodeSolve for NodeFactor {
@@ -548,7 +499,7 @@ fn smoothing_mixture_backend<'a>(
         .collect::<Result<Vec<_>, String>>()?;
     let backend = PredictionCovarianceBackend::mixture(components, spread)?;
     match gauge_lift {
-        Some(lift) => backend.with_gauge_lift(lift),
+        Some(lift) => backend.with_gauge_lift(lift.view()),
         None => Ok(backend),
     }
 }

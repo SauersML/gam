@@ -8,6 +8,7 @@ mod bug_hunt_expectile_cli_fit_aborts_on_frailty_guard;
 mod bug_hunt_explicit_family_emits_wrong_inferred_family_note;
 mod latent_measure_request_document_2956;
 mod latent_residual_cli_3016;
+mod marginal_slope_withheld_covariance;
 mod bms_noise_offset_cli;
 mod observation_interval_prior_weights_4479;
 mod bug_hunt_predict_uncertainty_shifts_point_mean_for_curved_link;

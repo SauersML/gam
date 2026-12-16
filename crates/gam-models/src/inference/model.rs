@@ -5874,8 +5874,8 @@ impl FittedModel {
     /// value `g⁻¹(η̂)`. A coefficient mode alone is therefore not a complete
     /// saved model whenever the response map is curved. Persist either the
     /// joint conditional covariance in the saved coefficient frame, or a
-    /// same-frame strictly-SPD penalized precision from which prediction can
-    /// reconstruct it. Anything else is rejected at save/load time rather than
+    /// strictly-SPD penalized precision from which prediction can reconstruct
+    /// it, lifted through the coefficient gauge it lives behind. Anything else is rejected at save/load time rather than
     /// failing on the first prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
         if !self.prediction_uses_posterior_mean() {
@@ -5915,31 +5915,13 @@ impl FittedModel {
             return Ok(());
         }
 
-        if fit
-            .geometry
-            .as_ref()
-            .is_some_and(|geometry| !geometry.coefficient_gauge.is_identity())
-        {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "curved-link model has no saved/raw-frame covariance and its penalized precision lives in an active gauge; persist the lifted {p}x{p} covariance required for posterior-mean prediction"
-                ),
-            });
-        }
-        let precision = fit.penalized_hessian().ok_or_else(|| FittedModelError::MissingField {
-            reason: format!(
-                "curved-link model must persist a {p}x{p} joint conditional covariance or penalized precision to compute the required posterior mean"
-            ),
-        })?;
-        if precision.dim() != (p, p) {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "curved-link model penalized precision has shape {}x{}, expected {p}x{p} in the saved coefficient frame",
-                    precision.nrows(),
-                    precision.ncols(),
-                ),
-            });
-        }
+        let (precision, _) =
+            fit.coefficient_precision(p)
+                .map_err(|reason| FittedModelError::SchemaMismatch {
+                    reason: format!(
+                        "curved-link model must persist the joint conditional covariance or penalized precision of its {p} coefficients to compute the required posterior mean: {reason}"
+                    ),
+                })?;
         precision
             .cholesky(faer::Side::Lower)
             .map_err(|error| FittedModelError::PayloadCorrupt {
@@ -6756,26 +6738,32 @@ mod tests {
     }
 
     #[test]
-    fn curved_link_persistence_rejects_active_frame_precision_without_lifted_covariance() {
-        let mut fit = saved_fit(vec![FittedBlock {
-            beta: array![0.25],
-            role: BlockRole::Mean,
-            edf: 1.0,
-            lambdas: Array1::zeros(0),
-        }]);
-        fit.covariance_conditional = None;
-        fit.geometry = Some(gam_solve::estimate::FitGeometry {
-            coefficient_gauge: gam_problem::gauge::Gauge::from_block_transforms(&[array![[2.0]]]),
-            penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(array![[2.0]]),
-            constrained_posterior: None,
-            working: None,
-        });
-
-        let error = standard_binomial_model(fit)
+    fn curved_link_persistence_accepts_an_active_frame_precision_its_gauge_lifts() {
+        let model = |lift: Array2<f64>| {
+            let mut fit = saved_fit(vec![FittedBlock {
+                beta: array![0.25],
+                role: BlockRole::Mean,
+                edf: 1.0,
+                lambdas: Array1::zeros(0),
+            }]);
+            fit.covariance_conditional = None;
+            fit.geometry = Some(gam_solve::estimate::FitGeometry {
+                coefficient_gauge: gam_problem::gauge::Gauge::from_block_transforms(&[lift]),
+                penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(
+                    array![[2.0]],
+                ),
+                constrained_posterior: None,
+                working: None,
+            });
+            standard_binomial_model(fit)
+        };
+        model(array![[2.0]])
             .validate_required_posterior_mean_state()
-            .expect_err("active-frame precision cannot be paired with raw prediction rows");
-        assert!(error.to_string().contains("active gauge"));
-        assert!(error.to_string().contains("lifted"));
+            .expect("prediction lifts the precision to the saved coefficient");
+        let error = model(array![[2.0], [1.0]])
+            .validate_required_posterior_mean_state()
+            .expect_err("the gauge lifts to two coefficients and the model has one");
+        assert!(error.to_string().contains("lifts to 2 coefficients instead of 1"), "{error}");
     }
 
     /// gam#3008: a curved-link fit that converged on a constraint boundary and

@@ -1,6 +1,6 @@
 #![cfg(test)]
 //! #1561: the prediction precision route refused every non-identity coefficient gauge
-//! (`usable_penalized_hessian`). So a custom-family fit whose penalized precision stays on
+//! (`UnifiedFitResult::coefficient_precision`). So a custom-family fit whose penalized precision stays on
 //! the reduced active coordinates of `β = T·θ + a` had no prediction standard errors
 //! whenever the dense covariance was absent.
 //!
