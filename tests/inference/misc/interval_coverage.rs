@@ -5,13 +5,14 @@ use crate::common::coverage::{
     Interval, LEVELS, assert_coverage, interior_row, pick, smooth, wave,
 };
 use crate::common::{
-    cli_fit, cli_predict, config, dataset, fit_standard, grid, read_column, write_csv,
+    cli_fit, cli_predict, config, dataset, design_at, fit_standard, grid, read_column, write_csv,
 };
 use csv::StringRecord;
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
     predict_multinomial_formula_with_intervals, predict_multinomial_formula_with_intervals_in_mode,
 };
+use gam::matrix::DesignMatrix;
 use gam::test_support::calibration::{CalibrationRng, standard_normal_quantile};
 use gam::test_support::rng::Distributions;
 use gam::{FitConfig, StandardFitResult, encode_recordswith_inferred_schema};
@@ -35,10 +36,19 @@ fn predict(
     fit: &StandardFitResult,
     options: &PredictUncertaintyOptions,
 ) -> PredictUncertaintyResult {
+    predict_at(fit, fit.design.design.clone(), options)
+}
+
+fn predict_at(
+    fit: &StandardFitResult,
+    design: DesignMatrix,
+    options: &PredictUncertaintyOptions,
+) -> PredictUncertaintyResult {
+    let offset = Array1::zeros(design.nrows());
     predict_gamwith_uncertainty(
-        fit.design.design.clone(),
+        design,
         fit.fit.beta.view(),
-        Array1::zeros(fit.design.design.nrows()).view(),
+        offset.view(),
         fit.fit.likelihood_family.clone().expect("likelihood family"),
         &fit.fit,
         options,
@@ -211,9 +221,102 @@ fn binomial_glm_response_band_covers_truth_at_nominal() {
     .assert_coverage();
 }
 
-// A symmetric band has the right width and still misses in each tail of a skewed
-// response (#817, #1193, #1194). The ends of a discrete band are atoms, so it
-// holds more than its level; it is held to the content it reports.
+/// The bounds for a new observation of `y ~ s(x)` at `places`.
+fn bands(fit: &StandardFitResult, places: &[f64], level: f64) -> Vec<[f64; 2]> {
+    let options = PredictUncertaintyOptions {
+        confidence_level: level,
+        includeobservation_interval: true,
+        ..PredictUncertaintyOptions::default()
+    };
+    let result = predict_at(fit, design_at(fit, 2, &[(0, places)]), &options);
+    let [lower, upper] = [result.observation_lower, result.observation_upper]
+        .map(|bounds| bounds.expect("predictive interval"));
+    lower.into_iter().zip(upper).map(|(lower, upper)| [lower, upper]).collect()
+}
+
+/// Fit 2,000 rows and require that 40,000 new observations at 200 places fall below the 95 %
+/// band in a share from `least` to 3.5 %, and above it in at most 3.5 %. The symmetric band
+/// around the true mean must break these limits, or the data show nothing.
+#[track_caller]
+fn assert_tails(
+    family: &str,
+    least: f64,
+    mean: fn(f64) -> f64,
+    variance: fn(f64) -> f64,
+    draw: fn(f64, &mut CalibrationRng) -> f64,
+) {
+    let mut rng = CalibrationRng::new(1193);
+    let x: Vec<f64> = (0..2000).map(|_| rng.unit()).collect();
+    let y: Vec<f64> = x.iter().map(|&x| draw(mean(x), &mut rng)).collect();
+    let fit = fit_standard("y ~ s(x)", &dataset(&[("x", &x), ("y", &y)]), &config(family));
+    let places = grid(200);
+    let (mut fitted, mut symmetric) = ([0.0; 2], [0.0; 2]);
+    for (&x, band) in places.iter().zip(bands(&fit, &places, 0.95)) {
+        let mu = mean(x);
+        let half = standard_normal_quantile(0.975) * variance(mu).sqrt();
+        for _ in 0..200 {
+            let y = draw(mu, &mut rng);
+            for (shares, [lower, upper]) in
+                [(&mut fitted, band), (&mut symmetric, [mu - half, mu + half])]
+            {
+                shares[0] += f64::from(y < lower) / 40_000.0;
+                shares[1] += f64::from(y > upper) / 40_000.0;
+            }
+        }
+    }
+    eprintln!("{family}: below and above {fitted:.4?}, symmetric {symmetric:.4?}");
+    let holds = |[below, above]: [f64; 2]| below >= least && below.max(above) <= 0.035;
+    assert!(!holds(symmetric), "{family}: a symmetric band passes with {symmetric:?}");
+    assert!(holds(fitted), "{family}: the shares below and above are {fitted:?}");
+}
+
+/// A symmetric band holds its level in all, and yet misses too often above and too seldom
+/// below (#817, #1193, #1194). The counts of hits further down cannot show that. Counts and
+/// the zeros of a Tweedie response are atoms, so there the share below has no lower limit.
+#[test]
+fn each_tail_of_a_skewed_response_holds_its_share() {
+    let positive: fn(f64) -> f64 = |x| (0.3 + 0.9 * (TAU * x).sin()).exp();
+    assert_tails("poisson", 0.0, positive, |mu| mu, |mu, rng| rng.poisson(mu) as f64);
+    assert_tails("negative-binomial", 0.0, positive, |mu| mu + mu * mu / 1.5, |mu, rng| {
+        let rate = rng.gamma(1.5, mu / 1.5);
+        rng.poisson(rate) as f64
+    });
+    assert_tails("gamma", 0.012, positive, |mu| mu * mu / 2.0, |mu, rng| rng.gamma(2.0, mu / 2.0));
+    assert_tails("tweedie(p=1.5)", 0.0, positive, |mu| mu.powf(1.5), |mu, rng| {
+        rng.tweedie(mu, 1.5, 1.0)
+    });
+    let share: fn(f64) -> f64 = |x| logistic(1.3 * (TAU * x).sin() - 1.6);
+    assert_tails("beta", 0.012, share, |mu| mu * (1.0 - mu) / 9.0, |mu, rng| {
+        rng.beta(8.0 * mu, 8.0 * (1.0 - mu))
+    });
+}
+
+/// The power of the mean in the variance sets the width of a band. A fit once took 1.5
+/// without a word (#2026), and here that band is much too short where the mean is small.
+#[test]
+fn a_tweedie_band_has_the_power_it_was_given_2026() {
+    let mut rng = CalibrationRng::new(2026);
+    let mut draw = |x: f64| rng.tweedie((3.0 * x - 0.5).exp(), 1.1, 0.6);
+    let x = grid(2000);
+    let y: Vec<f64> = x.iter().map(|&x| draw(x)).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let places: Vec<f64> = grid(50).iter().map(|u| 0.25 * u).collect();
+    let mut inside = |family: &str| {
+        let fit = fit_standard("y ~ s(x)", &data, &config(family));
+        let mut hits = 0;
+        for (&x, [lower, upper]) in places.iter().zip(bands(&fit, &places, 0.9)) {
+            hits += (0..400).filter(|_| (lower..=upper).contains(&draw(x))).count();
+        }
+        hits as f64 / 20_000.0
+    };
+    let [right, wrong] = [inside("tweedie(p=1.1)"), inside("tweedie(p=1.5)")];
+    eprintln!("a 90 % band holds {right:.4} with the true power and {wrong:.4} with 1.5");
+    assert!(right >= 0.88, "the band with the true power holds {right}");
+    assert!(wrong <= 0.80, "the band with a wrong power holds {wrong}: the data show nothing");
+}
+
+// The ends of a discrete band are atoms, so it holds more than its level; it is held to the
+// content it reports.
 
 /// Means of 1 to 20, where the counts are coarse.
 #[test]

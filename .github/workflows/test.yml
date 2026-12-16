@@ -859,7 +859,6 @@ jobs:
             tests/test_python_api.py \
             tests/test_survival_api_regressions.py \
             tests/test_survival_save_load_roundtrip.py \
-            tests/test_bug_hunt_2026_tweedie_estimated_power_conditional_coverage.py \
             tests/bench_run_suite_mapping_test.py \
             -v --tb=short --junitxml=python-reports/long.xml
 

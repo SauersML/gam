@@ -15,7 +15,7 @@ model (it is the only standard family whose default point is the posterior mean
   never applied and binomial intervals systematically under-covered.
 
 The companion bug-hunt files
-(``test_bug_hunt_binomial_observation_interval_dropped.py`` and
+(``test_observation_intervals.py`` and
 ``test_bug_hunt_binomial_covariance_mode_ignored.py``) pin the two reported
 symptoms. This file attacks the same fix from independent angles so a regression
 of the root cause is caught even if those exact assertions drift:

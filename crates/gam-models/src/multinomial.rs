@@ -6459,8 +6459,7 @@ mod reference_class_invariance_tests {
     //! realigns the predicted probability columns back to the original class
     //! identities, and asserts the cross-labeling drift is below `1e-3`
     //! (the defect is ~1e-2; refitting the same labeling twice agrees to
-    //! ~1e-12). It is the Rust-level sibling of
-    //! `tests/bug_hunt_multinomial_fit_depends_on_reference_class_test.py`.
+    //! ~1e-12).
 
     use super::*;
     use gam_data::load_dataset_projected;
