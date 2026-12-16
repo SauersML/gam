@@ -65,7 +65,7 @@ jobs:
             '[.assets[] | select(.name | test("manylinux.*x86_64.whl$"))] | max_by(.updated_at).browser_download_url')
           echo "gamfit wheel: $url" | tee -a "$GITHUB_STEP_SUMMARY"
           python -m pip install -q "gamfit @ $url" "pytest>=8" "pytest-timeout>=2" "pytest-xdist>=3" \
-            "pandas>=2" "scipy>=1.13" "scikit-learn>=1.6" "pygam>=0.10" "interpret-core[glassbox]>=0.6"
+            "pandas>=2" "scipy>=1.13" "scikit-learn>=1.6" "pygam>=0.10" "interpret-core>=0.6"
 
       - name: Run the suite
         env:

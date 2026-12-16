@@ -118,7 +118,7 @@ quality = [
   "scipy>=1.13",
   "scikit-learn>=1.6",
   "pygam>=0.10",
-  "interpret-core[glassbox]>=0.6",
+  "interpret-core>=0.6",
 ]
 type = [
   "mypy>=2.3",
