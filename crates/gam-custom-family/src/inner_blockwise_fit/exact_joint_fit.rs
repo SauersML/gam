@@ -739,20 +739,17 @@ fn conjugate_gradient_step(
     attempt: gam_linalg::pcg::PcgAttempt,
     condition: &mut Option<JointPcgConditionRecord>,
 ) -> Result<Option<Array1<f64>>, CustomFamilyError> {
-    let route = match attempt {
-        gam_linalg::pcg::PcgAttempt::Only => None,
+    let max_iterations = match attempt {
+        gam_linalg::pcg::PcgAttempt::Only => JOINT_PCG_MAX_ITER_MULTIPLIER * rhs.len().max(1),
         gam_linalg::pcg::PcgAttempt::Budgeted { products } => {
-            let Some(route) = condition.as_ref().and_then(|record| {
-                record.cg_route(preconditioner, ridge, relative_tolerance, products)
+            let Some(iterations) = condition.as_ref().and_then(|record| {
+                record.cg_iterations(preconditioner, ridge, relative_tolerance, products)
             }) else {
                 return Ok(None);
             };
-            Some(route)
+            iterations
         }
     };
-    let max_iterations = route.map_or(JOINT_PCG_MAX_ITER_MULTIPLIER * rhs.len().max(1), |route| {
-        route.iterations
-    });
     let scratch = RefCell::new(Array1::<f64>::zeros(rhs.len()));
     let failure = RefCell::new(None::<CustomFamilyError>);
     let solved = gam_linalg::utils::solve_spd_pcg_bounded_into(
@@ -787,7 +784,7 @@ fn conjugate_gradient_step(
         ));
     };
     if stop != gam_linalg::pcg::PcgStop::Converged {
-        if route.is_none() {
+        if matches!(attempt, gam_linalg::pcg::PcgAttempt::Only) {
             return Err(CustomFamilyError::trial_point(format!(
                 "joint Newton: the conjugate-gradient solve of the penalized system stopped with \
                  {stop:?} after {} iterations (relative residual {:.3e}, target \

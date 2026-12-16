@@ -4405,14 +4405,6 @@ pub(crate) struct JointPcgConditionRecord {
     metric: Array1<f64>,
 }
 
-/// The CG route of one joint-Newton step: its iteration budget and the
-/// condition bound the budget came from.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct JointPcgRoute {
-    pub(crate) iterations: usize,
-    pub(crate) condition: f64,
-}
-
 impl JointPcgConditionRecord {
     /// The record of a positive-definite `H + S`. A spectrum whose smallest
     /// eigenvalue is at or below its machine-rank floor `λ_max·√p·ε` (or is not
@@ -4478,20 +4470,20 @@ impl JointPcgConditionRecord {
         (condition.is_finite() && low > 0.0).then_some(condition.max(1.0))
     }
 
-    /// The CG route when it is cheaper than the dense one.
+    /// The iterations of the CG route when it is cheaper than the dense one.
     ///
     /// CG needs [`gam_linalg::pcg::pcg_iteration_bound`] iterations at the
     /// forcing tolerance `rel_tol` and spends [`gam_linalg::pcg::pcg_products`]
     /// of them. The route is CG only when that is fewer than `dense_products`,
     /// the dense route's cost in products; otherwise it is `None` and the step
     /// goes dense.
-    pub(crate) fn cg_route(
+    pub(crate) fn cg_iterations(
         &self,
         preconditioner: &Array1<f64>,
         ridge: f64,
         rel_tol: f64,
         dense_products: usize,
-    ) -> Option<JointPcgRoute> {
+    ) -> Option<usize> {
         let condition = self.preconditioned_condition(preconditioner, ridge)?;
         let (m_min, m_max) = preconditioner
             .iter()
@@ -4504,10 +4496,7 @@ impl JointPcgConditionRecord {
             rel_tol,
             preconditioner.len(),
         )?;
-        (gam_linalg::pcg::pcg_products(iterations) < dense_products).then_some(JointPcgRoute {
-            iterations,
-            condition,
-        })
+        (gam_linalg::pcg::pcg_products(iterations) < dense_products).then_some(iterations)
     }
 }
 
@@ -5119,19 +5108,17 @@ mod joint_pcg_route_tests {
         let iterations = gam_linalg::pcg::pcg_iteration_bound(10.0, 1.0, 1e-6, p)
             .expect("a condition number has a bound");
         let products = gam_linalg::pcg::pcg_products(iterations);
-        let route = tame
-            .cg_route(&metric, 0.0, 1e-6, products + 1)
-            .expect("a bound below the dense cost routes to CG");
-        assert_eq!(route.iterations, iterations);
-        assert!((route.condition / 10.0 - 1.0).abs() < 1e-9);
+        assert_eq!(tame.cg_iterations(&metric, 0.0, 1e-6, products + 1), Some(iterations));
+        let condition = tame.preconditioned_condition(&metric, 0.0).expect("a condition bound");
+        assert!((condition / 10.0 - 1.0).abs() < 1e-9);
         assert!(
-            tame.cg_route(&metric, 0.0, 1e-6, products).is_none(),
+            tame.cg_iterations(&metric, 0.0, 1e-6, products).is_none(),
             "a bound that costs as much as the dense route goes dense"
         );
         let stiff = record(&planted_hessian(&geometric(1.0, 1e10, p), &metric), &metric)
             .expect("a positive-definite Hessian records");
         assert!(
-            stiff.cg_route(&metric, 0.0, 1e-6, products + 1).is_none(),
+            stiff.cg_iterations(&metric, 0.0, 1e-6, products + 1).is_none(),
             "an ill-conditioned bound goes dense"
         );
     }
