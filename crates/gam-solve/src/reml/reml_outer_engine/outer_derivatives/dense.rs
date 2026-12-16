@@ -464,23 +464,40 @@ pub(crate) fn compute_outer_hessian(
         Ok(rhs)
     };
 
-    let batched_rho_pair_corrections: Option<Vec<f64>> = if let Some(kernel) = subspace
-        && incl_logdet_h
-        && effective_deriv.has_corrections()
-        && effective_deriv.has_batched_hessian_second_derivative_corrections()
-    {
+    // The logdet kernel is `F·Fᵀ` on both the full space and the penalty
+    // subspace, so a provider whose row kernel contracts `F` itself answers every
+    // pair's correction trace `tr(Fᵀ·C·F)` in one pass, without forming the
+    // K(K+1)/2 drifts (gam#2922, #3322). On the subspace a provider that only
+    // batches the drifts themselves is served too.
+    let traces_by_factor = effective_deriv.has_hessian_second_derivative_correction_traces();
+    let subspace_factor;
+    let pair_trace_factor: Option<&Array2<f64>> =
+        if !incl_logdet_h || !effective_deriv.has_corrections() {
+            None
+        } else if let Some(kernel) = subspace {
+            if effective_deriv.has_batched_hessian_second_derivative_corrections() {
+                subspace_factor = penalty_subspace_trace_factor(kernel);
+                Some(&subspace_factor)
+            } else {
+                None
+            }
+        } else if traces_by_factor && adjoint_z_c.is_none() {
+            hop.as_exact_dense_spectral()
+                .map(|spectral| spectral.logdet_gradient_factor())
+        } else {
+            None
+        };
+    let batched_rho_pair_corrections: Option<Vec<f64>> = if let Some(factor) = pair_trace_factor {
         let mut rhs_matrix = Array2::<f64>::zeros((hop.dim(), rho_pair_count));
         for pair_idx in 0..rho_pair_count {
             let (kk, ll) = upper_triangle_pair_from_index(pair_idx, k);
-            let rhs = build_rho_pair_rhs(kk, ll)?;
-            rhs_matrix.column_mut(pair_idx).assign(&rhs);
+            rhs_matrix
+                .column_mut(pair_idx)
+                .assign(&build_rho_pair_rhs(kk, ll)?);
         }
         // The second mode response `β̈ = H⁻¹ · rhs` is an IFT stationarity
-        // derivative in the FULL β-space, so it is solved with the full inner
-        // inverse even on the rank-deficient LAML path (subspace present). The
-        // penalty-subspace projection acts only on the trace contraction of the
-        // resulting drift correction below — never on the β̈ solve — matching the
-        // inverse the first mode response uses.
+        // derivative in the full β-space, so it takes the full inner inverse even
+        // when the logdet lives on the penalty subspace.
         let solved = mode_kernel.solve_multi(&rhs_matrix);
         let triples: Vec<(Array1<f64>, Array1<f64>, Array1<f64>)> = (0..rho_pair_count)
             .map(|pair_idx| {
@@ -492,20 +509,13 @@ pub(crate) fn compute_outer_hessian(
                 )
             })
             .collect();
-        // The subspace trace is `tr(Fᵀ·C·F)` with the kernel's own factor
-        // `F·Fᵀ = K`, so a provider whose row kernel contracts `F` itself
-        // answers every pair's trace without forming the drifts (gam#2922,
-        // #3322), exactly as on the full-space path below.
-        let traced = if effective_deriv.has_hessian_second_derivative_correction_traces() {
-            effective_deriv.hessian_second_derivative_correction_traces(
-                &penalty_subspace_trace_factor(kernel),
-                &triples,
-            )?
+        let traced = if traces_by_factor {
+            effective_deriv.hessian_second_derivative_correction_traces(factor, &triples)?
         } else {
             None
         };
-        match traced {
-            Some(values) => {
+        match (traced, subspace) {
+            (Some(values), _) => {
                 if values.len() != rho_pair_count {
                     return Err(format!(
                         "outer Hessian correction traces: {} for {rho_pair_count} pairs",
@@ -514,82 +524,26 @@ pub(crate) fn compute_outer_hessian(
                 }
                 Some(values)
             }
-            None => {
+            (None, Some(kernel)) => {
                 let corrections =
                     effective_deriv.hessian_second_derivative_corrections_result(&triples)?;
                 let mut correction_values = vec![0.0_f64; corrections.len()];
-                let mut present_indices = Vec::new();
-                let mut present_drifts = Vec::new();
-                for (idx, correction) in corrections.into_iter().enumerate() {
-                    if let Some(drift) = correction {
-                        present_indices.push(idx);
-                        present_drifts.push(drift);
-                    }
-                }
+                let (present_indices, present_drifts): (Vec<usize>, Vec<_>) = corrections
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(idx, correction)| correction.map(|drift| (idx, drift)))
+                    .unzip();
                 let traced = penalty_subspace_trace_drifts_batched(kernel, &present_drifts);
                 for (idx, value) in present_indices.into_iter().zip(traced) {
                     correction_values[idx] = value;
                 }
                 Some(correction_values)
             }
+            (None, None) => None,
         }
     } else {
         None
     };
-    // gam#2922: a provider whose row kernel contracts the logdet factor itself
-    // answers every pair's correction trace in one pass, so the K(K+1)/2 drifts
-    // are never formed. Taken only where the per-pair path below would trace the
-    // materialised correction as `tr(Fᵀ·C·F)` with this dense spectral kernel's
-    // own factor `F`: the full-space logdet, and no scalar-GLM adjoint shortcut.
-    let batched_rho_pair_corrections =
-        match (batched_rho_pair_corrections, hop.as_exact_dense_spectral()) {
-            (None, Some(spectral))
-                if incl_logdet_h
-                    && subspace.is_none()
-                    && adjoint_z_c.is_none()
-                    && effective_deriv.has_corrections()
-                    && effective_deriv.has_hessian_second_derivative_correction_traces() =>
-            {
-                let traced_start = std::time::Instant::now();
-                let mut rhs_matrix = Array2::<f64>::zeros((hop.dim(), rho_pair_count));
-                for pair_idx in 0..rho_pair_count {
-                    let (kk, ll) = upper_triangle_pair_from_index(pair_idx, k);
-                    rhs_matrix
-                        .column_mut(pair_idx)
-                        .assign(&build_rho_pair_rhs(kk, ll)?);
-                }
-                let solved = mode_kernel.solve_multi(&rhs_matrix);
-                let triples: Vec<(Array1<f64>, Array1<f64>, Array1<f64>)> = (0..rho_pair_count)
-                    .map(|pair_idx| {
-                        let (kk, ll) = upper_triangle_pair_from_index(pair_idx, k);
-                        (
-                            v_ks[kk].clone(),
-                            v_ks[ll].clone(),
-                            solved.column(pair_idx).to_owned(),
-                        )
-                    })
-                    .collect();
-                let traced = effective_deriv.hessian_second_derivative_correction_traces(
-                    spectral.logdet_gradient_factor(),
-                    &triples,
-                )?;
-                if let Some(values) = traced.as_ref() {
-                    if values.len() != rho_pair_count {
-                        return Err(format!(
-                            "outer Hessian correction traces: {} for {rho_pair_count} pairs",
-                            values.len()
-                        ));
-                    }
-                    log::debug!(
-                        "[compute_outer_hessian rho-rho] {rho_pair_count} pair correction \
-                         trace(s) from the family row kernel in {:.3}s",
-                        traced_start.elapsed().as_secs_f64(),
-                    );
-                }
-                traced
-            }
-            (batched, _) => batched,
-        };
 
     let rho_pair_values: Vec<(usize, usize, f64)> = {
         use rayon::iter::{IntoParallelIterator, ParallelIterator};
