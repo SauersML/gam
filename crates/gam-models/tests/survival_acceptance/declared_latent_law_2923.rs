@@ -330,7 +330,7 @@ fn follow_up_varying_slope_default_records_its_certificate_decision_2926() {
     let FitResult::SurvivalMarginalSlope(fit) = fit else {
         panic!("not a marginal-slope fit");
     };
-    let passes = |p: Option<f64>| p.expect("a p-value") >= CLOSED_FORM_CERTIFICATE_ALPHA;
+    let passes = |p: f64| p >= CLOSED_FORM_CERTIFICATE_ALPHA;
     match &fit.latent_law_consumed {
         LatentLawConsumed::EstimatedGaussianAdequate { residual: Some(test), .. } => {
             assert!(test.closed_form_chosen && passes(test.null_p_value), "{test:?}");

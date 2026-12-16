@@ -185,6 +185,10 @@ and 25 coefficients, 200 data sets each), the 95% intervals held 53% to 73% of t
 curve; without the shape it was 92% to 95%. For a straight rising line both were at
 94% to 95%. Where the interval matters more than the shape, leave the shape out.
 
+Shapes, bounds on a slope and `bounded` hold in standard fits only. A fit with
+`noise_formula`, a survival response, a marginal slope, a transformation or a link
+wiggle refuses a constrained term.
+
 ### Fixed ends {#boundary-conditioned-1d-smooths}
 
 `bc=clamped` makes the curve flat at both ends. `bc=anchored` makes it flat there

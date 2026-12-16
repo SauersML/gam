@@ -884,12 +884,24 @@ pub fn build_matern_basiswithworkspace(
     build_matern_basis_seeded(data, spec, workspace, AnisoSeedMode::AutoSeedFromGeometry)
 }
 
-pub(crate) fn build_matern_basis_seeded(
+/// What a Matérn build settles before it evaluates a row. The value build and both
+/// ψ-derivative builds take it from here, so their columns agree by construction:
+/// the rank reduction (#755) and the periodic copies decide the column count, and
+/// the transform and the anisotropy are resolved over the surviving centers.
+struct MaternGeometry {
+    length_scale: f64,
+    /// The surviving centers without their periodic copies, as the metadata keeps them.
+    base_centers: Array2<f64>,
+    centers: Array2<f64>,
+    aniso: Option<Vec<f64>>,
+    transform: Option<Array2<f64>>,
+}
+
+fn matern_geometry(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
-    workspace: &mut BasisWorkspace,
     aniso_seed_mode: AnisoSeedMode,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<MaternGeometry, BasisError> {
     let length_scale = spec.length_scale.resolved().ok_or_else(|| {
         BasisError::InvalidInput(
             "Matérn Auto length_scale must be resolved before basis construction".to_string(),
@@ -914,7 +926,7 @@ pub(crate) fn build_matern_basis_seeded(
     // leaving a stale N-row transform over a reduced-column basis and a hard
     // "centers vs transform rows" dimension mismatch at predict time (#1090).
     // When frozen, keep the pinned centers verbatim.
-    let original_centers = if matches!(
+    let base_centers = if matches!(
         spec.identifiability,
         MaternIdentifiability::FrozenTransform { .. }
     ) {
@@ -929,7 +941,7 @@ pub(crate) fn build_matern_basis_seeded(
             spec.aniso_log_scales.as_deref(),
         )?
     };
-    let centers = expand_periodic_centers(&original_centers, spec.periodic.as_deref())?;
+    let centers = expand_periodic_centers(&base_centers, spec.periodic.as_deref())?;
     // Resolve the anisotropy contrasts for the forward design (see
     // `resolve_matern_forward_aniso` / [`AnisoSeedMode`]): `Literal` honors an
     // explicit all-zero η as the isotropic metric (#1042), while
@@ -940,7 +952,29 @@ pub(crate) fn build_matern_basis_seeded(
         centers.view(),
         spec.aniso_log_scales.as_deref(),
     );
-    let z_opt = matern_identifiability_transform(centers.view(), &spec.identifiability)?;
+    let transform = matern_identifiability_transform(centers.view(), &spec.identifiability)?;
+    Ok(MaternGeometry {
+        length_scale,
+        base_centers,
+        centers,
+        aniso,
+        transform,
+    })
+}
+
+pub(crate) fn build_matern_basis_seeded(
+    data: ArrayView2<'_, f64>,
+    spec: &MaternBasisSpec,
+    workspace: &mut BasisWorkspace,
+    aniso_seed_mode: AnisoSeedMode,
+) -> Result<BasisBuildResult, BasisError> {
+    let MaternGeometry {
+        length_scale,
+        base_centers,
+        centers,
+        aniso,
+        transform: z_opt,
+    } = matern_geometry(data, spec, aniso_seed_mode)?;
     let identifiability_transform = z_opt.clone();
     let full_transform = z_opt.as_ref().map(|z| {
         if spec.include_intercept {
@@ -1123,7 +1157,7 @@ pub(crate) fn build_matern_basis_seeded(
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
         metadata: BasisMetadata::Matern {
-            centers: original_centers,
+            centers: base_centers,
             // `input_scale: ONE` below; see the Duchon builder in
             // `duchon_thinplate.rs` for why that makes this original units.
             length_scale: crate::OriginalUnits::new(length_scale),
@@ -1161,22 +1195,7 @@ pub(crate) fn maternvalue_psi_triplet(
     length_scale: f64,
     nu: MaternNu,
 ) -> Result<(f64, f64, f64), BasisError> {
-    // Exact value + hyper-derivatives for psi = log(kappa)
-    // Half-integer Matérn kernels are represented as:
-    //   phi(r) = p(a) * exp(-a),
-    //   a = s r,   s = sqrt(2 nu) * kappa,   kappa = 1/length_scale.
-    //
-    // Differentiating with respect to a:
-    //   d/da [p(a)e^{-a}]       = (p' - p)e^{-a}
-    //   d^2/da^2 [p(a)e^{-a}]   = (p'' - 2p' + p)e^{-a}.
-    //
-    // We need derivatives w.r.t. psi=log(kappa), not r:
-    //   da/dpsi = a,
-    // therefore
-    //   phi_psi      = a * (dphi/da)
-    //   phi_psi_psi  = a*(dphi/da) + a^2*(d^2phi/da^2).
-    //
-    // This path is fully analytic and avoids FD in the hyper-derivative chain.
+    // `φ(r) = P(a)·e^{−a}` with `a = s·r` and `s = √(2ν)·κ`, differentiated in `ψ = ln κ`.
     validate_matern_inputs(r, length_scale)?;
 
     let kappa = 1.0 / length_scale;
@@ -1191,59 +1210,18 @@ pub(crate) fn maternvalue_psi_triplet(
         ),
     };
     let a = s * r;
-    // When a > 700, exp(-a) underflows to 0 while p(a) can overflow to Inf,
-    // producing 0 * Inf = NaN.  All terms carry exp(-a) as a factor, so the
-    // triplet is exactly zero for large a.
-    if a > 700.0 {
-        return Ok((0.0, 0.0, 0.0));
-    }
-    let e = (-a).exp();
-    let (p0, p1, p2) = eval_polywith_derivatives(p, a);
-    let value = e * p0;
-    // Chain through psi=log(kappa): da/dpsi = a.
-    let value_psi = e * a * (p1 - p0);
-    let value_psi_psi = e * (a * (p1 - p0) + a * a * (p2 - 2.0 * p1 + p0));
-    Ok((value, value_psi, value_psi_psi))
+    Ok(exp_poly_scaled_power_psi_triplet(s, a, p, 1.0, 0, 0.0))
 }
 
-#[inline(always)]
-pub(crate) fn exp_poly_scaled_s2_psi_triplet(
-    s: f64,
-    a: f64,
-    coeffs: &[f64],
-    scalar: f64,
-) -> (f64, f64, f64) {
-    // Helper for operator terms of the form:
-    //   y(psi) = scalar * s(psi)^2 * exp(-a) * P(a),
-    // where
-    //   a = s r,  ds/dpsi = s,  da/dpsi = a.
-    //
-    // Product/chain expansion gives:
-    //   y'  = scalar*s^2*e^{-a} [2P + a(P' - P)]
-    //   y'' = scalar*s^2*e^{-a} [4P + 5a(P' - P) + a^2(P'' - 2P' + P)].
-    //
-    // Used for:
-    // - phi''(r) pieces
-    // - phi'(r)/r closed forms for nu>=3/2
-    // under psi-derivatives.
-    // When a > 700, exp(-a) underflows to 0 while the polynomial can overflow,
-    // giving 0 * Inf = NaN.  All terms carry exp(-a), so the result is exactly 0.
-    if a > 700.0 {
-        return (0.0, 0.0, 0.0);
-    }
-    let e = (-a).exp();
-    let (p0, p1, p2) = eval_polywith_derivatives(coeffs, a);
-    let d = p1 - p0;
-    let y = scalar * s * s * e * p0;
-    let y_psi = scalar * s * s * e * (2.0 * p0 + a * d);
-    let y_psi_psi = scalar * s * s * e * (4.0 * p0 + 5.0 * a * d + a * a * (p2 - 2.0 * p1 + p0));
-    (y, y_psi, y_psi_psi)
-}
-
-/// [`exp_poly_scaled_s2_psi_triplet`] at a general power of `s`:
-///   y(ψ) = scalar·s(ψ)^m·e^{−a}·P(a),  a = s r,  ds/dψ = s,  da/dψ = a,
+/// `y(ψ) = scalar·s(ψ)^m·e^{−a}·P(a)` with its first two derivatives in `ψ = ln κ`. Here
+/// `a = s·r`, so `ds/dψ = s` and `da/dψ = a`:
 ///   y'   = scalar·s^m e^{−a}[mP + a(P' − P)],
 ///   y''  = scalar·s^m e^{−a}[m²P + (2m+1)a(P' − P) + a²(P'' − 2P' + P)].
+///
+/// Half of the exponential is multiplied before the polynomial and half behind it, so a result
+/// is zero only when it is too small for `f64` itself. A cutoff on `a` would take away the
+/// derivatives of a kernel value that is still there. All three are multiplied by `exp(decay)`,
+/// a constant here ([`nearest_decay`]).
 #[inline(always)]
 pub(crate) fn exp_poly_scaled_power_psi_triplet(
     s: f64,
@@ -1251,21 +1229,21 @@ pub(crate) fn exp_poly_scaled_power_psi_triplet(
     coeffs: &[f64],
     scalar: f64,
     power: i32,
+    decay: f64,
 ) -> (f64, f64, f64) {
-    // Every term carries exp(-a); past its underflow the result is exactly 0 and
-    // evaluating the polynomial would only risk 0·inf.
-    if a > 700.0 {
+    let half = (0.5 * (decay - a)).exp();
+    if half == 0.0 {
+        // The polynomial can be infinite here.
         return (0.0, 0.0, 0.0);
     }
-    let e = (-a).exp();
     let (p0, p1, p2) = eval_polywith_derivatives(coeffs, a);
     let d = p1 - p0;
     let m = f64::from(power);
-    let scale = scalar * s.powi(power) * e;
+    let scale = scalar * s.powi(power) * half;
     (
-        scale * p0,
-        scale * (m * p0 + a * d),
-        scale * (m * m * p0 + (2.0 * m + 1.0) * a * d + a * a * (p2 - 2.0 * p1 + p0)),
+        scale * p0 * half,
+        scale * (m * p0 + a * d) * half,
+        scale * (m * m * p0 + (2.0 * m + 1.0) * a * d + a * a * (p2 - 2.0 * p1 + p0)) * half,
     )
 }
 
@@ -1273,12 +1251,13 @@ pub(crate) fn exp_poly_scaled_power_psi_triplet(
 /// operator, with their ψ-derivatives at fixed `r` (ψ = log κ):
 ///   t(r)  = (φ''(r) − φ'(r)/r)/r² = s⁴e^{−a}T(a),
 ///   t'(r) = s⁵e^{−a}(T' − T)(a),
-/// returned as `((t, t_ψ, t_ψψ), (t', t'_ψ, t'_ψψ))`, or `None` for a kernel
-/// without the operator.
+/// returned as `((t, t_ψ, t_ψψ), (t', t'_ψ, t'_ψψ))`, each times `exp(decay)`, or `None` for a
+/// kernel without the operator.
 pub(crate) fn matern_third_order_psi_scalars(
     r: f64,
     length_scale: f64,
     nu: MaternNu,
+    decay: f64,
 ) -> Option<((f64, f64, f64), (f64, f64, f64))> {
     let kappa = 1.0 / length_scale;
     let (s, t_poly, t_r_poly): (f64, &[f64], &[f64]) = match nu {
@@ -1297,9 +1276,38 @@ pub(crate) fn matern_third_order_psi_scalars(
     };
     let a = s * r;
     Some((
-        exp_poly_scaled_power_psi_triplet(s, a, t_poly, 1.0, 4),
-        exp_poly_scaled_power_psi_triplet(s, a, t_r_poly, 1.0, 5),
+        exp_poly_scaled_power_psi_triplet(s, a, t_poly, 1.0, 4, decay),
+        exp_poly_scaled_power_psi_triplet(s, a, t_r_poly, 1.0, 5, decay),
     ))
+}
+
+/// `s = √(2ν)/ℓ` and the coefficients of `Q` in `φ'(r)/r = −s²·e^{−a}·Q(a)`, `a = s·r`. For
+/// ν = 1/2 it is `φ'(r)/r = −(s/r)·e^{−a}`.
+fn matern_ratio_polynomial(length_scale: f64, nu: MaternNu) -> (f64, &'static [f64]) {
+    let kappa = 1.0 / length_scale;
+    match nu {
+        MaternNu::Half => (kappa, &[1.0]),
+        MaternNu::ThreeHalves => (3.0_f64.sqrt() * kappa, &[1.0]),
+        MaternNu::FiveHalves => (5.0_f64.sqrt() * kappa, &[1.0 / 3.0, 1.0 / 3.0]),
+        MaternNu::SevenHalves => (7.0_f64.sqrt() * kappa, &[1.0 / 5.0, 1.0 / 5.0, 1.0 / 15.0]),
+        MaternNu::NineHalves => (
+            9.0_f64.sqrt() * kappa,
+            &[1.0 / 7.0, 1.0 / 7.0, 2.0 / 35.0, 1.0 / 105.0],
+        ),
+    }
+}
+
+/// `φ'(r)/r` and its first two derivatives in `ψ = ln κ` at a fixed `r`, each times `exp(decay)`.
+/// For ν = 1/2 or a `decay` other than zero, `r` must be positive.
+fn matern_ratio_psi_triplet(
+    r: f64,
+    length_scale: f64,
+    nu: MaternNu,
+    decay: f64,
+) -> (f64, f64, f64) {
+    let (s, q) = matern_ratio_polynomial(length_scale, nu);
+    let (scalar, power) = if matches!(nu, MaternNu::Half) { (-1.0 / r, 1) } else { (-1.0, 2) };
+    exp_poly_scaled_power_psi_triplet(s, s * r, q, scalar, power, decay)
 }
 
 #[inline(always)]
@@ -1332,63 +1340,46 @@ pub(crate) fn matern_operator_psi_triplet(
     //   phi''(r)      = s^2 * e^{-a} * R_nu(a),
     //   phi'(r)/r     = -s^2 * e^{-a} * Q_nu(a),  (nu>=3/2),
     // where Q_nu, R_nu are low-degree polynomials.
-    // The `q` and `rr` arrays below are the literal coefficient arrays for
-    // Q_nu(a) and R_nu(a), including the normalization factors such as 1/3,
-    // 1/15, and 1/105.
+    // `matern_ratio_polynomial` and the `rr` arrays below are the literal
+    // coefficients of Q_nu(a) and R_nu(a), including the normalization factors
+    // such as 1/3, 1/15, and 1/105.
     //
     // Then psi-derivatives are obtained exactly through
-    // exp_poly_scaled_s2_psi_triplet.
+    // exp_poly_scaled_power_psi_triplet.
     let (phi, phi_psi, phi_psi_psi) = maternvalue_psi_triplet(r, length_scale, nu)?;
-    let kappa = 1.0 / length_scale;
     let d = dimension as f64;
-    let (s, q, rr): (f64, &[f64], &[f64]) = match nu {
-        MaternNu::Half => (kappa, &[1.0], &[1.0]),
-        MaternNu::ThreeHalves => (3.0_f64.sqrt() * kappa, &[1.0], &[-1.0, 1.0]),
-        MaternNu::FiveHalves => (
-            5.0_f64.sqrt() * kappa,
-            &[1.0 / 3.0, 1.0 / 3.0],
-            &[-1.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0],
-        ),
-        MaternNu::SevenHalves => (
-            7.0_f64.sqrt() * kappa,
-            &[1.0 / 5.0, 1.0 / 5.0, 1.0 / 15.0],
-            &[-1.0 / 5.0, -1.0 / 5.0, 0.0, 1.0 / 15.0],
-        ),
-        MaternNu::NineHalves => (
-            9.0_f64.sqrt() * kappa,
-            &[1.0 / 7.0, 1.0 / 7.0, 2.0 / 35.0, 1.0 / 105.0],
-            &[
-                -1.0 / 7.0,
-                -1.0 / 7.0,
-                -1.0 / 35.0,
-                2.0 / 105.0,
-                1.0 / 105.0,
-            ],
-        ),
+    let (s, _) = matern_ratio_polynomial(length_scale, nu);
+    let rr: &[f64] = match nu {
+        MaternNu::Half => &[1.0],
+        MaternNu::ThreeHalves => &[-1.0, 1.0],
+        MaternNu::FiveHalves => &[-1.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0],
+        MaternNu::SevenHalves => &[-1.0 / 5.0, -1.0 / 5.0, 0.0, 1.0 / 15.0],
+        MaternNu::NineHalves => &[
+            -1.0 / 7.0,
+            -1.0 / 7.0,
+            -1.0 / 35.0,
+            2.0 / 105.0,
+            1.0 / 105.0,
+        ],
     };
     let a = s * r;
-    let (phi_rr, phi_rr_psi, phi_rr_psi_psi) = exp_poly_scaled_s2_psi_triplet(s, a, rr, 1.0);
+    let (phi_rr, phi_rr_psi, phi_rr_psi_psi) =
+        exp_poly_scaled_power_psi_triplet(s, a, rr, 1.0, 2, 0.0);
 
     // nu=1/2: phi'(r)/r = -(s/r)·e^{-a} diverges at a center collision. The
     // value path (`build_matern_collocation_operator_matrices`) defines it
     // there by the exact 1-D convention phi'/r = 0 (the 1-D Laplacian is
     // phi'' alone) and refuses d > 1, so the ψ-derivatives follow that same
     // convention instead of evaluating the divergent ratio at a floored r.
-    let (ratio, ratio_psi, ratio_psi_psi) = if matches!(nu, MaternNu::Half) {
-        if r == 0.0 {
-            if dimension > 1 {
-                crate::bail_invalid_basis!(
-                    "Matérn nu=1/2 has singular Laplacian at center collisions for d>1; choose nu>=3/2 or avoid collocation at centers"
-                );
-            }
-            (0.0, 0.0, 0.0)
-        } else {
-            let e = (-a).exp();
-            let g = -(s / r) * e;
-            (g, g * (1.0 - a), g * (1.0 - 3.0 * a + a * a))
+    let (ratio, ratio_psi, ratio_psi_psi) = if matches!(nu, MaternNu::Half) && r == 0.0 {
+        if dimension > 1 {
+            crate::bail_invalid_basis!(
+                "Matérn nu=1/2 has singular Laplacian at center collisions for d>1; choose nu>=3/2 or avoid collocation at centers"
+            );
         }
+        (0.0, 0.0, 0.0)
     } else {
-        exp_poly_scaled_s2_psi_triplet(s, a, q, -1.0)
+        matern_ratio_psi_triplet(r, length_scale, nu, 0.0)
     };
 
     let lap = phi_rr + (d - 1.0) * ratio;
@@ -1538,32 +1529,11 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     let metric_weights = aniso_log_scales
         .map(centered_aniso_metric_weights)
         .unwrap_or_else(|| vec![1.0; d]);
+    let decay = nearest_decay(centers, aniso_log_scales, length_scale, nu);
 
     for k in 0..p {
         for j in 0..p {
-            let (r, _s_vec) = if let Some(eta) = aniso_log_scales {
-                aniso_distance_and_components(
-                    centers
-                        .row(k)
-                        .as_slice()
-                        .expect("a row of the standard-layout centers matrix is contiguous"),
-                    centers
-                        .row(j)
-                        .as_slice()
-                        .expect("a row of the standard-layout centers matrix is contiguous"),
-                    eta,
-                )
-            } else {
-                (
-                    stable_euclidean_norm((0..d).map(|c| centers[[k, c]] - centers[[j, c]])),
-                    (0..d)
-                        .map(|c| {
-                            let h = centers[[k, c]] - centers[[j, c]];
-                            h * h
-                        })
-                        .collect(),
-                )
-            };
+            let r = center_distance(centers, k, j, aniso_log_scales);
             let (
                 phi,
                 phi_psi,
@@ -1576,7 +1546,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
                 lap_psi_psi,
             ) = matern_operator_psi_triplet(r, length_scale, nu, d)?;
             let (_, _q_shape, t, _t_r, _t_rr) =
-                matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+                matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
             let q = ratio;
             let q_psi = ratio_psi;
             let q_psi_psi = ratio_psi_psi;
@@ -1612,13 +1582,19 @@ pub fn build_matern_operator_penalty_psi_derivatives(
             d0_raw[[k, j]] = phi;
             d0_raw_psi[[k, j]] = phi_psi;
             d0_raw_psi_psi[[k, j]] = phi_psi_psi;
+            // Zero at a coincidence, and without the decay that all other entries share.
+            let (slope, slope_psi, slope_psi_psi) = if r > 0.0 {
+                matern_ratio_psi_triplet(r, length_scale, nu, decay)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
             for axis in 0..d {
                 let delta = centers[[k, axis]] - centers[[j, axis]];
                 let axis_scale = metric_weights[axis];
                 let row = k * d + axis;
-                d1_raw[[row, j]] = ratio * axis_scale * delta;
-                d1_raw_psi[[row, j]] = ratio_psi * axis_scale * delta;
-                d1_raw_psi_psi[[row, j]] = ratio_psi_psi * axis_scale * delta;
+                d1_raw[[row, j]] = slope * axis_scale * delta;
+                d1_raw_psi[[row, j]] = slope_psi * axis_scale * delta;
+                d1_raw_psi_psi[[row, j]] = slope_psi_psi * axis_scale * delta;
             }
             for b in 0..d {
                 let h_b = centers[[k, b]] - centers[[j, b]];
@@ -1694,117 +1670,43 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     if include_intercept {
         d0.column_mut(kernel_cols).fill(1.0);
     }
-    // Gram of the third-order operator and its ψ-derivatives, accumulated in
-    // closed form (`third_order_gram_pair`) with the product rule applied per
-    // collocation point: S₃' = Σ ⟨E', E⟩ + ⟨E, E'⟩, S₃'' = Σ ⟨E'', E⟩ + 2⟨E', E'⟩
-    // + ⟨E, E''⟩, where each ψ-derivative replaces (t, t') by its own.
+    // The third-order operator as the forward builder's factor, with the Gram and its two
+    // ψ-derivatives summed over the blocks of the operator's rows.
     let third_order_blocks = if third_order {
-        let mut s3 = Array2::<f64>::zeros((p, p));
-        let mut s3_psi = Array2::<f64>::zeros((p, p));
-        let mut s3_psi_psi = Array2::<f64>::zeros((p, p));
-        let mut displacement = Array2::<f64>::zeros((p, d));
-        let mut distance = vec![0.0_f64; p];
-        let zero = ThirdOrderRadial { t: 0.0, t_r: 0.0 };
-        let mut value = vec![zero; p];
-        let mut first = vec![zero; p];
-        let mut second = vec![zero; p];
-        for k in 0..p {
-            for j in 0..p {
-                for c in 0..d {
-                    displacement[[j, c]] = centers[[k, c]] - centers[[j, c]];
-                }
-                // The metric distance, held fixed under ψ like the D₀–D₂ rows'.
-                let r = if let Some(eta) = aniso_log_scales {
-                    aniso_distance_and_components(
-                        centers
-                            .row(k)
-                            .as_slice()
-                            .expect("a row of the standard-layout centers matrix is contiguous"),
-                        centers
-                            .row(j)
-                            .as_slice()
-                            .expect("a row of the standard-layout centers matrix is contiguous"),
-                        eta,
-                    )
-                    .0
-                } else {
-                    stable_euclidean_norm(displacement.row(j).iter().copied())
-                };
-                let ((t, t_psi, t_psi_psi), (t_r, t_r_psi, t_r_psi_psi)) =
-                    matern_third_order_psi_scalars(r, length_scale, nu).ok_or_else(|| {
-                        BasisError::InvalidInput(format!(
-                            "Matérn nu={nu:?} admits no third-order operator"
-                        ))
-                    })?;
-                distance[j] = r;
-                value[j] = ThirdOrderRadial { t, t_r };
-                first[j] = ThirdOrderRadial {
-                    t: t_psi,
-                    t_r: t_r_psi,
-                };
-                second[j] = ThirdOrderRadial {
-                    t: t_psi_psi,
-                    t_r: t_r_psi_psi,
-                };
-            }
-            for j in 0..p {
-                for l in j..p {
-                    let u_dot_v: f64 = (0..d)
-                        .map(|c| displacement[[j, c]] * displacement[[l, c]])
-                        .sum();
-                    // The pair is bilinear in each side's (t, t'), so a ψ-derivative
-                    // at fixed r replaces one side's radial scalars by its own.
-                    let metric = aniso_log_scales.is_some().then(|| {
-                        ThirdOrderMetricPair::new(
-                            displacement.row(j),
-                            displacement.row(l),
-                            &metric_weights,
-                        )
-                    });
-                    let pair = |a: ThirdOrderRadial, b: ThirdOrderRadial| match metric.as_ref() {
-                        Some(metric) => third_order_gram_pair_in_metric(
-                            a,
-                            distance[j],
-                            b,
-                            distance[l],
-                            metric,
-                        ),
-                        None => third_order_gram_pair(a, distance[j], b, distance[l], u_dot_v, d),
-                    };
-                    let entries = [
-                        pair(value[j], value[l]),
-                        pair(first[j], value[l]) + pair(value[j], first[l]),
-                        pair(second[j], value[l])
-                            + 2.0 * pair(first[j], first[l])
-                            + pair(value[j], second[l]),
-                    ];
-                    for (gram, entry) in [&mut s3, &mut s3_psi, &mut s3_psi_psi]
-                        .into_iter()
-                        .zip(entries)
-                    {
-                        gram[[j, l]] += entry;
-                        if l != j {
-                            gram[[l, j]] += entry;
-                        }
-                    }
-                }
-            }
-        }
-        // `project` restricts columns (`M·Z`); applied to `(S·Z)ᵀ` it yields the
-        // congruence `Zᵀ·S·Z` for the symmetric Gram, then the intercept pads.
-        let conjugate = |gram: Array2<f64>| {
-            let right = project(gram);
-            let kernel = project(right.t().to_owned());
-            let mut out = Array2::<f64>::zeros((total_cols, total_cols));
-            out.slice_mut(s![0..kernel_cols, 0..kernel_cols])
-                .assign(&kernel);
-            out
+        let operator = matern_third_order_operator(
+            centers,
+            &vec![1.0; p],
+            length_scale,
+            nu,
+            include_intercept,
+            z_opt.map(|z| z.view()),
+            aniso_log_scales,
+            decay,
+        )?;
+        let chart = operator_chart_scale(operator.iter().copied());
+        let radial = |_: usize, r: f64| -> Result<[(f64, f64); 3], BasisError> {
+            let ((t, t_psi, t_psi_psi), (t_r, t_r_psi, t_r_psi_psi)) =
+                matern_third_order_psi_scalars(r, length_scale, nu, decay).ok_or_else(|| {
+                    BasisError::InvalidInput(format!(
+                        "Matérn nu={nu:?} admits no third-order operator"
+                    ))
+                })?;
+            Ok([(t, t_r), (t_psi, t_r_psi), (t_psi_psi, t_r_psi_psi)]
+                .map(|(t, t_r)| (chart * t, chart * t_r)))
         };
-        Some(normalize_penaltywith_psi_derivatives(
-            &conjugate(s3),
-            &conjugate(s3_psi),
-            &conjugate(s3_psi_psi),
-        ))
+        let mut grams = [(); 3].map(|()| Array2::<f64>::zeros((total_cols, total_cols)));
+        third_order_operator_blocks(centers, aniso_log_scales, radial, |block| {
+            let [value, first, second] = [0, 1, 2].map(|side| {
+                project(block.slice(s![.., side * p..(side + 1) * p]).to_owned())
+            });
+            let (s3, s3_psi, s3_psi_psi) =
+                gram_and_psi_derivatives_from_operator(&value, &first, &second);
+            for (gram, part) in grams.iter_mut().zip([s3, s3_psi, s3_psi_psi]) {
+                let mut kernel = gram.slice_mut(s![..kernel_cols, ..kernel_cols]);
+                kernel += &part;
+            }
+        })?;
+        Some((operator, grams))
     } else {
         None
     };
@@ -1816,74 +1718,48 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     // construction exactly, so the S0 derivative also uses the un-centered Gram
     // — centering here desynced the derivative from the forward penalty
     // (FD-mismatch ~3e-2, #839).
-    let (s0, s0_psi, s0_psi_psi) =
-        gram_and_psi_derivatives_from_operator(&d0, &d0_psi, &d0_psi_psi);
-    let (s1, s1_psi, s1_psi_psi) =
-        gram_and_psi_derivatives_from_operator(&d1, &d1_psi, &d1_psi_psi);
-    let (s2, s2_psi, s2_psi_psi) =
-        gram_and_psi_derivatives_from_operator(&d2, &d2_psi, &d2_psi_psi);
-
-    let (_, s0_norm_psi, s0_norm_psi_psi, c0) =
-        normalize_penaltywith_psi_derivatives(&s0, &s0_psi, &s0_psi_psi);
-    let (_, s1_norm_psi, s1_norm_psi_psi, c1) =
-        normalize_penaltywith_psi_derivatives(&s1, &s1_psi, &s1_psi_psi);
-    let (_, s2_norm_psi, s2_norm_psi_psi, c2) =
-        normalize_penaltywith_psi_derivatives(&s2, &s2_psi, &s2_psi_psi);
-    // Gate the operator dials on the Matérn-ν RKHS smoothness EXACTLY as the
-    // forward builder `build_matern_operator_penalty_candidates` does (via
-    // `operator_penalty_candidates_from_collocation` /
-    // `matern_for_smoothness(nu, d)`): a rough kernel (e.g. ν=1/2, d=1) emits
-    // only the admitted operator penalties, so the candidate list — and hence
-    // its ψ-derivative list below — stays index-aligned with the forward penalty
-    // construction. Omitting the gate here let a rough-ν, non-double-penalty
-    // Matérn produce ψ-derivatives for tension/stiffness penalties the forward
-    // path never built, desyncing the κ-gradient against a mismatched penalty
-    // set (gam#902).
+    //
+    // The operator dials are gated on the Matérn-ν RKHS smoothness EXACTLY as in the
+    // forward builder `build_matern_operator_penalty_candidates`: a rough kernel (e.g.
+    // ν=1/2, d=1) emits only the admitted operator penalties, so the candidate list, and
+    // hence its ψ-derivative list below, stays index-aligned with the forward penalties
+    // (gam#902).
     let matern_spec = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, d);
     let mut candidates = Vec::with_capacity(4);
-    for (spec_gate, source, operator, normalization_scale) in [
-        (&matern_spec.mass, PenaltySource::OperatorMass, &d0, c0),
-        (
-            &matern_spec.tension,
-            PenaltySource::OperatorTension,
-            &d1,
-            c1,
-        ),
-        (
-            &matern_spec.stiffness,
-            PenaltySource::OperatorStiffness,
-            &d2,
-            c2,
-        ),
+    let mut first_blocks = Vec::with_capacity(4);
+    let mut second_blocks = Vec::with_capacity(4);
+    for (gate, source, left_out, operator) in [
+        (&matern_spec.mass, PenaltySource::OperatorMass, 0.0, [&d0, &d0_psi, &d0_psi_psi]),
+        (&matern_spec.tension, PenaltySource::OperatorTension, decay, [&d1, &d1_psi, &d1_psi_psi]),
+        (&matern_spec.stiffness, PenaltySource::OperatorStiffness, 0.0, [&d2, &d2_psi, &d2_psi_psi]),
     ] {
-        if !matches!(spec_gate, OperatorPenaltySpec::Active { .. }) {
-            continue;
+        // One power of two for all three: the derivatives of `S/‖S‖_F` do not depend on it.
+        let chart = operator_chart_scale(operator[0].iter().copied());
+        let [value, first, second] = operator.map(|matrix| matrix * chart);
+        let (s, s_psi, s_psi_psi) = gram_and_psi_derivatives_from_operator(&value, &first, &second);
+        let (_, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_psi, &s_psi_psi);
+        first_blocks.push(first);
+        second_blocks.push(second);
+        if matches!(gate, OperatorPenaltySpec::Active { .. }) {
+            // The forward builder's own candidate, so this list's surviving blocks are its.
+            candidates.push(collocation_operator_penalty_candidate(
+                operator[0],
+                source,
+                left_out,
+                "Matérn operator penalty",
+            )?);
         }
-        // The forward builder's energy-factor quadratic
-        // (`collocation_operator_penalty_candidate`), so this list's surviving
-        // blocks are the forward list's.
+    }
+    if let Some((operator, [s, s_psi, s_psi_psi])) = third_order_blocks {
         candidates.push(collocation_operator_penalty_candidate(
-            operator,
-            normalization_scale,
-            source,
+            &operator,
+            PenaltySource::OperatorThirdOrder,
+            decay,
             "Matérn operator penalty",
         )?);
-    }
-    let mut first_blocks = vec![s0_norm_psi, s1_norm_psi, s2_norm_psi];
-    let mut second_blocks = vec![s0_norm_psi_psi, s1_norm_psi_psi, s2_norm_psi_psi];
-    if let Some((s3_norm, s3_norm_psi, s3_norm_psi_psi, c3)) = third_order_blocks {
-        candidates.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s3_norm,
-                "Matérn third-order operator penalty",
-            )?,
-            source: PenaltySource::OperatorThirdOrder,
-            normalization_scale: c3,
-            kronecker_factors: None,
-            op: None,
-        });
-        first_blocks.push(s3_norm_psi);
-        second_blocks.push(s3_norm_psi_psi);
+        let (_, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_psi, &s_psi_psi);
+        first_blocks.push(first);
+        second_blocks.push(second);
     }
     // `active_operator_penalty_derivatives` selects the κ-derivative for each
     // SURVIVING penalty by its `source` kind out of the canonical
@@ -3036,15 +2912,11 @@ pub(crate) fn build_matern_design_psi_derivatives(
     include_intercept: bool,
     z_opt: Option<&Array2<f64>>,
     aniso_log_scales: Option<&[f64]>,
-) -> Result<ScalarDesignPsiDerivatives, BasisError> {
-    let k = centers.nrows();
-    let kernel_cols = z_opt.map(|z| z.ncols()).unwrap_or(k);
-    let total_cols = kernel_cols + usize::from(include_intercept);
+) -> Result<ImplicitDesignPsiDerivative, BasisError> {
     build_scalar_design_psi_derivatives_shared(
         data,
         centers,
         aniso_log_scales,
-        total_cols,
         z_opt.cloned(),
         None,
         usize::from(include_intercept),
@@ -3257,56 +3129,15 @@ pub(crate) fn build_matern_basis_log_kappa_derivativeswithworkspace(
     spec: &MaternBasisSpec,
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisPsiDerivativeBundle, BasisError> {
-    // Analytic psi derivative assembly for the Matérn basis block.
-    //
-    // The ψ-derivatives MUST be built over the EXACT same realized geometry as
-    // the value build (`build_matern_basiswithworkspace`): the value build
-    // rank-reduces an over-specified center set (`matern_rank_reduce_centers`,
-    // #755), periodic-expands it, and resolves the anisotropy/identifiability
-    // transform over the surviving centers. Re-deriving the centers here from
-    // `select_centers_by_strategy` (un-reduced) produced a derivative penalty
-    // sized to the FULL center set while `base.active_penalties` (the active-block
-    // mask + the forward penalty list) is sized to the REDUCED set — an
-    // index/shape desync that crashed the double-penalty ψ-derivative assembly
-    // with an IncompatibleShape matmul and left the FD audit comparing
-    // differently-shaped blocks (the matern double-penalty log-κ FD tests). Pull
-    // the realized centers, transform, and anisotropy from the value build so the
-    // two are byte-consistent by construction.
-    let base = build_matern_basiswithworkspace(data, spec, workspace)?;
-    let (base_centers, base_transform, base_aniso, length_scale) = match &base.metadata {
-        BasisMetadata::Matern {
-            centers,
-            length_scale,
-            identifiability_transform,
-            aniso_log_scales,
-            input_scale,
-            ..
-        } => (
-            centers.clone(),
-            identifiability_transform.clone(),
-            aniso_log_scales.clone(),
-            // The value build above emits `input_scale: ONE` (it standardizes
-            // nothing of its own), so this conversion is numerically the
-            // identity — but it is the conversion the frame contract requires,
-            // and routing through it means the ψ-derivative kernel can never
-            // silently drift onto the design's frame if that ever changes.
-            input_scale
-                .to_standardized_units(*length_scale)
-                .standardized_value(),
-        ),
-        other => {
-            return Err(BasisError::InvalidInput(format!(
-                "Matérn ψ-derivative build expected Matérn metadata, got {:?}",
-                std::mem::discriminant(other)
-            )));
-        }
-    };
-    // Reproduce the value build's periodic expansion of the (reduced) base
-    // centers so the kernel pairs and the realized design columns align.
-    let centers = expand_periodic_centers(&base_centers, spec.periodic.as_deref())?;
-    let z_opt = base_transform;
-    let aniso = base_aniso.as_deref();
-    let design_derivatives = build_matern_design_psi_derivatives(
+    let MaternGeometry {
+        length_scale,
+        centers,
+        aniso,
+        transform: z_opt,
+        ..
+    } = matern_geometry(data, spec, AnisoSeedMode::AutoSeedFromGeometry)?;
+    let aniso = aniso.as_deref();
+    let design_operator = build_matern_design_psi_derivatives(
         data,
         centers.view(),
         length_scale,
@@ -3316,6 +3147,7 @@ pub(crate) fn build_matern_basis_log_kappa_derivativeswithworkspace(
         aniso,
     )?;
     let (penalties_derivative, penaltiessecond_derivative) = if spec.double_penalty {
+        let base = build_matern_basiswithworkspace(data, spec, workspace)?;
         let (_, primary_derivative, primarysecond_derivative, shrinkage_first, shrinkagesecond) =
             build_matern_double_penalty_primarywith_psi_derivatives(
                 centers.view(),
@@ -3348,19 +3180,11 @@ pub(crate) fn build_matern_basis_log_kappa_derivativeswithworkspace(
         )?
     };
 
-    Ok(BasisPsiDerivativeBundle {
-        first: BasisPsiDerivativeResult {
-            design_derivative: design_derivatives.design_first,
-            penalties_derivative,
-            implicit_operator: None,
-        },
-        second: BasisPsiSecondDerivativeResult {
-            designsecond_derivative: design_derivatives.design_second_diag,
-            penaltiessecond_derivative,
-            implicit_operator: None,
-        },
-        implicit_operator: design_derivatives.implicit_operator,
-    })
+    Ok(BasisPsiDerivativeBundle::operator_backed(
+        design_operator,
+        penalties_derivative,
+        penaltiessecond_derivative,
+    ))
 }
 
 /// Build per-axis ψ_a design-matrix derivatives for anisotropic Matérn terms.
@@ -3414,7 +3238,8 @@ pub(crate) fn build_matern_aniso_primary_raw_derivative_matrices(
             for j in i..k {
                 let cj: Vec<f64> = (0..dim).map(|a| centers[[j, a]]).collect();
                 let (r, s_vec) = aniso_distance_and_components(&ci, &cj, eta);
-                let (_, q, t, _, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+                let (_, q, t, _, _) =
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
                 for a in 0..dim {
                     let s_a = s_vec[a];
                     first_by_axis[a].push(q * s_a);
@@ -3463,7 +3288,7 @@ pub(crate) fn build_matern_aniso_raw_cross_derivative_matrix(
                 let cj: Vec<f64> = (0..dim).map(|ax| centers[[j, ax]]).collect();
                 let (r, s_vec) = aniso_distance_and_components(&ci, &cj, eta);
                 let (_, _, t_val, _, _) =
-                    matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
                 values.push(t_val * s_vec[axis_a] * s_vec[axis_b]);
             }
             Ok(values)
@@ -3499,56 +3324,14 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
     }
     let dim = data.ncols();
 
-    // gam#1376 / #755 — derive the κ-derivative geometry from the REALIZED value
-    // build, NOT from `select_centers_by_strategy(spec)`. The value build
-    // (`build_matern_basiswithworkspace`) rank-REDUCES an over-specified center
-    // set over this data cloud (`matern_rank_reduce_centers`) and periodic-EXPANDS
-    // it; re-selecting raw centers here produced a derivative sized to the FULL
-    // center set while `base.active_penalties` / the realized design columns are sized
-    // to the REDUCED+expanded set — a shape desync that the κ-gradient consumer
-    // (`design_construction.rs` aniso entry) silently drops on a column-count
-    // mismatch, disabling the analytic aniso κ-gradient for any rank-reduced or
-    // periodic fit. Mirror the iso builder
-    // (`build_matern_basis_log_kappa_derivativeswithworkspace`): pull the realized
-    // centers / identifiability transform / resolved anisotropy from the value
-    // build's metadata so the two are byte-consistent by construction.
-    let base = build_matern_basis_seeded(
-        data,
-        spec,
-        &mut BasisWorkspace::default(),
-        AnisoSeedMode::Literal,
-    )?;
-    let (base_centers, z_opt, base_aniso, length_scale) = match &base.metadata {
-        BasisMetadata::Matern {
-            centers,
-            length_scale,
-            identifiability_transform,
-            aniso_log_scales,
-            input_scale,
-            ..
-        } => (
-            centers.clone(),
-            identifiability_transform.clone(),
-            aniso_log_scales.clone(),
-            // The value build above emits `input_scale: ONE` (it standardizes
-            // nothing of its own), so this conversion is numerically the
-            // identity — but it is the conversion the frame contract requires,
-            // and routing through it means the ψ-derivative kernel can never
-            // silently drift onto the design's frame if that ever changes.
-            input_scale
-                .to_standardized_units(*length_scale)
-                .standardized_value(),
-        ),
-        other => {
-            return Err(BasisError::InvalidInput(format!(
-                "Matérn aniso ψ-derivative build expected Matérn metadata, got {:?}",
-                std::mem::discriminant(other)
-            )));
-        }
-    };
-    // Reproduce the value build's periodic expansion of the (reduced) base centers.
-    let centers = expand_periodic_centers(&base_centers, spec.periodic.as_deref())?;
-    let eta = base_aniso.as_deref().ok_or_else(|| {
+    let MaternGeometry {
+        length_scale,
+        centers,
+        aniso,
+        transform: z_opt,
+        ..
+    } = matern_geometry(data, spec, AnisoSeedMode::Literal)?;
+    let eta = aniso.as_deref().ok_or_else(|| {
         BasisError::InvalidInput(
             "aniso derivatives require resolved aniso_log_scales from the value build".to_string(),
         )
@@ -3612,9 +3395,13 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
             }
         }
 
-        // Reuse the value build already constructed at the top of this function
-        // (its metadata seeded the realized geometry) — `base.active_penalties` is the
-        // active-block mask sized to the realized (reduced) basis.
+        // The value build's active-block mask.
+        let base = build_matern_basis_seeded(
+            data,
+            spec,
+            &mut BasisWorkspace::default(),
+            AnisoSeedMode::Literal,
+        )?;
         let has_shrinkage = base
             .active_penalties
             .iter()
@@ -4429,6 +4216,53 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
         );
     }
 
+    /// A sweep of any size evaluates the Matérn jets pair by pair, so every entry of
+    /// the design derivatives carries its own rounding, not that of an interpolation
+    /// over all radii.
+    #[test]
+    fn matern_log_kappa_design_derivatives_are_exact_in_a_large_sweep() {
+        let (n, k, length_scale, nu) = (400, 50, 0.2, MaternNu::FiveHalves);
+        assert!(n * k >= RADIAL_PROFILE_MIN_PAIRS);
+        let data = Array2::from_shape_fn((n, 1), |(i, _)| 1e-3 + i as f64 / (n - 1) as f64);
+        let centers = Array2::from_shape_fn((k, 1), |(j, _)| j as f64 / (k - 1) as f64);
+        let spec = MaternBasisSpec {
+            nu,
+            length_scale: MaternLengthScale::fixed(length_scale),
+            identifiability: MaternIdentifiability::FrozenTransform {
+                transform: Array2::eye(k),
+            },
+            ..rough_spec(&centers, 0.0)
+        };
+        let operator = build_matern_basis_log_kappa_derivatives(data.view(), &spec)
+            .expect("Matérn κ-derivative bundle")
+            .implicit_operator
+            .expect("design derivative operator");
+        let first = operator.materialize_first(0).expect("first derivative");
+        let second = operator
+            .materialize_second_diag(0)
+            .expect("second derivative");
+        for i in 0..n {
+            for j in 0..k {
+                let r = (data[[i, 0]] - centers[[j, 0]]).abs();
+                let exact_first =
+                    matern_kernel_log_kappa_derivative_from_distance(r, length_scale, nu)
+                        .expect("exact first derivative");
+                let exact_second =
+                    matern_kernel_log_kappasecond_derivative_from_distance(r, length_scale, nu)
+                        .expect("exact second derivative");
+                for (got, exact) in [
+                    (first[[i, j]], exact_first),
+                    (second[[i, j]], exact_second),
+                ] {
+                    assert!(
+                        (got - exact).abs() <= 1e-14,
+                        "pair ({i}, {j}) at r={r}: {got:e} against {exact:e}"
+                    );
+                }
+            }
+        }
+    }
+
     /// At a center collision the ν = 1/2 ratio φ'/r takes the value path's exact
     /// 1-D convention (0, constant in ψ), and d > 1 is refused as the forward
     /// collocation builder refuses it — no finite r-floor stands in for either.
@@ -4494,16 +4328,15 @@ mod penalty_normalization_tests {
             .expect("Matérn operator penalty derivatives")
         };
         let h = 1e-5;
-        for scaled_spacing in [20.0, 120.0, 180.0, 300.0] {
+        for scaled_spacing in [20.0, 120.0, 180.0, 300.0, 730.0] {
             let psi = (scaled_spacing / (5.0_f64.sqrt() * 0.15)).ln();
             let (_, second) = blocks(psi);
             let (plus, _) = blocks(psi + h);
             let (minus, _) = blocks(psi - h);
-            assert!(second.len() >= 3, "mass, tension and stiffness are active");
+            assert_eq!(second.len(), 4, "all four penalties are active");
             for (block, second) in second.iter().enumerate() {
                 let difference = (&plus[block] - &minus[block]) / (2.0 * h);
-                // The difference itself is good to about 1e-8 here. Beyond κr = 120 the tension
-                // block is smaller than the bound; the scale test above covers it there.
+                // The difference itself is good to about 1e-8 here.
                 let scale = difference.iter().fold(1e-3_f64, |m, v| m.max(v.abs()));
                 for (got, want) in second.iter().zip(&difference) {
                     assert!(

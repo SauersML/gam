@@ -31,6 +31,8 @@ pub(super) struct SearchProblem<'a> {
     /// a penalty whose energy still counts, so a second minimum is looked for here and not at
     /// the edge of `domain`.
     pub(super) least_penalized: Array1<f64>,
+    /// The search only finds where another one starts (`FitOptions::preliminary`).
+    pub(super) preliminary: bool,
 }
 
 /// The certified Laplace optimum a search continues from under the #784
@@ -52,6 +54,7 @@ impl SearchProblem<'_> {
         let limits = |of_rho: &[bool]| [of_rho, &vec![false; tail]].concat();
         OuterProblem::new(domain.lower.len() + tail)
             .with_psi_dim(tail)
+            .with_preliminary(self.preliminary)
             .with_gradient(Derivative::Analytic)
             .with_hessian(if shape.is_some() || state.declares_analytic_outer_hessian() {
                 DeclaredHessianForm::Either

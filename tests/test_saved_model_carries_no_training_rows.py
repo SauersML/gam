@@ -82,7 +82,6 @@ def test_accessors_read_the_compiled_model() -> None:
     compiled = reloaded._prediction_model
     assert reloaded.formula == compiled.formula == FORMULA
     assert reloaded.notes == [*compiled.inference_notes, *compiled.informational_notes]
-    assert reloaded.used_device is compiled.used_device
     assert reloaded.model_class == compiled.predict_class_name
     assert reloaded.training_table_kind == compiled.training_table_kind == "pandas"
     # The summary is built once per compiled model and served from it after.

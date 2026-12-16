@@ -629,11 +629,7 @@ fn survival_posterior_covariance(
     }
 }
 
-/// Exact selected posterior covariance projected onto coefficients that can
-/// affect a survival prediction. The absorbed stage-one influence block in a
-/// marginal-slope fit is persisted for inference provenance but deliberately
-/// drops out of deployment, so its trailing coordinates are not quadrature
-/// dimensions.
+/// Exact selected posterior covariance of a survival fit's coefficients.
 fn survival_prediction_posterior_factor(
     model: &SavedModel,
     covariance_mode: SurvivalPredictionCovarianceMode,
@@ -660,11 +656,7 @@ fn survival_prediction_posterior_factor(
         });
     }
     let cone_coords = survival_posterior_cone_coordinates(model, fit.beta.len())?;
-    Ok((
-        fit.beta.clone(),
-        covariance.to_owned(),
-        cone_coords,
-    ))
+    Ok((fit.beta.clone(), covariance.clone(), cone_coords))
 }
 
 fn saved_model_with_survival_coefficients(
@@ -4789,8 +4781,7 @@ fn marginal_slope_cell(
 /// and its complete time tangent
 /// `eta_t = (∂eta/∂q) q_t + (∂eta/∂b) b_t`. In rigid mode both partials have
 /// closed forms; empirical and flexible latent laws carry their exact implicit
-/// calibration pull-backs. This mirrors `compute_survival_timepoint_exact` in
-/// `survival_marginal_slope.rs`.
+/// calibration pull-backs.
 fn evaluate_marginal_slope_cell(
     ctx: &MarginalSlopePredictContext,
     cell: &MarginalSlopeCell,

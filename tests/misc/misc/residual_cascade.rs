@@ -174,7 +174,7 @@ fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
     assert_finished(&fit);
     assert_eq!(fit.num_centers(), 6000 - 3);
     let gain = fit.refinement.as_ref().expect("the comparison with one more layer").gain;
-    assert!(gain > 0.02 * fit.rss_pen, "{gain} of {}", fit.rss_pen);
+    assert!(gain > 0.02 * fit.rss_pen(), "{gain} of {}", fit.rss_pen());
     let error = error(waves, mean(&fit));
     assert!(error < 0.2, "the error is {error}");
 }

@@ -30,7 +30,6 @@ pub struct ExternalOptimResult {
     pub deviance: f64,
     /// The quadratic penalty `βᵀSβ` of the published coefficients.
     pub stable_penalty_term: f64,
-    pub used_device: bool,
     pub max_abs_eta: f64,
     pub artifacts: FitArtifacts,
     pub geometry: Option<FitGeometry>,

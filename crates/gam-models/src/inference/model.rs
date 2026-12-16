@@ -11,11 +11,10 @@ use crate::survival::location_scale::{
 use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 use crate::transformation_normal::CtnResponseChart;
 use crate::wiggle::{
-    WigglePenaltyMetadata, canonical_wiggle_function_penalties,
-    monotone_wiggle_basis_with_derivative_order, validate_monotone_wiggle_beta_nonnegative,
+    CentredWarp, WigglePenaltyMetadata, monotone_wiggle_basis_with_derivative_order,
+    validate_monotone_wiggle_beta_nonnegative,
 };
 use gam_linalg::faer_ndarray::FaerCholesky;
-use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily, SasLinkSpec,
     SasLinkState, StandardLink,
@@ -61,15 +60,22 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// has no exact spline scan any more. 44 records where the posterior of a
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
 /// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
-/// coefficients and the sparse posterior precision.
-/// 46 gives a multiscale measure-jet smooth its affine head, so its saved
-/// transform has rows for the head below those of the centers.
-/// 47 stores no mixture of truncated laws: a constrained fit's
-/// smoothing-corrected law is one Gaussian of covariance `Σ + C`, truncated
-/// once. It stores every constraint row that a truncated law reaches: the rows
-/// beside the retained ones are walls `c·u ≥ t` on their coordinates. And it no
-/// longer stores the width and the design of a survival influence block, which
-/// no fit builds.
+/// coefficients and the sparse posterior precision. 46 changes several things
+/// at once:
+/// * a constrained fit's smoothing-corrected law is one Gaussian of covariance
+///   `Σ + C`, truncated once, in place of a mixture of truncated laws;
+/// * a multiscale measure-jet smooth has an affine head, whose rows stand below
+///   those of the centers in its saved transform;
+/// * a fit's deviance is stored in place of the penalized residual, and
+///   `used_device`, which was false in every fit, no longer is;
+/// * a standard fit's learned link is kept in the coefficients of a
+///   [`CentredWarp`], without a shift of its index;
+/// * the influence columns of a survival marginal-slope fit are no longer stored;
+/// * the pooled `floor` of a local latent law is stored beside its `bandwidth`,
+///   without a choice of rule.
+///
+/// 47 stores every constraint row that a truncated law reaches: the rows beside
+/// the retained ones are walls `c·u ≥ t` on their coordinates.
 pub const MODEL_PAYLOAD_VERSION: u32 = 47;
 
 /// Exact topology required to replay a saved survival location-scale fit.
@@ -343,14 +349,6 @@ pub struct FittedModelPayload {
     /// the sampler rebuilds these blocks through the canonical function-space
     /// constructor and rejects any topology or lambda-count mismatch.
     pub linkwiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
-    /// Frozen-index mean-coordinate shift `s` for the standard binomial-mean
-    /// link-warp predict runtime (#2141). Predict evaluates the warp basis at
-    /// the frozen index `η̂ = X·(β_saved + s)` the fit pinned `B` at, rather than
-    /// at the de-aliased base predictor `X·β_saved` — reproducing the fitted `q`
-    /// (and thus the fitted deviance) at predict time. `None` for models whose
-    /// warp path never de-aliased (location-scale / dynamic-basis), where the
-    /// base predictor already is the warp index.
-    pub link_wiggle_index_shift: Option<Vec<f64>>,
     pub baseline_timewiggle_knots: Option<Vec<f64>>,
     pub baseline_timewiggle_degree: Option<usize>,
     pub baseline_timewiggle_penalty_orders: Option<Vec<usize>>,
@@ -625,7 +623,6 @@ impl FittedModelPayload {
             linkwiggle_knots: None,
             linkwiggle_degree: None,
             linkwiggle_penalty_metadata: None,
-            link_wiggle_index_shift: None,
             baseline_timewiggle_knots: None,
             baseline_timewiggle_degree: None,
             baseline_timewiggle_penalty_orders: None,
@@ -689,11 +686,6 @@ impl FittedModelPayload {
             FittedFamily::LatentBinary { .. } => Some("latent-binary"),
             _ => None,
         }
-    }
-
-    /// Whether the fit ran on a GPU.
-    pub fn used_device(&self) -> bool {
-        self.fit_result.as_ref().is_some_and(|fit| fit.used_device)
     }
 
     /// The score a single-score marginal-slope model reads.
@@ -976,14 +968,9 @@ pub struct SavedLinkWiggleRuntime {
     /// do not expose the standard joint-wiggle sampling target.
     pub penalty_metadata: Option<WigglePenaltyMetadata>,
     pub beta: Vec<f64>,
-    /// Coefficients of the warp index the fit held fixed (#2141): the basis is
-    /// evaluated at `X·frozen_index_beta + offset`. This is data, not a function
-    /// of the mean coefficients. The fit's covariance is that of
-    /// `η = X·β + B(index)·β_w` at this index, so an index that followed `β`
-    /// would belong to a different model. Mandatory for standard link-wiggle
-    /// fits; `None` for the model classes whose warp index is their live base
-    /// predictor.
-    pub frozen_index_beta: Option<Vec<f64>>,
+    /// Whether `beta` belongs to a [`CentredWarp`], as in a standard fit, or to the monotone
+    /// basis itself, as in the location-scale families.
+    pub centred: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1668,12 +1655,12 @@ impl SavedLinkWiggleRuntime {
         basis_options: BasisOptions,
     ) -> Result<Array2<f64>, FittedModelError> {
         let knot_arr = Array1::from_vec(self.knots.clone());
-        let constrained = monotone_wiggle_basis_with_derivative_order(
-            q0.view(),
-            &knot_arr,
-            self.degree,
-            basis_options.derivative_order,
-        )
+        let order = basis_options.derivative_order;
+        let constrained = if self.centred {
+            CentredWarp::new(&knot_arr, self.degree).and_then(|warp| warp.basis(q0.view(), order))
+        } else {
+            monotone_wiggle_basis_with_derivative_order(q0.view(), &knot_arr, self.degree, order)
+        }
         .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
         if constrained.ncols() != self.beta.len() {
             return Err(FittedModelError::SchemaMismatch {
@@ -1690,38 +1677,6 @@ impl SavedLinkWiggleRuntime {
     pub fn design(&self, q0: &Array1<f64>) -> Result<Array2<f64>, FittedModelError> {
         self.validate_monotone_derivative(q0)?;
         self.constrained_basis(q0, BasisOptions::value())
-    }
-
-    /// The index a standard fit held its warp basis at, on the rows of
-    /// `mean_design` (#2141).
-    pub fn frozen_index(
-        &self,
-        mean_design: &DesignMatrix,
-        offset: &Array1<f64>,
-    ) -> Result<Array1<f64>, FittedModelError> {
-        let beta = self.frozen_index_beta.as_ref().ok_or_else(|| {
-            FittedModelError::MissingField {
-                reason: "standard link wiggle is missing its frozen warp index".to_string(),
-            }
-        })?;
-        if beta.len() != mean_design.ncols() || offset.len() != mean_design.nrows() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "link-wiggle frozen index has {} coefficients and {} offset rows, but the mean design is {}x{}",
-                    beta.len(),
-                    offset.len(),
-                    mean_design.nrows(),
-                    mean_design.ncols()
-                ),
-            });
-        }
-        let index = mean_design.dot(&Array1::from_vec(beta.clone())) + offset;
-        if let Some((row, value)) = index.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(FittedModelError::InvalidInput {
-                reason: format!("link-wiggle frozen index is non-finite at row {row}: {value}"),
-            });
-        }
-        Ok(index)
     }
 
     pub fn basis_row_scalar(&self, q0: f64) -> Result<Array1<f64>, FittedModelError> {
@@ -3495,73 +3450,33 @@ impl FittedModel {
                     .to_string(),
             }
         })?;
-        // The current frozen-basis fit residualizes `B` in observation space
-        // without changing the wiggle coefficient width. Saved-frame
-        // finalization then moves the complete fit, including every
-        // covariance, into `[Mean, LinkWiggle]` prediction coordinates, and
-        // the warp basis is evaluated at the frozen index `X·(β + s)`.
-        let mut frozen_index_beta = None;
-        if matches!(self.predict_model_class(), PredictModelClass::Standard) {
-            if fit.blocks.len() != 2
+        let centred = matches!(self.predict_model_class(), PredictModelClass::Standard);
+        if centred
+            && (fit.blocks.len() != 2
                 || fit.blocks[0].role != BlockRole::Mean
-                || fit.blocks[1].role != BlockRole::LinkWiggle
-            {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason:
-                        "standard link-wiggle models must store blocks in [Mean, LinkWiggle] order"
-                            .to_string(),
-                });
-            }
-            let shift = payload.link_wiggle_index_shift.as_ref().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "standard link-wiggle model is missing its frozen-index shift; refit"
-                        .to_string(),
-                }
-            })?;
-            if shift.len() != fit.blocks[0].beta.len() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "standard link-wiggle frozen-index shift has {} entries but the Mean block has {} coefficients",
-                        shift.len(),
-                        fit.blocks[0].beta.len(),
-                    ),
-                });
-            }
-            let source = fit.blocks[0].beta.iter().zip(shift).map(|(b, s)| b + s);
-            frozen_index_beta = Some(source.collect());
+                || fit.blocks[1].role != BlockRole::LinkWiggle)
+        {
+            return Err(FittedModelError::SchemaMismatch {
+                reason: "standard link-wiggle models must store blocks in [Mean, LinkWiggle] order"
+                    .to_string(),
+            });
         }
         let beta = block.beta.to_vec();
         let penalty_metadata = payload.linkwiggle_penalty_metadata.clone();
         if let Some(metadata) = penalty_metadata.as_ref() {
-            let canonical = canonical_wiggle_function_penalties(
-                &Array1::from_vec(knots.clone()),
-                degree,
-                &metadata.derivative_orders,
-                metadata.double_penalty,
-            )
-            .map_err(|reason| FittedModelError::PayloadCorrupt {
-                reason: format!("saved link-wiggle penalty metadata is invalid: {reason}"),
-            })?;
+            // Only a standard fit carries this metadata.
+            let canonical = CentredWarp::new(&Array1::from_vec(knots.clone()), degree)
+                .and_then(|warp| {
+                    warp.penalties(&metadata.derivative_orders, metadata.double_penalty)
+                })
+                .map_err(|reason| FittedModelError::PayloadCorrupt {
+                    reason: format!("saved link-wiggle penalty metadata is invalid: {reason}"),
+                })?;
             if canonical.metadata != *metadata {
-                // A saved model carries one log-lambda per penalty block, so a
-                // topology disagreement is not cosmetic: the coefficients and
-                // smoothing parameters in the payload belong to a different
-                // penalty system than the one this build assembles. gam#2647 is
-                // the expected trigger — a warp whose assembled penalty set left
-                // a reparameterization of the index unpenalized now gains one
-                // gauge-closure coordinate — and a model fitted before that gained
-                // its coefficients from a criterion with no minimiser, i.e. from
-                // wherever its inner budget happened to stop. Refitting is the
-                // remedy, and saying so is more useful than the bare comparison.
                 return Err(FittedModelError::SchemaMismatch {
                     reason: format!(
-                        "saved link-wiggle penalty topology {:?} disagrees with the topology this \
-                         build assembles from the same knots and orders, {:?}. The saved \
-                         coefficients and log-lambdas index the saved topology, so they cannot be \
-                         replayed against this one; refit the model. (A set gaining a \
-                         `NullspaceShrinkage` coordinate is gam#2647: the warp's linear element is \
-                         a rescale of the index it is composed onto, and leaving it unpenalized \
-                         made the penalized criterion unbounded below.)",
+                        "the saved link has the penalties {:?}, but its knots and orders give \
+                         {:?}; refit the model",
                         metadata.blocks, canonical.metadata.blocks,
                     ),
                 });
@@ -3572,7 +3487,7 @@ impl FittedModel {
             degree,
             penalty_metadata,
             beta,
-            frozen_index_beta,
+            centred,
         }))
     }
 
@@ -5129,9 +5044,6 @@ impl FittedModel {
         if let Some(v) = self.gaussian_sigma_floor {
             ensure_finite_scalar("gaussian_sigma_floor", v).map_err(corrupt)?;
         }
-        if let Some(v) = self.link_wiggle_index_shift.as_ref() {
-            validate_all_finite("link_wiggle_index_shift", v.iter().copied()).map_err(corrupt)?;
-        }
         if let Some(v) = self.beta_baseline_timewiggle.as_ref() {
             validate_all_finite("beta_baseline_timewiggle", v.iter().copied()).map_err(corrupt)?;
         }
@@ -5475,7 +5387,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,
@@ -6638,27 +6549,6 @@ mod tests {
             assert_eq!(original.mu.to_bits(), restored.mu.to_bits(), "eta={eta}");
             assert_eq!(original.d1.to_bits(), restored.d1.to_bits(), "eta={eta}");
         }
-    }
-
-    #[test]
-    fn saved_link_wiggle_frozen_index_is_its_own_predictor_and_rejects_other_widths() {
-        let mut runtime = SavedLinkWiggleRuntime {
-            knots: vec![],
-            degree: 0,
-            penalty_metadata: None,
-            beta: vec![],
-            frozen_index_beta: Some(vec![0.25, -0.5]),
-        };
-        let design = DesignMatrix::from(array![[1.0, 2.0], [-3.0, 0.5]]);
-        let offset = array![0.75, -0.25];
-        let index = runtime.frozen_index(&design, &offset).expect("complete frozen index");
-        assert_eq!(index, array![0.0, -1.25]);
-        runtime.frozen_index_beta = Some(vec![0.25]);
-        let error = runtime
-            .frozen_index(&design, &offset)
-            .expect_err("a partial frozen index must fail loudly");
-        assert!(error.to_string().contains("has 1 coefficients"), "{error}");
-        assert!(error.to_string().contains("2x2"), "{error}");
     }
 
     /// A location-scale fit's resolved spec is the location predictor's, so the

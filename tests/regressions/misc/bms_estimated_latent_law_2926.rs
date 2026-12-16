@@ -226,7 +226,7 @@ impl Fitted {
     /// if the remaining error could be noise. The name of the law says the same.
     fn keeps_closed_form(&self) -> bool {
         let certificate = self.certificate.as_ref().expect("the certificate of the closed form");
-        let noise = certificate.null_p_value.is_some_and(|p| p >= CLOSED_FORM_CERTIFICATE_ALPHA);
+        let noise = certificate.null_p_value >= CLOSED_FORM_CERTIFICATE_ALPHA;
         assert_eq!(certificate.closed_form_chosen, noise, "{certificate:?}");
         let names = ["estimated-global-by-residual", "estimated-gaussian-adequate"];
         assert_eq!(self.law, names[usize::from(noise)], "{certificate:?}");

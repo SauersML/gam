@@ -215,8 +215,7 @@ impl SurvivalMarginalSlopeFamily {
 
     /// The smaller tail `T(a)` of the flex calibration on a declared finite law
     /// and its first two `a`-derivatives: the node sum that replaces the
-    /// Gaussian integral of [`Self::evaluate_denested_survival_calibration`]
-    /// (gam#2948). At node `u_k`, with `U = a + b·u_k`,
+    /// Gaussian integral over the de-nested cells (gam#2948). At node `u_k`, with `U = a + b·u_k`,
     /// `η_k = s·(U + b·h(u_k) + w(U))` and `χ_k = ∂η_k/∂a = s·(1 + w′(U))`.
     ///
     /// On the survival side (`q ≥ 0`) the tail is the marginal survival
@@ -272,36 +271,6 @@ impl SurvivalMarginalSlopeFamily {
         Ok((tail, tail_a, tail_aa))
     }
 
-    pub(crate) fn evaluate_survival_denom_d(
-        &self,
-        row: usize,
-        a: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<f64, String> {
-        // Density normalization is |F'(a)| for the same calibration equation
-        // solved by `solve_row_survival_intercept`, on the row's own law.
-        // Reusing that exact derivative convention avoids sign drift between the
-        // solver path and the direct-check path.
-        // At `q = 0` the calibration is solved on the survival side,
-        // `F = T − Φ(0)`, so `F′ = T′`.
-        let (_, f_a, _) = match self.flex_law_grid(Some(row))? {
-            Some(grid) => self.evaluate_law_survival_tail(grid, a, b, beta_h, beta_w, true)?,
-            None => self.evaluate_denested_survival_calibration(a, 0.0, b, beta_h, beta_w)?,
-        };
-        let d = f_a.abs();
-        if !d.is_finite() || d <= 0.0 {
-            return Err(SurvivalMarginalSlopeError::NumericalFailure {
-                reason: format!(
-                    "survival marginal-slope produced non-positive calibration derivative |F'(a)|={d:.3e}"
-                ),
-            }
-            .into());
-        }
-        Ok(d)
-    }
-
     pub(crate) fn row_neglog_flex_value(
         &self,
         row: usize,
@@ -311,13 +280,7 @@ impl SurvivalMarginalSlopeFamily {
         let g = block_states[2].eta[row];
         let beta_h = self.flex_score_beta(block_states)?;
         let beta_w = self.flex_link_beta(block_states)?;
-        // Absorbed Stage-1 influence offset (#461): a per-row additive shift of
-        // the de-nested observed index η₁ (un-`c(g)`-scaled), `0.0` when no
-        // absorber is installed.
-        let o_infl = self.influence_index_offset(row, block_states)?;
-        self.row_neglog_flex_value_from_parts(
-            row, q_geom.q0, q_geom.q1, q_geom.qd1, g, beta_h, beta_w, o_infl,
-        )
+        self.row_neglog_flex_value_from_parts(row, q_geom.q0, q_geom.q1, q_geom.qd1, g, beta_h, beta_w)
     }
 
     pub(crate) fn row_neglog_flex_value_from_parts(
@@ -329,7 +292,6 @@ impl SurvivalMarginalSlopeFamily {
         g: f64,
         beta_h: Option<&Array1<f64>>,
         beta_w: Option<&Array1<f64>>,
-        o_infl: f64,
     ) -> Result<f64, String> {
         if survival_derivative_guard_violated(qd1, self.derivative_guard) {
             return Err(SurvivalMarginalSlopeError::MonotonicityViolation {
@@ -363,14 +325,8 @@ impl SurvivalMarginalSlopeFamily {
             }
             .into());
         }
-        // The absorbed-influence offset shifts the observed index η₁ additively
-        // at both the entry (eta0) and exit (eta1) calibration roots — `o_infl`
-        // is independent of the calibration intercept `a`, so the de-nesting
-        // derivative `chi1 = ∂η₁/∂a` is unchanged.
-        let (eta0_raw, _) = self.observed_denested_eta_chi(row, a0, g, beta_h, beta_w)?;
-        let (eta1_raw, chi1) = self.observed_denested_eta_chi(row, a1, g, beta_h, beta_w)?;
-        let eta0 = eta0_raw + o_infl;
-        let eta1 = eta1_raw + o_infl;
+        let (eta0, _) = self.observed_denested_eta_chi(row, a0, g, beta_h, beta_w)?;
+        let (eta1, chi1) = self.observed_denested_eta_chi(row, a1, g, beta_h, beta_w)?;
         if !chi1.is_finite() || chi1 <= 0.0 {
             return Err(SurvivalMarginalSlopeError::NumericalFailure {
                 reason: format!(

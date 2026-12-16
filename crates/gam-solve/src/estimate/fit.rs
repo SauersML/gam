@@ -99,6 +99,7 @@ fn fit_penalized_design(
         offset,
         specs,
         heuristic_log_lambdas,
+        opts.preliminary,
         &ExternalOptimOptions {
             sas_link: effective_sas_link_for_family(&family, opts.sas_link),
             family,
@@ -136,7 +137,6 @@ fn fit_penalized_design(
         reml_score: result.reml_score,
         stable_penalty_term: result.stable_penalty_term,
         penalized_objective: result.reml_score,
-        used_device: result.used_device,
         outer_iterations: result.iterations,
         outer_converged: result.outer_converged,
         outer_gradient_norm: Some(result.finalgrad_norm),

@@ -131,8 +131,10 @@ fn matern_design_derivative_holds_away_from_the_first_length_scale() {
             };
             let exact = build_matern_basis_log_kappa_derivatives(data.view(), &at(rho))
                 .expect("the derivatives")
-                .first
-                .design_derivative;
+                .implicit_operator
+                .expect("the operator of the design")
+                .materialize_first(0)
+                .expect("the derivative of the design");
             let numeric = (design(rho + 1e-6) - design(rho - 1e-6)) / 2e-6;
             assert!(largest(&exact) > 1e-3, "{nu:?}: the derivative is zero");
             let error = largest(&(exact - numeric));
@@ -155,9 +157,12 @@ fn matern_derivatives_are_finite_at_extreme_length_scales() {
             identifiability: Default::default(),
             aniso_log_scales: None,
         };
-        let built = build_matern_basis_log_kappa_derivatives(points.view(), &spec)
-            .expect("the derivatives");
-        for matrix in [built.first.design_derivative, built.second.designsecond_derivative] {
+        let design = build_matern_basis_log_kappa_derivatives(points.view(), &spec)
+            .expect("the derivatives")
+            .implicit_operator
+            .expect("the operator of the design");
+        for matrix in [design.materialize_first(0), design.materialize_second_diag(0)] {
+            let matrix = matrix.expect("a derivative of the design");
             assert!(matrix.iter().all(|v| v.is_finite()), "log κ = {rho}: {matrix}");
         }
     }

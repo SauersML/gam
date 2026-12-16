@@ -201,7 +201,6 @@ pub(crate) fn core_saved_fit_result(
             // so the device-use flag is false. `SavedFitSummary` does not persist
             // this field; it is a property of the original fit run, not the saved
             // artifact.
-            used_device: false,
             outer_iterations: summary.iterations,
             // Saved reconstruction obeys the same strict inner convergence
             // authority as live assembly. A stalled/exhausted status remains a
@@ -414,7 +413,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 1,
             outer_converged: true,
             outer_gradient_norm: Some(1e-8),
@@ -527,7 +525,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 1,
             outer_converged: true,
             outer_gradient_norm: Some(1e-8),
@@ -2059,7 +2056,6 @@ fn covariance_of_hessian_only_model(
         reml_score: Some(0.0),
         stable_penalty_term: 0.0,
         penalized_objective: Some(1.0),
-        used_device: false,
         outer_iterations: 0,
         outer_converged: true,
         outer_gradient_norm: None,
@@ -2426,9 +2422,6 @@ fn mcwiggle_posterior_mean(
     acc / draws.max(1) as f64
 }
 
-
-
-
 #[test]
 fn cli_error_carries_the_typed_advice_of_a_duchon_smoothness_refusal() {
     // The Duchon admissibility message mentions "dimension=N" literally; the
@@ -2496,7 +2489,6 @@ fn compact_fit_result_for_batch_preserves_unified_geometry_invariant() {
         reml_score: Some(0.0),
         stable_penalty_term: 0.25,
         penalized_objective: Some(2.25),
-        used_device: false,
         outer_iterations: 2,
         outer_converged: true,
         outer_gradient_norm: Some(1e-8),

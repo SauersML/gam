@@ -3628,7 +3628,6 @@ fn fit_bounded_term_collection_with_design(
                 reml_score: fit_objective,
                 stable_penalty_term: penalty_term,
                 penalized_objective: fit_objective,
-                used_device: false,
                 outer_iterations: fit.outer_iterations,
                 // Sealed result ⇒ outer convergence was certified at assembly.
                 outer_converged: true,
