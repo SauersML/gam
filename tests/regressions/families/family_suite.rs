@@ -1,4 +1,4 @@
-use gam::families::family_runtime::{FamilyStrategy, strategy_for_spec};
+use gam::families::family_runtime::strategy_for_spec;
 use gam::families::survival::latent::fixed_latent_hazard_frailty;
 use gam::families::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use gam::types::inverse_link_to_binomial_spec;
@@ -69,7 +69,7 @@ fn bug_strategy_for_spec_preserves_family_marker_for_all_response_variants() {
     for spec in specs {
         let strategy = strategy_for_spec(&spec);
         assert_eq!(
-            strategy.family().response,
+            strategy.spec.response,
             spec.response,
             "strategy_for_spec must preserve the response-family marker for each LikelihoodSpec variant."
         );

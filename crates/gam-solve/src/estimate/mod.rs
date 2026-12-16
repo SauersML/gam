@@ -109,7 +109,7 @@ pub(crate) use optimizer::optimize_external_designwith_heuristic_log_lambdas_and
 pub(crate) use penalty::{
     ParametricColumnConditioning, faer_frob_inner, kahan_sum, map_hessian_to_original_basis,
 };
-pub(crate) use prefit::validate_penalty_specs;
+pub(crate) use prefit::{unpenalized_columns, validate_penalty_specs};
 pub(crate) use smoothing_correction::{
     RemlConfig, SmoothingCorrectionStatus, SmoothingCorrectionUnavailable,
     compute_smoothing_correction, smooth_floor_dp,

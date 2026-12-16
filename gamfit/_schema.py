@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from html import escape
 from typing import Any
 
+from .errors import SchemaMismatchError
+
 
 @dataclass(frozen=True, slots=True)
 class SchemaIssue:
@@ -105,7 +107,7 @@ class SchemaCheck:
         if self.ok:
             return
         messages = "; ".join(issue.message for issue in self.issues)
-        raise ValueError(messages)
+        raise SchemaMismatchError(messages)
 
     def _repr_html_(self) -> str:
         if not self.issues:

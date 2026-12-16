@@ -21,7 +21,7 @@ use crate::smooth::{
     ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec,
     constant_curvature_kappa_bounds, constant_curvature_kappa_chart_fraction,
 };
-use gam_geometry::manifolds::constant_curvature::ConstantCurvature;
+use gam_geometry::{ConstantCurvature, RiemannianManifold};
 use ndarray::{Array2, array};
 
 fn spec_with(strategy: CenterStrategy, dim: usize) -> TermCollectionSpec {

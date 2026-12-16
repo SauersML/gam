@@ -19,11 +19,11 @@ def main() -> None:
         "y ~ s(t, bs='duchon', centers=24)",
         latents={"t": gamfit.smooth.LatentCoord(n=n, d=d, init=t0)},
         penalties=[
-            gamfit.penalties.IvaeRidgeMeanGauge(u, weight=4.0, n_eff=n, target="t"),
+            gamfit.penalties.IvaeRidgeMeanGauge(u, weight=4.0),
             gamfit.penalties.BlockOrthogonalityPenalty(
-                [[0, 1, 2], [3, 4, 5]], weight=12.0, n_eff=n, target="t"
+                [[0, 1, 2], [3, 4, 5]], weight=12.0
             ),
-            gamfit.penalties.ARDPenalty(target="t"),
+            gamfit.penalties.ARDPenalty(),
         ],
     )
     print("fit latent GAM with iVAE, block orthogonality, and ARD penalties")
