@@ -1,16 +1,10 @@
-use faer::sparse::SparseRowMat;
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av};
-use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
 /// Coordinate frame for PIRLS inner iteration.
 pub(crate) enum WorkingCoordinateDesign {
     OriginalSparseNative,
-    TransformedExplicit {
-        x_transformed: DesignMatrix,
-        x_csr: Option<SparseRowMat<usize, f64>>,
-    },
     TransformedImplicit {
         transform: WorkingReparamTransform,
     },

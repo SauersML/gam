@@ -13,24 +13,22 @@ use super::{
     ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
     PirlsStatus, SoftAcceptProgress, WorkingModel, WorkingModelIterationInfo,
     WorkingModelPirlsOptions, WorkingModelPirlsResult, WorkingState,
-    add_scaled_diagonal_to_upper_sparse,
+    add_scaled_diagonal,
     compute_constraint_kkt_diagnostics, compute_lm_d2, constraint_geometry_is_certified,
     constrained_stationarity_norm,
     linear_constraints_from_lower_bounds, pirls_soft_acceptance,
     project_coefficients_to_lower_bounds,
     objective_curvature_for_direction, solve_direction_with_dense_factor,
     solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds,
-    update_scaled_diagonal_in_place,
 };
 use crate::estimate::EstimationError;
 use crate::loop_guard::{
     FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_CAP, MADSEN_DAMPING_FLOOR,
     RejectEscalator,
 };
-use faer::sparse::SparseColMat;
 use gam_linalg::LinalgError;
 use gam_linalg::sparse_exact::{
-    factorize_sparse_spd, solve_sparse_spd_into, sparse_symmetric_upper_matvec_public,
+    factorize_sparse_spd, solve_sparse_spd_into,
 };
 use gam_linalg::utils::{StableSolver, array_is_finite, inf_norm};
 use gam_problem::Coefficients;
@@ -1029,13 +1027,6 @@ where
         let mut regularized =
             reuse_regularized_hessian_buffer(regularized_buf.take(), &state.hessian);
         let mut applied_lambda = 0.0_f64;
-        // Cache for sparse regularized hessian (reuse for predicted reduction
-        // and for in-place diagonal updates on subsequent LM attempts).
-        let mut cached_sparse_regularized: Option<SparseColMat<usize, f64>> = None;
-        // Track which lambda is currently baked into the cached sparse matrix's
-        // diagonal so we can apply a delta update (loop_lambda - sparse_applied_lambda)
-        // rather than rebuilding the regularized matrix each attempt.
-        let mut sparse_applied_lambda = 0.0_f64;
         // Per-coordinate LM damping scale: D²[i] = H_diag[i], raised to the
         // diagonal's rounding band (`compute_lm_d2`). Held constant within an LM rejection cluster (only λ
         // varies); `state.hessian` is fixed for the whole LM loop of one
@@ -1051,76 +1042,20 @@ where
             let attempt_solve_start = std::time::Instant::now();
 
             // 1. Solve (H + λD²)δ = -g
-            // Update diagonal in-place: add (loop_lambda - applied_lambda)*D²[i]
-            // per coordinate instead of a scalar shift. This makes LM damping
-            // invariant to column-scale anisotropy across basis/penalty blocks.
-            if let gam_linalg::matrix::SymmetricMatrix::Dense(ref mut dense) = regularized {
-                let delta_lambda = loop_lambda - applied_lambda;
-                let dim = dense.nrows();
-                for i in 0..dim {
-                    dense[[i, i]] += delta_lambda * lm_d2[i];
-                }
-                applied_lambda = loop_lambda;
-            }
+            // The diagonal moves by the change in λ alone, scaled per coordinate, so the
+            // damping does not depend on the columns' scales.
+            add_scaled_diagonal(&mut regularized, loop_lambda - applied_lambda, &lm_d2)?;
+            applied_lambda = loop_lambda;
 
             let has_constraints =
                 options.linear_constraints.is_some() || options.coefficient_lower_bounds.is_some();
-            let direction = match if let Some(h_sparse) = state.hessian.as_sparse() {
+            let direction = match if let Some(sparse_reg) = regularized.as_sparse() {
                 if has_constraints {
                     Err(EstimationError::InvalidInput(
                         "sparse-native PIRLS does not support constrained solves".to_string(),
                     ))
                 } else {
-                    // First attempt this LM round: materialize the regularized
-                    // matrix by rebuilding (ensures every diagonal entry is
-                    // present). Subsequent attempts mutate the cached matrix's
-                    // diagonal in place — symbolic structure (col_ptr/row_idx)
-                    // is identical, only diagonal values change.
-                    // `compute_lm_d2` builds this from the Hessian diagonal, so
-                    // it is contiguous in every path that reaches here; a
-                    // non-contiguous view would silently mis-damp rather than
-                    // fail, so refuse instead of panicking.
-                    let lm_d2_slice = lm_d2.as_slice().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "sparse PIRLS LM damping requires a contiguous D^2 diagonal"
-                                .to_string(),
-                        )
-                    })?;
-                    if cached_sparse_regularized.is_none() {
-                        let sparse_reg = add_scaled_diagonal_to_upper_sparse(
-                            h_sparse,
-                            loop_lambda,
-                            lm_d2_slice,
-                        )?;
-                        cached_sparse_regularized = Some(sparse_reg);
-                        sparse_applied_lambda = loop_lambda;
-                    } else {
-                        let delta = loop_lambda - sparse_applied_lambda;
-                        if delta != 0.0 {
-                            let cached = cached_sparse_regularized.as_mut().ok_or_else(|| {
-                                EstimationError::InvalidInput(
-                                    "sparse PIRLS regularized cache went missing between the \
-                                     emptiness test and its in-place diagonal update"
-                                        .to_string(),
-                                )
-                            })?;
-                            update_scaled_diagonal_in_place(cached, delta, lm_d2_slice)
-                                .map_err(|e| {
-                                    EstimationError::InvalidInput(format!(
-                                        "sparse diagonal in-place update failed: {e}"
-                                    ))
-                                })?;
-                            sparse_applied_lambda = loop_lambda;
-                        }
-                    }
-                    let sparse_reg_ref = cached_sparse_regularized.as_ref().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "sparse PIRLS regularized cache is populated by the branch above \
-                             before it is factorized"
-                                .to_string(),
-                        )
-                    })?;
-                    match factorize_sparse_spd(sparse_reg_ref) {
+                    match factorize_sparse_spd(sparse_reg) {
                         // More damping makes an indefinite curvature factor. Every
                         // other refusal is about the pattern or the input.
                         Err(error @ LinalgError::HessianNotPositiveDefinite { .. }) => {
@@ -1264,8 +1199,8 @@ where
             // a solver-internal regularizer, not part of F. So:
             //     m(δ) = F(β) + g'δ + 0.5 δ'Hδ
             //     Reduction = m(0) − m(δ) = -(g'δ + 0.5 δ'Hδ)
-            // The cached `regularized` / `cached_sparse_regularized` matrices
-            // are H + loop_lambda·I (built for the LM step solve), so
+            // The `regularized` matrix is H + loop_lambda·D² (built for the LM step
+            // solve), so
             //     δ'(H+λD²)δ = δ'Hδ + λ·Σᵢ D²[i]·δᵢ²
             //               ⇒  δ'Hδ = δ'(H+λD²)δ − λ·Σᵢ D²[i]·δᵢ².
             // Subtracting `0.5·λ·Σᵢ D²[i]·δᵢ²` from the regularized-matrix
@@ -1286,11 +1221,7 @@ where
             // rejection update uses to translate Moré's interpolated radius
             // into a damping value (`RejectEscalator::escalate_from_rejected_trial`).
             let (predicted_reduction, step_rayleigh_curvature) = {
-                let q_term = if let Some(sparse_reg) = cached_sparse_regularized.as_ref() {
-                    sparse_symmetric_upper_matvec_public(sparse_reg, direction)
-                } else {
-                    regularized.dot(direction)
-                };
+                let q_term = regularized.dot(direction);
                 // Σᵢ D²[i]·δᵢ²  (D²-weighted squared norm of the step)
                 let d2_weighted_sq: f64 = direction
                     .iter()

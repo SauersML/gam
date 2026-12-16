@@ -14,8 +14,6 @@ pub struct PirlsWorkspace {
     pub weighted_residual: Array1<f64>,
     // Step-halving direction (XΔβ)
     pub delta_eta: Array1<f64>,
-    // Cached sparse penalized-system workspace for sparse-native solve eligibility/assembly.
-    pub(crate) sparse_penalized_system_cache: Option<SparsePenalizedSystemCache>,
     // Reusable n-length buffer for X*β matvec (avoids per-iteration allocation in update).
     pub matvec_buf: Array1<f64>,
     // #1412: device-resident design `X` for the GPU `XᵀWX` Gram. The inner P-IRLS
@@ -33,54 +31,6 @@ pub struct PirlsWorkspace {
         usize,
         gam_gpu::linalg_dispatch::ResidentDesignGram,
     )>,
-}
-
-impl PirlsWorkspace {
-    /// Ensure the sparse penalty cache is populated and consistent with `x` and `s_lambda`.
-    pub(crate) fn ensure_sparse_penalty_cache(
-        &mut self,
-        x: &SparseColMat<usize, f64>,
-        s_lambda: &Array2<f64>,
-    ) -> Result<(), EstimationError> {
-        let penalty_pattern = SparsePenaltyPattern::from_dense_upper(s_lambda);
-        let rebuild = match self.sparse_penalized_system_cache.as_ref() {
-            Some(cache) => !cache.matches(x, &penalty_pattern),
-            None => true,
-        };
-        if rebuild {
-            self.sparse_penalized_system_cache =
-                Some(SparsePenalizedSystemCache::new(x, penalty_pattern)?);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn sparse_penalized_system_stats(
-        &mut self,
-        x: &SparseColMat<usize, f64>,
-        s_lambda: &Array2<f64>,
-    ) -> Result<SparsePenalizedSystemStats, EstimationError> {
-        self.ensure_sparse_penalty_cache(x, s_lambda)?;
-        Ok(self
-            .sparse_penalized_system_cache
-            .as_ref()
-            .expect("ensure_sparse_penalty_cache installs the cache or returns Err")
-            .stats())
-    }
-
-    // Phase 2 hook: numeric sparse penalized-system assembly in original coordinates.
-    pub(super) fn assemble_sparse_penalized_hessian(
-        &mut self,
-        x: &SparseColMat<usize, f64>,
-        weights: &Array1<f64>,
-        s_lambda: &Array2<f64>,
-        precomputed_xtwx: Option<&SparseXtwxPrecomputed>,
-    ) -> Result<SparseColMat<usize, f64>, EstimationError> {
-        self.ensure_sparse_penalty_cache(x, s_lambda)?;
-        self.sparse_penalized_system_cache
-            .as_mut()
-            .expect("ensure_sparse_penalty_cache installs the cache or returns Err")
-            .assemble_upper(x, weights, precomputed_xtwx)
-    }
 }
 
 #[derive(Clone, Debug)]

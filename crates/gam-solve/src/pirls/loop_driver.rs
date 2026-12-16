@@ -861,17 +861,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         stable_reparameterization_original_frame,
     };
 
-    // Build a cheap weighted penalty sum for the sparse-native decision
-    // WITHOUT running the expensive eigendecomposition engine.
-    // The full reparameterization is deferred until we know which path we need.
-    let mut cheap_s_lambda = Array2::<f64>::zeros((penalty.p, penalty.p));
-    for (k, cp) in penalty.canonical_penalties.iter().enumerate() {
-        let lam = lambdas_slice.get(k).copied().unwrap_or(0.0);
-        if lam != 0.0 {
-            cp.accumulate_weighted(&mut cheap_s_lambda, lam);
-        }
-    }
-
     let x_original: DesignMatrix = x.into();
     // Auto-detect sparse structure in dense designs so the sparse-native path
     // can engage for structurally sparse models that happen to be stored dense.
@@ -904,15 +893,20 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             p: x_original.ncols(),
             nnz_x: None,
             nnz_xtwx_symbolic: None,
-            nnz_s_lambda: 0,
+            nnz_s_lambda: None,
             nnz_h_est: None,
             density_h_est: None,
         }
     } else {
         should_use_sparse_native_pirls(
-            &mut workspace,
             &x_original,
-            &cheap_s_lambda,
+            || {
+                let mut s_lambda = Array2::<f64>::zeros((penalty.p, penalty.p));
+                for (canonical, &lambda) in penalty.canonical_penalties.iter().zip(lambdas_slice) {
+                    canonical.accumulate_weighted(&mut s_lambda, lambda);
+                }
+                s_lambda
+            },
             penalty.coefficient_lower_bounds,
             penalty.linear_constraints_original,
         )
@@ -1480,7 +1474,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
     let x_original_for_result = x_original.clone();
     let mut working_model = GamWorkingModel::new(
-        None, // No pre-materialized x_transformed: use implicit Qs composition
         x_original.clone(),
         coordinate_frame,
         offset,

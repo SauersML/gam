@@ -17,7 +17,7 @@ use super::operator::{
 };
 use super::sparse_design::SparseDesignMatrix;
 use super::weights::FiniteSignedWeightsView;
-use faer::sparse::{SparseColMat, SparseRowMat, Triplet};
+use faer::sparse::{SparseColMat, Triplet};
 use gam_runtime::resource::{
     Governed, MaterializationPolicy, MatrixMaterializationError, MemoryGovernor, ResourcePolicy,
 };
@@ -1174,13 +1174,6 @@ impl DesignMatrix {
         match self {
             Self::Dense(matrix) => matrix.try_to_dense_arc_with_policy(context, policy),
             Self::Sparse(matrix) => matrix.try_to_dense_arc(context),
-        }
-    }
-
-    pub fn to_csr_cache(&self) -> Option<SparseRowMat<usize, f64>> {
-        match self {
-            Self::Dense(_) => None,
-            Self::Sparse(matrix) => matrix.to_csr_arc().map(|arc| (*arc).clone()),
         }
     }
 

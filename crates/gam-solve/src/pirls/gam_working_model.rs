@@ -8,13 +8,10 @@
 //! coefficient-space ridge and no magic constant.
 
 use super::*;
-// `Unbind::unbound()` maps a faer bound sparse column index back to `usize`
-// for dense-matrix indexing (see also newton_solve.rs). Imported directly at
-// the call site rather than via the pirls prelude re-export (#2306/build).
-use faer::Unbind;
 use gam_linalg::pairwise_reduce::{
     deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
 };
+use gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper;
 
 fn size_buffer(buffer: &mut Array1<f64>, n: usize) {
     if buffer.len() != n {
@@ -59,7 +56,8 @@ pub(crate) struct GamWorkingModel<'a> {
     pub(crate) last_d2mu_deta2: Array1<f64>,
     pub(crate) last_d3mu_deta3: Array1<f64>,
     pub(crate) last_penalty_term: f64,
-    pub(crate) x_original_csr: Option<SparseRowMat<usize, f64>>,
+    /// `S_λ` for a model that solves in sparse storage.
+    sparse_penalty: Option<SparseColMat<usize, f64>>,
     /// Whether the Gamma dispersion shape has been estimated and frozen for the
     /// duration of this inner P-IRLS solve. The shape (= 1/φ) is a nuisance
     /// scale that multiplies both the working weight (`w = shape·prior`) and the
@@ -114,9 +112,6 @@ pub(crate) struct GamWorkingModel<'a> {
     /// most once per inner solve (the first `penalized_hessian` build at the
     /// warm β); later iterations restream the true moving `W`.
     pub(crate) glm_first_step_gram: Option<Array2<f64>>,
-    /// Set once the frozen-W first-step Gram has been consumed, so subsequent
-    /// inner iterations restream `XᵀWX` from the (moving) working weights.
-    pub(crate) glm_first_step_gram_consumed: bool,
     /// β-independent (design-only) factor of the Firth/Jeffreys operator,
     /// memoized for the lifetime of this inner P-IRLS solve (#1575). The design
     /// and prior weights are constant across the inner Newton iterations while
@@ -231,7 +226,6 @@ impl<'a> GamWorkingModel<'a> {
     }
 
     pub(crate) fn new(
-        x_transformed: Option<DesignMatrix>,
         x_original: DesignMatrix,
         coordinate_frame: PirlsCoordinateFrame,
         offset: ArrayView1<f64>,
@@ -249,29 +243,17 @@ impl<'a> GamWorkingModel<'a> {
             PirlsCoordinateFrame::OriginalSparseNative => {
                 WorkingCoordinateDesign::OriginalSparseNative
             }
-            PirlsCoordinateFrame::TransformedQs => {
-                if let Some(x_transformed) = x_transformed {
-                    WorkingCoordinateDesign::TransformedExplicit {
-                        x_csr: x_transformed.to_csr_cache(),
-                        x_transformed,
-                    }
-                } else {
-                    WorkingCoordinateDesign::TransformedImplicit {
-                        transform: transform.expect(
-                            "TransformedQs PIRLS coordinate frame requires either x_transformed or qs",
-                        ),
-                    }
-                }
-            }
+            PirlsCoordinateFrame::TransformedQs => WorkingCoordinateDesign::TransformedImplicit {
+                transform: transform.expect("the TransformedQs frame comes with its transform"),
+            },
         };
-        let x_original_csr = x_original.to_csr_cache();
-        let n = match &coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => x_original.nrows(),
-            WorkingCoordinateDesign::TransformedExplicit { x_transformed, .. } => {
-                x_transformed.nrows()
-            }
-            WorkingCoordinateDesign::TransformedImplicit { .. } => x_original.nrows(),
-        };
+        let PirlsPenalty::Dense { s_transformed, .. } = &penalty;
+        let sparse_penalty = matches!(
+            coordinate_design,
+            WorkingCoordinateDesign::OriginalSparseNative
+        )
+        .then(|| dense_to_sparse_symmetric_upper(s_transformed));
+        let n = x_original.nrows();
         GamWorkingModel {
             x_original,
             coordinate_design,
@@ -296,14 +278,13 @@ impl<'a> GamWorkingModel<'a> {
             last_d2mu_deta2: Array1::zeros(n),
             last_d3mu_deta3: Array1::zeros(n),
             last_penalty_term: 0.0,
-            x_original_csr,
+            sparse_penalty,
             gamma_shape_locked: false,
             beta_phi_locked: false,
             tweedie_phi_locked: false,
             dispersion_phi_locked: false,
             negbin_theta_locked: false,
             glm_first_step_gram,
-            glm_first_step_gram_consumed: false,
             firth_design_factor: None,
             last_firth_hessian: None,
             working_array_beta_bits: Vec::new(),
@@ -322,50 +303,24 @@ impl<'a> GamWorkingModel<'a> {
         if let Some(factor) = &self.firth_design_factor {
             return Ok(factor.clone());
         }
-        let factor = match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedExplicit {
-                x_transformed,
-                x_csr,
-            } => {
-                if x_transformed.as_sparse().is_some() {
-                    let csr = x_csr.as_ref().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "missing CSR cache for sparse transformed design".to_string(),
-                        )
-                    })?;
-                    build_firth_design_factor_sparse(csr, self.priorweights)?
-                } else {
-                    let x_dense_cow = x_transformed.to_dense_cow();
-                    build_firth_design_factor_dense(x_dense_cow.view(), self.priorweights)?
-                }
-            }
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                // Materialize X·Qs on demand so the factor lives in the same
-                // transformed basis as the inner objective.
-                let x_t_dense =
-                    fast_ab(&self.x_original.to_dense(), &transform.materialize_dense());
-                build_firth_design_factor_dense(x_t_dense.view(), self.priorweights)?
-            }
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                if self.x_original.as_sparse().is_some() {
-                    let csr = self.x_original_csr.as_ref().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "missing CSR cache for sparse original design".to_string(),
-                        )
-                    })?;
-                    build_firth_design_factor_sparse(csr, self.priorweights)?
-                } else {
-                    let x_dense = self
-                        .x_original
-                        .try_to_dense_arc(
-                            "Firth diagnostics require dense access to the original design",
-                        )
-                        .map_err(EstimationError::InvalidInput)?;
-                    build_firth_design_factor_dense(x_dense.view(), self.priorweights)?
-                }
-            }
+        let x_original = self
+            .x_original
+            .try_to_dense_arc("Firth diagnostics require dense access to the design")
+            .map_err(EstimationError::InvalidInput)?;
+        let x_original: &Array2<f64> = &x_original;
+        let build = |x: &Array2<f64>| {
+            FirthDenseOperator::build_design_factor_with_observation_weights(
+                x,
+                Some(self.priorweights),
+            )
         };
-        let factor = Arc::new(factor);
+        // The factor lives in the basis of the inner objective.
+        let factor = Arc::new(match &self.coordinate_design {
+            WorkingCoordinateDesign::TransformedImplicit { transform } => {
+                build(&fast_ab(x_original, &transform.materialize_dense()))?
+            }
+            WorkingCoordinateDesign::OriginalSparseNative => build(x_original)?,
+        });
         self.firth_design_factor = Some(factor.clone());
         Ok(factor)
     }
@@ -373,20 +328,12 @@ impl<'a> GamWorkingModel<'a> {
     /// Write rows `rows` of the working-coordinate design (the basis the inner
     /// objective is optimized in) into `out`, without materializing the full
     /// `n × p` design. When the Firth design factor has been built it already
-    /// holds this basis densely, so its rows are copied directly; otherwise
-    /// sparse designs scatter their CSR rows, explicit designs read their own
-    /// row chunk, and the implicit reparameterization forms `X[rows, :] · Qs`
-    /// for the chunk alone.
+    /// holds this basis densely, so its rows are copied directly.
     fn write_working_design_rows(
         &self,
         rows: std::ops::Range<usize>,
         mut out: ndarray::ArrayViewMut2<'_, f64>,
     ) -> Result<(), EstimationError> {
-        let materialization_error = |error: gam_runtime::resource::MatrixMaterializationError| {
-            EstimationError::InvalidInput(format!(
-                "PIRLS square-root solve could not read working design rows: {error}"
-            ))
-        };
         if let Some(factor) = self.firth_design_factor.as_ref() {
             if rows.end > factor.x_dense.nrows()
                 || out.dim() != (rows.len(), factor.x_dense.ncols())
@@ -404,58 +351,18 @@ impl<'a> GamWorkingModel<'a> {
             return Ok(());
         }
         match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedExplicit {
-                x_transformed,
-                x_csr,
-            } => match x_csr.as_ref() {
-                Some(csr) => Self::write_csr_rows(csr, rows, out),
-                None => x_transformed
-                    .row_chunk_into(rows, out)
-                    .map_err(materialization_error),
-            },
             WorkingCoordinateDesign::TransformedImplicit {
                 transform: WorkingReparamTransform::Dense(qs),
-            } => self
-                .x_original
-                .row_chunk_matmul_into(rows, qs.view(), out)
-                .map_err(materialization_error),
-            WorkingCoordinateDesign::OriginalSparseNative => match self.x_original_csr.as_ref() {
-                Some(csr) => Self::write_csr_rows(csr, rows, out),
-                None => self
-                    .x_original
-                    .row_chunk_into(rows, out)
-                    .map_err(materialization_error),
-            },
-        }
-    }
-
-    fn write_csr_rows(
-        csr: &SparseRowMat<usize, f64>,
-        rows: std::ops::Range<usize>,
-        mut out: ndarray::ArrayViewMut2<'_, f64>,
-    ) -> Result<(), EstimationError> {
-        if rows.end > csr.nrows() || out.dim() != (rows.len(), csr.ncols()) {
-            crate::bail_invalid_estim!(
-                "PIRLS square-root sparse design rows {:?} do not fit design={}x{} into chunk={}x{}",
-                rows,
-                csr.nrows(),
-                csr.ncols(),
-                out.nrows(),
-                out.ncols()
-            );
-        }
-        out.fill(0.0);
-        let view = csr.as_ref();
-        for (local, row) in rows.enumerate() {
-            for (&column, &value) in view
-                .col_idx_of_row_raw(row)
-                .iter()
-                .zip(view.val_of_row(row).iter())
-            {
-                out[[local, column.unbound()]] = value;
+            } => self.x_original.row_chunk_matmul_into(rows, qs.view(), out),
+            WorkingCoordinateDesign::OriginalSparseNative => {
+                self.x_original.row_chunk_into(rows, out)
             }
         }
-        Ok(())
+        .map_err(|error| {
+            EstimationError::InvalidInput(format!(
+                "PIRLS square-root solve could not read working design rows: {error}"
+            ))
+        })
     }
 
     /// Solve the damped Fisher/penalty Newton system through its augmented square
@@ -587,9 +494,6 @@ impl<'a> GamWorkingModel<'a> {
             WorkingCoordinateDesign::OriginalSparseNative => {
                 PirlsCoordinateFrame::OriginalSparseNative
             }
-            WorkingCoordinateDesign::TransformedExplicit { .. } => {
-                PirlsCoordinateFrame::TransformedQs
-            }
             WorkingCoordinateDesign::TransformedImplicit { .. } => {
                 PirlsCoordinateFrame::TransformedQs
             }
@@ -621,13 +525,6 @@ impl<'a> GamWorkingModel<'a> {
     /// hot LM-screen paths.
     pub(crate) fn transformed_matvec_array_into(&self, beta: &Array1<f64>, out: &mut Array1<f64>) {
         match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedExplicit { x_transformed, .. } => {
-                if let Some(dense) = x_transformed.as_dense() {
-                    fast_av_into(dense, beta, out);
-                    return;
-                }
-                out.assign(&x_transformed.matrixvectormultiply(beta));
-            }
             WorkingCoordinateDesign::TransformedImplicit { transform } => {
                 // Composed: X · (Qs · beta).  Qs·beta is p-dim (cheap),
                 // then write X·(Qs·beta) directly into out when X is dense.
@@ -648,9 +545,6 @@ impl<'a> GamWorkingModel<'a> {
         match &self.coordinate_design {
             WorkingCoordinateDesign::OriginalSparseNative => {
                 self.x_original.transpose_vector_multiply(vec)
-            }
-            WorkingCoordinateDesign::TransformedExplicit { x_transformed, .. } => {
-                x_transformed.transpose_vector_multiply(vec)
             }
             WorkingCoordinateDesign::TransformedImplicit { transform } => {
                 let xtv = self.x_original.transpose_vector_multiply(vec);
@@ -753,79 +647,27 @@ impl<'a> GamWorkingModel<'a> {
         &mut self,
         weights: &Array1<f64>,
     ) -> Result<Array2<f64>, EstimationError> {
-        // #1111 / #1033 mechanism (c): the frozen-weight first-Fisher-step Gram
-        // `XᵀWX` (in the original / `x_fit` conditioned frame) serves the FIRST
-        // Fisher-scoring iteration n-free, eliding the dominant O(N·p²) weighted
-        // cross-product on a large-n GLM ψ-trial. It is only correct for the
-        // first build at the warm β with FISHER curvature (the frozen tensor was
-        // assembled from the canonical Fisher weights), and only in the two
-        // original-frame coordinate designs (TransformedImplicit conjugates the
-        // original-frame Gram afterward; OriginalSparseNative is already in that
-        // frame). For TransformedExplicit the streamed Gram lives in the Qs frame
-        // the tensor was not built in, so that variant always restreams. Every
-        // later iteration restreams the true (moving) `W`, so the converged β̂ is
-        // unchanged — only the first Gram build is skipped.
-        let use_frozen_first_step = !self.glm_first_step_gram_consumed
-            && self.glm_first_step_gram.is_some()
-            && self.lasthessian_curvature == HessianCurvatureKind::Fisher
-            && !matches!(
-                self.coordinate_design,
-                WorkingCoordinateDesign::TransformedExplicit { .. }
-            );
-        if use_frozen_first_step {
-            // Take the cached original-frame Gram exactly once.
-            let xtwx = self
-                .glm_first_step_gram
-                .take()
-                .expect("frozen first-step Gram present by the guard above");
-            self.glm_first_step_gram_consumed = true;
-            log::trace!(
-                "[frozen-glm-gram] serving first Fisher-step XᵀWX n-free (p={})",
-                xtwx.nrows()
-            );
-            return match &self.coordinate_design {
-                WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                    let mut h = transform.conjugate_matrix(&xtwx);
-                    self.penalty.add_to_hessian(&mut h);
-                    Ok(h)
-                }
-                WorkingCoordinateDesign::OriginalSparseNative => {
-                    let mut h = xtwx;
-                    self.penalty.add_to_hessian(&mut h);
-                    Ok(h)
-                }
-                WorkingCoordinateDesign::TransformedExplicit { .. } => {
-                    // Excluded from `use_frozen_first_step` by the guard above
-                    // (the frozen Gram lives in the original frame the explicit
-                    // transform was not built in). A clean error rather than a
-                    // panic if a future refactor ever lets this state through.
-                    Err(EstimationError::InvalidInput(
-                        "frozen first-step Gram path reached with TransformedExplicit \
-                         coordinate design, which the gate excludes"
-                            .to_string(),
-                    ))
-                }
-            };
-        }
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedExplicit { x_transformed, .. } => {
-                let mut h = Self::compute_xtwx_blas(&mut self.workspace, x_transformed, weights)?;
-                self.penalty.add_to_hessian(&mut h);
-                Ok(h)
-            }
+        // #1111 / #1033 mechanism (c): the frozen-weight Gram `XᵀWX`, in the frame of
+        // `x_original`, serves the first build without a pass over the rows. It was
+        // made from the Fisher weights at the warm β, so it holds for that build and
+        // that curvature alone; every later one forms the product at the weights of
+        // its own state.
+        let frozen = self
+            .glm_first_step_gram
+            .take()
+            .filter(|_| self.lasthessian_curvature == HessianCurvatureKind::Fisher);
+        let xtwx = match frozen {
+            Some(xtwx) => xtwx,
+            None => Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?,
+        };
+        let mut h = match &self.coordinate_design {
             WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                let xtwx = Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?;
-                let mut h = transform.conjugate_matrix(&xtwx);
-                self.penalty.add_to_hessian(&mut h);
-                Ok(h)
+                transform.conjugate_matrix(&xtwx)
             }
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                let mut h =
-                    Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?;
-                self.penalty.add_to_hessian(&mut h);
-                Ok(h)
-            }
-        }
+            WorkingCoordinateDesign::OriginalSparseNative => xtwx,
+        };
+        self.penalty.add_to_hessian(&mut h);
+        Ok(h)
     }
 
     pub(crate) fn supports_observed_hessian_curvature(&self) -> bool {
@@ -874,20 +716,6 @@ impl<'a> GamWorkingModel<'a> {
             &mut self.lasthessian_d,
         )?;
         Ok(HessianCurvatureKind::Observed)
-    }
-
-    pub(crate) fn sparse_penalized_hessian(
-        &mut self,
-        weights: &Array1<f64>,
-    ) -> Result<SparseColMat<usize, f64>, EstimationError> {
-        let x_sparse = self.x_original.as_sparse().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "sparse-native PIRLS requires a sparse original design".to_string(),
-            )
-        })?;
-        let PirlsPenalty::Dense { s_transformed, .. } = &self.penalty;
-        self.workspace
-            .assemble_sparse_penalized_hessian(x_sparse, weights, s_transformed, None)
     }
 
     /// LM-screen helper: evaluates a candidate β by reusing the previous
@@ -1304,12 +1132,12 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // dense `p²`, and Firth has already paid it — its design factor is a
         // dense `n×p` and its Hessian a dense `p×p`, rebuilt every iteration —
         // so this costs nothing sparsity was still buying.
-        let (penalized_hessian, sparsehessian) = if matches!(
-            self.coordinate_design,
-            WorkingCoordinateDesign::OriginalSparseNative
-        ) && !self.firth_bias_reduction
-        {
-            let h_sparse = self.sparse_penalized_hessian(&solver_weights)?;
+        let (penalized_hessian, sparsehessian) = if let (Some(s_lambda), Some(x), false) = (
+            &self.sparse_penalty,
+            self.x_original.as_sparse(),
+            self.firth_bias_reduction,
+        ) {
+            let h_sparse = sparse_penalized_hessian(x, &solver_weights, s_lambda, None)?;
             let h_sparse = match hessian_curvature {
                 // `XᵀWX + S_λ` with `W ≥ 0` is SPD by construction, so a
                 // failed factorization is a defect of the assembly and is

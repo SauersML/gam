@@ -2,12 +2,12 @@
 
 use super::MatrixError;
 use super::fingerprint::Fnv1a;
-use super::sparse_hessian::{SparseHessianAccumulator, SparseHessianSymbolic};
-use faer::sparse::{SparseColMat, SparseRowMat};
+use super::sparse_hessian::GramPattern;
+use faer::sparse::{SparseColMat, SparseRowMat, SymbolicSparseColMat};
 use gam_runtime::resource::{
     Governed, MatrixMaterializationError, MemoryGovernor, MemoryReservation,
 };
-use ndarray::{Array2, ArrayViewMut2};
+use ndarray::{Array1, Array2, ArrayViewMut2};
 use std::ops::{Deref, Range};
 use std::sync::{Arc, OnceLock};
 
@@ -18,10 +18,9 @@ pub struct SparseDesignMatrix {
     /// its bytes accounted for as long as the cache entry is alive.
     dense_cache: Arc<OnceLock<(Arc<Array2<f64>>, MemoryReservation)>>,
     csr_cache: Arc<OnceLock<Arc<SparseRowMat<usize, f64>>>>,
-    /// Memoized symbolic upper-triangle pattern of `XᵀWX`. The pattern depends
-    /// only on this matrix's sparsity, never on the weights, so it is an
-    /// immutable property of the design and belongs with it.
-    hessian_pattern_cache: Arc<OnceLock<Arc<SparseHessianSymbolic>>>,
+    /// Built once and shared by every clone: the pattern depends on the design
+    /// alone, and a fit forms the product again at every Newton step.
+    gram_pattern: Arc<OnceLock<GramPattern>>,
 }
 
 impl SparseDesignMatrix {
@@ -30,32 +29,40 @@ impl SparseDesignMatrix {
             matrix,
             dense_cache: Arc::new(OnceLock::new()),
             csr_cache: Arc::new(OnceLock::new()),
-            hessian_pattern_cache: Arc::new(OnceLock::new()),
+            gram_pattern: Arc::new(OnceLock::new()),
         }
     }
 
-    /// A zero-valued accumulator over this design's `XᵀWX` sparsity pattern,
-    /// building that pattern at most once per design.
-    ///
-    /// Every IRLS/Newton iteration reassembles `Xᵀ diag(w) X` with new weights
-    /// but the SAME `X`, and the symbolic pattern is a function of `X` alone.
-    /// Rebuilding it per assembly cost `O(Σ_i nnz_i² · log)` in `BTreeSet`
-    /// insertions and showed up as the second-largest symbol in a fit profile.
-    /// Caching it here — rather than in a process-global keyed by address —
-    /// ties the pattern's lifetime to the data that determines it, so a
-    /// dropped-and-reallocated design can never inherit a stale neighbour's
-    /// pattern (#2416).
-    pub(crate) fn hessian_accumulator_template(&self) -> Option<SparseHessianAccumulator> {
-        if let Some(sym) = self.hessian_pattern_cache.get() {
-            return Some(SparseHessianAccumulator::from_symbolic(Arc::clone(sym)));
+    fn gram_parts(&self) -> Result<(&GramPattern, &SparseRowMat<usize, f64>), String> {
+        let rows = self
+            .csr_ref()
+            .ok_or("sparse design could not be converted to row storage")?;
+        let pattern = self
+            .gram_pattern
+            .get_or_init(|| GramPattern::new(&self.matrix, rows));
+        Ok((pattern, rows))
+    }
+
+    /// `Xᵀ·diag(weights)·X` as the upper triangle in CSC, on the pattern of
+    /// [`Self::gram_symbolic`]. The weights may have either sign.
+    pub fn xt_diag_x_upper(
+        &self,
+        weights: &Array1<f64>,
+    ) -> Result<SparseColMat<usize, f64>, String> {
+        if weights.len() != self.nrows() {
+            return Err(format!(
+                "sparse design has {} rows but {} weights",
+                self.nrows(),
+                weights.len()
+            ));
         }
-        let csr = self.to_csr_arc()?;
-        // First writer wins; a racing writer built from the same immutable
-        // matrix, so either pattern is correct and identical.
-        let sym = self
-            .hessian_pattern_cache
-            .get_or_init(|| SparseHessianAccumulator::build_symbolic(&[&csr], self.matrix.ncols()));
-        Some(SparseHessianAccumulator::from_symbolic(Arc::clone(sym)))
+        let (pattern, rows) = self.gram_parts()?;
+        Ok(pattern.weighted_gram(rows, weights))
+    }
+
+    /// The upper-triangle entries of `XᵀWX` that some row of the design reaches.
+    pub fn gram_symbolic(&self) -> Result<&SymbolicSparseColMat<usize>, String> {
+        Ok(self.gram_parts()?.0.symbolic())
     }
 
     fn dense_nbytes(&self) -> Result<usize, String> {

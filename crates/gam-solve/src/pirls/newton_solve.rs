@@ -1,425 +1,8 @@
-//! Penalized-Hessian assembly and the Newton / penalized-least-squares step:
-//! dense vs sparse XᵀWX Gram backends, ridge positive-definiteness rescue,
+//! The Newton / penalized-least-squares step: ridge positive-definiteness rescue,
 //! dense/sparse/implicit Newton-direction solves, bound- and linear-constraint
 //! active-set KKT machinery, and the soft-acceptance progress test.
 
 use super::*;
-// `Unbind::unbound()` maps a faer bound sparse column index back to `usize`
-// for `x_dense` indexing. Imported directly at the call site rather than via
-// the pirls prelude re-export (which the deny-warnings build flagged as an
-// unused re-export even though the trait method is used here, #2306/build).
-use faer::Unbind;
-
-pub(crate) const DENSE_OUTER_MAX_P: usize = 1024;
-
-// Estimated FLOP threshold below which spawning rayon workers for the dense
-// outer-product path costs more than the work itself. Calibrated to cover
-// rayon's per-task overhead (microseconds) plus the cost of zeroing one dense
-// buffer per worker; below this, everything stays on the calling thread.
-pub(crate) const DENSE_OUTER_PARALLEL_FLOP_THRESHOLD: u64 = 100_000;
-
-/// Backend selection for sparse-design XᵀWX assembly.
-///
-/// XᵀWX = Σᵢ wᵢ · xᵢ xᵢᵀ. The matrix is symmetric, so only the upper triangle
-/// needs to be computed; the only consumer (`assemble_upper`) filters to
-/// row ≤ col. Two backends trade off in opposite memory regimes:
-///
-/// * **Dense outer-product** (small p): allocate a dense p×p buffer and
-///   accumulate one rank-1 update per data row. Per-row work is nnz(xᵢ)² —
-///   for B-spline-style designs this dominates SpGEMM by orders of magnitude.
-///
-/// * **Sparse SpGEMM** (large p): faer's symbolic + numeric pipeline. Avoids
-///   the dense p×p buffer when it would no longer be cache-resident.
-pub(crate) enum XtWxBackend {
-    Dense(DenseOuterState),
-    Sparse(SparseSpGemmState),
-}
-
-/// State for the dense outer-product backend.
-///
-/// `xtwx_dense` is row-major p×p; the inner loop fills only the upper triangle
-/// (j ≤ k), exploiting faer's CSC convention that row indices within each
-/// column are stored in ascending order. Lower-triangle entries are left at
-/// zero — they are written through the scatter to `xtwxvalues` but never read,
-/// because `assemble_upper` filters to row ≤ col.
-pub(crate) struct DenseOuterState {
-    pub(crate) xtwx_dense: Array2<f64>,
-}
-
-/// State for the sparse-SpGEMM backend (faer numeric matmul scratch and the
-/// row-scaled `X^T W` left factor and unscaled `X` right factor that feed it).
-/// This asymmetric factorization preserves signed observed-information weights
-/// exactly and is cheaper than forming two square-root-scaled factors.
-pub(crate) struct SparseSpGemmState {
-    pub(crate) wxvalues: Vec<f64>,
-    pub(crate) wx_tvalues: Vec<f64>,
-    pub(crate) info: SparseMatMulInfo,
-    pub(crate) scratch: MemBuffer,
-    pub(crate) par: Par,
-}
-
-pub(crate) struct SparseXtWxCache {
-    pub(crate) xtwx_symbolic: SymbolicSparseColMat<usize>,
-    pub(crate) xtwxvalues: Vec<f64>,
-    pub(crate) nrows: usize,
-    pub(crate) ncols: usize,
-    pub(crate) nnz: usize,
-    pub(crate) x_col_ptr: Vec<usize>,
-    pub(crate) xrow_idx: Vec<usize>,
-    /// CSC of Xᵀ. In CSC, column i of Xᵀ stores the nonzeros of row i of X,
-    /// so this doubles as a CSR view of X for row-by-row access in the
-    /// dense-outer path.
-    pub(crate) x_t_csc: SparseColMat<usize, f64>,
-    pub(crate) backend: XtWxBackend,
-}
-
-impl SparseXtWxCache {
-    pub(crate) fn new(x: &SparseColMat<usize, f64>) -> Result<Self, EstimationError> {
-        // For X^T X where X is CSC: X^T is a SparseRowMat, which we need to
-        // convert to CSC format for the matmul API.
-        let x_t_csc =
-            x.as_ref().transpose().to_col_major().map_err(|_| {
-                EstimationError::InvalidInput("failed to transpose to CSC".to_string())
-            })?;
-        let (xtwx_symbolic, info) = sparse_sparse_matmul_symbolic(x_t_csc.symbolic(), x.symbolic())
-            .map_err(|_| {
-                EstimationError::InvalidInput("failed to build symbolic XtWX cache".to_string())
-            })?;
-        let xtwxvalues = vec![0.0; xtwx_symbolic.row_idx().len()];
-
-        let backend = if x.ncols() <= DENSE_OUTER_MAX_P {
-            XtWxBackend::Dense(DenseOuterState {
-                xtwx_dense: Array2::<f64>::zeros((x.ncols(), x.ncols())),
-            })
-        } else {
-            // The SpGEMM scratch is sized by the handle's degree, so the handle
-            // is captured once here and every numeric product reuses it. The
-            // product's words do not depend on the degree (#2627: identical XᵀX
-            // at Seq and rayon 4/8/24 on pools 1/4/24), so it runs at the pool
-            // width without costing determinism.
-            let par = gam_linalg::faer_ndarray::pool_parallelism();
-            let scratch = MemBuffer::new(sparse_sparse_matmul_numeric_scratch::<usize, f64>(
-                xtwx_symbolic.as_ref(),
-                par,
-            ));
-            XtWxBackend::Sparse(SparseSpGemmState {
-                wxvalues: vec![0.0; x.val().len()],
-                wx_tvalues: vec![0.0; x_t_csc.val().len()],
-                info,
-                scratch,
-                par,
-            })
-        };
-
-        Ok(Self {
-            xtwx_symbolic,
-            xtwxvalues,
-            nrows: x.nrows(),
-            ncols: x.ncols(),
-            nnz: x.val().len(),
-            x_col_ptr: x.symbolic().col_ptr().to_vec(),
-            xrow_idx: x.symbolic().row_idx().to_vec(),
-            x_t_csc,
-            backend,
-        })
-    }
-
-    pub(crate) fn matches(&self, x: &SparseColMat<usize, f64>) -> bool {
-        if self.nrows != x.nrows() || self.ncols != x.ncols() || self.nnz != x.val().len() {
-            return false;
-        }
-        let sym = x.symbolic();
-        self.x_col_ptr.as_slice() == sym.col_ptr() && self.xrow_idx.as_slice() == sym.row_idx()
-    }
-
-    pub(crate) fn compute_numeric(
-        &mut self,
-        x: &SparseColMat<usize, f64>,
-        weights: &Array1<f64>,
-    ) -> Result<(), EstimationError> {
-        if weights.len() != self.nrows {
-            crate::bail_invalid_estim!(
-                "weights length {} does not match design rows {}",
-                weights.len(),
-                self.nrows
-            );
-        }
-
-        match &mut self.backend {
-            XtWxBackend::Dense(state) => {
-                state.compute(self.x_t_csc.as_ref(), weights, self.nrows, self.ncols);
-                // Scatter the upper triangle of `xtwx_dense` into the
-                // symbolic XᵀX pattern. The pattern stores both halves of
-                // the symmetric product, but `assemble_upper` (the sole
-                // consumer) reads only entries with row ≤ col, so writing
-                // the lower half would be wasted work. The unwritten
-                // lower-triangle entries of `xtwxvalues` start at zero
-                // (from `vec![0.0; …]` at construction) and remain zero
-                // throughout this cache's lifetime, since the dense outer
-                // product never writes to lower-triangle positions either.
-                let col_ptr = self.xtwx_symbolic.col_ptr();
-                let row_idx = self.xtwx_symbolic.row_idx();
-                let dense = &state.xtwx_dense;
-                for col in 0..self.ncols {
-                    let start = col_ptr[col];
-                    let end = col_ptr[col + 1];
-                    for idx in start..end {
-                        let row = row_idx[idx];
-                        if row <= col {
-                            self.xtwxvalues[idx] = dense[[row, col]];
-                        }
-                    }
-                }
-            }
-            XtWxBackend::Sparse(state) => state.compute(
-                x,
-                self.x_t_csc.as_ref(),
-                weights,
-                self.ncols,
-                self.xtwx_symbolic.as_ref(),
-                &mut self.xtwxvalues,
-            ),
-        }
-
-        Ok(())
-    }
-}
-
-impl DenseOuterState {
-    /// Compute the upper triangle of XᵀWX = Σᵢ wᵢ · xᵢ xᵢᵀ into
-    /// `self.xtwx_dense`.
-    ///
-    /// Decides serial vs parallel from a cost model on total estimated FLOPs
-    /// alone. In parallel mode each row chunk accumulates into its own p×p
-    /// partial; the partials are combined over a fixed pairwise tree and the
-    /// sum is written into `xtwx_dense` in place, preserving its allocation.
-    pub(crate) fn compute(
-        &mut self,
-        x_t: SparseColMatRef<'_, usize, f64>,
-        weights: &Array1<f64>,
-        n: usize,
-        p: usize,
-    ) {
-        assert_eq!(self.xtwx_dense.dim(), (p, p));
-        self.xtwx_dense.fill(0.0);
-        if n == 0 || p == 0 {
-            return;
-        }
-        let xtwx_start = std::time::Instant::now();
-
-        // Cost model: per-row outer-product is nnz(xᵢ)². With avg_nnz ≈
-        // nnz_total / n, total work ≈ nnz_total² / n. For designs with
-        // uniform row support (e.g. B-splines) this proxy is tight; for
-        // mixed-support designs it is an order-of-magnitude estimate, which
-        // is all we need to gate parallel spawn.
-        let nnz_total = x_t.symbolic().row_idx().len() as u64;
-        let work = nnz_total
-            .saturating_mul(nnz_total)
-            .checked_div(n as u64)
-            .unwrap_or(u64::MAX);
-        // The chunking is a function of the shape alone and the per-chunk
-        // partials combine over a fixed pairwise tree, so the Gram's bits are
-        // the same at every pool width. (A split into one chunk per pool
-        // worker made them follow `RAYON_NUM_THREADS`, and a one-worker pool
-        // took a different, unchunked summation order from every wider one.)
-        let min_parallel_work = DENSE_OUTER_PARALLEL_FLOP_THRESHOLD.min(usize::MAX as u64) as usize;
-        let row_work = work.checked_div(n as u64).unwrap_or(0).max(1);
-        let Some(chunk_rows) = gam_linalg::parallel::row_reduction_chunk_rows(
-            n,
-            row_work.min(usize::MAX as u64) as usize,
-            p.saturating_mul(p),
-            min_parallel_work,
-        ) else {
-            accumulate_outer_upper(&mut self.xtwx_dense, x_t, weights, 0..n);
-            log::debug!(
-                "[STAGE] PIRLS dense XᵀWX assembly (serial) n={} p={} flops~{} elapsed={:.3}s",
-                n,
-                p,
-                (n as u64).saturating_mul((p as u64).saturating_mul(p as u64)),
-                xtwx_start.elapsed().as_secs_f64(),
-            );
-            return;
-        };
-        let n_chunks = gam_linalg::parallel::row_reduction_chunk_count(n, chunk_rows);
-        if let Some(sum) = gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
-            n_chunks,
-            chunk_rows,
-            |chunks| {
-                let mut partial = Array2::<f64>::zeros((p, p));
-                accumulate_outer_upper(
-                    &mut partial,
-                    x_t,
-                    weights,
-                    chunks.start * chunk_rows..(chunks.end * chunk_rows).min(n),
-                );
-                partial
-            },
-            |mut acc, partial| {
-                acc += &partial;
-                acc
-            },
-        ) {
-            // The assign preserves `xtwx_dense`'s storage; it is never reallocated.
-            self.xtwx_dense.assign(&sum);
-        }
-        log::debug!(
-            "[STAGE] PIRLS dense XᵀWX assembly (parallel, chunks={}) n={} p={} flops~{} elapsed={:.3}s",
-            n_chunks,
-            n,
-            p,
-            (n as u64).saturating_mul((p as u64).saturating_mul(p as u64)),
-            xtwx_start.elapsed().as_secs_f64(),
-        );
-    }
-}
-
-impl SparseSpGemmState {
-    /// Compute XᵀWX via faer's sparse-sparse matmul as `(XᵀW) · X`.
-    pub(crate) fn compute(
-        &mut self,
-        x: &SparseColMat<usize, f64>,
-        x_t: SparseColMatRef<'_, usize, f64>,
-        weights: &Array1<f64>,
-        p: usize,
-        xtwx_symbolic: SymbolicSparseColMatRef<'_, usize>,
-        xtwxvalues: &mut [f64],
-    ) {
-        let n = x_t.ncols();
-        assert_eq!(weights.len(), n);
-        assert!(weights.iter().all(|w| w.is_finite()));
-
-        let x_ref = x.as_ref();
-        // Right factor: X, copied into the reusable numeric buffer.
-        for col in 0..p {
-            let xvals = x_ref.val_of_col(col);
-            let range = x_ref.col_range(col);
-            let dst = &mut self.wxvalues[range];
-            dst.copy_from_slice(xvals);
-        }
-        // Left factor: X^T W. X^T's columns correspond to rows of X, so each
-        // column scales once by the exact (possibly signed) row weight.
-        for col in 0..n {
-            let w = weights[col];
-            let xvals = x_t.val_of_col(col);
-            let range = x_t.col_range(col);
-            let dst = &mut self.wx_tvalues[range];
-            for (d, &s) in dst.iter_mut().zip(xvals.iter()) {
-                *d = s * w;
-            }
-        }
-
-        let wx_ref = SparseColMatRef::new(x.symbolic(), &self.wxvalues[..]);
-        let wx_t_ref = SparseColMatRef::new(x_t.symbolic(), &self.wx_tvalues[..]);
-        let stack = MemStack::new(&mut self.scratch);
-        let xtwxmut = SparseColMatMut::new(xtwx_symbolic, xtwxvalues);
-        sparse_sparse_matmul_numeric(
-            xtwxmut,
-            Accum::Replace,
-            wx_t_ref,
-            wx_ref,
-            1.0,
-            &self.info,
-            self.par,
-            stack,
-        );
-    }
-}
-
-/// Accumulate the upper triangle of Σᵢ wᵢ · xᵢ xᵢᵀ over `rows` into `acc`.
-///
-/// `x_t` is Xᵀ in CSC: column i lists the nonzero columns of row i of X.
-/// Faer's CSC convention stores these in ascending order, so iterating
-/// `jj < kk` over per-row index pairs gives `j ≤ k` and only ever writes
-/// to `acc[[j, k]]` with `j ≤ k` (the upper triangle, including the
-/// diagonal at `jj == kk`).
-///
-/// Inner-loop layout: `acc` is row-major p×p, so row j lives in the
-/// contiguous slice `acc_data[j·p .. (j+1)·p]`. We reborrow that slice once
-/// per outer-product step — cheaper than ndarray's `row_mut(j).as_slice_mut()`
-/// because it skips the per-call stride-validation and contiguity check.
-#[inline]
-pub(crate) fn accumulate_outer_upper(
-    acc: &mut Array2<f64>,
-    x_t: SparseColMatRef<'_, usize, f64>,
-    weights: &Array1<f64>,
-    rows: std::ops::Range<usize>,
-) {
-    assert_eq!(acc.nrows(), acc.ncols());
-    let p = acc.ncols();
-    let acc_data = acc
-        .as_slice_mut()
-        .expect("dense XᵀWX accumulator is row-major and contiguous");
-
-    for i in rows {
-        let w_i = weights[i];
-        if w_i == 0.0 {
-            continue;
-        }
-        let cols = x_t.row_idx_of_col_raw(i);
-        let vals = x_t.val_of_col(i);
-        let nnz_i = cols.len();
-        for jj in 0..nnz_i {
-            let j = cols[jj].unbound();
-            let wvj = w_i * vals[jj];
-            let row = &mut acc_data[j * p..j * p + p];
-            for kk in jj..nnz_i {
-                let k = cols[kk].unbound();
-                row[k] += wvj * vals[kk];
-            }
-        }
-    }
-}
-
-/// Densify a CSR design row-major into a fresh `Array2`. Shared by the sparse
-/// Firth diagnostics and the sparse design-factor builder so both densify the
-/// design identically.
-fn dense_design_from_csr(
-    x_design_csr: &SparseRowMat<usize, f64>,
-) -> Result<Array2<f64>, EstimationError> {
-    let n = x_design_csr.nrows();
-    let p = x_design_csr.ncols();
-    let mut x_dense = Array2::<f64>::zeros((n, p));
-    let xview = x_design_csr.as_ref();
-    for i in 0..n {
-        let vals = xview.val_of_row(i);
-        let cols = xview.col_idx_of_row_raw(i);
-        if cols.len() != vals.len() {
-            crate::bail_invalid_estim!(
-                "sparse row structure mismatch: column/value lengths differ"
-            );
-        }
-        for (idx, &col) in cols.iter().enumerate() {
-            x_dense[[i, col.unbound()]] = vals[idx];
-        }
-    }
-    Ok(x_dense)
-}
-
-/// Build the β-independent Firth design factor from a CSR design (#1575). The
-/// densified design and the factor it produces are identical to what the
-/// per-iteration sparse diagnostics path constructed; only the β-dependent
-/// remainder is then rebuilt per Newton iteration.
-pub(super) fn build_firth_design_factor_sparse(
-    x_design_csr: &SparseRowMat<usize, f64>,
-    observation_weights: ArrayView1<f64>,
-) -> Result<FirthDesignFactor, EstimationError> {
-    let x_dense = dense_design_from_csr(x_design_csr)?;
-    FirthDenseOperator::build_design_factor_with_observation_weights(
-        &x_dense,
-        Some(observation_weights),
-    )
-}
-
-/// Build the β-independent Firth design factor from a dense design (#1575).
-pub(super) fn build_firth_design_factor_dense(
-    x_design: ArrayView2<f64>,
-    observation_weights: ArrayView1<f64>,
-) -> Result<FirthDesignFactor, EstimationError> {
-    FirthDenseOperator::build_design_factor_with_observation_weights(
-        &x_design.to_owned(),
-        Some(observation_weights),
-    )
-}
 
 /// Compute the Firth working-response diagnostics and the exact Jeffreys
 /// coefficient Hessian from one cached β-independent design factor.
@@ -1500,116 +1083,55 @@ pub(super) fn constraint_geometry_is_certified(
         )
 }
 
-/// Structural nonzeros of a dense matrix's upper triangle: every entry that is
-/// not exactly `0.0`. This is the count the sparse path's penalty pattern keeps
-/// (`value != 0.0` in `sparse_system`), so the dense-reject diagnostic and the
-/// sparse-native statistics report one quantity. A magnitude cutoff would make
-/// the count of `λ·S` move with `λ` while its pattern does not (#2469).
-pub(crate) fn count_dense_upper_nnz(matrix: &Array2<f64>) -> usize {
-    let p = matrix.nrows().min(matrix.ncols());
-    let mut nnz = 0usize;
-    for col in 0..p {
-        for row in 0..=col {
-            if matrix[[row, col]] != 0.0 {
-                nnz += 1;
-            }
-        }
-    }
-    nnz
-}
-
-#[cfg(test)]
-mod structural_nnz_tests {
-    use super::*;
-    use ndarray::array;
-
-    /// #2469: the count is the pattern of `λ·S`, whatever `λ` is. A tridiagonal
-    /// penalty scaled by `1e-14` has five structural upper-triangle entries, and the
-    /// `1e-12` magnitude cutoff this replaced counted none of them.
-    #[test]
-    fn dense_upper_nnz_counts_the_pattern_at_any_penalty_scale_2469() {
-        let s = array![[2.0, -1.0, 0.0], [-1.0, 2.0, -1.0], [0.0, -1.0, 2.0]];
-        for lambda in [1.0e-14, 1.0, 1.0e14] {
-            assert_eq!(count_dense_upper_nnz(&s.mapv(|value| lambda * value)), 5);
-        }
-        assert_eq!(count_dense_upper_nnz(&Array2::<f64>::zeros((3, 3))), 0);
-    }
-}
-
-pub(crate) fn estimate_sparse_native_decision(
-    workspace: &mut PirlsWorkspace,
+/// Whether a fit solves in sparse storage: its design is stored that way, nothing
+/// constrains the coefficients, and `XᵀWX + S_λ` stays sparse. `s_lambda` is formed
+/// only when the first two hold.
+pub(super) fn should_use_sparse_native_pirls(
     x_original: &DesignMatrix,
-    s_lambda: &Array2<f64>,
+    s_lambda: impl FnOnce() -> Array2<f64>,
     coefficient_lower_bounds: Option<&Array1<f64>>,
     linear_constraints_original: Option<&LinearInequalityConstraints>,
 ) -> SparsePirlsDecision {
     let p = x_original.ncols();
-    let nnz_s_lambda = count_dense_upper_nnz(s_lambda);
     let dense_reject = |reason: &'static str, nnz_x: Option<usize>| SparsePirlsDecision {
         path: PirlsLinearSolvePath::DenseTransformed,
         reason,
         p,
         nnz_x,
         nnz_xtwx_symbolic: None,
-        nnz_s_lambda,
+        nnz_s_lambda: None,
         nnz_h_est: None,
         density_h_est: None,
     };
 
     // Constrained solves require the dense active-set / projected Newton machinery.
-    let has_finite_lower_bounds = coefficient_lower_bounds
-        .map(|lb| lb.iter().any(|bound| bound.is_finite()))
-        .unwrap_or(false);
-    if has_finite_lower_bounds || linear_constraints_original.is_some() {
+    if linear_constraints_original.is_some()
+        || coefficient_lower_bounds.is_some_and(|bounds| bounds.iter().any(|b| b.is_finite()))
+    {
         return dense_reject("constraints_present", None);
     }
-
-    // A design with no sparse representation takes the dense path whatever its
-    // entries are, so its nonzeros are left uncounted (`nnz_x=na`, as the REML
-    // twin reports the same route). Counting them meant copying, or for a lazy
-    // operator evaluating, every row of the design on each P-IRLS call, only to
-    // fill a debug field.
     let Some(x_sparse) = x_original.as_sparse() else {
         return dense_reject("design_not_sparse", None);
     };
     let nnz_x = Some(x_sparse.val().len());
-    match workspace.sparse_penalized_system_stats(x_sparse, s_lambda) {
-        Ok(stats) => SparsePirlsDecision {
-            path: if stats.density_upper <= SPARSE_NATIVE_MAX_H_DENSITY {
-                PirlsLinearSolvePath::SparseNative
-            } else {
-                PirlsLinearSolvePath::DenseTransformed
-            },
-            reason: if stats.density_upper <= SPARSE_NATIVE_MAX_H_DENSITY {
-                "sparse_native_eligible"
-            } else {
-                "penalized_hessian_too_dense"
-            },
-            p,
-            nnz_x,
-            nnz_xtwx_symbolic: Some(stats.nnz_xtwx_symbolic),
-            nnz_s_lambda: stats.nnz_s_lambda_upper,
-            nnz_h_est: Some(stats.nnz_h_upper),
-            density_h_est: Some(stats.density_upper),
-        },
-        Err(_) => dense_reject("sparse_stats_failed", nnz_x),
+    let Ok(stats) = SparsePenalizedSystemStats::new(x_sparse, &s_lambda()) else {
+        return dense_reject("sparse_stats_failed", nnz_x);
+    };
+    let (path, reason) = if stats.density <= SPARSE_NATIVE_MAX_H_DENSITY {
+        (PirlsLinearSolvePath::SparseNative, "sparse_native_eligible")
+    } else {
+        (PirlsLinearSolvePath::DenseTransformed, "penalized_hessian_too_dense")
+    };
+    SparsePirlsDecision {
+        path,
+        reason,
+        p,
+        nnz_x,
+        nnz_xtwx_symbolic: Some(stats.nnz_xtwx),
+        nnz_s_lambda: Some(stats.nnz_s_lambda),
+        nnz_h_est: Some(stats.nnz_h),
+        density_h_est: Some(stats.density),
     }
-}
-
-pub(super) fn should_use_sparse_native_pirls(
-    workspace: &mut PirlsWorkspace,
-    x_original: &DesignMatrix,
-    s_lambda: &Array2<f64>,
-    coefficient_lower_bounds: Option<&Array1<f64>>,
-    linear_constraints_original: Option<&LinearInequalityConstraints>,
-) -> SparsePirlsDecision {
-    estimate_sparse_native_decision(
-        workspace,
-        x_original,
-        s_lambda,
-        coefficient_lower_bounds,
-        linear_constraints_original,
-    )
 }
 
 /// Factorize the assembled sparse penalized Hessian `H = XᵀWX + S_λ`.

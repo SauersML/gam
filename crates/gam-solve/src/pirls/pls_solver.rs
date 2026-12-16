@@ -4,16 +4,14 @@
 //! - `GaussianFixedCache` — `XᵀWX`/`XᵀW(y−offset)` cache for the
 //!   Gaussian-Identity short-circuit that the REML outer loop reuses across
 //!   smoothing-parameter candidates.
-//! - `SparseXtwxPrecomputed` — the sparse-pattern-aligned twin of the above
-//!   for designs that take the sparse-native PIRLS path.
 //! - `solve_penalized_least_squares_implicit` — identity/Gaussian implicit
 //!   PLS, dense and sparse-native paths.
 
 use super::loop_driver::max_symmetric_asymmetry;
 use super::{
-    PirlsPenalty, PirlsWorkspace, SparseXtWxCache, StablePLSResult, WorkingReparamTransform,
+    PirlsPenalty, PirlsWorkspace, StablePLSResult, WorkingReparamTransform,
     calculate_edf_from_factor, calculate_edf_from_sparse_factor,
-    certify_sparse_penalized_hessian, solve_sparse_spd,
+    certify_sparse_penalized_hessian, solve_sparse_spd, sparse_penalized_hessian,
 };
 use super::{
     calculate_deviance_from_eta, computeworkingweight_derivatives_from_eta,
@@ -26,6 +24,7 @@ use gam_linalg::faer_ndarray::{
     FaerEigh, FaerLinalgError, FaerSymmetricFactor, array1_to_col_matmut,
 };
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
+use gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper;
 use gam_linalg::utils::{StableSolver, array_is_finite, inf_norm};
 use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink};
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
@@ -168,16 +167,9 @@ pub struct GaussianFixedCache {
     /// surface may be a stale reference surface. Consumers must not apply those
     /// rows for fitted values, RSS, or likelihood summaries.
     pub row_prediction_is_stale: bool,
-    /// `XᵀWX` precomputed for the sparse path, aligned with the symbolic
-    /// pattern of `SparseXtWxCache::new(x)` on the original sparse design.
-    /// `None` when the design has no sparse form (e.g. dense-only fits).
-    ///
-    /// The sparse REML path rebuilds `H = XᵀWX + Sλ + δI` per outer
-    /// evaluation. For Gaussian-Identity the weights never change, so the
-    /// `XᵀWX` contribution is invariant across the outer loop and can be
-    /// scattered from this cached values vector instead of re-doing the
-    /// O(nnz²/n) SpGEMM each call.
-    pub xtwx_sparse_orig: Option<Arc<SparseXtwxPrecomputed>>,
+    /// The upper triangle of `XᵀWX` for the sparse path, or `None` when the design
+    /// is not stored sparse.
+    pub xtwx_sparse_orig: Option<Arc<SparseColMat<usize, f64>>>,
     /// #1868 / #1033: the once-built ψ-invariant frozen row bundle for the
     /// n-free κ-trial skip path. Present exactly when `row_prediction_is_stale`
     /// is `true` and the producer (`gaussian_fixed_cache_at` via
@@ -187,43 +179,6 @@ pub struct GaussianFixedCache {
     /// derivatives per trial. `None` on the exact (non-stale) path, where the
     /// rows are freshly realised from the design.
     pub frozen_rows: Option<Arc<GaussianFrozenRows>>,
-}
-
-/// Precomputed numerical values of `XᵀWX` aligned with the symbolic pattern
-/// that `SparseXtWxCache::new(x)` produces on its first call. Two such caches
-/// built from the same sparse `x` produce byte-identical symbolic patterns
-/// (faer's `sparse_sparse_matmul_symbolic` is deterministic), so the cached
-/// values can be installed back into a fresh `SparseXtWxCache` for the same
-/// `x` without rerunning the SpGEMM.
-///
-/// We snapshot the symbolic pattern (`col_ptr` / `row_idx`) alongside the
-/// values so the consumer can verify pattern equivalence and fall through to
-/// the per-call recomputation if anything diverges (e.g. an `x` with a
-/// different symbolic shape sneaks in).
-#[derive(Debug, Clone)]
-pub struct SparseXtwxPrecomputed {
-    pub xtwx_symbolic_col_ptr: Vec<usize>,
-    pub xtwx_symbolic_row_idx: Vec<usize>,
-    pub xtwxvalues: Vec<f64>,
-}
-
-impl SparseXtwxPrecomputed {
-    /// Build the precomputed `XᵀWX` value layout for `x` at the given
-    /// `weights`. The output reuses the same construction path the inner
-    /// PIRLS workspace uses, so it lands in exactly the symbolic pattern
-    /// the consumer expects.
-    pub fn build(
-        x: &SparseColMat<usize, f64>,
-        weights: &Array1<f64>,
-    ) -> Result<Self, EstimationError> {
-        let mut cache = SparseXtWxCache::new(x)?;
-        cache.compute_numeric(x, weights)?;
-        Ok(Self {
-            xtwx_symbolic_col_ptr: cache.xtwx_symbolic.col_ptr().to_vec(),
-            xtwx_symbolic_row_idx: cache.xtwx_symbolic.row_idx().to_vec(),
-            xtwxvalues: cache.xtwxvalues,
-        })
-    }
 }
 
 /// Identity-link solver that operates in original or QS-transformed coordinates
@@ -264,25 +219,15 @@ pub(super) fn solve_penalized_least_squares_implicit(
         && let Some(x_sparse) = x_original.as_sparse()
     {
         let PirlsPenalty::Dense { s_transformed, .. } = penalty;
-        let weights_owned = weights.to_owned();
-
-        // Gaussian-Identity fast path: the inner sparse `XᵀWX` is invariant
-        // across the outer REML loop because the IRLS weights are constant
-        // (W = priorweights). The cached values land in the inner workspace
-        // and bypass the per-eval SpGEMM.
-        let precomputed_xtwx =
-            gaussian_fixed_cache.and_then(|c| c.xtwx_sparse_orig.as_ref().map(|arc| arc.as_ref()));
-
-        // 1. Sparse penalized Hessian: H = X'diag(w)X + S_λ, with no
-        //    stabilization ridge (#2901 V22). The Cholesky factor is reused from
-        //    the SPD check so we avoid factorizing the same matrix twice.
-        let (h_sparse, factor) =
-            certify_sparse_penalized_hessian(workspace.assemble_sparse_penalized_hessian(
-                x_sparse,
-                &weights_owned,
-                s_transformed,
-                precomputed_xtwx,
-            )?)?;
+        // 1. H = X'diag(w)X + S_λ, with no stabilization ridge (#2901 V22). The
+        //    product is the cached one for a Gaussian-identity fit, whose weights
+        //    never move, and the factor of the SPD check serves the solve.
+        let (h_sparse, factor) = certify_sparse_penalized_hessian(sparse_penalized_hessian(
+            x_sparse,
+            &weights.to_owned(),
+            &dense_to_sparse_symmetric_upper(s_transformed),
+            gaussian_fixed_cache.and_then(|cache| cache.xtwx_sparse_orig.as_deref()),
+        )?)?;
 
         // 2. Sparse Cholesky solve (factor reused from step 1)
         let betavec = solve_sparse_spd(&factor, &weighted_response())?;

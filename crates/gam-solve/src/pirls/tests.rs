@@ -92,7 +92,7 @@ pub(crate) use super::*;
 mod tests {
     use super::loop_driver::{default_beta_guess_external, exact_lambdas_from_rho};
     use super::reweight::madsen_lm_accept_factor;
-    use super::{DENSE_OUTER_MAX_P, DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig, PirlsLinearSolvePath, PirlsProblem, PirlsWorkspace, SparseXtWxCache, WeightFamily, WeightLink, WorkingDerivativeBuffersMut, bernoulli_geometry_from_jet, calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics, compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale, deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho, observed_weight_dispatch, observed_weight_noncanonical, pirls_data_log_kernel_from_eta, select_active_set_release, should_log_pirls_decision_summary, should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds, stable_finite_signed_sum, unit_measure_deviance_and_log_kernel_from_eta, update_glmvectors, variance_jet_for_weight_family, write_gamma_log_working_state, write_negative_binomial_log_working_state, write_poisson_log_working_state, write_tweedie_log_working_state};
+    use super::{DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig, PirlsLinearSolvePath, PirlsProblem, WeightFamily, WeightLink, WorkingDerivativeBuffersMut, bernoulli_geometry_from_jet, calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics, compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale, deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho, observed_weight_dispatch, observed_weight_noncanonical, pirls_data_log_kernel_from_eta, select_active_set_release, should_log_pirls_decision_summary, should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds, stable_finite_signed_sum, unit_measure_deviance_and_log_kernel_from_eta, update_glmvectors, variance_jet_for_weight_family, write_gamma_log_working_state, write_negative_binomial_log_working_state, write_poisson_log_working_state, write_tweedie_log_working_state};
     use crate::estimate::EstimationError;
     use crate::mixture_link::{InverseLinkJet as MixtureInverseLinkJet, state_fromspec};
     use approx::assert_relative_eq;
@@ -151,33 +151,6 @@ mod tests {
         ))
     }
     use ndarray::{Array1, Array2, ArrayView1, ArrayView2, array};
-
-    #[test]
-    fn sparse_spgemm_xtwx_preserves_signed_observed_weights() {
-        let p = DENSE_OUTER_MAX_P + 1;
-        let triplets = vec![
-            Triplet::new(0, 0, 1.0),
-            Triplet::new(0, 1, 2.0),
-            Triplet::new(1, 0, 3.0),
-            Triplet::new(1, 1, -1.0),
-        ];
-        let x = SparseColMat::try_new_from_triplets(2, p, &triplets).unwrap();
-        let mut cache = SparseXtWxCache::new(&x).unwrap();
-        cache.compute_numeric(&x, &array![2.0, -1.5]).unwrap();
-
-        let value = |row: usize, col: usize| {
-            let range = cache.xtwx_symbolic.col_range(col);
-            range
-                .clone()
-                .find_map(|index| {
-                    (cache.xtwx_symbolic.row_idx()[index] == row).then_some(cache.xtwxvalues[index])
-                })
-                .expect("requested entry must be in X^T X symbolic pattern")
-        };
-        assert_relative_eq!(value(0, 0), -11.5, epsilon = 1e-12);
-        assert_relative_eq!(value(0, 1), 8.5, epsilon = 1e-12);
-        assert_relative_eq!(value(1, 1), 6.5, epsilon = 1e-12);
-    }
 
     #[test]
     pub(crate) fn firth_pirls_diagnostics_preserve_nonstandard_inverse_link() {
@@ -1167,8 +1140,7 @@ mod tests {
             [0.0, 1.0]
         ]));
         let s = array![[1.0, 0.0], [0.0, 1.0]];
-        let mut workspace = PirlsWorkspace::default();
-        let decision = should_use_sparse_native_pirls(&mut workspace, &x, &s, None, None);
+        let decision = should_use_sparse_native_pirls(&x, || s, None, None);
         assert_eq!(decision.path, PirlsLinearSolvePath::DenseTransformed);
         assert_eq!(decision.reason, "design_not_sparse");
         // The dense route never counts the design's nonzeros, and says so.
@@ -1193,8 +1165,7 @@ mod tests {
             .expect("sparse identity should build");
         let x = DesignMatrix::from(x);
         let s = Array2::from_diag(&Array1::ones(300));
-        let mut workspace = PirlsWorkspace::default();
-        let decision = should_use_sparse_native_pirls(&mut workspace, &x, &s, None, None);
+        let decision = should_use_sparse_native_pirls(&x, || s, None, None);
         assert_eq!(decision.path, PirlsLinearSolvePath::SparseNative);
         assert_eq!(decision.reason, "sparse_native_eligible");
         assert_eq!(decision.nnz_x, Some(300));
@@ -1210,8 +1181,7 @@ mod tests {
             .expect("sparse identity should build");
         let x = DesignMatrix::from(x);
         let s = Array2::from_diag(&Array1::ones(64));
-        let mut workspace = PirlsWorkspace::default();
-        let decision = should_use_sparse_native_pirls(&mut workspace, &x, &s, None, None);
+        let decision = should_use_sparse_native_pirls(&x, || s, None, None);
         assert_eq!(decision.path, PirlsLinearSolvePath::SparseNative);
         assert_eq!(decision.reason, "sparse_native_eligible");
         assert_eq!(decision.nnz_x, Some(64));
@@ -1229,9 +1199,8 @@ mod tests {
         let s = Array2::from_diag(&Array1::ones(64));
         let mut lower_bounds = Array1::from_elem(64, f64::NEG_INFINITY);
         lower_bounds[0] = 0.0;
-        let mut workspace = PirlsWorkspace::default();
         let decision =
-            should_use_sparse_native_pirls(&mut workspace, &x, &s, Some(&lower_bounds), None);
+            should_use_sparse_native_pirls(&x, || s, Some(&lower_bounds), None);
         assert_eq!(decision.path, PirlsLinearSolvePath::DenseTransformed);
         assert_eq!(decision.reason, "constraints_present");
     }
@@ -1397,11 +1366,9 @@ mod tests {
         let x_design = DesignMatrix::from(x.clone());
         let lambdas = rho.mapv(f64::exp);
         let weighted_penalty = &canonical[0].local * lambdas[0] + &canonical[1].local * lambdas[1];
-        let mut routing_workspace = PirlsWorkspace::default();
         let decision = should_use_sparse_native_pirls(
-            &mut routing_workspace,
             &x_design,
-            &weighted_penalty,
+            || weighted_penalty,
             None,
             None,
         );
@@ -1432,11 +1399,9 @@ mod tests {
         let x_dense = DesignMatrix::from(x.clone()).to_dense();
         let lambdas = rho.mapv(f64::exp);
         let weighted_penalty = &canonical[0].local * lambdas[0] + &canonical[1].local * lambdas[1];
-        let mut routing_workspace = PirlsWorkspace::default();
         let decision = should_use_sparse_native_pirls(
-            &mut routing_workspace,
             &DesignMatrix::from(x_dense.clone()),
-            &weighted_penalty,
+            || weighted_penalty,
             None,
             None,
         );
@@ -1501,15 +1466,10 @@ mod tests {
             .expect("diagonal sparse matrix should build");
         let weights = array![2.0, 3.0, 5.0];
         let s_lambda = array![[4.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 8.0]];
-        let mut workspace = PirlsWorkspace::default();
-        let assembled = super::sparse_reml_penalized_hessian(
-            &mut workspace,
-            &x,
-            &weights,
-            &s_lambda,
-            None,
-        )
-        .expect("sparse penalized assembly should succeed");
+        let design = gam_linalg::matrix::SparseDesignMatrix::new(x.clone());
+        let penalty = gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper(&s_lambda);
+        let assembled = super::sparse_penalized_hessian(&design, &weights, &penalty, None)
+            .expect("sparse penalized assembly should succeed");
         let dense = DesignMatrix::from(x.clone()).to_dense();
         let mut expected = dense.t().dot(&Array2::from_diag(&weights)).dot(&dense);
         expected += &s_lambda;

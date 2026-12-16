@@ -2,19 +2,17 @@
 
 use crate::faer_ndarray::{FaerCholesky, fast_ab, fast_av};
 use super::design::DesignMatrix;
-use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, filled_sparse_gram};
+use super::gram::filled_sparse_gram;
 use super::operator::{FactorizedSystem, LinearOperator};
-use super::sparse_hessian::SparseHessianAccumulator;
 use super::weights::FiniteSignedWeightsView;
-use faer::sparse::{SparseColMat, Triplet};
+use crate::sparse_exact::{add_symmetric_upper, dense_to_sparse_symmetric_upper};
 use ndarray::{Array1, Array2};
-use std::collections::BTreeMap;
-use std::ops::Range;
 
 /// A unified representation of a symmetric matrix, typically an assembled Hessian.
 #[derive(Clone, Debug)]
 pub enum SymmetricMatrix {
     Dense(Array2<f64>),
+    /// The upper triangle in CSC, rows ascending in every column.
     Sparse(faer::sparse::SparseColMat<usize, f64>),
 }
 
@@ -146,32 +144,6 @@ impl SymmetricMatrix {
         }
     }
 
-    pub fn add(&self, other: &SymmetricMatrix) -> Result<Self, String> {
-        if self.nrows() != other.nrows() || self.ncols() != other.ncols() {
-            return Err(format!(
-                "SymmetricMatrix::add shape mismatch: lhs {}x{}, rhs {}x{}",
-                self.nrows(),
-                self.ncols(),
-                other.nrows(),
-                other.ncols()
-            ));
-        }
-        match (self, other) {
-            (Self::Dense(a), Self::Dense(b)) => Ok(Self::Dense(a + b)),
-            (Self::Dense(a), Self::Sparse(_)) => {
-                let b_dense = other.to_dense();
-                Ok(Self::Dense(a + &b_dense))
-            }
-            (Self::Sparse(_), Self::Dense(b)) => {
-                let a_dense = self.to_dense();
-                Ok(Self::Dense(&a_dense + b))
-            }
-            (Self::Sparse(a), Self::Sparse(b)) => {
-                Ok(Self::Sparse(add_sparse_symmetric_upper(a, b)?))
-            }
-        }
-    }
-
     pub fn add_dense(&self, other: &Array2<f64>) -> Result<Self, String> {
         if self.nrows() != other.nrows() || self.ncols() != other.ncols() {
             return Err(format!(
@@ -189,12 +161,8 @@ impl SymmetricMatrix {
                 Ok(Self::Dense(out))
             }
             Self::Sparse(mat) => {
-                let other_sparse = crate::sparse_exact::dense_to_sparse_symmetric_upper(other, 0.0)
-                    .map_err(|e| format!("SymmetricMatrix::add_dense failed: {e}"))?;
-                Ok(Self::Sparse(add_sparse_symmetric_upper(
-                    mat,
-                    &other_sparse,
-                )?))
+                let other = dense_to_sparse_symmetric_upper(other);
+                Ok(Self::Sparse(add_symmetric_upper(mat, &other)))
             }
         }
     }
@@ -417,113 +385,11 @@ fn xt_diag_x_symmetric(
         .map_err(|reason| format!("xt_diag_x_symmetric: {reason}"))?;
     match design {
         DesignMatrix::Dense(x) => Ok(SymmetricMatrix::Dense(x.diag_xtw_x(diag)?)),
-        DesignMatrix::Sparse(xs) => {
-            if let Some(gram) = filled_sparse_gram(xs, diag) {
-                return Ok(SymmetricMatrix::Dense(gram));
-            }
-            let n = xs.nrows();
-            let csr = xs
-                .to_csr_arc()
-                .ok_or_else(|| "xt_diag_x_symmetric: failed to obtain CSR view".to_string())?;
-            let sym = csr.symbolic();
-            let row_ptr = sym.row_ptr();
-            let col_idx = sym.col_idx();
-            let vals = csr.val();
-            // The pattern is built once per design: it depends on `X` alone, and
-            // building it for every Newton iteration took 58% of a fit.
-            let acc_template = xs
-                .hessian_accumulator_template()
-                .ok_or_else(|| "xt_diag_x_symmetric: failed to obtain CSR view".to_string())?;
-            let accumulate_rows = |local: &mut SparseHessianAccumulator, rows: Range<usize>| {
-                for i in rows {
-                    let wi = diag[i];
-                    if wi == 0.0 {
-                        continue;
-                    }
-                    let r_start = row_ptr[i];
-                    let r_end = row_ptr[i + 1];
-                    for a_ptr in r_start..r_end {
-                        let a = col_idx[a_ptr];
-                        let wxa = wi * vals[a_ptr];
-                        local.add_upper(a, a, wxa * vals[a_ptr]);
-                        for b_ptr in (a_ptr + 1)..r_end {
-                            let b = col_idx[b_ptr];
-                            local.add_upper(a, b, wxa * vals[b_ptr]);
-                        }
-                    }
-                }
-            };
-            // The row chunks are sized from the shape alone and their partials
-            // combine over a fixed pairwise tree, so the Hessian's bits are the
-            // same at every pool width. (Chunks sized from the pool width made
-            // them follow `RAYON_NUM_THREADS`.)
-            let avg_row_nnz = vals.len().checked_div(n).unwrap_or(0);
-            let acc = match crate::parallel::row_reduction_chunk_rows(
-                n,
-                avg_row_nnz.saturating_mul(avg_row_nnz),
-                acc_template.values.len(),
-                SPARSE_ROW_PARALLEL_MIN_FLOPS,
-            ) {
-                None => {
-                    let mut acc = acc_template.empty_clone();
-                    accumulate_rows(&mut acc, 0..n);
-                    acc
-                }
-                Some(chunk_rows) => crate::pairwise_reduce::par_deterministic_block_fold_by_work(
-                    crate::parallel::row_reduction_chunk_count(n, chunk_rows),
-                    chunk_rows,
-                    |chunks| {
-                        let mut local = acc_template.empty_clone();
-                        accumulate_rows(
-                            &mut local,
-                            chunks.start * chunk_rows..(chunks.end * chunk_rows).min(n),
-                        );
-                        local
-                    },
-                    |mut acc, other| {
-                        acc.add_values(&other.values);
-                        acc
-                    },
-                )
-                .unwrap_or_else(|| acc_template.empty_clone()),
-            };
-            Ok(SymmetricMatrix::Sparse(acc.into_sparse_col_mat()))
-        }
+        DesignMatrix::Sparse(xs) => Ok(match filled_sparse_gram(xs, diag) {
+            Some(gram) => SymmetricMatrix::Dense(gram),
+            None => SymmetricMatrix::Sparse(xs.xt_diag_x_upper(diag)?),
+        }),
     }
-}
-
-fn add_sparse_symmetric_upper(
-    lhs: &SparseColMat<usize, f64>,
-    rhs: &SparseColMat<usize, f64>,
-) -> Result<SparseColMat<usize, f64>, String> {
-    if lhs.nrows() != rhs.nrows() || lhs.ncols() != rhs.ncols() {
-        return Err(format!(
-            "add_sparse_symmetric_upper shape mismatch: lhs {}x{}, rhs {}x{}",
-            lhs.nrows(),
-            lhs.ncols(),
-            rhs.nrows(),
-            rhs.ncols()
-        ));
-    }
-    let mut upper = BTreeMap::<(usize, usize), f64>::new();
-    for matrix in [lhs, rhs] {
-        let (symbolic, values) = matrix.parts();
-        let col_ptr = symbolic.col_ptr();
-        let row_idx = symbolic.row_idx();
-        for col in 0..matrix.ncols() {
-            for idx in col_ptr[col]..col_ptr[col + 1] {
-                let row = row_idx[idx];
-                let key = if row <= col { (row, col) } else { (col, row) };
-                *upper.entry(key).or_insert(0.0) += values[idx];
-            }
-        }
-    }
-    let triplets: Vec<_> = upper
-        .into_iter()
-        .filter_map(|((row, col), value)| (value != 0.0).then_some(Triplet::new(row, col, value)))
-        .collect();
-    SparseColMat::try_new_from_triplets(lhs.nrows(), lhs.ncols(), &triplets)
-        .map_err(|_| "add_sparse_symmetric_upper failed to assemble CSC".to_string())
 }
 
 #[cfg(test)]
@@ -668,24 +534,6 @@ mod tests {
             err.contains("nantest"),
             "error should mention context: {err}"
         );
-    }
-
-    // ── add ───────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn add_dense_dense_is_elementwise_sum() {
-        let a = dense2x2();
-        let b = SymmetricMatrix::Dense(array![[3.0_f64, 0.0], [0.0, 1.0]]);
-        let c = a.add(&b).unwrap().to_dense();
-        assert_eq!(c[[0, 0]], 4.0);
-        assert_eq!(c[[1, 1]], 5.0);
-    }
-
-    #[test]
-    fn add_shape_mismatch_is_error() {
-        let a = dense2x2();
-        let b = SymmetricMatrix::Dense(array![[1.0_f64]]);
-        assert!(a.add(&b).is_err());
     }
 
     // ── dot ───────────────────────────────────────────────────────────────────
