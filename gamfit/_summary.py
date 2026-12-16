@@ -53,16 +53,20 @@ class Summary:
     log_likelihood_unavailable : str or None
         Why :attr:`log_likelihood` is ``None``. Present exactly when it is.
     reml_score : float or None
-        Comparable REML / LAML cost at convergence, including the
-        rank-aware Tierney-Kadane null-space normalizer. ``None`` in two cases,
-        each named by :attr:`reml_score_unavailable`, and never replaced by a
-        stand-in value:
+        Comparable REML / LAML cost at convergence: :attr:`raw_reml_score`
+        with a unit-information prior on the penalty null space in place of a
+        flat one, so that a difference between two models does not depend on
+        the units of the data. ``None`` in three cases, each named by
+        :attr:`reml_score_unavailable`, and never replaced by a stand-in value:
 
         - the fit has **no** criterion at all (:attr:`raw_reml_score` is
           ``None`` too), which is not the same as one that was not recorded: an
           exactly-interpolating Gaussian fit has :math:`\\hat\\varphi = 0`, so
           its restricted likelihood is unbounded and every score derived from
           it is undefined;
+        - the fit obeys inequality constraints (a shape, a bound on a
+          coefficient or an increasing link), and its criterion leaves out what
+          they rule out;
         - the fit has a raw criterion but no penalty null-space metadata, so
           the normalizer cannot be formed and no score comparable across fits
           exists.
@@ -73,9 +77,6 @@ class Summary:
         Why :attr:`reml_score` is ``None``. Present exactly when
         :attr:`reml_score` is ``None``, so an absence is never reported without
         its reason.
-    null_space_logdet : float or None
-        Log-determinant of the null-space penalty Gram block; used by the
-        evidence calculation.
     null_dim : float or None
         Dimension of the penalty null space.
     edf_total : float or None
@@ -215,7 +216,8 @@ class Summary:
         advisories (the model differs from the literal request, also raised as
         :class:`gamfit.errors.GamInferenceWarning`) first, then informational notes
         on defaults the engine chose (e.g. the knot count of a default
-        B-spline smooth). Empty when the fit recorded none.
+        B-spline smooth). The last one warns that intervals can be too narrow
+        where a constraint, such as a shape, holds the fit.
     curvature_estimands : list of dict
         One record for each ``curv(...)`` smooth with ``name``, ``term_idx``, the
         estimate ``kappa_hat`` and its ``geometry``, the sign in words. Its
@@ -251,7 +253,6 @@ class Summary:
     reml_score: float | None
     raw_reml_score: float | None
     reml_score_unavailable: str | None
-    null_space_logdet: float | None
     null_dim: float | None
     edf_total: float | None
     aic_conditional: float | None

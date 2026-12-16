@@ -294,7 +294,7 @@ fn survival_marginal_slope_removes_the_conditional_latent_shift() {
         } else {
             "estimated-global-by-residual"
         },
-        "the clean arm's law must follow its recorded null tail {clean_null_p_value:?} \
+        "the clean arm's law must follow its recorded null tail {clean_null_p_value} \
          against the design rate (D̂ = {clean_excess_kl:.4e})"
     );
     assert_eq!(location_scale.law, "conditional-location-scale");

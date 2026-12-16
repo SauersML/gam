@@ -18,14 +18,12 @@ pub struct ReportInput {
     /// The fit's cross-model comparable REML/LAML criterion, the number the
     /// saved-model summary publishes as `reml_score`
     /// (`UnifiedFitResult::comparable_reml_score`), or `None` when the fit has
-    /// no criterion at all (an exactly-interpolating Gaussian fit), or has no
-    /// null-space metadata for the normalizer (#2627). The report prints the
+    /// none (`UnifiedFitResult::no_comparable_criterion`). The report prints the
     /// absence rather than a stand-in number (#2595).
     pub reml_score: Option<f64>,
     /// The fit's raw REML/LAML criterion, `None` exactly when the fit has no
-    /// criterion at all. It tells the two absences of `reml_score` apart: an
-    /// exact fit has neither, while a fit without null-space metadata still has
-    /// its raw criterion (#2627).
+    /// criterion at all: an exact fit has neither, while a fit whose criterion
+    /// compares with no other model's still has the raw one (#2627).
     pub raw_reml_score: Option<f64>,
     pub iterations: usize,
     /// Status label of the certified solve (the inner status label, or the
@@ -1390,10 +1388,6 @@ fn trim_float(mut value: String) -> String {
 /// interpolating Gaussian fit, whose profiled restricted likelihood is unbounded.
 const NO_CRITERION_WORDS: &str = "none (exact fit: criterion unbounded)";
 
-/// The words for a fit that has its raw criterion but no comparable one, because
-/// it produces no penalty null-space metadata for the normalizer (#2627).
-const NO_COMPARABLE_CRITERION_WORDS: &str = "none comparable (no null-space metadata)";
-
 /// Render a possibly-absent criterion for human output.
 ///
 /// This module owns every word a reporting surface says about an absent
@@ -1406,14 +1400,13 @@ pub fn criterion_display(value: Option<f64>) -> String {
 
 /// Render the comparable REML/LAML criterion beside the raw one it is built from.
 ///
-/// A comparable criterion is shown as a number. Its absence has two causes that
-/// must read differently: a fit without null-space metadata still has its raw
-/// criterion, so it says "none comparable" and shows the raw value, while an
-/// exact fit has no criterion at all. `fmt` is the surface's number format.
+/// A comparable criterion is shown as a number. A fit whose criterion compares
+/// with no other model's says so and shows the raw value, while an exact fit has
+/// no criterion at all (#2627). `fmt` is the surface's number format.
 pub fn criterion_row(comparable: Option<f64>, raw: Option<f64>, fmt: impl Fn(f64) -> String) -> String {
     match (comparable, raw) {
         (Some(comparable), _) => fmt(comparable),
-        (None, Some(raw)) => format!("{NO_COMPARABLE_CRITERION_WORDS}; raw criterion {}", fmt(raw)),
+        (None, Some(raw)) => format!("none comparable; raw criterion {}", fmt(raw)),
         (None, None) => NO_CRITERION_WORDS.to_string(),
     }
 }
@@ -1430,7 +1423,7 @@ mod tests {
         assert_eq!(criterion_row(Some(53.703889), Some(51.97367), sci), "5.370389e1");
         assert_eq!(
             criterion_row(None, Some(-17.3), sci),
-            "none comparable (no null-space metadata); raw criterion -1.730000e1"
+            "none comparable; raw criterion -1.730000e1"
         );
         assert_eq!(criterion_row(None, None, sci), criterion_display(None));
         assert_eq!(criterion_display(None), "none (exact fit: criterion unbounded)");

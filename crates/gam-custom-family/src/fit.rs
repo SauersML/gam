@@ -314,7 +314,10 @@ pub(crate) fn assemble_custom_family_fit_result(
             let smoothing_corrected =
                 smoothing_corrected.map(|corrected| crate::covariance::SmoothingCorrected {
                     correction: canonical.gauge.lift_covariance(&corrected.correction),
-                    first_order: canonical.gauge.lift_covariance(&corrected.first_order),
+                    first_order: corrected
+                        .first_order
+                        .as_ref()
+                        .map(|first_order| canonical.gauge.lift_covariance(first_order)),
                     covariance: canonical.gauge.lift_covariance(&corrected.covariance),
                     ..corrected
                 });

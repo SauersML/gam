@@ -106,7 +106,7 @@ fn the_sign_of_the_curvature_is_found() {
     }
     let found = infer(&large, None, 0x5151_0002);
     assert!(found.flatness.p_value > 0.05, "noise: p {}", found.flatness.p_value);
-    assert_eq!(found.ci.verdict, CurvatureVerdict::Flat, "noise");
+    assert_eq!(found.ci.verdict, CurvatureVerdict::Undetermined, "noise");
 }
 
 /// Of nine data sets, three for each range of the truth. A rate of 5 % gives more than

@@ -2421,9 +2421,6 @@ fn mcwiggle_posterior_mean(
     acc / draws.max(1) as f64
 }
 
-
-
-
 #[test]
 fn cli_error_carries_the_typed_advice_of_a_duchon_smoothness_refusal() {
     // The Duchon admissibility message mentions "dimension=N" literally; the

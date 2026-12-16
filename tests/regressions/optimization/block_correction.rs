@@ -4,8 +4,9 @@
 //! It has to be the right number, its gradient has to be the gradient of that number,
 //! and whether a fit has it must not depend on the way the search came.
 
-use crate::common::dataset;
 use crate::common::outer_criterion::{Optimum, Problem};
+use crate::common::{dataset, numbers, table};
+use gam::data::EncodedDataset;
 use gam::smooth::BlockwisePenalty;
 use gam::test_support::coefficient_difference_penalty;
 use gam::types::{ResponseFamily, StandardLink};
@@ -131,28 +132,50 @@ fn a_double_eigenvalue_is_refused_784() {
     assert!(apart.is_finite());
 }
 
-/// Whether to correct was once decided where the search first met a skewed
-/// posterior, so two starts could optimize two criteria. It is decided at the
-/// optimum. The first model is skewed at the start -6 and not at its optimum, the
-/// second one at both.
+/// `n` counts whose rate waves over `x` and, half as much, over `z`.
+fn waving_counts(seed: u64, n: usize, mean: f64, amplitude: f64) -> EncodedDataset {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let unit = Uniform::new(0.0, 1.0).expect("uniform");
+    let [mut x, mut z, mut y] = [const { Vec::new() }; 3];
+    for i in 0..n {
+        x.push(unit.sample(&mut rng));
+        z.push(unit.sample(&mut rng));
+        let wave = (2.0 * PI * x[i]).sin() + 0.5 * (PI * z[i]).cos();
+        let rate = (mean.ln() + amplitude * wave).exp();
+        y.push(Poisson::new(rate).expect("a rate").sample(&mut rng));
+    }
+    dataset(&[("x", &x), ("z", &z), ("y", &y)])
+}
+
+/// Four groups of five yes or no answers. Two groups say yes only, so the likelihood of
+/// their variance is far from its Laplace approximation.
+fn four_groups() -> EncodedDataset {
+    let x = [
+        0.451, 0.072, 0.882, 0.978, 0.040, 0.633, 0.375, 0.810, 0.005, 0.974, 0.188, 0.662, 0.934,
+        0.349, 0.476, 0.954, 0.406, 0.666, 0.365, 0.413,
+    ];
+    let y = [
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+        1.0, 1.0,
+    ];
+    let group = (0..20).map(|i| format!("g{}", i / 5)).collect();
+    table(&[("x", numbers(&x)), ("g", group), ("y", numbers(&y))])
+}
+
+/// Whether to correct was once decided where the search first met a skewed posterior, so
+/// two starts could optimize two criteria. It is decided at the optimum without it. All
+/// three models are skewed at the start -6. At the optimum the first one is not; in the
+/// second one the correction moves the curve too little to search again; in the third one
+/// it moves `ρ` by 2.6. The published criterion has the correction in every case.
 #[test]
 fn its_admission_does_not_depend_on_the_start_1082() {
-    for (seed, n, mean, amplitude, formula, corrected) in [
-        (7, 160, 0.7_f64, 1.0, "y ~ s(x, k=8) + s(z, k=8)", false),
-        (1, 120, 0.6, 1.2, "y ~ s(x, k=10)", true),
+    for (data, family, formula, corrected) in [
+        (waving_counts(7, 160, 0.7, 1.0), "poisson", "y ~ s(x, k=8) + s(z, k=8)", false),
+        (waving_counts(1, 120, 0.6, 1.2), "poisson", "y ~ s(x, k=10)", false),
+        (four_groups(), "binomial", "y ~ x + group(g)", true),
     ] {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let unit = Uniform::new(0.0, 1.0).expect("uniform");
-        let [mut x, mut z, mut y] = [const { Vec::new() }; 3];
-        for i in 0..n {
-            x.push(unit.sample(&mut rng));
-            z.push(unit.sample(&mut rng));
-            let wave = (2.0 * PI * x[i]).sin() + 0.5 * (PI * z[i]).cos();
-            let rate = (mean.ln() + amplitude * wave).exp();
-            y.push(Poisson::new(rate).expect("a rate").sample(&mut rng));
-        }
-        let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
-        let problem = Problem::from_formula(formula, &data, "poisson").firth(false);
+        let resolution = 0.5 / data.values.nrows() as f64;
+        let problem = Problem::from_formula(formula, &data, family).firth(false);
         let (_, correction) = problem.audited_cost(&problem.everywhere(-6.0));
         assert!(correction.is_some(), "`{formula}` is not skewed at the start -6");
         let [low, high] = [-6.0, 3.0].map(|start| problem.fit_from(start));
@@ -161,15 +184,21 @@ fn its_admission_does_not_depend_on_the_start_1082() {
         };
         assert_eq!(rule(&high).is_some(), corrected, "`{formula}` from 3: {:?}", rule(&high));
         assert_eq!(rule(&low), rule(&high), "`{formula}`: the starts decide differently");
-        // A certified optimum is within 1/(2n) of the minimum, and each value is known
-        // to 1/(2n) as well.
+        // A certified optimum is within the resolution of the minimum, and each value is
+        // known to the resolution as well.
         let gap = (low.criterion - high.criterion).abs();
         eprintln!("`{formula}`: {gap:.2e} apart, {:?} {:?}", low.log_lambdas, high.log_lambdas);
         assert!(
-            gap <= 1.5 / n as f64,
+            gap <= 3.0 * resolution,
             "`{formula}`: the starts end at {:?} and {:?}, {gap:e} apart",
             low.log_lambdas,
             high.log_lambdas
+        );
+        let there = problem.cost(&high.log_lambdas).expect("the criterion at the optimum");
+        assert!(
+            (there - high.criterion).abs() <= resolution,
+            "`{formula}`: published {}, but the criterion there is {there}",
+            high.criterion
         );
     }
 }

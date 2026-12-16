@@ -24,6 +24,8 @@ mod bms_route_arming_3164;
 #[cfg(test)]
 mod bspline_nonzero_anchor_affine_2297;
 #[cfg(test)]
+mod comparable_criterion_units;
+#[cfg(test)]
 mod constrained_terms_are_enforced_or_refused;
 #[cfg(test)]
 mod default_basis_by_route_3149;

@@ -2695,11 +2695,29 @@ pub(crate) fn orthogonality_transform_for_design(
     if constraint_matrix.ncols() == 0 {
         return Ok(Array2::eye(k));
     }
-    // The number of directions that go is the rank of `BᵀC` against a floor that is absolute for
-    // a small cross product. With constraint columns of unit length that rank is a statement
-    // about cosines. A raw column of ones has length √n, which lifts the rounding of a design
-    // already orthogonal to it up to the floor, and a rotation of the covariates then deleted a
-    // direction or did not (#1818).
+    let (constraint_cross, gram) =
+        design_cross_and_gram(design, unit_columns(constraint_matrix).view())?;
+    orthogonality_transform_from_cross_and_gram(&constraint_cross, &gram)
+}
+
+/// Orthonormal basis of the coefficients whose realized functions are orthogonal to
+/// `constraint_matrix`, whether the rows tell all of them apart or not.
+pub(crate) fn constraint_nullspace_for_design(
+    design: &DesignMatrix,
+    constraint_matrix: ArrayView2<'_, f64>,
+) -> Result<Array2<f64>, BasisError> {
+    let (cross, _) = design_cross_and_gram(design, unit_columns(constraint_matrix).view())?;
+    constraint_nullspace(&cross.view(), "constraint_nullspace_for_design")
+}
+
+/// The constraint columns at unit length.
+///
+/// The number of directions that go is the rank of `BᵀC` against a floor that is absolute for
+/// a small cross product. With constraint columns of unit length that rank is a statement
+/// about cosines. A raw column of ones has length √n, which lifts the rounding of a design
+/// already orthogonal to it up to the floor, and a rotation of the covariates then deleted a
+/// direction or did not (#1818).
+fn unit_columns(constraint_matrix: ArrayView2<'_, f64>) -> Array2<f64> {
     let mut constraint = constraint_matrix.to_owned();
     for mut column in constraint.columns_mut() {
         let norm = column.dot(&column).sqrt();
@@ -2707,8 +2725,7 @@ pub(crate) fn orthogonality_transform_for_design(
             column /= norm;
         }
     }
-    let (constraint_cross, gram) = design_cross_and_gram(design, constraint.view())?;
-    orthogonality_transform_from_cross_and_gram(&constraint_cross, &gram)
+    constraint
 }
 
 #[cfg(test)]

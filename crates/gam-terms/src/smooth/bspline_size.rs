@@ -13,9 +13,8 @@
 
 use super::SmoothBasisSpec;
 use crate::basis::{
-    BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotSpec, BandedRows,
-    BasisError, BsplineRows, OneDimensionalBoundary, automatic_knot_vector,
-    refined_internal_knots,
+    BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotSpec, BasisError,
+    BsplineRows, OneDimensionalBoundary, automatic_knot_vector, refined_internal_knots,
 };
 use gam_math::special::gauss_legendre;
 use gam_problem::log_gradient_resolution;

@@ -48,10 +48,8 @@ pub mod psi_terms;
 pub mod roundoff;
 pub mod row_measure;
 pub mod saved_model;
-// JSON-representation contracts for numeric payloads: `serde_extended_real`
-// gives `+∞` an encoding (JSON has none), and `serde_finite` refuses every
-// OTHER non-finite float structurally, naming its path (#2601).
-pub mod serde_extended_real;
+// JSON has no non-finite float: `serde_finite` refuses each one structurally,
+// naming its path (#2601).
 pub mod serde_finite;
 pub mod laplace_sampler_contract;
 #[cfg(test)]
@@ -81,7 +79,6 @@ pub use block_spec::{
     ParameterBlockState,
 };
 pub use constraint_set::{
-    ConstraintRowId,
     ConstraintSet,
     ContractFeasibleStep,
     ContractFeasibleStepError,
@@ -112,8 +109,6 @@ pub use dispersion_cov::{
 pub use estimation_error::{
     DominanceRefusalKind,
     EstimationError,
-    NegbinRootDisplacementGap,
-    NegbinThetaRootDisplacement,
     StationarityRung,
     StationarityStandard,
 };

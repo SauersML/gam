@@ -1650,10 +1650,11 @@ fn parse_term(raw: &str) -> Result<FormulaPart, String> {
             let min = option_f64(&options, "min")?;
             let max = option_f64(&options, "max")?;
             if let (Some(min), Some(max)) = (min, max)
-                && min > max
+                && min >= max
             {
                 return Err(format!(
-                    "linear() requires min <= max, got min={min}, max={max}: {raw}"
+                    "linear() requires min < max, got min={min}, max={max} \
+                     (put a coefficient of known value into the offset): {raw}"
                 ));
             }
             let mut columns = product_columns(one_argument()?, raw)?;

@@ -85,7 +85,9 @@ model.smoothing_parameters()
 ```
 
 `reml_score` is `None` when the model reproduces the response exactly, because no
-finite score exists then.
+finite score exists then. It is also `None` for a fit with a `shape=`, a range on a
+slope or an increasing link: the score leaves out what the constraint rules out, so
+it can't be compared with another model's. `compare_models` works for those fits.
 
 `summary().convergence` describes the optimizer. It says nothing about whether
 the family or the formula is right.

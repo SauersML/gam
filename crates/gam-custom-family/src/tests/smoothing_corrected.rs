@@ -112,15 +112,8 @@ fn without_an_average_the_correction_is_first_order_in_every_coordinate_2677() {
             .expect("well formed")
             .expect("a positive outer Hessian");
         let expected = slopes.dot(&variance).dot(&slopes.t());
-        close(&corrected.first_order, &expected, 1e-13);
+        close(corrected.first_order.as_ref().expect("beside an average"), &expected, 1e-13);
         close(&corrected.correction, &expected, 1e-13);
-        assert!(matches!(
-            corrected.method_first_order,
-            SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                active_rank: 2,
-                rho_dimension: 2
-            }
-        ));
     }
 
     let hessian = array![[4.0, 0.0], [0.0, 8.0]];
@@ -173,7 +166,7 @@ fn a_strength_at_its_limit_leaves_what_the_data_still_allow() {
     };
     let precision = array![[gram + rho.exp()]];
     let corrected = fixture.averaged(&precision, &array![[1.0]]);
-    assert_eq!(corrected.first_order, array![[0.0]]);
+    assert_eq!(corrected.first_order, Some(array![[0.0]]));
     assert_eq!(
         corrected.method,
         SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1 }
@@ -208,12 +201,14 @@ fn penalties_tied_to_one_strength_are_averaged_as_one() {
     };
     let two = tied.averaged(&precision, &array![[2.0]]);
     close(&two.correction, &one.correction, 1e-13);
-    close(&two.first_order, &one.first_order, 1e-13);
+    let first_order = |corrected: SmoothingCorrected| corrected.first_order.expect("averaged");
+    let whole = one.correction.clone();
+    close(&first_order(two), &first_order(one), 1e-13);
 
     tied.outer_of = vec![Some(0), Some(1)];
     tied.rho = array![rho, rho];
     let apart = tied.averaged(&precision, &array![[2.0, 0.0], [0.0, 2.0]]);
-    assert!((apart.correction[[0, 1]] - one.correction[[0, 1]]).abs() > 1e-6);
+    assert!((apart.correction[[0, 1]] - whole[[0, 1]]).abs() > 1e-6);
 }
 
 /// A penalty of fixed strength on the same coefficient bounds the average from one side and is
@@ -353,7 +348,7 @@ fn a_constrained_fit_is_corrected_before_it_is_truncated() {
     let (reported, slack) = constrained(40.0);
     is(&reported, 0.5);
     is(&slack.correction, 0.125);
-    is(&slack.first_order, 0.125);
+    assert!(slack.first_order.is_none(), "the correction is the first-order one itself");
     is(&slack.covariance, 0.625);
 
     // At the wall the law is a half-normal, of variance `(1 − 2/π)·(Σ + C)`.

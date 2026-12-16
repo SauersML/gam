@@ -1,5 +1,59 @@
 ## Unreleased
 
+- **The standard fit was reviewed for wrong answers.** These results change:
+  - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
+    constraints bind. Its smoothing parameters, its dispersion and its `raw_reml_score` are those
+    of the fit without the constraints. `reml_score`, which compares models, is now `None` for
+    every fit under inequality constraints, and the summary says why. A Gamma, Beta or
+    Tweedie fit counted what a bound took out of it as noise. Smoothing-corrected predictions
+    beside a parametric covariate used the solver's internal columns, and an improper posterior
+    could be certified as proper when the curvature was above about 1e6. A Gaussian response of
+    size 1e-7 lost its shape, and one of size 1e9 was refused: the fit now runs in the response's
+    own units.
+    The posterior takes up the constraints that its own draws can reach. It chose them by their
+    distance from the unconstrained estimate, which kept rows no draw comes near and could keep
+    one of these in place of a binding one, with a posterior mean far outside the constraints.
+    Constraints that meet in a corner all count. A surface that rises in both directions has more
+    of them than coefficients, and those left over were ignored, so a fit against the trend of
+    the data could report a mean outside them.
+    A coefficient with a bound of its own never rounds past it, which refused predictions.
+    Equal bounds, as in `linear(x, min=1, max=1)`, are refused in the formula: a coefficient of
+    known value belongs in the offset.
+    A penalized coefficient of a covariate in large units, such as a base-pair position, counted
+    as lying on its bound at any distance below 1e-8, which could be several standard errors.
+    Its degree of freedom was then missing.
+  - *Corrected standard errors* no longer fade with the number of smooths. With 10 independent
+    smooths each was 25% too small, with 20 smooths 38%.
+  - *The residual standard deviation* of a Gaussian fit without standard errors is that of the
+    same fit with them. It divided by the number of rows instead of the residual degrees of
+    freedom.
+  - *Posterior means* of wide linear predictors come from one error-controlled rule. A Cauchit
+    slope was off by 8% to 68%. A link mixture with a logit part keeps its upper tail, and the
+    beta-logistic mean is right when the link is close to probit.
+  - *`reml_score`* is in the units of the response for every Gaussian fit, and the score that
+    compares models charges the unpenalized directions once, so a difference between two models
+    no longer changes with the units of the response or of a covariate. A fit with latent
+    coordinates follows the same rule.
+  - *The corrected AIC* is there for a fit that pins a coefficient, such as a survival
+    location-scale fit with a fixed log-scale constant. It was reported as unavailable.
+  - *Stacking weights* no longer end in `NumericalFailure` next to their optimum.
+
+- **A learned link may predict some rows with near certainty.** With a sinh-arcsinh,
+  beta-logistic or blended link, a row whose predicted variance was below about 1e-81 made the
+  search for the link's shape and the smoothing parameters end with "Outer Hessian contains
+  non-finite entries". Such a row adds nothing to the fit and is now counted that way.
+
+- **A negative-binomial fit estimates `theta` with the smoothing parameters, as one optimum of
+  the LAML criterion** (#1448, #3349, #4560). `theta` was the maximum-likelihood value at the
+  fitted mean, found in turns with the smoothing parameters, and the certificate for the pair
+  could not be formed where the counts hardly inform a smoothing direction or a shape
+  constraint binds. Of 30 `te(x, z, k=7)` fits on 300 simulated rows, 19 were refused after 200
+  rounds. `ln theta` is now a coordinate of the outer search with exact first and second
+  derivatives, under the same certificate as the smoothing parameters. **Behavior change:**
+  `theta` is the LAML estimate, which charges for the degrees of freedom the mean uses, as
+  mgcv's `nb()` does under REML. The likelihood-ratio test of a smooth scores the model without
+  it at the same `theta`. The error `NegativeBinomialAlternationDidNotConverge` is gone.
+
 - **Two fits of the same problem agree closely.** The search for the smoothing parameters stops
   once the criterion can fall by no more than `1/(2n)`, and two searches could stop at different
   points inside that. A row of weight 3 and three copies of it, or two starting points, gave
@@ -1015,7 +1069,7 @@
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected.
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
-  71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
+  76% to 87% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
 - **Binary marginal-slope fits with `linkwiggle()` are many times faster when the score's
   distribution is taken from the data** (gam#3290, gam#4564). Every row built derivatives of the
@@ -1853,11 +1907,7 @@
   band no producer carries yet; a declaration above the block's own dimension is refused with both
   numbers named. `SmoothTerm::declared_unpenalized_dim` reads the same intersection through each
   penalty's declared frame where one exists, as a sum of orthogonal projectors whose spectrum is
-  `0` on the intersection and at least `1` off it rather than one carrying the builder's `√ε`, and
-  `gam_solve::estimate::term_edf_below_declared_null` is the acceptance those two feed: a term's
-  EDF is `p_local − tr(H⁻¹ S_term(λ))` and `rank(S_term(λ)) = p_local − m`, so under the `H ⪰ λ_k
-  S̃_k` certificate each block already publishes, `edf_term ≥ m` with no tolerance on either side.
-  It is the per-term form of the `[mp, p]` floor the bundle already applies to `edf_total`.
+  `0` on the intersection and at least `1` off it rather than one carrying the builder's `√ε`.
 
 - **A penalty's structural rank was read off its SQUARED Gram, which resolves half the digits its
   energy factor does, so a rank frozen at one κ could not be realized at another and every trial
@@ -2332,23 +2382,6 @@
   gone. The ring rung is unchanged: it keeps its EM, its fixed-point certificate and its
   Schwarz price, and the shared `bic_half` column now carries a Laplace `−ln Z` for the
   free rung beside a Schwarz value for the ring one, which its doc states.
-
-- **The negative-binomial joint certificate names the component of its theta bound it
-  could not derive, instead of pricing it at zero** (#4560). The `(theta, rho, beta)`
-  certificate judges the theta-score Newton residual against the score's own rounding band
-  plus the displacement the rho and beta certificates still leave the theta root in. Every
-  piece of that displacement that could not be formed silently became `0.0`: a missing
-  eta-gradient, a mode that does not move by the assumed law, an unrecorded inner KKT
-  tolerance, an unavailable rho curvature, an indefinite judged curvature, and a non-finite
-  sum all collapsed to the same value, and so did a log-theta curvature that is not finite
-  and positive. A zero there is not conservative. It shrinks the resolution the certificate
-  demands, so a round refuses a point it has no evidence against, and the refusal
-  `NegativeBinomialAlternationDidNotConverge` could not tell a stalled alternation from an
-  allowance that was never formed. The displacement is now derived or named:
-  `negbin_theta_joint_bound` returns the missing `NegbinRootDisplacementGap`, a round whose
-  resolution has an underived component neither certifies nor competes for the best
-  checkpoint, and the refusal reports the rounding band and the displacement separately, the
-  latter as a value or as the component that is absent.
 
 - **Every check that compared the tree against a list of tolerated offenders is deleted, and
   the bar is zero** (gam#2469, gam#2899, gam#2902).

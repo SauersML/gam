@@ -2889,7 +2889,7 @@ fn test_geometric_constraint_transform_orthogonality() {
     let degree = 3;
 
     let z = compute_geometric_constraint_transform(&knots, degree, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute transform", e));
+        .expect("should compute transform");
 
     let g = compute_greville_abscissae(&knots, degree)
         .expect("should compute Greville");
@@ -2944,12 +2944,7 @@ fn test_orthogonality_transform_handles_heavily_collinear_design() {
     let c = Array2::<f64>::ones((n, 1));
     let gram = basis.t().dot(&basis);
     let z = orthogonality_transform_from_cross_and_gram(&basis.t().dot(&c), &gram)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "constraint nullspace must exist when k > q, regardless of design conditioning", e
-            )
-        });
+        .expect("constraint nullspace must exist when k > q, regardless of design conditioning");
 
     let cross = basis.dot(&z).t().dot(&c);
     let max_violation = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
@@ -2979,7 +2974,7 @@ fn test_geometric_constraint_transform_dimensions() {
         }
 
         let z = compute_geometric_constraint_transform(&knots, degree, None)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute transform", e));
+            .expect("should compute transform");
 
         let n_basis = n_knots - degree - 1;
         let n_constrained = n_basis - 2;
@@ -3139,7 +3134,12 @@ fn assert_scale_free_joint_null_is_only_constant(
     spec: &DuchonBasisSpec,
 ) {
     use gam_linalg::faer_ndarray::FaerEigh;
-    let out = build_duchon_basis(data, spec).expect("Duchon basis should build for joint-null test");
+    let out = build_duchon_basis(data, spec).unwrap_or_else(|e| {
+        panic!(
+            "{} failed: {:?}",
+            "Duchon basis should build for joint-null test", e
+        )
+    });
     let design = out.design.to_dense();
     let (n, p) = design.dim();
     let BasisMetadata::Duchon {
@@ -3197,7 +3197,12 @@ fn assert_scale_free_joint_null_is_only_constant(
         "constant must lie in joint null space (d={}): ||S v_const|| = {s_v_norm}, ||S|| = {joint_scale}",
         data.ncols()
     );
-    let (evals, _) = joint.eigh(faer::Side::Lower).expect("symmetric joint penalty has real eigenvalues");
+    let (evals, _) = joint.eigh(faer::Side::Lower).unwrap_or_else(|e| {
+        panic!(
+            "{} failed: {:?}",
+            "symmetric joint penalty has real eigenvalues", e
+        )
+    });
     let max_eval = evals.iter().cloned().fold(0.0_f64, f64::max);
     let zero_threshold = null_tol * max_eval.max(1.0);
     let zero_count = evals.iter().filter(|&&e| e <= zero_threshold).count();

@@ -3370,7 +3370,11 @@ fn fit_bounded_term_collection_with_design(
             .transpose()
     };
     let smoothing_correction = to_user(fit.smoothing_correction())?;
-    let smoothing_correction_first_order = to_user(fit.smoothing_correction_first_order())?;
+    let smoothing_correction_first_order = to_user(
+        fit.inference
+            .as_ref()
+            .and_then(|inference| inference.smoothing_correction_first_order.as_ref()),
+    )?;
     let covariance_corrected = match (smoothing_correction.as_ref(), beta_covariance.as_ref()) {
         (Some(correction), Some(v_cond)) => Some(v_cond + correction),
         (None, Some(v_cond)) if fit_penalties.is_empty() => Some(v_cond.clone()),
@@ -3416,8 +3420,6 @@ fn fit_bounded_term_collection_with_design(
                 smoothing_correction,
                 smoothing_correction_method: fit.smoothing_correction_method(),
                 smoothing_correction_first_order,
-                smoothing_correction_method_first_order: fit
-                    .smoothing_correction_method_first_order(),
                 smoothing_correction_absence,
                 // Boundary adapter: `penalized_hessian` storage is now
                 // `UnscaledPrecision`.
@@ -3442,7 +3444,7 @@ fn fit_bounded_term_collection_with_design(
                     edf: edf_total,
                     lambdas: lambdas.clone(),
                 }],
-                training_sample_size: y.len(),
+                training_sample_size: gam_solve::model_types::weighted_row_count(weights),
                 training_response_fingerprint: Some(
                     gam_solve::model_types::training_response_fingerprint(&[y, weights]),
                 ),
@@ -3499,7 +3501,13 @@ fn enforce_term_constraint_feasibility(
     // 1e-6 is 2.6e-8 in geometric units. Auditing a completed fit against a
     // different number than the one it was accepted at is the inconsistency that
     // made well-conditioned clamped fits get rejected after they completed cleanly.
-    let tol = gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+    let tol = fit
+        .geometry
+        .as_ref()
+        .and_then(|geometry| geometry.constrained_posterior.as_ref())
+        .map_or(gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, |posterior| {
+            posterior.feasibility_tolerance()
+        });
     let smooth_start = design
         .design
         .ncols()
@@ -3830,7 +3838,6 @@ fn evaluate_joint_reml_outer_eval_at_theta(
         &design.design,
         &design.penalties,
         &design.nullspace_dims,
-        design.linear_constraints.clone(),
         theta,
         rho_dim,
         hyper_dirs,
@@ -3884,7 +3891,6 @@ fn evaluate_joint_reml_efs_at_theta(
         &design.design,
         &design.penalties,
         &design.nullspace_dims,
-        design.linear_constraints.clone(),
         theta,
         rho_dim,
         hyper_dirs,

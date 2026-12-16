@@ -248,17 +248,19 @@ impl StackingProblem {
         Ok((gradient, certificate, centered_objective))
     }
 
-    fn centered_objective(&self, weights: ArrayView1<'_, f64>) -> Option<f64> {
-        let n = self.scaled_density.nrows();
-        let mut objective = 0.0_f64;
-        for row in 0..n {
-            let mixture = self.scaled_density.row(row).dot(&weights);
-            if !(mixture.is_finite() && mixture > 0.0) {
-                return None;
-            }
-            objective += mixture.ln() / n as f64;
-        }
-        objective.is_finite().then_some(objective)
+    /// Whether `candidate` is a step forward from weights with this `objective`
+    /// and KKT `residual`: the objective rises, or its change is rounding and the
+    /// residual halves. Next to the optimum the objective is flat to second
+    /// order, so rounding hides its rise before the residual is within tolerance.
+    fn improves(&self, candidate: ArrayView1<'_, f64>, objective: f64, residual: f64) -> bool {
+        let Ok((_, certificate, value)) = self.evaluate(candidate) else {
+            return false;
+        };
+        // No mixture exceeds one, so `−objective` is the mean `|log mixture|`.
+        let (n, k) = self.scaled_density.dim();
+        let band = gam_linalg::roundoff::accumulation_growth(n + k) * (1.0 - objective);
+        value > objective
+            || (value >= objective - band && certificate.residual() <= 0.5 * residual)
     }
 }
 
@@ -382,9 +384,12 @@ fn solve_stacking_weights_impl(
             .max_by(|left, right| left.1.total_cmp(right.1))
             .map(|(index, _)| index)
             .expect("stacking has at least one candidate");
-        let candidate = stacking_newton_step(&problem, weights.view(), gradient.view(), objective)
+        let improves = |candidate: ArrayView1<'_, f64>| {
+            problem.improves(candidate, objective, certificate.residual())
+        };
+        let candidate = stacking_newton_step(&problem, weights.view(), gradient.view(), &improves)
             .or_else(|| {
-                stacking_vertex_step(&problem, weights.view(), max_gradient_col, objective)
+                stacking_vertex_step(&problem, weights.view(), max_gradient_col, &improves)
             })
             .ok_or_else(|| StackingError::NumericalFailure {
                 message: "positive KKT gap remained but neither the analytic Newton direction nor the exact vertex line solve produced a representable ascent step".to_string(),
@@ -408,7 +413,7 @@ fn stacking_newton_step(
     problem: &StackingProblem,
     weights: ArrayView1<'_, f64>,
     gradient: ArrayView1<'_, f64>,
-    objective: f64,
+    improves: &dyn Fn(ArrayView1<'_, f64>) -> bool,
 ) -> Option<Array1<f64>> {
     let active: Vec<usize> = weights
         .iter()
@@ -500,10 +505,7 @@ fn stacking_newton_step(
         let mass = candidate.sum();
         if mass.is_finite() && mass > 0.0 {
             candidate.mapv_inplace(|value| value / mass);
-            if problem
-                .centered_objective(candidate.view())
-                .is_some_and(|value| value > objective)
-            {
+            if improves(candidate.view()) {
                 return Some(candidate);
             }
         }
@@ -520,7 +522,7 @@ fn stacking_vertex_step(
     problem: &StackingProblem,
     weights: ArrayView1<'_, f64>,
     vertex: usize,
-    objective: f64,
+    improves: &dyn Fn(ArrayView1<'_, f64>) -> bool,
 ) -> Option<Array1<f64>> {
     let derivative = |step: f64| -> f64 {
         let mut value = 0.0_f64;
@@ -557,10 +559,7 @@ fn stacking_vertex_step(
     loop {
         let mut candidate = weights.mapv(|weight| (1.0 - step) * weight);
         candidate[vertex] += step;
-        if problem
-            .centered_objective(candidate.view())
-            .is_some_and(|value| value > objective)
-        {
+        if improves(candidate.view()) {
             return Some(candidate);
         }
         let next_step = 0.5 * step;
@@ -1128,6 +1127,24 @@ mod tests {
         let out = solve_stacking_weights(log_density.view(), StackingConfig::default()).unwrap();
         assert!(out.weights[0] >= 1.0 - StackingConfig::default().kkt_tol);
         assert!(out.iterations < 8, "iterations = {}", out.iterations);
+    }
+
+    /// About one random table in 100 to 600 reaches the rounding of its
+    /// objective before its KKT residual is within the default tolerance.
+    #[test]
+    fn stacking_certifies_where_rounding_hides_the_rise_of_the_objective() {
+        for seed in 0..600_u64 {
+            let mut state = seed;
+            let table = Array2::from_shape_fn(
+                (10 + (seed % 30) as usize, 3 + (seed % 2) as usize),
+                |_| {
+                    let bits = gam_linalg::utils::splitmix64(&mut state);
+                    -3.0 * (bits >> 11) as f64 * f64::EPSILON / 2.0
+                },
+            );
+            solve_stacking_weights(table.view(), StackingConfig::default())
+                .unwrap_or_else(|error| panic!("table {seed}: {error}"));
+        }
     }
 
     #[test]

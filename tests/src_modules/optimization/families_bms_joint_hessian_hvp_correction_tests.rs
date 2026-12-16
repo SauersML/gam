@@ -133,7 +133,6 @@ fn rigid_psi_all_beta_axes_match_the_directional_operator_when_wide_979() {
         Vec::new(),
     ];
     let cache = family.build_exact_eval_cache(&states).unwrap();
-    let start = std::time::Instant::now();
     let batch = family
         .rigid_psi_hessian_all_beta_axes(&states, &blocks, 0, &cache)
         .unwrap()

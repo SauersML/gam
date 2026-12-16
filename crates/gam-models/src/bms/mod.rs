@@ -291,9 +291,8 @@ impl Default for LatentMeasureSpec {
 /// standardised moment against the span's non-constant directions, each at
 /// level `AUTO_Z_CONDITIONAL_RAO_ALPHA`.
 ///
-/// A `None` p-value means the test could not be formed — no span was supplied
-/// (a CTN influence absorber owns the conditional leakage), or the span has no
-/// usable direction — which is not evidence of structure.
+/// A `None` p-value means the test could not be formed — no span was supplied,
+/// or the span has no usable direction — which is not evidence of structure.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConditionalLawEvidence {
     pub mean_p_value: Option<f64>,
@@ -1178,8 +1177,8 @@ impl std::fmt::Display for LatentLawRefusal {
             Self::LocationScaleSpanUnavailable { context } => write!(
                 f,
                 "{context}: latent_measure=\"conditional-location-scale\" fits m(a) and v(a) on \
-                 the marginal-index span, and no span is available here (a CTN influence absorber \
-                 owns the conditional leakage). Use the default latent measure"
+                 the marginal-index span, and no span is available here. Use the default latent \
+                 measure"
             ),
             Self::MovingLawFoldUnfittable {
                 context,

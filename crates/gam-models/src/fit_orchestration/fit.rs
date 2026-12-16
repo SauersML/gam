@@ -2616,12 +2616,6 @@ fn survival_unified_fit_result(
     // coefficients (gam#2921).
     evaluate_at: &dyn Fn(&Array1<f64>) -> Result<gam_solve::pirls::WorkingState, String>,
 ) -> Result<UnifiedFitResult, String> {
-    if state.eta.len() != training_sample_size {
-        return Err(format!(
-            "survival transformation state has {} rows but the training data has {training_sample_size}",
-            state.eta.len()
-        ));
-    }
     let log_lambdas = Array1::from_vec(
         lambdas
             .iter()
@@ -2790,14 +2784,17 @@ fn survival_unified_fit_result(
                 let gradient = outer_gradient.as_ref().unwrap_or(&no_gradient);
                 let failed =
                     |reason: String| format!("survival transformation smoothing correction: {reason}");
-                match gam_custom_family::identified_theta_covariance(
+                match gam_solve::estimate::invert_identified_rho_hessian(
                     outer_hessian,
+                    0,
                     gradient,
+                    None,
                     &excluded,
+                    &[],
                 ) {
-                    Ok((rho_covariance, active_rank)) => {
-                        let response = ambient_conditional.dot(&u_mat);
-                        let mut first_order = response.dot(&rho_covariance).dot(&response.t());
+                    Ok(inverted) => {
+                        let factor = ambient_conditional.dot(&u_mat).dot(&inverted.root);
+                        let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
                         let averaged = gam_solve::strength_average::QuadraticFit {
                             gram: &weighted_gram,
@@ -2807,11 +2804,18 @@ fn survival_unified_fit_result(
                             strengths: &lambdas,
                             noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                         }
-                        .smoothing_correction(&ambient_conditional, &rho_covariance)
+                        .smoothing_correction(&ambient_conditional, &inverted.inverse())
                         .map_err(failed)?;
-                        (Some((averaged, first_order, active_rank)), None)
+                        (Some((averaged, first_order)), None)
                     }
-                    Err(absence) => (None, Some(absence)),
+                    Err(refusal) => (
+                        None,
+                        Some(
+                            gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
+                                refusal,
+                            },
+                        ),
+                    ),
                 }
             }
             (None, _) => {
@@ -2836,7 +2840,7 @@ fn survival_unified_fit_result(
         Some(covariance_conditional.clone())
     } else {
         match (smoothing_corrected.as_ref(), constrained_posterior.as_ref()) {
-            (Some((correction, ..)), Some(geometry)) => {
+            (Some((correction, _)), Some(geometry)) => {
                 let truncated = geometry
                     .slope_at_mode(penalized_hessian.as_array(), 1.0)
                     .and_then(|slope| {
@@ -2855,7 +2859,7 @@ fn survival_unified_fit_result(
                     }
                 }
             }
-            (terms, _) => terms.map(|(correction, ..)| &ambient_conditional + correction),
+            (terms, _) => terms.map(|(correction, _)| &ambient_conditional + correction),
         }
     };
     covariance_corrected
@@ -2865,29 +2869,20 @@ fn survival_unified_fit_result(
         .map_err(|reason| {
             format!("survival transformation corrected standard errors are invalid: {reason}")
         })?;
+    let (smoothing_correction, smoothing_correction_first_order) = smoothing_corrected.unzip();
 
     let inference = gam_solve::estimate::FitInference {
         edf_by_block: edf_by_block.clone(),
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
-        smoothing_correction: smoothing_corrected.as_ref().map(|(averaged, ..)| averaged.clone()),
-        smoothing_correction_method: smoothing_corrected.as_ref().map(|_| {
+        smoothing_correction_method: smoothing_correction.as_ref().map(|_| {
             gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
                 rho_dimension: lambdas.len(),
             }
         }),
-        smoothing_correction_first_order: smoothing_corrected
-            .as_ref()
-            .map(|(_, first_order, _)| first_order.clone()),
-        smoothing_correction_method_first_order: smoothing_corrected.as_ref().map(
-            |&(.., active_rank)| {
-                gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank,
-                    rho_dimension: lambdas.len(),
-                }
-            },
-        ),
+        smoothing_correction,
+        smoothing_correction_first_order,
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         dispersion: gam_solve::estimate::Dispersion::UNIT,
@@ -3882,7 +3877,7 @@ pub(crate) fn fit_survival_transformation_model(
         &summary,
         &state,
         &likelihood,
-        spec.age_exit.len(),
+        gam_solve::model_types::weighted_row_count(spec.weights.view()),
         survival_identity,
         &penalty_blocks,
         survival_outer_iterations,

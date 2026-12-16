@@ -1031,7 +1031,22 @@ fn new_collection_frame(
     // the factor and the slopes of its levels do for a `by=` level, other smooths for the
     // directions deleted in their favour.
     let block_is_owned = by_level || (delete && !owner_terms.is_empty());
-    let frame = if delete {
+    let frame = if basis.has_center_values() {
+        let start = if delete {
+            crate::basis::constraint_nullspace_for_design(&local.design, block.view())
+        } else {
+            Ok(Array2::eye(local.design.ncols()))
+        };
+        start.and_then(|start| {
+            center_value_span_frame(
+                &local.design,
+                &projector,
+                start,
+                &local.active_penalties,
+                &termspec.name,
+            )
+        })
+    } else if delete {
         orthogonality_transform_for_design(&local.design, block.view())
     } else {
         positive_spectral_frame_from_gram(&projector.complement_gram(&local.design)?)
@@ -1110,11 +1125,45 @@ fn penalty_balanced_collection_chart(
     active_penalties: &[ActivePenalty],
     termname: &str,
 ) -> Result<Array2<f64>, BasisError> {
-    use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
+    use gam_linalg::faer_ndarray::{FaerEigh, fast_ab};
     let p = design_local.ncols();
     if frame.ncols() == 0 || active_penalties.is_empty() {
         return Ok(frame);
     }
+    let (metric, design_scale) =
+        balanced_collection_metric(design_local, projector, &frame, active_penalties, termname)?;
+    // Each entry of `P_C X F` accumulates over `p` columns and `n` rows of `X`.
+    let rounding = gam_linalg::roundoff::accumulation_growth(2 * (p + design_local.nrows()));
+    if block_is_owned && design_scale.sqrt() <= rounding * design_frobenius_norm(design_local)? {
+        return Ok(Array2::zeros((p, 0)));
+    }
+    let (eigenvalues, eigenvectors) =
+        FaerEigh::eigh(&metric, faer::Side::Lower).map_err(BasisError::LinalgError)?;
+    // The frame keeps a direction only where `FᵀGF` or a penalty in `M` is above the rank
+    // tolerance, so a non-positive eigenvalue here means the inputs are not what they claim.
+    if let Some(bad) = eigenvalues.iter().find(|value| !(value.is_finite() && **value > 0.0)) {
+        crate::bail_invalid_basis!(
+            "collection chart for term '{termname}': the balanced metric on the kept span has eigenvalue {bad:e}"
+        );
+    }
+    let mut balance = eigenvectors;
+    for (mut column, &value) in balance.columns_mut().into_iter().zip(eigenvalues.iter()) {
+        column /= value.sqrt();
+    }
+    Ok(fast_ab(&frame, &balance))
+}
+
+/// `M` of [`penalty_balanced_collection_chart`], the design's energy on `frame` beside the
+/// constraint block plus each penalty at the same size, and `‖G‖₂`.
+fn balanced_collection_metric<'a>(
+    design_local: &DesignMatrix,
+    projector: &FixedRowSpaceProjector,
+    frame: &Array2<f64>,
+    penalties: impl IntoIterator<Item = &'a ActivePenalty>,
+    termname: &str,
+) -> Result<(Array2<f64>, f64), BasisError> {
+    use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
+    let p = design_local.ncols();
     let top_eigenvalue = |matrix: &Array2<f64>| -> Result<f64, BasisError> {
         if matrix.iter().any(|value| !value.is_finite()) {
             crate::bail_invalid_basis!(
@@ -1126,7 +1175,7 @@ fn penalty_balanced_collection_chart(
     };
     let symmetrized = |matrix: Array2<f64>| (&matrix + &matrix.t()) * 0.5;
     let mut penalty_sum = Array2::<f64>::zeros((frame.ncols(), frame.ncols()));
-    for penalty in active_penalties {
+    for penalty in penalties {
         if penalty.matrix.dim() != (p, p) {
             gam_problem::bail_dim_basis!(
                 "collection chart for term '{termname}': a penalty is {}x{} but the design has {p} columns",
@@ -1134,7 +1183,7 @@ fn penalty_balanced_collection_chart(
                 penalty.matrix.ncols()
             );
         }
-        let restricted = symmetrized(fast_atb(&frame, &fast_ab(&penalty.matrix, &frame)));
+        let restricted = symmetrized(fast_atb(frame, &fast_ab(&penalty.matrix, frame)));
         let norm = top_eigenvalue(&restricted)?;
         // A penalty that vanishes on the kept span restricts to the rounding of the congruence
         // `FᵀSF` alone: with `F` orthonormal each entry is two length-`p` accumulations over
@@ -1148,29 +1197,31 @@ fn penalty_balanced_collection_chart(
             penalty_sum.scaled_add(1.0 / norm, &restricted);
         }
     }
-    let realized = apply_smooth_transform_to_design(design_local.clone(), &frame, termname)?;
+    let realized = apply_smooth_transform_to_design(design_local.clone(), frame, termname)?;
     let gram = projector.complement_gram(&realized)?;
     let design_scale = top_eigenvalue(&gram)?;
-    // Each entry of `P_C X F` accumulates over `p` columns and `n` rows of `X`.
-    let rounding = gam_linalg::roundoff::accumulation_growth(2 * (p + realized.nrows()));
-    if block_is_owned && design_scale.sqrt() <= rounding * design_frobenius_norm(design_local)? {
-        return Ok(Array2::zeros((p, 0)));
-    }
-    let metric = &gram + &(penalty_sum * design_scale);
-    let (eigenvalues, eigenvectors) =
-        FaerEigh::eigh(&metric, faer::Side::Lower).map_err(BasisError::LinalgError)?;
-    // `M ⪰ FᵀGF`, which the arm kept strictly above its rank tolerance, so a
-    // non-positive eigenvalue here means the inputs are not what they claim.
-    if let Some(bad) = eigenvalues.iter().find(|value| !(value.is_finite() && **value > 0.0)) {
-        crate::bail_invalid_basis!(
-            "collection chart for term '{termname}': the balanced metric on the kept span has eigenvalue {bad:e}"
-        );
-    }
-    let mut balance = eigenvectors;
-    for (mut column, &value) in balance.columns_mut().into_iter().zip(eigenvalues.iter()) {
-        column /= value.sqrt();
-    }
-    Ok(fast_ab(&frame, &balance))
+    Ok((gram + &(penalty_sum * design_scale), design_scale))
+}
+
+/// The orthonormal coefficient frame of a smooth whose coefficients are its values at the
+/// centers ([`SmoothBasisSpec::has_center_values`]): all of `start` but the directions that
+/// neither the rows nor the curvature determine.
+///
+/// To leave a direction out because the rows do not see it would set the smooth to zero at those
+/// centers instead of continuing it as smoothly as it can. It would also fix the span at what the
+/// first range resolves, and take a share of the free affine functions along.
+fn center_value_span_frame(
+    design_local: &DesignMatrix,
+    projector: &FixedRowSpaceProjector,
+    start: Array2<f64>,
+    active_penalties: &[ActivePenalty],
+    termname: &str,
+) -> Result<Array2<f64>, BasisError> {
+    let curvature = active_penalties.iter().filter(|penalty| penalty.info.source.is_curvature());
+    let (metric, _) =
+        balanced_collection_metric(design_local, projector, &start, curvature, termname)?;
+    let kept = positive_spectral_frame_from_gram(&metric)?;
+    Ok(gam_linalg::faer_ndarray::fast_ab(&start, &kept))
 }
 
 /// A smooth's own build in the place its collection has for it: the block `X·T − C·R`, and its

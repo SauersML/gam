@@ -327,6 +327,16 @@ impl SmoothBasisSpec {
             | Self::TensorBSpline { feature_cols, .. } => feature_cols.clone(),
         }
     }
+
+    /// Whether the coefficients are the smooth's values at its centers. The curvature then
+    /// charges every direction but the affine functions, also where no row tells the value.
+    pub(crate) fn has_center_values(&self) -> bool {
+        match self {
+            Self::MeasureJet { .. } => true,
+            Self::ByVariable { inner, .. } => inner.has_center_values(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1182,7 +1192,7 @@ impl TermCollectionSpec {
     pub fn validate_frozen(&self, label: &str) -> Result<(), String> {
         for linear in &self.linear_terms {
             if let (Some(min), Some(max)) = (linear.coefficient_min, linear.coefficient_max)
-                && (!min.is_finite() || !max.is_finite() || min > max)
+                && (!min.is_finite() || !max.is_finite() || min >= max)
             {
                 return Err(SmoothError::invalid_config(format!(
                     "{label} linear term '{}' has invalid coefficient constraint [{min}, {max}]",
