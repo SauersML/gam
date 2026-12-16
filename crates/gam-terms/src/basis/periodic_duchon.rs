@@ -2109,8 +2109,7 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
     let shrink = if poly_cols > 1 {
         // Evaluate the active coefficient chart on its frozen center support.
         // This compact Gram is the function metric for the represented Duchon
-        // space; it is independent of training-row multiplicities and remains
-        // available on every n-free κ re-key.
+        // space; it is independent of training-row multiplicities.
         let center_kernel_design = fast_ab(&center_kernel, z).mapv(|value| value * kernel_amp);
         let mut center_design = Array2::<f64>::zeros((centers.nrows(), n_pre));
         center_design
