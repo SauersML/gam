@@ -5,10 +5,12 @@ use ndarray::Array1;
 /// The number of leading columns of `design` that are constant over the rows of
 /// positive weight, the intercept among them.
 ///
-/// A column is constant when its centred sum of squares `Σ w x² − (Σ w x)²/Σ w`
-/// is within the round-off of forming it. Both terms are sums of non-negative
-/// numbers, so that round-off is Wilkinson's band on their sum: five operations
-/// for each contributing row and three for the correction.
+/// A column is constant when its centred sum of squares `Σ w d² − (Σ w d)²/Σ w`,
+/// `d = x − x₀` with `x₀` the column's first contributing entry, is within its
+/// round-off. Forming it costs Wilkinson's band on the two terms: six operations
+/// for each contributing row and three for the correction. The entries carry one
+/// rounding each, which leaves at most `ε² Σ w x²`. Measured from `x₀` neither grows
+/// with the distance of the column from zero.
 pub fn infer_non_intercept_start_design(
     design: &DesignMatrix,
     weights: &Array1<f64>,
@@ -33,6 +35,8 @@ pub fn infer_non_intercept_start_design(
     if !(total_weight.is_finite() && total_weight > 0.0) {
         return Err("scale design requires a positive finite total weight".to_string());
     }
+    let mut origin: Option<Array1<f64>> = None;
+    let mut raw_sum_sq = Array1::<f64>::zeros(p);
     let mut weighted_sum = Array1::<f64>::zeros(p);
     let mut weighted_sum_sq = Array1::<f64>::zeros(p);
     let mut contributing_rows = 0usize;
@@ -48,22 +52,26 @@ pub fn infer_non_intercept_start_design(
                 continue;
             }
             contributing_rows += 1;
+            let origin = origin.get_or_insert_with(|| row.to_owned());
             for (j, &x) in row.iter().enumerate() {
-                weighted_sum[j] += w * x;
-                weighted_sum_sq[j] += w * x * x;
+                let d = x - origin[j];
+                raw_sum_sq[j] += w * x * x;
+                weighted_sum[j] += w * d;
+                weighted_sum_sq[j] += w * d * d;
             }
         }
     }
     Ok(weighted_sum
         .iter()
         .zip(&weighted_sum_sq)
-        .take_while(|&(&sum, &raw_ss)| {
+        .zip(&raw_sum_sq)
+        .take_while(|&((&sum, &shifted_ss), &raw_ss)| {
             let mean_ss = sum * sum / total_weight;
-            raw_ss - mean_ss
+            shifted_ss - mean_ss
                 <= gam_linalg::roundoff::accumulation_band(
-                    5 * contributing_rows + 3,
-                    raw_ss + mean_ss,
-                )
+                    6 * contributing_rows + 3,
+                    shifted_ss + mean_ss,
+                ) + f64::EPSILON * f64::EPSILON * raw_ss
         })
         .count())
 }
@@ -74,16 +82,24 @@ mod tests {
     use gam_linalg::matrix::DenseDesignMatrix;
     use ndarray::Array2;
 
-    /// A constant column of any size counts, a column varying by one part in ten
-    /// million does not, and a row of zero weight does not make a column vary.
+    /// A constant column of any size counts, also with rounding noise in it. A small
+    /// column that varies does not, nor does a time in seconds that varies by a part
+    /// in 10⁸. A row of zero weight does not make a column vary.
     #[test]
     fn leading_constant_columns_are_counted_at_every_scale() {
+        for (offset, step) in [(0.0, 1.0e-7), (1.7e9, 1.0e-2)] {
+            leading_constant_columns_before(offset, step);
+        }
+    }
+
+    fn leading_constant_columns_before(offset: f64, step: f64) {
         let n = 1000;
         let mut design = Array2::<f64>::ones((n, 4));
         design.column_mut(1).fill(1.0e6);
         design[[0, 1]] = -3.0;
+        design[[7, 1]] = 1.0e6_f64.next_up();
         for (i, x) in design.column_mut(2).iter_mut().enumerate() {
-            *x = 1.0e-7 * i as f64;
+            *x = offset + step * i as f64;
         }
         let mut weights = Array1::<f64>::ones(n);
         weights[0] = 0.0;
