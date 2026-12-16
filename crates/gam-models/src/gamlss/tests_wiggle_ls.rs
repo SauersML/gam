@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::custom_family::evaluate_custom_family_joint_hyper;
 use gam_terms::basis::initializewiggle_knots_from_seed;
 
 /// The binomial location-scale family's block working sets carry each row's score and
