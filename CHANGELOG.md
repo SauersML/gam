@@ -38,11 +38,13 @@
   past the data, and a response with a span below 1e-8 got knots on [-3, 3]. All three are now
   relative to the span of the response. With a standard deviation of 1e9 the floor had dominated
   the fit.
-- **Transformation-normal observation intervals exist at every level.** They were read from a
+- **Transformation-normal observation intervals no longer end at a level.** They were read from a
   closed form of the predictive distribution that treats the slope of the transformation as
   Gaussian. Where that slope is uncertain it reaches no level past a limit, or does not increase,
   and the prediction was refused. The limits now use the expansion the posterior mean uses, which
-  agrees with the closed form to the order of the Laplace approximation.
+  agrees with the closed form to the order of the Laplace approximation. Where the slope is
+  uncertain, intervals that existed before are slightly narrower. A row is still refused when its
+  quantiles do not increase, which takes a covariate far outside the data.
 
 - **Saved models have to be fitted again** (format 42). The format states each fact once, and a
   document with a field the reader does not know is refused.
