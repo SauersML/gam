@@ -243,6 +243,7 @@ fn install_certified_refresh(
 /// end every healthy and every recognisable unhealthy alternation far inside
 /// it, and reaching it means neither fired while the certificate never passed.
 struct ScaleAlternationProgress {
+    relative_change: Option<f64>,
     previous_relative_change: Option<f64>,
     previous_direction: Option<f64>,
     passes: usize,
@@ -252,6 +253,7 @@ struct ScaleAlternationProgress {
 impl ScaleAlternationProgress {
     fn new(options: &WorkingModelPirlsOptions) -> Self {
         Self {
+            relative_change: None,
             previous_relative_change: None,
             previous_direction: None,
             passes: 0,
@@ -268,6 +270,7 @@ impl ScaleAlternationProgress {
         resolution: f64,
     ) -> bool {
         self.passes += 1;
+        self.previous_relative_change = self.relative_change.replace(relative_change);
         let contracting = match self.previous_relative_change {
             Some(previous) => relative_change < previous,
             None => true,
@@ -276,7 +279,6 @@ impl ScaleAlternationProgress {
             Some(previous) => previous == direction,
             None => true,
         };
-        self.previous_relative_change = Some(relative_change);
         self.previous_direction = Some(direction);
         relative_change > resolution && (contracting || monotone) && self.passes < self.net
     }
@@ -310,6 +312,29 @@ impl ScaleAlternationProgress {
              previous {previous}, estimator resolution {resolution:e})",
             passes = self.passes
         ))
+    }
+}
+
+#[cfg(test)]
+mod scale_alternation_progress_tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_names_the_change_before_the_last_one() {
+        let options = WorkingModelPirlsOptions {
+            max_iterations: 5,
+            convergence_tolerance: 1e-10,
+            max_step_halving: 5,
+            firth_bias_reduction: false,
+            coefficient_lower_bounds: None,
+            linear_constraints: None,
+            initial_lm_lambda: None,
+        };
+        let mut progress = ScaleAlternationProgress::new(&options);
+        assert!(progress.justifies_another_pass(0.25, 1.0, 1e-12));
+        assert!(!progress.justifies_another_pass(0.5, -1.0, 1e-12));
+        let refusal = progress.refuse("the shape", 0.5, 1e-12, 1e-3, 1e-10).to_string();
+        assert!(refusal.contains("(relative change 5e-1, previous 2.5e-1,"), "{refusal}");
     }
 }
 
