@@ -181,7 +181,7 @@ fn the_band_of_an_unseen_group_contains_its_slope() {
             for row in 0..15 {
                 let x = f64::from(row) / 14.0;
                 let y = 2.0 * x + level + slope * (x - 0.5) + draw(0.3);
-                records.push(vec![y.to_string(), x.to_string(), group.to_string()].into());
+                records.push(vec![y.to_string(), x.to_string(), format!("g{group}")].into());
             }
         }
         let model = saved("gaussian", "y ~ x + s(x, g, bs=\"re\")", &["y", "x", "g"], records);

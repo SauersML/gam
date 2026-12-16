@@ -101,4 +101,6 @@ variance = np.einsum("ij,jk,ik->i", design.matrix, design.covariance_conditional
 ```
 
 `covariance_smoothing_corrected` also includes smoothing uncertainty, and is
-`None` when the fit has none.
+`None` when the fit has none. `predict` averages around `design.posterior_center`,
+which under a curved link lies beside `design.coefficients`. It is `None` when the
+data say too little to find it.
