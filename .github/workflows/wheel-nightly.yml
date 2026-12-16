@@ -29,8 +29,11 @@ on:
     # Results commits (bench/gha_results/**) are data, not code: they are
     # pushed by the publish-gha-results action and must not re-trigger the
     # compile gate, which is already starved for runners (#2582).
+    # Tests, benchmarks and docs are not in the wheel either.
     paths-ignore:
-      - 'bench/gha_results/**'
+      - 'bench/**'
+      - 'docs/**'
+      - 'tests/**'
   # A periodic build that pushes CANNOT cancel.
   #
   # The push lane below deliberately cancels superseded builds, on the premise

@@ -36,9 +36,9 @@ on:
   # Periodic dashboard rather than per-commit: building+running the heavy
   # grouped quality target is too expensive to do on every quality-test push, and
   # the concurrent src/ churn would otherwise re-trigger it constantly. The
-  # schedule gives a warm-cache run every few hours; dispatch is on-demand.
+  # schedule gives one run a day; dispatch is on-demand.
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 18 * * *"
   workflow_dispatch: {}
   push:
     branches: [main]
