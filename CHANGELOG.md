@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Default smooths are refitted with a larger basis only when the fit in hand gives a reason.** A
+  model whose first basis was already large enough used to be fitted up to four more times, each time
+  with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
+  the next size would have the better criterion, and a `te(x, z)` splits a margin only when the
+  residuals follow the columns this would add. Whether a larger basis is kept is decided by the
+  refit's criterion, as before.
+
 - **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
   They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
   test. Where the curvature at the fit does not allow a test, the row says so and has no p-value: 17
