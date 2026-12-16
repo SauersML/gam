@@ -67,10 +67,15 @@ jobs:
           read -ra options <<< "$OPTIONS"
           python bench/speed/run.py --rows "$ROWS" --repeats "$REPEATS" --out results/speed.jsonl "${options[@]}"
 
+      - name: Measure the hard models
+        if: ${{ !cancelled() && !inputs.options }}
+        run: python bench/speed/run.py --hard --rows 1000 --repeats 1 --tools gam,mgcv_gam --limit 120 --out results/hard.jsonl
+
       - name: Report
         if: always()
         run: |
           python bench/speed/run.py --report results/speed.jsonl > results/report.md
+          [ ! -f results/hard.jsonl ] || python bench/speed/run.py --report results/hard.jsonl | sed 's/^## /## Hard models: /' >> results/report.md
           cat results/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4

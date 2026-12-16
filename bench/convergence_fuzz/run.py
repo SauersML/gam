@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import platform
 import sys
 import tempfile
@@ -182,7 +181,7 @@ def run_plan(
         "host": platform.node(),
         "platform": platform.platform(),
         "python": platform.python_version(),
-        "nproc": os.cpu_count(),
+        "nproc": isolated.cores(),
         "git_sha": isolated.git_sha(),
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -224,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--jobs",
         type=int,
-        default=os.cpu_count() or 1,
+        default=isolated.cores(),
         help="reps run side by side, each single-threaded (default: nproc)",
     )
     ap.add_argument(

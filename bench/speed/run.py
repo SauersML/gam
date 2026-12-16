@@ -3,6 +3,7 @@
     python bench/speed/run.py                               1,000 to 100,000 rows
     python bench/speed/run.py --rows 1000000 --repeats 1    a million rows
     python bench/speed/run.py --only logistic --tools gam,mgcv_bam
+    python bench/speed/run.py --hard --rows 1000            the hard models
     python bench/speed/run.py --report FILE...              print the report of earlier runs
 
 Each measurement is a fresh process that loads the data, fits once and predicts once. The
@@ -23,7 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from models import MODELS, columns
+from models import EVERYDAY, HARD, MODELS
 
 HERE = Path(__file__).resolve().parent
 TOOLS = {
@@ -46,7 +47,7 @@ def measure(tool: str, name: str, folder: Path, threads: int, limit: float) -> d
     model = MODELS[name]
     if tool.startswith("mgcv"):
         cmd = ["Rscript", str(HERE / "fit_mgcv.R"), tool, model.family, model.mgcv]
-        cmd += [",".join(columns(model)), str(threads), str(folder)]
+        cmd += [",".join(model.columns), str(threads), str(folder)]
     else:
         cmd = [sys.executable, str(HERE / "fit_python.py"), tool, name, str(folder)]
     env = os.environ | {f"{pool}_NUM_THREADS": str(threads) for pool in THREADS}
@@ -74,7 +75,7 @@ def measure(tool: str, name: str, folder: Path, threads: int, limit: float) -> d
         tail = (folder / "log").read_text(errors="replace").strip().splitlines()[-3:]
         return result | {"failed": f"exit {process.returncode}: " + " / ".join(tail)[-400:]}
     scored = subprocess.run(
-        [sys.executable, str(HERE / "models.py"), "score", str(folder)], capture_output=True, text=True, check=True
+        [sys.executable, str(HERE / "simulate.py"), "score", str(folder)], capture_output=True, text=True, check=True
     )
     return result | json.loads((folder / "out.json").read_text()) | {"error": json.loads(scored.stdout)}
 
@@ -89,7 +90,7 @@ def machine() -> str:
 
 def run(args: argparse.Namespace) -> list[dict]:
     tools = [tool for tool in args.tools if available(tool) or print(f"{tool}: not installed, left out")]
-    names = [name for name in MODELS if any(part.lower() in name.lower() for part in args.only)]
+    names = [name for name in (HARD if args.hard else EVERYDAY) if any(part.lower() in name.lower() for part in args.only)]
     records, too_slow = [], set()
     host = {"machine": machine(), "threads": args.threads, "date": time.strftime("%Y-%m-%d")}
     with tempfile.TemporaryDirectory() as folder, open(args.out, "a") as out:
@@ -99,7 +100,7 @@ def run(args: argparse.Namespace) -> list[dict]:
                     todo = [t for t in tools if (t, name) not in too_slow and (MODELS[name].pygam or "pygam" not in t)]
                     if not todo:
                         continue
-                    make = [sys.executable, str(HERE / "models.py"), "make", name, str(rows), str(seed), folder]
+                    make = [sys.executable, str(HERE / "simulate.py"), "make", name, str(rows), str(seed), folder]
                     subprocess.run(make, check=True)
                     for tool in todo:
                         got = measure(tool, name, Path(folder), args.threads, args.limit)
@@ -190,9 +191,11 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--rows", type=comma(int), default=[1_000, 10_000, 100_000])
     p.add_argument("--only", type=comma(str), default=[""], help="models whose name contains one of these")
+    p.add_argument("--hard", action="store_true", help="the hard models instead of the everyday ones")
     p.add_argument("--tools", type=comma(str), default=list(TOOLS), help=", ".join(TOOLS))
     p.add_argument("--repeats", type=int, default=3, help="data sets per case; the report shows medians")
-    p.add_argument("--threads", type=int, default=os.cpu_count())
+    mine = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    p.add_argument("--threads", type=int, default=mine, help="default: the cores this process may use")
     p.add_argument("--limit", type=float, default=300, help="seconds before a process is stopped")
     p.add_argument("--out", type=Path, default=Path("speed.jsonl"), help="measurements are appended here")
     p.add_argument("--report", type=Path, nargs="+", metavar="FILE")

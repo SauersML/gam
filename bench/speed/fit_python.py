@@ -7,11 +7,11 @@ from time import perf_counter
 
 import numpy as np
 import pandas as pd
-from models import MODELS, columns
+from models import MODELS
 
 tool, folder = sys.argv[1], Path(sys.argv[3])
 model = MODELS[sys.argv[2]]
-names = columns(model)
+names = model.columns
 train = np.fromfile(folder / "train.bin").reshape(len(names) + 1, -1)
 test = np.fromfile(folder / "test.bin").reshape(len(names), -1)
 
