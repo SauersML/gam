@@ -706,9 +706,7 @@ fn certified(fitted: &Fitted) -> gam::families::bms::ClosedFormAnchorResidual {
     };
     assert_eq!(
         certificate.closed_form_chosen,
-        certificate
-            .null_p_value
-            .is_some_and(|p| p >= gam::families::bms::CLOSED_FORM_CERTIFICATE_ALPHA),
+        certificate.null_p_value >= gam::families::bms::CLOSED_FORM_CERTIFICATE_ALPHA,
         "the recorded decision must be the recorded null tail against the design rate: \
          {certificate:?}"
     );

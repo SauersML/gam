@@ -3,7 +3,7 @@
 //!
 //! `LatentMeasureKind::LocalEmpirical::train_row_mixtures` is `#[serde(skip)]`,
 //! and that is not an omission: what a model file carries is the centres, the
-//! context grids, the bandwidth and the mixture rule, and a row's weights are a
+//! context grids, the bandwidth and the pooled floor, and a row's weights are a
 //! function of those and of the row's own covariates. Every replay of the
 //! fitted rows — ALO for the Bernoulli family, and since this issue for the
 //! survival marginal-slope family — therefore rebuilds them instead of reading
@@ -17,14 +17,16 @@
 //! wrong conditioning would replay a different law under the fitted name.
 #![cfg(test)]
 
-use super::estimated_latent_law::local_empirical_mixture_for_point;
-use super::{EmpiricalZGrid, LatentMeasureKind, LocalLawMixture};
+use super::estimated_latent_law::{LocalLawResolution, local_empirical_mixture_for_point};
+use super::{EmpiricalZGrid, LatentMeasureKind};
 use ndarray::Array2;
 use std::sync::Arc;
 
 const TOP_K: usize = 2;
-const BANDWIDTH: f64 = 0.75;
-const MIXTURE: LocalLawMixture = LocalLawMixture::VanishingAtTruncation { floor: 0.05 };
+const RESOLUTION: LocalLawResolution = LocalLawResolution {
+    bandwidth: 0.75,
+    floor: 0.05,
+};
 
 /// A three-node law centred on `shift`. Distinct per context, so a row that
 /// mixes two contexts differently from another has a different grid.
@@ -64,18 +66,18 @@ fn fitted_local_law() -> LatentMeasureKind {
         .rows()
         .into_iter()
         .map(|row| {
-            local_empirical_mixture_for_point(&row.to_vec(), &centers, TOP_K, BANDWIDTH, MIXTURE)
+            local_empirical_mixture_for_point(&row.to_vec(), &centers, TOP_K, RESOLUTION)
                 .expect("a fixture row mixes its nearest centres and the pooled law")
         })
         .collect::<Vec<_>>();
     let kind = LatentMeasureKind::LocalEmpirical {
         feature_cols: vec![2, 5],
-        input_scales: Some(vec![1.0, 1.0]),
+        input_scales: vec![1.0, 1.0],
         centers,
         grids,
         top_k: TOP_K,
-        bandwidth: BANDWIDTH,
-        mixture: MIXTURE,
+        bandwidth: RESOLUTION.bandwidth,
+        floor: RESOLUTION.floor,
         train_row_mixtures: Arc::new(train_row_mixtures),
     };
     kind.validate("gam#2929 fixture")

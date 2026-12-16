@@ -870,11 +870,6 @@ impl DeviationRuntime {
         self.installed_flex_block.as_ref()
     }
 
-    /// The anchor rows of a replayed model, aligned with its training rows.
-    pub(crate) fn anchor_rows_at_training(&self) -> Option<&Array2<f64>> {
-        self.anchor_rows_at_training.as_ref()
-    }
-
     /// Evaluate `design(values) - anchor_rows · M` where `anchor_rows` is
     /// the n × d parametric-anchor matrix at the same rows as `values`.
     /// Mandatory when an installed flex block is present; for runtimes

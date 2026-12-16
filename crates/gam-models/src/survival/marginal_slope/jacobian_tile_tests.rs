@@ -188,7 +188,15 @@ fn fixture(time_storage: Storage, covariate_storage: Storage) -> Fixture {
 /// The former whole-projection build: each channel over all rows, then packed.
 fn former_jf(fixture: &Fixture) -> Array2<f64> {
     fixture.kernel.assemble_jf(fixture.factor.view(), N_ROWS, |design, block| {
-        crate::row_kernel::row_kernel_design_jf(design, block, N_ROWS)
+        let block = block.as_standard_layout().into_owned();
+        if let Some(dense) = design.as_dense_ref() {
+            return gam_linalg::faer_ndarray::fast_ab(dense, &block);
+        }
+        let mut product = Array2::zeros((N_ROWS, block.ncols()));
+        for (mut product, column) in product.columns_mut().into_iter().zip(block.columns()) {
+            product.assign(&design.dot(&column.to_owned()));
+        }
+        product
     })
 }
 
