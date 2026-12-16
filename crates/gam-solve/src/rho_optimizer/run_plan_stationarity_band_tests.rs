@@ -490,6 +490,28 @@ fn evidence_2954(
     }
 }
 
+/// A canonical run judges every coordinate against its own parts.
+///
+/// The evaluator publishes parts under the caller's index while the run names
+/// coordinates by canonical slot, so a rank-1 and a rank-40 penalty whose order
+/// the run swaps must swap their bands with them.
+#[test]
+fn a_canonical_run_reads_each_coordinates_own_parts() {
+    let evidence = evidence_2954(&[(1, 0.0, 0.5, 0.0), (40, 0.0, 20.0, 0.0)]);
+    let bands = |native_coordinate_order| {
+        let config = OuterConfig {
+            tolerance: 1.0e-5,
+            problem_size: problem_size_2954(1_000, 10),
+            native_coordinate_order,
+            ..OuterConfig::default()
+        };
+        outer_coordinate_bands(&config, 2, &evidence).expect("the size is declared")
+    };
+    let native = bands(None);
+    assert_ne!(native[0], native[1], "unequal ranks carry unequal bands");
+    assert_eq!(bands(Some(vec![1, 0])), vec![native[1], native[0]]);
+}
+
 /// #2954 — the certificate band is not a function of the criterion's value.
 ///
 /// Until #2954 the certificate widened to `τ·(1 + |V|)` at the judged point

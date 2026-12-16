@@ -153,6 +153,68 @@ fn joint_rho_psi_optimum_certifies_when_only_the_psi_coordinate_rails_2425() {
     );
 }
 
+/// #4581: a corner where every smoothing parameter is at `λ → 0` certifies only
+/// if the unpenalized limit is what holds it there.
+///
+/// One rank-22 penalty at its lower limit face, with the gradient split the
+/// evaluator publishes. In the refused case the penalty still supplies all the
+/// curvature, `½tr(H⁻¹λS) = ½·22`, which cancels the barrier and leaves the
+/// criterion flat: the gradient is zero and says nothing.
+#[test]
+fn a_flat_zero_smoothing_corner_is_not_an_unpenalized_optimum_4581() {
+    let certify = |fixed_beta: f64, logdet_h: f64, slope: f64| {
+        let gradient = fixed_beta + logdet_h - 0.5 * slope;
+        let problem = OuterProblem::new(1)
+            .with_gradient(Derivative::Analytic)
+            .with_hessian(DeclaredHessianForm::Dense)
+            .with_problem_size(1_000, 22)
+            .with_bounds(array![-30.0], array![30.0])
+            .with_limit_faces(vec![true], vec![true]);
+        let mut obj = problem.build_objective(
+            (),
+            move |_: &mut (), rho: &Array1<f64>| Ok(gradient * rho[0]),
+            move |_: &mut (), rho: &Array1<f64>| {
+                crate::estimate::outer_eval_capture::record_certificate_parts(&[
+                    crate::estimate::outer_eval_capture::RhoGradientParts {
+                        index: 0,
+                        lambda: rho[0].exp(),
+                        block_quadratic: 2.0 * fixed_beta,
+                        rank: 22,
+                        dim: 22,
+                        fixed_beta,
+                        logdet_h,
+                        frozen_logdet_h: logdet_h,
+                        mode_response_logdet_h: 0.0,
+                        logdet_s: -0.5 * slope,
+                        total: gradient,
+                    },
+                ]);
+                crate::estimate::outer_eval_capture::record_certificate_penalty_logdet_slopes(
+                    &array![slope],
+                );
+                Ok(OuterEval {
+                    cost: gradient * rho[0],
+                    gradient: array![gradient],
+                    hessian: HessianValue::Dense(array![[0.0]]),
+                    inner_beta_hint: None,
+                })
+            },
+            None::<fn(&mut ())>,
+            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+        );
+        audit_stationary_point_in(&mut obj, problem.config(), array![-30.0], "zero corner #4581")
+    };
+    let refused = certify(0.0, 11.0, 22.0).err().expect("a flat corner is not an optimum");
+    let reason = refused.source.to_string();
+    assert!(reason.contains("the penalty, not the data"), "{reason}");
+    if let Err(refused) = certify(95.0, 1.0e-9, 22.0) {
+        panic!("an interpolating fit holds the face: {}", refused.source);
+    }
+    if let Err(refused) = certify(1.0e-12, 1.0e-12, 1.0e-12) {
+        panic!("a penalty the others cover leaves no barrier: {}", refused.source);
+    }
+}
+
 // ─── #2624 — the certificate's EVIDENCE must cover the same face ──────────
 //
 // `certificate_railed_coordinates` widened every certificate DECISION to the

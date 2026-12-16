@@ -615,6 +615,10 @@ pub struct CertificateCriterion {
 pub struct CertificateEvidence {
     /// Each ρ coordinate's gradient parts. Empty when the route publishes none.
     pub parts: Vec<RhoGradientParts>,
+    /// `∂log|S_λ|₊/∂ρ_k` per ρ coordinate. A part may fold this slope into its
+    /// `logdet_h` channel, so it is published on its own. Empty when the
+    /// criterion carries no `log|S_λ|₊`.
+    pub penalty_logdet_slopes: Vec<f64>,
     /// The criterion's channels. `None` when the route publishes none.
     pub criterion: Option<CertificateCriterion>,
     /// The inner factor `log|H_β|` was read from. `None` when the route publishes
@@ -739,6 +743,55 @@ pub fn record_certificate_parts(parts: &[RhoGradientParts]) {
     });
 }
 
+/// Publish `∂log|S_λ|₊/∂ρ` to an armed capture (no-op when disarmed).
+pub(crate) fn record_certificate_penalty_logdet_slopes(slopes: &Array1<f64>) {
+    CERTIFICATE_EVIDENCE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.penalty_logdet_slopes = slopes.to_vec();
+        }
+    });
+}
+
+/// Fold the armed capture's per-penalty gradient parts onto the `coordinates`
+/// an objective searches, once per evaluation taken in the penalties' own
+/// coordinates (no-op when disarmed). `to_outer[i]` is the coordinate penalty
+/// `i` is tied to, `None` for a fixed one. Tied parts add, as the gradient does.
+pub fn fold_certificate_parts(to_outer: &[Option<usize>], coordinates: usize) {
+    CERTIFICATE_EVIDENCE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(state) = slot.as_mut() else { return };
+        let mut folded: Vec<RhoGradientParts> = Vec::with_capacity(coordinates);
+        for part in &state.parts {
+            let Some(index) = to_outer.get(part.index).copied().flatten() else {
+                continue;
+            };
+            let Some(sum) = folded.iter_mut().find(|sum| sum.index == index) else {
+                folded.push(RhoGradientParts { index, ..*part });
+                continue;
+            };
+            sum.block_quadratic += part.block_quadratic;
+            sum.rank += part.rank;
+            sum.dim = sum.dim.max(part.dim);
+            sum.fixed_beta += part.fixed_beta;
+            sum.logdet_h += part.logdet_h;
+            sum.frozen_logdet_h += part.frozen_logdet_h;
+            sum.mode_response_logdet_h += part.mode_response_logdet_h;
+            sum.logdet_s += part.logdet_s;
+            sum.total += part.total;
+        }
+        state.parts = folded;
+        if !state.penalty_logdet_slopes.is_empty() {
+            let mut slopes = vec![0.0; coordinates];
+            for (slope, index) in state.penalty_logdet_slopes.iter().zip(to_outer) {
+                if let Some(index) = index {
+                    slopes[*index] += slope;
+                }
+            }
+            state.penalty_logdet_slopes = slopes;
+        }
+    });
+}
+
 /// Publish the inner factor an evaluation read `log|H_β|` from to an armed
 /// capture (no-op when disarmed).
 pub(crate) fn record_certificate_inner_factor(factor: InnerFactorCondition) {
@@ -804,4 +857,41 @@ pub(crate) fn record_certificate_criterion(criterion: CertificateCriterion) {
             state.criterion = Some(criterion);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Three penalties, the first and last tied to one coordinate and the
+    /// second fixed: the search has one coordinate, and its evidence is the sum
+    /// of the tied parts, as its gradient is.
+    #[test]
+    fn tied_penalties_publish_one_coordinates_evidence() {
+        let part = |index, rank, fixed_beta| RhoGradientParts {
+            index,
+            lambda: 2.0,
+            block_quadratic: 2.0 * fixed_beta,
+            rank,
+            dim: 9,
+            fixed_beta,
+            logdet_h: 0.25,
+            frozen_logdet_h: 0.25,
+            mode_response_logdet_h: 0.0,
+            logdet_s: -0.5 * rank as f64,
+            total: fixed_beta + 0.25 - 0.5 * rank as f64,
+        };
+        begin_certificate_parts_capture();
+        record_certificate_parts(&[part(0, 3, 1.0), part(1, 8, 64.0), part(2, 5, 4.0)]);
+        record_certificate_penalty_logdet_slopes(&Array1::from_vec(vec![3.0, 8.0, 5.0]));
+        fold_certificate_parts(&[Some(0), None, Some(0)], 1);
+        let evidence = take_certificate_evidence();
+        assert_eq!(evidence.penalty_logdet_slopes, vec![8.0]);
+        let [sum] = evidence.parts.as_slice() else {
+            panic!("one coordinate, got {:?}", evidence.parts);
+        };
+        assert_eq!((sum.index, sum.rank, sum.dim), (0, 8, 9));
+        assert_eq!((sum.fixed_beta, sum.logdet_h, sum.logdet_s), (5.0, 0.5, -4.0));
+        assert_eq!(sum.total, 1.5);
+    }
 }
