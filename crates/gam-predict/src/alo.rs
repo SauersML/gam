@@ -1124,7 +1124,19 @@ fn compute_saved_multicoordinate_core(
     )?;
     let score_covariances = scores.iter().map(score_outer_product).collect::<Vec<_>>();
     // Many row programs round the two halves of a Hessian on their own; the solver wants one.
-    observed_hessians.iter_mut().for_each(symmetrize_in_place);
+    // Halves that agree in fewer than half of their digits come from a wrong program.
+    for (row, hessian) in observed_hessians.iter_mut().enumerate() {
+        let halves = hessian.iter().zip(hessian.t());
+        let gap = halves.fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+        let largest = hessian.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+        if gap > f64::EPSILON.sqrt() * largest {
+            return Err(EstimationError::InvalidInput(format!(
+                "the two halves of the Hessian of row {row} differ by {gap:e}, where its largest \
+                 entry is {largest:e}"
+            )));
+        }
+        symmetrize_in_place(hessian);
+    }
     let diagnostics = compute_multiblock_alo(&MultiBlockAloInput {
         n_obs: scores.len(),
         n_coordinates: coordinate_names.len(),
@@ -3144,11 +3156,12 @@ mod tests {
         assert_eq!(active_designs[0].to_dense(), expected);
     }
 
-    /// One unit in the last place between the halves once refused the whole model.
+    /// One unit in the last place between the halves once refused the whole model. A larger gap
+    /// is no rounding.
     #[test]
     fn the_halves_of_a_row_hessian_may_differ_by_their_rounding() {
         let (gauge, precision) = (Gauge::identity(&[1, 1]), Array2::eye(2));
-        for lower in [0.1, 0.1_f64.next_up()] {
+        let leverage_with = |lower: f64| {
             let hessian = Array2::from_shape_vec((2, 2), vec![0.3, 0.1, lower, 0.2]);
             let found = compute_saved_multicoordinate_core(
                 PredictModelClass::BernoulliMarginalSlope,
@@ -3159,11 +3172,16 @@ mod tests {
                 vec![hessian.expect("a row Hessian")],
                 vec![Array1::from_vec(vec![0.2, -0.1])],
                 vec![Array1::zeros(2)],
-            )
-            .expect("the shortcut");
+            );
+            found.map(|found| found.diagnostics.leverage[0])
+        };
+        for lower in [0.1, 0.1_f64.next_up()] {
             // The precision is the identity, so the leverage is the trace of the Hessian.
-            assert!((found.diagnostics.leverage[0] - 0.5).abs() < 1e-15);
+            let leverage = leverage_with(lower).expect("the shortcut");
+            assert!((leverage - 0.5).abs() < 1e-15);
         }
+        let error = leverage_with(0.1 + 1e-6).expect_err("another second derivative");
+        assert!(error.to_string().contains("halves of the Hessian of row 0"), "{error}");
     }
 
     #[test]
