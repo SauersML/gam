@@ -1604,7 +1604,6 @@ fn deterministic_gaussian_standard_fit(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
-        wiggle_saved_index_shift: None,
     }))
 }
 
@@ -3517,11 +3516,6 @@ fn fit_materialized_once_with_notes(
         request => fit_model(request)?,
     };
     inference_notes.advisories.extend(result.advisories());
-    if let (FitResult::Standard(fit), Some(inputs)) = (&result, &standard_covariate_frame) {
-        inference_notes
-            .advisories
-            .extend(falling_link::falling_link_notes(fit, inputs.prior_weights.view()));
-    }
     Ok(attach_basis_adequacy(
         result,
         standard_covariate_frame,

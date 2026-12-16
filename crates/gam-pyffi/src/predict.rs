@@ -977,13 +977,18 @@ fn affine_design_table(
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let (affine, matrix) = detach_py_result(py, "affine_design_table", move || {
+    let (affine, matrix, gradient) = detach_py_result(py, "affine_design_table", move || {
         let affine = gam_predict::model_frame::affine_design_for_model_frame(&model, &dataset)?;
         let matrix = affine.matrix.try_to_dense_by_chunks("affine design")?;
-        Ok((affine, matrix))
+        let gradient = affine.learned_link_gradient(&matrix);
+        Ok((affine, matrix, gradient))
     })?;
+    let matrix = matrix.into_pyarray(py);
+    // Without a learned link the predictor is linear in its coefficients: the matrix is its gradient.
+    let gradient = gradient.map_or_else(|| matrix.clone(), |gradient| gradient.into_pyarray(py));
     let out = PyDict::new(py);
-    out.set_item("matrix", matrix.into_pyarray(py))?;
+    out.set_item("matrix", matrix)?;
+    out.set_item("eta_gradient", gradient)?;
     out.set_item("offset", affine.offset.into_pyarray(py))?;
     out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
     out.set_item("coefficient_frame", affine.coefficient_frame.name())?;

@@ -64,13 +64,14 @@ class AffineDesign:
     :meth:`Model.predict` averages around the centre. It is ``None`` where the
     data say too little for one, and ``predict`` refuses there.
 
-    ``matrix`` is also ``d eta / d coefficients``, so it pairs with the
+    ``eta_gradient`` is ``d eta / d coefficients``, which pairs with the
     covariances::
 
-        eta_variance = np.einsum("ij,jk,ik->i", a.matrix, V, a.matrix)
+        eta_variance = np.einsum("ij,jk,ik->i", a.eta_gradient, V, a.eta_gradient)
 
-    That holds for a ``link_wiggle_joint`` fit too: the fit holds the index of
-    its warp basis fixed, so the predictor is linear in the joint coefficients.
+    It is ``matrix`` itself in the ``full`` frame. In the ``link_wiggle_joint``
+    frame the mean coefficients also move the point where the learned link is
+    read, so there its mean columns carry the slope of the link.
     """
 
     offset: NDArray[np.float64]
@@ -81,6 +82,7 @@ class AffineDesign:
     covariance_conditional: NDArray[np.float64] | None
     covariance_smoothing_corrected: NDArray[np.float64] | None
     covariance_frequentist: NDArray[np.float64] | None
+    eta_gradient: NDArray[np.float64]
 
 
 class Model:
@@ -962,14 +964,14 @@ class Model:
         ``offset`` is the model's row offset, ``matrix`` is the full saved-model
         design, and the coefficient frame is ``"full"``. For a link-wiggle
         fit, ``offset`` is the model row offset and ``matrix`` is the joint
-        ``[X, B(warp_index)]`` design, with the warp basis evaluated at its
-        exact fitted index (including the frozen shift); its frame is
-        ``"link_wiggle_joint"``.
+        ``[X, H(index)]`` design, with the basis of the learned link evaluated
+        at the fitted index; its frame is ``"link_wiggle_joint"``.
 
         In both cases, ``offset + matrix @ coefficients`` reproduces the fitted
         linear predictor. Available conditional, smoothing-corrected, and
         frequentist covariances are returned separately in the same frame, and
-        ``matrix @ covariance @ matrix.T`` includes all cross-block terms.
+        ``eta_gradient @ covariance @ eta_gradient.T`` includes all cross-block
+        terms.
         Coupled multi-surface models have no finite
         single-frame affine representation and are rejected explicitly.
         """
