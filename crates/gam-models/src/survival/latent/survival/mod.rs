@@ -37,8 +37,9 @@ use crate::survival::latent::interval::{
     validate_latent_interval_inputs,
 };
 use crate::survival::location_scale::{
-    TimeBlockInput, project_onto_linear_constraints, time_derivative_guard_constraints,
+    TimeBlockInput, project_onto_linear_constraints, time_derivative_guard_rows,
 };
+use crate::survival::time_constraints::TimeDerivativeGuardRows;
 use crate::survival::lognormal_kernel::{
     FrailtyScale, FrailtySpec, HazardLoading, LatentSurvivalEventType, LatentSurvivalRow,
     LogLognormalKernelBundle, log_kernel_bundle,
@@ -48,7 +49,6 @@ use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 // `value`/`compose_unary`/… now live on the shared `JetField` base (JetScalar: JetField);
 // the concrete `row_jet.base.value()` reads below need it in scope.
 use gam_math::nested_dual::JetField;
-use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec, build_term_collection_design};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use smallvec::SmallVec;
@@ -347,7 +347,7 @@ struct PreparedLatentTimeBlock {
     /// `q_right` channel is always well-defined (and unused for non-interval
     /// rows).
     design_right: Array2<f64>,
-    linear_constraints: Option<LinearInequalityConstraints>,
+    derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     penalties: Vec<Array2<f64>>,
     initial_beta: Option<Array1<f64>>,
 }
@@ -376,7 +376,7 @@ pub struct LatentSurvivalFamily {
     /// (length `n`). Ignored for non-interval rows.
     pub unloaded_mass_right: Array1<f64>,
     pub x_mean: DesignMatrix,
-    pub time_linear_constraints: Option<LinearInequalityConstraints>,
+    pub time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     pub quadctx: Arc<QuadratureContext>,
     /// The baseline chart point this family's time offsets were realized at, with
     /// their per-row θ partials: the family-owned hyper axes it serves. `None`
@@ -400,7 +400,7 @@ pub(crate) struct LatentBinaryFamily {
     pub x_time_entry: Array2<f64>,
     pub x_time_exit: Array2<f64>,
     pub x_mean: DesignMatrix,
-    pub time_linear_constraints: Option<LinearInequalityConstraints>,
+    pub time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     pub quadctx: Arc<QuadratureContext>,
     /// The baseline chart point this family's time offsets were realized at (see
     /// [`LatentSurvivalFamily::baseline_theta_rows`]).
@@ -682,7 +682,7 @@ pub(crate) fn fit_latent_survival_terms(
         time_offset_right,
         unloaded_mass_right,
         x_mean: mean_design.design.clone(),
-        time_linear_constraints: time_prepared.linear_constraints.clone(),
+        time_derivative_guard_rows: time_prepared.derivative_guard_rows.clone(),
         quadctx: Arc::new(QuadratureContext::new()),
         baseline_theta_rows: None,
         jeffreys_armed: true,
@@ -848,7 +848,7 @@ trait LatentBaselineChartFamily: CustomFamily + Clone + Send + Sync + 'static {
     fn at_chart_point(
         &self,
         geometry: Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>,
-        time_linear_constraints: Option<LinearInequalityConstraints>,
+        time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self;
 
     /// The chart point this family was realized at.
@@ -863,10 +863,10 @@ impl LatentBaselineChartFamily for LatentSurvivalFamily {
     fn at_chart_point(
         &self,
         geometry: Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>,
-        time_linear_constraints: Option<LinearInequalityConstraints>,
+        time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self {
         let mut family = self.clone();
-        family.time_linear_constraints = time_linear_constraints;
+        family.time_derivative_guard_rows = time_derivative_guard_rows;
         family.time_offset_right = geometry.offset_right.clone();
         if let Some(unloaded) = geometry.unloaded.as_ref() {
             family.unloaded_mass_entry = unloaded.mass_entry.clone();
@@ -893,10 +893,10 @@ impl LatentBaselineChartFamily for LatentBinaryFamily {
     fn at_chart_point(
         &self,
         geometry: Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>,
-        time_linear_constraints: Option<LinearInequalityConstraints>,
+        time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self {
         let mut family = self.clone();
-        family.time_linear_constraints = time_linear_constraints;
+        family.time_derivative_guard_rows = time_derivative_guard_rows;
         if let Some(unloaded) = geometry.unloaded.as_ref() {
             family.unloaded_mass_entry = unloaded.mass_entry.clone();
             family.unloaded_mass_exit = unloaded.mass_exit.clone();
@@ -910,6 +910,49 @@ impl LatentBaselineChartFamily for LatentBinaryFamily {
     ) -> Option<&Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>> {
         self.baseline_theta_rows.as_ref()
     }
+}
+
+/// The family and blocks of a latent fit at the outer point `theta = [ρ, θ_chart]`:
+/// the smoothing parameters, the time offsets and the derivative guard's bounds
+/// of that point.
+fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
+    seed_family: &F,
+    seed_blocks: &[ParameterBlockSpec],
+    time_block_input: &TimeBlockInput,
+    derivative_guard: f64,
+    chart: &crate::survival::construction::LatentSurvivalFrozenOffsetChart,
+    theta: &Array1<f64>,
+) -> Result<(F, Vec<ParameterBlockSpec>), String> {
+    let rho_dim: usize = seed_blocks.iter().map(|block| block.penalties.len()).sum();
+    let axis_count = chart.initial_theta().len();
+    if theta.len() != rho_dim + axis_count {
+        return Err(format!(
+            "latent outer point has {} coordinates, expected {rho_dim} smoothing and {axis_count} baseline",
+            theta.len()
+        ));
+    }
+    let geometry = chart.evaluate(&theta.slice(s![rho_dim..]).to_owned())?;
+    let guard_rows = time_derivative_guard_rows(
+        &time_block_input.design_derivative_exit,
+        &geometry.derivative_offset_exit,
+        derivative_guard,
+    )?;
+    let mut blocks = seed_blocks.to_vec();
+    let mut cursor = 0usize;
+    for block in &mut blocks {
+        let next = cursor + block.penalties.len();
+        block.initial_log_lambdas = theta.slice(s![cursor..next]).to_owned();
+        cursor = next;
+    }
+    let time_block = &mut blocks[F::TIME_BLOCK];
+    time_block.offset = geometry.offset_exit.clone();
+    time_block.stacked_offset = Some(gam_linalg::utils::stack_offsets(&[
+        &geometry.offset_entry,
+        &geometry.offset_exit,
+        &geometry.derivative_offset_exit,
+    ]));
+    let family = seed_family.at_chart_point(Arc::new(geometry), guard_rows);
+    Ok((family, blocks))
 }
 
 /// Fit a latent model with its nonlinear baseline chart as family-owned outer
@@ -937,11 +980,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
         optimize_spatial_length_scale_exact_joint_typed,
     };
-    let penalty_counts: Vec<usize> = seed_blocks
-        .iter()
-        .map(|block| block.penalties.len())
-        .collect();
-    let rho_dim: usize = penalty_counts.iter().sum();
+    let rho_dim: usize = seed_blocks.iter().map(|block| block.penalties.len()).sum();
     let rho0 = Array1::from_iter(
         seed_blocks
             .iter()
@@ -970,34 +1009,8 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
             Array1::from_elem(axis_count, precision_upper),
         );
 
-    let realize = |theta: &Array1<f64>| -> Result<(F, Vec<ParameterBlockSpec>), String> {
-        if theta.len() != rho_dim + axis_count {
-            return Err(format!(
-                "latent outer point has {} coordinates, expected {rho_dim} smoothing and {axis_count} baseline",
-                theta.len()
-            ));
-        }
-        let geometry = chart.evaluate(&theta.slice(s![rho_dim..]).to_owned())?;
-        let time_linear_constraints = time_derivative_guard_constraints(
-            &time_block_input.design_derivative_exit,
-            &geometry.derivative_offset_exit,
-            derivative_guard,
-        )?;
-        let mut blocks = seed_blocks.to_vec();
-        let mut cursor = 0usize;
-        for (block, &count) in blocks.iter_mut().zip(penalty_counts.iter()) {
-            block.initial_log_lambdas = theta.slice(s![cursor..cursor + count]).to_owned();
-            cursor += count;
-        }
-        let time_block = &mut blocks[F::TIME_BLOCK];
-        time_block.offset = geometry.offset_exit.clone();
-        time_block.stacked_offset = Some(gam_linalg::utils::stack_offsets(&[
-            &geometry.offset_entry,
-            &geometry.offset_exit,
-            &geometry.derivative_offset_exit,
-        ]));
-        let family = seed_family.at_chart_point(Arc::new(geometry), time_linear_constraints);
-        Ok((family, blocks))
+    let realize = |theta: &Array1<f64>| {
+        realize_latent_chart_point(seed_family, seed_blocks, time_block_input, derivative_guard, chart, theta)
     };
     let check_designs = |specs: &[TermCollectionSpec], designs: &[TermCollectionDesign]| {
         if specs.len() == 1 && designs.len() == 1 {
@@ -1199,7 +1212,7 @@ pub(crate) fn fit_latent_binary_terms(
         x_time_entry: time_prepared.design_entry.clone(),
         x_time_exit: time_prepared.design_exit.clone(),
         x_mean: mean_design.design.clone(),
-        time_linear_constraints: time_prepared.linear_constraints.clone(),
+        time_derivative_guard_rows: time_prepared.derivative_guard_rows.clone(),
         quadctx: Arc::new(QuadratureContext::new()),
         baseline_theta_rows: None,
         jeffreys_armed: true,
@@ -1432,19 +1445,19 @@ fn prepare_latent_time_block(
         }
         None => design_exit.clone(),
     };
-    let linear_constraints = time_derivative_guard_constraints(
+    let derivative_guard_rows = time_derivative_guard_rows(
         &input.design_derivative_exit,
         &input.derivative_offset_exit,
         derivative_guard,
     )?;
-    let initial_beta = match linear_constraints.as_ref() {
+    let initial_beta = match derivative_guard_rows.as_ref() {
         // `project_onto_linear_constraints` validates that any supplied
         // `initial_beta` matches `design_exit.ncols()`; surface a mismatch as a
         // structured error rather than letting an ndarray broadcast panic
         // (issue #374).
-        Some(constraints) => Some(project_onto_linear_constraints(
+        Some(rows) => Some(project_onto_linear_constraints(
             design_exit.ncols(),
-            constraints,
+            &rows.constraints,
             input.initial_beta.as_ref(),
         )?),
         None => None,
@@ -1454,7 +1467,7 @@ fn prepare_latent_time_block(
         design_exit,
         design_derivative_exit,
         design_right,
-        linear_constraints,
+        derivative_guard_rows,
         penalties: input.penalties.clone(),
         initial_beta,
     })
@@ -5729,6 +5742,27 @@ fn latent_baseline_theta_family_axis(
     }
 }
 
+/// The time guard's motion `(0, −∂o_D/s)` when a chart axis or a pair of them
+/// moves the derivative offsets at `offset_rate` (gam#3171).
+fn latent_time_guard_motion(
+    guard: Option<&TimeDerivativeGuardRows>,
+    block_states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    is_time_block: bool,
+    offset_rate: ArrayView1<'_, f64>,
+) -> Result<Option<ConstraintSet>, String> {
+    if specs.len() != block_states.len() {
+        return Err(format!(
+            "latent time guard motion: {} parameter-block specs for {} block states",
+            specs.len(),
+            block_states.len()
+        ));
+    }
+    Ok(guard
+        .filter(|_| is_time_block)
+        .map(|rows| ConstraintSet::Dense(rows.offset_motion(offset_rate))))
+}
+
 /// A latent-binary row's NLL channels along one primary direction `u`, from one
 /// one-seed fixed-σ lift (#2714): `(∇ℓ_bin, −∇²ℓ_bin, D_u(−∇²ℓ_bin))`.
 ///
@@ -7138,6 +7172,9 @@ mod tests_rho_domain_2902;
 
 #[cfg(test)]
 mod tests_jeffreys_rotated_2992;
+
+#[cfg(test)]
+mod tests_moving_guard;
 
 #[cfg(test)]
 mod tests_interval_warm_surrogate_3711;
