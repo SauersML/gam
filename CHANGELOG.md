@@ -5,7 +5,9 @@
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
   the next size would have the better criterion, and a `te(x, z)` splits a margin only when the
   residuals follow the columns this would add. Whether a larger basis is kept is decided by the
-  refit's criterion, as before.
+  refit's criterion, as before. A `te(x, z)` can therefore end with a smaller basis than before, and
+  its fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
+  3,000 rows, with no larger error against the truth.
 
 - **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
   They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
