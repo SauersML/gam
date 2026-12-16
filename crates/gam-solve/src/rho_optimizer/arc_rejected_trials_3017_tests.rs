@@ -407,25 +407,18 @@ fn a_search_stopped_by_refused_trials_names_the_refusal() {
 }
 
 #[test]
-fn an_accepted_step_starts_the_count_of_trials_again() {
+fn an_accepted_step_forgets_the_refusals_before_it() {
     let ledger = AcceptedStepLedger::default();
-    assert_eq!(ledger.trials_since_accepted(), None);
+    assert_eq!(ledger.refused_since_accepted(), None);
     ledger.note_refusal("no mode");
-    ledger.push_refused(1.0);
-    ledger.push_rejected();
-    assert_eq!(
-        ledger.trials_since_accepted(),
-        Some(TrialsSinceAccepted {
-            refused: 1,
-            rejected: 1,
-            last_refusal: Some("no mode".to_string()),
-        })
-    );
+    ledger.note_refusal("a saddle");
+    let last_reason = "a saddle".to_string();
+    assert_eq!(ledger.refused_since_accepted(), Some(RefusedTrials { count: 2, last_reason }));
     ledger.push(AcceptedOuterStep {
         iter: 0,
         step_norm: 1.0,
         actual_decrease: 1.0,
         predicted_decrease: 1.0,
     });
-    assert_eq!(ledger.trials_since_accepted(), None);
+    assert_eq!(ledger.refused_since_accepted(), None);
 }

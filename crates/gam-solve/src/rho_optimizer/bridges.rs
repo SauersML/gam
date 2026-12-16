@@ -2722,7 +2722,6 @@ impl OptimizerObserver for OuterAcceptObserver {
             info.predicted_decrease,
             info.actual_decrease,
         );
-        self.accepted_steps.push_rejected();
         if let Some(census) = self.census.as_ref() {
             census.observe(info, false);
         }
@@ -2775,9 +2774,9 @@ pub(crate) struct AcceptedStepLedger {
     /// The model decrease of each trial the objective refused, as `opt` reported
     /// it through [`opt::OptimizerObserver::on_trial_refused`] (#3018).
     refused: Mutex<Vec<f64>>,
-    /// What became of the trials since the last accepted step. Unlike the two queues above
-    /// it is not drained, so the runner can read it once the solver has returned.
-    since_accepted: Mutex<TrialsSinceAccepted>,
+    /// The refusals since the last accepted step. Unlike the two queues above it is not
+    /// drained, so the runner can read it once the solver has returned.
+    since_accepted: Mutex<Option<RefusedTrials>>,
 }
 
 impl AcceptedStepLedger {
@@ -2785,28 +2784,21 @@ impl AcceptedStepLedger {
         if let Ok(mut steps) = self.steps.lock() {
             steps.push(step);
         }
-        self.record(|trials| *trials = TrialsSinceAccepted::default());
-    }
-
-    pub(crate) fn push_rejected(&self) {
-        self.record(|trials| trials.rejected += 1);
+        if let Ok(mut refused) = self.since_accepted.lock() {
+            *refused = None;
+        }
     }
 
     /// Keep what the objective said about the trial it just refused.
     pub(crate) fn note_refusal(&self, reason: &str) {
-        self.record(|trials| trials.last_refusal = Some(reason.to_string()));
-    }
-
-    fn record(&self, change: impl FnOnce(&mut TrialsSinceAccepted)) {
-        if let Ok(mut trials) = self.since_accepted.lock() {
-            change(&mut trials);
+        if let Ok(mut refused) = self.since_accepted.lock() {
+            let count = refused.as_ref().map_or(0, |before| before.count) + 1;
+            *refused = Some(RefusedTrials { count, last_reason: reason.to_string() });
         }
     }
 
-    /// `None` when the last trial was accepted, or none was made.
-    pub(crate) fn trials_since_accepted(&self) -> Option<TrialsSinceAccepted> {
-        let trials = self.since_accepted.lock().ok()?.clone();
-        (trials.refused + trials.rejected > 0).then_some(trials)
+    pub(crate) fn refused_since_accepted(&self) -> Option<RefusedTrials> {
+        self.since_accepted.lock().ok()?.clone()
     }
 
     /// Take everything queued so far, oldest first.
@@ -2821,7 +2813,6 @@ impl AcceptedStepLedger {
         if let Ok(mut refused) = self.refused.lock() {
             refused.push(predicted_decrease);
         }
-        self.record(|trials| trials.refused += 1);
     }
 
     /// Take every refused trial's model decrease queued so far, oldest first.

@@ -77,13 +77,13 @@ fn stopped_run_checkpoint(
     }
 }
 
-/// Let a trust-region run's result carry what was tried after its last accepted step.
-fn with_trials_since_accepted(
+/// Let a trust-region run's result carry the refusals after its last accepted step.
+fn with_refused_trials(
     outcome: Result<OuterResult, EstimationError>,
     ledger: &AcceptedStepLedger,
 ) -> Result<OuterResult, EstimationError> {
     outcome.map(|mut result| {
-        result.trials_since_accepted = ledger.trials_since_accepted();
+        result.refused_trials = ledger.refused_since_accepted();
         result
     })
 }
@@ -1288,7 +1288,7 @@ pub(crate) fn run_outer_with_plan(
                             )))
                         }
                     };
-                    with_trials_since_accepted(outcome, &accepted_steps)
+                    with_refused_trials(outcome, &accepted_steps)
                 } else {
                     let hessian_source = the_plan.hessian_source;
                     let (lo, hi) = &bounds_template;
@@ -1657,7 +1657,7 @@ pub(crate) fn run_outer_with_plan(
                             "Arc solver failed: {e:?}"
                         ))),
                     };
-                    with_trials_since_accepted(outcome, &accepted_steps)
+                    with_refused_trials(outcome, &accepted_steps)
                 }
             }
             Solver::Bfgs => {
