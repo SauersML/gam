@@ -251,7 +251,8 @@ impl HessianSpectrumMotion {
     /// `Xᵀdiag(v)X` in the Hessian's basis, for a nonnegative `v` that vanishes on
     /// every row with a positive weight; it is asked only when some other row
     /// carries mass. `fisher_over_step` holds the weights at `η − t`, `η` and `η + t`
-    /// when they are Fisher information.
+    /// where `log w(η)` is concave: then `w` is least at an end of the step and at most
+    /// `w(η)·e^{|w'(η)|t/w(η)}`.
     pub(crate) fn over_weights(
         weights: ArrayView1<'_, f64>,
         weight_motion: ArrayView1<'_, f64>,
@@ -934,8 +935,8 @@ pub(crate) struct OuterCertificatePoint<'a> {
 /// curvature weights move through `β̂`: `ΔW_i = c_i·x_iᵀΔβ` with
 /// `Δβ = Σ_k δρ_k·∂β̂/∂ρ_k` and `∂β̂/∂ρ_k = −H⁺λ_kS_kβ̂` over the identified
 /// subspace the criterion priced, so row `i` moves by at most
-/// `|c_i|·Σ_k |δρ_k|·|x_iᵀ∂β̂/∂ρ_k|`. Fisher weights are read at the ends of that motion
-/// by `fisher_weights_at(η)`. Rows whose weight is not positive are
+/// `|c_i|·Σ_k |δρ_k|·|x_iᵀ∂β̂/∂ρ_k|`. The weights of a canonical link are read at the ends of
+/// that motion by `fisher_weights_at(η)`. Rows whose weight is not positive are
 /// charged by their own weighted rank-one sum, in PIRLS's transformed basis. The
 /// bounds are taken at this certified state, the one the criterion priced. Both
 /// channels read the same penalties: the engine's projections `S̃_k = Π S_k Π`
@@ -1030,15 +1031,20 @@ pub(crate) fn certify_fitted_identified_rank(
                 *motion += step * value.abs();
             });
         }
-        // Observed information is the Fisher weight plus a residual term, which a
-        // canonical link does not have. A step that ends outside the mean's domain has
-        // no weight there, so its rows are bounded to first order as well.
+        // The canonical weights, `μ(1 − μ)` of a logit and `μ` of a log link, have a concave
+        // logarithm in `η`. Other links do not: the sinh-arcsinh weight can have two peaks, and
+        // the residual term of an observed weight can have any sign. A step that ends where
+        // there is no weight is bounded to first order as well.
         let weights_at = |side: f64| {
             let mut eta = &eta_motion * side;
             eta += &pirls.final_eta;
             fisher_weights_at(&eta).ok()
         };
-        let fisher_over_step = (pirls.finalweights == pirls.solveweights)
+        let canonical = !crate::pirls::supports_observed_hessian_curvature_for_likelihood(
+            &pirls.likelihood,
+            &pirls.likelihood.spec.link,
+        );
+        let fisher_over_step = (canonical && pirls.finalweights == pirls.solveweights)
             .then(|| Some([weights_at(-1.0)?, weights_at(0.0)?, weights_at(1.0)?]))
             .flatten();
         eta_motion.zip_mut_with(&pirls.solve_c_array, |motion, derivative| {
