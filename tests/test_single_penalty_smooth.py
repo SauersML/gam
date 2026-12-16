@@ -1,5 +1,5 @@
-"""A quintic smooth fits ordinary data, and a constant added to the response only
-shifts the curve: constants lie in the null space of the third-derivative penalty."""
+"""Smooths without the second penalty: a constant added to the response only shifts a
+quintic curve, and a cubic one has a significance test."""
 
 from __future__ import annotations
 
@@ -31,3 +31,12 @@ def test_a_quintic_smooth_is_equivariant_under_a_constant_response_shift(seed: i
     edf = float(plain.summary().edf_total)
     assert 3.0 < edf < 50.0
     assert abs(edf - float(shifted.summary().edf_total)) < 1.0e-3 * edf
+
+
+def test_a_single_penalty_smooth_has_a_significance_test() -> None:
+    rng = np.random.default_rng(3)
+    x = np.sort(rng.uniform(0.0, 1.0, 200))
+    data = {"x": x, "y": np.sin(2.0 * np.pi * x) + 0.2 * rng.standard_normal(200)}
+    model = gamfit.fit(data, "y ~ s(x, double_penalty=False)", family="gaussian")
+    (term,) = model.smooth_significance(data)
+    assert term["p_value_corrected"] < 1.0e-6
