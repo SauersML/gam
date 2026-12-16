@@ -4,7 +4,7 @@
 //! [`LatentRotatedJeffreys`], so one macro implements the traits for both. The traits belong to
 //! other crates, which rules out a blanket `impl` over `F: LatentWindowFamily`.
 
-use super::jeffreys_rotated::LatentRotatedJeffreys;
+use super::jeffreys_rotated::{LatentRotatedJeffreys, directions_per_pass};
 use super::*;
 use crate::custom_family::{
     CustomFamilyHyperLayout, JeffreysArming, JeffreysRotatedFirstDerivative,
@@ -117,9 +117,9 @@ macro_rules! latent_window_solver_traits {
                 Some(self)
             }
 
-            /// Every direction's rotated second information rows from one row pass that builds
-            /// each row once, in place of the trait default's `p` row passes per direction
-            /// (#2992).
+            /// Every direction's rotated second information rows from row passes that build each
+            /// row once for as many directions as are held at a time, in place of the trait
+            /// default's `p` row passes per direction (#2992).
             fn joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
                 &self,
                 block_states: &[ParameterBlockState],
@@ -133,10 +133,13 @@ macro_rules! latent_window_solver_traits {
                     specs,
                     block_states,
                 )?;
-                self.second_directional_rotated_axis_rows_each(block_states, directions, basis)?
-                    .into_iter()
-                    .enumerate()
-                    .try_for_each(|(index, rows)| consume(index, rows))?;
+                self.second_directional_rotated_axis_rows_each(
+                    block_states,
+                    directions,
+                    basis,
+                    directions_per_pass(basis.dim()),
+                    consume,
+                )?;
                 Ok(true)
             }
 

@@ -254,7 +254,8 @@ fn assert_first_rows<F: LatentWindowFamily + CustomFamily>(
 }
 
 /// Only rows at both sides of the edge between two blocks and at the ends carry weight, so a
-/// block that reads another block's rows is far off the pass per axis.
+/// block that reads another block's rows is far off the pass per axis. The first block carries
+/// more rows than one product of the rotated axes sums.
 #[test]
 fn latent_information_axes_do_not_depend_on_the_blocks_of_rows() {
     let edge = joint_assembly::LIFT_BLOCK_ROWS;
@@ -262,7 +263,7 @@ fn latent_information_axes_do_not_depend_on_the_blocks_of_rows() {
     let (beta, _) = beta_and_directions(true);
     let mut family = stress_survival_family(n, true);
     family.weights = Array1::from_shape_fn(n, |row| {
-        if [0, edge - 1, edge, n - 1].contains(&row) { 0.7 } else { 0.0 }
+        if [0, edge, n - 1].contains(&row) || (edge - 150..edge).contains(&row) { 0.7 } else { 0.0 }
     });
     let states = states_at(&family, &beta);
     let axes = family
@@ -279,6 +280,25 @@ fn latent_information_axes_do_not_depend_on_the_blocks_of_rows() {
         let (error, scale) = (largest(&(got - &want)), largest(&want));
         assert!(scale > 0.0 && error <= 1e-10 * scale, "axis {axis}: off by {error:e} of {scale:e}");
     }
+    for basis in bases(beta.len()) {
+        let want = gam_problem::custom_family::jeffreys_rotated_axis_rows(&axes, basis.view())
+            .expect("rotated dense axes");
+        let got = family
+            .first_directional_rotated_axis_rows(&states, basis.view())
+            .expect("rotated first rows");
+        let (error, scale) = (largest(&(&got - &want)), largest(&want));
+        assert!(scale > 0.0 && error <= 1e-10 * scale, "rotated: off by {error:e} of {scale:e}");
+    }
+}
+
+/// The rows a pass leaves behind stay within the bound, and a pass always takes a direction.
+#[test]
+fn one_pass_holds_a_bounded_amount_of_axis_rows() {
+    for (p, r) in [(7, 7), (100, 100), (200, 200), (400, 400)] {
+        let held = jeffreys_rotated::directions_per_pass((p, r));
+        assert!(held == 1 || held * p * r * r * size_of::<f64>() <= 256 << 20, "{p} x {r}: {held}");
+    }
+    assert_eq!(jeffreys_rotated::directions_per_pass((400, 400)), 1);
 }
 
 #[test]
@@ -296,8 +316,14 @@ fn assert_second_rows<F: LatentWindowFamily>(
     let p = beta.len();
     let slices = family.joint_slices();
     for basis in bases(p) {
-        let batch = family
-            .second_directional_rotated_axis_rows_each(&states, directions, basis.view())
+        // Two passes, over two directions and one.
+        let mut batch = Vec::new();
+        family
+            .second_directional_rotated_axis_rows_each(&states, directions, basis.view(), 2, &mut |index, rows| {
+                assert_eq!(index, batch.len(), "the directions arrive in batch order");
+                batch.push(rows);
+                Ok(())
+            })
             .expect("rotated second rows for the batch");
         assert_eq!(batch.len(), directions.len(), "one set of rows per direction");
         for (index, direction) in directions.iter().enumerate() {

@@ -11,12 +11,71 @@
 //! ```
 //!
 //! from the primary lifts `F_{i,γ}` the dense all-axes builders already form. No `p × p` axis
-//! matrix is built, and no axis takes its own row pass. Without these hooks the trait default
-//! ran one full row pass per axis for the second derivative, and the Jeffreys drift spent about
-//! half of `tests_rho_domain_2902`'s fit there.
+//! matrix is built, and no axis takes its own row pass. The lifts of one block of rows are held
+//! at a time and the axes summed one by one, so no task holds a `p × r²` accumulator. Without
+//! these hooks the trait default ran one full row pass per axis for the second derivative, and the
+//! Jeffreys drift spent about half of `tests_rho_domain_2902`'s fit there.
 
+use super::joint_assembly::LIFT_BLOCK_ROWS;
 use super::*;
-use ndarray::ArrayView2;
+use ndarray::linalg::general_mat_mul;
+use ndarray::{ArrayView2, Axis};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+
+/// Rows whose congruences one matrix product sums.
+const ROWS_PER_PRODUCT: usize = 128;
+
+/// Entries of finished axis rows held at a time, 256 MiB.
+const HELD_AXIS_ENTRIES: usize = 1 << 25;
+
+/// How many directions' axis rows over a `p × r` basis one row pass forms.
+pub(super) fn directions_per_pass((p, r): (usize, usize)) -> usize {
+    (HELD_AXIS_ENTRIES / (p * r * r).max(1)).max(1)
+}
+
+/// One data row in the drift basis.
+struct LiftedRow {
+    /// `X_i`.
+    jacobian: Array2<f64>,
+    /// `Y_i = X_i U`.
+    projected: Array2<f64>,
+    /// `(γ, w_i F_{i,γ})` for each primary `γ` the row moves, one kernel per derivative.
+    lifts: Vec<(usize, Vec<Array2<f64>>)>,
+}
+
+/// `Σ_i Y_iᵀ (Σ_γ (X_i)_{γa} w_i F_{i,γ}) Y_i` of one derivative over a block of rows, from
+/// products over the stacked `Y_i`.
+fn axis_congruence_sum(block: &[LiftedRow], derivative: usize, axis: usize, r: usize) -> Array2<f64> {
+    const D: usize = LATENT_SURVIVAL_PRIMARY_DIM;
+    let mut sum = Array2::<f64>::zeros((r, r));
+    let mut left = Array2::<f64>::zeros((D * ROWS_PER_PRODUCT.min(block.len()), r));
+    let mut right = left.clone();
+    let mut filled = 0;
+    let mut kernel = Array2::<f64>::zeros((D, D));
+    for (position, row) in block.iter().enumerate() {
+        let mut moves = false;
+        kernel.fill(0.0);
+        for (gamma, along) in &row.lifts {
+            let loading = row.jacobian[[*gamma, axis]];
+            if loading != 0.0 {
+                kernel.scaled_add(loading, &along[derivative]);
+                moves = true;
+            }
+        }
+        if moves {
+            let rows = s![filled..filled + D, ..];
+            left.slice_mut(rows).assign(&row.projected);
+            general_mat_mul(1.0, &kernel, &row.projected, 0.0, &mut right.slice_mut(rows));
+            filled += D;
+        }
+        if filled == left.nrows() || position + 1 == block.len() {
+            let rows = s![..filled, ..];
+            general_mat_mul(1.0, &left.slice(rows).t(), &right.slice(rows), 1.0, &mut sum);
+            filled = 0;
+        }
+    }
+    sum
+}
 
 /// The kernel the dense pullback reads: its diagonal and upper triangle, mirrored.
 ///
@@ -81,8 +140,9 @@ pub(super) trait LatentRotatedJeffreys: LatentWindowFamily {
     /// kernel linear in one primary seed. `lift(k, i, ·, e_γ)` returns `D_k`'s kernel `F_{i,γ}`
     /// along the primary `e_γ`; `channel` names it in refusals.
     ///
-    /// Each row is built once for all `count` derivatives. A primary its design never touches
-    /// contributes to no axis and is not lifted, as in the dense builders.
+    /// Each row is built once for all `count` derivatives, whose axis rows are all held at the
+    /// end. A primary its design never touches contributes to no axis and is not lifted, as in
+    /// the dense builders.
     fn rotated_axis_rows_from_primary_lifts(
         &self,
         block_states: &[ParameterBlockState],
@@ -102,48 +162,45 @@ pub(super) trait LatentRotatedJeffreys: LatentWindowFamily {
                 Self::LABEL
             ));
         }
-        let live_primaries = if slices.log_sigma.is_some() {
-            LATENT_SURVIVAL_PRIMARY_DIM
-        } else {
-            LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-        };
-        let mut rows = self.reduce_rows(
-            block_states,
-            || vec![Array2::<f64>::zeros((total, r * r)); count],
-            |row_idx, weight, row_kernel, acc| {
-                let jacobian = self.row_primary_jacobian(row_idx, &slices)?;
-                let projected = jacobian.dot(&basis);
-                for gamma in 0..live_primaries {
-                    let loading = jacobian.row(gamma);
-                    if loading.iter().all(|&value| value == 0.0) {
-                        continue;
-                    }
-                    for (index, target) in acc.iter_mut().enumerate() {
-                        let kernel = lift(index, row_idx, row_kernel, &primary_axis(gamma))?;
-                        let weighted =
-                            checked_weighted_row_matrix(weight, &kernel, row_idx, channel)?;
-                        let reduced = projected.t().dot(&upper_mirrored(&weighted)).dot(&projected);
-                        for (axis, &value) in loading.iter().enumerate() {
-                            if value == 0.0 {
-                                continue;
-                            }
-                            let mut axis_row = target.row_mut(axis);
-                            for s in 0..r {
-                                for t in 0..r {
-                                    axis_row[s * r + t] += value * reduced[[s, t]];
-                                }
-                            }
+        let weights = ValidatedLikelihoodWeights::new(self.likelihood_weights(), Self::LABEL)?;
+        let kernels = self.row_kernels(block_states)?;
+        let n = self.likelihood_weights().len();
+        let mut rows = vec![Array2::<f64>::zeros((total, r * r)); count];
+        for start in (0..n).step_by(LIFT_BLOCK_ROWS) {
+            let block: Vec<LiftedRow> = (start..n.min(start + LIFT_BLOCK_ROWS))
+                .into_par_iter()
+                .filter(|&row| weights.at(row) != 0.0)
+                .map(|row| -> Result<LiftedRow, String> {
+                    let kernel = kernels(row)?;
+                    let jacobian = self.row_primary_jacobian(row, &slices)?;
+                    let mut lifts = Vec::with_capacity(LATENT_SURVIVAL_PRIMARY_DIM);
+                    for (gamma, loading) in jacobian.rows().into_iter().enumerate() {
+                        if loading.iter().all(|&value| value == 0.0) {
+                            continue;
                         }
+                        let along = (0..count)
+                            .map(|index| {
+                                let lifted = lift(index, row, &kernel, &primary_axis(gamma))?;
+                                checked_weighted_row_matrix(weights.at(row), &lifted, row, channel)
+                                    .map(|weighted| upper_mirrored(&weighted))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        lifts.push((gamma, along));
                     }
-                }
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                for (total_rows, chunk_rows) in total_acc.iter_mut().zip(chunk_acc) {
-                    *total_rows += &chunk_rows;
-                }
-            },
-        )?;
+                    Ok(LiftedRow { projected: jacobian.dot(&basis), jacobian, lifts })
+                })
+                .collect::<Result<_, String>>()?;
+            for (index, target) in rows.iter_mut().enumerate() {
+                target
+                    .axis_iter_mut(Axis(0))
+                    .into_par_iter()
+                    .enumerate()
+                    .for_each(|(axis, mut axis_row)| {
+                        let sum = axis_congruence_sum(&block, index, axis, r);
+                        axis_row.zip_mut_with(&sum.flatten(), |entry, &value| *entry += value);
+                    });
+            }
+        }
         let quantity = format!("{channel} rotated Hessian axis rows");
         for axis_rows in &mut rows {
             symmetrized_axis_rows(axis_rows, r);
@@ -169,26 +226,37 @@ pub(super) trait LatentRotatedJeffreys: LatentWindowFamily {
         .ok_or_else(|| format!("{} rotated dH: the row pass returned no rows", Self::LABEL))
     }
 
-    /// `{vec(sym(Uᵀ H²[δ_k, e_a] U))}` for every direction `δ_k` of a batch, from one row pass
-    /// with each row built once.
+    /// Hands `consume` the index of every direction `δ_k` of a batch with its rows
+    /// `{vec(sym(Uᵀ H²[δ_k, e_a] U))}`, in batch order. One row pass forms the rows of
+    /// `per_pass` directions, and they are consumed before the next pass.
     fn second_directional_rotated_axis_rows_each(
         &self,
         block_states: &[ParameterBlockState],
         directions: &[Array1<f64>],
         basis: ArrayView2<'_, f64>,
-    ) -> Result<Vec<Array2<f64>>, String> {
+        per_pass: usize,
+        consume: &mut dyn FnMut(usize, Array2<f64>) -> Result<(), String>,
+    ) -> Result<(), String> {
         let slices = self.slices_for(&directions.iter().collect::<Vec<_>>())?;
-        self.rotated_axis_rows_from_primary_lifts(
-            block_states,
-            basis,
-            directions.len(),
-            "contracted fourth",
-            |index, row, kernel, primary| {
-                let direction =
-                    self.row_primary_direction_from_flat(row, &slices, &directions[index]);
-                Ok(kernel.fourth(&direction, primary)?)
-            },
-        )
+        let mut position = 0;
+        for batch in directions.chunks(per_pass) {
+            let rows = self.rotated_axis_rows_from_primary_lifts(
+                block_states,
+                basis,
+                batch.len(),
+                "contracted fourth",
+                |index, row, kernel, primary| {
+                    let direction =
+                        self.row_primary_direction_from_flat(row, &slices, &batch[index]);
+                    Ok(kernel.fourth(&direction, primary)?)
+                },
+            )?;
+            for axis_rows in rows {
+                consume(position, axis_rows)?;
+                position += 1;
+            }
+        }
+        Ok(())
     }
 
     /// `{vec(sym(Uᵀ D³H[u, v, e_a] U))}` from one row pass.
