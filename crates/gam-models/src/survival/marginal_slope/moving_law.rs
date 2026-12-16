@@ -609,8 +609,8 @@ mod tests {
         -gam_math::probability::normal_cdf(-g).ln() - 1.0
     }
 
-    /// Where the skewness turns with the sign of `x`, the certificate chooses the law whose
-    /// weights turn with it, from whichever arm the fit started on.
+    /// Where the skewness turns with the sign of `x`, a fit on the pooled finite law is
+    /// certified on the law whose weights turn with it.
     #[test]
     fn the_certificate_follows_a_moving_shape_2949() {
         let turning = |g: f64, x: f64| if x > 0.0 { skewed(g) } else { -skewed(g) };
