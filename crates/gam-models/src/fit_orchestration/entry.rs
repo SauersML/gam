@@ -4342,11 +4342,9 @@ pub fn residual_cascade_structural_signature(
 ///
 /// The returned [`ResidualCascadeInputs`] carry a unit per-axis metric, which
 /// is the spec's own radial distance because the structural signature refuses
-/// periodic and anisotropic specs; the quasi-uniformity guard inside
-/// [`gam_solve::residual_cascade::fit_residual_cascade`] (issue caveat 2)
-/// is the no-regression gate that refuses the selected route when a
-/// near-degenerate metric would break the BPX iteration bound. That refusal is
-/// propagated; it never silently changes the estimator.
+/// periodic and anisotropic specs. The cascade refuses coordinates whose ranges
+/// differ too much for its isotropic levels, and that refusal is propagated; it
+/// never silently changes the estimator.
 pub fn residual_cascade_fast_path(
     request: &StandardFitRequest<'_>,
 ) -> Option<ResidualCascadeInputs> {
