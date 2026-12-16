@@ -2,8 +2,9 @@
 
 - **A population effect beside random curves has the right standard error.** In
   `y ~ x + s(x, g, bs="re")` and `y ~ s(x) + fs(x, g)` the average of the groups' lines or curves
-  was moved into `x` or `s(x)`, and with `by=arm` into the effect of the arm. Their standard errors, bands and p-values then left out how much the
-  groups differ, and the errors were less than half as wide as they should be on data like the sleep study.
+  was moved into `x` or `s(x)`, and with `by=arm` into the effect of the arm. Their standard errors,
+  bands and p-values then left out how much the groups differ, and the errors were less than half as
+  wide as they should be on data like the sleep study.
 
 - **`s(x, g, bs="sz")` beside a linear `x` no longer depends on the names of the levels.** The
   penalty on the straight part of such a smooth also shrank the curves of all levels but the one
