@@ -3898,6 +3898,11 @@ pub(crate) fn kkt_refusal_guidance_distinguishes_marginal_slope_coupling_from_po
     assert!(alias.contains("drop or reparameterize"));
 }
 
+fn design_penalty_range_gammas(design: &DesignMatrix, penalty: &PenaltyMatrix) -> Option<Vec<f64>> {
+    let x = design.to_dense();
+    penalty_range_gammas_from_gram(&x.t().dot(&x), &penalty.to_dense())
+}
+
 /// Pins the structural effective-df machinery to the exact trace identity
 ///
 /// ```text

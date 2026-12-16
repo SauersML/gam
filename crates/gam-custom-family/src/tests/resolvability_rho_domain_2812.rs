@@ -1,5 +1,5 @@
 //! #2812 — the λ-selection domain is derived, per coordinate, from the term's
-//! own design-relative penalty spectrum: `[ln(ε γ_min), ln(γ_max / ε)]`,
+//! own design-relative penalty spectrum: `[ln(√ε γ_min), ln(γ_max / √ε)]`,
 //! intersected with the representable log-strength range. There is no hand
 //! ceiling and no effective-df floor: a search that reaches an edge has found
 //! an unpenalized term or one collapsed to its null space, to working
@@ -29,6 +29,45 @@ fn overlapping_penalties_do_not_profile_each_other_out_1082() {
         assert!((lower[k] - 0.5 * f64::EPSILON.ln()).abs() < 1e-9);
         assert!((upper[k] + 0.5 * f64::EPSILON.ln()).abs() < 1e-9);
     }
+}
+
+/// A null-space ridge along `v` beside a bending penalty that leaves only `e₃` free. With the
+/// bending penalty dominant the ridge charges `e₃` just `v₃²` of its strength, so the strength
+/// that switches the term off lies far above the one its own range shows (#1561). The domain is
+/// the standard engine's.
+#[test]
+fn a_ridge_beside_a_bending_penalty_is_free_up_to_its_switch_off() {
+    let (mut specs, mut layout) = two_dir_term(1.0);
+    let x = array![[2.0, 0.2, 0.1], [0.0, 1.7, 0.1], [0.0, 0.0, 2.2]];
+    let gram = x.t().dot(&x);
+    let bend = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
+    let v = array![6.0, 0.0, 1.0] / 37.0_f64.sqrt();
+    let ridge = Array2::from_shape_fn((3, 3), |(i, j)| v[i] * v[j]);
+    specs[0].design = DesignMatrix::from(x);
+    specs[0].penalties = vec![
+        PenaltyMatrix::Dense(bend.clone()),
+        PenaltyMatrix::Dense(ridge.clone()),
+    ];
+    specs[0].nullspace_dims = vec![1, 2];
+    specs[0].initial_log_lambdas = array![0.0, 0.0];
+    layout.penalty_counts = vec![2];
+    layout.physical_to_outer = vec![Some(0), Some(1)];
+    layout.fixed_log_lambdas = vec![None, None];
+    layout.initial_rho = array![0.0, 0.0];
+    let (lower, upper) =
+        resolvability_rho_domain(&specs, &layout, 2, None).expect("domain construction");
+    let switch_off = (gram[[2, 2]] / (v[2] * v[2])).ln() - 0.5 * f64::EPSILON.ln();
+    assert!(
+        upper[1] >= switch_off * (1.0 - 64.0 * f64::EPSILON),
+        "upper edge {} below the switch-off strength {switch_off}",
+        upper[1]
+    );
+    let standard = gam_solve::estimate::rho_domain::resolvability_domain_from_gram_blocks(
+        &gram,
+        [(0..3, &bend), (0..3, &ridge)],
+        2,
+    );
+    assert_eq!((lower, upper), standard);
 }
 
 #[test]
