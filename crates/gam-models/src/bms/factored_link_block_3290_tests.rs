@@ -382,10 +382,12 @@ fn check_fourth_trace(slope: f64) {
             &grid,
         )
         .expect("canonical empirical-flex row plan");
-    let pairs: Vec<_> = columns.iter().map(|column| (column, column)).collect();
-    let dense = dense_fourth_contracted(&plan, &primary_point, &pairs, r, rank)
-        .expect("dense fourth contractions")
-        .into_iter()
+    let dense = columns
+        .iter()
+        .map(|column| {
+            dense_fourth_contracted(&plan, &primary_point, column, column)
+                .expect("dense fourth contraction")
+        })
         .reduce(|sum, fourth| sum + fourth)
         .expect("a nonempty root");
     assert_matches_dense(&format!("fourth trace slope={slope}"), &traced, &dense, rank * grid.nodes.len());
