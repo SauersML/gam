@@ -12,7 +12,7 @@
 
 use gam_linalg::faer_ndarray::{fast_xt_diag_x, fast_xt_diag_y};
 use gam_linalg::matrix::{DesignMatrix, FiniteSignedWeightsView, LinearOperator};
-use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, s};
+use ndarray::{Array1, Array2, s};
 
 use super::GamlssError;
 use super::exact_design_row_chunks;
@@ -122,29 +122,6 @@ pub(super) fn mirror_upper_to_lower(target: &mut Array2<f64>) {
     for i in 0..target.nrows() {
         for j in 0..i {
             target[[i, j]] = target[[j, i]];
-        }
-    }
-}
-
-#[inline]
-pub(super) fn scaled_outer_add(
-    mut target: ArrayViewMut2<'_, f64>,
-    scale: f64,
-    left: ArrayView1<'_, f64>,
-    right: ArrayView1<'_, f64>,
-) {
-    let n_left = left.len();
-    let n_right = right.len();
-    for i in 0..n_left {
-        // SAFETY: `i < left.len()` by loop construction; target rows match the
-        // caller-selected left block.
-        let scaled_left = unsafe { *left.uget(i) } * scale;
-        for j in 0..n_right {
-            // SAFETY: `j < right.len()` by loop construction; target columns
-            // match the caller-selected right block.
-            unsafe {
-                *target.uget_mut((i, j)) += scaled_left * *right.uget(j);
-            }
         }
     }
 }
