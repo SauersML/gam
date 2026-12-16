@@ -4112,8 +4112,8 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
 /// refuses smooth and random-effect scale formulas), and a linear block never
 /// re-spans the constant once the intercept is gone: a pure-indicator
 /// interaction already drops its reference cell, which is exactly the σ = 1
-/// reference. An intercept-only log-σ therefore becomes a zero-width block,
-/// σ ≡ e^{offset}, which is the whole identified content of that model.
+/// reference. An intercept-only log-σ with a known, varying offset therefore
+/// becomes a zero-width block, σ = e^{offset}.
 pub(crate) fn binomial_log_sigma_gauge_spec(mut spec: TermCollectionSpec) -> TermCollectionSpec {
     spec.level = gam_terms::smooth::ModelLevel::NoIntercept;
     spec

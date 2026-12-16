@@ -2169,14 +2169,6 @@ pub(crate) fn single_linear_term_collection(name: &str, col: usize) -> TermColle
     }
 }
 
-pub(crate) fn spatial_kappa_options() -> SpatialLengthScaleOptimizationOptions {
-    SpatialLengthScaleOptimizationOptions {
-        enabled: true,
-        max_outer_iter: 4,
-        rel_tol: 1e-4,
-    }
-}
-
 pub(crate) fn spatial_fit_smoke_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         // The location-scale-wiggle spatial smoke test can need more than
@@ -2715,7 +2707,7 @@ pub(crate) fn gaussian_location_scale_terms_reject_invalidweights_early() {
         data.view(),
         spec,
         &BlockwiseFitOptions::default(),
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     ) {
         Ok(_) => panic!("term API should reject negative weights"),
         Err(err) => err,
@@ -2747,7 +2739,7 @@ pub(crate) fn binomial_location_scale_terms_reject_invalid_response_early() {
         data.view(),
         spec,
         &BlockwiseFitOptions::default(),
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     ) {
         Ok(_) => panic!("term API should reject invalid binomial responses"),
         Err(err) => err,
@@ -2758,32 +2750,40 @@ pub(crate) fn binomial_location_scale_terms_reject_invalid_response_early() {
 }
 
 #[test]
-pub(crate) fn binomial_location_scale_terms_reject_free_log_sigma_terms_early() {
+pub(crate) fn binomial_location_scale_terms_reject_unidentified_log_sigma_early() {
     let n = 8usize;
     let data = Array2::<f64>::zeros((n, 2));
-    let spec = BinomialLocationScaleTermSpec {
-        y: Array1::from_iter((0..n).map(|i| if i % 2 == 0 { 0.0 } else { 1.0 })),
-        weights: Array1::from_elem(n, 1.0),
-        link_kind: InverseLink::Standard(StandardLink::Logit),
-        thresholdspec: simple_matern_term_collection(&[0, 1], 0.4),
-        log_sigmaspec: simple_matern_term_collection(&[0, 1], 0.75),
-        threshold_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
-    };
-
-    let err = match fit_binomial_location_scale_terms(
-        data.view(),
-        spec,
-        &BlockwiseFitOptions::default(),
-        &spatial_kappa_options(),
-    ) {
-        Ok(_) => panic!("Bernoulli free log_sigma terms must be rejected"),
-        Err(err) => err,
-    };
-    assert_eq!(err.category(), gam_problem::FailureCategory::Input, "{err}");
-    let err = err.to_string();
-    assert!(err.contains("identify only the composite q = -threshold / sigma"));
-    assert!(err.contains("log_sigma must be intercept-only/fixed"));
+    for (log_sigmaspec, reason) in [
+        (
+            simple_matern_term_collection(&[0, 1], 0.75),
+            "log_sigma must be a parametric-linear scale",
+        ),
+        (
+            empty_term_collection(),
+            "intercept-only log_sigma is not a binomial scale model",
+        ),
+    ] {
+        let spec = BinomialLocationScaleTermSpec {
+            y: Array1::from_iter((0..n).map(|i| if i % 2 == 0 { 0.0 } else { 1.0 })),
+            weights: Array1::from_elem(n, 1.0),
+            link_kind: InverseLink::Standard(StandardLink::Logit),
+            thresholdspec: simple_matern_term_collection(&[0, 1], 0.4),
+            log_sigmaspec,
+            threshold_offset: Array1::zeros(n),
+            log_sigma_offset: Array1::zeros(n),
+        };
+        let err = match fit_binomial_location_scale_terms(
+            data.view(),
+            spec,
+            &BlockwiseFitOptions::default(),
+            &SpatialLengthScaleOptimizationOptions::default(),
+        ) {
+            Ok(_) => panic!("must be refused: {reason}"),
+            Err(err) => err,
+        };
+        assert_eq!(err.category(), gam_problem::FailureCategory::Input, "{err}");
+        assert!(err.to_string().contains(reason), "{err}");
+    }
 }
 
 #[test]
@@ -2804,7 +2804,7 @@ pub(crate) fn binomial_location_scale_terms_reject_datarow_mismatch_early() {
         data.view(),
         spec,
         &BlockwiseFitOptions::default(),
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     ) {
         Ok(_) => panic!("term API should reject data/y row mismatches"),
         Err(err) => err,
@@ -2875,7 +2875,7 @@ pub(crate) fn gaussian_location_scale_termswith_matern_spatial_blocks_fit_finite
         data.view(),
         spec,
         &options,
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     )
     .expect("gaussian location-scale spatial fit");
     assert!(fit.fit.penalized_objective().is_some_and(f64::is_finite));
@@ -2993,19 +2993,18 @@ pub(crate) fn binomial_location_scale_termswith_matern_spatial_blocks_fit_finite
         thresholdspec: simple_matern_term_collection(&[0, 1], 0.4),
         log_sigmaspec: empty_term_collection(),
         threshold_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
+        log_sigma_offset: data.column(0).to_owned(),
     };
     let fit = fit_binomial_location_scale_terms(
         data.view(),
         spec,
         &spatial_fit_smoke_options(),
-        &spatial_kappa_options(),
+        &SpatialLengthScaleOptimizationOptions::default(),
     )
     .expect("binomial location-scale spatial fit");
     assert!(fit.fit.penalized_objective().is_some_and(f64::is_finite));
     assert_eq!(fit.fit.block_states.len(), 2);
-    // An intercept-only log-σ formula carries only the `q = −η_t·e^{−η_σ}`
-    // gauge constant, which the builder removes (#3879): σ ≡ e^{offset}.
+    // The intercept is the gauge constant the builder removes: σ = e^{offset}.
     assert_eq!(fit.fit.block_states[1].beta.len(), 0);
 }
 
