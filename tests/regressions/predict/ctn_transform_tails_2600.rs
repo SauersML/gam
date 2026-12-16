@@ -94,7 +94,7 @@ fn fit_lognormal_ctn() -> Fixture {
     let dataset =
         encode_recordswith_inferred_schema(headers, rows).expect("encode the lognormal column");
     let config = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let payload = fit_formula_to_payload("y ~ 1".to_string(), &dataset, &config)

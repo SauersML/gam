@@ -61,11 +61,11 @@ The `family=` kwarg accepts `"gaussian"`, `"binomial"` (aliases
 [Student-t](#student-t)), `"royston-parmar"`,
 `"expectile"` (see [Expectile regression](#expectile-regression)), and
 `"multinomial"`. Omitting
-`family=` triggers auto-detection. Survival, transformation-normal,
-and Bernoulli marginal-slope families are selected via `Surv(...)` or
-dedicated fit options (Python: `transformation_normal=True`,
-`z_column=`/`slope_formula=`; CLI: `--transformation-normal`,
-`--z-column`/`--slope-formula`). In `gamfit`, set standard-family
+`family=` triggers auto-detection. `"transformation-normal"` fits a
+conditional transformation model. Survival and Bernoulli marginal-slope
+families are selected via `Surv(...)` or dedicated fit options (Python:
+`z_column=`/`slope_formula=`; CLI: `--z-column`/`--slope-formula`). In
+`gamfit`, set standard-family
 links with the `link=` kwarg. In the CLI, set them in the formula via
 `link(type=...)`.
 
@@ -381,8 +381,8 @@ at `tau = 0.95` where the noise is largest); the sandwich brings that to about
 `Expectile(tau=0.9)`, not the Gaussian working family used internally.
 
 **Conditional quantiles.** An expectile is not a quantile. For conditional
-quantiles use the transformation-normal family (`transformation_normal=True`;
-CLI `--transformation-normal`): it models the whole conditional distribution
+quantiles use the transformation-normal family (`family="transformation-normal"`;
+CLI `--family transformation-normal`): it models the whole conditional distribution
 `F(y | x) = Phi(h(y | x))` with `h` strictly increasing in `y`, so every
 quantile `h^-1(Phi^-1(p) | x)` is analytic and quantiles at different `p` can
 never cross. They are returned by `predict(..., observation_interval=True)`; see

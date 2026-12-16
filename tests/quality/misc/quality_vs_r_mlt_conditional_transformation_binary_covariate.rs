@@ -118,7 +118,7 @@ fn gam_conditional_transformation_pit_is_calibrated_on_bone() {
     );
 
     // ---- fit with gam: conditional transformation model t ~ trt -------------
-    // `transformation_normal = true` selects gam's SCOP transformation-normal
+    // `family = "transformation-normal"` selects gam's SCOP transformation-normal
     // family (h mapped onto a standard normal). The binary `trt` enters as a
     // linear covariate term, giving a per-arm transformation. After calibration
     // the fitted block's `eta` holds the standard-normal PIT score
@@ -130,12 +130,12 @@ fn gam_conditional_transformation_pit_is_calibrated_on_bone() {
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode bone CTM data");
 
     let cfg = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let result = fit_from_formula("t ~ trt", &data, &cfg).expect("gam transformation CTM fit");
     let FitResult::TransformationNormal(fit) = result else {
-        panic!("expected a TransformationNormal fit result for transformation_normal=true");
+        panic!("expected a TransformationNormal fit result for the transformation-normal family");
     };
     let block = fit
         .fit

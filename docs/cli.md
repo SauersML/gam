@@ -46,7 +46,6 @@ Common options:
 | `--noise-offset-column COLUMN` | Additive offset for the scale / dispersion predictor; under the marginal-slope families, for the slope predictor (`--offset-column` then offsets the marginal predictor). |
 | `--firth` | Firth bias reduction for supported binomial-logit fits. |
 | `--scale-dimensions` | Enable per-axis anisotropy for eligible spatial smooths. |
-| `--transformation-normal` | Fit a conditional transformation-normal model. |
 
 CLI links are declared in the formula with `link(type=...)`; there is no
 top-level `gam fit --link` flag.
@@ -128,11 +127,11 @@ gam generate model.gam new.csv --n-draws 20 --seed 42 --out generated.csv
 
 ## Transformation Score
 
-For a fitted `--transformation-normal` model, evaluate the latent score
+For a fitted transformation-normal model, evaluate the latent score
 `h(y|x)` at observed responses (rather than predicting `y` itself):
 
 ```bash
-gam fit train.csv 'y ~ s(x)' --transformation-normal --out model.gam
+gam fit train.csv 'y ~ s(x)' --family transformation-normal --out model.gam
 gam transformation-score model.gam labelled.csv --out scores.csv
 ```
 

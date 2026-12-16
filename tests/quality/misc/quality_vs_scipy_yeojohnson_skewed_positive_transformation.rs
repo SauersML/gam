@@ -223,7 +223,7 @@ fn gam_transform_objectively_normalizes_skewed_positive_sample() {
     );
 
     // ---- fit with gam: univariate transformation-to-normality model ----------
-    // `transformation_normal = true` selects gam's monotone I-spline transform
+    // `family = "transformation-normal"` selects gam's monotone I-spline transform
     // family (the continuous analog of a parametric power transform). The RHS
     // `~ 1` is a constant-only covariate design (implicit intercept, no smooth /
     // linear covariate), so the model is purely the univariate response
@@ -238,12 +238,12 @@ fn gam_transform_objectively_normalizes_skewed_positive_sample() {
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode response data");
 
     let cfg = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let result = fit_from_formula("y ~ 1", &data, &cfg).expect("gam transformation-normal fit");
     let FitResult::TransformationNormal(fit) = result else {
-        panic!("expected a TransformationNormal fit result for transformation_normal=true");
+        panic!("expected a TransformationNormal fit result for the transformation-normal family");
     };
 
     // Calibrated PIT normal scores h_i, one per observation, in row order.

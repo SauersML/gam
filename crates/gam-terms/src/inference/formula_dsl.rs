@@ -3999,21 +3999,12 @@ fn parse_term_quoted(raw: &str) -> Result<ParsedTerm, String> {
 // Link choice parsing
 // ---------------------------------------------------------------------------
 
-pub fn parse_link_choice(
-    raw: Option<&str>,
-    flexible_flag: bool,
-) -> Result<Option<LinkChoice>, FormulaDslError> {
-    if raw.is_none() && !flexible_flag {
+/// The link named by `raw`: a link, `flexible(link)`, or `blended(...)`/`mixture(...)` of several.
+pub fn parse_link_choice(raw: Option<&str>) -> Result<Option<LinkChoice>, FormulaDslError> {
+    let Some(raw) = raw else {
         return Ok(None);
-    }
-    let Some(v) = raw else {
-        return Ok(Some(LinkChoice {
-            mode: LinkMode::Flexible,
-            link: LinkFunction::Probit,
-            mixture_components: None,
-        }));
     };
-    let t = v.trim().to_ascii_lowercase();
+    let t = raw.trim().to_ascii_lowercase();
     if let Some(inner) = t
         .strip_prefix("flexible(")
         .and_then(|s| s.strip_suffix(')'))
@@ -4053,13 +4044,6 @@ pub fn parse_link_choice(
         .and_then(|s| s.strip_suffix(')'))
         .or_else(|| t.strip_prefix("mixture(").and_then(|s| s.strip_suffix(')')))
     {
-        if flexible_flag {
-            return Err(FormulaDslError::IncompatibleTerm {
-                reason:
-                    "--flexible-link cannot be combined with --link blended(...)/mixture(...); blended inverse links are not flexible-link mode"
-                        .to_string(),
-            });
-        }
         let components = parse_link_component_list(inner)?;
         return Ok(Some(LinkChoice {
             mode: LinkMode::Strict,
@@ -4068,21 +4052,9 @@ pub fn parse_link_choice(
         }));
     }
 
-    let link = parse_linkname(&t)?;
-    if flexible_flag && !linkname_supports_joint_wiggle(link) {
-        return Err(FormulaDslError::IncompatibleTerm {
-            reason:
-                "--flexible-link does not support sas/beta-logistic links; wiggle is only supported for jointly fit standard links"
-                    .to_string(),
-        });
-    }
     Ok(Some(LinkChoice {
-        mode: if flexible_flag {
-            LinkMode::Flexible
-        } else {
-            LinkMode::Strict
-        },
-        link,
+        mode: LinkMode::Strict,
+        link: parse_linkname(&t)?,
         mixture_components: None,
     }))
 }

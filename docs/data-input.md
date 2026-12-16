@@ -149,7 +149,7 @@ x = rng.uniform(0, 4, 300)
 train_df = pd.DataFrame({"x": x, "y": np.sin(x) + rng.gamma(2.0, 0.3, 300)})   # right-skewed noise
 test_df = pd.DataFrame({"patient": ["P001", "P002", "P003"], "x": [0.5, 2.0, 3.5]})
 
-model = gamfit.fit(train_df, "y ~ s(x)", transformation_normal=True)
+model = gamfit.fit(train_df, "y ~ s(x)", family="transformation-normal")
 
 # 1-D numpy by default: the response-scale conditional mean E[Y|x]
 mean = model.predict(test_df)                    # shape (n,)

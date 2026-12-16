@@ -183,32 +183,8 @@ Every frontend applies the same rule, from the same function, so the same
 formula, data and configuration produce the same fit through `gamfit.fit`, the
 CLI, and a `gam.fit-request` document alike.
 
-To override it, name the anchor in the data's own time units. It is then
-honored verbatim by every likelihood mode:
-
-```python
-import numpy as np
-import gamfit
-
-rng = np.random.default_rng(0)
-n = 400
-age = rng.uniform(40, 60, n)                                 # age at recruitment = entry age
-t = rng.exponential(15 * np.exp(-0.05 * (age - 50)))         # years from entry to event
-c = rng.uniform(5, 20, n)
-df = {"entry": age, "exit": age + np.minimum(t, c), "event": (t <= c).astype(float), "age": age}
-
-gamfit.fit(df,
-    "Surv(entry, exit, event) ~ s(age)",
-    survival_likelihood="location-scale",
-    survival_time_anchor=55.0,
-)
-```
-
-The CLI takes it through a fit-request document (`gam fit --request`), whose
-key is also `survival_time_anchor`. The chosen anchor is persisted on the saved
-model as `survival_time_anchor`, and prediction re-centers at that value, so a
-model always predicts in the frame it was fitted in. Supplying it without a
-`Surv(...)` response is a configuration error, not a silent no-op.
+The anchor is saved with the model, and prediction re-centers at that value, so a
+model always predicts in the frame it was fitted in.
 
 ## Frailty
 

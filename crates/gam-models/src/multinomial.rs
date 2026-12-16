@@ -3344,9 +3344,6 @@ fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), Estim
             "slope_formula/z_column is not supported for the multinomial family"
         );
     }
-    if config.transformation_normal {
-        crate::bail_invalid_estim!("transformation_normal conflicts with the multinomial family");
-    }
     if config.expectile_tau.is_some() {
         crate::bail_invalid_estim!("expectile_tau requires the expectile family");
     }

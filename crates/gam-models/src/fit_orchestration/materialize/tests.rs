@@ -308,73 +308,6 @@ fn left_truncated_survival_dataset() -> gam_data::EncodedDataset {
     .expect("load left-truncated dataset")
 }
 
-/// #2631: an explicit `survival_time_anchor` must reach the fit through
-/// `FitConfig`, for EVERY likelihood mode the materializer can build.
-///
-/// This is the half of the divergence that was invisible from the engine side.
-/// The anchor override used to exist only as the CLI's `--survival-time-anchor`,
-/// read by the CLI's own copy of the anchor rule — so on the CLI's *default*
-/// (transformation / Weibull) route, which delegates to `fit_from_formula`, the
-/// flag was parsed, validated, and then dropped on the floor. There was no
-/// `FitConfig` field for it to arrive in.
-///
-/// The override is honored verbatim even where the default would have been the
-/// robust median exit (3.0 here): naming the anchor is overriding the
-/// conditioning heuristic on purpose.
-#[test]
-fn explicit_survival_time_anchor_reaches_the_materialized_fit_2631() {
-    let data = left_truncated_survival_dataset();
-    const EXPLICIT: f64 = 1.25;
-    // `latent` / `latent-binary` are covered at the rule level instead
-    // (`resolve_survival_time_anchor_for_mode` is exercised across all six modes
-    // in `survival::construction`): their materialization RUNS a baseline
-    // optimization, so a mode-coverage assertion here would be gated on that
-    // solve converging (open: #2538, #2600) rather than on the anchor.
-    for mode in ["transformation", "weibull", "location-scale"] {
-        let mut config = FitConfig::default();
-        config.survival_likelihood = Some(mode.to_string());
-        config.survival_time_anchor = Some(EXPLICIT);
-        let materialized = materialize("Surv(entry, exit, event) ~ x", &data, &config)
-            .unwrap_or_else(|error| panic!("{mode} should materialize: {error}"));
-        let carried = materialized
-            .survival_time_basis
-            .unwrap_or_else(|| panic!("{mode} must carry its realised time basis"));
-        assert!(
-            (carried.anchor - EXPLICIT).abs() < 1e-12,
-            "{mode} must center at the explicit anchor {EXPLICIT}, got {}; \
-             the left-truncated default (median exit 3.0) must not win over an \
-             explicit request",
-            carried.anchor
-        );
-    }
-}
-
-/// #2631: the anchor is a survival-only knob, so like `survival_likelihood` it is
-/// refused rather than silently dropped on a non-survival response. The CLI has
-/// always refused `--survival-time-anchor` without a `Surv(...)` response; now
-/// that the knob is model configuration reachable from every front end, the
-/// engine must refuse it identically or the two surfaces disagree again — this
-/// time about which configurations are legal.
-#[test]
-fn survival_time_anchor_rejected_on_nonsurvival_response_2631() {
-    let data = nonsurvival_gaussian_dataset();
-    let mut config = FitConfig::default();
-    config.survival_time_anchor = Some(2.5);
-
-    let err = materialize("time ~ s(x)", &data, &config)
-        .err()
-        .expect("survival_time_anchor on a non-survival response must error");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("survival_time_anchor"),
-        "error must name the offending knob, got: {msg}"
-    );
-    assert!(
-        msg.contains("Surv(...)"),
-        "error must point the user at the Surv(...) wrapper, got: {msg}"
-    );
-}
-
 /// An absent `warm_start_from` leaves every custom-family request without a cache
 /// session, so the default fit is unchanged.
 #[test]
@@ -1062,8 +995,7 @@ fn issue_1561_secondary_smooth_retains_null_recovery_default() {
 fn issue_789_transformation_normal_rejects_marginal_slope_controls_before_dispatch() {
     let data = workflow_test_dataset();
     let config = FitConfig {
-        transformation_normal: true,
-        family: Some("bernoulli-marginal-slope".to_string()),
+        family: Some("transformation-normal".to_string()),
         slope_formula: Some("1".to_string()),
         z_column: Some("z".to_string()),
         ..FitConfig::default()
@@ -2788,23 +2720,6 @@ fn formula_flexible_link_rejected_for_nonbinomial_standard_response() {
 }
 
 #[test]
-fn flexible_link_flag_rejected_for_nonbinomial_standard_response() {
-    let data = workflow_test_dataset();
-    let mut config = FitConfig::default();
-    config.family = Some("gaussian".to_string());
-    config.flexible_link = true;
-
-    let err = materialize("bmi ~ z", &data, &config)
-        .err()
-        .expect("flexible_link=True on a Gaussian response must be rejected");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("flexible(...)") && msg.contains("non-binomial"),
-        "error should explain flexible links are binomial-only, got: {msg}"
-    );
-}
-
-#[test]
 fn flexible_link_rejected_for_nonbinomial_location_scale_response() {
     let data = workflow_test_dataset();
     let mut config = FitConfig::default();
@@ -4451,7 +4366,6 @@ fn marginal_slope_base_link_accepts_only_probit() {
     let (resolved, _) = super::marginal_slope::resolve_marginal_slope_link(
         parsed.linkspec.as_ref(),
         None,
-        false,
         "bernoulli marginal-slope",
     )
     .expect("explicit probit base link");
@@ -4470,7 +4384,6 @@ fn marginal_slope_base_link_accepts_only_probit() {
         let err = super::marginal_slope::resolve_marginal_slope_link(
             parsed.linkspec.as_ref(),
             None,
-            false,
             "bernoulli marginal-slope",
         )
         .expect_err("non-probit marginal-slope link should be rejected");
@@ -4487,59 +4400,53 @@ fn marginal_slope_base_link_accepts_only_probit() {
     }
 }
 
-/// gam#2999: the request's `link` and `flexible_link` arguments (gamfit's `link=` and
-/// `flexible_link=`) are read, never dropped. A non-probit link named there is refused
+/// gam#2999: the request's `link` argument is read, never dropped. A non-probit link there is refused
 /// by the argument's name, and a flexible probit link, in either place, comes back as
 /// a flexible choice for the default link deviation.
 #[test]
 fn marginal_slope_link_arguments_are_honoured_or_refused_by_name_2999() {
     use gam_terms::inference::formula_dsl::LinkMode;
-    let resolve = |formula: &str, link: Option<&str>, flexible_link: bool| {
+    let resolve = |formula: &str, link: Option<&str>| {
         let parsed =
             gam_terms::inference::formula_dsl::parse_formula(formula).expect("main formula");
         super::marginal_slope::resolve_marginal_slope_link(
             parsed.linkspec.as_ref(),
             link,
-            flexible_link,
             "bernoulli marginal-slope",
         )
     };
-    let mode = |formula: &str, link: Option<&str>, flexible_link: bool| {
-        let (base, choice) = resolve(formula, link, flexible_link)
-            .unwrap_or_else(|err| panic!("{formula} link={link:?} flexible_link={flexible_link}: {err}"));
+    let mode = |formula: &str, link: Option<&str>| {
+        let (base, choice) =
+            resolve(formula, link).unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"));
         assert_eq!(base, InverseLink::Standard(StandardLink::Probit));
         choice.map(|choice| {
             assert_eq!(choice.link, LinkFunction::Probit);
             matches!(choice.mode, LinkMode::Flexible)
         })
     };
-    assert_eq!(mode("y ~ x", None, false), None);
-    assert_eq!(mode("y ~ x", Some("probit"), false), Some(false));
-    assert_eq!(mode("y ~ x + link(type=probit)", Some("probit"), false), Some(false));
-    for (formula, link, flexible_link) in [
-        ("y ~ x", None, true),
-        ("y ~ x", Some("probit"), true),
-        ("y ~ x", Some("flexible(probit)"), false),
-        ("y ~ x + link(type=flexible(probit))", None, false),
-        ("y ~ x + link(type=probit)", None, true),
-        ("y ~ x + link(type=probit)", Some("flexible(probit)"), false),
+    assert_eq!(mode("y ~ x", None), None);
+    assert_eq!(mode("y ~ x", Some("probit")), Some(false));
+    assert_eq!(mode("y ~ x + link(type=probit)", Some("probit")), Some(false));
+    for (formula, link) in [
+        ("y ~ x", Some("flexible(probit)")),
+        ("y ~ x + link(type=flexible(probit))", None),
+        ("y ~ x + link(type=probit)", Some("flexible(probit)")),
     ] {
         assert_eq!(
-            mode(formula, link, flexible_link),
+            mode(formula, link),
             Some(true),
-            "{formula} link={link:?} flexible_link={flexible_link} must ask for the link deviation"
+            "{formula} link={link:?} must ask for the link deviation"
         );
     }
-    for (formula, link, flexible_link) in [
-        ("y ~ x", "logit", false),
-        ("y ~ x", "cloglog", false),
-        ("y ~ x", "sas", false),
-        ("y ~ x", "cauchit", false),
-        ("y ~ x", "flexible(logit)", false),
-        ("y ~ x", "logit", true),
-        ("y ~ x + link(type=probit)", "logit", false),
+    for (formula, link) in [
+        ("y ~ x", "logit"),
+        ("y ~ x", "cloglog"),
+        ("y ~ x", "sas"),
+        ("y ~ x", "cauchit"),
+        ("y ~ x", "flexible(logit)"),
+        ("y ~ x + link(type=probit)", "logit"),
     ] {
-        let err = resolve(formula, Some(link), flexible_link)
+        let err = resolve(formula, Some(link))
             .expect_err("a non-probit link argument must be refused");
         assert!(
             matches!(
@@ -4558,44 +4465,35 @@ fn marginal_slope_link_arguments_are_honoured_or_refused_by_name_2999() {
     }
 }
 
-/// gam#2999: through materialization, `flexible_link=True` and `link="flexible(probit)"`
-/// give the Bernoulli marginal-slope fit the link deviation the formula's `linkwiggle()`
-/// gives, an explicit `linkwiggle(...)` still wins, and `link="logit"` is refused.
+/// gam#2999: through materialization, `link="flexible(probit)"` gives the Bernoulli
+/// marginal-slope fit the link deviation the formula's `linkwiggle()` gives, an explicit `linkwiggle(...)` still wins, and `link="logit"` is refused.
 #[test]
 fn bernoulli_marginal_slope_reads_the_link_arguments_2999() {
     let data = workflow_test_dataset();
-    let link_dev = |formula: &str, link: Option<&str>, flexible_link: bool| {
+    let link_dev = |formula: &str, link: Option<&str>| {
         let config = FitConfig {
             slope_formula: Some("1".to_string()),
             z_column: Some("z".to_string()),
             link: link.map(str::to_string),
-            flexible_link,
             ..FitConfig::default()
         };
-        let materialized = materialize(formula, &data, &config).unwrap_or_else(|err| {
-            panic!("{formula} link={link:?} flexible_link={flexible_link}: {err}")
-        });
+        let materialized = materialize(formula, &data, &config)
+            .unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"));
         let FitRequest::BernoulliMarginalSlope(request) = materialized.request else {
             panic!("expected a Bernoulli marginal-slope request");
         };
         request.spec.link_dev.map(|config| format!("{config:?}"))
     };
-    let formula_default = link_dev("event ~ bmi + linkwiggle()", None, false)
+    let formula_default = link_dev("event ~ bmi + linkwiggle()", None)
         .expect("linkwiggle() builds the link deviation");
-    assert_eq!(link_dev("event ~ bmi", None, false), None);
-    assert_eq!(link_dev("event ~ bmi", Some("probit"), false), None);
-    for (link, flexible_link) in [(None, true), (Some("flexible(probit)"), false)] {
-        assert_eq!(
-            link_dev("event ~ bmi", link, flexible_link).as_deref(),
-            Some(formula_default.as_str()),
-            "link={link:?} flexible_link={flexible_link} must build linkwiggle()'s block"
-        );
-    }
+    assert_eq!(link_dev("event ~ bmi", None), None);
+    assert_eq!(link_dev("event ~ bmi", Some("probit")), None);
+    assert_eq!(link_dev("event ~ bmi", Some("flexible(probit)")), Some(formula_default));
     let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")";
     assert_eq!(
-        link_dev(explicit, None, true),
-        link_dev(explicit, None, false),
-        "an explicit linkwiggle(...) wins over flexible_link"
+        link_dev(explicit, Some("flexible(probit)")),
+        link_dev(explicit, None),
+        "an explicit linkwiggle(...) wins over a flexible link"
     );
     let config = FitConfig {
         slope_formula: Some("1".to_string()),
@@ -4625,35 +4523,27 @@ fn bernoulli_marginal_slope_reads_the_link_arguments_2999() {
 #[test]
 fn survival_marginal_slope_reads_the_link_arguments_2999() {
     let data = workflow_test_dataset();
-    let link_dev = |formula: &str, link: Option<&str>, flexible_link: bool| {
+    let link_dev = |formula: &str, link: Option<&str>| {
         let config = FitConfig {
             survival_likelihood: Some("marginal-slope".to_string()),
             slope_formula: Some("1".to_string()),
             z_column: Some("z".to_string()),
             link: link.map(str::to_string),
-            flexible_link,
             ..FitConfig::default()
         };
-        let materialized = materialize(formula, &data, &config).unwrap_or_else(|err| {
-            panic!("{formula} link={link:?} flexible_link={flexible_link}: {err}")
-        });
+        let materialized = materialize(formula, &data, &config)
+            .unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"));
         let FitRequest::SurvivalMarginalSlope(request) = materialized.request else {
             panic!("expected a survival marginal-slope request");
         };
         request.spec.link_dev.map(|config| format!("{config:?}"))
     };
     let formula = "Surv(age_entry, age_exit, event) ~ bmi";
-    let formula_default = link_dev(&format!("{formula} + linkwiggle()"), None, false)
+    let formula_default = link_dev(&format!("{formula} + linkwiggle()"), None)
         .expect("linkwiggle() builds the link deviation");
-    assert_eq!(link_dev(formula, None, false), None);
-    assert_eq!(link_dev(formula, Some("probit"), false), None);
-    for (link, flexible_link) in [(None, true), (Some("flexible(probit)"), false)] {
-        assert_eq!(
-            link_dev(formula, link, flexible_link).as_deref(),
-            Some(formula_default.as_str()),
-            "link={link:?} flexible_link={flexible_link} must build linkwiggle()'s block"
-        );
-    }
+    assert_eq!(link_dev(formula, None), None);
+    assert_eq!(link_dev(formula, Some("probit")), None);
+    assert_eq!(link_dev(formula, Some("flexible(probit)")), Some(formula_default));
 
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
@@ -4894,52 +4784,32 @@ fn the_multinomial_family_has_one_name() {
 }
 
 /// gam#3014: on the standard, location-scale and survival paths every link spelling
-/// is read. `flexible_link` flexes the formula's `link(...)` as it flexes a `link`
-/// argument, a `flexible(...)` in either place makes the choice flexible, and a `link`
+/// is read. A `flexible(...)` in either place makes the choice flexible, and a `link`
 /// argument naming a different base link from the formula's is refused by name.
 #[test]
 fn every_link_spelling_is_read_and_a_disagreeing_link_argument_is_refused_3014() {
     use gam_terms::inference::formula_dsl::LinkMode;
-    let resolve = |formula: &str, link: Option<&str>, flexible_link: bool| {
+    let resolve = |formula: &str, link: Option<&str>| {
         let parsed =
             gam_terms::inference::formula_dsl::parse_formula(formula).expect("main formula");
-        super::validation::resolve_link_spellings(parsed.linkspec.as_ref(), link, flexible_link)
+        super::validation::resolve_link_spellings(parsed.linkspec.as_ref(), link)
     };
-    let choice = |formula: &str, link: Option<&str>, flexible_link: bool| {
-        resolve(formula, link, flexible_link)
-            .unwrap_or_else(|err| {
-                panic!("{formula} link={link:?} flexible_link={flexible_link}: {err}")
-            })
+    let choice = |formula: &str, link: Option<&str>| {
+        resolve(formula, link)
+            .unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"))
             .map(|choice| (choice.link, matches!(choice.mode, LinkMode::Flexible)))
     };
-    assert_eq!(choice("y ~ x", None, false), None);
-    assert_eq!(choice("y ~ x", None, true), Some((LinkFunction::Probit, true)));
-    for (formula, link, flexible_link, expected) in [
-        ("y ~ x + link(type=probit)", None, false, (LinkFunction::Probit, false)),
-        ("y ~ x + link(type=probit)", None, true, (LinkFunction::Probit, true)),
-        ("y ~ x + link(type=logit)", None, true, (LinkFunction::Logit, true)),
-        ("y ~ x + link(type=probit)", Some("probit"), false, (LinkFunction::Probit, false)),
-        ("y ~ x + link(type=probit)", Some("probit"), true, (LinkFunction::Probit, true)),
-        (
-            "y ~ x + link(type=probit)",
-            Some("flexible(probit)"),
-            false,
-            (LinkFunction::Probit, true),
-        ),
-        (
-            "y ~ x + link(type=flexible(probit))",
-            Some("probit"),
-            false,
-            (LinkFunction::Probit, true),
-        ),
-        ("y ~ x", Some("logit"), false, (LinkFunction::Logit, false)),
-        ("y ~ x", Some("logit"), true, (LinkFunction::Logit, true)),
+    assert_eq!(choice("y ~ x", None), None);
+    for (formula, link, expected) in [
+        ("y ~ x + link(type=probit)", None, (LinkFunction::Probit, false)),
+        ("y ~ x + link(type=flexible(logit))", None, (LinkFunction::Logit, true)),
+        ("y ~ x + link(type=probit)", Some("probit"), (LinkFunction::Probit, false)),
+        ("y ~ x + link(type=probit)", Some("flexible(probit)"), (LinkFunction::Probit, true)),
+        ("y ~ x + link(type=flexible(probit))", Some("probit"), (LinkFunction::Probit, true)),
+        ("y ~ x", Some("logit"), (LinkFunction::Logit, false)),
+        ("y ~ x", Some("flexible(logit)"), (LinkFunction::Logit, true)),
     ] {
-        assert_eq!(
-            choice(formula, link, flexible_link),
-            Some(expected),
-            "{formula} link={link:?} flexible_link={flexible_link}"
-        );
+        assert_eq!(choice(formula, link), Some(expected), "{formula} link={link:?}");
     }
     for (formula, link) in [
         ("y ~ x + link(type=probit)", "logit"),
@@ -4947,7 +4817,7 @@ fn every_link_spelling_is_read_and_a_disagreeing_link_argument_is_refused_3014()
         ("y ~ x + link(type=flexible(probit))", "cloglog"),
         ("y ~ x + link(type=logit)", "blended(logit,probit)"),
     ] {
-        let err = resolve(formula, Some(link), false)
+        let err = resolve(formula, Some(link))
             .expect_err("a link argument that disagrees with the formula must be refused");
         let message = err.to_string();
         assert!(
@@ -4957,9 +4827,8 @@ fn every_link_spelling_is_read_and_a_disagreeing_link_argument_is_refused_3014()
             "{formula} link={link}: {message}"
         );
     }
-    // A flexible request of a link the joint wiggle cannot flex is still refused,
-    // now also when the link is named in the formula.
-    assert!(resolve("y ~ x + link(type=sas)", None, true).is_err());
+    // A link the joint wiggle cannot flex is refused.
+    assert!(resolve("y ~ x + link(type=flexible(sas))", None).is_err());
 }
 
 fn with_precision_hyperprior(config: FitConfig) -> FitConfig {

@@ -372,8 +372,6 @@ pub struct FitConfig {
     pub negative_binomial_theta: Option<f64>,
     /// Link: "identity", "logit", "probit", "cloglog", "sas", "beta-logistic", or None.
     pub link: Option<String>,
-    /// Whether to use flexible (wiggle-augmented) link.
-    pub flexible_link: bool,
     /// Optional additive offset column for the primary linear predictor.
     pub offset_column: Option<String>,
     /// Optional additive offset column for the noise/log-scale predictor.
@@ -400,22 +398,6 @@ pub struct FitConfig {
     /// (#2301 — no library-side string default). `Some(_)` on a non-survival
     /// response is a typed configuration error.
     pub survival_likelihood: Option<String>,
-    /// Explicit centering anchor for the baseline time basis, in the data's own
-    /// time units. `None` (the default) lets
-    /// [`resolve_survival_time_anchor_for_mode`] pick it from the likelihood mode
-    /// and the truncation shape of the data: the robust interior median exit for
-    /// marginal-slope and for any genuinely left-truncated dataset (#751/#1790),
-    /// the earliest entry age otherwise.
-    ///
-    /// This is model configuration, not front-end transport (#2631). It used to
-    /// exist only as the CLI's `--survival-time-anchor`, which meant the flag was
-    /// silently dropped on the CLI's own default (transformation / Weibull)
-    /// route — that route delegates to `fit_from_formula`, which had nowhere to
-    /// receive it — and a `gam.fit-request` document could not express the anchor
-    /// even though the flag declares a conflict with `--request`.
-    ///
-    /// [`resolve_survival_time_anchor_for_mode`]: crate::survival::resolve_survival_time_anchor_for_mode
-    pub survival_time_anchor: Option<f64>,
     /// Residual distribution: "gaussian", "logistic", "gumbel".
     pub survival_distribution: String,
     pub threshold_time_k: Option<usize>,
@@ -503,12 +485,6 @@ pub struct FitConfig {
     /// formula family. Front ends must set model-wide spatial knobs here rather
     /// than mutating a request after materialization.
     pub spatial_optimization: SpatialLengthScaleOptimizationOptions,
-    /// Route the fit through the transformation-normal family.  When set, the
-    /// formula terms are treated as the covariate side of the transformation
-    /// model and the response basis is built internally.  Incompatible with
-    /// `noise_formula` and with `Surv(...)` responses.
-    pub transformation_normal: bool,
-
     /// Enable Firth bias reduction for standard single-parameter families.
     pub firth: bool,
 
@@ -598,7 +574,6 @@ impl Default for FitConfig {
             family: None,
             negative_binomial_theta: None,
             link: None,
-            flexible_link: false,
             offset_column: None,
             noise_offset_column: None,
             frailty: FrailtySpec::None,
@@ -611,7 +586,6 @@ impl Default for FitConfig {
             time_degree: 3,
             time_num_internal_knots: 8,
             survival_likelihood: None,
-            survival_time_anchor: None,
             survival_distribution: "gaussian".into(),
             threshold_time_k: None,
             threshold_time_degree: 3,
@@ -634,7 +608,6 @@ impl Default for FitConfig {
             frozen_ctn: None,
             scale_dimensions: false,
             spatial_optimization: SpatialLengthScaleOptimizationOptions::default(),
-            transformation_normal: false,
             firth: false,
             gpu_policy: gam_gpu::GpuPolicy::Auto,
             resource_policy: None,

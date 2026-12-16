@@ -28,10 +28,8 @@ class ScalarFitOptions(TypedDict, total=False):
     expectile_tau: float | Sequence[float] | None
     offset: str | None
     weights: str | None
-    transformation_normal: bool | None
     transformation_normal_stage1: Model | CtnStage1 | None
     survival_likelihood: str | None
-    survival_time_anchor: float | None
     baseline_target: str | None
     baseline_scale: float | None
     baseline_shape: float | None
@@ -48,7 +46,6 @@ class ScalarFitOptions(TypedDict, total=False):
     firth: bool | None
     noise_formula: str | None
     noise_offset: str | None
-    flexible_link: bool | None
     precision_hyperpriors: Any | None
     smooths: Mapping[Any, Any] | None
     config: Mapping[str, Any] | None

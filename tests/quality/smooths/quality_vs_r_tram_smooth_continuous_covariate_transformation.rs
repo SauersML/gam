@@ -231,7 +231,7 @@ fn gam_smooth_transformation_matches_r_tram_on_heart_failure() {
     let gds = encode_recordswith_inferred_schema(headers, records).expect("encode gam dataset");
 
     let cfg = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let result = fit_from_formula("y ~ s(age, k=8)", &gds, &cfg).expect("gam transformation fit");

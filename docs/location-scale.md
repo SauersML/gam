@@ -82,7 +82,7 @@ gamfit.fit(
 ```
 
 `--predict-noise` cannot be combined with `--slope-formula` /
-`--z-column`, with `--transformation-normal`, or with `--firth`.
+`--z-column`, with `--family transformation-normal`, or with `--firth`.
 
 ## Deviance and log-likelihood
 
@@ -172,7 +172,7 @@ the same `.predict(...)` interface. See
 For heteroscedastic but otherwise Gaussian-shaped residuals, use
 location-scale. For residuals whose entire conditional distribution
 deviates from Gaussian (skew, heavy tails), use
-`transformation_normal=True` to fit a conditional transformation model
+`family="transformation-normal"` to fit a conditional transformation model
 that maps the response to `N(0, 1)` given covariates; see
 [marginal-slope.md](marginal-slope.md).
 

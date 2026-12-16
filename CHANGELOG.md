@@ -29,6 +29,10 @@
   - **REML on arrays.** `gamfit.reml` has one function per problem, on anything that NumPy reads as
     numbers. The `state` of a fit gives its gradient: `fit["state"].backward(grad_fitted=...)`. The
     `*_backward`, `*_positions` and `*_latent` functions are gone.
+  - **Fit options with two spellings.** `link="flexible(probit)"` replaces `flexible_link=True`, and
+    `family="transformation-normal"` replaces `transformation_normal=True` and the command line's
+    `--transformation-normal`. `survival_time_anchor=` is gone: the likelihood and the data choose
+    the anchor of a survival fit.
   - **Response geometry.** `predict(include_tangent=)` is gone; predictions are points of the space.
     Fixed: a fit ignored fourteen options that it cannot use, such as `negative_binomial_theta`; it
     refuses all of them now.

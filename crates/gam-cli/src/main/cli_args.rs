@@ -224,7 +224,6 @@ pub(crate) struct FitArgs {
             "frailty_kind",
             "frailty_sd",
             "hazard_loading",
-            "transformation_normal",
             "firth",
             "family",
             "negative_binomial_theta",
@@ -295,11 +294,6 @@ pub(crate) struct FitArgs {
     /// Hazard loading for `hazard-multiplier` frailty.
     #[arg(long = "hazard-loading", value_enum)]
     pub(crate) hazard_loading: Option<HazardLoadingArg>,
-    /// Fit a conditional transformation-normal model: h(Y|x) ~ N(0,1).
-    /// Uses the main formula for the covariate-side smooth terms and
-    /// automatically builds the response-direction monotone basis.
-    #[arg(long = "transformation-normal", default_value_t = false)]
-    pub(crate) transformation_normal: bool,
     /// Enable Firth bias-reduced score for binomial-family fits. Adds the
     /// Jeffreys-prior penalty so MLE remains finite under complete or quasi
     /// separation, at the cost of slower IRLS convergence. Has no effect on

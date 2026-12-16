@@ -755,7 +755,7 @@ def test_transformation_normal_pgs_conditional_mean_tracks_response(
     model = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
     # Transformation-normal models return the per-row response-scale conditional
@@ -800,7 +800,7 @@ def test_transformation_normal_predicts_without_raw_pgs(
     model = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
 
@@ -854,7 +854,7 @@ def test_bernoulli_marginal_slope_roundtrip_tracks_calibrated_score(
     calib = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
     df["pgs_ctn_z"] = np.asarray(calib.transformation_score(df), dtype=float)

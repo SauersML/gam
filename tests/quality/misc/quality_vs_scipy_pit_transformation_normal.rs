@@ -272,7 +272,7 @@ fn transformation_normal_held_out_pit_is_uniform() {
     // ---- materialize the transformation-normal request, then pin the
     //      response basis complexity to the spec (degree 3, 5 internal knots) -
     let cfg = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let mut materialized =

@@ -239,7 +239,7 @@ impl std::fmt::Display for WorkflowError {
                         "marginal-slope family controls"
                     }
                 };
-                write!(f, "transformation_normal cannot be combined with {control}")
+                write!(f, "the transformation-normal family cannot be combined with {control}")
             }
             WorkflowError::Data(source) => std::fmt::Display::fmt(source, f),
             WorkflowError::WarmStartRefused { refusal } => match refusal {

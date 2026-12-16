@@ -82,7 +82,7 @@ fn gam_transformation_normal_normalizes_wine_price_at_least_as_well_as_boxcox() 
     );
 
     // ---- fit with gam: intercept-only transformation-to-normality model ------
-    // `transformation_normal = true` selects gam's conditional-transformation
+    // `family = "transformation-normal"` selects gam's conditional-transformation
     // family; `price ~ 1` makes the covariate design constant-only (the
     // unconditional Box-Cox setting). gam fits a flexible monotone spline
     // transform and calibrates the fitted values to standard-normal PIT scores,
@@ -96,12 +96,12 @@ fn gam_transformation_normal_normalizes_wine_price_at_least_as_well_as_boxcox() 
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode price column");
 
     let cfg = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let result = fit_from_formula("price ~ 1", &data, &cfg).expect("gam transformation-normal fit");
     let FitResult::TransformationNormal(fit) = result else {
-        panic!("expected a TransformationNormal fit result for transformation_normal=true");
+        panic!("expected a TransformationNormal fit result for the transformation-normal family");
     };
 
     // The intercept-only covariate design must be a single constant column, so

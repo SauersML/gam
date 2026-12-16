@@ -139,19 +139,12 @@ pub(crate) fn resolve_fit_request_config(
     fit_config.expectile_tau = json_config.expectile_tau;
     fit_config.offset_column = json_config.offset;
     fit_config.weight_column = json_config.weights;
-    if let Some(flag) = json_config.transformation_normal {
-        fit_config.transformation_normal = flag;
-    }
     // `survival_likelihood` is `Option<String>` end to end (#2301): pass the
     // caller's choice straight through — `None` (unset) stays unset so the
     // `Surv(...)` seam resolves the one canonical default, and `Some(mode)`
     // carries the explicit request (including onto a non-survival response,
     // where it is a typed rejection).
     fit_config.survival_likelihood = json_config.survival_likelihood;
-    // Passed through unvalidated on purpose: `FitConfig::resolve()` below is the
-    // canonical validation seam, so the anchor is checked in exactly one place
-    // and a direct Rust caller cannot bypass what this document layer enforces.
-    fit_config.survival_time_anchor = json_config.survival_time_anchor;
     if let Some(distribution) = json_config.survival_distribution {
         fit_config.survival_distribution = distribution;
     }
@@ -220,9 +213,6 @@ pub(crate) fn resolve_fit_request_config(
         fit_config.frozen_ctn = Some(crate::inference::ctn::FrozenCtn(Box::new(model.payload().clone())));
     }
     fit_config.link = json_config.link;
-    if let Some(flag) = json_config.flexible_link {
-        fit_config.flexible_link = flag;
-    }
     if let Some(flag) = json_config.scale_dimensions {
         fit_config.scale_dimensions = flag;
     }
@@ -506,14 +496,12 @@ mod tests {
                 cli: {
                     let mut input = base_cli();
                     input.family = Some("binomial".to_string());
-                    input.link = Some("probit".to_string());
-                    input.flexible_link = true;
+                    input.link = Some("flexible(probit)".to_string());
                     input
                 },
                 json: json!({
                     "family": "binomial",
-                    "link": "probit",
-                    "flexible_link": true
+                    "link": "flexible(probit)"
                 }),
             },
             ParityCase {
@@ -600,12 +588,12 @@ mod tests {
                 cli: {
                     let mut input = base_cli();
                     input.firth = true;
-                    input.transformation_normal = true;
+                    input.family = Some("transformation-normal".to_string());
                     input
                 },
                 json: json!({
                     "firth": true,
-                    "transformation_normal": true
+                    "family": "transformation-normal"
                 }),
             },
             ParityCase {

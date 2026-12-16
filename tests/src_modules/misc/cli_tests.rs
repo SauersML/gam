@@ -1115,7 +1115,6 @@ fn location_scale_fit_args(
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -1203,7 +1202,6 @@ fn cli_fit_request_replaces_formula_and_scientific_flags() {
     for conflicting_args in [
         vec!["y ~ x"],
         vec!["--family", "auto"],
-        vec!["--transformation-normal"],
     ] {
         let mut argv = vec![
             "gam",
@@ -1506,7 +1504,6 @@ fn cli_scale_dimensions_fit_keeps_one_duchon_penalty_structure_for_every_family(
             frailty_kind: None,
             frailty_sd: None,
             hazard_loading: None,
-            transformation_normal: false,
             firth: false,
             family: family.to_string(),
             negative_binomial_theta: None,
@@ -1634,7 +1631,6 @@ fn cli_and_engine_agree_on_the_left_truncated_survival_anchor_2631() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -1720,7 +1716,6 @@ fn cli_weibull_route_anchors_left_truncated_data_at_the_median_exit_2631() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -2229,7 +2224,6 @@ fn cli_surv_predict_noise_routes_to_survival_location_scale() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -2461,7 +2455,6 @@ fn cli_bernoulli_marginal_slope_fit_saves_covariance_so_default_predict_succeeds
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: true,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -2579,7 +2572,6 @@ fn cli_bernoulli_marginal_slope_rejects_z_column_in_main_formula() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -2624,7 +2616,6 @@ fn cli_bernoulli_marginal_slope_rejects_z_column_in_slope_formula() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -3085,7 +3076,6 @@ fn cli_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -3224,7 +3214,6 @@ fn binomial_link_fit_args(data: PathBuf, out: PathBuf, formula: &str) -> FitArgs
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -3375,7 +3364,6 @@ fn cli_firth_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: true,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -7296,7 +7284,7 @@ fn evaluate_survival_baseline_handles_nearzero_gompertz_makeham_shape() {
 
 #[test]
 fn parse_link_choice_rejects_flexible_beta_logistic() {
-    let err = parse_link_choice(Some("flexible(beta-logistic)"), false)
+    let err = parse_link_choice(Some("flexible(beta-logistic)"))
         .expect_err("flexible(beta-logistic) should be rejected");
     assert!(
         err.to_string()
@@ -7306,7 +7294,7 @@ fn parse_link_choice_rejects_flexible_beta_logistic() {
 
 #[test]
 fn parse_link_choice_rejects_flexible_sas() {
-    let err = parse_link_choice(Some("flexible(sas)"), false)
+    let err = parse_link_choice(Some("flexible(sas)"))
         .expect_err("flexible(sas) should be rejected");
     assert!(
         err.to_string()
@@ -7316,7 +7304,7 @@ fn parse_link_choice_rejects_flexible_sas() {
 
 #[test]
 fn parse_link_choice_rejects_flexible_blended_link() {
-    let err = parse_link_choice(Some("flexible(blended(logit,probit))"), false)
+    let err = parse_link_choice(Some("flexible(blended(logit,probit))"))
         .expect_err("flexible(blended(...)) should be rejected");
     assert!(
         err.to_string()
@@ -7326,33 +7314,23 @@ fn parse_link_choice_rejects_flexible_blended_link() {
 
 #[test]
 fn parse_link_choice_accepts_binomial_aliases() {
-    let probit = parse_link_choice(Some("binomial-probit"), false)
+    let probit = parse_link_choice(Some("binomial-probit"))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-probit", e))
         .expect("link choice");
     assert!(matches!(probit.link, LinkFunction::Probit));
     assert!(probit.mixture_components.is_none());
 
-    let logit = parse_link_choice(Some("binomial-logit"), false)
+    let logit = parse_link_choice(Some("binomial-logit"))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-logit", e))
         .expect("link choice");
     assert!(matches!(logit.link, LinkFunction::Logit));
     assert!(logit.mixture_components.is_none());
 
-    let cloglog = parse_link_choice(Some("binomial-cloglog"), false)
+    let cloglog = parse_link_choice(Some("binomial-cloglog"))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-cloglog", e))
         .expect("link choice");
     assert!(matches!(cloglog.link, LinkFunction::CLogLog));
     assert!(cloglog.mixture_components.is_none());
-}
-
-#[test]
-fn parse_link_choice_flexible_shorthand_defaults_to_probit() {
-    let choice = parse_link_choice(None, true)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse flexible shorthand", e))
-        .expect("link choice");
-    assert!(matches!(choice.mode, LinkMode::Flexible));
-    assert!(matches!(choice.link, LinkFunction::Probit));
-    assert!(choice.mixture_components.is_none());
 }
 
 fn parse_survival_inverse_link(
@@ -7483,7 +7461,7 @@ fn parse_survival_inverse_link_supports_loglog_and_cauchit() {
 
 #[test]
 fn flexible_link_injects_default_linkwiggle_config() {
-    let link_choice = parse_link_choice(Some("flexible(logit)"), false)
+    let link_choice = parse_link_choice(Some("flexible(logit)"))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse flexible link choice", e));
     let cfg = effectivelinkwiggle_formulaspec(None, link_choice.as_ref())
         .unwrap_or_else(|| panic!("{} failed", "flexible link should inject wiggle config"));

@@ -128,10 +128,8 @@ def fit(
     expectile_tau: float | Sequence[float] | None = None,
     offset: str | None = None,
     weights: str | None = None,
-    transformation_normal: bool | None = None,
     transformation_normal_stage1: Model | CtnStage1 | None = None,
     survival_likelihood: str | None = None,
-    survival_time_anchor: float | None = None,
     baseline_target: str | None = None,
     baseline_scale: float | None = None,
     baseline_shape: float | None = None,
@@ -148,7 +146,6 @@ def fit(
     firth: bool | None = None,
     noise_formula: str | None = None,
     noise_offset: str | None = None,
-    flexible_link: bool | None = None,
     warm_start_from: Model | None = None,
     precision_hyperpriors: Any | None = None,
     response_geometry: str | None = None,
@@ -181,7 +178,8 @@ def fit(
         such as ``"bernoulli(probit)"``. Specialized values include
         ``"gaussian-location-scale"`` when ``noise_formula`` is supplied,
         ``"bernoulli-marginal-slope"``, ``"royston-parmar"``, and
-        ``"transformation-normal"``. With ``family="auto"`` (the default) the
+        ``"transformation-normal"``, a conditional transformation model
+        ``h(Y | x) ~ N(0, 1)``. With ``family="auto"`` (the default) the
         response's values select the family on the bare ``y ~ s(x)`` path: a
         ``{0, 1}`` column is binomial/logit, a non-negative integer **count**
         column (finite, ``>= 0``, integer-valued, with at least one value
@@ -208,9 +206,6 @@ def fit(
         Name of the offset column. Corresponds to ``--offset-column``.
     weights:
         Name of the observation-weight column. Corresponds to ``--weights-column``.
-    transformation_normal:
-        Fit a conditional transformation-normal model (``h(Y|x) ~ N(0,1))``).
-        Corresponds to ``--transformation-normal``.
     transformation_normal_stage1:
         CTN recipe with explicit fold or group columns, or an already fitted
         standalone CTN :class:`Model` to freeze without refitting. Returns a
@@ -225,16 +220,6 @@ def fit(
         ``"latent"``, or ``"latent-binary"``. When omitted, every frontend
         resolves the same canonical default, ``"transformation"``.
         Corresponds to ``--survival-likelihood``.
-    survival_time_anchor:
-        Explicit centering anchor for the survival baseline time basis, in the
-        data's own time units. When omitted the fit picks it from the likelihood
-        mode and the truncation shape of the data: the robust interior median
-        exit for ``"marginal-slope"`` and for any genuinely left-truncated
-        dataset (any row entering above the time origin), the earliest entry age
-        otherwise. Re-centering is an exact affine reparameterization of the
-        baseline offset, so this selects the frame the smoothing selection sees
-        rather than the model being fitted. Corresponds to the fit-request
-        document key ``survival_time_anchor``.
     baseline_target:
         Parametric baseline target for survival models. One of ``"linear"``,
         ``"weibull"``, ``"gompertz"``, ``"gompertz-makeham"``. Corresponds to
@@ -263,7 +248,8 @@ def fit(
         every column is centred on the marginal-index span and refuses one
         that is not. Corresponds to repeated ``--residual-column``.
     link:
-        Override the default link function. Corresponds to ``--link``.
+        The link function, such as ``"probit"``. ``"flexible(probit)"`` starts from that
+        link and estimates its shape from the data.
     slope_formula:
         Secondary formula for the slope / score-warp submodel. Corresponds to
         ``--slope-formula``.
@@ -321,11 +307,6 @@ def fit(
         predictor, which is how an externally known baseline is held fixed
         while ``slope_formula`` is estimated (see ``docs/marginal-slope.md``).
         Corresponds to ``FitConfig.noise_offset_column``.
-    flexible_link:
-        Estimate a flexible (wiggly) link function rather than holding the
-        link fixed at its canonical/parametric form, letting the data shape
-        the response transformation. Corresponds to the CLI flexible-link path
-        (``FitConfig.flexible_link``).
     warm_start_from:
         A fitted :class:`Model` of the same formula to resume from. The model
         records its certified outer point (smoothing parameters, any
@@ -402,10 +383,8 @@ def fit(
             "expectile_tau": expectile_tau,
             "offset": offset,
             "weights": weights,
-            "transformation_normal": transformation_normal,
             "transformation_normal_stage1": transformation_normal_stage1,
             "survival_likelihood": survival_likelihood,
-            "survival_time_anchor": survival_time_anchor,
             "baseline_target": baseline_target,
             "baseline_scale": baseline_scale,
             "baseline_shape": baseline_shape,
@@ -422,7 +401,6 @@ def fit(
             "firth": firth,
             "noise_formula": noise_formula,
             "noise_offset": noise_offset,
-            "flexible_link": flexible_link,
             "precision_hyperpriors": precision_hyperpriors,
             "smooths": smooths,
             "config": config,
