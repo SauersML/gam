@@ -2708,25 +2708,21 @@
         const MULTIDIR_MAX_OPERATIONS: usize = 34 * 10 + 17 * 5 + 32;
         const _: () = assert!(MULTIDIR_MAX_OPERATIONS == 457);
         let accumulated = MULTIDIR_MAX_OPERATIONS as f64 * f64::EPSILON;
-        let gamma =
-            LatentExactExpansion::next_up(accumulated / (1.0 - accumulated));
-        let relative_roundoff =
-            LatentExactExpansion::next_up(gamma * certified.absolute_term_mass);
+        let gamma = (accumulated / (1.0 - accumulated)).next_up();
+        let relative_roundoff = (gamma * certified.absolute_term_mass).next_up();
         let gradual_underflow =
             MULTIDIR_MAX_OPERATIONS as f64 * f64::from_bits(1);
-        let forward_error_bound =
-            LatentExactExpansion::next_up(relative_roundoff + gradual_underflow);
+        let forward_error_bound = (relative_roundoff + gradual_underflow).next_up();
         let multidir = -1.1184771812986583_f64;
-        let observed_error =
-            LatentExactExpansion::next_up((multidir - certified.value).abs());
+        let observed_error = (multidir - certified.value).abs().next_up();
         assert!(
             observed_error <= forward_error_bound,
             "MultiDir escaped its derived K=4 composition band: error={observed_error:e}, \
              bound={forward_error_bound:e}"
         );
         let rounding_cell_radius = 0.5
-            * (certified.value - LatentExactExpansion::next_down(certified.value))
-                .min(LatentExactExpansion::next_up(certified.value) - certified.value);
+            * (certified.value - certified.value.next_down())
+                .min(certified.value.next_up() - certified.value);
         assert!(
             forward_error_bound >= rounding_cell_radius,
             "the ill-conditioned MultiDir channel must be typed cancellation-unresolved: \
@@ -2850,7 +2846,7 @@
             magnitude >= f64::MIN_POSITIVE,
             "the leading moment must be a normal binary64, got {magnitude:e}"
         );
-        let cell_radius = 0.5 * (LatentExactExpansion::next_up(magnitude) - magnitude);
+        let cell_radius = 0.5 * (magnitude.next_up() - magnitude);
         assert_eq!(
             cell_radius,
             2.0_f64.powi(-1074),
