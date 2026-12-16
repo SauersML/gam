@@ -76,6 +76,7 @@ fn fd_gradient_from_externalcost(
     rho: &Array1<f64>,
     h: f64,
 ) -> Array1<f64> {
+    gam::init_parallelism();
     numerical_gradient_central_diff(
         |rho| {
             evaluate_externalcost(
@@ -465,6 +466,7 @@ fn standalone_laml_cost(
 /// Single penalty: R has rank(S1) rows, structural_rank = min(rank, p) should be correct.
 #[test]
 fn test_single_penalty_logit_gradient() {
+    gam::init_parallelism();
     let (x, y) = test_design(60, 5);
     let n = y.len();
     let mut s1 = Array2::<f64>::zeros((5, 5));
@@ -532,6 +534,7 @@ fn test_single_penalty_logit_gradient() {
 /// structural_rank = min(4+2, 5) = 5 but actual rank = 4.
 #[test]
 fn test_two_overlapping_penalties_logit_gradient() {
+    gam::init_parallelism();
     let (x, y) = test_design(60, 5);
     let n = y.len();
     let mut s1 = Array2::<f64>::zeros((5, 5));
@@ -599,6 +602,7 @@ fn test_two_overlapping_penalties_logit_gradient() {
 /// structural_rank = min(2+2, 5) = 4, actual rank = 4. Should be correct.
 #[test]
 fn test_two_nonoverlapping_penalties_logit_gradient() {
+    gam::init_parallelism();
     let (x, y) = test_design(60, 5);
     let n = y.len();
     let mut s1 = Array2::<f64>::zeros((5, 5));
@@ -742,6 +746,7 @@ fn test_gaussian_gradient_vs_fd() {
 
 #[test]
 fn test_probit_single_penalty_gradient() {
+    gam::init_parallelism();
     let (x, y) = test_design(60, 5);
     let n = y.len();
     let mut s1 = Array2::<f64>::zeros((5, 5));
@@ -794,6 +799,7 @@ fn test_probit_single_penalty_gradient() {
 
 #[test]
 fn test_probit_overlapping_penalties_gradient() {
+    gam::init_parallelism();
     let (x, y) = test_design(60, 5);
     let n = y.len();
     let mut s1 = Array2::<f64>::zeros((5, 5));

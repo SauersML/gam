@@ -15,12 +15,19 @@
 //! truncated normal, transporting each rule onto the feasible interval, where the integrand is
 //! smooth and the rule converges geometrically. The fixture is the sweep's seed-0 cell,
 //! exported from `bench/pygam_compare/worker.py::make_data`.
+//!
+//! The binary registers the program's Laplace corrector, as `src/lib.rs` does for the wheel;
+//! without one this fit is refused.
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 
 const P1_N100: &str = include_str!("fixtures/inverse_gaussian_canonical_p1_n100.csv");
+
+fn install_production_correctors() {
+    gam_inference::register_fit_hooks();
+}
 
 fn dataset(csv_text: &str) -> EncodedDataset {
     let mut reader = csv::Reader::from_reader(csv_text.as_bytes());
@@ -38,6 +45,7 @@ fn dataset(csv_text: &str) -> EncodedDataset {
 }
 
 fn assert_canonical_fit_certifies(label: &str, formula: &str, csv_text: &str) {
+    install_production_correctors();
     let data = dataset(csv_text);
     let config = FitConfig {
         family: Some("inverse-gaussian".to_string()),
