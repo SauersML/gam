@@ -20,7 +20,6 @@ mod basis;
 mod event_history_ffi;
 mod ffi;
 mod io;
-mod joint_event_ffi;
 mod manifold;
 mod multinomial;
 mod reml;
