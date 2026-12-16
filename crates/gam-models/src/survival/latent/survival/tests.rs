@@ -3245,6 +3245,50 @@
         assert!((from_zero - (kernel - 0.3)).abs() <= 4.0 * f64::EPSILON);
     }
 
+    /// The row built from its masses alone, entered at time zero: the values are the
+    /// kernels, and the score and information are the derivatives of the values.
+    #[test]
+    fn a_row_from_its_masses_has_the_frailty_score_of_its_kernels() {
+        let quadctx = QuadratureContext::new();
+        let (exit, right, hazard, mu) = (0.8_f64, 1.3, 0.1_f64, -0.2);
+        let kernel = |mass: f64, k: usize, sigma: f64| {
+            log_kernel_bundle(&quadctx, mass, mu, sigma, k)
+                .expect("kernel")
+                .get(k)
+        };
+        for (kind, row) in [
+            ("right", LatentSurvivalRow::right_censored(0.0, exit, 0.0, 0.0)),
+            ("exact", LatentSurvivalRow::exact_event(0.0, exit, 0.0, 0.0, hazard, 0.0)),
+            ("interval", LatentSurvivalRow::interval_censored(0.0, exit, right, 0.0, 0.0, 0.0)),
+        ] {
+            let value = |log_sigma: f64| {
+                let sigma = log_sigma.exp();
+                match kind {
+                    "right" => kernel(exit, 0, sigma),
+                    "exact" => hazard.ln() + kernel(exit, 1, sigma),
+                    _ => (kernel(exit, 0, sigma).exp() - kernel(right, 0, sigma).exp()).ln(),
+                }
+            };
+            let log_sigma = -0.7;
+            let [log_lik, score, information] =
+                latent_survival_row_frailty_score(&quadctx, &row, mu, log_sigma.exp())
+                    .expect("row from masses");
+            let h = 1e-2;
+            let (up, down) = (value(log_sigma + h), value(log_sigma - h));
+            let (up2, down2) = (value(log_sigma + 2.0 * h), value(log_sigma - 2.0 * h));
+            let slope = (8.0 * (up - down) - (up2 - down2)) / (12.0 * h);
+            let bend =
+                (16.0 * (up + down) - (up2 + down2) - 30.0 * value(log_sigma)) / (12.0 * h * h);
+            assert!((log_lik - value(log_sigma)).abs() <= 1e-12, "{kind}: value {log_lik}");
+            assert!((score - slope).abs() <= 1e-7, "{kind}: score {score}, {slope}");
+            assert!(
+                (information + bend).abs() <= 1e-7,
+                "{kind}: information {information}, {}",
+                -bend
+            );
+        }
+    }
+
     #[test]
     fn latent_interval_log_difference_matches_closed_form_curvature_2565() {
         // With A = exp(a), B = 1/2, and a = 0,
