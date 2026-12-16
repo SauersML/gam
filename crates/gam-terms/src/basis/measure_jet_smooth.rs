@@ -1276,14 +1276,36 @@ fn representer_section_log_length_jets(
         symmetric_product(&image_second, &image) + image_first.t().dot(&image_first) * 2.0;
     let mut motion_first = Array2::<f64>::zeros((width, chart.kept.len()));
     let mut motion_second = Array2::<f64>::zeros((width, chart.kept.len()));
-    for (column, &(k, sign)) in chart.kept.iter().enumerate() {
-        for i in 0..width {
-            let slope = chart.first_difference(i, k);
-            let bend = (0..width)
-                .map(|l| chart.second_difference(i, l, k) * gram_first[(i, l)] * gram_first[(l, k)])
-                .sum::<f64>();
-            motion_first[(i, column)] = sign * slope * gram_first[(i, k)];
-            motion_second[(i, column)] = sign * (slope * gram_second[(i, k)] + 2.0 * bend);
+    // `width² · kept` divided differences, the slowest step at many centers. Two matrix
+    // products could replace them, but only by dividing by `λ_i − λ_k` afterwards, which
+    // loses the digits of close directions.
+    let columns: Vec<Vec<(f64, f64)>> = chart
+        .kept
+        .par_iter()
+        .map(|&(k, sign)| {
+            let towards = gram_first.row(k);
+            (0..width)
+                .map(|i| {
+                    let slope = chart.first_difference(i, k);
+                    let bend = gram_first
+                        .row(i)
+                        .iter()
+                        .zip(towards)
+                        .enumerate()
+                        .map(|(l, (&from, &to))| chart.second_difference(i, l, k) * from * to)
+                        .sum::<f64>();
+                    (
+                        sign * slope * towards[i],
+                        sign * (slope * gram_second[(i, k)] + 2.0 * bend),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    for (column, values) in columns.into_iter().enumerate() {
+        for (i, (first, second)) in values.into_iter().enumerate() {
+            motion_first[(i, column)] = first;
+            motion_second[(i, column)] = second;
         }
     }
     let motion_first = basis.dot(&motion_first);
