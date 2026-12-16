@@ -8400,7 +8400,6 @@ fn slope_jacobian_reads_probit_scale_from_state_at_beta_zero() {
         let state = FamilyLinearizationState {
             beta: &beta_zero,
             family_scalars: None,
-            channel_hessian: None,
             probit_frailty_scale: s,
         };
         cb.effective_jacobian_at(&state)
@@ -8493,7 +8492,6 @@ fn slope_jacobian_hyperbolic_correction_matches_fd_with_scalars() {
     let state = FamilyLinearizationState {
         beta: &beta,
         family_scalars: Some(scalars),
-        channel_hessian: None,
         probit_frailty_scale: s_f,
     };
     let jac = cb
@@ -8559,7 +8557,6 @@ fn slope_jacobian_hyperbolic_correction_matches_fd_with_scalars() {
     let state_none = FamilyLinearizationState {
         beta: &beta,
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: s_f,
     };
     let jac_none = cb

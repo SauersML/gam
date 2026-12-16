@@ -28,7 +28,7 @@ pub use gam_problem::{CustomFamilyError, ParameterBlockSpec, ParameterBlockState
 // `custom_family` glob above. Named re-exports here keep the prior
 // `crate::custom_family::{AdditiveBlockJacobian, …}` paths resolving.
 pub use gam_problem::{
-    AdditiveBlockJacobian, BlockEffectiveJacobian, BlockWorkingSet, EvalMode, FamilyChannelHessian,
+    AdditiveBlockJacobian, BlockEffectiveJacobian, BlockWorkingSet, EvalMode,
     FamilyLinearizationState, PenaltyMatrix,
 };
 

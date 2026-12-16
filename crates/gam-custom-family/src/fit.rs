@@ -166,21 +166,8 @@ fn pre_fit_declares_linear_constraints<F: CustomFamily + ?Sized>(
     })
 }
 
-/// Re-run the identifiability audit at the converged raw-coordinate state when a
-/// family exposes dynamic primary scalars, and refuse on any verdict change.
-///
-/// The converged verdict is measured by the SAME audit function that produced the
-/// pilot verdict. For a channel-aware family that is
-/// `channel_aware_audit_at_operating_scalars`, re-run at the converged operating
-/// scalars over the raw specs and over the canonical reduced specs. Re-measuring with
-/// the penalty-augmented flat audit instead reported every penalty-covered design
-/// alias as recovered, so an unchanged model refused after convergence (#2627 finding
-/// 9). Flat-routed families keep the flat audit.
-///
-/// A channel-aware verdict refuses when a rank or fatality changes: the raw problem's,
-/// or that of the problem the fit ran through the pilot's gauge. A drop set that names
-/// other members of the same alias classes is a representative swap. It is logged, and
-/// it does not refuse. See `ConvergedChannelAwareVerdict::refuses`.
+/// Refuse a fit whose reduction no longer describes the model at its mode. Only a
+/// family that exposes scalars has Jacobians that move with the coefficients.
 fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     family: &F,
     raw_specs: &[ParameterBlockSpec],
@@ -197,77 +184,16 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     else {
         return Ok(());
     };
-    let (drift, refuses, pilot_gauge_rank) = if canonical.used_channel_aware_audit {
-        let verdict = gam_identifiability::canonical::converged_channel_aware_verdict(
-            raw_specs,
-            canonical,
-            family_scalars,
-        )?;
-        let refuses = verdict.refuses();
-        let pilot_gauge_rank = verdict.pilot_gauge_rank();
-        if verdict.representative_swap() {
-            let newly_dropped: Vec<String> = verdict
-                .drift
-                .newly_dropped
-                .iter()
-                .map(|dropped| format!("{}[{}]", dropped.block, dropped.column))
-                .collect();
-            log::debug!(
-                "[AUDIT-DRIFT] converged identifiability accepted a representative swap: the pivot \
-                 chose other members of the same alias classes (rank {}, pilot gauge rank {} at \
-                 convergence); newly_dropped=[{}] recovered=[{}]",
-                verdict.drift.current_rank,
-                pilot_gauge_rank,
-                newly_dropped.join(", "),
-                verdict.drift.recovered.join(", "),
-            );
-        }
-        if verdict.recovered_under_identity_gauge() {
-            log::debug!(
-                "[AUDIT-DRIFT] converged identifiability accepted a recovery on the identity \
-                 gauge: the fit ran every raw column, and convergence identifies rank {} where \
-                 the pilot identified {}; recovered=[{}]",
-                verdict.drift.current_rank,
-                verdict.drift.pilot_rank,
-                verdict.drift.recovered.join(", "),
-            );
-        }
-        (verdict.drift, refuses, Some(pilot_gauge_rank))
-    } else {
-        let beta = flatten_state_betas(&raw_states, raw_specs);
-        let current = gam_identifiability::audit::audit_identifiability_at(
-            raw_specs,
-            &gam_problem::FamilyLinearizationState {
-                beta: &beta.to_vec(),
-                family_scalars: Some(family_scalars),
-                channel_hessian: None,
-                probit_frailty_scale: family.identifiability_probit_frailty_scale(),
-            },
-        )
-        .map_err(|error| CustomFamilyError::Optimization {
-            context: "converged identifiability audit",
-            reason: error.to_string(),
-        })?;
-        let drift = gam_identifiability::audit::audit_verdict_drift(&canonical.audit, &current);
-        let refuses = drift.verdict_changed();
-        (drift, refuses, None)
-    };
-    if refuses {
-        return Err(CustomFamilyError::Optimization {
-            context: "converged identifiability audit",
-            reason: format!(
-                "identifiability verdict changed after convergence: pilot_rank={} current_rank={} pilot_fatal={} current_fatal={} newly_dropped={} recovered={} pilot_gauge_rank={}",
-                drift.pilot_rank,
-                drift.current_rank,
-                drift.pilot_fatal,
-                drift.current_fatal,
-                drift.newly_dropped.len(),
-                drift.recovered.len(),
-                pilot_gauge_rank.map_or_else(|| "n/a (flat audit)".to_string(), |rank| rank.to_string()),
-            ),
-        });
-    }
-    Ok(())
+    let beta = flatten_state_betas(&raw_states, raw_specs);
+    gam_identifiability::canonical::check_converged_identifiability(
+        raw_specs,
+        canonical,
+        &gam_problem::FamilyLinearizationState {
+            beta: &beta.to_vec(),
+            family_scalars: Some(family_scalars),
+            probit_frailty_scale: family.identifiability_probit_frailty_scale(),
+        },
+    )
 }
 
 /// Lift a reduced-space conditional covariance and retain the exact active
@@ -468,19 +394,12 @@ pub(crate) fn assemble_custom_family_fit_result(
     Ok(fit)
 }
 
-/// Install the channel-aware `AdditiveBlockJacobian` callbacks declared by a
-/// family's [`CustomFamily::output_channel_assignment`].
+/// Give every block the output channel its family declares in
+/// [`CustomFamily::output_channel_assignment`], so the identifiability audit does
+/// not read a covariate basis shared by two predictors as an alias (#558). A block
+/// with its own `jacobian_callback` keeps it.
 ///
-/// Multi-output families that build their specs by hand (or through the
-/// low-level `fit_custom_family` API) declare their per-block output channel
-/// here so the pre-fit identifiability audit routes channel-aware instead of
-/// mistaking a shared covariate basis for cross-block aliases (#558). Blocks
-/// that already carry an explicit `jacobian_callback` are left untouched
-/// (the family wired its own, possibly β-dependent, multi-output Jacobian).
-///
-/// Returns `None` when the family declares no assignment (single-output flat
-/// route, the default) so the caller can keep borrowing the original specs
-/// without an allocation.
+/// `None` means there is nothing to add.
 pub(crate) fn wire_output_channels<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -500,25 +419,17 @@ pub(crate) fn wire_output_channels<F: CustomFamily + ?Sized>(
     }
     let n_family_outputs = channels.iter().copied().max().map(|m| m + 1).unwrap_or(1);
     if n_family_outputs <= 1 {
-        // A single output channel is exactly the flat route — nothing to wire.
         return Ok(None);
     }
-    // When every block already carries an explicit (family-wired) callback,
-    // the channel-aware route is already taken — avoid cloning the specs.
     if specs.iter().all(|s| s.jacobian_callback.is_some()) {
         return Ok(None);
     }
     let mut wired = specs.to_vec();
     for (idx, spec) in wired.iter_mut().enumerate() {
-        // Respect a family-supplied callback (e.g. multinomial / location-scale
-        // already wire their own multi-output, possibly β-dependent Jacobian).
         if spec.jacobian_callback.is_some() {
             continue;
         }
         let own_output = channels[idx];
-        // The block's effective design at β=0 (with no callback) is exactly
-        // its linear design — the additive-block Jacobian for an `η_r = X_r β_r`
-        // channel.
         let dense = spec.effective_design("wire_output_channels").map_err(|e| {
             CustomFamilyError::DimensionMismatch {
                 reason: format!("block {idx} effective design for channel wiring: {e}"),
@@ -2431,126 +2342,20 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    // Multi-output families that omitted the per-block channel callback get it
-    // installed here from their declared `output_channel_assignment`, so the
-    // identifiability audit routes channel-aware (single source of truth for
-    // the channel-wiring; no per-test/per-builder duplication — #558).
     let wired = wire_output_channels(family, specs)?;
     let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(specs);
     validate_blockspecs(raw_specs)?;
 
-    // Pre-fit cross-block identifiability canonicalisation. Every
-    // blockwise fit path in the tree (standard, gaussian/binomial
-    // location-scale, survival, BMS, transformation-normal, custom
-    // families) reaches this entry point with a finalised
-    // `ParameterBlockSpec` list, so wiring the canonicalisation here
-    // covers all four `solver::fit_orchestration.rs` entry points plus every
-    // direct caller of `fit_custom_family` without each family needing
-    // its own canonicalisation hook.
-    //
-    // Contract: specs arrive *after* `nullspace-lead`'s
-    // `joint_null_rotation` absorption. The canonical step inspects
-    // post-rotation columns only, runs the joint RRQR identifiability
-    // audit, and converts attributed cross-block drops into a per-block
-    // selection transform `T_i`. The inner solve runs in the reduced
-    // coordinate space; coefficients and joint geometry are lifted back
-    // to the raw space at result assembly via `T_i` and the joint
-    // block-diagonal `T_full = blockdiag(T_i)`.
-    //
-    // An audit that is fatal *without* attributed drops (the >2-way
-    // structural alias case where RRQR couldn't pin redundancy onto a
-    // single block/column) still aborts: silently absorbing it would
-    // change model semantics beyond what canonicalisation can repair.
-    // Per the panic-vs-Err contract: never panic mid-construction.
-    let canonical_started = std::time::Instant::now();
-    let canonical_n_rows = raw_specs.first().map(|s| s.design.nrows()).unwrap_or(0);
-    let canonical_n_cols_raw: usize = raw_specs.iter().map(|s| s.design.ncols()).sum();
-    log::debug!(
-        "[STAGE] identifiability canonicalise: start blocks={} n={} p_total_raw={}",
-        raw_specs.len(),
-        canonical_n_rows,
-        canonical_n_cols_raw,
-    );
+    // Every blockwise fit passes here, so this is the one place where directions
+    // that neither data nor penalty identify are removed. The solve runs in the
+    // reduced coordinates, and the fit is lifted back when it is assembled.
     let canonical =
         gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
             raw_specs,
             &pre_fit_coefficient_coordinates(family, raw_specs),
             pre_fit_operating_scalars(family, raw_specs)?,
         )?;
-    let canonical_n_cols_red: usize = canonical
-        .reduced_specs
-        .iter()
-        .map(|s| s.design.ncols())
-        .sum();
-    log::debug!(
-        "[STAGE] identifiability canonicalise: end elapsed={:.3}s alias_pairs={} dropped_cols={} \
-         p_total_raw={} p_total_reduced={} fatal_attributed={}",
-        canonical_started.elapsed().as_secs_f64(),
-        canonical.audit.aliased_pairs.len(),
-        canonical.audit.dropped_columns.len(),
-        canonical_n_cols_raw,
-        canonical_n_cols_red,
-        canonical.audit.fatal,
-    );
-    if !canonical.audit.aliased_pairs.is_empty() {
-        log::debug!("[identifiability audit] {}", canonical.audit.summary);
-        // Aggregate by (block_a, block_b) so the log stays bounded by the
-        // block-pair count rather than the quadratic direction-pair count
-        // — a few wide blocks alone produce 100+ pair-lines and bury the
-        // useful structural signal. INFO carries the cluster shape (count,
-        // overlap range, perfect-collinearity count); DEBUG prints the
-        // worst three sample pairs per cluster for forensic users.
-        let mut by_pair: BTreeMap<(&str, &str), Vec<&_>> = BTreeMap::new();
-        for pair in &canonical.audit.aliased_pairs {
-            by_pair
-                .entry((pair.block_a.as_str(), pair.block_b.as_str()))
-                .or_default()
-                .push(pair);
-        }
-        for ((a, b), pairs) in &by_pair {
-            let count = pairs.len();
-            let max = pairs
-                .iter()
-                .map(|p| p.overlap)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let min = pairs
-                .iter()
-                .map(|p| p.overlap)
-                .fold(f64::INFINITY, f64::min);
-            let near_one = pairs.iter().filter(|p| p.overlap >= 0.9999).count();
-            log::debug!(
-                "[identifiability audit] alias-cluster {a} ~ {b}: {count} direction-pair{plural} \
-                 (overlap {min:.4}..{max:.4}; {near_one} ≥0.9999)",
-                plural = if count == 1 { "" } else { "s" },
-            );
-        }
-        if log::log_enabled!(log::Level::Trace) {
-            for ((a, b), pairs) in &by_pair {
-                let mut sorted = pairs.clone();
-                sorted.sort_by(|p, q| {
-                    q.overlap
-                        .partial_cmp(&p.overlap)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                for pair in sorted.iter().take(3) {
-                    log::trace!(
-                        "[identifiability audit]   sample {a}[{ai}] ~ {b}[{bi}] overlap={ov:.4}",
-                        ai = pair.direction_a,
-                        bi = pair.direction_b,
-                        ov = pair.overlap,
-                    );
-                }
-            }
-        }
-    }
-    for drop in &canonical.audit.dropped_columns {
-        log::debug!(
-            "[identifiability audit] dropped: block='{}' local_col={} ({})",
-            drop.block,
-            drop.column,
-            drop.reason,
-        );
-    }
+    log::debug!("{}", canonical.audit.summary);
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
     crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;

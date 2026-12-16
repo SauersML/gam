@@ -1530,11 +1530,6 @@ fn build_time_blockspec(
     // the matching `3·n`-row stacked offset. The audit / shape-policy invariant
     // `design.nrows() == n_obs` is satisfied by exposing the single-channel
     // n-row exit design as `design`; the audit never inspects `stacked_design`.
-    //
-    // This mirrors the survival location-scale fix for the same #326 class
-    // (`survival_location_scale.rs`): the previous code put the `3·n`-row
-    // stack in `design`, which tripped the flat identifiability audit's
-    // row-equality invariant (`block 1 (mean) has n rows, expected 3n`).
     let stacked_design = stack_rows(&[
         &prepared.design_entry,
         &prepared.design_exit,
@@ -1589,8 +1584,7 @@ fn build_mean_blockspec(design: &TermCollectionDesign, offset: Array1<f64>) -> P
         // Strictly below `time_transform` (200) so any constant direction
         // shared between the monotone time baseline and the mean intercept is
         // deterministically attributable to the lower-priority `mean` block by
-        // the canonical-gauge RRQR (the descending-priority contract used by
-        // survival location-scale; #366/#556 gauge story).
+        // the identifiability audit, as in survival location-scale (#366, #556).
         gauge_priority: 150,
         jacobian_callback: None,
         stacked_design: None,
@@ -1646,8 +1640,7 @@ fn build_log_sigma_blockspec(initial_sigma: f64, n_obs: usize) -> ParameterBlock
 /// right-censored-at-`L` surrogate has no finite failures at all, and the
 /// finite-lower-endpoint surrogate's grid-tied events leave `Jᵀ W J` near-flat
 /// along the affine mode — so the MAP is non-unique and the fit refuses
-/// (`gam_identifiability::check_map_uniqueness`: the affine null direction of
-/// `Jᵀ W J` carries `nᵀ S n < tol`, dominant block `time_transform`).
+/// at convergence, naming `time_transform` as the dominant block.
 ///
 /// The shared [`gam_terms::basis::function_space_nullspace_shrinkage`] builds the
 /// function-metric ridge `G Z (ZᵀGZ)⁻¹ ZᵀG` (`Z` spanning the primary penalty's

@@ -87,7 +87,6 @@ pub use block_spec::{
     BlockGeometryDirectionalDerivative,
     BlockWorkingSet,
     CoefficientCoordinate,
-    FamilyChannelHessian,
     FamilyLinearizationState,
     GaugeComposedJacobian,
     ParameterBlockSpec,
@@ -155,11 +154,9 @@ use gam_linalg::dense;
 pub use gam_linalg::faer_ndarray::{in_nested_parallel_region, with_nested_parallel};
 pub use gauge::Gauge;
 pub use identifiability_audit::{
-    AliasedPair,
     BlockIdentity,
     DroppedColumn,
     IdentifiabilityAudit,
-    MapUniquenessError,
 };
 pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};
 pub use joint_penalty::{

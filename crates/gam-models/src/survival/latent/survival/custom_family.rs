@@ -123,31 +123,10 @@ impl CustomFamily for LatentSurvivalFamily {
         true
     }
 
-    /// Route the pre-fit identifiability audit CHANNEL-AWARE across the latent
-    /// survival blocks. The time-transform baseline `q(a)`, the frailty mean
-    /// `μ = Xβ`, and the learnable log-σ scale are three STRUCTURALLY DISTINCT
-    /// outputs — block-diagonal entries of the true joint Jacobian
-    /// `blkdiag(X_time, X_mean, X_logσ)`, full rank `Σ p_b`. The blocks are
-    /// hand-built (no `jacobian_callback`), so without this the flat single-
-    /// channel audit runs.
-    ///
-    /// That flat audit is fatal for a learnable scale: the `log_sigma` block's
-    /// design is a single structural constant-of-ones column (`eta = design·β`
-    /// broadcasts the scalar log-σ to every row — see `build_log_sigma_blockspec`).
-    /// The flat RRQR sees that constant as a repeated shared basis and mistakes
-    /// it for a cross-block ALIAS with the `mean` intercept, then — because the
-    /// log-σ block carries the lowest gauge priority — attributes the drop to
-    /// `log_sigma[0]` and demotes it below the rank tolerance. That both FREEZES
-    /// the frailty scale at its seed (the only handle on σ is deleted) and leaves
-    /// the reduced spec width one short of the family's raw joint Hessian, so the
-    /// outer LAML logdet aborts with `joint exact-newton Hessian validation …:
-    /// got (p+1)×(p+1), expected p×p`. The mean intercept and log-σ are NOT
-    /// aliased: they parameterise the frailty MEAN and VARIANCE respectively and
-    /// are jointly identified; the collinearity is an artefact of auditing a
-    /// nonlinear scale channel as if it were a linear predictor. Placing each
-    /// block on its own output channel makes the audit see the genuine
-    /// block-diagonal structure. Mirrors
-    /// `SurvivalLocationScaleFamily::output_channel_assignment`.
+    /// The time baseline `q(a)`, the frailty mean `μ = Xβ` and the learnable log σ
+    /// are three separate outputs. The log-σ design is one column of ones, which on
+    /// a shared channel would read as an alias of the mean intercept and be dropped,
+    /// freezing the frailty scale at its seed.
     fn output_channel_assignment(&self, specs: &[ParameterBlockSpec]) -> Option<Vec<usize>> {
         Some(
             specs

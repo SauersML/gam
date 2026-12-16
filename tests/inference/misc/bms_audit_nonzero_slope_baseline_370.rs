@@ -323,7 +323,6 @@ fn bms_callbacks_self_compute_nonzero_slope_baseline_at_beta_zero_370() {
     let state = FamilyLinearizationState {
         beta: &[],
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: probit_scale,
     };
 

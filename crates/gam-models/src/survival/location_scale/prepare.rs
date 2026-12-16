@@ -334,30 +334,8 @@ pub(crate) fn prepare_survival_location_scale_model(
             },
         )?,
         initial_beta: time_prepared.initial_beta.clone(),
-        // Canonical-gauge ownership for the location-scale joint design.
-        //
-        // The three coupled blocks (`time_transform`, `threshold`,
-        // `log_sigma`) each contribute a constant / intercept-like direction
-        // into the flat n-row joint design the pre-fit identifiability audit
-        // RRQRs (`identifiability::audit::audit_identifiability`).
-        // Those constant directions are mutually aliased (e.g. for a single
-        // linear covariate the `time_transform[0] ~ threshold[0]` overlap is
-        // ≈ 0.98), so the joint design is genuinely rank-deficient by exactly
-        // the number of surplus constants. The audit can only *attribute and
-        // drop* a redundant joint column to a strictly lower-priority block;
-        // with the previous uniform `gauge_priority: 100` the surplus
-        // direction was un-attributable and the audit escalated to
-        // `fatal = true`, refusing every well-posed fit (issue #366).
-        //
-        // Assigning strictly descending priorities makes the surplus
-        // constant deterministically attributable: `time_transform` owns the
-        // shared constant (it carries the structural monotone baseline that
-        // anchors the whole location-scale parameterisation), and any aliased
-        // column is dropped from the lower-priority `threshold` / `log_sigma`
-        // / `linkwiggle` blocks. This is the exact gauge-ownership contract
-        // documented by `identifiability::canonical::
-        // canonical_five_block_gauge_ownership_succeeds_with_attribution` and
-        // already used by survival marginal-slope (time=200 highest).
+        // The time block carries the monotone baseline, so it keeps a constant it
+        // shares with the threshold, log-σ or wiggle block (#366).
         gauge_priority: 200,
         jacobian_callback: None,
         stacked_design: Some(time_solver_design),
