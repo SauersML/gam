@@ -1365,6 +1365,50 @@ impl HessianFactorization for DenseCholeskyOperator {
     }
 }
 
+/// Diagnostic branch only: at a joint Hessian whose softest mode the eigensolver's band refuses,
+/// what the Cholesky factor's componentwise error says about the same mode.
+fn probe_soft_mode(h: &Array2<f64>) {
+    static PRINTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Ok(spectral) = DenseSpectralOperator::from_symmetric_with_mode(h, PseudoLogdetMode::Smooth)
+    else {
+        return;
+    };
+    let softest = spectral.raw_spectrum().iter().copied().fold(f64::INFINITY, f64::min);
+    let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(spectral.raw_spectrum());
+    if softest > band || PRINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let factor = match DenseCholeskyOperator::from_positive_definite(h) {
+        Err(error) => format!("no Cholesky factor: {error}"),
+        Ok(factor) => match (factor.inverted_span(), factor.logdet_forward_error()) {
+            (Some(span), Some(error)) => {
+                let (index, sigma) = span
+                    .eigenvalues
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap_or((0, f64::NAN));
+                let mode = span.basis.column(index);
+                let mut order: Vec<usize> = (0..mode.len()).collect();
+                order.sort_by(|&a, &b| mode[b].abs().total_cmp(&mode[a].abs()));
+                let top = order
+                    .iter()
+                    .take(6)
+                    .map(|&i| format!("{i}:{:.2}(Hii={:.1e})", mode[i], h[[i, i]]))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("Cholesky softest={sigma:.4e} relative error<={error:.3e}; mode {top}")
+            }
+            _ => "the Cholesky factor names no span".to_string(),
+        },
+    };
+    eprintln!(
+        "[PROBE-BAND] p={} eigensolver softest={softest:.4e} band={band:.3e}; {factor}",
+        h.nrows()
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  Block-coupled HessianFactorization for joint multi-block models
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1414,6 +1458,7 @@ impl BlockCoupledOperator {
         joint_hessian: &Array2<f64>,
         mode: PseudoLogdetMode,
     ) -> Result<Self, String> {
+        probe_soft_mode(joint_hessian);
         let inner = match mode {
             PseudoLogdetMode::PositiveDefinite => BlockCoupledFactorization::PositiveDefinite(
                 DenseCholeskyOperator::from_positive_definite(joint_hessian)
