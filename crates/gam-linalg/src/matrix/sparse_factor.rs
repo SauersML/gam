@@ -15,8 +15,21 @@
 //! ([`DenseDesignOperator::sparse_factor`]); [`SparseFactorDesign`] is the
 //! operator that evaluates it.
 
-use super::*;
+use super::dense_design::DenseDesignMatrix;
+use super::design::DesignMatrix;
+use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, certify_signed_weights};
+use super::operator::{
+    DenseDesignOperator, LinearOperator, OPERATOR_ROW_CHUNK_SIZE, certified_quadratic_form_diag,
+};
+use super::random_effect::RandomEffectOperator;
+use super::sparse_design::SparseDesignMatrix;
+use crate::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av};
+use faer::sparse::SparseRowMat;
+use gam_runtime::resource::{Governed, MatrixMaterializationError, MemoryGovernor};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut2, Axis, s};
 use rayon::prelude::*;
+use std::ops::Range;
+use std::sync::Arc;
 
 /// Consecutive columns one stored run covers: the support of a cubic B-spline
 /// row, and one AVX2 register of `f64`.
@@ -503,7 +516,7 @@ macro_rules! row_kernel {
 
         fn $name(&self, $($arg: $ty),*) {
             #[cfg(target_arch = "x86_64")]
-            if crate::faer_ndarray::fma_avx2_available() {
+            if crate::products::fma_avx2_available() {
                 // SAFETY: the probe is for exactly the features the variant enables.
                 return unsafe { self.$wide($($arg),*) };
             }
@@ -622,7 +635,7 @@ impl SparseFactorDesign {
             n,
             gram_row_work(self.rows.runs_per_row),
             q * q,
-            SPARSE_ROW_PARALLEL_MIN_FLOPS as usize,
+            SPARSE_ROW_PARALLEL_MIN_FLOPS,
         )
         .unwrap_or(n.max(1));
         let half = crate::pairwise_reduce::par_deterministic_block_fold_by_work(
@@ -839,6 +852,10 @@ impl DesignMatrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matrix::{
+        BlockDesignOperator, CoefficientTransformOperator, ConditionedDesign, DesignBlock,
+    };
+    use faer::sparse::{SparseColMat, Triplet};
 
     /// Deterministic values in `(-1, 1)`.
     fn noise(seed: usize) -> f64 {

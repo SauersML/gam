@@ -37,8 +37,8 @@ use super::{
     // compute functions
     calculate_deviance_from_eta,
     // edf helpers
-    calculate_edf_with_penalty,
-    calculate_edfwithworkspace_with_penalty,
+    calculate_edf,
+    calculate_edf_from_factor,
     compute_constraint_kkt_diagnostics,
     computeworkingweight_derivatives_from_eta,
     constrained_stationarity_norm,
@@ -55,7 +55,9 @@ use crate::active_set;
 use crate::estimate::EstimationError;
 use crate::gpu::pirls_host_dispatch::{try_gaussian_pls_gpu, try_pirls_loop_gpu};
 use faer::sparse::{SparseColMat, Triplet};
-use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator, SymmetricMatrix};
+use gam_linalg::faer_ndarray::compensated_dot;
+use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
+use gam_linalg::utils::StableSolver;
 use gam_problem::{
     Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor, LinkFunction,
     LogSmoothingParamsView, ResolvedLikelihoodScale, ResponseFamily,
@@ -366,151 +368,8 @@ pub fn nfree_skip_row_element_touches() -> u64 {
     NFREE_SKIP_ROW_ELEMENT_TOUCHES.load(Ordering::Relaxed)
 }
 
-/// Contract two vectors with a compensated accumulator and an exact product
-/// split, so the result carries ~1 ulp of its own magnitude rather than ~n ulp.
-///
-/// This exists for one contraction: `qb^T (X^T W z)` in the Gaussian
-/// zero-iteration synthesis below, where the #1033 n-free kappa-trial path
-/// recovers the deviance as `z^T W z - 2 qb^T b + qb^T G qb`. The design is
-/// never realized at the trial psi on that path, so the row-wise
-/// `sum w (y - mu)^2` is unavailable and this cancellation is the only route to
-/// the deviance. It is a large one by construction: measured on the #2624
-/// fixture, `z^T W z = 3.13466938668704074e2` against a converged
-/// `D_p = 4.0e-5` -- 7.1 orders. The profiled-Gaussian REML criterion then
-/// multiplies the RELATIVE error of `D_p` by `(n - M_p)/2`, because its whole
-/// `D_p` dependence is the single term `((n-M_p)/2) * ln(2 pi D_p/(n-M_p))`, so
-/// at n = 600 an error in `D_p` reaches the outer surface 300x magnified.
-/// Resolving this contraction to 1 ulp is therefore cheap insurance on a
-/// quantity the outer surface is unusually sensitive to, and it costs less than
-/// the spelling it replaced (one fewer matvec).
-///
-/// WHAT IT IS NOT. It was landed claiming to be the #2624 fix. **That claim was
-/// measured and is false**, and the measurements are recorded here so the claim
-/// is not re-made:
-///
-/// * Printing BOTH spellings on the SAME calls of the spatial fast path, the
-///   compensation moves `D_p` by 1.8e-14 to 1.1e-13, while the call-to-call
-///   variation of `D_p` at essentially one theta is 5.1e-12. So it perturbs the
-///   value by ~1% of the noise it was supposed to remove; the dominant carrier
-///   is upstream of this contraction (both spellings share `z^T W z` and the
-///   tensor-served `gram_at(psi)` / `rhs_at(psi)`, so a common-mode error
-///   cancels out of their difference and is invisible in it).
-/// * Against the exact row deviance on the live-row lane, it improves the gap
-///   by 2.32x at one point, 1.006x at another of the same depth, and 1.00x
-///   elsewhere.
-/// * On the non-spatial Python witness (`audit_outer_value_agreement`), a wheel
-///   built from the landing commit reproduces `value-only`, `analytic-sample`
-///   and `disagreement = 1.805e-5` BIT-IDENTICALLY to the pre-commit run.
-///
-/// The 8/13 -> 10/13 change in certified #2624 arms that accompanied the
-/// landing is therefore NOT attributable to a quieter criterion. A perturbation
-/// of this size reshuffles the outer trajectory, and on a fixture whose residual
-/// failure mode is "the multistart certifies the wrong basin" that moves arms in
-/// both directions -- which is exactly what was observed, `length_scale` 1.2,
-/// 1.0 and 0.95 gaining and 0.7 regressing.
-///
-/// Neumaier compensation on the running sum, plus `mul_add` to recover the
-/// exact product error. Falls back to the ordinary contraction on a length
-/// mismatch so a shape bug surfaces where shapes are checked, not here.
-fn compensated_dot(a: &Array1<f64>, b: &Array1<f64>) -> f64 {
-    if a.len() != b.len() {
-        return a.dot(b);
-    }
-    let mut sum = 0.0_f64;
-    let mut compensation = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let product = x * y;
-        // `x*y - product` exactly, when an FMA is available.
-        compensation += f64::mul_add(x, y, -product);
-        let next = sum + product;
-        compensation += if sum.abs() >= product.abs() {
-            (sum - next) + product
-        } else {
-            (product - next) + sum
-        };
-        sum = next;
-    }
-    sum + compensation
-}
-
 pub(crate) fn exact_lambdas_from_rho(rho: LogSmoothingParamsView<'_>) -> Array1<f64> {
     rho.exact_exp()
-}
-
-pub(super) fn assemble_pirls_result(
-    working_summary: &WorkingModelPirlsResult,
-    likelihood: GlmLikelihoodSpec,
-    offset: ArrayView1<'_, f64>,
-    penalized_hessian_transformed: SymmetricMatrix,
-    stabilizedhessian_transformed: SymmetricMatrix,
-    edf: f64,
-    penalty_term: f64,
-    finalmu: &Array1<f64>,
-    finalweights: &Array1<f64>,
-    scoreweights: &Array1<f64>,
-    finalz: &Array1<f64>,
-    final_c: &Array1<f64>,
-    final_d: &Array1<f64>,
-    final_dmu_deta: &Array1<f64>,
-    final_d2mu_deta2: &Array1<f64>,
-    final_d3mu_deta3: &Array1<f64>,
-    status: PirlsStatus,
-    reparam_result: ReparamResult,
-    x_transformed: DesignMatrix,
-    coordinate_frame: PirlsCoordinateFrame,
-    linear_constraints_transformed: Option<LinearInequalityConstraints>,
-) -> Result<PirlsResult, EstimationError> {
-    // #1868: the full-assembly path is legitimately O(n) (this is the one-off
-    // final fit, not a per-callback n-free skip); wrap its freshly-realised row
-    // arrays in the shared `ArcArray1` representation (`.into_shared()` moves the
-    // owned buffer into an `Arc`, O(1)). `finalmu`/`solvemu` share one handle.
-    let final_eta_arr = working_summary.state.eta.as_ref().clone();
-    let finalmu_shared = finalmu.clone().into_shared();
-    Ok(PirlsResult {
-        likelihood,
-        beta_transformed: working_summary.beta.clone(),
-        penalized_hessian_transformed,
-        stabilizedhessian_transformed,
-        deviance: working_summary.state.deviance,
-        edf,
-        stable_penalty_term: penalty_term,
-        firth: working_summary.state.firth.clone(),
-        finalweights: finalweights.clone().into_shared(),
-        final_offset: offset.to_owned().into_shared(),
-        final_eta: final_eta_arr.into_shared(),
-        finalmu: finalmu_shared.clone(),
-        solveweights: scoreweights.clone().into_shared(),
-        solveworking_response: finalz.clone().into_shared(),
-        solvemu: finalmu_shared,
-        solve_dmu_deta: final_dmu_deta.clone().into_shared(),
-        solve_d2mu_deta2: final_d2mu_deta2.clone().into_shared(),
-        solve_d3mu_deta3: final_d3mu_deta3.clone().into_shared(),
-        solve_c_array: final_c.clone().into_shared(),
-        solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
-        solve_d_array: final_d.clone().into_shared(),
-        derivatives_unsupported: false,
-        status,
-        iteration: working_summary.iterations,
-        max_abs_eta: working_summary.max_abs_eta,
-        lastgradient_norm: working_summary.lastgradient_norm,
-        gradient_natural_scale: working_summary.state.gradient_natural_scale,
-        penalized_gradient_transformed: working_summary.state.gradient.clone(),
-        last_deviance_change: working_summary.last_deviance_change,
-        last_step_halving: working_summary.last_step_halving,
-        hessian_curvature: working_summary.state.hessian_curvature,
-        exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
-        final_lm_lambda: working_summary.final_lm_lambda,
-        final_accept_rho: working_summary.final_accept_rho,
-        constraint_kkt: working_summary.constraint_kkt.clone(),
-        final_kkt_tolerance: working_summary.final_kkt_tolerance,
-        linear_constraints_transformed,
-        reparam_result,
-        x_transformed,
-        coordinate_frame,
-        used_device: false,
-        cache_compacted: false,
-        min_penalized_deviance: working_summary.min_penalized_deviance,
-    })
 }
 
 pub struct PirlsProblem<'a, X> {
@@ -651,17 +510,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         stable_reparameterization_original_frame,
     };
 
-    // Build a cheap weighted penalty sum for the sparse-native decision
-    // WITHOUT running the expensive eigendecomposition engine.
-    // The full reparameterization is deferred until we know which path we need.
-    let mut cheap_s_lambda = Array2::<f64>::zeros((penalty.p, penalty.p));
-    for (k, cp) in penalty.canonical_penalties.iter().enumerate() {
-        let lam = lambdas_slice.get(k).copied().unwrap_or(0.0);
-        if lam != 0.0 {
-            cp.accumulate_weighted(&mut cheap_s_lambda, lam);
-        }
-    }
-
     let x_original: DesignMatrix = x.into();
     // Auto-detect sparse structure in dense designs so the sparse-native path
     // can engage for structurally sparse models that happen to be stored dense.
@@ -679,17 +527,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             .and_then(|dense| sparse_from_denseview(dense.view()));
         auto_sparse.unwrap_or(x_original)
     };
-    // A value-only Gaussian probe is already represented completely by its
-    // coefficient-space sufficient statistics and shared frozen row carrier.
-    // It exits through the exact zero-iteration branch below, so constructing
-    // the general workspace with n rows would allocate five length-n scratch
-    // vectors that no consumer reads (#2435). Full gradients, final fits, and
-    // every iterative family retain the ordinary observation workspace.
-    let mut workspace = if cost_only_gaussian_rows.is_some() {
-        PirlsWorkspace::coefficient_only(x_original.ncols())
-    } else {
-        PirlsWorkspace::new(x_original.nrows(), x_original.ncols())
-    };
+    let mut workspace = PirlsWorkspace::default();
     // A value-only Gaussian probe on a sparse design whose cache carries the
     // sparse `XᵀWX` takes the same solve path as the full evaluations of that
     // fit: the sparse solve reads only coefficient-space statistics, and the
@@ -704,15 +542,20 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             p: x_original.ncols(),
             nnz_x: None,
             nnz_xtwx_symbolic: None,
-            nnz_s_lambda: 0,
+            nnz_s_lambda: None,
             nnz_h_est: None,
             density_h_est: None,
         }
     } else {
         should_use_sparse_native_pirls(
-            &mut workspace,
             &x_original,
-            &cheap_s_lambda,
+            || {
+                let mut s_lambda = Array2::<f64>::zeros((penalty.p, penalty.p));
+                for (canonical, &lambda) in penalty.canonical_penalties.iter().zip(lambdas_slice) {
+                    canonical.accumulate_weighted(&mut s_lambda, lambda);
+                }
+                s_lambda
+            },
             penalty.coefficient_lower_bounds,
             penalty.linear_constraints_original,
         )
@@ -897,7 +740,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         } else {
             None
         };
-        let (pls_result, _) = solve_penalized_least_squares_implicit(
+        let pls_result = solve_penalized_least_squares_implicit(
             &x_original,
             transform_active.as_ref(),
             y,
@@ -985,15 +828,15 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // `G qb - b` is formed elementwise above and equals `-S beta` at the
             // inner mode, so the second contraction is over SMALL entries and
             // its absolute error is negligible -- which leaves exactly one
-            // contraction at the `z^T W z` magnitude for `compensated_dot` to
-            // resolve. It also drops a matvec, so it is cheaper than the
-            // spelling it replaces. See `compensated_dot` for the measured size
-            // of what this buys, which is much smaller than the claim it was
-            // landed under.
+            // contraction at the `z^T W z` magnitude, taken compensated.
             let residual_inner = qbeta.dot(&grad_orig);
             let gradient_data = to_active_basis(grad_orig);
+            let weighted_response = match (qbeta.as_slice(), cache.xtwy_orig.as_slice()) {
+                (Some(qbeta), Some(xtwy)) => compensated_dot(qbeta, xtwy),
+                _ => qbeta.dot(&cache.xtwy_orig),
+            };
             let weighted_rss = (cache.centered_weighted_y_sq
-                - compensated_dot(&qbeta, &cache.xtwy_orig)
+                - weighted_response
                 + residual_inner)
                 .max(0.0);
             match resolved_likelihood_scale {
@@ -1039,7 +882,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 let n_rows = offset.len();
                 record_nfree_skip_row_touches(11 * n_rows);
                 let final_eta = offset.to_owned();
-                let finalmu = final_eta.clone();
                 let priorweights_owned = priorweights.to_owned();
                 let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
                     computeworkingweight_derivatives_from_eta(
@@ -1057,11 +899,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                     priorweights,
                     deviance,
                 )?;
-                let max_abs_eta = inf_norm(finalmu.iter().copied());
+                let max_abs_eta = inf_norm(final_eta.iter().copied());
+                let final_eta = final_eta.into_shared();
                 ZeroIterRows {
-                    final_offset: offset.to_owned().into_shared(),
-                    final_eta: final_eta.into_shared(),
-                    finalmu: finalmu.into_shared(),
+                    final_offset: final_eta.clone(),
+                    finalmu: final_eta.clone(),
+                    final_eta,
                     finalz: y.to_owned().into_shared(),
                     finalweights: priorweights_owned.into_shared(),
                     solve_dmu_deta: dmu_deta.into_shared(),
@@ -1082,21 +925,18 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // Legitimately O(n) — this is the one-off final assembly / a
             // non-tensor trial, not a per-callback n-free skip.
             let priorweights_owned = priorweights.to_owned();
-            let mut eta = offset.to_owned();
-            eta += &x_original.apply(&qbeta);
-            let final_eta = eta.clone();
-            let finalmu = eta;
+            let mut final_eta = x_original.apply(&qbeta);
+            final_eta += &offset;
 
-            let mut weighted_residual = finalmu.clone();
-            weighted_residual -= &y;
+            let mut weighted_residual = &final_eta - &y;
             weighted_residual *= &priorweights_owned;
             // gradient = Qs^T X^T (w * residual) (composed)
             let xt_wr = x_original.apply_transpose(&weighted_residual);
             let gradient_data = to_active_basis(xt_wr);
-            let score_operands = [
-                to_active_basis(x_original.apply_transpose(&(&finalmu * &priorweights_owned))),
-                to_active_basis(x_original.apply_transpose(&(&y * &priorweights_owned))),
-            ];
+            let xt_w_eta =
+                to_active_basis(x_original.apply_transpose(&(&final_eta * &priorweights_owned)));
+            let xt_w_y = &xt_w_eta - &gradient_data;
+            let score_operands = [xt_w_eta, xt_w_y];
             let deviance = calculate_deviance_from_eta(
                 y,
                 &final_eta,
@@ -1112,7 +952,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 priorweights,
                 deviance,
             )?;
-            let max_abs_eta = inf_norm(finalmu.iter().copied());
+            let max_abs_eta = inf_norm(final_eta.iter().copied());
             let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
                 computeworkingweight_derivatives_from_eta(
                     &config.likelihood,
@@ -1121,11 +961,13 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                     &final_eta,
                     priorweights_owned.view(),
                 )?;
+            let working_eta = LinearPredictor::new(final_eta.clone());
+            let final_eta = final_eta.into_shared();
             ZeroIterRows {
                 final_offset: offset.to_owned().into_shared(),
-                working_eta: LinearPredictor::new(finalmu.clone()),
-                final_eta: final_eta.into_shared(),
-                finalmu: finalmu.into_shared(),
+                working_eta,
+                finalmu: final_eta.clone(),
+                final_eta,
                 finalz: y.to_owned().into_shared(),
                 finalweights: priorweights_owned.into_shared(),
                 solve_dmu_deta: dmu_deta.into_shared(),
@@ -1281,7 +1123,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
     let x_original_for_result = x_original.clone();
     let mut working_model = GamWorkingModel::new(
-        None, // No pre-materialized x_transformed: use implicit Qs composition
         x_original.clone(),
         coordinate_frame,
         offset,
@@ -1526,7 +1367,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // likelihood at fixed λ, whose −½ log|H| term charges the edf of
             // the mean model (#4075); the edf is read off the current Hessian.
             let mean_model_edf =
-                calculate_edf_with_penalty(&working_summary.state.hessian, &penalty_active)?;
+                calculate_edf(&working_summary.state.hessian, &penalty_active)?;
             let refreshed_shape = super::estimate_gamma_shape_from_eta(
                 &working_model.likelihood.spec.link,
                 y,
@@ -1642,7 +1483,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 // Pearson moment on the residual degrees of freedom n₊ − edf
                 // (#4075), with the edf of the current converged mean model.
                 let mean_model_edf =
-                    calculate_edf_with_penalty(&working_summary.state.hessian, &penalty_active)?;
+                    calculate_edf(&working_summary.state.hessian, &penalty_active)?;
                 let refreshed_phi = super::estimate_tweedie_phi_from_eta(
                     y,
                     working_summary.state.eta.as_ref(),
@@ -1738,7 +1579,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         let mut progress = ScaleAlternationProgress::new(&options);
         loop {
             let mean_model_edf =
-                calculate_edf_with_penalty(&working_summary.state.hessian, &penalty_active)?;
+                calculate_edf(&working_summary.state.hessian, &penalty_active)?;
             let refreshed_phi = super::estimate_dispersion_phi_from_eta(
                 &working_model.likelihood.spec.response,
                 &working_model.likelihood.spec.link,
@@ -2089,15 +1930,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         "finalization",
     )?;
 
-    // Extract workspace before consuming working_model so we can reuse
-    // the pre-allocated buffers in calculate_edfwithworkspace_with_penalty.
-    // into_final_state() drops the workspace field anyway (it uses `..` in
-    // its destructure); we replace it with a zero-sized stub to satisfy the
-    // borrow checker, then keep the real workspace alive for the EDF call.
-    let mut saved_workspace = std::mem::replace(
-        &mut working_model.workspace,
-        PirlsWorkspace::new(0, 0),
-    );
     let final_state = working_model.into_final_state();
     let GamModelFinalState {
         likelihood: final_likelihood,
@@ -2120,22 +1952,22 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // H_eff = X'W_H X + S_λ, with no stabilization ridge (#2901 V22).
     let penalized_hessian_transformed = working_summary.state.hessian.clone();
     let stabilizedhessian_transformed = penalized_hessian_transformed.clone();
-    // Use the workspace-backed variant for the dense path to reuse the
-    // `final_aug_matrix` allocation; the sparse path still allocates
-    // internally because no pre-computed factor is available at this site.
-    let edf = if let Some(dense_h) = penalized_hessian_transformed.as_dense() {
-        calculate_edfwithworkspace_with_penalty(dense_h, &penalty_active, &mut saved_workspace)?
-    } else {
-        calculate_edf_with_penalty(&penalized_hessian_transformed, &penalty_active)?
+    let edf = match penalized_hessian_transformed.as_dense() {
+        Some(dense) => calculate_edf_from_factor(
+            &StableSolver::new().factorize(dense).map_err(|_| {
+                EstimationError::InnerSolveUnresolvedAtRho {
+                    context: "penalized Hessian stable factorization",
+                }
+            })?,
+            &penalty_active,
+        )?,
+        None => calculate_edf(&penalized_hessian_transformed, &penalty_active)?,
     };
 
-    // An exhausted iteration budget stays an exhausted budget. The loop's own
-    // post-loop soft acceptance (`pirls_soft_acceptance`) has already decided
-    // whether this state is a near-stationary plateau. There is no second rescue
-    // here that relabels a max-iteration stop as `StalledAtValidMinimum` because
-    // the step collapsed to a floor, which certifies nothing about stationarity
+    // An exhausted iteration budget stays an exhausted budget: the loop's own
+    // soft acceptance (`pirls_soft_acceptance`) has already decided whether this
+    // state is a near-stationary plateau, and nothing here relabels its status
     // (SPEC rule 21, #2902).
-    let status = working_summary.status;
 
     // Store a lazy ReparamOperator instead of materializing X·Qs.
     // Consumers that truly need dense access can call .to_dense() on demand.
@@ -2144,29 +1976,52 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let x_transformed_final =
         make_reparam_operator(&x_original_for_result, &qs_arc_final, use_sparse_native);
 
-    let pirls_result = assemble_pirls_result(
-        &working_summary,
-        final_likelihood,
-        offset,
+    let finalmu = finalmu.into_shared();
+    let pirls_result = PirlsResult {
+        likelihood: final_likelihood,
+        beta_transformed: working_summary.beta.clone(),
         penalized_hessian_transformed,
         stabilizedhessian_transformed,
+        deviance: working_summary.state.deviance,
         edf,
-        penalty_term,
-        &finalmu,
-        &finalweights,
-        &scoreweights,
-        &finalz,
-        &final_c,
-        &final_d,
-        &final_dmu_deta,
-        &final_d2mu_deta2,
-        &final_d3mu_deta3,
-        status,
-        reparam_result_final,
-        x_transformed_final,
+        stable_penalty_term: penalty_term,
+        firth: working_summary.state.firth.clone(),
+        finalweights: finalweights.into_shared(),
+        final_offset: offset.to_owned().into_shared(),
+        final_eta: working_summary.state.eta.as_ref().clone().into_shared(),
+        finalmu: finalmu.clone(),
+        solveweights: scoreweights.into_shared(),
+        solveworking_response: finalz.into_shared(),
+        solvemu: finalmu,
+        solve_dmu_deta: final_dmu_deta.into_shared(),
+        solve_d2mu_deta2: final_d2mu_deta2.into_shared(),
+        solve_d3mu_deta3: final_d3mu_deta3.into_shared(),
+        solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
+        solve_c_array: final_c.into_shared(),
+        solve_d_array: final_d.into_shared(),
+        derivatives_unsupported: false,
+        status: working_summary.status,
+        iteration: working_summary.iterations,
+        max_abs_eta: working_summary.max_abs_eta,
+        lastgradient_norm: working_summary.lastgradient_norm,
+        gradient_natural_scale: working_summary.state.gradient_natural_scale,
+        penalized_gradient_transformed: working_summary.state.gradient.clone(),
+        last_deviance_change: working_summary.last_deviance_change,
+        last_step_halving: working_summary.last_step_halving,
+        hessian_curvature: working_summary.state.hessian_curvature,
+        exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
+        final_lm_lambda: working_summary.final_lm_lambda,
+        final_accept_rho: working_summary.final_accept_rho,
+        constraint_kkt: working_summary.constraint_kkt.clone(),
+        final_kkt_tolerance: working_summary.final_kkt_tolerance,
+        linear_constraints_transformed: linear_constraints,
+        reparam_result: reparam_result_final,
+        x_transformed: x_transformed_final,
         coordinate_frame,
-        linear_constraints,
-    )?;
+        used_device: false,
+        cache_compacted: false,
+        min_penalized_deviance: working_summary.min_penalized_deviance,
+    };
 
     Ok((pirls_result, working_summary))
 }
