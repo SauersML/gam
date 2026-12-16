@@ -60,8 +60,7 @@ impl FaceModel {
         if let Some(constraints) = constraints {
             check_linear_feasibility(beta, constraints)?;
         }
-        let floor = crate::covariance::joint_metric_resolution_floor(metric_diag.view());
-        let metric = metric_diag.mapv(|w| positive_joint_diagonal_entry(w, floor));
+        let metric = metric_diag.clone();
         let root = metric.mapv(f64::sqrt);
         let (pinned, normals) = match constraints {
             Some(constraints) => pinned_rows(constraints, beta, &rhs, &root)?,

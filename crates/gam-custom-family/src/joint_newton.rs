@@ -809,13 +809,7 @@ pub(crate) fn joint_trust_region_metric_step_norm(
     metric_diag: &Array1<f64>,
 ) -> f64 {
     assert_eq!(delta.len(), metric_diag.len());
-    let floor = crate::covariance::joint_metric_resolution_floor(metric_diag.view());
-    delta
-        .iter()
-        .zip(metric_diag.iter())
-        .map(|(step, weight)| step * step * positive_joint_diagonal_entry(*weight, floor))
-        .sum::<f64>()
-        .sqrt()
+    delta.iter().zip(metric_diag).map(|(step, weight)| step * step * weight).sum::<f64>().sqrt()
 }
 
 /// The floor and ceiling of every joint trust radius.
@@ -839,10 +833,7 @@ pub(crate) fn joint_dogleg_step(
         return cauchy * (radius / cauchy_norm);
     }
     let leg = newton - cauchy;
-    let floor = crate::covariance::joint_metric_resolution_floor(metric_diag.view());
-    let weighted_leg = Array1::from_shape_fn(leg.len(), |i| {
-        positive_joint_diagonal_entry(metric_diag[i], floor) * leg[i]
-    });
+    let weighted_leg = &leg * metric_diag;
     let a = leg.dot(&weighted_leg);
     let half_b = cauchy.dot(&weighted_leg);
     let c = cauchy_norm * cauchy_norm - radius * radius;

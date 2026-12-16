@@ -280,12 +280,6 @@ pub(crate) fn joint_preconditioner_preserves_negative_observed_curvature_scale()
     assert_eq!(diagonal, array![15.0, 6.0, 0.5]);
 }
 
-/// The marker-free coupled-joint-Hessian gate (#727, #729) trusts a family
-/// that returns a genuinely coupled joint Hessian — nonzero off-diagonal
-/// blocks — without a hand-set `has_explicit_joint_hessian()`. Pin the
-/// structural probe that drives every `_with_specs` dispatch: block-diagonal
-/// (the trait default) is NOT coupling, a single nonzero off-block IS, and a
-/// shape disagreement must never be claimed as coupling.
 pub(crate) fn solve_blockweighted_system(
     x: &DesignMatrix,
     y_star: &Array1<f64>,

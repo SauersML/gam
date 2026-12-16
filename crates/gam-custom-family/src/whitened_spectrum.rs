@@ -64,9 +64,7 @@ impl WhitenedHessianSpectrum {
                 metric_diag.len()
             )));
         }
-        let floor = crate::covariance::joint_metric_resolution_floor(metric_diag.view());
-        let d_inv_sqrt =
-            metric_diag.mapv(|weight| 1.0 / positive_joint_diagonal_entry(weight, floor).sqrt());
+        let d_inv_sqrt = metric_diag.mapv(|weight| 1.0 / weight.sqrt());
         let whitened = Array2::from_shape_fn((p, p), |(i, j)| {
             h_pen[[i, j]] * (d_inv_sqrt[i] * d_inv_sqrt[j])
         });
@@ -342,13 +340,7 @@ mod tests {
     use ndarray::array;
 
     pub(crate) fn metric_norm(delta: &Array1<f64>, d: &Array1<f64>) -> f64 {
-        let floor = crate::covariance::joint_metric_resolution_floor(d.view());
-        delta
-            .iter()
-            .zip(d.iter())
-            .map(|(x, w)| x * x * positive_joint_diagonal_entry(*w, floor))
-            .sum::<f64>()
-            .sqrt()
+        joint_trust_region_metric_step_norm(delta, d)
     }
 
     /// Interior case: a positive-definite model with a generous trust radius

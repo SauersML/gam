@@ -1072,10 +1072,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         };
         let (model, likelihood) = match iterative {
             Some(newton) => {
-                let floor = crate::covariance::joint_metric_resolution_floor(metric.view());
-                let descent = Array1::from_shape_fn(total_p, |i| {
-                    rhs[i] / positive_joint_diagonal_entry(metric[i], floor)
-                });
+                let descent = &rhs / &metric;
                 let cauchy = joint_cauchy_step(&rhs, &descent, &curvature_along(&descent)?);
                 (StepModel::Iterative { newton, cauchy }, None)
             }

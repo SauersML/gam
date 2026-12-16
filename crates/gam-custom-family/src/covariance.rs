@@ -52,52 +52,13 @@ pub(crate) fn apply_joint_block_penalty_into(
     }
 }
 
-/// A metric entry, raised to the metric's resolution when it is not above it.
-pub(crate) fn positive_joint_diagonal_entry(value: f64, resolution_floor: f64) -> f64 {
-    if value.is_finite() && value > resolution_floor {
-        value
-    } else {
-        resolution_floor
-    }
-}
-
-/// The scale below which an entry of an assembled joint metric diagonal is not
-/// resolved from zero, read off that diagonal.
-///
-/// The metric is the diagonal of a symmetric `p × p` operator assembled from
-/// non-negative pieces, so its entries ARE its spectrum, and a symmetric
-/// decomposition resolves that spectrum only to `p·ε·‖D‖₂`
-/// (`gam_linalg::roundoff::symmetric_spectrum_rounding_band`, written here as
-/// `2p·u·‖D‖₂` from the same unit roundoff because the operator norm is taken
-/// over the FINITE entries alone — a non-finite entry is not a scale and cannot
-/// enter a norm). An entry at or below that band is indistinguishable from zero
-/// in the arithmetic that produced it, so the band is the scale it gets, and the
-/// metric's condition number is capped at `1/(p·ε)`.
-///
-/// The band is covariant with the metric — `D ↦ cD` scales it by `c` — which is
-/// exactly what the fixed `1e-10` floor this replaces was not: on a metric of
-/// norm `1e6` that floor left a `1e16` conditioning, and on one of norm `1e-6`
-/// it erased every real scale difference in the block.
-///
-/// A diagonal with no finite positive entry carries no scale at all: there is
-/// nothing to whiten with, and the metric of a space with no curvature
-/// information is the Euclidean one, `D = I`.
-pub(crate) fn joint_metric_resolution_floor(diagonal: ArrayView1<'_, f64>) -> f64 {
-    let spectral_radius = diagonal
-        .iter()
-        .filter(|value| value.is_finite())
-        .fold(0.0_f64, |worst, value| worst.max(value.abs()));
-    if spectral_radius > 0.0 {
-        2.0 * diagonal.len() as f64 * gam_linalg::roundoff::UNIT_ROUNDOFF * spectral_radius
-    } else {
-        1.0
-    }
-}
-
 /// The positive diagonal metric of the penalized Hessian: `|diag(H)|` plus the absolute
-/// row sums of the penalty blocks, floored at its own resolution
-/// ([`joint_metric_resolution_floor`]). It is the trust-region metric and the
-/// conjugate-gradient preconditioner.
+/// row sums of the penalty blocks. It is the trust-region metric and the conjugate-gradient
+/// preconditioner.
+///
+/// A symmetric decomposition resolves the metric only to `p·ε·‖D‖₂`, so an entry at or below
+/// that band is indistinguishable from zero and is raised to it. The band scales with the
+/// metric. A metric without a positive entry has no scale, and is the Euclidean one.
 ///
 /// A negative diagonal of an observed Hessian is real curvature scale, so its magnitude
 /// enters. The row sum bounds the action of a penalty whose mass lies off its diagonal,
@@ -122,9 +83,16 @@ pub(crate) fn joint_penalty_preconditioner_diag(
     {
         bundle.add_diag(&mut diag);
     }
-    let floor = joint_metric_resolution_floor(diag.view());
-    diag.mapv(|value| positive_joint_diagonal_entry(value, floor))
+    let largest =
+        diag.iter().filter(|value| value.is_finite()).fold(0.0_f64, |size, value| size.max(*value));
+    let floor = if largest > 0.0 {
+        2.0 * diag.len() as f64 * gam_linalg::roundoff::UNIT_ROUNDOFF * largest
+    } else {
+        1.0
+    };
+    diag.mapv(|value| if value.is_finite() && value > floor { value } else { floor })
 }
+
 pub(crate) fn add_joint_penalty_to_matrix(
     matrix: &mut Array2<f64>,
     ranges: &[(usize, usize)],
