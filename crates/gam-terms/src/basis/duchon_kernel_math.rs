@@ -1548,23 +1548,22 @@ pub(crate) fn validate_duchon_kernel_orders(
     // (1) CPD-vs-nullspace adequacy — gated below on `length_scale.is_none()`.
     //     The pure-polyharmonic kernel of effective order m = p+s in R^d is
     //     phi(r) = r^{2m-d}, or r^{2m-d}·log r when 2m-d is a non-negative
-    //     even integer (the "log case", reached precisely when d is even
-    //     and m >= d/2). Wendland's Theorem 8.17 / 8.18 give its
-    //     conditional-positive-definiteness order:
+    //     even integer (the "log case": 2s is an integer of the parity of
+    //     d, so s is half-integer in odd dimensions). Wendland's Theorem
+    //     8.17 / 8.18 give its conditional-positive-definiteness order:
     //
-    //         d odd,  exponent half-integer:  ceil((2m-d)/2) = m - (d-1)/2
-    //         d even, log case:               (2m-d)/2 + 1   = m - d/2 + 1
+    //         log case:   (2m-d)/2 + 1
+    //         otherwise:  ceil((2m-d)/2)
     //
     //     Duchon interpolation with polynomial nullspace P_p (polynomials
     //     of degree < p) is uniquely solvable iff the kernel's CPD order
     //     does not exceed p. Substituting m = p + s:
     //
-    //         d odd:  s <= (d-1)/2     <=>  2s <= d - 1
-    //         d even: s <= d/2 - 1     <=>  2s <= d - 2
+    //         log case:   2s <= d - 2
+    //         otherwise:  2s <= d
     //
-    //     Both branches collapse to `2s < d` once we use that s and d are
-    //     integers and 2s is therefore even (so `2s = d - 1` is impossible
-    //     for even d, and `2s <= d - 2` is just `2s < d`).
+    //     Both are `2s < d`: 2s = d is itself the log case, and in the log
+    //     case 2s - d is even.
     //
     //     Counter-example admitted if this guard is dropped: d=2, p=1, s=1
     //     passes the spectral check (2(1+1)=4 > 2) and builds the TPS

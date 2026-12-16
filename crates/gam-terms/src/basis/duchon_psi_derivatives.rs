@@ -1109,10 +1109,10 @@ pub(crate) fn duchon_matern_block_taylor_rk_half_integer_nu(
 
 /// Extract the r^{2j} Taylor coefficient from a polyharmonic block Φ_m(r).
 ///
-/// Non-log case (d odd, or d even with m < d/2): Φ_m = c · r^α with α = 2m − d.
+/// Non-log case: Φ_m = c · r^α with α = 2m − d.
 ///   Only contributes when α = 2j exactly: pure_coeff = c, log_coeff = 0.
 ///
-/// Log case (d even, m ≥ d/2): Φ_m = c · r^α · ln(r).
+/// Log case (α a non-negative even integer): Φ_m = c · r^α · ln(r).
 ///   Only contributes when α = 2j: pure_coeff = 0, log_coeff = c.
 pub(crate) fn duchon_polyharmonic_block_taylor_r2j(m: usize, k_dim: usize, j: usize) -> (f64, f64) {
     duchon_polyharmonic_block_taylor_rk(m, k_dim, 2 * j)
