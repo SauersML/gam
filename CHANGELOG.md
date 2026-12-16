@@ -1,5 +1,23 @@
 ## Unreleased
 
+- **A cyclic smooth fitted on more rows than fit in one in-memory matrix predicts the right curve.**
+  Above the memory limit of the fitting machine the cyclic design was evaluated in chunks, with its
+  columns in a different order from the in-memory design: rotated by the spline degree. New rows are
+  few enough to be built in memory, so a prediction read the coefficients in the wrong order and
+  returned the curve shifted around its period by three knot spacings (for the default cubic). Both
+  now come from the same evaluator. **Refit any such model saved by an earlier version**: its
+  coefficients are stored in the rotated order, and nothing in the saved file says so. Models whose
+  cyclic design was built in memory are not affected.
+- **One-dimensional splines are defined the same way at and beyond the ends of their knots.** The
+  last row of an open knot vector whose end knot is repeated was all zeros and is now the limit from
+  the inside. Derivatives at an end are the one-sided derivative there, not the value at a
+  neighbouring floating-point number. The value of a latent tensor basis on clamped knots continues
+  linearly outside them, as its derivative already said. A knot vector whose domain has no width is
+  refused with an error.
+- **A by-factor smooth with a boundary anchor adds nothing for an unknown level.** Its fixed offset
+  was still added to rows whose level the model had never seen, although the curve itself was zero
+  there.
+
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
   normwise rounding bound, which grows when one coefficient is rescaled although the criterion does
