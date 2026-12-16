@@ -757,7 +757,7 @@ pub fn assemble_residual_cascade_payload(
     data_schema: DataSchema,
     training_headers: Vec<String>,
     training_feature_ranges: Vec<(f64, f64)>,
-) -> Result<FittedModelPayload, String> {
+) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         formula,
         FittedFamily::Standard {
@@ -771,13 +771,11 @@ pub fn assemble_residual_cascade_payload(
     );
     payload.residual_cascade = Some(SavedResidualCascade {
         feature_columns,
-        state: fit.to_state().map_err(|e| {
-            format!("residual-cascade to_state failed during payload assembly: {e}")
-        })?,
+        state: fit.to_state(),
     });
     payload.data_schema = Some(data_schema);
     payload.set_training_feature_metadata(training_headers, training_feature_ranges);
-    Ok(payload)
+    payload
 }
 
 /// Assemble the canonical Bernoulli marginal-slope payload.
@@ -1666,13 +1664,7 @@ fn fit_expanded_formula_to_payload(
                         dataset.schema.clone(),
                         dataset.headers.clone(),
                         dataset.feature_ranges(),
-                    )
-                    .map_err(|reason| {
-                        WorkflowError::Fit(crate::fit_orchestration::FitFailure::raised(
-                            gam_problem::FailureCategory::Invariant,
-                            reason,
-                        ))
-                    })?;
+                    );
                     apply_request_metadata(&mut cascade_payload, fit_config, inference_notes);
                     return Ok(cascade_payload);
                 }
