@@ -3,6 +3,9 @@
 
 use super::*;
 
+use gam::terms::inference::automatic_formula::{
+    formula_has_automatic_term, formula_without_automatic_term,
+};
 use gam_predict::response_geometry::{
     ResponseGeometryModel, ResponseGeometryRequest, fit_response_geometry,
 };
@@ -12,13 +15,17 @@ pub(crate) fn run_fit_response_geometry(args: &FitArgs, geometry: &str) -> CliRe
     let out = args.out.as_deref().ok_or("fit requires --out")?;
     let document = fit_request_document(args)?;
     refuse_swapped_arguments_and_missing_folder(args, &document.formula)?;
-    let parsed = parse_formula(&document.formula)?;
-    let mut columns = formula_columns(&parsed)?;
-    // The left side of the formula is only a label.
-    columns.remove(&parsed.response);
-    columns.extend(args.response_columns.iter().cloned());
-    columns.extend(document.config.weights.iter().cloned());
-    let columns: Vec<String> = columns.into_iter().collect();
+    let parsed = parse_formula(&formula_without_automatic_term(&document.formula)?)?;
+    let mut columns = Vec::new();
+    // `.` ranges over the whole table, and an empty request loads every column.
+    if !formula_has_automatic_term(&document.formula)? {
+        let mut named = formula_columns(&parsed)?;
+        // The left side of the formula is only a label.
+        named.remove(&parsed.response);
+        named.extend(args.response_columns.iter().cloned());
+        named.extend(document.config.weights.iter().cloned());
+        columns.extend(named);
+    }
     let dataset = load_fit_dataset_with_roles(&args.data, &columns, &parsed, false)?;
     require_dataset_rows("fit", &args.data, dataset.values.nrows())?;
     let config = serde_json::to_string(&document.config)
@@ -29,6 +36,8 @@ pub(crate) fn run_fit_response_geometry(args: &FitArgs, geometry: &str) -> CliRe
         fisher_rao_w: None,
     };
     let model = fit_response_geometry(&dataset, &document.formula, &request, &config)?;
+    let notes = model.template().payload();
+    print_inference_summary(&notes.inference_notes, &notes.informational_notes);
     cli_out!("{}", summary_text(&model));
     write_saved_model(out, &model.to_saved_bytes()?)?;
     cli_out!("saved model: {}", out.display());
@@ -175,6 +184,12 @@ mod tests {
             }
         }
         assert_eq!(lines.next(), None);
+
+        // `.` is every column but the response, whose parts would explain it completely.
+        gam(&[&["fit", &train, "soil ~ ."], &simplex[..]].concat()).expect("the automatic fit");
+        let automatic = load(Path::new(&model)).expect("the automatic model");
+        assert_eq!(automatic.formula, "soil ~ s(x)");
+        assert_eq!(automatic.summary()["notes"][0], "automatic formula: soil ~ s(x)");
 
         // An option that the joint tangent fit cannot use is named, not dropped.
         let refusal = gam(&[&["fit", &train, formula, "--family", "poisson"], &simplex[..]].concat())

@@ -88,6 +88,20 @@ def test_a_precision_of_the_residuals_is_a_matrix() -> None:
     )
 
 
+def test_a_dot_takes_every_column_but_the_response() -> None:
+    frame = _simplex_frame(20, noise=0.05) | {"batch": [1.0] * 20}
+    with pytest.warns(gamfit.errors.GamInferenceWarning) as caught:
+        model = gamfit.fit(
+            frame,
+            "soil ~ .",
+            response_geometry="simplex",
+            response_columns=["y0", "y1", "y2"],
+        )
+    assert model.summary()["formula"] == "soil ~ s(x) + factor(g)"
+    assert any("dropped column 'batch'" in str(warning.message) for warning in caught)
+    assert any("dropped column 'batch'" in note for note in model.summary()["notes"])
+
+
 def _simplex_frame(n: int, noise: float = 0.0) -> dict[str, list[float]]:
     x = np.linspace(0.0, 1.0, n)
     y = np.column_stack([0.3 + 0.2 * x, np.full(n, 0.3), 0.4 - 0.2 * x])

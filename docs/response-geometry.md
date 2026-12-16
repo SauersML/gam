@@ -2,7 +2,8 @@
 
 `gamfit.fit` models a response that lies on a manifold: a direction, a composition, a
 covariance matrix. `response_geometry=` names the manifold and `response_columns=` the columns
-of the response. The left side of the formula is then only a label.
+of the response. The left side of the formula is then only a label, and `composition ~ .` takes
+every column that is not in `response_columns`.
 
 | `response_geometry` | Response, one row of columns |
 | --- | --- |
@@ -60,6 +61,7 @@ gam predict soil.gam new.csv --out predicted.csv
 | `sigma2` | The variance of the residuals in each direction of the tangent space, in squared distance on the manifold. For compositions that is the Aitchison distance. |
 | `penalties` | For each penalty its `term`, its `lambda`, and `edf`, the effective degrees of freedom it leaves over all directions. |
 | `reml_score` | The minimized negative restricted log-likelihood of the tangent coordinates. |
+| `notes` | Where the model differs from the request, and the defaults it took. |
 
 A row with a weight in `weights=` has its residual variance divided by it.
 

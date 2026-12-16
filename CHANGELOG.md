@@ -13,6 +13,9 @@
 
 - **`gam fit --response-geometry NAME --response-columns A,B,C` fits a response on a manifold**, as
   `gamfit.fit(..., response_geometry=...)` does. `gam predict` and `gam summary` read its models.
+  In both, `label ~ .` takes every column but those of the response; it used to be refused. What
+  such a fit changes in the request, a dropped constant column say, is now a warning and in the
+  `notes` of the summary.
 
 - **A surface fitted as a residual cascade can be printed.** Its `print(model)`, `repr(model)`,
   `Model.summary()` and `gam summary` failed with "model is missing canonical fit_result payload".
