@@ -3875,6 +3875,8 @@ fn publish_expectile_sandwich_covariance(
     weights: ArrayView1<'_, f64>,
     tau: f64,
 ) -> Result<(), WorkflowError> {
+    use gam_linalg::matrix::DenseDesignOperator;
+
     let invariant = |reason: String| {
         raised_fit_failure(
             FailureCategory::Invariant,

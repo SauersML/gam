@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::{
     ParsedFormula, ParsedTerm, column_reference, formula_response_column, parse_formula,
     parse_formula_dsl, parse_function_call, parse_linkwiggle_formulaspec, parsed_term_column_names,

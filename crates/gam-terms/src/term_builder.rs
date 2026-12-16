@@ -4850,10 +4850,10 @@ fn quantile_bspline_knotspec(
 /// The smoothness of a Matern kernel, as a fraction or a decimal: one of the
 /// half-integers with a closed-form kernel, all of which `f64` represents exactly.
 fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
-    let number = |text: &str| text.trim().parse::<f64>().ok();
+    let number = |text: &str| text.trim().parse::<f64>();
     let value = match raw.split_once('/') {
         Some((numerator, denominator)) => {
-            number(numerator).zip(number(denominator)).map(|(n, d)| n / d)
+            number(numerator).and_then(|n| Ok(n / number(denominator)?))
         }
         None => number(raw),
     };
@@ -4865,7 +4865,7 @@ fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
         (4.5, MaternNu::NineHalves),
     ]
     .into_iter()
-    .find(|(nu, _)| Some(*nu) == value)
+    .find(|(nu, _)| value == Ok(*nu))
     .map(|(_, nu)| nu)
     .ok_or_else(|| {
         TermBuilderError::unsupported_feature(format!(

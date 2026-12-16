@@ -131,17 +131,16 @@ fn top_level_chars(text: &str) -> Result<Vec<(usize, char)>, String> {
         if quotes.step(ch) {
             continue;
         }
-        match ch {
-            '(' => closers.push(')'),
-            '[' => closers.push(']'),
-            '{' => closers.push('}'),
-            ')' | ']' | '}' => {
-                if closers.pop() != Some(ch) {
-                    return Err(unbalanced());
-                }
+        if let Some((_, closer)) =
+            [('(', ')'), ('[', ']'), ('{', '}')].into_iter().find(|(open, _)| *open == ch)
+        {
+            closers.push(closer);
+        } else if matches!(ch, ')' | ']' | '}') {
+            if closers.pop() != Some(ch) {
+                return Err(unbalanced());
             }
-            _ if closers.is_empty() => out.push((index, ch)),
-            _ => {}
+        } else if closers.is_empty() {
+            out.push((index, ch));
         }
     }
     if quotes.0.is_some() || !closers.is_empty() {
@@ -273,19 +272,16 @@ fn expand_wr_term(raw: &str) -> Result<Vec<WrAtomList>, String> {
 
 fn expand_expr(pair: Pair<'_, Rule>, raw: &str) -> Result<Vec<WrAtomList>, String> {
     let text = pair.as_str().trim();
-    match pair.as_rule() {
-        Rule::unary if text.starts_with(['+', '-']) => {
-            return Err(format!(
-                "unary `+`/`-` is not supported inside a formula term in `{raw}`"
-            ));
-        }
-        Rule::primary => {
-            return match pair.into_inner().next() {
-                Some(child) if child.as_rule() == Rule::expr => expand_expr(child, raw),
-                _ => Ok(vec![vec![text.to_string()]]),
-            };
-        }
-        _ => {}
+    if pair.as_rule() == Rule::unary && text.starts_with(['+', '-']) {
+        return Err(format!(
+            "unary `+`/`-` is not supported inside a formula term in `{raw}`"
+        ));
+    }
+    if pair.as_rule() == Rule::primary {
+        return match pair.into_inner().next() {
+            Some(child) if child.as_rule() == Rule::expr => expand_expr(child, raw),
+            _ => Ok(vec![vec![text.to_string()]]),
+        };
     }
     let mut parts = pair.into_inner();
     let Some(first) = parts.next() else {
@@ -953,10 +949,10 @@ pub(crate) fn option_list(raw: &str) -> Option<Vec<&str>> {
         .or_else(|| raw.strip_prefix('c').unwrap_or(raw).strip_prefix('(')?.strip_suffix(')'))?;
     let mut depth = 0usize;
     let entries = body.split(|c: char| {
-        match c {
-            '[' | '(' => depth += 1,
-            ']' | ')' => depth = depth.saturating_sub(1),
-            _ => {}
+        if matches!(c, '[' | '(') {
+            depth += 1;
+        } else if matches!(c, ']' | ')') {
+            depth = depth.saturating_sub(1);
         }
         c == ',' && depth == 0
     });

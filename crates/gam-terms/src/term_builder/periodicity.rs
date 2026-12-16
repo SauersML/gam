@@ -112,10 +112,13 @@ fn parse_periodic_flags(
     let entries = option_entries(raw);
     let flags: Option<Vec<bool>> =
         entries.iter().map(|entry| entry.to_ascii_lowercase().parse::<bool>().ok()).collect();
-    match flags {
-        Some(flags) if flags.len() == 1 => return Ok(Some(vec![flags[0]; vars.len()])),
-        Some(flags) if flags.len() == vars.len() && !flags.is_empty() => return Ok(Some(flags)),
-        _ => {}
+    if let Some(flags) = flags {
+        if let [flag] = flags[..] {
+            return Ok(Some(vec![flag; vars.len()]));
+        }
+        if flags.len() == vars.len() {
+            return Ok(Some(flags));
+        }
     }
     let mut wraps = vec![false; vars.len()];
     for entry in &entries {
