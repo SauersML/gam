@@ -203,12 +203,11 @@ pub(crate) struct FitEventsArgs {
 pub(crate) struct FitArgs {
     #[arg(
         value_name = "DATA",
-        help = "Training dataset (CSV or parquet) — must contain every column referenced in <FORMULA>"
+        help = "Training data, a CSV or parquet file"
     )]
     pub(crate) data: PathBuf,
-    /// Read the formula and complete scientific model configuration from a
-    /// versioned `gam.fit-request` JSON document. DATA and --out remain CLI
-    /// transport arguments and are intentionally not embedded in the document.
+    /// Read the formula and all settings from a `gam.fit-request` JSON file. DATA and
+    /// `--out` are given here as usual.
     #[arg(
         long = "request",
         value_name = "FILE",
@@ -290,7 +289,7 @@ pub(crate) struct FitArgs {
     /// Optional additive offset column for the noise/log-scale predictor.
     #[arg(long = "noise-offset-column")]
     pub(crate) noise_offset_column: Option<String>,
-    /// Exact frailty modifier family.
+    /// How the frailty acts, for survival models with frailty.
     #[arg(long = "frailty-kind", value_enum)]
     pub(crate) frailty_kind: Option<FrailtyKindArg>,
     /// Frailty standard deviation. If omitted, σ is estimated jointly via REML.
@@ -414,22 +413,15 @@ pub(crate) struct PredictArgs {
     /// summary` uses for this model. A mode that the model cannot supply is refused.
     #[arg(long = "covariance-mode", value_parser = parse_covariance_mode_arg)]
     pub(crate) covariance_mode: Option<InferenceCovarianceMode>,
-    /// Replace the posterior band with a distribution-free conformal band at
-    /// `--level`: with `--training-data` the exact full-conformal set of a
-    /// Gaussian, binomial, Poisson, negative-binomial or Gamma fit (offsets
-    /// honoured; a prior-weighted fit refuses and points to `--calibration`),
-    /// or with `--calibration` the split-conformal band calibrated on a
-    /// held-out labeled table.
+    /// Write intervals that cover new observations at `--level` even if the model is wrong.
+    /// Needs `--calibration`, or `--training-data` for a Gaussian, binomial, Poisson,
+    /// negative-binomial or gamma model without weights.
     #[arg(long = "conformal", default_value_t = false, conflicts_with = "uncertainty")]
     pub(crate) conformal: bool,
-    /// Held-out labeled table (CSV or parquet, including the response column)
-    /// that calibrates the split-conformal band.
+    /// Rows with a known response that were not used in the fit (CSV or parquet).
     #[arg(long = "calibration", requires = "conformal")]
     pub(crate) calibration: Option<PathBuf>,
-    /// The labeled table the model was fit on (CSV or parquet, including the
-    /// response column). The saved model keeps only the p x p frozen penalty,
-    /// never per-row training data, so the exact full-conformal set re-reads
-    /// its labeled rows from here.
+    /// The table that the model was fitted on. The saved model does not contain it.
     #[arg(long = "training-data", requires = "conformal", conflicts_with = "calibration")]
     pub(crate) training_data: Option<PathBuf>,
 }

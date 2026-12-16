@@ -649,6 +649,12 @@ fn empty_field(row: usize, column: &str) -> DataError {
     }
 }
 
+fn not_binary(row: usize, column: &str, value: f64) -> DataError {
+    DataError::SchemaMismatch {
+        reason: format!("column '{column}' holds only 0 and 1 in the training data, but row {row} has {value}"),
+    }
+}
+
 fn not_a_number(row: usize, column: &str, raw: &str) -> DataError {
     DataError::SchemaMismatch {
         reason: format!("column '{column}' holds numbers in the training data, but row {row} has '{raw}'"),
@@ -855,9 +861,14 @@ impl EncodedDataset {
                 .enumerate()
                 .find(|(_, value)| !value.is_finite())
             {
+                let found = if self.column_kinds.get(index) == Some(&ColumnKindTag::Categorical) {
+                    "no value".to_string()
+                } else {
+                    format!("non-finite value {value}")
+                };
                 return Err(DataError::DegenerateColumn {
                     column: name.clone(),
-                    problem: format!("has non-finite value {value} at row {}", row + 1),
+                    problem: format!("has {found} at row {}; fill in the value or drop the row", row + 1),
                 });
             }
         }
@@ -2125,12 +2136,7 @@ fn parse_cell_with_schema(
                 .parse::<f64>()
                 .map_err(|_| not_a_number(row, col_name, raw))?;
             if !is_binary_value(v) {
-                return Err(DataError::SchemaMismatch {
-                    reason: format!(
-                        "column '{}' is binary in schema but row {} has value {}; expected 0 or 1",
-                        col_name, row, v
-                    ),
-                });
+                return Err(not_binary(row, col_name, v));
             }
             v
         }
@@ -2944,19 +2950,14 @@ pub fn project_encoded_to_schema(
             (ColumnKindTag::Continuous | ColumnKindTag::Binary, ColumnKindTag::Categorical) => {
                 return Err(DataError::SchemaMismatch {
                     reason: format!(
-                        "column '{name}' is {} in schema but the data column is categorical",
-                        if sc.kind == ColumnKindTag::Binary {
-                            "binary"
-                        } else {
-                            "continuous"
-                        }
+                        "column '{name}' holds numbers in the training data, but text here; convert it to numbers"
                     ),
                 });
             }
             (ColumnKindTag::Categorical, ColumnKindTag::Continuous | ColumnKindTag::Binary) => {
                 return Err(DataError::SchemaMismatch {
                     reason: format!(
-                        "column '{name}' is categorical in schema but the data column is numeric"
+                        "column '{name}' holds text in the training data, but numbers here; convert it to text"
                     ),
                 });
             }
@@ -2970,13 +2971,7 @@ pub fn project_encoded_to_schema(
                         .iter()
                         .position(|value| !is_binary_value(*value))
                 {
-                    return Err(DataError::SchemaMismatch {
-                        reason: format!(
-                            "column '{name}' is binary in schema but row {} has value {}; expected 0 or 1",
-                            row + 1,
-                            values[[row, j]]
-                        ),
-                    });
+                    return Err(not_binary(row + 1, name, values[[row, j]]));
                 }
             }
             (ColumnKindTag::Categorical, ColumnKindTag::Categorical) => {
@@ -3190,15 +3185,7 @@ fn encode_one_column(
                     .parse::<f64>()
                     .map_err(|_| String::from(not_a_number(i + 1, name, raw)))?;
                 if !is_binary_value(v) {
-                    return Err(DataError::SchemaMismatch {
-                        reason: format!(
-                            "column '{}' is binary in schema but row {} has value {}; expected 0 or 1",
-                            name,
-                            i + 1,
-                            v
-                        ),
-                    }
-                    .into());
+                    return Err(not_binary(i + 1, name, v).into());
                 }
                 v
             }
@@ -4845,15 +4832,15 @@ mod tests {
         let cases = [
             (
                 vec![0.0, f64::NAN, 1.0],
-                "has non-finite value NaN at row 2",
+                "has non-finite value NaN at row 2; fill in the value or drop the row",
             ),
             (
                 vec![0.0, f64::INFINITY, 1.0],
-                "has non-finite value inf at row 2",
+                "has non-finite value inf at row 2; fill in the value or drop the row",
             ),
             (
                 vec![0.0, f64::NEG_INFINITY, 1.0],
-                "has non-finite value -inf at row 2",
+                "has non-finite value -inf at row 2; fill in the value or drop the row",
             ),
             (
                 vec![f64::NAN, 2.0, f64::NAN],
@@ -4979,7 +4966,7 @@ mod tests {
                 .validate_fit_boundary(&consumed)
                 .unwrap_err()
                 .to_string(),
-            "column 'x' has non-finite value NaN at row 2"
+            "column 'x' has non-finite value NaN at row 2; fill in the value or drop the row"
         );
     }
 

@@ -225,7 +225,7 @@ pub(super) fn validate_binomial_log_sigma_identifiable(
 
     Err(GamlssError::UnsupportedConfiguration {
         reason: format!(
-            "{context}: Bernoulli binomial location-scale data identify only the composite q = -threshold / sigma; log_sigma must be intercept-only/fixed or a parametric-linear scale, not a random-effect or smooth formula"
+            "{context}: a binomial noise formula cannot have smooth or group terms, because outcomes of 0 and 1 identify only the composite q = -threshold / sigma; use linear terms, or '1'"
         ),
     }
     .into())
