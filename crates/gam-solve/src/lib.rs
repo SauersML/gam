@@ -39,7 +39,6 @@ pub mod row_sampling_measure;
 pub mod seeding;
 pub mod sensitivity;
 pub mod soft_line_marginal;
-pub mod spline_scan;
 pub(crate) mod startup_stats;
 pub mod structure_search;
 pub mod topology_formula;

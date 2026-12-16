@@ -37,7 +37,6 @@ fn pyffi_sources_use_canonical_gam_module_paths() {
         concat!("gam::", "fit_model"),
         concat!("gam::", "materialize"),
         concat!("gam::", "resolve_offset_column"),
-        concat!("gam::", "spline_scan_fast_path"),
         concat!("gam::", "DispersionLocationScaleFitResult"),
         concat!("gam::", "SurvivalLocationScaleFitResult"),
         concat!("gam::", "SurvivalTransformationFitResult"),

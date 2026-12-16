@@ -3,7 +3,6 @@
 //!
 //! The cascade is a DIFFERENT posterior from the Duchon/Matérn term it stands
 //! in for (a multilevel Wendland frame, not the reduced-rank radial kernel), so
-//! — unlike the 1-D spline scan, which silently swaps an identical posterior —
 //! the cascade fast path must NEVER silently replace an eligible term. It is
 //! allowed to fire ONLY on its structural signature: a single scattered
 //! Gaussian-identity radial smooth (`duchon`/`matern`) over 2–3 coordinates,
@@ -139,7 +138,6 @@ fn non_gaussian_family_fails_structural_predicate() {
 
 #[test]
 fn one_dimensional_smooth_fails_structural_predicate() {
-    // d=1 is the spline-scan's domain, not the cascade's (d ∈ {2,3}).
     let data = sample_2d(800);
     assert!(
         structural_signature("y ~ duchon(x1)", &data, &gaussian_config()).is_none(),

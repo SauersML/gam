@@ -1088,7 +1088,7 @@ class Model:
         Each of the ``n_draws`` rows is a fresh synthetic response vector drawn
         from the fitted predictive distribution. The saved model's canonical
         generative capability supplies both its response-scale predictor and
-        observation law; this includes exact spline-scan fits and fitted
+        observation law; this includes fitted
         location/dispersion-scale or transformation-normal families without a
         second Python family allowlist.
         This is the *observation* replicate path (distinct from :meth:`sample`,
@@ -1215,7 +1215,7 @@ class Model:
         linear predictor. Available conditional, smoothing-corrected, and
         frequentist covariances are returned separately in the same frame, and
         ``matrix @ covariance @ matrix.T`` includes all cross-block terms.
-        Scan-routed and coupled multi-surface models have no finite
+        Coupled multi-surface models have no finite
         single-frame affine representation and are rejected explicitly.
         """
         headers, rows, _ = normalize_table(data)

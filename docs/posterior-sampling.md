@@ -95,7 +95,7 @@ for rep_chunk in model.iter_replicates(
 
 The replicate path dispatches from the saved fitted-family variant and fitted
 dispersion; callers never restate a family or refit the model. It covers the
-standard, location-scale, transformation-normal, exact spline-scan, latent
+standard, location-scale, transformation-normal, latent
 survival, single-cause survival, and competing-risk saved-model paths. For a
 single-cause or latent survival fit the response is a conditional
 event-in-window indicator. For competing risks, zero means no event in the

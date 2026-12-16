@@ -304,26 +304,6 @@ struct CoefficientStatePayload {
 }
 
 fn coefficient_state_json_impl(model: &FittedModel) -> Result<String, String> {
-    // A scan-routed model has no dense coefficient covariance to export: the
-    // exact O(n) smoother keeps only the per-knot posterior, and its natural
-    // parameter count is ~n, so the dense Gram this payload carries is both
-    // unavailable and (at O(n²)) antithetical to the representation. The
-    // cross-fit precision-group workflow that consumes this is the dense path;
-    // surface a precise, actionable error instead of the cryptic
-    // missing-fit_result one (#1046). Introspection that does NOT need the dense
-    // covariance — summary(), smoothing_parameters(), evidence(), term_blocks()
-    // — is served directly from the scan state.
-    if let Some(scan) = scan_introspection(&model)? {
-        return Err(format!(
-            "{} is fit by the exact O(n) state-space spline scan, which retains \
-             the per-knot posterior rather than a dense coefficient covariance; \
-             the dense coefficient state is unavailable. Use summary(), \
-             smoothing_parameters(), evidence(), or term_blocks() for this \
-             model's fitted quantities, or refit with double_penalty=true to \
-             obtain a dense coefficient state.",
-            scan_smooth_label(&scan)
-        ));
-    }
     let payload = model.payload();
     let fit = fit_result_from_saved_model_for_prediction(&model)?;
     let cov = fit
@@ -361,19 +341,6 @@ fn coefficient_state_json_impl(model: &FittedModel) -> Result<String, String> {
 fn term_blocks_for_model_impl(
     model: &FittedModel,
 ) -> Result<Vec<(String, String, usize, usize)>, String> {
-    // A scan-routed model has a single smooth term occupying the smoother's
-    // entire coefficient space (its per-knot function values). Report that one
-    // contiguous block directly: it keeps no dense coefficient state (#1046).
-    {
-        if let Some(scan) = scan_introspection(&model)? {
-            return Ok(vec![(
-                scan_smooth_label(&scan),
-                "smooth".to_string(),
-                0,
-                scan.n_knots,
-            )]);
-        }
-    }
     let beta_len = gam::families::survival::predict::saved_fit_result(model)?
         .beta
         .len();
