@@ -24,12 +24,19 @@ use gam_solve::rho_optimizer::OuterEvalOrder;
 struct CountingGaussianFamily {
     gaussian: OneBlockGaussianFamily,
     evaluations: Arc<AtomicUsize>,
+    /// Whether the weights count as moving with β, so that a gradient evaluates the family
+    /// for their drift.
+    weights_move: bool,
 }
 
 impl CustomFamily for CountingGaussianFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         self.evaluations.fetch_add(1, Ordering::Relaxed);
         self.gaussian.evaluate(block_states)
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        self.weights_move
     }
 
     fn diagonalworking_weights_directional_derivative(
@@ -51,6 +58,7 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
             y: array![0.3, -1.1, 0.8, 2.0, -0.4, 1.5],
         },
         evaluations: Arc::clone(&evaluations),
+        weights_move: false,
     };
     let specs = vec![penalized_line("walk_endpoint")];
     let options = BlockwiseFitOptions::default();
@@ -183,6 +191,7 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
             y: array![0.3, -1.1, 0.8, 2.0, -0.4, 1.5],
         },
         evaluations: Arc::clone(&evaluations),
+        weights_move: true,
     };
     let specs = vec![penalized_line("published_mode")];
     let options = BlockwiseFitOptions::default();

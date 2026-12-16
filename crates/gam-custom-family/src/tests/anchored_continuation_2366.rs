@@ -537,13 +537,15 @@ fn a_missing_second_curvature_derivative_is_named() {
         fit_custom_family(&family, &[double_well_spec(2.0)], &options)
             .expect("the gradient alone decides stationarity where the curvature is incomplete")
     };
-    let curvature = |fit: &gam_solve::model_types::UnifiedFitResult| {
+    let certificate = |fit: &gam_solve::model_types::UnifiedFitResult| {
         let certificate = fit.artifacts.criterion_certificate.as_ref();
-        certificate.expect("a searched fit carries its certificate").curvature
+        certificate.expect("a searched fit carries its certificate").clone()
     };
-    assert!(matches!(curvature(&fit(true)), CurvatureEvidence::Measured { psd: true }));
+    let complete = certificate(&fit(true));
+    assert!(matches!(complete.curvature, CurvatureEvidence::Measured { psd: true }), "{complete:?}");
     let incomplete = fit(false);
-    assert!(matches!(curvature(&incomplete), CurvatureEvidence::Incomplete { .. }));
+    let withheld = certificate(&incomplete);
+    assert!(matches!(withheld.curvature, CurvatureEvidence::Incomplete { .. }), "{withheld:?}");
     assert!(incomplete.covariance_corrected.is_none());
 }
 

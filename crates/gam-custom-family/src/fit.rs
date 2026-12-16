@@ -253,9 +253,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 penalized_objective,
                 outer: None,
                 joint_log_lambdas: None,
-                coefficient_mode_selection: if family.exact_newton_joint_hessian_beta_dependent()
-                    && !family.inner_coefficient_objective_is_globally_convex()
-                {
+                coefficient_mode_selection: if inner_objective_may_have_several_modes(family) {
                     gam_solve::model_types::CoefficientModeSelection::SeedSelected {
                         reason: "the fit has no smoothing parameter to anchor at".to_string(),
                     }

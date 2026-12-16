@@ -577,7 +577,7 @@ struct Problem<'a, F> {
     family: &'a F,
     specs: &'a [ParameterBlockSpec],
     options: &'a BlockwiseFitOptions,
-    roots: &'a BlockPenaltyRoots,
+    roots: BlockPenaltyRoots,
     ranges: Vec<(usize, usize)>,
     total_p: usize,
     total_n: usize,
@@ -863,7 +863,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
     /// What the solve returns at its last iterate, where `∇F` is `gradient`. A certified mode
     /// comes with the residual target it met.
     fn result(
-        &self,
+        self,
         at: Iterate,
         gradient: Array1<f64>,
         certified: Option<(f64, CertifiedCurvature, Option<JeffreysTerm>)>,
@@ -929,7 +929,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             cycles,
             converged,
             terminal_convergence_state,
-            s_lambdas: self.roots.s_lambdas().to_vec(),
+            penalties: self.roots,
             joint_workspace: at.workspace,
             terminal_carrying_block,
             kkt_residual,
@@ -1008,13 +1008,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
     states: Vec<ParameterBlockState>,
-    roots: &BlockPenaltyRoots,
+    roots: BlockPenaltyRoots,
 ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
     use gam_problem::JointNewtonTerminalReason as Reason;
     let inner_tol = options.inner_tol;
     let inner_max_cycles = options.inner_max_cycles.max(1);
     let joint_bundle = options.joint_penalties.as_deref();
-    let s_lambdas = roots.s_lambdas();
     let ranges = block_param_ranges(specs);
     let total_p = ranges.last().map_or(0, |range| range.1);
     let total_n = joint_observation_count(&states);
@@ -1035,7 +1034,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         shares_hessian: options.outer_score_subsample.is_none()
             && family.joint_jeffreys_information_matches_observed_hessian(),
     };
-    let ranges = problem.ranges.as_slice();
+    let (ranges, s_lambdas) = (problem.ranges.as_slice(), problem.roots.s_lambdas());
     let start = problem.iterate(states, None, None)?;
     let hessian = problem.hessian(&start)?;
     joint_hessian_finite_check(&hessian)?;

@@ -462,7 +462,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
     add_joint_penalty_to_matrix(
         &mut penalty,
         &ranges,
-        &inner.s_lambdas,
+        inner.penalties.s_lambdas(),
         options.joint_penalties.as_deref(),
     );
     symmetrize_dense_in_place(&mut penalty);
@@ -1252,20 +1252,12 @@ mod required_covariance_tests {
         gradient: Array1<f64>,
         compute_covariance: bool,
     ) -> Result<JointPosteriorAssembly, CustomFamilyError> {
-        let penalties = specs
-            .iter()
-            .zip(log_lambdas)
-            .enumerate()
-            .map(|(block, (spec, rho))| {
-                crate::blockwise_solve::block_penalty_roots(block, spec, rho).map(|(s, _)| s)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         compute_joint_posterior(
             family,
             specs,
             &crate::test_support::certified_mode(
                 states.to_vec(),
-                penalties,
+                BlockPenaltyRoots::new(specs, log_lambdas, None)?,
                 likelihood.clone(),
                 gradient,
             ),
@@ -1921,15 +1913,18 @@ mod constrained_correction_tests {
     /// the mode. A bound forty standard deviations away changes nothing.
     #[test]
     fn a_constrained_fit_is_corrected_before_it_is_truncated() {
+        let is = |matrix: &Array2<f64>, value: f64| {
+            assert!((matrix[[0, 0]] - value).abs() <= 1e-15, "{} is not {value}", matrix[[0, 0]]);
+        };
         let slack = corrected(40.0);
-        assert_eq!(slack.first_order, array![[0.125]]);
-        assert_eq!(slack.covariance, array![[0.625]]);
+        is(&slack.first_order, 0.125);
+        is(&slack.covariance, 0.625);
 
         // At the wall the law is a half-normal, of variance `(1 − 2/π)·(Σ + C)`.
         let active = corrected(0.0);
-        assert_eq!(active.first_order, array![[0.125]]);
         let half_normal = (1.0 - 2.0 / std::f64::consts::PI) * 0.625;
-        assert!((active.covariance[[0, 0]] - half_normal).abs() <= 1e-15);
+        is(&active.first_order, 0.125);
+        is(&active.covariance, half_normal);
 
         // One unit past the wall the slope is `2·(−1 − 0)`, so `C` moves the centre by `−1/4`.
         let past = corrected(-1.0);
@@ -1942,6 +1937,6 @@ mod constrained_correction_tests {
                 .expect("a bound this close to the centre is visible")
                 .truncated_covariance_psd(&ambient, &constraints)
                 .expect("a truncated variance");
-        assert!((past.covariance[[0, 0]] - expected[[0, 0]]).abs() <= 1e-15);
+        is(&past.covariance, expected[[0, 0]]);
     }
 }
