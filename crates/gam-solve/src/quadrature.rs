@@ -3981,15 +3981,16 @@ mod tests {
     ///
     /// The μ-derivatives of `E[f(η)]`, `η ~ N(μ, σ²)`, are `E[f⁽ᵏ⁾(η)]`. Each is
     /// integrated by composite Simpson on `z ∈ [−14, 14]` (tail mass below 1e-44)
-    /// with 16384 intervals, which shares no node or variable with the rules
-    /// under test.
+    /// in steps of at most 1/40 in `η`, the scale on which the links bend, which
+    /// shares no node or variable with the rules under test.
     fn reference_jet(
         mu: f64,
         sigma: f64,
         point: impl Fn(f64) -> InverseLinkJet,
     ) -> (f64, f64, f64, f64) {
+        let intervals = 16384.max(2 * (28.0 * sigma * 20.0).ceil() as usize);
         let integral = |order: fn(InverseLinkJet) -> f64| {
-            simpson_integrate(-14.0, 14.0, 16384, |z| {
+            simpson_integrate(-14.0, 14.0, intervals, |z| {
                 gam_math::probability::normal_pdf(z) * order(point(mu + sigma * z))
             })
         };
@@ -4950,11 +4951,12 @@ mod tests {
                 epsilon = 1e-28,
                 max_relative = 1e-15
             );
+            // The exponent `μ − t` is rounded once, which `exp` turns into `|μ|·ε`.
             assert_relative_eq!(
                 out.dmean_dmu,
                 cloglog_point(mu).1,
                 epsilon = 1e-28,
-                max_relative = 1e-15
+                max_relative = 32.0 * f64::EPSILON
             );
         }
     }
