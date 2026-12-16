@@ -44,9 +44,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -154,26 +152,27 @@ fn response_scale_ci_is_calibrated_and_matches_or_beats_mgcv() {
         );
 
         let offset = Array1::<f64>::zeros(N);
-        let pred = predict_gamwith_uncertainty(
+        let pred = predict_gam_posterior(
             dense.clone(),
-            fit.fit.beta.view(),
             offset.view(),
-            gaussian_identity.clone(),
+            &gaussian_identity,
             &fit.fit,
-            &PredictUncertaintyOptions {
-                confidence_level: NOMINAL,
+            Some(&BandRequest {
+                level: NOMINAL,
                 // Conditional Vb path, used as the baseline for the explicit
                 // rho-marginalized default below.
-                covariance_mode: InferenceCovarianceMode::Conditional,
-                includeobservation_interval: false,
-                ..PredictUncertaintyOptions::default()
-            },
+                covariance: InferenceCovarianceMode::Conditional,
+                observation: false,
+            }),
+            RowTerms::default(),
         )
-        .expect("gam response-scale uncertainty prediction");
+        .expect("gam response-scale uncertainty prediction")
+        .credible
+        .expect("a credible band");
 
-        let mean_lower = pred.mean_lower.to_vec();
-        let mean_upper = pred.mean_upper.to_vec();
-        let gam_mean_se = pred.mean_standard_error.to_vec();
+        let mean_lower = pred.lower.to_vec();
+        let mean_upper = pred.upper.to_vec();
+        let gam_mean_se = pred.standard_error.to_vec();
         let gam_eta_se = pred.eta_standard_error.to_vec();
 
         // EXACT identity: identity-link Jacobian = 1 => response SE == eta SE.
@@ -186,27 +185,28 @@ fn response_scale_ci_is_calibrated_and_matches_or_beats_mgcv() {
 
         gam_covered += covered(&mean_lower, &mean_upper, &truth);
 
-        let pred_rho_marginalized = predict_gamwith_uncertainty(
+        let pred_rho_marginalized = predict_gam_posterior(
             dense,
-            fit.fit.beta.view(),
             offset.view(),
-            gaussian_identity.clone(),
+            &gaussian_identity,
             &fit.fit,
-            &PredictUncertaintyOptions {
-                confidence_level: NOMINAL,
-                covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
-                includeobservation_interval: false,
-                ..PredictUncertaintyOptions::default()
-            },
+            Some(&BandRequest {
+                level: NOMINAL,
+                covariance: InferenceCovarianceMode::SmoothingCorrected,
+                observation: false,
+            }),
+            RowTerms::default(),
         )
-        .expect("gam rho-marginalized uncertainty prediction");
+        .expect("gam rho-marginalized uncertainty prediction")
+        .credible
+        .expect("a credible band");
         assert!(
-            pred_rho_marginalized.covariance_source == InferenceCovarianceMode::SmoothingCorrected,
+            pred_rho_marginalized.covariance == InferenceCovarianceMode::SmoothingCorrected,
             "smooth fit should expose and use the smoothing-parameter-corrected covariance"
         );
-        let rho_mean_lower = pred_rho_marginalized.mean_lower.to_vec();
-        let rho_mean_upper = pred_rho_marginalized.mean_upper.to_vec();
-        let rho_mean_se = pred_rho_marginalized.mean_standard_error.to_vec();
+        let rho_mean_lower = pred_rho_marginalized.lower.to_vec();
+        let rho_mean_upper = pred_rho_marginalized.upper.to_vec();
+        let rho_mean_se = pred_rho_marginalized.standard_error.to_vec();
         rho_marginalized_covered += covered(&rho_mean_lower, &rho_mean_upper, &truth);
         for (&rho_se, &cond_se) in rho_mean_se.iter().zip(&gam_mean_se) {
             if rho_se + 1.0e-10 < cond_se {

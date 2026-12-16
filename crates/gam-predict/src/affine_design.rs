@@ -21,8 +21,8 @@ use gam_models::survival::predict::fit_result_from_saved_model_for_prediction;
 use gam_problem::BlockRole;
 use ndarray::{Array1, Array2};
 
-use crate::linalg::design_row_chunk;
-use crate::{LinkWiggleGradientLayout, PredictInput, link_wiggle_eta_gradient_rows};
+use crate::PredictInput;
+use crate::linear_block::LinearBlock;
 
 /// Named coordinate frame containing the coefficients multiplied by an
 /// [`AffineDesign`].
@@ -329,26 +329,18 @@ pub fn fitted_standard_affine_design(
                     mean_beta.len()
                 ));
             }
-            let base = input.design.dot(mean_beta) + &input.offset;
-            let warp_index = runtime
-                .warp_index(&base, &input.design)
-                .map_err(|error| error.to_string())?;
-            // One evaluation of the frozen-index warp basis serves both
-            // operators: the shared gradient authority builds
-            // `[diag(dq/dq0)·X, B(index)]`, and the joint VALUE operator reuses
-            // that exact `B(index)` block. Recomputing `B` separately would let
-            // the two representations drift.
-            let layout = LinkWiggleGradientLayout {
-                p_main: mean_beta.len(),
-                p_total: mean_beta.len() + wiggle_beta.len(),
-                wiggle_col_start: mean_beta.len(),
+            // The value operator reuses the gradient's warp block `B(u)`, so the two representations
+            // read one evaluation of the basis.
+            let block = LinearBlock {
+                design: &input.design,
+                offset: &input.offset,
+                beta: mean_beta,
+                warp: Some(&runtime),
             };
-            let mean_rows = design_row_chunk(&input.design, 0..input.design.nrows())?;
-            let gradient =
-                link_wiggle_eta_gradient_rows(&mean_rows, &warp_index, &runtime, layout)?;
-            let wiggle_design = gradient
-                .slice(ndarray::s![.., layout.wiggle_col_start..layout.p_total])
-                .to_owned();
+            let gradient = block
+                .gradient(0..input.design.nrows(), mean_beta.len() + wiggle_beta.len())
+                .map_err(|error| error.to_string())?;
+            let wiggle_design = gradient.slice(ndarray::s![.., mean_beta.len()..]).to_owned();
             let joint_design = DesignMatrix::hstack(vec![
                 input.design.clone(),
                 DesignMatrix::from(wiggle_design),
@@ -466,11 +458,6 @@ mod tests {
         let design = DesignMatrix::from(x.clone());
         let offset = array![0.05, -0.10, 0.00, 0.20, -0.15];
         let mean_beta = array![0.30, 0.85];
-        let layout = LinkWiggleGradientLayout {
-            p_main: mean_beta.len(),
-            p_total: mean_beta.len() + runtime.beta.len(),
-            wiggle_col_start: mean_beta.len(),
-        };
 
         // The fitted predictor as a function of the Mean coefficients, with the
         // warp index rebuilt from scratch at every evaluation.
@@ -487,13 +474,19 @@ mod tests {
         let warp_index = runtime
             .warp_index(&(design.dot(&mean_beta) + &offset), &design)
             .expect("fitted warp index");
-        let gradient = link_wiggle_eta_gradient_rows(&x, &warp_index, &runtime, layout)
-            .expect("shared eta gradient authority");
+        let gradient = LinearBlock {
+            design: &design,
+            offset: &offset,
+            beta: &mean_beta,
+            warp: Some(&runtime),
+        }
+        .gradient(0..x.nrows(), mean_beta.len() + runtime.beta.len())
+        .expect("shared eta gradient authority");
 
         let h = 1e-6;
         let mut max_gradient_error = 0.0_f64;
         let mut max_value_operator_error = 0.0_f64;
-        for column in 0..layout.p_main {
+        for column in 0..mean_beta.len() {
             let mut plus = mean_beta.clone();
             plus[column] += h;
             let mut minus = mean_beta.clone();
@@ -527,7 +520,7 @@ mod tests {
         for row in 0..x.nrows() {
             for column in 0..runtime.beta.len() {
                 assert_eq!(
-                    gradient[[row, layout.wiggle_col_start + column]],
+                    gradient[[row, mean_beta.len() + column]],
                     value_wiggle[[row, column]]
                 );
             }

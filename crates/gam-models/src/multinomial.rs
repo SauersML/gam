@@ -4814,8 +4814,7 @@ pub struct MultinomialPredictionIntervals {
     pub mean_upper: Array2<f64>,
     pub level: f64,
     /// Exactly which posterior covariance definition the spread — and therefore
-    /// the band — was built from. The multinomial's counterpart of
-    /// `PredictUncertaintyResult::covariance_source`; see
+    /// the band — was built from; see
     /// [`MultinomialSavedModel::predict_probabilities_with_se_in_mode`].
     pub covariance_source: InferenceCovarianceMode,
     /// Per-row `|Σ_c E[p_c(x)] − 1|` before renormalisation, the predictive's

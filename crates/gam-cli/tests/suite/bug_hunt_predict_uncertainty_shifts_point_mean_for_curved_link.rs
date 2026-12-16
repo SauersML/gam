@@ -1,27 +1,8 @@
 //! Bug hunt (#1787): `gam predict --uncertainty` shifted the point `mean` for
 //! curved-link families.
 //!
-//! For a model with a curved inverse link (binomial/logit, and any family where
-//! `FittedModel::prediction_uses_posterior_mean()` is true) the CLI's default
-//! `gam predict` reports the posterior mean `E[link⁻¹(X·β)]` (the documented
-//! default), but `gam predict --uncertainty` wrongly switched to the plug-in
-//! `link⁻¹(η̂)`. That violates the #398 invariant: the point prediction is a
-//! property of the model + inputs, never of whether an interval was requested —
-//! `--uncertainty` only ADDS `std_error`/`mean_lower`/`mean_upper` columns and
-//! must never shift `mean` or `linear_predictor`. The Python FFI upholds this;
-//! the CLI was the sole discrepant path.
-//!
-//! ROOT CAUSE: `run_predict_unified` in `run_predict.rs` computed
-//! `let nonlinear = model.prediction_uses_posterior_mean();` but the
-//! `--uncertainty` arm ignored it, unconditionally building
-//! `PredictUncertaintyOptions` and
-//! calling `predict_full_uncertainty`, which reports the plug-in
-//! `apply_family_inverse_link(&eta, ..)` as `mean`. The no-interval arm instead
-//! routes through `predict_posterior_mean` when `nonlinear`.
-//!
-//! FIX: when `--uncertainty` is set AND `nonlinear`, route through
-//! `predict_posterior_mean` (mirroring the Python FFI and the no-interval arm),
-//! so the interval columns are added on top of the same posterior-mean point.
+//! The point prediction is a property of the model and its inputs, never of whether an interval was
+//! requested (#398): `--uncertainty` only adds columns beside it.
 //!
 //! This test fits a binomial/logit model through the CLI, predicts on the same
 //! new data with and without `--uncertainty`, and asserts the `posterior_mean`

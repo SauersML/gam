@@ -82,7 +82,7 @@ use gam::estimate::BlockRole;
 use gam::gamlss::GaussianLocationScaleFitResult;
 use gam::matrix::LinearOperator;
 use gam::predict::gaussian_location_scale::GaussianLocationScalePredictor;
-use gam::predict::{PredictInput, PredictableModel};
+use gam::predict::{PredictInput, Predictor};
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::{
     Column, PairedFoldComparison, QualityPair, assert_paired_match_or_beat, relative_l2, rmse,
@@ -242,7 +242,6 @@ fn gam_surfaces_on_grid(
         beta_noise: beta_scale.clone(),
         sigma_floor,
         response_scale,
-        covariance: None,
         link_wiggle: None,
     }
     .predict_noise_scale(&PredictInput {

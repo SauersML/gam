@@ -49,18 +49,13 @@ struct PyPredictOptions {
     /// Posterior covariance source for eta/mean intervals. One of
     /// `"conditional"` (H⁻¹ only) or `"smoothing"` (first-order smoothing
     /// correction `H⁻¹ + J Var(ρ̂) Jᵀ`, erroring if it is unavailable).
-    /// `None` keeps the engine default (`"smoothing"`). This
-    /// is the Python/CLI parity surface for `--covariance-mode`; it is read on
-    /// the delta-method (effectively-linear + interval) predict branch where
-    /// `PredictUncertaintyOptions` governs the covariance, mirroring the CLI's
-    /// `gam predict --covariance-mode`.
+    /// `None` keeps the engine default (`"smoothing"`), as the CLI's
+    /// `--covariance-mode` does.
     #[serde(default)]
     covariance_mode: Option<String>,
-    /// When `true`, the effectively-linear interval branch also returns
-    /// response-scale observation intervals `Var(y_new|x) = Var(μ̂) + Var(Y|μ)`
-    /// via the engine's `includeobservation_interval`, surfaced as
-    /// `observation_lower` / `observation_upper` columns. `None`/`false`
-    /// preserves the prior behaviour (no observation interval).
+    /// When `true`, also return the band of a fresh response,
+    /// `Var(Y) = E[Var(Y | μ)] + Var(μ)`, as `observation_lower` /
+    /// `observation_upper`.
     #[serde(default)]
     observation_interval: Option<bool>,
 }
@@ -5340,14 +5335,10 @@ fn gaussian_reml_fit_positions_batched_backward<'py>(
 #[cfg(test)]
 mod prediction_payload_tests {
     use super::parse_covariance_mode;
-    use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions};
+    use gam_predict::InferenceCovarianceMode;
 
     #[test]
     fn public_covariance_modes_are_exact_and_default_to_required_smoothing() {
-        assert_eq!(
-            PredictUncertaintyOptions::default().covariance_mode,
-            InferenceCovarianceMode::SmoothingCorrected
-        );
         assert_eq!(parse_covariance_mode(None).expect("default mode"), None);
         assert_eq!(
             parse_covariance_mode(Some("conditional")).expect("conditional mode"),

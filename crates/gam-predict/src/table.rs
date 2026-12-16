@@ -5,11 +5,13 @@
 //! Rows are predicted in chunks whose size depends on the coefficient count alone, so the memory
 //! beyond the table and the published columns does not grow with the number of rows.
 
-use crate::interval_policy::{PredictionRequest, resolve_prediction_request};
+use crate::covariance::point_covariance_note;
+use crate::predictor::{BandRequest, Posterior, Predictor, RowTerms, with_posterior};
 use crate::survival_table::SurvivalPass;
+use crate::transformation_normal::predict_transformation_normal;
 use crate::{
-    FittedModelPredictExt, InferenceCovarianceMode, IntervalReference, PointCovarianceProvenance,
-    PredictInput, PredictableModel, joint_expectile_curves,
+    FittedModelPredictExt, InferenceCovarianceMode, IntervalReference, PredictInput,
+    joint_expectile_curves,
 };
 use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::{resolve_offset_column, resolve_weight_column};
@@ -198,25 +200,81 @@ pub fn predict_table(
         );
     }
 
+    let fit = saved_fit_result(model)?;
+    let chunk = chunk_rows(fit.beta.len());
+    let inputs = RowInputs::new(model, table, &col_map, options)?;
+    if model.predict_model_class() == PredictModelClass::TransformationNormal {
+        return in_row_chunks(rows, chunk, |rows| {
+            transformation_normal_rows(model, &inputs.of(rows)?, options)
+        });
+    }
     let predictor = model.predictor().map_err(|reason| {
         format!(
             "the saved {} model could not construct a predictor: {reason}",
             model.predict_model_class().name()
         )
     })?;
-    let fit = saved_fit_result(model)?;
-    let pass = RowPass {
-        inputs: RowInputs::new(model, table, &col_map, options)?,
-        predictor: &*predictor,
-        covariance_mode: options
+    let bands = options.level.map(|level| BandRequest {
+        level,
+        covariance: options
             .covariance_mode
             .unwrap_or_else(|| fit.published_covariance_mode()),
-        fit,
-        weights: weights.as_ref(),
-        level: options.level,
-        observation_interval: options.observation_interval,
-    };
-    in_row_chunks(rows, chunk_rows(fit.beta.len()), |rows| pass.predict(rows))
+        observation: options.observation_interval,
+    });
+    with_posterior(&*predictor, fit, bands.as_ref(), |posterior| {
+        let pass = RowPass {
+            inputs,
+            predictor: &*predictor,
+            posterior,
+            fit,
+            weights: weights.as_ref(),
+            bands: bands.as_ref(),
+        };
+        in_row_chunks(rows, chunk, |rows| pass.predict(rows))
+    })
+    .map_err(|error| format!("prediction failed: {error}"))?
+}
+
+fn transformation_normal_rows(
+    model: &FittedModel,
+    input: &PredictInput,
+    options: &PredictOptions<'_>,
+) -> Result<Prediction, String> {
+    if options.level.is_some() && !options.observation_interval {
+        return Err(
+            "a transformation-normal model reports the band of a fresh response, not a band of its \
+             mean: ask for the observation band"
+                .to_string(),
+        );
+    }
+    let prediction = predict_transformation_normal(input, options.level)
+        .map_err(|error| format!("prediction failed: {error}"))?;
+    let class = model.predict_model_class();
+    let mut columns = vec![
+        (plugin_predictor_column(class), prediction.mean_plugin.clone()),
+        ("mean_plugin", prediction.mean_plugin),
+        (class.point_column(), prediction.mean),
+    ];
+    if let Some(band) = prediction.observation {
+        columns.extend([("observation_lower", band.lower), ("observation_upper", band.upper)]);
+    }
+    Ok(Prediction {
+        columns: columns
+            .into_iter()
+            .map(|(name, values)| (name.to_string(), values.to_vec()))
+            .collect(),
+        point_covariance: Some(InferenceCovarianceMode::Conditional),
+        uncertainty_covariance: options.level.map(|_| InferenceCovarianceMode::Conditional),
+        ..Prediction::default()
+    })
+}
+
+fn plugin_predictor_column(class: PredictModelClass) -> &'static str {
+    if class.publishes_estimand_explicit_schema() {
+        "linear_predictor_plugin"
+    } else {
+        "linear_predictor"
+    }
 }
 
 /// Predicts `rows` rows in parallel, `chunk` at a time, and joins the parts in row order.
@@ -322,15 +380,14 @@ impl<'a> RowInputs<'a> {
     }
 }
 
-/// One prediction's predictor, inputs and request, shared by its row chunks.
+/// One prediction's posterior, inputs and request, shared by its row chunks.
 struct RowPass<'a> {
     inputs: RowInputs<'a>,
-    predictor: &'a dyn PredictableModel,
+    predictor: &'a dyn Predictor,
+    posterior: &'a Posterior<'a>,
     fit: &'a UnifiedFitResult,
-    covariance_mode: InferenceCovarianceMode,
     weights: Option<&'a Array1<f64>>,
-    level: Option<f64>,
-    observation_interval: bool,
+    bands: Option<&'a BandRequest>,
 }
 
 impl RowPass<'_> {
@@ -339,7 +396,7 @@ impl RowPass<'_> {
         let input = self.inputs.of(rows.clone())?;
         // The measure-jet terms' off-support ignorance is priced on the raw rows: the design input is
         // clipped to the training ranges, which would freeze the distance at the hull.
-        let extrapolation_variance = match self.level {
+        let extrapolation_variance = match self.bands {
             Some(_) => model
                 .measure_jet_extrapolation_variance(
                     self.inputs.table.values.slice(s![rows.clone(), ..]),
@@ -348,95 +405,76 @@ impl RowPass<'_> {
                 .map_err(String::from)?,
             None => None,
         };
-        let resolved = resolve_prediction_request(
-            self.predictor,
-            &input,
-            self.fit,
-            model.prediction_uses_posterior_mean(),
-            &PredictionRequest {
-                interval: self.level,
-                covariance_mode: self.covariance_mode,
-                observation_interval: self.observation_interval,
-                observation_prior_weights: self
-                    .weights
-                    .map(|weights| weights.slice(s![rows]).to_owned()),
-                extrapolation_variance,
-            },
-        )
-        .map_err(|error| format!("prediction failed: {error}"))?;
+        let terms = RowTerms {
+            weights: self.weights.map(|weights| weights.slice(s![rows])),
+            extrapolation_variance: extrapolation_variance.as_ref(),
+        };
+        let prediction = self
+            .posterior
+            .predict(&input, terms)
+            .map_err(|error| format!("prediction failed: {error}"))?;
         let class = model.predict_model_class();
-        if self.observation_interval && resolved.observation_lower.is_none() {
+        if self.bands.is_some_and(|bands| bands.observation) && prediction.observation.is_none() {
             return Err(format!(
                 "a {} model has no conditional response variance to form an observation band from",
                 class.name()
             ));
         }
-        let posterior_mean = resolved
-            .posterior_mean
-            .ok_or("prediction did not produce its posterior mean")?;
-        let explicit = class.publishes_estimand_explicit_schema();
-        let named = |explicit_name: &str, class_name: &str| {
-            if explicit { explicit_name } else { class_name }.to_string()
-        };
         let noise_scale = self
             .predictor
             .predict_noise_scale(&input)
             .map_err(|error| format!("noise-scale prediction failed: {error}"))?;
-        let curves = joint_expectile_curves(model, self.predictor, &input, &posterior_mean)
-            .map_err(|error| format!("expectile curve prediction failed: {error}"))?;
-        let (mean_derivative, probit_derivative) = resolved
-            .score_derivative
-            .map_or((None, None), |derivative| {
-                (Some(derivative.mean), Some(derivative.probit))
-            });
-        let columns = [
-            (
-                named("linear_predictor_plugin", "linear_predictor"),
-                Some(resolved.linear_predictor_plugin),
-            ),
-            ("mean_plugin".to_string(), Some(resolved.mean_plugin)),
-            (class.point_column().to_string(), Some(posterior_mean)),
-            ("noise_scale".to_string(), noise_scale),
-        ]
-        .into_iter()
-        .chain(
-            curves
-                .into_iter()
-                .flatten()
-                .map(|(name, curve)| (name, Some(curve))),
-        )
-        .chain([
-            ("mean_score_derivative".to_string(), mean_derivative),
-            ("probit_score_derivative".to_string(), probit_derivative),
-            (
-                named("linear_predictor_standard_error", "eta_std_error"),
-                resolved.linear_predictor_standard_error,
-            ),
-            (
-                named("posterior_mean_standard_error", "std_error"),
-                resolved.posterior_mean_standard_error,
-            ),
-            (
-                named("posterior_mean_lower", "mean_lower"),
-                resolved.posterior_mean_lower,
-            ),
-            (
-                named("posterior_mean_upper", "mean_upper"),
-                resolved.posterior_mean_upper,
-            ),
-            ("observation_lower".to_string(), resolved.observation_lower),
-            ("observation_upper".to_string(), resolved.observation_upper),
-        ])
-        .filter_map(|(name, values)| Some((name, values?.to_vec())))
-        .collect();
+        let curves =
+            joint_expectile_curves(model, self.predictor, self.fit, &input, &prediction.mean)
+                .map_err(|error| format!("expectile curve prediction failed: {error}"))?;
+        let explicit = class.publishes_estimand_explicit_schema();
+        let named = |explicit_name: &str, class_name: &str| {
+            if explicit { explicit_name } else { class_name }.to_string()
+        };
+        let uncertainty_covariance = prediction.credible.as_ref().map(|band| band.covariance);
+        let mut columns = vec![
+            (plugin_predictor_column(class).to_string(), prediction.eta),
+            ("mean_plugin".to_string(), prediction.mean_plugin),
+            (class.point_column().to_string(), prediction.mean),
+        ];
+        columns.extend(noise_scale.map(|scale| ("noise_scale".to_string(), scale)));
+        columns.extend(curves.into_iter().flatten());
+        if let Some(derivative) = prediction.score_derivative {
+            columns.extend([
+                ("mean_score_derivative".to_string(), derivative.mean),
+                ("probit_score_derivative".to_string(), derivative.probit),
+            ]);
+        }
+        if let Some(band) = prediction.credible {
+            columns.extend([
+                (
+                    named("linear_predictor_standard_error", "eta_std_error"),
+                    band.eta_standard_error,
+                ),
+                (
+                    named("posterior_mean_standard_error", "std_error"),
+                    band.standard_error,
+                ),
+                (named("posterior_mean_lower", "mean_lower"), band.lower),
+                (named("posterior_mean_upper", "mean_upper"), band.upper),
+            ]);
+        }
+        if let Some(band) = prediction.observation {
+            columns.extend([
+                ("observation_lower".to_string(), band.lower),
+                ("observation_upper".to_string(), band.upper),
+            ]);
+        }
         Ok(Prediction {
-            columns,
-            point_covariance: resolved.point_covariance_source,
-            uncertainty_covariance: resolved.uncertainty_covariance_source,
-            point_note: resolved
-                .point_covariance_provenance
-                .as_ref()
-                .map(PointCovarianceProvenance::explain),
+            columns: columns
+                .into_iter()
+                .map(|(name, values)| (name, values.to_vec()))
+                .collect(),
+            point_covariance: prediction.point_covariance,
+            uncertainty_covariance,
+            point_note: prediction
+                .point_covariance
+                .and_then(|_| point_covariance_note(self.fit)),
             interval_method: None,
         })
     }

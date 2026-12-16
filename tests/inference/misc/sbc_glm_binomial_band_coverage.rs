@@ -16,7 +16,7 @@
 //!        non-Gaussian family can never take the Gaussian scan/cascade fast
 //!        paths, so this is always a `FitResult::Standard`),
 //!     4. build the response-scale credible band the library reports
-//!        (`predict_gamwith_uncertainty`, mean-scale = σ(η) band), and
+//!        (`predict_gam_posterior`, mean-scale = σ(η) band), and
 //!     5. record whether the *true probability* p(x⋆) = σ(η(x⋆)) at one
 //!        independent interior evaluation point x⋆ lies inside the band.
 //! Aggregated over replications this is one Bernoulli coverage trial per
@@ -37,9 +37,7 @@ use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_math::special::logistic;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use gam_test_support::calibration::{CalibrationRng, audit_coverage};
 use ndarray::Array1;
 
@@ -121,7 +119,6 @@ fn response_band(fit: &FitResult, level: f64) -> (Array1<f64>, Array1<f64>) {
     };
     let design = standard.design.design.clone();
     let n = design.nrows();
-    let beta = standard.fit.beta.view();
     let offset = Array1::<f64>::zeros(n);
     let family = standard
         .fit
@@ -132,16 +129,23 @@ fn response_band(fit: &FitResult, level: f64) -> (Array1<f64>, Array1<f64>) {
     // the central `σ(η) ± z·se` transform-of-η band. The observation interval
     // is switched off so the gate measures the calibration of the band itself —
     // the same central band #1871 compares to INLA.
-    let options = PredictUncertaintyOptions {
-        confidence_level: level,
-        covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
-        includeobservation_interval: false,
-        ..PredictUncertaintyOptions::default()
+    let options = BandRequest {
+        level: level,
+        covariance: InferenceCovarianceMode::SmoothingCorrected,
+        observation: false,
     };
     let result =
-        predict_gamwith_uncertainty(design, beta, offset.view(), family, &standard.fit, &options)
+        predict_gam_posterior(
+            design,
+            offset.view(),
+            &family,
+            &standard.fit,
+            Some(&options),
+            RowTerms::default(),
+        )
             .expect("binomial uncertainty prediction");
-    (result.mean_lower, result.mean_upper)
+    let band = result.credible.expect("a credible band");
+    (band.lower, band.upper)
 }
 
 #[test]

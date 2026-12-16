@@ -181,7 +181,9 @@ impl<'a> DrawReplay<'a> {
         let inputs = RowInputs::new(model, table, col_map, &PredictOptions::default())?;
         // The predictor is rebuilt for every draw from the coefficient blocks alone, so a replica
         // drops the matrices of the fit, and the penalty record that `model` is checked against here.
-        model.predictor()?;
+        if model.predict_model_class() != PredictModelClass::TransformationNormal {
+            model.predictor()?;
+        }
         let mut replica = model.clone();
         replica.linkwiggle_penalty_metadata = None;
         if let Some(fit) = replica.fit_result.as_mut() {

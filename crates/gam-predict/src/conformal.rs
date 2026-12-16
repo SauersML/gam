@@ -49,7 +49,6 @@
 //! (`crate::conformal_routes::split_conformal_prediction`). Calibration and prediction read both from
 //! the same prediction function. The fold carries its own design and may be of any size.
 
-use crate::interval_policy::ResponseBounds;
 use gam_math::quantile::order_statistic;
 use gam_models::inference::full_conformal::conformal_rank_threshold;
 use gam_problem::EstimationError;
@@ -196,7 +195,7 @@ impl ConformalCalibrator {
     }
 
     /// Calibrated response-scale interval `μ̂(x) ± q̂·s_eff(x)`, clamped to the
-    /// family support `bounds`.
+    /// response's `support` where it is bounded.
     ///
     /// `mean` is the point prediction `μ̂(x)` and `scale` the raw response-scale
     /// SE `s(x)` at each test point. Each raw scale must be finite and
@@ -208,7 +207,7 @@ impl ConformalCalibrator {
         &self,
         mean: &Array1<f64>,
         scale: &Array1<f64>,
-        bounds: ResponseBounds,
+        support: Option<(f64, f64)>,
     ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
         if mean.len() != scale.len() {
             return Err(EstimationError::InvalidInput(format!(
@@ -223,10 +222,9 @@ impl ConformalCalibrator {
         for i in 0..mean.len() {
             let s_eff = effective_scale(scale[i], i, "conformal prediction scale")?;
             let half = self.q_hat * s_eff;
-            // q̂·s_eff with q̂ = +∞ yields ±∞; bounds.clamp_value then maps that
-            // onto the support (or leaves it unbounded).
-            lower[i] = bounds.clamp_value(mean[i] - half);
-            upper[i] = bounds.clamp_value(mean[i] + half);
+            let inside = |value: f64| support.map_or(value, |(low, high)| value.clamp(low, high));
+            lower[i] = inside(mean[i] - half);
+            upper[i] = inside(mean[i] + half);
         }
         Ok((lower, upper))
     }
@@ -278,7 +276,7 @@ mod tests {
                 1.0 - level,
             )
             .expect("the fold calibrates")
-            .calibrated_interval(&array![2.0], &array![1.0], ResponseBounds::UNBOUNDED)
+            .calibrated_interval(&array![2.0], &array![1.0], None)
             .expect("interval")
         };
         assert_eq!(interval(0.8), (array![-7.0], array![11.0]));
@@ -362,7 +360,7 @@ mod tests {
         let scale = array![-0.1];
         assert!(
             calib
-                .calibrated_interval(&mean, &scale, ResponseBounds::UNBOUNDED)
+                .calibrated_interval(&mean, &scale, None)
                 .is_err()
         );
     }
@@ -383,7 +381,7 @@ mod tests {
         let mean = array![0.0, 5.0];
         let scale = array![1.0, 2.0];
         let (lower, upper) = calib
-            .calibrated_interval(&mean, &scale, ResponseBounds::UNBOUNDED)
+            .calibrated_interval(&mean, &scale, None)
             .expect("interval");
         assert!(lower.iter().all(|&v| v == f64::NEG_INFINITY));
         assert!(upper.iter().all(|&v| v == f64::INFINITY));

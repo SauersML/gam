@@ -43,7 +43,8 @@ use gam_data::encode_recordswith_inferred_schema;
 use gam_models::fit_orchestration::{
     DispersionLocationScaleFitResult, FitConfig, FitResult, fit_from_formula,
 };
-use crate::{DispersionLocationScalePredictor, PredictInput, PredictableModel};
+use crate::dispersion_location_scale::DispersionLocationScalePredictor;
+use crate::{PredictInput, Predictor};
 use ndarray::{Array1, Array2};
 
 /// Deterministic seeded uniform in [0,1) (Numerical Recipes LCG, high bits) with
@@ -253,14 +254,11 @@ fn run_scenario(s: &Scenario) {
 
     // Reconstruct the production predictor exactly as `SavedModel::predictor`
     // builds it for a DispersionLocationScale model (beta_mu/beta_noise + the
-    // family likelihood; covariance/inverse_link are not needed for the point
-    // dispersion/noise channels under test).
+    // family likelihood).
     let predictor = DispersionLocationScalePredictor {
         beta_mu,
         beta_noise,
         likelihood: s.likelihood.clone(),
-        inverse_link: None,
-        covariance: None,
     };
 
     // ---- evaluate predict vs generate on a fresh grid -----------------------

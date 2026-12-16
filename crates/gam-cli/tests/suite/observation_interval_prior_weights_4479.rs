@@ -2,11 +2,11 @@
 //! (prediction) band, and so a weighted fit's band could never be priced per
 //! row.
 //!
-//! The shared predict policy (`gam_predict::interval_policy`) builds the band
+//! The shared prediction path builds the band
 //! `m ∓ z·√(σ̂²/w_i + se²)` that Python's `predict(observation_interval=True)`
 //! returns (#2077). The CLI hardcoded the request off and forwarded no prior
 //! weights. `gam predict --uncertainty --observation-interval` now publishes
-//! `observation_lower` / `observation_upper` from that same policy.
+//! `observation_lower` / `observation_upper` from that same path.
 //!
 //! In the test, three query rows share one `x`, so they share the posterior
 //! mean and its SE and differ only in the prior weight. With half-width

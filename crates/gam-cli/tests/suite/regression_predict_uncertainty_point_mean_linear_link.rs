@@ -1,16 +1,8 @@
 //! Regression (#2115): `gam predict --uncertainty` shifted the point `mean`
 //! for the LINEAR / identity-link arm.
 //!
-//! Companion to `bug_hunt_predict_uncertainty_shifts_point_mean_for_curved_link`
-//! (#1787), which pins the CURVED (posterior-mean) arm. The two `run_predict_unified`
-//! uncertainty arms are independent: the curved arm routes through
-//! `predict_posterior_mean`, while the linear/identity arm builds
-//! `PredictUncertaintyOptions` for `predict_full_uncertainty`. That arm
-//! used to recentre η by a frequentist de-shrinkage `X·H⁻¹S(λ̂)β̂` — so requesting
-//! an interval silently moved the reported `mean`/`linear_predictor` (~2.5%)
-//! relative to the plain plug-in point that plain `gam predict` and the Python
-//! FFI report. #2115 pinned the arm to the posterior mean; #2670 deleted the
-//! de-shrinkage altogether.
+//! The interval path used to recentre η by a frequentist de-shrinkage `X·H⁻¹S(λ̂)β̂`, which moved
+//! the reported mean by about 2.5% (removed in #2670).
 //!
 //! The #398 invariant is family-agnostic: the point prediction is a property of
 //! the model + inputs, never of whether an interval was requested. This test

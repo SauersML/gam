@@ -4511,10 +4511,8 @@ impl FittedModel {
     /// distance signal at the hull and defeat the honesty contract — and
     /// `col_map` the prediction header → column map (the same map handed to
     /// the design builder). `gam predict` and the Python `predict` call this
-    /// when an interval is requested and hand the result to
-    /// `gam_predict::interval_policy::PredictionRequest`; the fusion in
-    /// `predict_gamwith_uncertainty` adds the array AFTER its multiplicative
-    /// inflations: `Var_total = Var_Vp·inflation + Var_extrap`.
+    /// when an interval is requested, and the band's variance of `η` is
+    /// `Var_Vp + Var_extrap`.
     pub fn measure_jet_extrapolation_variance(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
@@ -4536,9 +4534,8 @@ impl FittedModel {
         {
             return Ok(None);
         }
-        // Only `predict_gamwith_uncertainty` adds this term to a band. Every other
-        // predictor goes through the generic interval drivers, which refuse it, so
-        // pricing it here would turn such a model's interval into an error.
+        // Only a standard model without a link wiggle adds this term to its band;
+        // the others refuse it.
         if self.predict_model_class() != PredictModelClass::Standard || self.has_link_wiggle() {
             log::debug!(
                 "measure-jet extrapolation variance is fused only by the standard, \

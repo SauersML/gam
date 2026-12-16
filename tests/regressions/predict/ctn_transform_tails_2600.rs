@@ -58,8 +58,7 @@ use gam::predict::input::{
     build_transformation_normal_observed_scores, build_transformation_normal_quantile_grid,
 };
 use gam::predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions,
-    generative_spec_for_saved_model,
+    generative_spec_for_saved_model, predict_transformation_normal,
 };
 use gam::probability::{normal_cdf, standard_normal_quantile};
 use gam::test_support::synthetic::SplitMixNormalRng;
@@ -431,37 +430,14 @@ fn ctn_observation_bands_are_the_models_own_quantiles_at_every_level_2600() {
         false,
     )
     .expect("CTN predict input");
-    let predictor = fixture
-        .model
-        .predictor()
-        .expect("a saved CTN model exposes a predictor");
 
     let mut previous: Option<(f64, f64)> = None;
     for &level in &[0.95_f64, 0.9995, 0.999_999] {
-        let result = predictor
-            .predict_posterior_mean(
-                &input,
-                fixture
-                    .model
-                    .unified()
-                    .expect("a saved CTN model carries a unified fit"),
-                &PosteriorMeanOptions {
-                    confidence_level: Some(level),
-                    covariance_mode: InferenceCovarianceMode::Conditional,
-                    include_observation_interval: true,
-                    extrapolation_variance: None,
-                    observation_prior_weights: None,
-                },
-            )
-            .expect("posterior-mean prediction with an observation band");
-        let lower = result
-            .observation_lower
-            .as_ref()
-            .expect("CTN reports a response-scale observation band")[0];
-        let upper = result
-            .observation_upper
-            .as_ref()
-            .expect("CTN reports a response-scale observation band")[0];
+        let band = predict_transformation_normal(&input, Some(level))
+            .expect("a prediction with an observation band")
+            .observation
+            .expect("CTN reports a response-scale observation band");
+        let (lower, upper) = (band.lower[0], band.upper[0]);
         // The band limits are posterior-predictive quantiles, `g(limit) = ±z` with
         // `g = ĥ/√(1 + s²)`, so the plug-in transform the production score path
         // reports sits at or past `±Φ⁻¹((1+level)/2)`: coefficient uncertainty only

@@ -23,15 +23,11 @@
 //! calibrator's constructor and interval are crate-private.
 
 use gam_solve::estimate::{FitOptions, fit_gamwith_heuristic_log_lambdas};
-use gam_linalg::matrix::DesignMatrix;
 use gam_terms::smooth::BlockwisePenalty;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use crate::conformal::ConformalCalibrator;
-use crate::interval_policy::ResponseBounds;
-use crate::{
-    PredictInput, PredictUncertaintyOptions, PredictableModel, StandardPredictor,
-    predictive_standard_error,
-};
+use crate::observation::{MeanMoments, fresh_response_variance};
+use crate::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -133,18 +129,6 @@ fn fit_cubic(x: &Array1<f64>, y: &Array1<f64>) -> (gam_solve::estimate::UnifiedF
     (fit, design)
 }
 
-/// Build a [`PredictInput`] over a design with a zero offset.
-fn predict_input_for(design: &Array2<f64>) -> PredictInput {
-    PredictInput {
-        design: DesignMatrix::from(design.clone()),
-        offset: Array1::<f64>::zeros(design.nrows()),
-        design_noise: None,
-        offset_noise: None,
-        auxiliary_scalar: None,
-        auxiliary_matrix: None,
-    }
-}
-
 /// The model's own 90% band on `test_design`, and the band at `level` calibrated on the held-out
 /// `(cal_design, cal_y)` in the scale of a fresh response.
 fn plain_and_conformal_bands(
@@ -154,45 +138,46 @@ fn plain_and_conformal_bands(
     test_design: &Array2<f64>,
     level: f64,
 ) -> [(Array1<f64>, Array1<f64>); 2] {
-    let predictor = StandardPredictor {
-        beta: fit.blocks[0].beta.clone(),
-        family: gaussian_spec(),
-        link_kind: Some(InverseLink::Standard(StandardLink::Identity)),
-        covariance: fit.covariance_conditional.clone(),
-        link_wiggle: None,
-    };
-    let options = PredictUncertaintyOptions {
-        confidence_level: 0.90,
-        includeobservation_interval: false,
-        ..Default::default()
+    let bands = BandRequest {
+        level: 0.90,
+        covariance: InferenceCovarianceMode::SmoothingCorrected,
+        observation: false,
     };
     let predict = |design: &Array2<f64>| {
-        let result = predictor
-            .predict_full_uncertainty(&predict_input_for(design), fit, &options)
-            .expect("full-uncertainty prediction");
-        let scale = predictive_standard_error(
+        let prediction = predict_gam_posterior(
+            design.clone(),
+            Array1::zeros(design.nrows()).view(),
             &gaussian_spec(),
-            &result.mean,
-            &result.mean_standard_error,
             fit,
-            None,
+            Some(&bands),
+            RowTerms::default(),
         )
-        .expect("a Gaussian fit has a residual scale");
-        (result, scale)
+        .expect("a prediction");
+        let band = prediction.credible.expect("its credible band");
+        let moments = MeanMoments {
+            complement: prediction.mean.mapv(|mean| 1.0 - mean),
+            mean: prediction.mean,
+            variance: band.standard_error.mapv(|error| error * error),
+        };
+        let scale = fresh_response_variance(&gaussian_spec().response, &moments, fit, None)
+            .expect("finite moments")
+            .expect("a Gaussian fit has a residual scale")
+            .mapv(f64::sqrt);
+        (moments.mean, scale, (band.lower, band.upper))
     };
-    let (held_out, held_out_scale) = predict(cal_design);
+    let (held_out, held_out_scale, _) = predict(cal_design);
     let calibrator = ConformalCalibrator::from_held_out_fold(
         cal_y.view(),
-        held_out.mean.view(),
+        held_out.view(),
         held_out_scale.view(),
         1.0 - level,
     )
     .expect("calibration on the held-out fold");
-    let (plain, scale) = predict(test_design);
+    let (mean, scale, plain) = predict(test_design);
     let conformal = calibrator
-        .calibrated_interval(&plain.mean, &scale, ResponseBounds::UNBOUNDED)
+        .calibrated_interval(&mean, &scale, None)
         .expect("conformal band");
-    [(plain.mean_lower, plain.mean_upper), conformal]
+    [plain, conformal]
 }
 
 /// Fraction of held-out responses inside `[lower, upper]`.

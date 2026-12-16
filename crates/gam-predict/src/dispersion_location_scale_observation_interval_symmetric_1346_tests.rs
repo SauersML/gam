@@ -1,30 +1,8 @@
 #![cfg(test)]
-//! #1346: the **dispersion location-scale** (GAMLSS) observation/prediction
-//! interval was a symmetric `μ ± z·√(SE(μ̂)² + σ(x)²)` band — the equal-tailed
-//! skew fix that landed for the standard single-block skewed families (#817
-//! Gamma / #1193 NegativeBinomial / #1194 Beta) was never propagated to the
-//! two-block dispersion path.
-//!
-//! The standard (single-block) Gamma path routes its observation interval
-//! through the skew-aware `family_observation_band`, which builds the edges from
-//! equal-tailed quantiles of a moment-matched Gamma predictive. On a right-skewed
-//! Gamma the upper edge sits well above the mean and the lower edge well below
-//! it, so `(hi−μ)/(μ−lo) ≫ 1` and each tail covers near nominal.
-//!
-//! The dispersion location-scale predictor overrode `observation_noise` to return
-//! `Some(noise_sd)`, which the generic drivers consumed to build a *symmetric*
-//! band — never calling the skew-aware construction. The fix routes the two-block
-//! path through `DispersionLocationScalePredictor::observation_band`, the per-row
-//! sibling of `family_observation_band`, folding the per-row `σ(x)` into the total
-//! predictive variance. This test is the Rust gate for that contract: it mirrors
-//! the committed Python acceptance test
-//! `tests/test_bug_hunt_dispersion_location_scale_observation_interval_symmetric.py`.
-//!
-//! THE GATE: a Gamma dispersion-LS fit whose mean AND shape (hence σ(x)) both
-//! vary across x must produce a *right-skewed* observation band
-//! (`median (hi−μ)/(μ−lo) > 1.3`; the symmetric-band bug pins this at exactly
-//! 1.000) with an upper tail that covers near nominal (`P(Y > hi) ≤ 0.04`; the
-//! symmetric band undershoots the Gamma upper quantile, ~0.052 measured).
+//! gam#1346: the observation band of a dispersion location-scale model is made of the quantiles of a
+//! skewed law, not of a symmetric `μ ± z·σ`. A Gamma fit whose mean and shape both vary must give a
+//! right-skewed band (`median (hi−μ)/(μ−lo) > 1.3`) whose upper tail covers near nominal
+//! (`P(Y > hi) ≤ 0.04`; the symmetric band measured 0.052).
 
 use gam_problem::BlockRole;
 use gam_terms::smooth::build_term_collection_design;
@@ -33,10 +11,8 @@ use gam_data::encode_recordswith_inferred_schema;
 use gam_models::fit_orchestration::{
     DispersionLocationScaleFitResult, FitConfig, FitResult, fit_from_formula,
 };
-use crate::{
-    DispersionLocationScalePredictor, InferenceCovarianceMode, PredictInput,
-    PredictUncertaintyOptions, PredictableModel,
-};
+use crate::dispersion_location_scale::DispersionLocationScalePredictor;
+use crate::{BandRequest, InferenceCovarianceMode, PredictInput, RowTerms, with_posterior};
 use ndarray::{Array1, Array2};
 
 /// Deterministic seeded uniform in [0,1) (Numerical Recipes LCG, high bits).
@@ -142,18 +118,10 @@ fn dispersion_location_scale_observation_band_is_skewed_not_symmetric() {
         .expect("scale (log-shape) block present")
         .beta
         .clone();
-    let covariance = fit
-        .fit
-        .beta_covariance()
-        .expect("joint covariance present")
-        .clone();
-
     let predictor = DispersionLocationScalePredictor {
         beta_mu,
         beta_noise,
         likelihood: kind.likelihood_spec(),
-        inverse_link: Some(kind.base_link()),
-        covariance: Some(covariance),
     };
 
     // ---- predict the 95% observation interval on the 30k held-out sample ----
@@ -175,19 +143,18 @@ fn dispersion_location_scale_observation_band_is_skewed_not_symmetric() {
         auxiliary_matrix: None,
     };
 
-    let unc_options = PredictUncertaintyOptions {
-        confidence_level: 0.95,
-        covariance_mode: InferenceCovarianceMode::Conditional,
-        includeobservation_interval: true,
-        ..PredictUncertaintyOptions::default()
+    let bands = BandRequest {
+        level: 0.95,
+        covariance: InferenceCovarianceMode::Conditional,
+        observation: true,
     };
-    let pred = predictor
-        .predict_full_uncertainty(&input, &fit.fit, &unc_options)
-        .expect("full-uncertainty predict with observation interval");
-
-    let lower = pred.observation_lower.expect("observation lower band");
-    let upper = pred.observation_upper.expect("observation upper band");
-    let mean = &pred.mean;
+    let pred = with_posterior(&predictor, &fit.fit, Some(&bands), |posterior| {
+        posterior.predict(&input, RowTerms::default())
+    })
+    .and_then(|prediction| prediction)
+    .expect("a prediction");
+    let band = pred.observation.expect("its observation band");
+    let (lower, upper, mean) = (&band.lower, &band.upper, &pred.mean);
 
     // Bounds must be ordered, finite, and inside the positive Gamma support.
     for i in 0..m {

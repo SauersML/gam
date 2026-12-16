@@ -65,7 +65,7 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use gam_predict::gaussian_location_scale::GaussianLocationScalePredictor;
-use gam_predict::{PredictInput, PredictableModel};
+use gam_predict::{PredictInput, Predictor};
 use ndarray::{Array1, Array2};
 
 /// Deterministic heteroscedastic recipe (seed-42 LCG), matching the #1874
@@ -170,14 +170,13 @@ fn gaussian_location_scale_predict_sigma_matches_fit_reconstruction() {
 
     // ---- production predict path --------------------------------------------
     // Build the predictor EXACTLY as `FittedModel::predictor` does for a
-    // Gaussian location-scale model (see gam-predict `lib.rs`): raw beta blocks,
+    // Gaussian location-scale model: raw beta blocks,
     // the fit's saved floor and response_scale from the payload.
     let predictor = GaussianLocationScalePredictor {
         beta_mu,
         beta_noise,
         sigma_floor,
         response_scale,
-        covariance: None,
         link_wiggle: None,
     };
     let mean_design = build_term_collection_design(grid.view(), &fit.meanspec_resolved)

@@ -91,7 +91,7 @@ use gam::types::{
     ResponseColumnKind, ResponseFamily, StandardLink, WigglePenaltyConfig,
 };
 use gam_predict::{
-    FittedModelPredictExt, PredictOptions, PredictableModel,
+    FittedModelPredictExt, PredictOptions, Predictor,
     generative_spec_for_saved_model, predict_gam, predict_table,
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, array, s};
@@ -733,10 +733,9 @@ fn covariance_from_model(
     model: &SavedModel,
     mode: InferenceCovarianceMode,
 ) -> Result<Array2<f64>, String> {
-    use gam_predict::UncertaintyCovarianceSource;
     let fit = model.fit_result.as_ref().ok_or("the model has no fit")?;
-    let (backend, _) = fit
-        .select_uncertainty_backend(fit.beta.len(), mode, "saved-model prediction")
+    let label = "saved-model prediction";
+    let backend = gam_predict::reported_covariance(fit, fit.beta.len(), mode, label)
         .map_err(|error| error.to_string())?;
     backend.apply_columns(&Array2::<f64>::eye(backend.nrows()))
 }
@@ -3136,13 +3135,7 @@ fn cli_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         )
     });
 
-    // The DEFAULT predict (`uncertainty: false`) is point-only, and that is the
-    // documented contract rather than an omission: `resolve_prediction_request`
-    // routes a curved link through `PosteriorMeanOptions::point_only()` and says
-    // so in as many words -- "passing a confidence level is the switch that
-    // populates SE/bounds" (#2136). The default therefore emits `eta,mean`, and
-    // demanding `std_error` from it (as this test used to) asserts against the
-    // design; it failed with `missing std_error column: eta,mean`.
+    // Without `--uncertainty` a prediction is its point alone (#2136).
     let pred_text = fs::read_to_string(&pred_path)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "read prediction csv", e));
     let header = pred_text.lines().next().unwrap_or("");
@@ -3421,13 +3414,7 @@ fn cli_firth_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         )
     });
 
-    // The DEFAULT predict (`uncertainty: false`) is point-only, and that is the
-    // documented contract rather than an omission: `resolve_prediction_request`
-    // routes a curved link through `PosteriorMeanOptions::point_only()` and says
-    // so in as many words -- "passing a confidence level is the switch that
-    // populates SE/bounds" (#2136). The default therefore emits `eta,mean`, and
-    // demanding `std_error` from it (as this test used to) asserts against the
-    // design; it failed with `missing std_error column: eta,mean`.
+    // Without `--uncertainty` a prediction is its point alone (#2136).
     let pred_text = fs::read_to_string(&pred_path)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "read prediction csv", e));
     let header = pred_text.lines().next().unwrap_or("");
@@ -5562,7 +5549,7 @@ fn gaussian_location_scale_generate_restores_sigma_to_response_units() {
     // Scaling the whole `(floor + exp(η_ls))` instead would apply
     // `response_scale` twice on the exp term and break σ's response-scale
     // equivariance -- the defect behind #1874/#1928, and precisely what this
-    // fixture used to assert. See `GaussianLocationScalePredictor::compute_sigma`.
+    // fixture used to assert.
     //
     // Pick the input so σ exits at 2.0 exactly under the real convention:
     // exp(η_ls) = 2.0 − 8·INTERCEPT_ONLY_GAUSSIAN_SIGMA_FLOOR = 1.92.

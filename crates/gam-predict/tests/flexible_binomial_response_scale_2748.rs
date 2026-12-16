@@ -5,7 +5,7 @@ use gam_models::inference::model_payload_builders::{
     StandardPayloadInputs, assemble_standard_payload,
 };
 use gam_predict::input::build_predict_input_for_model;
-use gam_predict::{FittedModelPredictExt, PosteriorMeanOptions};
+use gam_predict::{FittedModelPredictExt, RowTerms, with_posterior};
 use ndarray::{Array1, Array2};
 use std::collections::HashMap;
 
@@ -96,33 +96,25 @@ fn check_saved_response_scale(link: &str) {
         let predictor = saved
             .predictor()
             .expect("construct saved binomial predictor");
-        let plugin = predictor
-            .predict_plugin_response(&input)
-            .expect("plugin prediction");
-        let posterior = predictor
-            .predict_posterior_mean(
-                &input,
-                saved
-                    .payload()
-                    .fit_result
-                    .as_ref()
-                    .expect("saved canonical fit"),
-                &PosteriorMeanOptions::point_only(),
-            )
-            .expect("posterior mean prediction");
-        for mean in [&plugin.mean, &posterior.mean] {
+        let fit = saved.fit_result.as_ref().expect("saved canonical fit");
+        let found = with_posterior(&*predictor, fit, None, |posterior| {
+            posterior.predict(&input, RowTerms::default())
+        })
+        .and_then(|prediction| prediction)
+        .expect("a prediction");
+        for mean in [&found.mean_plugin, &found.mean] {
             assert!(
                 mean.iter()
                     .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
             );
             assert!(
                 mean.iter()
-                    .zip(plugin.eta.iter())
+                    .zip(&found.eta)
                     .any(|(mu, eta)| (mu - eta).abs() > 0.1),
                 "{link}: response predictions must differ from the linear predictor"
             );
         }
-        (plugin.eta, plugin.mean, posterior.mean)
+        (found.eta, found.mean_plugin, found.mean)
     };
     let before = predict(&model);
     let after = predict(&reloaded);

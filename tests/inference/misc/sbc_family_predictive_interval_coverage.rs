@@ -40,9 +40,7 @@ use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_math::special::logistic;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use gam_test_support::calibration::{CalibrationRng, audit_coverage};
 use ndarray::Array1;
 
@@ -203,38 +201,39 @@ fn predictive_interval(
     };
     let design = standard.design.design.clone();
     let n = design.nrows();
-    let beta = standard.fit.beta.view();
     let offset = Array1::<f64>::zeros(n);
     let family = standard
         .fit
         .likelihood_family
         .clone()
         .expect("fit records its likelihood family");
-    let options = PredictUncertaintyOptions {
-        confidence_level: level,
-        covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
-        includeobservation_interval: true,
-        ..PredictUncertaintyOptions::default()
+    let options = BandRequest {
+        level: level,
+        covariance: InferenceCovarianceMode::SmoothingCorrected,
+        observation: true,
     };
     let result =
-        predict_gamwith_uncertainty(design, beta, offset.view(), family, &standard.fit, &options)
+        predict_gam_posterior(
+            design,
+            offset.view(),
+            &family,
+            &standard.fit,
+            Some(&options),
+            RowTerms::default(),
+        )
             .unwrap_or_else(|e| {
                 panic!("{family_name} predictive-interval prediction failed: {e:?}")
             });
-    let lower = result.observation_lower.unwrap_or_else(|| {
+    let band = result.observation.unwrap_or_else(|| {
         panic!(
-            "{family_name} is registered as emitting a predictive interval but \
-             `observation_lower` was None — the fit did not record the family's \
-             dispersion/theta, so the registered predictive surface is unaudited"
+            "{family_name} is registered as emitting a predictive interval but none was formed: \
+             the fit did not record the family's dispersion, so the surface is unaudited"
         )
     });
-    let upper = result
-        .observation_upper
-        .expect("observation_upper present whenever observation_lower is");
-    let content = result
-        .observation_content
+    let content = band
+        .content
         .unwrap_or_else(|| panic!("{family_name} observation band carries no predictive content"));
-    (lower, upper, content)
+    (band.lower, band.upper, content)
 }
 
 /// The shared per-family coverage sweep: fit, draw a new observation, audit.

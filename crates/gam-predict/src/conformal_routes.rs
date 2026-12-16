@@ -3,8 +3,7 @@
 //! publish the point [`predict_table`] publishes and replace its posterior band.
 
 use crate::conformal::ConformalCalibrator;
-use crate::interval_policy::ResponseBounds;
-use crate::predictive_standard_error;
+use crate::observation::{MeanMoments, fresh_response_variance};
 use crate::table::{PredictOptions, Prediction, chunk_rows, predict_table};
 use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::{resolve_offset_column, resolve_weight_column};
@@ -372,7 +371,7 @@ pub fn split_conformal_prediction(
         .calibrated_interval(
             &mean,
             &scale,
-            ResponseBounds::for_family(&model.likelihood().response),
+            model.likelihood().response.mean_clamp_bounds(),
         )
         .map_err(|error| error.to_string())?;
     for (name, values) in &mut prediction.columns {
@@ -420,14 +419,25 @@ fn fresh_response_law(
             let noise = sigma2 / weights.as_ref().map_or(1.0, |weights| weights[row]);
             (standard_error[row].powi(2) + noise).sqrt()
         }),
-        None => predictive_standard_error(
-            &model.likelihood(),
-            &mean,
-            &standard_error,
-            saved_fit_result(model)?,
-            weights.as_ref(),
-        )
-        .map_err(|error| error.to_string())?,
+        None => {
+            let response = model.likelihood().response;
+            let moments = MeanMoments {
+                complement: mean.mapv(|mean| 1.0 - mean),
+                variance: standard_error.mapv(|error| error * error),
+                mean: mean.clone(),
+            };
+            let weights = weights.as_ref().map(|weights| weights.view());
+            fresh_response_variance(&response, &moments, saved_fit_result(model)?, weights)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "a conformal band scores residuals in the standard deviation of a fresh \
+                         response, and this {} fit has no dispersion to form it from",
+                        response.name()
+                    )
+                })?
+                .mapv(f64::sqrt)
+        }
     };
     Ok((mean, scale))
 }

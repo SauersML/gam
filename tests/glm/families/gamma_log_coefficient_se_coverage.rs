@@ -22,9 +22,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -106,23 +104,22 @@ fn fit_and_predict_eta(seed: u64, n: usize, eval: &[(f64, f64)]) -> Vec<(f64, f6
         InverseLink::Standard(StandardLink::Log),
     );
     let offset = Array1::<f64>::zeros(m);
-    let pred = predict_gamwith_uncertainty(
+    let pred = predict_gam_posterior(
         dense,
-        fit.fit.beta.view(),
         offset.view(),
-        gamma_log,
+        &gamma_log,
         &fit.fit,
-        &PredictUncertaintyOptions {
-            confidence_level: 0.95,
-            covariance_mode: InferenceCovarianceMode::Conditional,
-            includeobservation_interval: false,
-            ..PredictUncertaintyOptions::default()
-        },
+        Some(&BandRequest {
+            level: 0.95,
+            covariance: InferenceCovarianceMode::Conditional,
+            observation: false,
+        }),
+        RowTerms::default(),
     )
     .unwrap_or_else(|e| panic!("seed {seed}: prediction with uncertainty failed: {e:?}"));
 
     let eta_hat = pred.eta.to_vec();
-    let eta_se = pred.eta_standard_error.to_vec();
+    let eta_se = pred.credible.expect("a credible band").eta_standard_error.to_vec();
     eta_hat.into_iter().zip(eta_se).collect()
 }
 

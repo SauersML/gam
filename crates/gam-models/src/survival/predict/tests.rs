@@ -205,7 +205,6 @@ fn saved_marginal_slope_hazard_replay_differentiates_moving_slope_2767() {
         latent_measure: LatentMeasureKind::StandardNormal,
         baseline_marginal: 0.0,
         baseline_slope: 0.0,
-        covariance: None,
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,

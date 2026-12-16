@@ -30,9 +30,7 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use gam_math::special::logistic;
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -108,25 +106,24 @@ fn beta_observation_interval_uses_estimated_phi_not_seed() {
         InverseLink::Standard(StandardLink::Logit),
     );
     let offset = Array1::<f64>::zeros(m);
-    let pred = predict_gamwith_uncertainty(
+    let pred = predict_gam_posterior(
         dense,
-        fit.fit.beta.view(),
         offset.view(),
-        beta_logit,
+        &beta_logit,
         &fit.fit,
-        &PredictUncertaintyOptions {
-            confidence_level: 0.95,
-            covariance_mode: InferenceCovarianceMode::Conditional,
-            includeobservation_interval: true,
-            ..PredictUncertaintyOptions::default()
-        },
+        Some(&BandRequest {
+            level: 0.95,
+            covariance: InferenceCovarianceMode::Conditional,
+            observation: true,
+        }),
+        RowTerms::default(),
     )
     .expect("beta predict with observation interval");
 
-    let lower = pred.observation_lower.expect("observation interval");
-    let upper = pred.observation_upper.expect("observation interval");
+    let band = pred.observation.expect("observation interval");
+    let (lower, upper) = (band.lower, band.upper);
     let mean = &pred.mean;
-    let mean_se = &pred.mean_standard_error;
+    let mean_se = &pred.credible.expect("a credible band").standard_error;
 
     // Back-solve the precision implied by each interval's width:
     //   hw = z·√(SE(μ̂)² + μ̂(1−μ̂)/(1+φ_implied))

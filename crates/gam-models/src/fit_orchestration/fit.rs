@@ -2852,7 +2852,7 @@ fn survival_unified_fit_result(
     // over, so the smoothing correction `J*V_rho*J'` is the zero matrix and
     // `Vp = Vb + 0 = Vb`. This is an identity of the definition, not a fallback
     // to a weaker uncertainty object -- it is the same one `gam-predict`'s
-    // `select_uncertainty_backend` applies when `lambdas.is_empty()`, stated on
+    // `reported_covariance` applies when `lambdas.is_empty()`, stated on
     // the ESTIMATOR instead of on the coordinate count, which is what this path
     // needs: it carries penalty blocks (so `lambdas` is non-empty) whose lambdas
     // were never selected.

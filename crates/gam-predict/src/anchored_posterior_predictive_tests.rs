@@ -17,7 +17,10 @@
 //! contexts and latent scores, where the linearised shortcut does not.
 
 use crate::test_support::init_parallelism;
-use crate::{FittedModelPredictExt, PosteriorMeanOptions, PredictInput, PredictableModel};
+use crate::{
+    BandRequest, FittedModelPredictExt, InferenceCovarianceMode, PosteriorPrediction, PredictInput,
+    RowTerms, with_posterior,
+};
 use gam_data::encode_recordswith_inferred_schema;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::utils::splitmix64;
@@ -280,6 +283,19 @@ struct Distance {
     published: f64,
 }
 
+fn published(
+    predictor: &BernoulliMarginalSlopePredictor,
+    input: &PredictInput,
+    fit: &UnifiedFitResult,
+    bands: Option<&BandRequest>,
+) -> PosteriorPrediction {
+    with_posterior(predictor, fit, bands, |posterior| {
+        posterior.predict(input, RowTerms::default())
+    })
+    .and_then(|prediction| prediction)
+    .expect("a posterior prediction")
+}
+
 /// Requires the published point to sit inside the Monte Carlo resolution at every row, and measures
 /// how far the shortcut `Φ(η̂/√(1 + gᵀVg))` sits from the same reference.
 fn measure(
@@ -297,15 +313,19 @@ fn measure(
     kernels_agree_with_the_production_kernel(label, predictor, input);
     let reference =
         monte_carlo_reference(predictor, input, covariance, MC_DRAWS, seed, draw_kernel);
-    let published = predictor
-        .predict_posterior_mean(input, fit, &PosteriorMeanOptions::point_only())
-        .expect("posterior-mean pass");
+    let bands = BandRequest {
+        level: 0.95,
+        covariance: InferenceCovarianceMode::Conditional,
+        observation: false,
+    };
+    let published = published(predictor, input, fit, Some(&bands));
+    let eta_error = &published.credible.as_ref().expect("a band").eta_standard_error;
     let mut distance = Distance {
         linearised: 0.0,
         published: 0.0,
     };
     for (row, &(x, z)) in cells.iter().enumerate() {
-        let (eta, eta_se) = (published.eta[row], published.eta_standard_error[row]);
+        let (eta, eta_se) = (published.eta[row], eta_error[row]);
         let linearised = normal_cdf(eta / (1.0 + eta_se * eta_se).sqrt());
         let gap = (published.mean[row] - reference.mean[row]).abs();
         distance.linearised = distance.linearised.max((linearised - reference.mean[row]).abs());
@@ -371,14 +391,10 @@ fn anchored_posterior_predictive_matches_monte_carlo_over_the_coefficient_poster
     //    is where a linearised anchor separates from the exact one.
     let mut wide_fit = fit.clone();
     let wide_cov = fit.beta_covariance().expect("covariance").mapv(|v| 9.0 * v);
-    wide_fit.covariance_conditional = Some(wide_cov.clone());
-    let mut wide_predictor = model
-        .bernoulli_marginal_slope_predictor()
-        .expect("fitted marginal-slope predictor");
-    wide_predictor.covariance = Some(wide_cov);
+    wide_fit.covariance_conditional = Some(wide_cov);
     let wide = measure(
         "rigid/9×V",
-        &wide_predictor,
+        &predictor,
         &input,
         &wide_fit,
         &cells,
@@ -394,7 +410,6 @@ fn anchored_posterior_predictive_matches_monte_carlo_over_the_coefficient_poster
     empirical_predictor.latent_measure = LatentMeasureKind::GlobalEmpirical {
         grid: heavy_tailed_grid(),
     };
-    empirical_predictor.covariance = wide_fit.covariance_conditional.clone();
     let empirical = measure(
         "empirical/9×V",
         &empirical_predictor,
@@ -429,14 +444,7 @@ fn published_mean_at(
 ) -> Array1<f64> {
     let (mut data, col_map, _) = prediction_frame();
     data.column_mut(col_map["z"]).mapv_inplace(|z| z + shift);
-    predictor
-        .predict_posterior_mean(
-            &predict_input_for(model, &data, &col_map),
-            fit,
-            &PosteriorMeanOptions::point_only(),
-        )
-        .expect("posterior-mean pass")
-        .mean
+    published(predictor, &predict_input_for(model, &data, &col_map), fit, None).mean
 }
 
 /// Five-point central difference of the published posterior mean in the score
@@ -465,7 +473,7 @@ fn the_posterior_mean_pass_reports_its_own_score_derivative() {
         .expect("fitted model carries its fit result");
     let mut wide_fit = fit.clone();
     let wide_cov = fit.beta_covariance().expect("covariance").mapv(|v| 9.0 * v);
-    wide_fit.covariance_conditional = Some(wide_cov.clone());
+    wide_fit.covariance_conditional = Some(wide_cov);
     let rigid = model
         .bernoulli_marginal_slope_predictor()
         .expect("fitted marginal-slope predictor");
@@ -475,7 +483,6 @@ fn the_posterior_mean_pass_reports_its_own_score_derivative() {
     empirical.latent_measure = LatentMeasureKind::GlobalEmpirical {
         grid: heavy_tailed_grid(),
     };
-    empirical.covariance = Some(wide_cov);
 
     let (data, col_map, cells) = prediction_frame();
     let input = predict_input_for(&model, &data, &col_map);
@@ -486,9 +493,7 @@ fn the_posterior_mean_pass_reports_its_own_score_derivative() {
         ("rigid/fitted-V", &rigid, &fit),
         ("empirical/9×V", &empirical, &wide_fit),
     ] {
-        let published = predictor
-            .predict_posterior_mean(&input, fit, &PosteriorMeanOptions::point_only())
-            .expect("posterior-mean pass");
+        let published = published(predictor, &input, fit, None);
         let derivative = published
             .score_derivative
             .expect("an untransformed score is differentiable");
