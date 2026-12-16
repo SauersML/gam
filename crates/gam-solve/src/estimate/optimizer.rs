@@ -157,10 +157,14 @@ pub(crate) fn optimize_external_design_with_specs(
     } else {
         Some(state.start_curvature()?)
     };
-    let domain = crate::estimate::rho_domain::resolvability_domain_and_limit_faces(
+    let mut domain = crate::estimate::rho_domain::resolvability_domain_and_limit_faces(
         start_curvature.as_ref(),
         &canonical,
     );
+    let least_penalized = domain.lower.clone();
+    if let Some((variance, energies)) = state.least_squares_energies() {
+        domain.lower_past_energies(variance, &energies);
+    }
     if let Some(store) = opts.persistent_warm_start_store.clone() {
         state.attach_persistent_warm_start_store(store);
     }
@@ -176,6 +180,7 @@ pub(crate) fn optimize_external_design_with_specs(
             .map(ArrayView1::from),
         start_curvature,
         domain,
+        least_penalized,
     };
 
     let mut cfg = cfg;
