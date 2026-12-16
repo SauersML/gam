@@ -7,11 +7,8 @@ use ndarray::array;
 ///
 /// This is the real cyclic-derivative path used in production (the periodic
 /// closed form that `basis_with_jet` and the latent periodic-curve fits
-/// consume). It wraps its own input into the base period internally
-/// (`wrap_periodic_phase`), so periodicity is a property of the basis itself —
-/// it does NOT depend on the open-basis derivative evaluator wrapping its eval
-/// point (that geometric wrap incorrectly fired for non-periodic open knots and
-/// corrupted boundary spans, gam#1348; it was removed).
+/// consume). It wraps its input into the base period itself; the open-knot
+/// evaluator never wraps a point (gam#1348).
 #[test]
 fn cyclic_bspline_first_derivative_periodicity_breaks() {
     let degree = 3usize;

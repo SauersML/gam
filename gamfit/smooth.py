@@ -953,10 +953,9 @@ class PeriodicSplineCurve(Smooth):
         return int(self.n_knots)
 
     def _evaluate_torch(self, coords: Any) -> Any:
-        # No modulo reduction here: the Rust cyclic kernel wraps every input
-        # itself (`wrap_periodic_phase` -> `rem_euclid(period)` in
-        # gam_terms::basis::spline_eval_scalar), and it handles the roundoff
-        # case `t == period` that a Python `t - floor(t)` can produce.
+        # No modulo reduction here: the Rust cyclic basis wraps every input
+        # itself, including the roundoff case `t == period` that a Python
+        # `t - floor(t)` can produce.
         from ._basis_eval import _periodic_curve_basis
 
         return _periodic_curve_basis(coords[:, 0], int(self.n_knots), int(self.degree))

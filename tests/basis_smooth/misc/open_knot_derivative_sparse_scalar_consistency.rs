@@ -1,26 +1,8 @@
-//! Regression for gam#1348 on the *per-point* sparse, scalar, and recurrence
-//! B-spline derivative evaluators — the paths the dense-only exterior fix left
-//! behind.
-//!
-//! The original #1348 fix zeroed the open-knot exterior in
-//! `apply_dense_bspline_extrapolation` (the dense matrix post-processor) and the
-//! recurrence/scalar clamp. But on an *open* (unclamped / Eilers–Marx P-spline)
-//! knot vector with points outside the modeling interval:
-//!
-//! * `SparseStorage::build` does NOT take the clamped-extrapolation fallback
-//!   (it is gated on `has_clamped_bspline_boundaries`), so the per-point sparse
-//!   evaluator was used directly and returned the raw, nonzero mathematical
-//!   derivative `B'(x)` in the boundary spans — disagreeing with the (now zero)
-//!   dense path and with the constant-extended value basis; and
-//! * the scalar `evaluate_bspline_derivative_scalar*` path clamped the eval point
-//!   and returned the nonzero *boundary slope* there, which is the right answer
-//!   for a clamped (linearly extended) basis but wrong for an open
-//!   (constant-extended) one.
-//!
-//! The boundary treatment must follow the value basis per knot geometry:
-//! open ⇒ constant extension ⇒ zero exterior derivative; clamped ⇒ linear
-//! extension ⇒ nonzero boundary-slope exterior derivative. These tests pin both,
-//! across the sparse, dense, and scalar paths.
+//! gam#1348: outside the knots' domain the derivative of a B-spline basis is the
+//! derivative of its continued values, whichever evaluator computes it. Open
+//! knots keep the boundary value, so the derivative is zero there; clamped knots
+//! continue linearly, so it is the boundary slope. Sparse, dense and scalar
+//! evaluation must agree on both.
 
 use gam::terms::basis::{BasisOptions, Dense, KnotSource, Sparse, create_basis, evaluate_bspline_derivative_scalar};
 use ndarray::{Array1, Array2};
