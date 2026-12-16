@@ -11,7 +11,7 @@ from ._binding import RustExtensionUnavailableError, extension_status
 from ._binding import rust_module as rust_module
 from ._calibrated_slope import CtnStage1 as CtnStage1
 from ._exceptions import map_exception
-from ._fit_request import fit_request, penalty_documents
+from ._fit_request import fit_request, fit_table, penalty_documents
 from ._model import Model
 from ._response_geometry import ResponseGeometryModel, fit_response_geometry
 from ._tables import normalize_table

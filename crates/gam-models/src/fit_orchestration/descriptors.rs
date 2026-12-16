@@ -623,13 +623,15 @@ mod tests {
         );
         let ard = json!([{ "kind": "ard" }]);
         let build = |latents| build_analytic_penalty_registry_from_descriptors(latents, Some(&ard));
-        assert!(build(Some(&json!({ "z": { "n": 4, "d": 3 } }))).is_ok());
+        let one = json!({ "z": { "n": 4, "d": 3 } });
+        assert!(build(Some(&one)).is_ok());
         assert_eq!(
             build(None).err().as_deref(),
             Some("penalties requires latents with at least one latent block")
         );
+        let misnamed = json!({ "z": { "name": 7, "n": 4, "d": 3 } });
         assert!(
-            build(Some(&json!({ "z": { "name": 7, "n": 4, "d": 3 } })))
+            build(Some(&misnamed))
                 .is_err_and(|error| error.starts_with("latents['z'].name cannot be read"))
         );
     }
