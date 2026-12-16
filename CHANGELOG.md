@@ -120,6 +120,26 @@
   and whose penalized Hessian is singular to rounding, the Laplace draws were exactly zero along
   that direction. Burn-in that would outgrow memory now ends with the effective sample size reached.
 
+- **A 2-D or 3-D Duchon or Matérn smooth of very many rows is fitted with one exact sparse
+  Cholesky factor.** This is the residual cascade, which takes over from the dense kernel for
+  Gaussian responses past a certain number of rows. It had three solvers. What changes:
+  - All these fits move at rounding level.
+  - Many rows at few places are fitted. Rows with equal coordinates are merged, with their
+    scatter kept in the residual. 700,000 rows at 30 places were refused before as not positive
+    semidefinite. The rows must lie at no fewer than two more places than there are coordinates.
+  - A response far from zero gets the right smoothing parameter. The residual it is chosen from
+    was 2 % off at a mean of a million noise standard deviations.
+  - A coordinate with a long tail or one far outlier can be refused where it was fitted. The fit
+    stops when the ranges of the coordinates differ by more than a factor of 1,000, and asks
+    you to rescale them. It used to compare their standard deviations.
+  - A saved cascade has a new form, so the saved-model version is 43. Models saved before have to
+    be fitted again.
+  - `gam fit` no longer prints `rel_resid`, and the Rust fit has no `certificate` field.
+
+- **Rust code that nothing in this repository used is gone:** the arrow-Schur solver, the
+  randomized eigensolver, the SO(n) maps, the constant-curvature Dirichlet penalties, and the
+  dictionary, ANOVA-atom, gated and interchange decoder modules. The Apple-GPU matrix products and
+  the GPU version of the sphere kernel are gone too; the CPU computes both.
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
@@ -422,14 +442,18 @@
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
 
+- **A smooth beside a very steep linear term keeps its shape.** A linear term has a penalty by
+  default. With a trend about 10,000 times the noise or more, the search stopped before that penalty
+  was weak enough, its remainder counted as noise, and `s(z)` in `y ~ x + s(z)` came out too smooth
+  or flat, without a warning. The search now goes on until the penalty no longer counts.
+
 - **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
   response to its last digits, the search for the smoothing parameters kept gaining from digits that
   are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
   smooths have to explain now counts as an exact fit. An offset and the trend of a linear term are
-  left out of that measure, so a large offset no longer flattens the smooth beside it. A linear term
-  with a trend about 10,000 times the noise or more still does, because the search for its own
-  penalty ends too early. A steep trend inside `s(x)` and large differences between the levels of a
-  factor or random effect do count, so very small detail beside them can be lost.
+  left out of that measure, so a large one no longer flattens the smooth beside it. A steep trend
+  inside `s(x)` and large differences between the levels of a factor or random effect do count, so
+  very small detail beside them can be lost.
 
 - **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
   correction for a skewed posterior splits its integral into cells, and may put a border so close to

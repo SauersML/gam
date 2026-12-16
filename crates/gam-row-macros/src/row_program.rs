@@ -5710,8 +5710,8 @@ mod tests {
             "letproduct_g1:f64=x;",
             "letcurved_stack0=curve_stack(product_v);",
             "letcurved_g0:f64=(product_g0*curved_stack0[1]);",
-            "letcurved_stack0_c0:f64=(curved_stack0[2]*product_g0);",
-            "letcurved_stack0_c1:f64=(curved_stack0[2]*product_g1);",
+            "letcurved_stack0_c0:f64=(product_g0*curved_stack0[2]);",
+            "letcurved_stack0_c1:f64=(product_g1*curved_stack0[2]);",
             "letcurved_h0_0:f64=(curved_stack0_c0*product_g0);",
             "letcurved_h0_1:f64=((product_h0_1*curved_stack0[1])+(curved_stack0_c0*product_g1));",
             "letcurved_g1:f64=(product_g1*curved_stack0[1]);",
@@ -5984,8 +5984,8 @@ mod tests {
             "double product_g1 = x;",
             // The curvature coefficient `f''·g_a` is hoisted once per axis, so
             // every Hessian entry is one multiply.
-            "double curved_stack0_c0 = (curved_stack0[2] * product_g0);",
-            "double curved_stack0_c1 = (curved_stack0[2] * product_g1);",
+            "double curved_stack0_c0 = (product_g0 * curved_stack0[2]);",
+            "double curved_stack0_c1 = (product_g1 * curved_stack0[2]);",
             "double curved_g0 = (product_g0 * curved_stack0[1]);",
             "double curved_h0_0 = (curved_stack0_c0 * product_g0);",
             "double curved_h0_1 = ((product_h0_1 * curved_stack0[1]) + (curved_stack0_c0 * product_g1));",

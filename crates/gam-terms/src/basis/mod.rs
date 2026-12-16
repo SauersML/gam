@@ -51,7 +51,6 @@ mod matern_kernel;
 mod periodic_duchon;
 mod radial_jets_nd;
 mod sphere_basis;
-pub mod sphere_gpu;
 mod spline_eval_scalar;
 mod streaming_design;
 mod types;

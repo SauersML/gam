@@ -4,8 +4,6 @@
 
 mod constrained_terminal_decrement_2668;
 mod firth_nonuniform_prior_weights;
-mod inner_fit_core_scaling;
-mod issue_1017_resident_frame;
 mod measured_span_2612;
 mod penalty_logdet_fixed_geometry_2612;
 mod penalty_pseudoinverse_range_classification_2730;
