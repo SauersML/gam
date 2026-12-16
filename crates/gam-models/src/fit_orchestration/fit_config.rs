@@ -200,10 +200,10 @@ impl FitConfig {
         // by the score column; any other family or no score is refused rather
         // than dropping the features on a path that never reads them.
         if !self.residual_columns.is_empty() {
-            let names_another_family = self.family.as_deref().is_some_and(|family| {
-                let canonical = family.to_ascii_lowercase().replace('_', "-");
-                canonical != "bernoulli-marginal-slope" && canonical != "binary-marginal-slope"
-            });
+            let names_another_family = self
+                .family
+                .as_deref()
+                .is_some_and(|family| !super::materialize::names_bernoulli_marginal_slope(family));
             if names_another_family
                 || self.z_column.is_none()
                 || self.survival_likelihood.as_deref() == Some("marginal-slope")

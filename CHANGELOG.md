@@ -6,6 +6,22 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **`timewiggle(...)` changes the fit of transformation and Weibull survival models.** The
+  likelihood read zero columns for the wiggle while prediction read the real ones, so the term
+  never moved the fit. The wiggle now warps the fitted parametric baseline, with nonnegative
+  coefficients.
+
+- **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
+  With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
+  moved after it was frozen, so a saved model re-centred the term on the rows being predicted.
+
+- **Settings a fit would ignore are refused.** Each of these fitted a different model than asked:
+  `shape=`, `linear(min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` outside the
+  standard fit or beside a link wiggle; coefficient groups or precision priors beside `bounded()`
+  or a link wiggle; a family beside a `Surv(...)` response other than `royston-parmar` and
+  `survival`; another family, or `firth`, beside `slope_formula` or `z_column`; survival settings
+  or `timewiggle(...)` beside `family="multinomial"`; and a warm start on a route that reads none.
+
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
   searched gradient-only and reached the terminal certificate with no curvature to price the

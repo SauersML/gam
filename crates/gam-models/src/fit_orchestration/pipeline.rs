@@ -282,6 +282,12 @@ fn fit_expectile(
     config: &FitConfig,
     levels: Vec<f64>,
 ) -> Result<FormulaFitResult, WorkflowError> {
+    // The materializer below sees the inner Gaussian family, so the family the
+    // caller named is checked here.
+    let response = parse_formula(formula)?.response;
+    let survival = parse_surv_response(&response)?.is_some()
+        || parse_surv_interval_response(&response)?.is_some();
+    refuse_family_of_the_other_response(config, survival)?;
     if config.frailty.is_active() {
         return Err(WorkflowError::InvalidConfig {
             reason: "expectile regression does not support frailty; use a survival/frailty-aware family instead"

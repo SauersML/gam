@@ -3269,6 +3269,11 @@ fn build_formula_design_for_multinomial(
             "multinomial fit: failed to parse formula {formula:?}: {err}"
         ))
     })?;
+    crate::fit_orchestration::reject_survival_only_terms_for_nonsurvival(&parsed)
+        .and_then(|()| {
+            crate::fit_orchestration::reject_survival_only_config_for_nonsurvival(config)
+        })
+        .map_err(|err| EstimationError::InvalidInput(err.to_string()))?;
     // The softmax link is fixed and has no deviation to fit, so every link
     // spelling and a `linkwiggle(...)` are refused here, for every frontend,
     // rather than parsed and never read (gam#3298).

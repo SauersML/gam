@@ -221,7 +221,7 @@ fn refuse_unread_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowEr
 
 /// Refuse a family that belongs to the other kind of response. A `Surv(...)`
 /// response selects the survival fit, which reads no family.
-fn refuse_family_of_the_other_response(
+pub(super) fn refuse_family_of_the_other_response(
     config: &FitConfig,
     survival: bool,
 ) -> Result<(), WorkflowError> {
@@ -390,6 +390,18 @@ pub(super) fn materialize_resolved<'a>(
             }
             materialize_transformation_normal(&parsed, data, &col_map, effective_config)
         } else if requests_bernoulli_marginal_slope(effective_config) {
+            refuse_unread_firth(effective_config, "marginal-slope fits")?;
+            if let Some(family) = effective_config.family.as_deref()
+                && !names_bernoulli_marginal_slope(family)
+            {
+                return Err(WorkflowError::InvalidConfig {
+                    reason: format!(
+                        "family `{family}` conflicts with slope_formula, z_column or ctn_stage1: \
+                         they select the Bernoulli marginal-slope fit, which reads no other \
+                         family. Choose its link in the formula"
+                    ),
+                });
+            }
             materialize_bernoulli_marginal_slope(&parsed, data, &col_map, effective_config)
         } else if effective_config.noise_formula.is_some() {
             refuse_unread_firth(effective_config, "noise_formula location-scale fits")?;
@@ -539,6 +551,16 @@ mod unread_firth_and_family_refusal_tests {
                 "firth is not supported for noise_formula location-scale fits",
             ),
             (
+                "e ~ x",
+                FitConfig {
+                    z_column: Some("y".to_string()),
+                    slope_formula: Some("1".to_string()),
+                    firth: true,
+                    ..FitConfig::default()
+                },
+                "firth is not supported for marginal-slope fits",
+            ),
+            (
                 "Surv(t, e) ~ x",
                 FitConfig {
                     firth: true,
@@ -570,6 +592,60 @@ mod unread_firth_and_family_refusal_tests {
             message.contains("transformation_normal conflicts with family `poisson`"),
             "got: {message}"
         );
+    }
+
+    #[test]
+    fn another_family_beside_marginal_slope_settings_is_refused() {
+        let config = |family: Option<&str>| FitConfig {
+            family: family.map(str::to_string),
+            z_column: Some("y".to_string()),
+            slope_formula: Some("1".to_string()),
+            ..FitConfig::default()
+        };
+        let message = refusal("e ~ x", config(Some("gaussian")));
+        assert!(message.contains("family `gaussian` conflicts with slope_formula"), "{message}");
+        for family in [None, Some("auto"), Some("bernoulli_marginal_slope")] {
+            let fitted = materialize("e ~ x", &dataset(), &config(family))
+                .unwrap_or_else(|error| panic!("{family:?} names this fit: {error}"));
+            assert!(matches!(fitted.request, FitRequest::BernoulliMarginalSlope(_)));
+        }
+    }
+
+    #[test]
+    fn survival_settings_beside_multinomial_are_refused() {
+        let refused = |formula: &str, config: FitConfig| {
+            let data = dataset();
+            let request = crate::multinomial::MultinomialFitRequest::new(&data, formula, &config);
+            match crate::multinomial::fit_penalized_multinomial_formula(&request) {
+                Ok(_) => panic!("`{formula}` with {config:?} must be refused"),
+                Err(error) => error.to_string(),
+            }
+        };
+        let weibull = FitConfig {
+            survival_likelihood: Some("weibull".to_string()),
+            ..FitConfig::default()
+        };
+        let message = refused("y ~ x", weibull);
+        assert!(message.contains("survival_likelihood"), "{message}");
+        let message = refused("y ~ x + timewiggle(internal_knots=4)", FitConfig::default());
+        assert!(message.contains("timewiggle(...)"), "{message}");
+    }
+
+    #[test]
+    fn an_expectile_of_a_survival_response_is_refused_by_its_own_name() {
+        let config = FitConfig {
+            family: Some("expectile(0.2)".to_string()),
+            ..FitConfig::default()
+        };
+        let message = match crate::fit_orchestration::fit_from_formula(
+            "Surv(t, e) ~ x",
+            &dataset(),
+            &config,
+        ) {
+            Ok(_) => panic!("an expectile fit reads no Surv(...) response"),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains("family `expectile(0.2)` conflicts with a Surv"), "{message}");
     }
 
     #[test]

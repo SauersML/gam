@@ -117,10 +117,26 @@ fn push_digests(path: &str, value: &serde_json::Value, depth: usize, digests: &m
 
 fn check(case: &str, formula: &str, n: usize, config: FitConfig) {
     let data = table(n);
-    let payload = fit_formula_to_payload(formula.to_string(), &data, &config)
-        .unwrap_or_else(|error| panic!("{case}: the saved fit failed: {error}"));
-    let library = fit_from_formula_with_notes(formula, &data, &config)
-        .unwrap_or_else(|error| panic!("{case}: the library fit failed: {error}"));
+    // The Bernoulli marginal-slope family adds floating-point blocks in the order
+    // its threads finish, so its fits repeat bit for bit on one thread only.
+    let one_thread = case.ends_with("marginal-slope");
+    let fits = || {
+        let saved = fit_formula_to_payload(formula.to_string(), &data, &config)
+            .unwrap_or_else(|error| panic!("{case}: the saved fit failed: {error}"));
+        let library = fit_from_formula_with_notes(formula, &data, &config)
+            .unwrap_or_else(|error| panic!("{case}: the library fit failed: {error}"));
+        (saved, library)
+    };
+    let (payload, library) = if one_thread {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(64 << 20)
+            .build()
+            .expect("a one-thread pool")
+            .install(fits)
+    } else {
+        fits()
+    };
 
     let saved = serde_json::to_value(&payload).expect("a payload serializes");
     let mut digests = Vec::new();
@@ -141,10 +157,8 @@ fn check(case: &str, formula: &str, n: usize, config: FitConfig) {
             let largest = |values: &ndarray::Array1<f64>| {
                 values.iter().fold(0.0_f64, |top, value| top.max(value.abs()))
             };
-            // The two fits run separately. They agree to rounding, except that
-            // marginal-slope fits repeat only to about 1% of the largest coefficient.
-            let relative = if case.ends_with("marginal-slope") { 0.05 } else { 1e-6 };
-            let tolerance = relative * largest(&fit.beta);
+            // The two fits run separately and agree to rounding.
+            let tolerance = if one_thread { 0.0 } else { 1e-6 * largest(&fit.beta) };
             let gap = largest(&(&saved_fit.beta - &fit.beta));
             assert!(gap <= tolerance, "{case}: coefficients differ by {gap:e}");
         }
