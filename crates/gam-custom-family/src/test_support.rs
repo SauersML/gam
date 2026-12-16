@@ -125,18 +125,14 @@ pub(crate) fn exact_newton_block(gradient: Array1<f64>, hessian: Array2<f64>) ->
     }
 }
 
-/// A certified mode at `block_states` under the penalties `s_lambdas`, with `gradient = ∇F`.
+/// A certified mode at `block_states` under `penalties`, with `gradient = ∇F`.
 pub(crate) fn certified_mode(
     block_states: Vec<ParameterBlockState>,
-    s_lambdas: Vec<Array2<f64>>,
+    penalties: BlockPenaltyRoots,
     likelihood: Array2<f64>,
     gradient: Array1<f64>,
 ) -> BlockwiseInnerResult {
-    let penalty_value = block_states
-        .iter()
-        .zip(&s_lambdas)
-        .map(|(state, penalty)| 0.5 * state.beta.dot(&penalty.dot(&state.beta)))
-        .sum();
+    let penalty_value = penalties.value(&block_states).value;
     BlockwiseInnerResult {
         solved_inner_tol: 1e-6,
         block_states,
@@ -151,7 +147,7 @@ pub(crate) fn certified_mode(
         converged: true,
         terminal_convergence_state: None,
         terminal_carrying_block: None,
-        s_lambdas,
+        penalties,
         joint_workspace: None,
         kkt_residual: None,
         active_constraints: None,

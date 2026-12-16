@@ -153,6 +153,6 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
         refresh_all_block_etas(family, specs, &mut states)?;
     }
     seat_inner_start_inside_block_constraints(family, specs, &mut states)?;
-    fit_exact_joint(family, specs, options, states, &penalty_roots)
+    fit_exact_joint(family, specs, options, states, penalty_roots)
 }
 

@@ -602,7 +602,7 @@ pub(crate) struct PenaltyValue {
 ///
 /// A dense `½βᵀS_λβ` is unstable where `λ` is large: a stored null eigenvalue of
 /// `O(u·‖S_k‖)` times `λ` reads as a penalty on directions the penalty leaves free.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BlockPenaltyRoots {
     terms: Vec<PenaltyRootTerm>,
     s_lambdas: Vec<Array2<f64>>,
@@ -657,6 +657,11 @@ impl BlockPenaltyRoots {
             s_lambdas,
             has_joint,
         })
+    }
+
+    /// Every term, the blocks' in block order and then the joint bundle's.
+    pub(crate) fn terms(&self) -> &[PenaltyRootTerm] {
+        &self.terms
     }
 
     /// Each block's curvature `S_λ = Σ_k λ_k R_kᵀR_k`: the Hessian of the block
@@ -716,10 +721,8 @@ impl BlockPenaltyRoots {
 }
 
 /// Block `b`'s roots at `log_lambdas` and its curvature `S_λ = Σ_k λ_k R_kᵀR_k`
-/// ([`BlockPenaltyRoots::new`] for one block). Every consumer of a block's
-/// assembled penalty reads this, so the curvature, the pseudo-log-determinant
-/// and the value describe one function.
-pub(crate) fn block_penalty_roots(
+/// ([`BlockPenaltyRoots::new`] for one block).
+fn block_penalty_roots(
     b: usize,
     spec: &ParameterBlockSpec,
     log_lambdas: &Array1<f64>,

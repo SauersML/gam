@@ -579,16 +579,12 @@ fn quadratic_outer(
     project_hessian_logdet: bool,
 ) -> OuterObjectiveEvalResult {
     let (mut specs, mut states, mut ranges) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut per_block, mut s_lambdas) = (Vec::new(), Vec::new());
+    let mut per_block = Vec::new();
     let (mut start, mut first) = (0, 0);
     for (penalties, nullity) in blocks {
         let width = penalties[0].nrows();
         let strengths = rho.slice(s![first..first + penalties.len()]).to_owned();
         let coefficients = beta.slice(s![start..start + width]).to_owned();
-        let mut s_lambda = Array2::<f64>::zeros((width, width));
-        for (penalty, strength) in penalties.iter().zip(&strengths) {
-            s_lambda.scaled_add(strength.exp(), penalty);
-        }
         specs.push(ParameterBlockSpec {
             penalties: penalties.iter().cloned().map(PenaltyMatrix::Dense).collect(),
             nullspace_dims: vec![*nullity; penalties.len()],
@@ -598,7 +594,6 @@ fn quadratic_outer(
         });
         states.push(ParameterBlockState { beta: coefficients, eta: Array1::zeros(1) });
         ranges.push((start, start + width));
-        s_lambdas.push(s_lambda);
         first += penalties.len();
         per_block.push(strengths);
         start += width;
@@ -607,9 +602,9 @@ fn quadratic_outer(
         use_outer_hessian: false,
         ..BlockwiseFitOptions::default()
     };
+    let roots = BlockPenaltyRoots::new(&specs, &per_block, None).expect("penalty roots");
     joint_outer_evaluate(
-        &certified_mode(states, s_lambdas, h.clone(), Array1::zeros(h.nrows())),
-        &specs,
+        &certified_mode(states, roots, h.clone(), Array1::zeros(h.nrows())),
         &per_block,
         rho,
         beta,

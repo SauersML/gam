@@ -478,7 +478,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
     add_joint_penalty_to_matrix(
         &mut penalty,
         &ranges,
-        &inner.s_lambdas,
+        inner.penalties.s_lambdas(),
         options.joint_penalties.as_deref(),
     );
     symmetrize_dense_in_place(&mut penalty);
@@ -1268,20 +1268,12 @@ mod required_covariance_tests {
         gradient: Array1<f64>,
         compute_covariance: bool,
     ) -> Result<JointPosteriorAssembly, CustomFamilyError> {
-        let penalties = specs
-            .iter()
-            .zip(log_lambdas)
-            .enumerate()
-            .map(|(block, (spec, rho))| {
-                crate::blockwise_solve::block_penalty_roots(block, spec, rho).map(|(s, _)| s)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         compute_joint_posterior(
             family,
             specs,
             &crate::test_support::certified_mode(
                 states.to_vec(),
-                penalties,
+                BlockPenaltyRoots::new(specs, log_lambdas, None)?,
                 likelihood.clone(),
                 gradient,
             ),

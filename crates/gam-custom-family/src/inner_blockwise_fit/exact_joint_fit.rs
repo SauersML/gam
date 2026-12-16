@@ -747,13 +747,13 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
     mut states: Vec<ParameterBlockState>,
-    penalty_roots: &BlockPenaltyRoots,
+    penalty_roots: BlockPenaltyRoots,
 ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
     use gam_problem::JointNewtonTerminalReason as Reason;
     let inner_tol = options.inner_tol;
     let inner_max_cycles = options.inner_max_cycles.max(1);
     let joint_bundle = options.joint_penalties.as_deref();
-    let s_lambdas = penalty_roots.s_lambdas().to_vec();
+    let s_lambdas = penalty_roots.s_lambdas();
     let ranges = block_param_ranges(specs);
     let total_p = ranges.last().map_or(0, |range| range.1);
     let total_n = joint_observation_count(&states);
@@ -830,7 +830,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             JointHessianSource::Operator(operator) => operator.diagonal.clone(),
         };
         let metric =
-            joint_penalty_preconditioner_diag(&diagonal, &ranges, &s_lambdas, joint_bundle);
+            joint_penalty_preconditioner_diag(&diagonal, &ranges, s_lambdas, joint_bundle);
         let information = match (jeffreys_basis.as_ref(), acting.take()) {
             (Some(_), Some(information)) => information,
             (Some(basis), None) => {
@@ -856,7 +856,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         };
         let objective = -log_likelihood + penalty.value - phi.phi;
         let penalty_score =
-            apply_joint_block_penalty(&ranges, &s_lambdas, &beta, joint_bundle);
+            apply_joint_block_penalty(&ranges, s_lambdas, &beta, joint_bundle);
         let rhs = &kkt_gradient - &penalty_score;
         let residual = inf_norm(&projected_stationarity(-&rhs, &states, &block_constraints));
         let gradient_inf = inf_norm(&gradient);
@@ -868,7 +868,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let rounding_band = if gradient_inf.is_finite() {
             inf_norm(&stationarity_bands(
                 assembled_band.clone(),
-                &s_lambdas,
+                s_lambdas,
                 &states,
                 joint_bundle,
                 None,
@@ -911,7 +911,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             conjugate_gradient_step(
                 &source,
                 &ranges,
-                &s_lambdas,
+                s_lambdas,
                 joint_bundle,
                 &metric,
                 &rhs,
@@ -933,7 +933,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             apply_joint_penalized_hessian_into(
                 &source,
                 &ranges,
-                &s_lambdas,
+                s_lambdas,
                 delta,
                 &mut out,
                 &mut scratch,
@@ -954,7 +954,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     "joint Newton inner dense Hessian materialization",
                 )?;
                 let mut hessian = likelihood.clone();
-                add_joint_penalty_to_matrix(&mut hessian, &ranges, &s_lambdas, joint_bundle);
+                add_joint_penalty_to_matrix(&mut hessian, &ranges, s_lambdas, joint_bundle);
                 if let Some(jeffreys) = jeffreys.as_ref() {
                     hessian += &jeffreys.term.curvature;
                     hessian += &jeffreys.completion;
@@ -981,7 +981,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             let rows_are_measured = measured.is_some();
             let gradient_bands = stationarity_bands(
                 measured.unwrap_or(assembled_band),
-                &s_lambdas,
+                s_lambdas,
                 &states,
                 joint_bundle,
                 jeffreys.as_ref().map(|jeffreys| &jeffreys.term.score_rounding_band),
@@ -1086,7 +1086,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     &states,
                     &step.gradient,
                     &ranges,
-                    &s_lambdas,
+                    s_lambdas,
                     specs,
                     joint_bundle,
                     step.decrease,
@@ -1370,7 +1370,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             None => None,
         };
     let stationarity =
-        apply_joint_block_penalty(&ranges, &s_lambdas, &beta, joint_bundle) - &kkt_gradient;
+        apply_joint_block_penalty(&ranges, s_lambdas, &beta, joint_bundle) - &kkt_gradient;
     let converged = certified.is_some();
     if let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
         resolvable_negative_curvature,
@@ -1434,7 +1434,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         cycles,
         converged,
         terminal_convergence_state: terminal,
-        s_lambdas,
+        penalties: penalty_roots,
         joint_workspace: workspace,
         terminal_carrying_block,
         kkt_residual,

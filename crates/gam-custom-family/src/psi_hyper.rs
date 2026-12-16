@@ -141,7 +141,7 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
             &inner.block_states,
             inner.log_likelihood,
             inner.penalty_value,
-            &inner.s_lambdas,
+            inner.penalties.s_lambdas(),
         )
         .map_err(CustomFamilyError::from)?
     {
@@ -294,7 +294,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             options,
             &hyper_layout,
             &per_block,
-            &inner.s_lambdas,
+            inner.penalties.s_lambdas(),
             jeffreys
                 .as_ref()
                 .map(|jeffreys| &jeffreys.calculus),
@@ -307,7 +307,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     let drifts = mode.drifts(family, specs);
     let mut result = joint_outer_evaluate(
         &inner,
-        specs,
         &per_block,
         rho_current,
         &mode.beta,
@@ -639,7 +638,7 @@ mod mode_selection_value_tests {
                 converged: inner_converged,
                 ..crate::test_support::certified_mode(
                     Vec::new(),
-                    Vec::new(),
+                    BlockPenaltyRoots::default(),
                     Array2::zeros((0, 0)),
                     Array1::zeros(0),
                 )
@@ -908,7 +907,7 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         options,
         &hyper_layout,
         &per_block,
-        &inner.s_lambdas,
+        inner.penalties.s_lambdas(),
         None,
         false,
         EvalMode::ValueAndGradient,
@@ -928,7 +927,6 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
     let drifts = mode.drifts(family, specs);
     let efs_eval = joint_outer_evaluate_efs(
         &inner,
-        specs,
         &per_block,
         &mode.beta,
         mode.likelihood,

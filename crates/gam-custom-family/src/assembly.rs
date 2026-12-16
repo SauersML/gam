@@ -11,7 +11,6 @@ use super::*;
 /// Jeffreys value are the caller's to add.
 fn inner_assembly<'dp>(
     inner: &BlockwiseInnerResult,
-    specs: &[ParameterBlockSpec],
     per_block: &[Array1<f64>],
     beta: &Array1<f64>,
     ranges: &[(usize, usize)],
@@ -25,30 +24,28 @@ fn inner_assembly<'dp>(
     ext_bundle: Option<ExtCoordBundle>,
 ) -> Result<(gam_solve::estimate::reml::assembly::InnerAssembly<'dp>, Vec<f64>), CustomFamilyError> {
     use gam_problem::PenaltyCoordinate;
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-    // The criterion's value, its ρ-gradient and its `log|S|₊` all read the penalties'
+    // The solve's objective, the criterion's ρ-gradient and its `log|S|₊` all read one set of
     // structural roots, so they describe one function (#2954).
-    let roots = (0..specs.len())
-        .into_par_iter()
-        .map(|b| crate::blockwise_solve::block_penalty_roots(b, &specs[b], &per_block[b]))
-        .collect::<Result<Vec<_>, CustomFamilyError>>()?;
     let mut penalty_coords = Vec::new();
-    let mut penalties: Vec<Vec<Array2<f64>>> = Vec::with_capacity(specs.len() + 1);
-    for ((_, terms), &(start, end)) in roots.iter().zip(ranges) {
-        penalties.push(terms.iter().map(|term| term.embedded_penalty(end - start)).collect());
-        penalty_coords.extend(terms.iter().map(|term| {
-            PenaltyCoordinate::from_block_root(
-                term.root.as_ref().clone(),
-                start + term.columns.start,
-                start + term.columns.end,
-                beta.len(),
-            )
-        }));
+    let mut penalties = vec![Vec::<Array2<f64>>::new(); ranges.len()];
+    for term in inner.penalties.terms() {
+        let root = term.root.as_ref().clone();
+        let Some(block) = term.block else {
+            penalty_coords.push(PenaltyCoordinate::from_dense_root(root));
+            continue;
+        };
+        let (start, end) = ranges[block];
+        penalties[block].push(term.embedded_penalty(end - start));
+        penalty_coords.push(PenaltyCoordinate::from_block_root(
+            root,
+            start + term.columns.start,
+            start + term.columns.end,
+            beta.len(),
+        ));
     }
     let mut log_lambdas = per_block.to_vec();
     if let Some(bundle) = options.joint_penalties.as_deref().filter(|bundle| !bundle.is_empty()) {
-        penalty_coords.extend(bundle.roots().iter().cloned().map(PenaltyCoordinate::from_dense_root));
         penalties.push(bundle.specs().iter().map(|spec| spec.matrix.clone()).collect());
         log_lambdas.push(Array1::from(bundle.log_lambdas().to_vec()));
     }
@@ -109,7 +106,7 @@ fn penalized_curvature(
     add_joint_penalty_to_matrix(
         &mut penalty,
         ranges,
-        &inner.s_lambdas,
+        inner.penalties.s_lambdas(),
         options.joint_penalties.as_deref(),
     );
     penalty *= likelihood.rho_curvature_scale;
@@ -207,7 +204,6 @@ pub(crate) fn criterion_is_projected(
 /// elsewhere (#2765).
 pub(crate) fn joint_outer_evaluate(
     inner: &BlockwiseInnerResult,
-    specs: &[ParameterBlockSpec],
     per_block: &[Array1<f64>],
     rho: &Array1<f64>,
     beta_flat: &Array1<f64>,
@@ -299,7 +295,6 @@ pub(crate) fn joint_outer_evaluate(
 
     let (mut assembly, coordinates) = inner_assembly(
         inner,
-        specs,
         per_block,
         beta_flat,
         ranges,
@@ -383,7 +378,6 @@ pub(crate) fn joint_outer_evaluate(
 /// The fixed-point step of a criterion without a Jeffreys term.
 pub(crate) fn joint_outer_evaluate_efs(
     inner: &BlockwiseInnerResult,
-    specs: &[ParameterBlockSpec],
     per_block: &[Array1<f64>],
     beta_flat: &Array1<f64>,
     likelihood: LikelihoodCurvature,
@@ -405,7 +399,6 @@ pub(crate) fn joint_outer_evaluate_efs(
     };
     let (assembly, coordinates) = inner_assembly(
         inner,
-        specs,
         per_block,
         beta_flat,
         ranges,
@@ -515,7 +508,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
     let drifts = mode.drifts(family, specs);
     let efs_eval = joint_outer_evaluate_efs(
         &inner,
-        specs,
         &per_block,
         &mode.beta,
         mode.likelihood,
@@ -818,9 +810,8 @@ pub struct BlockwiseInnerResult {
     /// iterate by design, so this is the only record of which block held the
     /// refusal (gam#2943).
     pub terminal_carrying_block: Option<String>,
-    /// Cached assembled penalty matrices S(ρ) = Σ_k exp(ρ_k) S_k per block.
-    /// Avoids redundant re-assembly in the outer objective evaluation.
-    pub s_lambdas: Vec<Array2<f64>>,
+    /// The penalties the mode was solved under, at its strengths.
+    pub(crate) penalties: BlockPenaltyRoots,
     pub joint_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     /// Projected KKT residual at the converged inner iterate, propagated to
     /// the unified evaluator's `InnerAssembly::kkt_residual` for the
@@ -852,7 +843,7 @@ impl std::fmt::Debug for BlockwiseInnerResult {
             .field("penalty_value", &self.penalty_value)
             .field("cycles", &self.cycles)
             .field("converged", &self.converged)
-            .field("s_lambdas", &self.s_lambdas)
+            .field("s_lambdas", &self.penalties.s_lambdas())
             .field(
                 "joint_workspace",
                 &self.joint_workspace.as_ref().map(|_| "<workspace>"),
