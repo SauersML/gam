@@ -214,29 +214,31 @@ fn max_abs_entry(matrix: &Array2<f64>) -> f64 {
 /// How far the curvature weights can move over a smoothing-parameter step
 /// (#2901 V22).
 ///
-/// The weights move through `β̂` by at most `ΔW_i` per row, so a row with
-/// `W_i > 0` moves by at most `m·W_i`, `m = max_{W_i > 0} ΔW_i/W_i`. The rows
-/// are split by sign. With `G = XᵀWX` and
+/// The weights move through `β̂` by at most `ΔW_i` per row to first order. Where
+/// `W_i > 0`, `ΔW_i/W_i` is the motion of `log W_i`, and `m` is its maximum. A
+/// Fisher weight is positive at every `η`, so its factor is `e^{±m}` and never
+/// reaches zero; observed information can change sign, so its factor is `1 ± m`.
+/// With `[lo, hi]` that factor's range, `G = XᵀWX` and
 /// `V = Σ_{W_i ≤ 0} (m·|W_i| + ΔW_i)·x_i x_iᵀ`, in Loewner order
 ///
 /// ```text
-///   (1 − m)·G − V ⪯ XᵀW'X ⪯ (1 + m)·G + V,
+///   lo·G − V ⪯ XᵀW'X ⪯ hi·G + V,
 /// ```
 ///
-/// row by row and exactly, whatever the weights' signs: a positive row is
-/// scaled by `1 ∓ m`, and on a row whose weight is not positive, scaling `G` by
-/// `1 ∓ m` moves `W_i` by `m·|W_i|` the wrong way and the row's own motion adds
-/// `ΔW_i`, both of which `V` returns, so that row is bounded by `W_i ∓ ΔW_i`. A
-/// non-canonical link or observed information can make `G` indefinite, and the
-/// bound does not ask it to be semidefinite.
+/// row by row: a positive row is scaled into `[lo, hi]`, and on a row whose
+/// weight is not positive, scaling `G` by `1 ∓ m` moves `W_i` by `m·|W_i|` the
+/// wrong way and the row's own motion adds `ΔW_i`, both of which `V` returns. A
+/// Fisher weight that is not positive is zero, and `V` returns its motion alone.
+/// Observed information can make `G` indefinite, and the bound does not ask it
+/// to be semidefinite.
 #[derive(Clone, Debug)]
 pub(crate) struct HessianSpectrumMotion {
-    /// `m`.
-    relative_weight_motion: f64,
+    /// `[lo, hi]`.
+    weight_scale: (f64, f64),
     /// `V` in the Hessian's basis, when some row whose weight is not positive
     /// carries mass.
     nonpositive_rows: Option<Array2<f64>>,
-    /// Whether every weight is positive or still at zero, with `m ≤ 1`: then
+    /// Whether every weight is positive or still at zero, with `lo ≥ 0`: then
     /// `XᵀW'X ⪰ 0` everywhere the step reaches, so `H' ⪰ S'_λ`.
     weights_stay_nonnegative: bool,
 }
@@ -246,10 +248,11 @@ impl HessianSpectrumMotion {
     /// is at most `weight_motion`, row by row. `nonpositive_row_gram(v)` is
     /// `Xᵀdiag(v)X` in the Hessian's basis, for a nonnegative `v` that vanishes on
     /// every row with a positive weight; it is asked only when some other row
-    /// carries mass.
+    /// carries mass. `fisher` says that the weights are Fisher information.
     pub(crate) fn over_weights(
         weights: ArrayView1<'_, f64>,
         weight_motion: ArrayView1<'_, f64>,
+        fisher: bool,
         nonpositive_row_gram: impl FnOnce(&Array1<f64>) -> Result<Array2<f64>, EstimationError>,
     ) -> Result<Self, EstimationError> {
         if weights.len() != weight_motion.len() {
@@ -280,6 +283,8 @@ impl HessianSpectrumMotion {
             .map(|(&weight, &motion)| {
                 if weight > 0.0 {
                     0.0
+                } else if weight == 0.0 {
+                    motion
                 } else {
                     relative_motion * weight.abs() + motion
                 }
@@ -297,10 +302,15 @@ impl HessianSpectrumMotion {
         } else {
             None
         };
+        let weight_scale = if fisher {
+            ((-relative_motion).exp(), relative_motion.exp())
+        } else {
+            (1.0 - relative_motion, 1.0 + relative_motion)
+        };
         Ok(Self {
-            relative_weight_motion: relative_motion,
+            weight_scale,
             nonpositive_rows,
-            weights_stay_nonnegative: still_or_positive && relative_motion <= 1.0,
+            weights_stay_nonnegative: still_or_positive && weight_scale.0 >= 0.0,
         })
     }
 }
@@ -315,7 +325,7 @@ impl HessianSpectrumMotion {
 ///
 /// ```text
 ///   H₋ ⪯ H' ⪯ H₊,
-///   H₋ = (1 − m)·G − V + Σ_k e^{−t_k}·λ_k S̃_k,   H₊ = (1 + m)·G + V + Σ_k e^{t_k}·λ_k S̃_k,
+///   H₋ = lo·G − V + Σ_k e^{−t_k}·λ_k S̃_k,   H₊ = hi·G + V + Σ_k e^{t_k}·λ_k S̃_k,
 /// ```
 ///
 /// so by Weyl's monotonicity theorem `σ_i(H₋) ≤ σ_i(H') ≤ σ_i(H₊)` for every
@@ -337,8 +347,8 @@ impl HessianSpectrumMotion {
 ///
 /// `G` is taken as `Ĝ = H − B` with `B = Σ_k λ_k S̃_k`, and whatever the
 /// arithmetic leaves of that identity is charged rather than assumed. With
-/// `R = S̃ − B`, `Ĝ = G + R`, so `(1 − m)·G ⪰ (1 − m)·Ĝ − |1 − m|·‖R‖₂·I` and
-/// `(1 + m)·G ⪯ (1 + m)·Ĝ + (1 + m)·‖R‖₂·I`. The charge is `‖R‖_F ≥ ‖R‖₂`, and a
+/// `R = S̃ − B`, `Ĝ = G + R`, so `lo·G ⪰ lo·Ĝ − |lo|·‖R‖₂·I` and
+/// `hi·G ⪯ hi·Ĝ + hi·‖R‖₂·I`. The charge is `‖R‖_F ≥ ‖R‖₂`, and a
 /// shift by a multiple of `I` moves every eigenvalue by exactly that multiple. On
 /// the fs fit `R`'s largest entry was 9.8e-4, rounding at ‖S̃‖ = 1.9e12. An engine
 /// penalty the blocks do not reproduce, such as a floored range eigenvalue or a
@@ -366,13 +376,13 @@ pub(crate) struct HessianSpectrumBounds {
 
 /// The step as the co-motion bound on the dropped set reads it (#4578): `H`'s
 /// eigenvectors in descending order, each coordinate's scaled root
-/// `√λ_k·R_k` with its reach `[e^{−down_k}, e^{up_k}]`, the weight motion `m`,
+/// `√λ_k·R_k` with its reach `[e^{−down_k}, e^{up_k}]`, the weights' `[lo, hi]`,
 /// the nonpositive rows' Gram `V`, and the residual `R = S̃ − Σ_k B_k` the
 /// blocks leave of the engine's penalty.
 struct CoMotion {
     eigenvectors: Array2<f64>,
     roots: Vec<(std::ops::Range<usize>, Array2<f64>, f64, f64)>,
-    relative_weight_motion: f64,
+    weight_scale: (f64, f64),
     nonpositive_rows: Option<Array2<f64>>,
     residual: Array2<f64>,
 }
@@ -416,11 +426,11 @@ impl HessianSpectrumBounds {
                 penalty.ncols()
             )));
         }
-        let m = motion.relative_weight_motion;
+        let (lo, hi) = motion.weight_scale;
         let mut total = Array2::<f64>::zeros((dimension, dimension));
         let mut shrunk = Array2::<f64>::zeros((dimension, dimension));
         let mut grown = Array2::<f64>::zeros((dimension, dimension));
-        let mut upper_unbounded = false;
+        let mut upper_unbounded = !hi.is_finite();
         let mut coordinates = 0usize;
         let mut roots = Vec::new();
         for (range, root) in penalties {
@@ -484,8 +494,8 @@ impl HessianSpectrumBounds {
             )));
         }
         let data = hessian - &total;
-        let mut lower = &data * (1.0 - m) + &shrunk;
-        let mut upper = &data * (1.0 + m) + &grown;
+        let mut lower = &data * lo + &shrunk;
+        let mut upper = &data * hi + &grown;
         if let Some(rows) = motion.nonpositive_rows.as_ref() {
             if rows.dim() != (dimension, dimension) {
                 return Err(EstimationError::InvalidInput(format!(
@@ -498,8 +508,8 @@ impl HessianSpectrumBounds {
             lower -= rows;
             upper += rows;
         }
-        let lower_charge = (1.0 - m).abs() * residual;
-        let upper_charge = (1.0 + m) * residual;
+        let lower_charge = lo.abs() * residual;
+        let upper_charge = hi * residual;
         let mut symmetric = hessian.clone();
         gam_linalg::matrix::symmetrize_in_place(&mut symmetric);
         let (values, vectors) = symmetric
@@ -512,7 +522,7 @@ impl HessianSpectrumBounds {
                 vectors[[row, order[column]]]
             }),
             roots,
-            relative_weight_motion: m,
+            weight_scale: (lo, hi),
             nonpositive_rows: motion.nonpositive_rows.clone(),
             residual: difference,
         };
@@ -547,8 +557,8 @@ impl CoMotion {
     /// and the weights' Loewner bounds (`HessianSpectrumMotion`),
     ///
     /// ```text
-    ///   DᵀH'D ⪯ (1+m)·(Λ_D − DᵀRD) + DᵀVD + Σ_k (u_k − (1+m))·DᵀB_kD,
-    ///   xᵀH'x ≥ (1−m)·(σ_1 − xᵀRx) − xᵀVx + Σ_k (u_k − (1−m))·xᵀB_kx,
+    ///   DᵀH'D ⪯ hi·(Λ_D − DᵀRD) + DᵀVD + Σ_k (u_k − hi)·DᵀB_kD,
+    ///   xᵀH'x ≥ lo·(σ_1 − xᵀRx) − xᵀVx + Σ_k (u_k − lo)·xᵀB_kx,
     /// ```
     ///
     /// `R` enters only through `DᵀRD` and the scalar `xᵀRx`, both read exactly: a
@@ -558,7 +568,7 @@ impl CoMotion {
     /// with `B_k = λ_kS̃_k`. `λ_max` is subadditive, and `λ_max(c·M) = c·λ_max(M)`
     /// for `c ≥ 0`, `c·λ_min(M)` otherwise, so `λ_max(DᵀH'D) − p·ε·xᵀH'x` is at
     /// most a constant plus one piecewise-linear term per coordinate, with
-    /// breaks at `u_k = 1 ± m`. Each term's maximum over `[e^{−down_k}, e^{up_k}]`
+    /// breaks at `u_k = lo` and `u_k = hi`. Each term's maximum over `[e^{−down_k}, e^{up_k}]`
     /// is at an end or a break, and the dropped set holds when the sum of those
     /// maxima is not positive.
     ///
@@ -583,7 +593,7 @@ impl CoMotion {
             unit / (1.0 - unit)
         };
         let resolution = dimension as f64 * f64::EPSILON;
-        let m = self.relative_weight_motion;
+        let (lo, hi) = self.weight_scale;
         let dropped = self.eigenvectors.slice(s![.., rank..]);
         let top = self.eigenvectors.column(0);
         let (dropped_rows, top_rows) = match self.nonpositive_rows.as_ref() {
@@ -595,9 +605,9 @@ impl CoMotion {
         };
         let dropped_residual = descending_spectrum(-dropped.t().dot(&self.residual).dot(&dropped))?[0];
         let top_residual = top.dot(&self.residual.dot(&top));
-        let mut excess = (1.0 + m) * (descending[rank] + dropped_residual)
+        let mut excess = hi * (descending[rank] + dropped_residual)
             + dropped_rows
-            - resolution * ((1.0 - m) * (descending[0] - top_residual) - top_rows);
+            - resolution * (lo * (descending[0] - top_residual) - top_rows);
         for (range, root, fall, rise) in &self.roots {
             let columns = range.len();
             let block_dropped = dropped.slice(s![range.clone(), ..]);
@@ -634,8 +644,8 @@ impl CoMotion {
             let top_high = (top_norm + top_charge).powi(2);
             let top_low = (top_norm - top_charge).max(0.0).powi(2);
             let term = |u: f64| {
-                let dropped_scale = u - (1.0 + m);
-                let top_scale = u - (1.0 - m);
+                let dropped_scale = u - hi;
+                let top_scale = u - lo;
                 dropped_scale * if dropped_scale >= 0.0 { dropped_high } else { dropped_low }
                     - resolution * top_scale * if top_scale >= 0.0 { top_low } else { top_high }
             };
@@ -644,7 +654,7 @@ impl CoMotion {
             if !high.is_finite() && dropped_high - resolution * top_low > 0.0 {
                 return Ok(false);
             }
-            let worst = [low, high, 1.0 + m, 1.0 - m]
+            let worst = [low, high, hi, lo]
                 .into_iter()
                 .filter(|&u| u.is_finite() && low <= u && u <= high)
                 .map(term)
@@ -1028,6 +1038,9 @@ pub(crate) fn certify_fitted_identified_rank(
     let motion = HessianSpectrumMotion::over_weights(
         pirls.finalweights.view(),
         weight_motion.view(),
+        // Observed information is the Fisher weight plus a residual term, which a
+        // canonical link does not have.
+        pirls.finalweights == pirls.solveweights,
         |mass| {
             let columns = design.ncols();
             let mut gram = Array2::<f64>::zeros((columns, columns));
@@ -1111,7 +1124,7 @@ mod tests {
     fn still_weights() -> HessianSpectrumMotion {
         let weights = Array1::from_elem(4, 1.0);
         let weight_motion = Array1::<f64>::zeros(4);
-        HessianSpectrumMotion::over_weights(weights.view(), weight_motion.view(), |mass| {
+        HessianSpectrumMotion::over_weights(weights.view(), weight_motion.view(), false, |mass| {
             Ok(Array2::from_diag(mass))
         })
         .unwrap()
@@ -1671,11 +1684,11 @@ mod tests {
         let weights = array![1.0, -0.5];
         let weight_motion = array![0.1, 0.2];
         let motion =
-            HessianSpectrumMotion::over_weights(weights.view(), weight_motion.view(), |mass| {
+            HessianSpectrumMotion::over_weights(weights.view(), weight_motion.view(), false, |mass| {
                 Ok(Array2::from_diag(mass))
             })
             .unwrap();
-        assert!((motion.relative_weight_motion - 0.1).abs() < 1e-15);
+        assert!((motion.weight_scale.0 - 0.9).abs() < 1e-15);
         let rows = motion.nonpositive_rows.as_ref().expect("the negative row carries mass");
         assert_eq!(rows[[0, 0]], 0.0);
         assert!((rows[[1, 1]] - 0.25).abs() < 1e-15);
@@ -1696,7 +1709,7 @@ mod tests {
         let weights = array![1.0, -0.4];
         let bounds_for = |weight_motion: Array1<f64>| {
             let motion =
-                HessianSpectrumMotion::over_weights(weights.view(), weight_motion.view(), |mass| {
+                HessianSpectrumMotion::over_weights(weights.view(), weight_motion.view(), false, |mass| {
                     Ok(Array2::from_diag(mass))
                 })
                 .unwrap();
@@ -1725,5 +1738,37 @@ mod tests {
             ),
             "{refusal}"
         );
+    }
+
+    /// A Fisher weight whose logarithm moves by 1.5 stays positive, so the
+    /// direction only it supports keeps `e^{−1.5}` of its curvature and the rank
+    /// holds. Observed information may cross zero over the same step, and must
+    /// refuse.
+    #[test]
+    fn a_fisher_weight_does_not_reach_zero_over_a_long_step() {
+        let spectrum = [1.0, 0.2];
+        let bounds_for = |fisher: bool| {
+            let motion = HessianSpectrumMotion::over_weights(
+                array![1.0, 0.2].view(),
+                array![0.0, 0.3].view(),
+                fisher,
+                |mass| Ok(Array2::from_diag(mass)),
+            )
+            .unwrap();
+            HessianSpectrumBounds::over_reach(
+                &diagonal(&spectrum),
+                &diagonal(&[0.0, 0.0]),
+                [],
+                Array1::<f64>::zeros(0).view(),
+                Array1::<f64>::zeros(0).view(),
+                motion,
+            )
+            .unwrap()
+        };
+        let fisher = bounds_for(true);
+        assert!((fisher.lower[1] - 0.2 * (-1.5_f64).exp()).abs() < 1e-15);
+        assert!((fisher.upper[0] - 1.5_f64.exp()).abs() < 1e-14);
+        assert_eq!(certify_at_identified_rank(&spectrum, 0, &fisher).unwrap().rank, 2);
+        certify_at_identified_rank(&spectrum, 0, &bounds_for(false)).unwrap_err();
     }
 }
