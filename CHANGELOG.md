@@ -171,7 +171,10 @@
   let that index move with the mean coefficients, and so did posterior draws. The standard
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
-  not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+  not affected. The predictor of these fits is linear in its coefficients too, so
+  `AffineDesign.matrix` is always its gradient: `eta_gradient` is gone, and with it
+  `coefficient_start`, `coefficient_stop` and `coefficient_slice`, which always covered all
+  coefficients.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

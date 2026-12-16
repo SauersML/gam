@@ -511,16 +511,13 @@ affine = model.design_matrix(test_df)
 fitted_eta = affine.offset + affine.matrix @ affine.coefficients
 ```
 
-The object has ten explicit fields:
+The object has seven fields:
 
 - `offset`: one value per row;
 - `matrix`: the materialised design in the named coefficient frame. It is also
   `d eta / d coefficients`, the operator to use with the covariances below;
-- `eta_gradient`: the same array object as `matrix`;
 - `coefficients`: the exact fitted vector multiplied by `matrix`;
 - `coefficient_frame`: `"full"` or `"link_wiggle_joint"`;
-- `coefficient_start` / `coefficient_stop`: the represented half-open slice in
-  that frame (`coefficient_slice` exposes the corresponding Python `slice`).
 - `covariance_conditional`: conditional Bayesian coefficient covariance `Vb`,
   or `None` when the fit did not produce it;
 - `covariance_smoothing_corrected`: smoothing-parameter-corrected Bayesian

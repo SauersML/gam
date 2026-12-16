@@ -57,10 +57,8 @@ class AffineDesign:
     """Exact fitted affine predictor returned by :meth:`Model.design_matrix`.
 
     ``offset + matrix @ coefficients`` reproduces the fitted linear predictor.
-    ``coefficient_frame`` names the coordinate system containing those exact
-    coefficients; ``coefficient_slice`` is the represented half-open slice in
-    that frame. The three covariance fields use that exact same frame. Each
-    covariance definition remains separately optional: an unavailable
+    ``coefficient_frame`` names the coordinate system of the coefficients, which
+    the three covariances share. Each of them is optional: an unavailable
     smoothing-corrected covariance is never replaced by a conditional one.
 
     ``matrix`` is also ``d eta / d coefficients``, so it pairs with the
@@ -70,24 +68,15 @@ class AffineDesign:
 
     That holds for a ``link_wiggle_joint`` fit too: the fit holds the index of
     its warp basis fixed, so the predictor is linear in the joint coefficients.
-    ``eta_gradient`` is the same array under a second name.
     """
 
     offset: NDArray[np.float64]
     matrix: NDArray[np.float64]
     coefficients: NDArray[np.float64]
     coefficient_frame: AffineCoefficientFrame
-    coefficient_start: int
-    coefficient_stop: int
     covariance_conditional: NDArray[np.float64] | None
     covariance_smoothing_corrected: NDArray[np.float64] | None
     covariance_frequentist: NDArray[np.float64] | None
-    eta_gradient: NDArray[np.float64]
-
-    @property
-    def coefficient_slice(self) -> slice:
-        """Half-open slice represented inside :attr:`coefficient_frame`."""
-        return slice(self.coefficient_start, self.coefficient_stop)
 
 
 class Model:

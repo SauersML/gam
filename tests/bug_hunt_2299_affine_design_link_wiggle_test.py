@@ -10,7 +10,7 @@ mean--wiggle cross-covariance to remain available to external contrasts.
 
 The fit holds the index of ``B`` fixed, so ``eta`` is linear in ``beta`` in both
 frames and ``matrix`` is also ``d eta / d beta``, the operator that pairs with
-the shipped covariances (``eta_gradient`` is the same array).
+the shipped covariances.
 
 The DESIGN-MATRIX CONTRACT (frame name, offset/matrix/coefficient shapes, the
 ``offset + matrix @ coefficients == linear_predictor`` identity, the frozen
@@ -64,9 +64,6 @@ def _assert_affine_identity(model, data, expected_frame: str) -> gamfit.results.
     affine = model.design_matrix(data)
     assert isinstance(affine, gamfit.results.AffineDesign)
     assert affine.coefficient_frame == expected_frame
-    assert affine.coefficient_start == 0
-    assert affine.coefficient_stop == affine.coefficients.shape[0]
-    assert affine.coefficient_slice == slice(0, affine.coefficients.shape[0])
     assert affine.offset.ndim == 1
     assert affine.matrix.ndim == 2
     assert affine.coefficients.ndim == 1
@@ -89,13 +86,7 @@ def _assert_affine_identity(model, data, expected_frame: str) -> gamfit.results.
         )
         assert np.all(np.isfinite(covariance))
 
-    assert affine.eta_gradient is affine.matrix
-    eta_variance = np.einsum(
-        "ij,jk,ik->i",
-        affine.eta_gradient,
-        conditional,
-        affine.eta_gradient,
-    )
+    eta_variance = np.einsum("ij,jk,ik->i", affine.matrix, conditional, affine.matrix)
     assert np.all(np.isfinite(eta_variance))
     assert float(np.min(eta_variance)) >= -1e-12
 

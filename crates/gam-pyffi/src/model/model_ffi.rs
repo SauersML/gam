@@ -617,8 +617,8 @@ fn sample_table(
     Ok(out.unbind())
 }
 
-/// The fitted predictor at the rows as `offset + matrix * coefficients`, with its gradient in the
-/// coefficients and their covariances.
+/// The fitted predictor at the rows as `offset + matrix * coefficients`, with the covariances of the
+/// coefficients.
 #[pyfunction]
 fn affine_design_table(
     py: Python<'_>,
@@ -633,15 +633,10 @@ fn affine_design_table(
         Ok((affine, matrix))
     })?;
     let out = PyDict::new(py);
-    let matrix = matrix.into_pyarray(py);
-    // The predictor is linear in its coefficients, so the design is its gradient.
-    out.set_item("eta_gradient", &matrix)?;
-    out.set_item("matrix", matrix)?;
+    out.set_item("matrix", matrix.into_pyarray(py))?;
     out.set_item("offset", affine.offset.into_pyarray(py))?;
     out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
     out.set_item("coefficient_frame", affine.coefficient_frame.name())?;
-    out.set_item("coefficient_start", affine.coefficient_range.start)?;
-    out.set_item("coefficient_stop", affine.coefficient_range.end)?;
     for (name, covariance) in [
         ("covariance_conditional", affine.covariances.conditional),
         ("covariance_smoothing_corrected", affine.covariances.smoothing_corrected),
