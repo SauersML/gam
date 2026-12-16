@@ -76,16 +76,19 @@
 //! the same node truncations ([`SmoothingMixture::node_truncations`]) in its own
 //! published frame.
 //!
-//! The cost is the node count: `2N < 4r` factorizations of a `p × p` precision,
-//! `r` the coordinates of `θ` that vary, and on a factorized route as many
+//! What is published is the nodes' average, so each node's truncated moments are
+//! certified to what the average needs (`MomentAccuracy::averaged`): on more
+//! than one retained row the `2N` cubatures together cost what one law's does.
+//!
+//! The remaining cost is the node count: `2N < 4r` factorizations of a `p × p`
+//! precision, `r` the coordinates of `θ` that vary, and on a factorized route as many
 //! passes of the inverse-diagonal solve the conditional standard errors already
 //! take. Each build logs `r` and the node count.
 
+use super::orthant_rule::MomentAccuracy;
 use super::{
-    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstrainedProjectionLaw,
-    MixtureQuantile, NormalNodes, constrained_posterior_correction,
-    constrained_posterior_correction_from_covariance, normal_cdf_and_pdf, normal_logsf,
-    scalar_truncated_moments, standard_normal_quantile,
+    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry,
+    constrained_posterior_correction_certified_to,
 };
 use crate::estimate::ParametricColumnConditioning;
 use gam_problem::LinearInequalityConstraints;
@@ -414,6 +417,7 @@ impl SmoothingMixture {
                         &constraints_transpose,
                         covariance_scale,
                         constraints,
+                        MomentAccuracy::averaged(index, offsets.len()),
                     )
                 })
                 .map_err(|reason| format!("smoothing mixture node {index}: {reason}"))?;
@@ -490,7 +494,8 @@ impl SmoothingMixture {
         let precision_center = precision.dot(&self.center);
         self.offsets
             .iter()
-            .map(|offset| {
+            .enumerate()
+            .map(|(index, offset)| {
                 let weights: Vec<f64> = offset.iter().map(|delta| delta.exp_m1()).collect();
                 let node = DenseNodePrecision::factor(precision, &self.drift_roots, &weights)?;
                 let (covariance, center, correction) = dense_node_law(
@@ -498,6 +503,7 @@ impl SmoothingMixture {
                     &precision_center,
                     self.covariance_scale,
                     &base.constraints,
+                    MomentAccuracy::averaged(index, self.offsets.len()),
                 )?;
                 let geometry = ConstrainedPosteriorGeometry::with_moments(
                     base.constraints.clone(),
@@ -574,6 +580,7 @@ impl SmoothingMixture {
                     &constraints_transpose,
                     self.covariance_scale,
                     constraints,
+                    MomentAccuracy::averaged(index, self.offsets.len()),
                 )
                 .map_err(|reason| format!("smoothing mixture node {index}: {reason}"))?;
                 Ok((node, truncation))
@@ -637,6 +644,7 @@ fn dense_node_law(
     precision_center: &Array1<f64>,
     covariance_scale: f64,
     constraints: &LinearInequalityConstraints,
+    accuracy: MomentAccuracy,
 ) -> Result<
     (
         Array2<f64>,
@@ -647,8 +655,12 @@ fn dense_node_law(
 > {
     let ambient = inverse.mapv(|value| covariance_scale * value);
     let center = inverse.dot(precision_center);
-    let correction =
-        constrained_posterior_correction_from_covariance(&ambient, &center, constraints)?;
+    let correction = constrained_posterior_correction_certified_to(
+        ambient.dot(&constraints.a.t()).view(),
+        &center,
+        constraints,
+        accuracy,
+    )?;
     Ok((ambient, center, correction))
 }
 
@@ -663,14 +675,19 @@ fn node_moments(
     constraints_transpose: &Array2<f64>,
     covariance_scale: f64,
     constraints: &LinearInequalityConstraints,
+    accuracy: MomentAccuracy,
 ) -> Result<NodeMoments, String> {
     if let Some(inverse) = node.dense_inverse() {
         let (ambient, center, correction) =
-            dense_node_law(&inverse?, precision_center, covariance_scale, constraints)?;
+            dense_node_law(&inverse?, precision_center, covariance_scale, constraints, accuracy)?;
         let (mean, covariance) = match correction.as_ref() {
             Some(correction) => (
                 correction.posterior_mean(&center),
-                correction.truncated_covariance_psd(&ambient, constraints)?,
+                correction.truncated_covariance_certified_to(
+                    &ambient,
+                    constraints,
+                    accuracy.standard_error,
+                )?,
             ),
             None => (center, ambient),
         };
@@ -685,6 +702,7 @@ fn node_moments(
         constraints_transpose,
         covariance_scale,
         constraints,
+        accuracy,
     )?;
     Ok(NodeMoments {
         mean: truncation.mean,
@@ -701,6 +719,7 @@ fn solved_node_truncation(
     constraints_transpose: &Array2<f64>,
     covariance_scale: f64,
     constraints: &LinearInequalityConstraints,
+    accuracy: MomentAccuracy,
 ) -> Result<NodeTruncation, String> {
     let center = node
         .solve(&precision_center.clone().insert_axis(ndarray::Axis(1)))?
@@ -709,7 +728,12 @@ fn solved_node_truncation(
     let sigma_at = node
         .solve(constraints_transpose)?
         .mapv(|value| covariance_scale * value);
-    let correction = constrained_posterior_correction(sigma_at.view(), &center, constraints)?;
+    let correction = constrained_posterior_correction_certified_to(
+        sigma_at.view(),
+        &center,
+        constraints,
+        accuracy,
+    )?;
     let mean = correction.as_ref().map_or_else(
         || center.clone(),
         |correction| correction.posterior_mean(&center),
@@ -721,263 +745,6 @@ fn solved_node_truncation(
     })
 }
 
-/// Every scalar projection `cᵀβ` of an equally weighted mixture of truncated
-/// laws: the smoothing-corrected law of a constrained fit, one
-/// [`ConstrainedProjectionLaw`] per node.
-///
-/// The projection's CDF is the mean of the nodes' CDFs, and each node's CDF is
-/// the one its own law already defines (the ambient normal, the closed-form
-/// scalar truncation, or its certified orthant nodes with or without the tangent
-/// residual). The equal-tailed quantiles are settled on that mean by the same
-/// safeguarded Newton the single-law route uses, at the resolution it states.
-pub struct ConstrainedMixtureProjectionLaw<'a> {
-    components: Vec<ConstrainedProjectionLaw<'a>>,
-}
-
-/// One node's projection law at one contrast.
-enum ComponentProjection<'n> {
-    /// `N(mean, sd²)`; `sd = 0` is a point mass.
-    Normal { mean: f64, sd: f64 },
-    /// `ambient_mean + lift·(u − center)`, `u ~ TN(center, variance)` on
-    /// `[0, upper]`.
-    Scalar {
-        ambient_mean: f64,
-        lift: f64,
-        center: f64,
-        variance: f64,
-        upper: f64,
-    },
-    /// The orthant nodes' conditional means with weights, convolved with an
-    /// independent `N(0, residual_sd²)`; a zero residual is the step law.
-    Nodes {
-        means: Array1<f64>,
-        weights: &'n Array1<f64>,
-        residual_sd: f64,
-    },
-}
-
-impl ComponentProjection<'_> {
-    /// `(F(t), f(t))`, with `f = 0` where the law has no density.
-    fn cdf_and_density(&self, point: f64) -> (f64, f64) {
-        match *self {
-            Self::Normal { mean, sd } => {
-                if sd > 0.0 {
-                    let (cdf, density) = normal_cdf_and_pdf((point - mean) / sd);
-                    (cdf, density / sd)
-                } else {
-                    (if point >= mean { 1.0 } else { 0.0 }, 0.0)
-                }
-            }
-            Self::Scalar {
-                ambient_mean,
-                lift,
-                center,
-                variance,
-                upper,
-            } => {
-                let value = center + (point - ambient_mean) / lift;
-                let (cdf, density) =
-                    scalar_truncated_cdf_and_density(center, variance, upper, value);
-                if lift > 0.0 {
-                    (cdf, density / lift)
-                } else {
-                    (1.0 - cdf, density / -lift)
-                }
-            }
-            Self::Nodes {
-                ref means,
-                weights,
-                residual_sd,
-            } => {
-                let mut cdf = 0.0;
-                let mut density = 0.0;
-                for (&mean, &weight) in means.iter().zip(weights.iter()) {
-                    if residual_sd > 0.0 {
-                        let (node_cdf, node_density) =
-                            normal_cdf_and_pdf((point - mean) / residual_sd);
-                        cdf += weight * node_cdf;
-                        density += weight * node_density / residual_sd;
-                    } else if point >= mean {
-                        cdf += weight;
-                    }
-                }
-                (cdf, density)
-            }
-        }
-    }
-}
-
-/// `(F(v), f(v))` of `N(center, variance)` restricted to `[0, upper]`, in
-/// survival space so a deeply truncated face never forms `1 − Φ` of a tail.
-fn scalar_truncated_cdf_and_density(
-    center: f64,
-    variance: f64,
-    upper: f64,
-    value: f64,
-) -> (f64, f64) {
-    if value <= 0.0 {
-        return (0.0, 0.0);
-    }
-    if value >= upper {
-        return (1.0, 0.0);
-    }
-    let sd = variance.sqrt();
-    let wall = -center / sd;
-    let at = (value - center) / sd;
-    let log_mass_above_wall = normal_logsf(wall);
-    // `P(wall ≤ Z ≤ at) / P(wall ≤ Z ≤ top)`, each a difference of tail masses
-    // formed as `Φ̄(wall)·(1 − e^{ln Φ̄(x) − ln Φ̄(wall)})`.
-    let retained_to = -(normal_logsf(at) - log_mass_above_wall).exp_m1();
-    let retained_total = if upper.is_finite() {
-        -(normal_logsf((upper - center) / sd) - log_mass_above_wall).exp_m1()
-    } else {
-        1.0
-    };
-    let density_at = normal_cdf_and_pdf(at).1;
-    let density = (density_at.ln() - log_mass_above_wall).exp() / (retained_total * sd);
-    (retained_to / retained_total, density)
-}
-
-impl<'a> ConstrainedMixtureProjectionLaw<'a> {
-    /// The mixture of `components`, equally weighted. At least one component.
-    pub fn new(components: Vec<ConstrainedProjectionLaw<'a>>) -> Result<Self, String> {
-        if components.is_empty() {
-            return Err("a mixture projection law needs at least one component".to_string());
-        }
-        Ok(Self { components })
-    }
-
-    /// Equal-tailed intervals for the projections `contrasts.row(r)ᵀβ`, one per
-    /// row, at `level`. A one-component mixture is that law, and reads it.
-    pub fn equal_tailed_intervals(
-        &self,
-        contrasts: ArrayView2<'_, f64>,
-        level: f64,
-    ) -> Result<Vec<(f64, f64)>, String> {
-        if let [single] = self.components.as_slice() {
-            return single.equal_tailed_intervals(contrasts, level);
-        }
-        if !(level.is_finite() && level > 0.0 && level < 1.0) {
-            return Err(format!(
-                "constrained projection interval level must lie in (0, 1), got {level}"
-            ));
-        }
-        let alpha = 0.5 * (1.0 - level);
-        let z = standard_normal_quantile(1.0 - alpha)
-            .map_err(|error| format!("constrained projection normal quantile: {error}"))?;
-        let weight = 1.0 / self.components.len() as f64;
-        let mut intervals = Vec::with_capacity(contrasts.nrows());
-        for contrast in contrasts.outer_iter() {
-            let mut pieces = Vec::with_capacity(self.components.len());
-            let mut mean_sum = 0.0;
-            let mut second_sum = 0.0;
-            for component in &self.components {
-                let (piece, mean, variance) = component.component_projection(contrast)?;
-                mean_sum += weight * mean;
-                second_sum += weight * (variance + mean * mean);
-                pieces.push(piece);
-            }
-            // The moment-matched normal's quantiles start the iteration, as they
-            // do for one law; its spread sets the resolution.
-            let spread = (second_sum - mean_sum * mean_sum).max(0.0).sqrt();
-            if spread == 0.0 {
-                intervals.push((mean_sum, mean_sum));
-                continue;
-            }
-            let mut quantiles = [
-                MixtureQuantile::new(alpha, mean_sum - z * spread, spread),
-                MixtureQuantile::new(1.0 - alpha, mean_sum + z * spread, spread),
-            ];
-            for quantile in quantiles.iter_mut() {
-                while quantile.value.is_none() {
-                    let mut cdf = 0.0;
-                    let mut density = 0.0;
-                    for piece in &pieces {
-                        let (piece_cdf, piece_density) = piece.cdf_and_density(quantile.point);
-                        cdf += weight * piece_cdf;
-                        density += weight * piece_density;
-                    }
-                    quantile.advance(cdf, density)?;
-                }
-            }
-            let [lower, upper] = &quantiles;
-            match (lower.value, upper.value) {
-                (Some(lower), Some(upper)) => intervals.push((lower, upper)),
-                _ => {
-                    return Err(
-                        "mixture projection quantile iteration ended without a value".to_string(),
-                    );
-                }
-            }
-        }
-        Ok(intervals)
-    }
-}
-
-impl<'a> ConstrainedProjectionLaw<'a> {
-    /// This law's projection at `contrast`, with its mean and variance.
-    fn component_projection(
-        &self,
-        contrast: ArrayView1<'_, f64>,
-    ) -> Result<(ComponentProjection<'_>, f64, f64), String> {
-        let decomposition = self.decompose(contrast)?;
-        let Some(truncated) = decomposition.truncated else {
-            return Ok((
-                ComponentProjection::Normal {
-                    mean: decomposition.ambient_mean,
-                    sd: decomposition.ambient_variance.sqrt(),
-                },
-                decomposition.ambient_mean,
-                decomposition.ambient_variance,
-            ));
-        };
-        let truncation = self.truncation.as_ref().ok_or_else(|| {
-            "a truncated decomposition came from a law with no truncation".to_string()
-        })?;
-        if truncation.normal_center.len() == 1
-            && truncated.residual_variance == 0.0
-            && truncated.projection_lift[0] != 0.0
-        {
-            let center = truncation.normal_center[0];
-            let variance = truncation.normal_covariance[[0, 0]];
-            let upper = truncation.upper_limits[0];
-            let lift = truncated.projection_lift[0];
-            let (moments_mean, moments_covariance) =
-                scalar_truncated_moments(center, variance, upper)?;
-            return Ok((
-                ComponentProjection::Scalar {
-                    ambient_mean: decomposition.ambient_mean,
-                    lift,
-                    center,
-                    variance,
-                    upper,
-                },
-                decomposition.ambient_mean + lift * (moments_mean[0] - center),
-                lift * lift * moments_covariance[[0, 0]],
-            ));
-        }
-        let nodes: &NormalNodes = truncation.certified_nodes()?;
-        let means = nodes.conditional_means(
-            0..nodes.weight.len(),
-            &truncated.projection_lift,
-            decomposition.ambient_mean,
-        );
-        let variance = truncated
-            .projection_lift
-            .dot(&nodes.covariance.dot(&truncated.projection_lift))
-            + truncated.residual_variance;
-        Ok((
-            ComponentProjection::Nodes {
-                means,
-                weights: &nodes.weight,
-                residual_sd: truncated.residual_variance.sqrt(),
-            },
-            truncated.posterior_mean,
-            variance,
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! The smallest fixture where the two readings of gam#3229 differ: one
@@ -985,8 +752,10 @@ mod tests {
     //! `N(c(ρ), s²(ρ))`, `c = −1/(1+λ)`, `s² = 1/(1+λ)`, `λ = e^ρ` — the quadratic
     //! model with unit data curvature, a unit penalty and a unit score, so the
     //! mixture's fixed-curvature model is exact here.
+    use super::super::{ConstrainedProjectionLaw, scalar_truncated_moments};
     use super::*;
     use gam_linalg::roundoff::accumulation_band;
+    use gam_math::probability::normal_cdf_and_pdf;
     use ndarray::array;
 
     fn bound() -> LinearInequalityConstraints {
@@ -1455,7 +1224,7 @@ mod tests {
         let single = projections[0]
             .equal_tailed_intervals(contrast.view(), level)
             .expect("one node's interval");
-        let law = ConstrainedMixtureProjectionLaw::new(projections).expect("the mixture law");
+        let law = ConstrainedProjectionLaw::mixture(projections).expect("the mixture law");
         let (lower, upper) = law
             .equal_tailed_intervals(contrast.view(), level)
             .expect("the mixture interval")[0];
@@ -1486,7 +1255,7 @@ mod tests {
                 "endpoint {endpoint}: mixture CDF {cdf} against {probability} (bar {bar:e})"
             );
         }
-        let one_node = ConstrainedMixtureProjectionLaw::new(vec![
+        let one_node = ConstrainedProjectionLaw::mixture(vec![
             ConstrainedProjectionLaw::new(&laws[0].0, &laws[0].1).expect("node zero"),
         ])
         .expect("a one-node mixture");

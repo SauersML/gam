@@ -375,7 +375,7 @@ impl SurvivalResponseRowWiggle<'_> {
         // the joint low-discrepancy rule that makes it affordable. The
         // consumer that reads misplaced mass at FIRST order is a
         // quantile, and that one already runs on these nodes
-        // (`constrained_projection_equal_tailed_interval`); `E[S]` and
+        // (`ConstrainedProjectionLaw`); `E[S]` and
         // `E[S²]` are smooth and do not.
         Ok((survival_response_base_index(x) + w_mean, w_var))
     }
