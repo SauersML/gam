@@ -62,14 +62,14 @@ fn frailty_likelihood_equals_direct_quadrature() {
     for row in &rows {
         for mu in [-1.0, 0.0, 0.7] {
             for sigma in [0.1, 0.5, 1.0, 2.0] {
-                let [value, score, information] =
+                let [log_lik, score, information] =
                     latent_survival_row_frailty_score(&quadrature, row, mu, sigma)
                         .expect("the row evaluates");
                 let in_scale = slopes(|step| direct(row, mu, sigma * step.exp()));
                 for (what, value, reference, tolerance) in [
-                    ("value", value, direct(row, mu, sigma), 1e-8),
-                    ("score", score, in_scale[0], 1e-6),
-                    ("information", information, in_scale[1], 1e-6),
+                    ("value", log_lik, direct(row, mu, sigma), 1e-8),
+                    ("scale score", score, in_scale[0], 1e-6),
+                    ("scale information", information, in_scale[1], 1e-6),
                 ] {
                     if !((value - reference).abs() <= tolerance * (1.0 + reference.abs())) {
                         wrong.push(format!(
