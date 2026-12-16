@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
+  the model the solver decides which directions the data and the penalties determine. It did so on
+  the scale of the largest penalty, so with penalties of very different size it could drop
+  coefficients that the data determine well. It now decides on each column's own scale.
+
 - **Two fits of the same problem agree closely.** The search for the smoothing parameters stops
   once the criterion can fall by no more than `1/(2n)`, and two searches could stop at different
   points inside that. A row of weight 3 and three copies of it, or two starting points, gave

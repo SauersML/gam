@@ -5014,7 +5014,7 @@ impl<'a> RemlState<'a> {
     /// has, which for a full-rank model means the pseudo-logdet is the full
     /// logdet at every ρ, and `C∞` again. The band is now H's own rounding band
     /// `p·ε·‖H‖₂` ([`DenseSpectralOperator::identified_rank`], #2901 V22), the
-    /// one the PIRLS minimum-norm solve and the criterion's operator use.
+    /// one the criterion's operator uses.
     ///
     /// It reads an eigensystem the caller already holds, so post-fit inference
     /// summarizes the fit on the subspace the criterion scored it on.
