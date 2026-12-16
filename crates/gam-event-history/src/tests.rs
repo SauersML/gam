@@ -1056,7 +1056,6 @@ fn linear_spec() -> TermCollectionSpec {
     TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: Vec::new(),
             double_penalty: false,
@@ -1383,7 +1382,7 @@ fn formula_right_hand_side_resolves_against_the_node_columns() {
     )
     .expect("spec");
     assert_eq!(spec.linear_terms.len(), 1);
-    assert_eq!(spec.linear_terms[0].feature_col, 0);
+    assert_eq!(spec.linear_terms[0].feature_cols, [0]);
     assert_eq!(spec.smooth_terms.len(), 1);
     assert!(
         notes.advisories.is_empty(),

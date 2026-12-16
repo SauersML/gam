@@ -110,7 +110,6 @@ fn owner_spline_term(name: &str) -> SmoothTermSpec {
 fn linear_term(name: &str, col: usize) -> LinearTermSpec {
     LinearTermSpec {
         name: name.to_string(),
-        feature_col: col,
         feature_cols: vec![col],
         categorical_levels: Vec::new(),
         double_penalty: false,

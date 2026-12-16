@@ -2421,7 +2421,6 @@ fn bernoulli_marginal_slope_prune_drops_penalized_redundant_scalar_term() {
     let mut spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "constant_spline_col".to_string(),
-            feature_col: 1,
             feature_cols: vec![1],
             categorical_levels: vec![],
             double_penalty: true,

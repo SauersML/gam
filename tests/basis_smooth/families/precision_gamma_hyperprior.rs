@@ -58,7 +58,6 @@ fn linear_fixture() -> (
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: true,

@@ -255,7 +255,6 @@ mod tests {
         TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
                 categorical_levels: Vec::new(),
                 double_penalty: false,

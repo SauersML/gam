@@ -3403,7 +3403,7 @@ impl FittedModel {
         let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for spec in self.saved_term_specs() {
             for term in &spec.linear_terms {
-                for col in term.effective_feature_cols() {
+                for &col in &term.feature_cols {
                     if col < n_training_headers {
                         out.insert(col);
                     }

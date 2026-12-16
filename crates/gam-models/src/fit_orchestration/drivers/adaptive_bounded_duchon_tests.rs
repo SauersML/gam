@@ -76,7 +76,6 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "penalized_linear".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
                     categorical_levels: vec![],
                     double_penalty: true,
@@ -87,7 +86,6 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "unpenalized_linear".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
                     categorical_levels: vec![],
                     double_penalty: false,
@@ -609,7 +607,6 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "x".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
                     categorical_levels: vec![],
                     double_penalty: false,
@@ -624,7 +621,6 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "z".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
                     categorical_levels: vec![],
                     double_penalty: false,
@@ -688,7 +684,6 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "x".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
                     categorical_levels: vec![],
                     double_penalty: false,
@@ -703,7 +698,6 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "z".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
                     categorical_levels: vec![],
                     double_penalty: false,
@@ -804,7 +798,6 @@ mod adaptive_bounded_duchon_tests {
         let spec = TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
                 categorical_levels: vec![],
                 double_penalty: false,
@@ -829,31 +822,12 @@ mod adaptive_bounded_duchon_tests {
     }
 
     #[test]
-    fn linear_termspec_defaults_to_unpenalized_mle_when_field_is_omitted() {
-        // Parametric effects are UNPENALIZED/MLE by default -- the field's own
-        // doc says so and `default_linear_term_double_penalty()` returns false;
-        // `linear(x, double_penalty=true)` is the opt-in. This copy encoded the
-        // retired "null recovery" semantics, and the owning crate carries the
-        // OPPOSITE assertion on byte-identical JSON
-        // (`missing_linear_double_penalty_deserializes_to_unpenalized_mle`), so
-        // the two were asserting contradictory defaults for one deserialization.
-        let json = r#"{"name":"x","feature_col":0}"#;
-        let term: LinearTermSpec = serde_json::from_str(json).expect("deserialize linear term");
-        assert!(!term.double_penalty);
-        assert!(matches!(
-            term.coefficient_geometry,
-            LinearCoefficientGeometry::Unconstrained
-        ));
-    }
-
-    #[test]
     fn linear_effects_get_distinct_function_space_penalty_blocks() {
         let data = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
         let spec = TermCollectionSpec {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "x1".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
                     categorical_levels: vec![],
                     double_penalty: true,
@@ -864,7 +838,6 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "x2".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
                     categorical_levels: vec![],
                     double_penalty: true,

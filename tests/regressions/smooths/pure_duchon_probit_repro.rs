@@ -47,7 +47,6 @@ fn normal_cdf_approx(x: f64) -> f64 {
 fn linear(name: &str, feature_col: usize) -> LinearTermSpec {
     LinearTermSpec {
         name: name.to_string(),
-        feature_col,
         feature_cols: vec![feature_col],
         categorical_levels: vec![],
         double_penalty: true,

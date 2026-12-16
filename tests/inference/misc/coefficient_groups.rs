@@ -40,7 +40,6 @@ fn two_linear_term_spec() -> TermCollectionSpec {
         linear_terms: vec![
             LinearTermSpec {
                 name: "score_a".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
                 categorical_levels: vec![],
                 double_penalty: false,
@@ -51,7 +50,6 @@ fn two_linear_term_spec() -> TermCollectionSpec {
             },
             LinearTermSpec {
                 name: "score_b".to_string(),
-                feature_col: 1,
                 feature_cols: vec![1],
                 categorical_levels: vec![],
                 double_penalty: false,

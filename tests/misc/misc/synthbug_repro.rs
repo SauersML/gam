@@ -150,7 +150,6 @@ fn local_synth_copd_like_duchon_rejects_inadmissible_explicit_power() {
         linear_terms: vec![
             LinearTermSpec {
                 name: "sex".to_string(),
-                feature_col: 1,
                 feature_cols: vec![1],
                 categorical_levels: vec![],
                 double_penalty: true,
@@ -161,7 +160,6 @@ fn local_synth_copd_like_duchon_rejects_inadmissible_explicit_power() {
             },
             LinearTermSpec {
                 name: "prs_z".to_string(),
-                feature_col: 2,
                 feature_cols: vec![2],
                 categorical_levels: vec![],
                 double_penalty: true,

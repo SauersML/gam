@@ -128,7 +128,6 @@ fn check_fit(law: Law) {
     for col in [2, 3] {
         marginalspec.linear_terms.push(LinearTermSpec {
             name: format!("x{col}"),
-            feature_col: col,
             feature_cols: vec![col],
             categorical_levels: vec![],
             double_penalty: false,

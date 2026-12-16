@@ -409,13 +409,11 @@ fn column_kind(ds: &Dataset, col: usize, name: &str) -> Result<ColumnKindTag, Te
 /// A parametric term: one coefficient on the product of `feature_cols`.
 fn linear_term(
     name: String,
-    feature_col: usize,
     feature_cols: Vec<usize>,
     double_penalty: bool,
 ) -> LinearTermSpec {
     LinearTermSpec {
         name,
-        feature_col,
         feature_cols,
         categorical_levels: vec![],
         double_penalty,
@@ -516,7 +514,7 @@ pub fn build_termspec(
                         linear_terms.push(LinearTermSpec {
                             coefficient_min: *coefficient_min,
                             coefficient_max: *coefficient_max,
-                            ..linear_term(name.clone(), col, vec![col], *double_penalty)
+                            ..linear_term(name.clone(), vec![col], *double_penalty)
                         });
                     }
                     ColumnKindTag::Categorical if *explicit => {
@@ -563,7 +561,7 @@ pub fn build_termspec(
                         max: *max,
                         prior: prior.clone(),
                     },
-                    ..linear_term(name.clone(), col, vec![col], *double_penalty)
+                    ..linear_term(name.clone(), vec![col], *double_penalty)
                 });
             }
             ParsedTerm::RandomEffect {
@@ -834,13 +832,9 @@ pub fn build_termspec(
                         name.push(':');
                         name.push_str(level);
                     }
-                    // Without a numeric variable the column is an indicator, and its
-                    // `feature_col` is never multiplied in.
-                    let feature_col =
-                        numeric_cols.first().copied().unwrap_or_else(|| factors[0].col);
                     linear_terms.push(LinearTermSpec {
                         categorical_levels: cell.iter().map(|(col, bits, _)| (*col, *bits)).collect(),
-                        ..linear_term(name, feature_col, numeric_cols.clone(), *double_penalty)
+                        ..linear_term(name, numeric_cols.clone(), *double_penalty)
                     });
                 }
             }

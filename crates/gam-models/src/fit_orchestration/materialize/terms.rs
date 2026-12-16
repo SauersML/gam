@@ -258,7 +258,6 @@ mod scalar_rank_scale_invariance_tests {
     fn linear(name: &str, column: usize) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
-            feature_col: column,
             feature_cols: vec![column],
             categorical_levels: vec![],
             double_penalty: true,

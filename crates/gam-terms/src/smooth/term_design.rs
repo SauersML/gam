@@ -676,15 +676,6 @@ pub fn build_term_collection_derivative_design(
     })
 }
 
-/// The columns a linear term multiplies together. A factor only chooses its rows.
-fn numeric_factors(linear: &LinearTermSpec) -> Vec<usize> {
-    if linear.categorical_levels.is_empty() {
-        linear.effective_feature_cols()
-    } else {
-        linear.feature_cols.clone()
-    }
-}
-
 /// The product of the columns `cols`; one where there are none.
 fn column_product(data: ArrayView2<'_, f64>, cols: &[usize]) -> Result<Array1<f64>, BasisError> {
     let mut product = Array1::<f64>::ones(data.nrows());
@@ -727,7 +718,7 @@ fn linear_term_derivative_column(
     deriv_col: usize,
 ) -> Result<Option<Array1<f64>>, BasisError> {
     let Some(mut derivative) =
-        column_product_derivative(data, &numeric_factors(linear), deriv_col)?
+        column_product_derivative(data, &linear.feature_cols, deriv_col)?
     else {
         return Ok(None);
     };
@@ -1697,7 +1688,7 @@ pub(super) fn parametric_products(
     let feature_cols = smooth_term_feature_cols(termspec);
     let mut products = Vec::new();
     for linear in linear_terms {
-        let mut cols = numeric_factors(linear);
+        let mut cols = linear.feature_cols.clone();
         cols.sort_unstable();
         if !cols.is_empty()
             && cols.iter().all(|col| feature_cols.contains(col))
@@ -1820,10 +1811,7 @@ pub(crate) fn factor_by_level_slope_axes(
         .into_iter()
         .filter(|&axis| {
             linear_terms.iter().any(|linear| {
-                linear.categorical_levels.is_empty()
-                    && linear.feature_col == axis
-                    && linear.feature_cols.len() <= 1
-                    && linear.feature_cols.iter().all(|&col| col == axis)
+                linear.categorical_levels.is_empty() && linear.feature_cols == [axis]
             })
         })
         .collect()
@@ -2532,7 +2520,6 @@ mod frozen_linear_term_mass_rebuild_tests {
         TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
                 categorical_levels: vec![],
                 double_penalty: true,
@@ -2648,7 +2635,6 @@ mod random_effect_penalty_index_tests {
     ) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
-            feature_col: col,
             feature_cols: vec![col],
             categorical_levels: Vec::new(),
             double_penalty,

@@ -689,15 +689,8 @@ pub enum LinearCoefficientGeometry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinearTermSpec {
     pub name: String,
-    /// Primary feature column index. For Wilkinson-Rogers `:` interaction
-    /// terms (`a:b[:c...]`) this is the first column in `feature_cols`; the
-    /// realized design column is the elementwise product across every entry
-    /// of `feature_cols`. Plain (non-interaction) linear terms set
-    /// `feature_cols == vec![feature_col]`.
-    pub feature_col: usize,
-    /// Full list of columns whose elementwise product yields this term's
-    /// design column. `len() >= 1`; `len() == 1` is a plain linear effect.
-    #[serde(default)]
+    /// The numeric columns whose elementwise product is this term's design column: one for a
+    /// plain effect, several for `x:z`, none for a cell of factors alone.
     pub feature_cols: Vec<usize>,
     /// Categorical-level gates for a factor-aware `:` interaction.
     ///
@@ -717,9 +710,7 @@ pub struct LinearTermSpec {
     /// Zero-centered shrinkage ridge on the effect's function mass with a
     /// REML-selected `λ`. Formula terms carry it by default so the null is
     /// recoverable (SPEC rules 12, 14); `linear(x, double_penalty=false)` opts
-    /// out. A saved model that predates the field was fitted without it, so the
-    /// serde default stays `false`.
-    #[serde(default = "default_linear_term_double_penalty")]
+    /// out.
     pub double_penalty: bool,
     #[serde(default)]
     pub coefficient_geometry: LinearCoefficientGeometry,
@@ -759,16 +750,6 @@ impl LinearTermSpec {
         })
     }
 
-    /// Return the effective list of feature columns. Backfills from
-    /// `feature_col` for legacy specs that predate the multi-column field.
-    pub fn effective_feature_cols(&self) -> Vec<usize> {
-        if self.feature_cols.is_empty() {
-            vec![self.feature_col]
-        } else {
-            self.feature_cols.clone()
-        }
-    }
-
     /// Whether this term owns a one-column penalty block in the realized
     /// design: the function-mass ridge of a `double_penalty` term, or the
     /// latent-scale ridge a `bounded()` coefficient carries under the default
@@ -789,17 +770,14 @@ impl LinearTermSpec {
     /// Realize this linear term's `(n,)` design column from `data`.
     ///
     /// The column is the elementwise product of every numeric feature column
-    /// (`effective_feature_cols`) gated by the categorical-level indicators in
+    /// gated by the categorical-level indicators in
     /// `categorical_levels`: each `(col, level_bits)` multiplies the running
     /// column by `1[canonical_level_bits(data[row, col]) == level_bits]` (signed
-    /// zero / NaN canonicalized so numerically equal codes match). A plain numeric
-    /// term (no `categorical_levels`) reduces to the bare product, matching the
-    /// historical behaviour. A pure categorical interaction (empty
-    /// `feature_cols`, non-empty `categorical_levels`) reduces to the cell
-    /// indicator. Bounds are validated here; the returned column has length
+    /// zero / NaN canonicalized so numerically equal codes match). A cell of factors
+    /// alone (empty `feature_cols`) is the indicator of its rows. Bounds are
+    /// validated here; the returned column has length
     /// `data.nrows()`.
     pub fn realized_design_column(&self, data: ArrayView2<'_, f64>) -> Result<Array1<f64>, String> {
-        let n = data.nrows();
         let p = data.ncols();
         let bounds = |col: usize| -> Result<(), String> {
             if col >= p {
@@ -812,28 +790,11 @@ impl LinearTermSpec {
             }
         };
 
-        // Numeric operands. When `categorical_levels` is set we treat
-        // `feature_cols` as the (possibly empty) numeric operand list and start
-        // from a column of ones; otherwise we preserve the legacy backfill from
-        // `feature_col` so a plain term with no `feature_cols` still resolves.
-        let mut column = if self.categorical_levels.is_empty() {
-            let cols = self.effective_feature_cols();
-            for &c in &cols {
-                bounds(c)?;
-            }
-            let mut acc = data.column(cols[0]).to_owned();
-            for &c in cols.iter().skip(1) {
-                acc *= &data.column(c);
-            }
-            acc
-        } else {
-            let mut acc = Array1::<f64>::ones(n);
-            for &c in &self.feature_cols {
-                bounds(c)?;
-                acc *= &data.column(c);
-            }
-            acc
-        };
+        let mut column = Array1::<f64>::ones(data.nrows());
+        for &col in &self.feature_cols {
+            bounds(col)?;
+            column *= &data.column(col);
+        }
 
         for &(col, level_bits) in &self.categorical_levels {
             bounds(col)?;
@@ -851,10 +812,6 @@ impl LinearTermSpec {
 
         Ok(column)
     }
-}
-
-pub(crate) const fn default_linear_term_double_penalty() -> bool {
-    false
 }
 
 pub(crate) const fn default_pca_chunk_size() -> usize {
@@ -1393,16 +1350,6 @@ impl TermCollectionSpec {
     {
         let mut out = self.clone();
         for lt in &mut out.linear_terms {
-            lt.feature_col = remap(lt.feature_col)?;
-            // Also remap the full interaction-factor list. The design builder
-            // (`build_planned_term_collection_design`) materializes the column from
-            // `effective_feature_cols()` — which returns `feature_cols` whenever
-            // it is non-empty (i.e. essentially always, including a plain linear
-            // term where `feature_cols == [feature_col]`). Remapping only the
-            // singular `feature_col` left these at their saved *training* indices
-            // at predict time, so a parametric `Surv(...) ~ x` (and any `:`
-            // interaction) bailed with "feature column N out of bounds" once the
-            // response/time columns shift the runtime layout (issue #898).
             for fc in lt.feature_cols.iter_mut() {
                 *fc = remap(*fc)?;
             }
@@ -3658,7 +3605,10 @@ pub fn validate_term_collection_finite_inputs(
     spec: &TermCollectionSpec,
 ) -> Result<(), BasisError> {
     for term in &spec.linear_terms {
-        validate_term_feature_column_finite(data, "linear", &term.name, term.feature_col)?;
+        let gates = term.categorical_levels.iter().map(|(col, _)| col);
+        for &col in term.feature_cols.iter().chain(gates) {
+            validate_term_feature_column_finite(data, "linear", &term.name, col)?;
+        }
     }
     for term in &spec.random_effect_terms {
         validate_term_feature_column_finite(data, "random-effect", &term.name, term.feature_col)?;

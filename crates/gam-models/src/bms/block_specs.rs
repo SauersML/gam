@@ -1770,7 +1770,6 @@ mod runaway_tests {
     fn linear_term(name: &str, feature_col: usize) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
-            feature_col,
             feature_cols: vec![feature_col],
             categorical_levels: vec![],
             double_penalty: false,

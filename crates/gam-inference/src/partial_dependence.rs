@@ -393,21 +393,15 @@ fn levels_from_bits(bits: &[u64]) -> Vec<f64> {
 
 fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, String> {
     if let Some(linear) = spec.linear_terms.iter().find(|linear| linear.name == term) {
-        let axis_cols = if linear.feature_cols.is_empty() {
-            vec![linear.feature_col]
+        let levels = linear.categorical_levels.iter();
+        // A cell of factors alone has no numeric column: it is a function of its factors.
+        let (axis_cols, pins) = if linear.feature_cols.is_empty() {
+            (levels.map(|&(column, _)| column).collect(), Vec::new())
         } else {
-            linear.feature_cols.clone()
+            let pins = levels.map(|&(column, bits)| (column, f64::from_bits(bits))).collect();
+            (linear.feature_cols.clone(), pins)
         };
-        return Ok(ResolvedTerm {
-            axis_cols,
-            axis_level_sets: Vec::new(),
-            pins: linear
-                .categorical_levels
-                .iter()
-                .map(|&(column, level_bits)| (column, f64::from_bits(level_bits)))
-                .collect(),
-            numeric_by: None,
-        });
+        return Ok(ResolvedTerm { axis_cols, axis_level_sets: Vec::new(), pins, numeric_by: None });
     }
     if let Some(effect) = spec
         .random_effect_terms
@@ -544,7 +538,6 @@ mod tests {
     fn linear(name: &str, feature_cols: Vec<usize>, categorical_levels: Vec<(usize, u64)>) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
-            feature_col: feature_cols[0],
             feature_cols,
             categorical_levels,
             double_penalty: false,
@@ -649,6 +642,7 @@ mod tests {
             linear_terms: vec![
                 linear("x:g[b]", vec![0], vec![(1, 1.0_f64.to_bits())]),
                 linear("x:z", vec![0, 2], Vec::new()),
+                linear("g[b]", Vec::new(), vec![(1, 1.0_f64.to_bits())]),
             ],
             random_effect_terms: Vec::new(),
             smooth_terms: Vec::new(),
@@ -657,6 +651,12 @@ mod tests {
         let gated = table(&spec, "x:g[b]", PartialDependenceGrid::TrainingRange { n_points: 2 })
             .expect("gated linear table");
         assert!(gated.table.values.column(1).iter().all(|code| *code == 1.0));
+
+        let cell = table(&spec, "g[b]", PartialDependenceGrid::TrainingRange { n_points: 2 })
+            .expect("a cell of factors alone");
+        assert_eq!(cell.axes, vec!["g".to_string()]);
+        assert_eq!(cell.table.values.column(1).to_vec(), vec![0.0, 1.0]);
+        assert!(cell.held.is_empty(), "a factor that runs over its levels is not held at one");
 
         let product = table(&spec, "x:z", PartialDependenceGrid::TrainingRange { n_points: 3 })
             .expect("a two-axis term sweeps the product of its training ranges");

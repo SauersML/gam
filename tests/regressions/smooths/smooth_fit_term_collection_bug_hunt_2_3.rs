@@ -46,7 +46,6 @@ fn coefficient_groups_with_gamma_priors_add_distinct_penalty_coordinates() {
         linear_terms: vec![
             LinearTermSpec {
                 name: "x0".into(),
-                feature_col: 0,
                 feature_cols: vec![0],
                 categorical_levels: vec![],
                 double_penalty: true,
@@ -57,7 +56,6 @@ fn coefficient_groups_with_gamma_priors_add_distinct_penalty_coordinates() {
             },
             LinearTermSpec {
                 name: "x1".into(),
-                feature_col: 1,
                 feature_cols: vec![1],
                 categorical_levels: vec![],
                 double_penalty: true,
@@ -114,7 +112,6 @@ fn joint_design_build_freeze_keeps_spec_order_stable() {
     let s1 = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "a".into(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: false,
@@ -130,7 +127,6 @@ fn joint_design_build_freeze_keeps_spec_order_stable() {
     let s2 = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "b".into(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: false,

@@ -1391,17 +1391,36 @@ mod factor_smooth_heldout_group_tests {
 }
 
 #[cfg(test)]
-mod linear_term_contract_tests {
-    use super::LinearTermSpec;
+mod linear_term_input_tests {
+    use super::*;
 
     #[test]
-    fn missing_linear_double_penalty_deserializes_to_unpenalized_mle() {
-        let term: LinearTermSpec = serde_json::from_str(r#"{"name":"x","feature_col":0}"#)
-            .expect("minimal saved linear term");
-        assert!(
-            !term.double_penalty,
-            "descriptor and formula defaults must both preserve parametric MLE semantics"
-        );
+    fn a_missing_value_in_any_column_of_a_linear_term_is_refused() {
+        let spec = TermCollectionSpec {
+            linear_terms: vec![LinearTermSpec {
+                name: "x:z:g".to_string(),
+                feature_cols: vec![0, 1],
+                categorical_levels: vec![(2, 1.0_f64.to_bits())],
+                double_penalty: false,
+                coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
+                coefficient_min: None,
+                coefficient_max: None,
+                frozen_function_mass: None,
+            }],
+            random_effect_terms: Vec::new(),
+            smooth_terms: Vec::new(),
+            level: Default::default(),
+        };
+        let complete = Array2::<f64>::ones((4, 3));
+        validate_term_collection_finite_inputs(complete.view(), &spec).expect("complete data");
+        for col in 0..3 {
+            let mut data = complete.clone();
+            data[[2, col]] = f64::NAN;
+            let refusal = validate_term_collection_finite_inputs(data.view(), &spec)
+                .expect_err("a missing value")
+                .to_string();
+            assert!(refusal.contains(&format!("feature column {col} row 2")), "got: {refusal}");
+        }
     }
 }
 
@@ -1426,7 +1445,6 @@ mod frozen_factor_level_collection_tests {
     fn linear_gate(name: &str, col: usize, value: f64) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
-            feature_col: col,
             feature_cols: Vec::new(),
             categorical_levels: vec![(col, value.to_bits())],
             double_penalty: false,

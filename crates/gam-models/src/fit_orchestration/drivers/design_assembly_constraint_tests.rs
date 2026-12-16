@@ -92,10 +92,7 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin".to_string(),
-            feature_col: 1,
-            // Interaction term (distinct second factor) so a walk that
-            // remaps only `feature_col` and skips `feature_cols` is caught
-            // — exactly the #898 predict-time regression.
+            // Two factors, so that a walk that moves only the first is caught.
             feature_cols: vec![1, 12],
             categorical_levels: vec![],
             double_penalty: false,
@@ -172,10 +169,7 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
         .remap_feature_columns(|i| Ok::<usize, String>(i + 100))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "remap must succeed", e));
 
-    assert_eq!(remapped.linear_terms[0].feature_col, 101);
-    // Every interaction factor in `feature_cols` must be remapped too — the
-    // design builder reads `effective_feature_cols()` (i.e. `feature_cols`),
-    // so a walk that skips it leaves stale training indices at predict (#898).
+    // Every factor of an interaction moves, or prediction reads training indices (#898).
     assert_eq!(remapped.linear_terms[0].feature_cols, vec![101, 112]);
     assert_eq!(remapped.random_effect_terms[0].feature_col, 102);
 
@@ -804,7 +798,6 @@ fn term_collection_design_combines_linear_and_smooth() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: true,
@@ -914,7 +907,6 @@ fn spatial_smooth_drops_matching_linear_trend_columns() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: false,
@@ -980,7 +972,6 @@ fn spatial_option5_is_orthogonal_to_parametric_block() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: false,
@@ -1127,7 +1118,6 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
         linear_terms: (5..16)
             .map(|j| LinearTermSpec {
                 name: format!("pc{j}"),
-                feature_col: j,
                 feature_cols: vec![j],
                 categorical_levels: vec![],
                 double_penalty: false,
@@ -1203,7 +1193,6 @@ fn overlapping_linear_term_residualizes_bspline_smooth() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: false,
@@ -1439,7 +1428,6 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: false,
@@ -1543,7 +1531,6 @@ fn spatial_option5_preserves_lazy_thin_plate_terms_at_large_scale() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: false,
@@ -1599,7 +1586,6 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
     let fitspec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: false,
@@ -2485,7 +2471,6 @@ fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
         let spec = TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x3".to_string(),
-                feature_col: 2,
                 feature_cols: vec![2],
                 categorical_levels: vec![],
                 double_penalty: false,
@@ -3528,7 +3513,6 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin".to_string(),
-            feature_col: 1,
             feature_cols: vec![1],
             categorical_levels: vec![],
             double_penalty: false,
@@ -3929,7 +3913,6 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
             categorical_levels: vec![],
             double_penalty: false,
