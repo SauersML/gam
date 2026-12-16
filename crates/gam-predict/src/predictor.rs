@@ -9,6 +9,7 @@ use crate::observation::{MeanMoments, ObservationBand, fresh_response_variance, 
 use crate::standard::StandardPredictor;
 use crate::{InferenceCovarianceMode, IntervalReference, PredictInput, PredictResult};
 use gam_linalg::matrix::DesignMatrix;
+use gam_math::probability::normal_cdf;
 use gam_models::family_runtime::{FamilyStrategy, ResolvedFamilyStrategy};
 use gam_problem::gauge::Gauge;
 use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
@@ -501,6 +502,12 @@ impl Posterior<'_> {
         } = bands.request;
         let (eta_lower, eta_upper) = match &posterior.truncated {
             Some(truncated) => {
+                // The law is a truncated normal at the fitted scale. Taken at the normal level of the
+                // fit's own multiplier, its ends are the free fit's wherever no bound is in reach.
+                let level = match bands.reference {
+                    IntervalReference::Normal => level,
+                    estimated => 1.0 - 2.0 * normal_cdf(-estimated.central_multiplier(level)?),
+                };
                 let ends = truncated.by_contrasts(input, eta, |contrasts, centre| {
                     let intervals = truncated
                         .law
@@ -829,6 +836,33 @@ mod tests {
             assert!((found - expected).abs() < 1e-12);
         }
         assert_eq!((band.lower, band.upper), (band.eta_lower, band.eta_upper));
+    }
+
+    /// Beside a bound, a free coefficient has the interval it has in a fit without one, and the
+    /// bounded one leaves out as much probability.
+    #[test]
+    fn a_constrained_band_knows_that_the_scale_was_estimated() {
+        let mut fit = half_normal_fit_beside(1);
+        fit.likelihood_scale = LikelihoodScaleMetadata::ProfiledGaussian;
+        fit.inference = profiled_fit(Array1::zeros(2), Array2::eye(2)).inference;
+        let family = LikelihoodSpec::gaussian_identity();
+        let design = array![[0.0, 1.0], [1.0, 0.0]];
+        let band = predict(design, &family, &fit, Some(&BAND), RowTerms::default())
+            .expect("a prediction")
+            .credible
+            .expect("its band");
+        // t₁₄(0.975), where the normal quantile is 1.96.
+        let multiplier = 2.144_786_687_917;
+        let tail = normal_cdf(-multiplier);
+        let quantile = |probability: f64| standard_normal_quantile(probability).expect("a quantile");
+        for (found, expected) in [
+            (band.eta_lower[0], -multiplier),
+            (band.eta_upper[0], multiplier),
+            (band.eta_lower[1], quantile(0.5 + 0.5 * tail)),
+            (band.eta_upper[1], quantile(1.0 - 0.5 * tail)),
+        ] {
+            assert!((found - expected).abs() < 1e-6, "{found}, not {expected}");
+        }
     }
 
     /// A sandwich covariance and the uncertainty of an estimated score are added to the published
