@@ -60,7 +60,7 @@ mod tests;
 // before the split). The pre-existing real submodules below keep their explicit
 // named re-exports so their exact visibility — and crate-facing `pub` API — is
 // preserved; globbing them too would double-import every name listed there.
-pub use curvature::*;
+pub(crate) use curvature::*;
 pub use deviance::*;
 pub(crate) use dispersion::*;
 pub(crate) use family_state::*;
