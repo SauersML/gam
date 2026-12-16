@@ -1442,7 +1442,6 @@ dependencies = [
  "gam-runtime",
  "gam-workspace-hack",
  "libloading",
- "libm",
  "log",
  "ndarray",
  "serde",

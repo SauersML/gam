@@ -13,7 +13,6 @@ workspace = true
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-runtime = { path = "../gam-runtime", version = "=0.3.157" }
 libloading = "0.9.0"
-libm = "0.2.16"
 log = "0.4.29"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
 serde = { version = "1.0.228", features = ["derive"] }

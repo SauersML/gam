@@ -66,14 +66,6 @@ fn prediction(model: &FittedModel, data: &EncodedDataset) -> Vec<f64> {
     let columns = data.column_map();
     let headers = model.training_headers.as_ref();
     let zero = Array1::zeros(data.values.nrows());
-    if let Some((column, scan)) = model.saved_spline_scan().expect("spline scan") {
-        return data
-            .values
-            .column(columns[column])
-            .iter()
-            .flat_map(|&x| <[f64; 2]>::from(scan.predict(x).expect("prediction")))
-            .collect();
-    }
     if let Some((names, cascade)) = model.saved_residual_cascade().expect("residual cascade") {
         let features: Vec<usize> = names.iter().map(|name| columns[name]).collect();
         return data
@@ -284,8 +276,7 @@ fn residual_cascade() {
         data.schema.clone(),
         data.headers.clone(),
         data.feature_ranges(),
-    )
-    .expect("payload");
+    );
     payload.weight_column = Some("w".to_string());
     model_round_trips(FittedModel::from_payload(payload), PredictModelClass::Standard, &data);
 }

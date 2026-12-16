@@ -14,7 +14,6 @@ pub mod device_runtime;
 pub mod driver;
 pub mod linalg_dispatch;
 pub mod numerics_device;
-pub mod numerics_host;
 pub mod pool;
 pub mod row_kernel_race;
 pub mod solver;
@@ -28,6 +27,7 @@ pub use row_kernel_race::{ReusedStateRace, RowKernelShape, race_row_kernel};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// User-facing GPU backend policy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -126,37 +126,37 @@ pub struct GpuDecision {
     pub race: Option<RowKernelShape>,
 }
 
-static POLICY: OnceLock<GpuPolicy> = OnceLock::new();
+/// A policy that fits set and kernels read.
+struct SharedPolicy(AtomicU8);
 
-#[inline]
-pub fn global_policy() -> GpuPolicy {
-    // Reading the policy must NOT claim the OnceLock slot: returning the
-    // default `Auto` via `get_or_init` would race against an explicit
-    // `configure_global_policy(...)` made later in the same process and
-    // silently lock the policy to `Auto`.  Keep the slot uninitialized
-    // until explicitly configured so first-writer-wins applies only to
-    // genuine writes, not to incidental reads from probe/dispatch code.
-    match POLICY.get() {
-        Some(p) => *p,
-        None => GpuPolicy::Auto,
+impl SharedPolicy {
+    fn get(&self) -> GpuPolicy {
+        const OFF: u8 = GpuPolicy::Off as u8;
+        const REQUIRED: u8 = GpuPolicy::Required as u8;
+        match self.0.load(Ordering::Relaxed) {
+            OFF => GpuPolicy::Off,
+            REQUIRED => GpuPolicy::Required,
+            _ => GpuPolicy::Auto,
+        }
+    }
+
+    fn set(&self, policy: GpuPolicy) {
+        self.0.store(policy as u8, Ordering::Relaxed);
     }
 }
 
-/// Configure the process-wide policy before solver kernels are selected.
-/// If a previous explicit configuration already set the policy, the first
-/// value wins so concurrent fits cannot race policy changes.  Reads of
-/// `global_policy()` never claim the slot, so the very first explicit
-/// configuration always sticks even if dispatch code observed the
-/// default `Auto` beforehand.
+static POLICY: SharedPolicy = SharedPolicy(AtomicU8::new(GpuPolicy::Auto as u8));
+
+/// The policy of the fit that was set up last, `Auto` before the first.
+#[inline]
+pub fn global_policy() -> GpuPolicy {
+    POLICY.get()
+}
+
+/// Set the process-wide policy. Every fit does so before it selects a kernel, so a fit gets the
+/// policy it was asked for whatever ran before it. Fits that overlap in time share one policy.
 pub fn configure_global_policy(policy: GpuPolicy) {
-    // First-writer-wins semantics; a late call is ignored, but which policy was
-    // dropped is exactly what explains a process that ran on the wrong backend.
-    if let Err(rejected) = POLICY.set(policy) {
-        log::trace!(
-            "gam-gpu: global policy already configured as {:?}; ignoring the later {rejected:?}",
-            POLICY.get()
-        );
-    }
+    POLICY.set(policy);
 }
 
 /// Joint eligibility state for a GPU kernel at the call site.
@@ -499,6 +499,16 @@ mod policy_tests {
         assert_eq!(GpuPolicy::parse("cpu"), None);
         assert_eq!(GpuPolicy::parse(""), None);
         assert_eq!(GpuPolicy::parse("wat"), None);
+    }
+
+    #[test]
+    fn a_later_fit_gets_the_policy_it_asks_for() {
+        let shared = SharedPolicy(AtomicU8::new(GpuPolicy::Auto as u8));
+        assert_eq!(shared.get(), GpuPolicy::Auto);
+        for policy in [GpuPolicy::Off, GpuPolicy::Required, GpuPolicy::Auto] {
+            shared.set(policy);
+            assert_eq!(shared.get(), policy);
+        }
     }
 
     #[test]

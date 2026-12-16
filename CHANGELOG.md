@@ -123,6 +123,10 @@
   factorizations still go to the device when that is faster. `gam_solve::gpu`,
   `gpu_kernels::pirls_row` and `gam_gpu::cuda_selected` are gone from the Rust crates.
 
+- **Every fit gets the `gpu` setting it asks for.** The first fit of a process used to fix the setting
+  for all later ones: after an ordinary fit, `gpu="required"` or `gpu="off"` was ignored without a
+  word. Fits that run at the same time in one process still share the setting of the latest.
+
 - **`gpu="required"` without a CUDA device is refused at once, with one message.** The refusal used
   to depend on which solver a fit reached, and an exact spline fit ran on the CPU.
 
