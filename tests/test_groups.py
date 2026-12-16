@@ -147,3 +147,5 @@ def test_fits_share_one_precision(model):
     assert [fit["model"] for fit in in_order["fits"]] == [0]
     with pytest.raises(ValueError, match="did not match any model coefficients"):
         cross_fit_shared_precision_groups([model], [SharedPrecisionGroup("missing")])
+    with pytest.raises(ValueError, match="'right', which is no model"):
+        cross_fit_shared_precision_groups({"left": model}, [by_label])

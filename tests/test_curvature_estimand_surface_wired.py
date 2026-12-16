@@ -25,7 +25,7 @@ def test_the_curvature_of_a_fit_is_reported() -> None:
     (report,) = model.curvature(data)
     assert report["kappa_hat"] == pytest.approx(kappa)
     assert report["ci_lo"] <= kappa <= report["ci_hi"]
-    assert report["verdict"] in {"spherical", "hyperbolic", "flat", "indistinguishable"}
+    assert report["verdict"] in {"spherical", "hyperbolic", "undetermined"}
     assert report["flatness_lr_stat"] >= 0.0
     assert 0.0 <= report["flatness_p_value"] <= 1.0
 
