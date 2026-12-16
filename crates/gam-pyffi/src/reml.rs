@@ -37,7 +37,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_blocks, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_blocks_orthogonal, module)?)?;
     module.add_class::<GaussianRemlState>()?;
-    module.add_class::<BatchedGaussianRemlState>()?;
     module.add_class::<ConstrainedGaussianRemlState>()?;
     module.add_class::<BlockGaussianRemlState>()?;
     Ok(())
@@ -118,16 +117,6 @@ fn gaussian_weighted_ridge_batch<'py>(
     Ok((coefficients.into_pyarray(py), fitted.into_pyarray(py)))
 }
 
-fn set_fit_items(out: &Bound<'_, PyDict>, fit: &GaussianRemlMultiResult) -> PyResult<()> {
-    let py = out.py();
-    out.set_item("lambda", fit.lambda)?;
-    out.set_item("coefficients", fit.coefficients.to_pyarray(py))?;
-    out.set_item("fitted", fit.fitted.to_pyarray(py))?;
-    out.set_item("sigma2", fit.sigma2.to_pyarray(py))?;
-    out.set_item("reml_score", fit.reml_score)?;
-    out.set_item("edf", fit.edf)
-}
-
 fn segmented(
     x: Array2<f64>,
     y: Array2<f64>,
@@ -176,9 +165,14 @@ fn gaussian_reml_fit<'py>(
     )?;
     let fit = detach_estimation_result(py, "gaussian_reml_fit", || problem.fit(0))?;
     let out = PyDict::new(py);
-    set_fit_items(&out, &fit)?;
-    let fits = vec![Some(fit)];
-    out.set_item("state", Py::new(py, GaussianRemlState { problem, fits })?)?;
+    out.set_item("lambda", fit.lambda)?;
+    out.set_item("coefficients", fit.coefficients.to_pyarray(py))?;
+    out.set_item("fitted", fit.fitted.to_pyarray(py))?;
+    out.set_item("sigma2", fit.sigma2.to_pyarray(py))?;
+    out.set_item("reml_score", fit.reml_score)?;
+    out.set_item("edf", fit.edf)?;
+    let state = GaussianRemlState { problem, fits: vec![Some(fit)], batched: false };
+    out.set_item("state", Py::new(py, state)?)?;
     Ok(out)
 }
 
@@ -234,81 +228,21 @@ fn gaussian_reml_fit_batched<'py>(
     out.set_item("sigma2", sigma2.into_pyarray(py))?;
     out.set_item("reml_score", reml_score.into_pyarray(py))?;
     out.set_item("edf", edf.into_pyarray(py))?;
-    out.set_item("state", Py::new(py, BatchedGaussianRemlState { problem, fits })?)?;
+    out.set_item("state", Py::new(py, GaussianRemlState { problem, fits, batched: true })?)?;
     Ok(out)
 }
 
-fn segmented_backward<'py>(
-    py: Python<'py>,
-    problem: &SegmentedGaussianReml,
-    fits: &[Option<GaussianRemlMultiResult>],
-    cotangents: SegmentCotangents<'_>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let gradient = detach_estimation_result(py, "gaussian_reml_backward", || {
-        problem.backward(fits, cotangents)
-    })?;
-    let out = PyDict::new(py);
-    out.set_item("grad_x", gradient.design.into_pyarray(py))?;
-    out.set_item("grad_y", gradient.response.into_pyarray(py))?;
-    out.set_item("grad_penalty", gradient.penalty.into_pyarray(py))?;
-    out.set_item("grad_weights", gradient.weights.into_pyarray(py))?;
-    if let Some(gate) = gradient.gate {
-        out.set_item("grad_by", gate.into_pyarray(py))?;
-    }
-    Ok(out)
-}
-
+/// The fit of a table, or the fits of its segments of consecutive rows.
 #[pyclass(module = "gamfit._rust", name = "_GaussianRemlState", frozen)]
 pub(crate) struct GaussianRemlState {
     problem: SegmentedGaussianReml,
     fits: Vec<Option<GaussianRemlMultiResult>>,
+    /// Whether the outputs, and so their gradients, have an axis for the segments.
+    batched: bool,
 }
 
 #[pymethods]
 impl GaussianRemlState {
-    #[pyo3(signature = (
-        *,
-        grad_lambda = 0.0,
-        grad_coefficients = None,
-        grad_fitted = None,
-        grad_reml_score = 0.0,
-        grad_edf = 0.0,
-    ))]
-    fn backward<'py>(
-        &self,
-        py: Python<'py>,
-        grad_lambda: f64,
-        grad_coefficients: Option<Numbers>,
-        grad_fitted: Option<Numbers>,
-        grad_reml_score: f64,
-        grad_edf: f64,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let coefficients = optional_matrix(grad_coefficients, "grad_coefficients")?
-            .map(|values| values.insert_axis(Axis(0)));
-        let fitted = optional_matrix(grad_fitted, "grad_fitted")?;
-        segmented_backward(
-            py,
-            &self.problem,
-            &self.fits,
-            SegmentCotangents {
-                lambda: Some(ndarray::aview1(&[grad_lambda])),
-                coefficients: coefficients.as_ref().map(|values| values.view()),
-                fitted: fitted.as_ref().map(|values| values.view()),
-                reml_score: Some(ndarray::aview1(&[grad_reml_score])),
-                edf: Some(ndarray::aview1(&[grad_edf])),
-            },
-        )
-    }
-}
-
-#[pyclass(module = "gamfit._rust", name = "_BatchedGaussianRemlState", frozen)]
-pub(crate) struct BatchedGaussianRemlState {
-    problem: SegmentedGaussianReml,
-    fits: Vec<Option<GaussianRemlMultiResult>>,
-}
-
-#[pymethods]
-impl BatchedGaussianRemlState {
     #[pyo3(signature = (
         *,
         grad_lambda = None,
@@ -326,25 +260,39 @@ impl BatchedGaussianRemlState {
         grad_reml_score: Option<Numbers>,
         grad_edf: Option<Numbers>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let lambda = optional_vector(grad_lambda, "grad_lambda")?;
-        let coefficients = grad_coefficients
-            .map(|values| values.tensor("grad_coefficients"))
-            .transpose()?;
+        let of_fits = |values: Option<Numbers>, name: &str| {
+            let read = if self.batched { Numbers::vector } else { Numbers::number };
+            values.map(|values| read(values, name)).transpose()
+        };
+        let lambda = of_fits(grad_lambda, "grad_lambda")?;
+        let reml_score = of_fits(grad_reml_score, "grad_reml_score")?;
+        let edf = of_fits(grad_edf, "grad_edf")?;
         let fitted = optional_matrix(grad_fitted, "grad_fitted")?;
-        let reml_score = optional_vector(grad_reml_score, "grad_reml_score")?;
-        let edf = optional_vector(grad_edf, "grad_edf")?;
-        segmented_backward(
-            py,
-            &self.problem,
-            &self.fits,
-            SegmentCotangents {
-                lambda: lambda.as_ref().map(|values| values.view()),
-                coefficients: coefficients.as_ref().map(|values| values.view()),
-                fitted: fitted.as_ref().map(|values| values.view()),
-                reml_score: reml_score.as_ref().map(|values| values.view()),
-                edf: edf.as_ref().map(|values| values.view()),
-            },
-        )
+        let coefficients = if self.batched {
+            grad_coefficients.map(|values| values.tensor("grad_coefficients")).transpose()?
+        } else {
+            optional_matrix(grad_coefficients, "grad_coefficients")?
+                .map(|values| values.insert_axis(Axis(0)))
+        };
+        let cotangents = SegmentCotangents {
+            lambda: lambda.as_ref().map(|values| values.view()),
+            coefficients: coefficients.as_ref().map(|values| values.view()),
+            fitted: fitted.as_ref().map(|values| values.view()),
+            reml_score: reml_score.as_ref().map(|values| values.view()),
+            edf: edf.as_ref().map(|values| values.view()),
+        };
+        let gradient = detach_estimation_result(py, "gaussian_reml_backward", || {
+            self.problem.backward(&self.fits, cotangents)
+        })?;
+        let out = PyDict::new(py);
+        out.set_item("grad_x", gradient.design.into_pyarray(py))?;
+        out.set_item("grad_y", gradient.response.into_pyarray(py))?;
+        out.set_item("grad_penalty", gradient.penalty.into_pyarray(py))?;
+        out.set_item("grad_weights", gradient.weights.into_pyarray(py))?;
+        if let Some(gate) = gradient.gate {
+            out.set_item("grad_by", gate.into_pyarray(py))?;
+        }
+        Ok(out)
     }
 }
 

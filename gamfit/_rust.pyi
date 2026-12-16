@@ -18,7 +18,6 @@ __all__ = [
     "InternalError",
     "NotFittedError",
     "SchemaMismatchError",
-    "_BatchedGaussianRemlState",
     "_BlockGaussianRemlState",
     "_ConstrainedGaussianRemlState",
     "_EncodedTable",
@@ -119,10 +118,6 @@ class InternalError(GamfitError, RuntimeError): ...
 class NotFittedError(GamfitError, ValueError, AttributeError): ...
 
 class SchemaMismatchError(DataError): ...
-
-@final
-class _BatchedGaussianRemlState:
-    def backward(self, *, grad_lambda: ArrayLike | None = ..., grad_coefficients: ArrayLike | None = ..., grad_fitted: ArrayLike | None = ..., grad_reml_score: ArrayLike | None = ..., grad_edf: ArrayLike | None = ...) -> dict[Any, Any]: ...
 
 @final
 class _BlockGaussianRemlState:
@@ -246,7 +241,7 @@ class _FixedBasis:
 
 @final
 class _GaussianRemlState:
-    def backward(self, *, grad_lambda: float = ..., grad_coefficients: ArrayLike | None = ..., grad_fitted: ArrayLike | None = ..., grad_reml_score: float = ..., grad_edf: float = ...) -> dict[Any, Any]: ...
+    def backward(self, *, grad_lambda: ArrayLike | None = ..., grad_coefficients: ArrayLike | None = ..., grad_fitted: ArrayLike | None = ..., grad_reml_score: ArrayLike | None = ..., grad_edf: ArrayLike | None = ...) -> dict[Any, Any]: ...
 
 @final
 class _JointEventModel:

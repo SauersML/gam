@@ -3,7 +3,7 @@
 use crate::errors::{category_error, detach_py_result, py_value_error};
 use crate::PyObject;
 use gam::ErrorCategory;
-use ndarray::{Array, Array1, Array2, Array3, ArrayD, Axis, Dimension};
+use ndarray::{Array, Array1, Array2, Array3, ArrayD, Axis, Dimension, Ix0};
 use numpy::{PyArrayDyn, PyArrayMethods};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
@@ -41,6 +41,11 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Numbers {
 impl Numbers {
     pub(crate) fn array(self) -> ArrayD<f64> {
         self.0
+    }
+
+    /// A single number, as a vector of one.
+    pub(crate) fn number(self, name: &str) -> PyResult<Array1<f64>> {
+        Ok(self.shaped::<Ix0>(name, "a number")?.insert_axis(Axis(0)))
     }
 
     pub(crate) fn vector(self, name: &str) -> PyResult<Array1<f64>> {

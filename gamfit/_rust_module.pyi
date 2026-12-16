@@ -27,7 +27,6 @@ class RustModule(Protocol):
     InternalError: type[_rust.InternalError]
     NotFittedError: type[_rust.NotFittedError]
     SchemaMismatchError: type[_rust.SchemaMismatchError]
-    _BatchedGaussianRemlState: type[_rust._BatchedGaussianRemlState]
     _BlockGaussianRemlState: type[_rust._BlockGaussianRemlState]
     _ConstrainedGaussianRemlState: type[_rust._ConstrainedGaussianRemlState]
     _EncodedTable: type[_rust._EncodedTable]
