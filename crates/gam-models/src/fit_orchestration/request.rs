@@ -134,7 +134,6 @@ pub struct SurvivalTransformationTermSpec {
     pub likelihood_mode: crate::survival::SurvivalLikelihoodMode,
     pub time_anchor: f64,
     pub time_build: crate::survival::SurvivalTimeBuildOutput,
-    pub timewiggle: Option<LinkWiggleFormulaSpec>,
     pub weibull_seed: Option<(f64, f64)>,
     pub penalty_block_gamma_priors: Vec<(String, f64, f64)>,
 }
@@ -272,7 +271,6 @@ pub struct SurvivalTransformationFitResult {
     /// source-of-truth value rather than threading siblings independently.
     pub time_basis: crate::survival::SavedSurvivalTimeBasis,
     pub time_base_ncols: usize,
-    pub baseline_timewiggle: Option<TimeWiggleBlockInput>,
 }
 
 pub enum FitResult {
