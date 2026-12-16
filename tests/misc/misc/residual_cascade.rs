@@ -1,17 +1,26 @@
-//! The residual cascade smooths scattered points with layers of ever finer bumps (#1032).
+//! The residual cascade smooths scattered points with layers of ever finer bumps (#1032). It
+//! stands in for a spline of two or three covariates that would take too much memory.
 
-use super::residual_cascade_auto_route_quality::truth;
+use crate::common::{config, dataset, eta_at, fit_standard};
 use faer::Side;
 use gam::faer_ndarray::FaerCholesky;
 use gam::solver::residual_cascade::{
     ResidualCascadeDesign, ResidualCascadeError, ResidualCascadeFit, ResidualCascadeState,
     fit_residual_cascade,
 };
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
+use gam::{
+    FitConfig, FitRequest, FitResult, fit_from_formula, materialize, residual_cascade_fast_path,
+    residual_cascade_structural_signature,
+};
 use ndarray::{Array1, Array2, Axis};
 use std::f64::consts::PI;
 
 type Truth = fn(&[f64]) -> f64;
+
+fn truth(p: &[f64]) -> f64 {
+    (2.0 * PI * p[0]).sin() * (2.0 * PI * p[1]).sin()
+}
 
 struct Data {
     x: [Vec<f64>; 2],
@@ -70,14 +79,22 @@ fn assert_finished(fit: &ResidualCascadeFit) {
     assert!(last.gain <= last.tolerance && last.evidence <= 0.0, "{last}");
 }
 
+/// Also as well as the spline that it stands in for.
 #[test]
 fn cascade_recovers_planted_smooth() {
-    let fit = Data::new(2500, 0.1, 0x1032_0002, |u| u, truth).fit([1.0, 1.0]).expect("a fit");
+    let data = Data::new(2500, 0.1, 0x1032_0002, |u| u, truth);
+    let fit = data.fit([1.0, 1.0]).expect("a fit");
     assert!(fit.certificate.solve_rel_residual <= 1e-8);
     assert_finished(&fit);
     let error = error(truth, mean(&fit));
     assert!(error < 0.06, "the error is {error}");
     assert!((0.0025..0.04).contains(&fit.sigma2), "{} is not 0.01", fit.sigma2);
+
+    let table = dataset(&[("x", &data.x[0]), ("z", &data.x[1]), ("y", &data.y), ("w", &data.w)]);
+    let weights = FitConfig { weight_column: Some("w".to_owned()), ..config("gaussian") };
+    let spline = fit_standard("y ~ duchon(x, z)", &table, &weights);
+    let spline = self::error(truth, |p| eta_at(&spline, 4, &[(0, &p[..1]), (1, &p[1..])])[0]);
+    assert!(error <= 1.1 * spline, "the errors are {error} and {spline}");
 }
 
 /// One bump of the same kind on each point, with an exact choice of the smoothing parameter
@@ -203,5 +220,52 @@ fn a_saved_cascade_predicts_the_same_and_is_checked() {
         let mut state = good.clone();
         spoil(&mut state);
         assert!(ResidualCascadeFit::from_state(&state).is_err(), "{what}");
+    }
+}
+
+/// The cascade is another model than the spline of the formula. It takes only a single smooth of
+/// scattered points with normal noise, and only when there are too many rows for the spline.
+#[test]
+fn only_a_scattered_smooth_with_many_rows_goes_to_the_cascade() {
+    let mut rng = TestRng::new(1032);
+    let [x, z] = [(); 2].map(|()| (0..800).map(|_| rng.unit()).collect::<Vec<f64>>());
+    let y: Vec<f64> =
+        x.iter().zip(&z).map(|(x, z)| rng.poisson((1.0 + truth(&[*x, *z])).exp()) as f64).collect();
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+    for (formula, family, scattered) in [
+        ("y ~ duchon(x, z)", "gaussian", true),
+        ("y ~ duchon(x, z)", "poisson", false),
+        ("y ~ duchon(x)", "gaussian", false),
+        ("y ~ te(x, z)", "gaussian", false),
+        ("y ~ x + duchon(x, z)", "gaussian", false),
+    ] {
+        let model = materialize(formula, &data, &config(family)).expect("a model");
+        let FitRequest::Standard(request) = model.request else {
+            panic!("{formula}, {family}: another kind of model");
+        };
+        let shape = residual_cascade_structural_signature(&request);
+        let columns = shape.map(|shape| shape.feature_cols);
+        assert_eq!(columns, scattered.then(|| vec![0, 1]), "{formula}, {family}");
+        assert!(residual_cascade_fast_path(&request).is_none(), "{formula}, {family}: 800 rows");
+    }
+    let fit = fit_from_formula("y ~ duchon(x, z)", &data, &config("gaussian")).expect("a fit");
+    assert!(matches!(fit, FitResult::Standard(_)));
+}
+
+/// With this many rows the spline would take too much memory. What the cascade refuses must not
+/// be fitted in another way without a word. It refuses these points before it solves anything,
+/// because they lie almost in a plane.
+#[test]
+fn a_refusal_of_the_cascade_is_the_answer_for_many_rows() {
+    let mut rng = TestRng::new(3149);
+    let [x, z, y, u] = [1.0, 1.0, 1.0, 1e-5]
+        .map(|width| (0..525_000).map(|_| width * rng.unit()).collect::<Vec<f64>>());
+    let data = dataset(&[("x", &x), ("z", &z), ("u", &u), ("y", &y)]);
+    match fit_from_formula("y ~ duchon(x, z, u)", &data, &config("gaussian")) {
+        Ok(_) => panic!("fitted in another way"),
+        Err(error) => {
+            let error = error.to_string();
+            assert!(error.contains("quasi-uniformity ceiling"), "{error}");
+        }
     }
 }
