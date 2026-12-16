@@ -12,18 +12,15 @@ on:
           - smoke
           - full
   schedule:
-    # Hourly smoke run; skip 07:00 UTC to avoid colliding with the daily full run.
-    - cron: "23 0,6,12,18 * * *"
     # Daily full run at 02:00 America/Chicago (CDT); every job remains bounded to 50 minutes.
     - cron: "0 7 * * *"
 
-# #2443/#2437: the scale discriminator already keeps the hourly smoke from
-# cancelling the 07:00 full run, but it does NOT stop a `workflow_dispatch` with
+# #2443/#2437: the scale discriminator does not stop a `workflow_dispatch` with
 # `scale: full` from landing in the nightly's group and cancelling it. Scheduled
 # runs are records, so they key on `github.sha` and are never cancelled;
 # dispatched runs keep newest-wins per (ref, scale).
 concurrency:
-  group: large-scale-${{ github.event_name == 'schedule' && github.sha || github.ref }}-${{ github.event_name == 'schedule' && github.event.schedule == '0 7 * * *' && 'full' || inputs.scale || 'smoke' }}
+  group: large-scale-${{ github.event_name == 'schedule' && github.sha || github.ref }}-${{ github.event_name == 'schedule' && 'full' || inputs.scale || 'smoke' }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 permissions:
@@ -174,7 +171,7 @@ jobs:
         run: |
           set -euo pipefail
           scale=smoke
-          if [[ "${{ github.event_name }}" == "schedule" && "${{ github.event.schedule }}" == "0 7 * * *" ]]; then
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
             scale=full
           elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             scale="${{ inputs.scale }}"
