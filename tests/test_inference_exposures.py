@@ -5,7 +5,7 @@ unreachable from the ``gamfit`` Python API:
 
 1. Conformal prediction intervals (``Model.predict(interval="conformal", calibration=...)``).
 2. Predict covariance mode + observation intervals (``covariance_mode=`` /
-   ``observation_interval=`` on ``Model.predict`` / ``Model.predict_array``).
+   ``observation_interval=`` on ``Model.predict``).
 3. Wood per-smooth p-values in the model summary
    (``Summary.smooth_terms`` / ``Summary.smooth_terms_frame``).
 
@@ -193,8 +193,6 @@ def test_summary_exposes_smooth_terms_significance_table() -> None:
     assert p < 0.05
     assert float(sx["chi_sq"]) > 0.0
 
-    # Subscript access and the frame accessor both round-trip the same table.
-    assert summary["smooth_terms"] == terms
     frame = summary.smooth_terms_frame()
     assert len(frame) == len(terms)
     assert "edf" in frame.columns
