@@ -34,7 +34,8 @@ the truths behind them.
 covariates with the same basis and `k` in gam and mgcv, rough curves, real electricity demand, and
 samples of 9 to 96 rows. Each row of that table is one model with its own number of rows, the basis
 size mgcv really uses where that is not `k`, and the last known result, which the report shows
-beside the new one. A fit that gam refuses counts as a failure of gam.
+beside the new one. A fit that gam refuses counts as a failure of gam. Eleven rows learn the link
+function too (`flexible(probit)`); mgcv has no such model, so gam runs alone.
 
 ## How it is measured
 

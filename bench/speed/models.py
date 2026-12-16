@@ -51,7 +51,7 @@ EVERYDAY = {
 
 
 def hard(row: dict[str, str]) -> tuple[str, Model]:
-    """A row of hard.tsv: one smooth over all covariates, with the same basis and k in gam and mgcv."""
+    """A row of hard.tsv: one smooth over all covariates, with the same basis, kernel and k in gam and mgcv."""
     truth, basis, k, d, rows = row["truth"], row["basis"], row["k"], int(row["covariates"]), int(row["rows"])
     if basis == "additive":
         return truth, Model("gaussian", truth, *additive(d), rows, last=row)
@@ -61,11 +61,14 @@ def hard(row: dict[str, str]) -> tuple[str, Model]:
     gam, mgcv, options = {
         "thin plate": (f"thinplate({x}, centers={k})", f's({x}, bs = "tp", k = {k})', None),
         "duchon": (duchon(x, k, d / 2 - 0.5), f's({x}, bs = "ds", m = c(1, 0), k = {k})', None),
-        "matern": (f"matern({x}, centers={k})", f's({x}, bs = "gp"{", m = c(-4, 1)" * (d > 1)}, k = {k})', None),
+        "matern": (f"matern({x}, centers={k})", f's({x}, bs = "gp", m = c(-4, 1), k = {k})', None),
         "marginal slope": (slope := duchon(x[4:], k, (d - 1) / 2 - 0.5), "", {
             "family": "bernoulli-marginal-slope", "z_column": "x1", "slope_formula": slope, "scale_dimensions": True,
         }),
     }[basis]  # fmt: skip
+    if row["link"]:
+        gam += f" + link(type={row['link']})"
+        basis += f" {row['link']}"
     mgcv = None if row["mgcv_k"] == "none" else f"y ~ {mgcv}"
     family = "gaussian" if d == 1 else "binomial"
     name = f"{truth}, {d}-D {basis} k={k}, {rows:,} rows"
