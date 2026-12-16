@@ -4,7 +4,7 @@
 //! free functions that render a fitted-model summary `PyDict` payload into HTML
 //! and human-readable previews -- recursive value rendering for mappings / lists
 //! / tuples, the coefficients-table HTML builder and its column-collector and
-//! the HTML escaper (floats go through gam-report's one formatter) --
+//! the HTML escaper (floats go through gam::report's one formatter) --
 //! together with the two preview/row-limit constants they share. They depend on
 //! nothing in the rest of the module; the `#[pyfunction]`s that consume them
 //! (`summary_repr`, `summary_html`) stay in the parent module via a focused

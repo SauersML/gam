@@ -2,7 +2,7 @@
 
 :class:`FitOptions` declares the options once. :func:`fit_request` turns them
 into the JSON-ready document the Rust side parses (``FitRequestConfigDocument``
-in ``crates/gam-config``), which owns every default and every refusal that
+in ``crates/gam-models/src/fit_request.rs``), which owns every default and every refusal that
 depends on more than one option.
 """
 

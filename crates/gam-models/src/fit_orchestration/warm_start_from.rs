@@ -3,7 +3,7 @@
 //! A fit records its published search's certified outer point beside its result
 //! (`FitArtifacts::outer_warm_start`): the outer coordinates, the inner mode
 //! there, the criterion value certified there, and the fingerprint of the inputs.
-//! A new fit resolves a saved model into a [`gam_model_api::WarmStart`] here, and
+//! A new fit resolves a saved model into a [`gam_problem::custom_family::WarmStart`] here, and
 //! every outer search takes it through `OuterProblem::with_warm_start`: on the
 //! parent's own inputs the search that certified the point accepts it where it
 //! stands and every other search runs cold, and on other inputs the point can
@@ -56,7 +56,7 @@ pub fn resolve_warm_start(
     formula: &str,
     dataset: &EncodedDataset,
     config: &FitConfig,
-) -> Result<gam_model_api::WarmStart, WorkflowError> {
+) -> Result<gam_problem::custom_family::WarmStart, WorkflowError> {
     // A model stores the formula it fitted, an automatic `.` term expanded, and
     // the fit records its inputs under that formula; so the new fit's formula is
     // expanded the same way before either is compared.
@@ -82,7 +82,7 @@ pub fn resolve_warm_start(
     let same_inputs = record.value.is_some()
         && record.input_fingerprint.is_some()
         && record.input_fingerprint == fit_input_fingerprint(&formula, dataset, config);
-    Ok(gam_model_api::WarmStart {
+    Ok(gam_problem::custom_family::WarmStart {
         theta: ndarray::Array1::from_vec(record.theta.clone()),
         beta: ndarray::Array1::from_vec(record.beta.clone()),
         value: record.value.unwrap_or(f64::NAN),

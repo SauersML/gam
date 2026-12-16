@@ -11,7 +11,7 @@ use faer::Side;
 use gam_data::{ColumnKindTag, EncodedDataset, SchemaColumn};
 use gam_geometry::response_geometry::ResponseGeometry;
 use gam_linalg::faer_ndarray::FaerEigh;
-use gam_model_api::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
+use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_models::fit_orchestration::{FitConfig, WorkflowError, drop_zero_weight_rows};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
@@ -235,7 +235,7 @@ pub fn fit_response_geometry(
             if unsupported.len() == 1 { "is" } else { "are" }
         )));
     }
-    let fit_config = gam_config::parse_fit_config_json(Some(config))?;
+    let fit_config = gam_models::fit_request::parse_fit_config_json(Some(config))?;
     let weights_of = |dataset: &EncodedDataset| -> Result<Option<Array1<f64>>, String> {
         let name = fit_config.weight_column.as_deref().map(str::trim);
         name.map(|name| column(dataset, name)).transpose()

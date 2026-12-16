@@ -539,10 +539,10 @@ pub fn basis_adequacy_canonical_family(
         return None;
     }
     match (&likelihood.response, &likelihood.link) {
-        (ResponseFamily::Binomial, InverseLink::Standard(gam_spec::StandardLink::Logit)) => {
+        (ResponseFamily::Binomial, InverseLink::Standard(gam_problem::StandardLink::Logit)) => {
             Some(CanonicalExponentialFamily::BinomialLogit)
         }
-        (ResponseFamily::Poisson, InverseLink::Standard(gam_spec::StandardLink::Log)) => {
+        (ResponseFamily::Poisson, InverseLink::Standard(gam_problem::StandardLink::Log)) => {
             Some(CanonicalExponentialFamily::PoissonLog)
         }
         _ => None,

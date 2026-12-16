@@ -29,7 +29,7 @@ use crate::ffi_prelude::*;
 use gam::ErrorCategory;
 use gam::families::fit_orchestration::FitFailure;
 use gam::inference::model::FittedModelError;
-use gam_model_api::saved_model::SavedModelError;
+use gam_problem::saved_model::SavedModelError;
 use pyo3::exceptions::{
     PyAttributeError, PyBaseException, PyException, PyRuntimeError, PyValueError,
 };

@@ -1,7 +1,7 @@
 """Exceptions and warnings raised by gamfit.
 
 The engine classifies every failure into one ``ErrorCategory``
-(``crates/gam-spec/src/error_category.rs``). Its Python class follows from the category,
+(``crates/gam-problem/src/error_category.rs``). Its Python class follows from the category,
 and so does the exit code of the CLI::
 
     GamfitError(Exception)

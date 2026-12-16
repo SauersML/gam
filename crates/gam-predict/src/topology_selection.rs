@@ -126,7 +126,7 @@ pub fn select_topology(
     dataset: &EncodedDataset,
     request: TopologySelectionRequest<'_>,
 ) -> Result<TopologySelection, String> {
-    let config = gam_config::parse_fit_config_json(request.config_json)?;
+    let config = gam_models::fit_request::parse_fit_config_json(request.config_json)?;
     let formula = if request.formula.contains('~') {
         request.formula.to_string()
     } else {
