@@ -4365,6 +4365,11 @@ impl HyperDesignDerivative {
         }
     }
 
+    /// Whether [`Self::dense_rows_times`] can form rows.
+    pub(crate) fn has_rows(&self) -> bool {
+        !matches!(self.storage, DerivativeMatrixStorage::LatentCoord(_))
+    }
+
     /// `X_τ[rows, ·] · factor`. Stored values multiply directly, and an implicit
     /// derivative forms its rows one chunk at a time from the term's radial
     /// jets. `None` only for a latent-coordinate derivative, whose rows exist

@@ -224,21 +224,6 @@ pub trait HessianFactorization: Send + Sync {
         self.trace_logdet_gradient(&op.to_dense())
     }
 
-    /// Efficient computation of tr(G_ε(H) Hₖ) for the logdet gradient.
-    ///
-    /// Default implementation: forms the correction and calls `trace_logdet_gradient`.
-    fn trace_logdet_h_k(
-        &self,
-        a_k: &Array2<f64>,
-        third_deriv_correction: Option<&Array2<f64>>,
-    ) -> f64 {
-        let base = self.trace_logdet_gradient(a_k);
-        match third_deriv_correction {
-            Some(c) => base + self.trace_logdet_gradient(c),
-            None => base,
-        }
-    }
-
     /// tr(G_ε(H) · A_block) where A_block is a p_block × p_block matrix
     /// embedded at rows/columns [start..end].
     ///
@@ -368,14 +353,6 @@ pub trait HessianFactorization: Send + Sync {
     /// remainder dropped. `None` when the backend forms none.
     fn logdet_forward_error(&self) -> Option<f64> {
         None
-    }
-
-    /// Whether this operator is backed by a dense factorization.
-    ///
-    /// Dense operators (eigendecomposition) have O(p²) trace cost per matrix;
-    /// sparse operators (Cholesky) have O(nnz) solve cost.
-    fn is_dense(&self) -> bool {
-        false
     }
 
     /// Whether stochastic Hutchinson estimates based on `H⁻¹` are valid for
