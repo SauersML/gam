@@ -221,7 +221,7 @@ pub(crate) fn materialize_survival<'a>(
         };
         return Err(WorkflowError::InvalidConfig {
             reason: format!(
-                "{mode_label} requires at least one target event with positive weight; every event-coded row is absent or zero-weighted, so the weighted likelihood has no event score and cannot identify the hazard"
+                "{mode_label} requires at least one target event with positive weight, and the event column has none. Code an event as 1 (or its cause number) and censoring as 0"
             ),
         });
     }
@@ -462,7 +462,7 @@ pub(crate) fn materialize_survival<'a>(
             Some(z_column) => Some(column_map_with_alias(col_map, "z", z_column)),
             None => {
                 return Err(WorkflowError::InvalidConfig {
-                    reason: "marginal-slope survival materialization requires z_column"
+                    reason: "a survival marginal-slope model needs z_column, the name of the score column"
                         .to_string(),
                 });
             }
@@ -663,7 +663,7 @@ pub(crate) fn materialize_survival<'a>(
             Some(name) => Some(name),
             None => {
                 return Err(WorkflowError::InvalidConfig {
-                    reason: "marginal-slope survival materialization requires z_column"
+                    reason: "a survival marginal-slope model needs z_column, the name of the score column"
                         .to_string(),
                 });
             }

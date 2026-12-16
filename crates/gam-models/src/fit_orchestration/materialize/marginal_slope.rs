@@ -175,10 +175,10 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
     let slope_formula = config
         .slope_formula
         .as_deref()
-        .ok_or_else(|| "Bernoulli marginal-slope requires slope_formula".to_string())?;
+        .ok_or_else(|| "a marginal-slope model needs slope_formula, the terms of the score's slope; use '1' for one constant slope".to_string())?;
     // Native CTN composition supplies its generated score before materialization.
     let z_column = config.z_column.as_deref().ok_or_else(|| WorkflowError::InvalidConfig {
-            reason: "Bernoulli marginal-slope materialization requires z_column"
+            reason: "a marginal-slope model needs z_column, the name of the score column"
                 .to_string(),
         })?;
 
