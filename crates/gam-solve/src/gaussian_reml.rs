@@ -1590,14 +1590,13 @@ pub fn gaussian_reml_multi_shared_dispersion_closed_form(
     }
     let per_output_nu = prepared.n_effective as f64 - prepared.cache.nullity as f64;
     let shared_nu = (d as f64) * per_output_nu;
-    let (rho_lower, rho_upper) = prepared.cache.resolvability_rho_domain();
-    validate_reml_profile_residuals(
+    let rho_domain = profile_rho_domain(
         &prepared.cache,
         pooled_ywy.view(),
         pooled_unpenalized_residual.view(),
         pooled_projected_rhs_squared.view(),
         prepared.n_effective,
-        rho_lower,
+        shared_nu,
     )?;
     let eval = |rho: f64| {
         let mut value = evaluate_reml_profile(
@@ -1613,7 +1612,7 @@ pub fn gaussian_reml_multi_shared_dispersion_closed_form(
         value
     };
     let rho = if prepared.cache.penalty_rank == 0 {
-        init_rho.unwrap_or(0.0).clamp(rho_lower, rho_upper)
+        init_rho.unwrap_or(0.0).clamp(rho_domain.0, rho_domain.1)
     } else {
         let enclose = |a: f64, b: f64| {
             reml_deriv_enclosure_profile(
@@ -1630,7 +1629,7 @@ pub fn gaussian_reml_multi_shared_dispersion_closed_form(
             eval,
             enclose,
             init_rho,
-            prepared.cache.resolvability_rho_domain(),
+            rho_domain,
             None,
         )?
         .rho
@@ -1658,7 +1657,7 @@ pub fn gaussian_reml_multi_shared_dispersion_closed_form(
     let (reml_grad_lambda, reml_hess_lambda) =
         rho_derivatives_to_lambda(lambda, objective.grad, objective.hess);
     Ok(GaussianRemlMultiResult {
-        rho_domain: prepared.cache.resolvability_rho_domain(),
+        rho_domain,
         lambda,
         rho,
         coefficients,
@@ -2444,7 +2443,7 @@ fn gaussian_reml_multi_closed_form_from_parts(
         .map(validate_initial_lambda)
         .transpose()?
         .map(f64::ln);
-    let rho = optimize_rho(&prepared, init_rho)?;
+    let (rho, rho_domain) = optimize_rho(&prepared, init_rho)?;
     let eval = prepared.evaluate(rho);
     let lambda = gam_problem::checked_exp_log_strength(rho)
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
@@ -2454,7 +2453,7 @@ fn gaussian_reml_multi_closed_form_from_parts(
     let (reml_grad_lambda, reml_hess_lambda) =
         rho_derivatives_to_lambda(lambda, eval.grad, eval.hess);
     Ok(GaussianRemlMultiResult {
-        rho_domain: prepared.cache.resolvability_rho_domain(),
+        rho_domain,
         lambda,
         rho,
         coefficients,
@@ -5531,22 +5530,57 @@ fn enumerate_and_select_rho(
     )
 }
 
-/// Select ρ̂ = ln λ̂ by grid-free stationary-point enumeration (allocating path).
+/// Where a profile of dispersions with `nu` degrees of freedom each is searched: the
+/// [resolvability domain](GaussianRemlEigenCache::resolvability_rho_domain), and further down for a
+/// response whose penalized coefficients are far from zero beside its noise
+/// ([`lower_past_energy`](crate::estimate::rho_domain::lower_past_energy)). Its variance would hold
+/// the energy of the penalty otherwise. Residuals that are not resolved at the domain's lower edge
+/// refuse the fit, and further down they leave the edge where it is.
+fn profile_rho_domain(
+    cache: &GaussianRemlEigenCache,
+    ywy: ArrayView1<'_, f64>,
+    unpenalized_residual: ArrayView1<'_, f64>,
+    projected_rhs_squared: ArrayView2<'_, f64>,
+    observations: usize,
+    nu: f64,
+) -> Result<(f64, f64), EstimationError> {
+    let (lower, upper) = cache.resolvability_rho_domain();
+    let resolved = |rho: f64| {
+        validate_reml_profile_residuals(
+            cache,
+            ywy,
+            unpenalized_residual,
+            projected_rhs_squared,
+            observations,
+            rho,
+        )
+    };
+    resolved(lower)?;
+    let spectrum = PenaltyRangeSpectrum::of(cache);
+    let mut edge = lower;
+    for (squares, &left) in projected_rhs_squared.columns().into_iter().zip(&unpenalized_residual) {
+        let energy = spectrum.iter().zip(squares).map(|(delta, square)| delta * square).sum::<f64>();
+        edge = edge.min(crate::estimate::rho_domain::lower_past_energy(lower, left / nu, energy));
+    }
+    Ok((if resolved(edge).is_ok() { edge } else { lower }, upper))
+}
+
+/// Select ρ̂ = ln λ̂ by grid-free stationary-point enumeration (allocating path), and the domain it
+/// is selected on.
 fn optimize_rho(
     prepared: &GaussianRemlPrepared,
     init_rho: Option<f64>,
-) -> Result<f64, EstimationError> {
-    let (rho_lower, rho_upper) = prepared.cache.resolvability_rho_domain();
-    validate_reml_profile_residuals(
+) -> Result<(f64, (f64, f64)), EstimationError> {
+    let domain = profile_rho_domain(
         &prepared.cache,
         prepared.ywy.view(),
         prepared.unpenalized_residual.view(),
         prepared.projected_rhs_squared.view(),
         prepared.n_effective,
-        rho_lower,
+        prepared.nu(),
     )?;
     if prepared.cache.penalty_rank == 0 {
-        return Ok(init_rho.unwrap_or(0.0).clamp(rho_lower, rho_upper));
+        return Ok((init_rho.unwrap_or(0.0).clamp(domain.0, domain.1), domain));
     }
     let eval = |rho: f64| prepared.evaluate(rho);
     let enclose = |a: f64, b: f64| {
@@ -5560,14 +5594,7 @@ fn optimize_rho(
             b,
         )
     };
-    Ok(enumerate_and_select_rho(
-        eval,
-        enclose,
-        init_rho,
-        prepared.cache.resolvability_rho_domain(),
-        None,
-    )?
-    .rho)
+    Ok((enumerate_and_select_rho(eval, enclose, init_rho, domain, None)?.rho, domain))
 }
 
 fn evaluate_reml_parts(
@@ -6415,6 +6442,39 @@ mod tests {
         assert!(result.edf <= x.ncols() as f64 + 1.0e-10);
     }
 
+    /// The variance beside one ridged column is the noise's, however far from zero the coefficient.
+    /// A search held above the ridge's optimum reports the ridge's energy as variance too.
+    #[test]
+    fn a_steep_ridged_column_leaves_the_variance_alone() {
+        let n = 200;
+        let x = Array2::from_shape_fn((n, 1), |(row, _)| (row as f64 + 0.5) / n as f64 - 0.5);
+        let mut wrong = Vec::new();
+        for slope in [0.0, 1e3, 1e5, 1e6] {
+            let y = Array2::from_shape_fn((n, 2), |(row, column)| {
+                let noise = 0.14 * ((row * row + column) as f64 * 3.88).sin();
+                slope * x[[row, 0]] + noise
+            });
+            let ridge = Array2::<f64>::eye(1);
+            let apart =
+                gaussian_reml_multi_closed_form(x.view(), y.view(), ridge.view(), None, None);
+            let shared = gaussian_reml_multi_shared_dispersion_closed_form(
+                x.view(),
+                y.view(),
+                ridge.view(),
+                None,
+                None,
+            );
+            for (name, fit) in [("one variance each", apart), ("one variance", shared)] {
+                let fit = fit.expect("a fit");
+                println!("{name}, slope {slope:e}: variance {}", fit.sigma2);
+                if fit.sigma2.iter().any(|&variance: &f64| (variance - 0.0098).abs() > 0.002) {
+                    wrong.push((name, slope, fit.sigma2));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "the noise has a variance of 0.0098: {wrong:?}");
+    }
+
     /// A ridge on a column far from zero has its optimum below the edge that its degrees of freedom
     /// give. A search held above it counts the ridge's energy as residual variance, and flattens
     /// the smooth beside it.
@@ -6426,7 +6486,7 @@ mod tests {
         let smooth = Array2::from_shape_fn((n, waves), |(row, wave)| {
             (std::f64::consts::PI * (wave + 1) as f64 * at(row)).cos()
         });
-        let truth = &smooth.column(2) + &(&smooth.column(4) * 0.5);
+        let truth = Array1::from_shape_fn(n, |row| smooth[[row, 2]] + 0.5 * smooth[[row, 4]]);
         let roughness = Array2::from_diag(&Array1::from_shape_fn(waves, |wave| {
             ((wave + 1) as f64).powi(4)
         }));
@@ -6458,8 +6518,9 @@ mod tests {
             for (name, coefficients) in
                 [("blocks", &blocks.coefficients), ("multi-penalty", &shared.coefficients)]
             {
-                let fitted = designs[1].dot(&coefficients.slice(s![1.., 0]));
-                let error = (&fitted - &truth).mapv(|v| v * v).mean().expect("rows").sqrt();
+                let fitted: Array1<f64> = designs[1].dot(&coefficients.slice(s![1.., 0]));
+                let missed: f64 = fitted.iter().zip(&truth).map(|(a, b)| (a - b) * (a - b)).sum();
+                let error = (missed / n as f64).sqrt();
                 println!("{name}, slope {slope:e}: error of the smooth {error:.4}");
                 errors.push((name, slope, error));
             }
