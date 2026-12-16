@@ -12,6 +12,10 @@
 # RMSE to the known truth on points neither program saw. A scenario is resolved only when
 # the mean log error ratio is more than two paired standard errors from zero.
 #
+# mgcv is fitted twice: `mgcv` is what a user gets by typing the same formula, `mgcv_tuned`
+# is what someone who knows the package would write, with select = TRUE and a k that is
+# not the limit. gam has to hold its own against both.
+#
 # `random_*` scenarios draw a new truth for every seed and use the formula a user would
 # type, with each program's own defaults. `suite_*` scenarios repeat the generating
 # process of a single-draw case in tests/quality. A failed fit is counted, never dropped
@@ -163,6 +167,19 @@ fit_gam <- function(name, seed, arm, bin, formula, family, dir, eta, mu) {
   row(name, seed, arm, rmse(p$linear_predictor_plugin, eta), rmse(p$posterior_mean, mu), sec)
 }
 
+tuned <- function(f) {
+  f <- gsub("s\\((x[0-9]?(, by = g)?)\\)", "s(\\1, k = 40)", f)
+  sub("te(x, z)", "te(x, z, k = 8)", sub("s(x, z)", "s(x, z, k = 60)", f, fixed = TRUE), fixed = TRUE)
+}
+
+fit_mgcv <- function(name, seed, arm, formula, select, family, train, test, eta, mu) tryCatch({
+  t0 <- proc.time()[["elapsed"]]
+  m <- suppressWarnings(gam(as.formula(formula), family = eval(family$mgcv), data = train, method = "REML", select = select))
+  sec <- proc.time()[["elapsed"]] - t0
+  row(name, seed, arm, rmse(as.numeric(predict(m, test)), eta),
+      rmse(as.numeric(predict(m, test, type = "response")), mu), sec)
+}, error = function(e) row(name, seed, arm, error = conditionMessage(e)))
+
 one_draw <- function(job) {
   s <- scenarios[[job$name]]; family <- families[[s$family]]
   set.seed(1000003L * (match(job$name, names(scenarios)) %% 97L) + job$seed)
@@ -178,14 +195,9 @@ one_draw <- function(job) {
   else if (!is.null(change)) fit_gam(
     job$name, job$seed, "changed", gam_bin,
     gsub("\\b(s|te)\\(([^()]*)\\)", paste0("\\1(\\2, ", change, ")"), s$gam), family$gam, dir, eta, mu)
-  t0 <- proc.time()[["elapsed"]]
-  theirs <- tryCatch({
-    m <- suppressWarnings(gam(as.formula(s$mgcv), family = eval(family$mgcv), data = train, method = "REML"))
-    sec <- proc.time()[["elapsed"]] - t0
-    row(job$name, job$seed, "mgcv", rmse(as.numeric(predict(m, test)), eta),
-        rmse(as.numeric(predict(m, test, type = "response")), mu), sec)
-  }, error = function(e) row(job$name, job$seed, "mgcv", error = conditionMessage(e)))
-  rbind(ours, changed, theirs)
+  rbind(ours, changed,
+        fit_mgcv(job$name, job$seed, "mgcv", s$mgcv, FALSE, family, train, test, eta, mu),
+        fit_mgcv(job$name, job$seed, "mgcv_tuned", tuned(s$mgcv), TRUE, family, train, test, eta, mu))
 }
 
 # ---- run and summarise -------------------------------------------------------------
@@ -198,7 +210,7 @@ write.table(results, out, sep = "\t", quote = FALSE, row.names = FALSE)
 
 compare <- function(ours, theirs) {
   cat(sprintf("\n%s against %s: log error ratio, negative favours %s\n", ours, theirs, ours))
-  cat(sprintf("%-32s %5s %5s | %8s %7s %6s %-9s | %8s %7s | %7s %7s\n", "scenario", "pairs", "fail",
+  cat(sprintf("%-32s %5s %5s | %8s %7s %6s %-10s | %8s %7s | %7s %7s\n", "scenario", "pairs", "fail",
               "eta%", "sem%", "wins", "verdict", "mean%", "sem%", "sec", "vs_sec"))
   sem <- function(v) sd(v) / sqrt(length(v))
   for (name in wanted) {
@@ -208,13 +220,13 @@ compare <- function(ours, theirs) {
     e <- log(ok$rmse_eta.a / ok$rmse_eta.b); m <- log(ok$rmse_mu.a / ok$rmse_mu.b)
     z <- mean(e) / sem(e)
     verdict <- if (is.na(z) || abs(z) < 2) "tie" else if (z < 0) ours else theirs
-    cat(sprintf("%-32s %5d %5d | %+8.2f %7.2f %6.2f %-9s | %+8.2f %7.2f | %7.2f %7.2f\n", name, nrow(ok),
+    cat(sprintf("%-32s %5d %5d | %+8.2f %7.2f %6.2f %-10s | %+8.2f %7.2f | %7.2f %7.2f\n", name, nrow(ok),
                 sum(is.na(w$rmse_eta.a)), 100 * mean(e), 100 * sem(e), mean(e < 0), verdict,
                 100 * mean(m), 100 * sem(m), median(w$sec.a, na.rm = TRUE), median(w$sec.b, na.rm = TRUE)))
   }
 }
-compare("gam", "mgcv")
-if (!is.null(change)) { compare("changed", "gam"); compare("changed", "mgcv") }
+compare("gam", "mgcv"); compare("gam", "mgcv_tuned")
+if (!is.null(change)) { compare("changed", "gam"); compare("changed", "mgcv_tuned") }
 bad <- results[nzchar(results$error), ]
 if (nrow(bad)) {
   cat("\nfailures\n")
