@@ -206,16 +206,19 @@ fn assert_bands_cover(tau: f64) {
             &options,
         )
         .expect("expectile band");
-        let missed = |rows: &[usize]| {
-            missed_fractions(&pred.mean_lower, &pred.mean_upper, &truth, rows)
-        };
+        let missed =
+            |rows: &[usize]| missed_fractions(&pred.mean_lower, &pred.mean_upper, &truth, rows);
         overall.push(missed(&all_rows));
         noisy.push(missed(&noisy_rows));
     }
     for (region, values) in [("whole grid", &overall), ("x > 0.5", &noisy)] {
         let count = |f: fn(&[f64; 2]) -> f64| values.iter().map(f).collect::<Vec<_>>();
         for (side, missed, nominal) in [
-            ("outside", count(|[above, below]| above + below), 1.0 - NOMINAL),
+            (
+                "outside",
+                count(|[above, below]| above + below),
+                1.0 - NOMINAL,
+            ),
             ("above", count(|[above, _]| *above), 0.5 * (1.0 - NOMINAL)),
             ("below", count(|[_, below]| *below), 0.5 * (1.0 - NOMINAL)),
         ] {

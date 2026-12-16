@@ -149,5 +149,8 @@ fn multinomial_probability_errors_are_as_large_as_stated() {
     );
     assert!((ratio - 1.0).abs() < 0.15, "stated / made error {ratio:.3}");
     // The mean of 150 standardised errors has the standard error 1 / sqrt(150).
-    assert!(lean < 4.0 / n.sqrt(), "mean error {lean:.3} standard errors");
+    assert!(
+        lean < 4.0 / n.sqrt(),
+        "mean error {lean:.3} standard errors"
+    );
 }
