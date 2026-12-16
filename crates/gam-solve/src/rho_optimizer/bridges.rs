@@ -2440,13 +2440,14 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
                 let err = into_line_search_value_probe_error("outer eval failed", err);
                 log_refusal(&err);
                 if err.is_recoverable() && self.cost_stall.is_some() {
-                    self.accepted_trials.stage_refusal(x.clone());
+                    self.accepted_trials.stage_refusal(x.clone(), err.message());
                 }
                 return Err(err);
             }
         };
         if !eval.cost.is_finite() && self.cost_stall.is_some() {
-            self.accepted_trials.stage_refusal(x.clone());
+            let reason = "the criterion is not finite there";
+            self.accepted_trials.stage_refusal(x.clone(), reason);
         }
         let eval = finite_outer_eval_or_error("outer eval failed", self.layout, eval)
             .inspect_err(|err| log_refusal(err))?;
@@ -2721,6 +2722,7 @@ impl OptimizerObserver for OuterAcceptObserver {
             info.predicted_decrease,
             info.actual_decrease,
         );
+        self.accepted_steps.push_rejected();
         if let Some(census) = self.census.as_ref() {
             census.observe(info, false);
         }
@@ -2773,6 +2775,9 @@ pub(crate) struct AcceptedStepLedger {
     /// The model decrease of each trial the objective refused, as `opt` reported
     /// it through [`opt::OptimizerObserver::on_trial_refused`] (#3018).
     refused: Mutex<Vec<f64>>,
+    /// What became of the trials since the last accepted step. Unlike the two queues above
+    /// it is not drained, so the runner can read it once the solver has returned.
+    since_accepted: Mutex<TrialsSinceAccepted>,
 }
 
 impl AcceptedStepLedger {
@@ -2780,6 +2785,28 @@ impl AcceptedStepLedger {
         if let Ok(mut steps) = self.steps.lock() {
             steps.push(step);
         }
+        self.record(|trials| *trials = TrialsSinceAccepted::default());
+    }
+
+    pub(crate) fn push_rejected(&self) {
+        self.record(|trials| trials.rejected += 1);
+    }
+
+    /// Keep what the objective said about the trial it just refused.
+    pub(crate) fn note_refusal(&self, reason: &str) {
+        self.record(|trials| trials.last_refusal = Some(reason.to_string()));
+    }
+
+    fn record(&self, change: impl FnOnce(&mut TrialsSinceAccepted)) {
+        if let Ok(mut trials) = self.since_accepted.lock() {
+            change(&mut trials);
+        }
+    }
+
+    /// `None` when the last trial was accepted, or none was made.
+    pub(crate) fn trials_since_accepted(&self) -> Option<TrialsSinceAccepted> {
+        let trials = self.since_accepted.lock().ok()?.clone();
+        (trials.refused + trials.rejected > 0).then_some(trials)
     }
 
     /// Take everything queued so far, oldest first.
@@ -2794,6 +2821,7 @@ impl AcceptedStepLedger {
         if let Ok(mut refused) = self.refused.lock() {
             refused.push(predicted_decrease);
         }
+        self.record(|trials| trials.refused += 1);
     }
 
     /// Take every refused trial's model decrease queued so far, oldest first.
@@ -2946,8 +2974,9 @@ impl<S> AcceptedTrialGate<S> {
     }
 
     /// Hold the point of a trial the objective just refused, until `opt` reports
-    /// the decrease its step's model predicted (#3018).
-    pub(crate) fn stage_refusal(&mut self, point: Array1<f64>) {
+    /// the decrease its step's model predicted (#3018), and keep the refusal's `reason`.
+    pub(crate) fn stage_refusal(&mut self, point: Array1<f64>, reason: &str) {
+        self.ledger.note_refusal(reason);
         self.pending = Some(PendingTrial::Refused(point));
     }
 
@@ -3242,7 +3271,7 @@ impl OperatorObjective for OuterOperatorBridge<'_> {
                 // the trust region reports it, before the next evaluation
                 // (#3018).
                 if err.is_recoverable() && self.cost_stall.is_some() {
-                    self.accepted_trials.stage_refusal(x.clone());
+                    self.accepted_trials.stage_refusal(x.clone(), err.message());
                 }
                 return Err(err);
             }

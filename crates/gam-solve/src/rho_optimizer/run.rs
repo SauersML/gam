@@ -1704,6 +1704,9 @@ pub struct OuterResult {
     /// none was refused. The plan ladder does not resume a later plan from a point
     /// that carries it (#3306).
     pub domain_wall_refusals: usize,
+    /// What a trust-region search tried after its last accepted step, if anything. Reported
+    /// when the point is refused; no decision reads it.
+    pub trials_since_accepted: Option<TrialsSinceAccepted>,
     /// Which lane produced this result. See [`OuterResultOrigin`].
     pub origin: OuterResultOrigin,
     /// The lowest certified optimum a plan attempt of this search declined because an
@@ -1711,6 +1714,34 @@ pub struct OuterResult {
     /// refuses this result and nothing continues it to a certified point, the refusal is
     /// [`EstimationError::DominatedCertifiedPlateau`], which reports it (#2953).
     pub dominated_plateau: Option<DominatedPlateauRecord>,
+}
+
+/// The trials of a trust-region search since its last accepted step. A search that stops
+/// without another one stops because of these, and "the radius reached its floor" does not
+/// say whether the criterion rose at them or had no value there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrialsSinceAccepted {
+    /// Trials the objective refused.
+    pub refused: usize,
+    /// Trials it evaluated and the ratio test rejected.
+    pub rejected: usize,
+    /// What the objective said about the last one it refused.
+    pub last_refusal: Option<String>,
+}
+
+impl std::fmt::Display for TrialsSinceAccepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "trials since the last accepted step: {} refused by the objective, {} evaluated and \
+             rejected",
+            self.refused, self.rejected,
+        )?;
+        match &self.last_refusal {
+            Some(refusal) => write!(f, "; the last refusal: {refusal}"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// What a first-order search publishes when it halts where its kept rank ends (#2939): a
@@ -1770,6 +1801,7 @@ impl OuterResult {
             cost_stall_probe_scale: None,
             rank_boundary_stall: None,
             domain_wall_refusals: 0,
+            trials_since_accepted: None,
             origin: OuterResultOrigin::Solver,
             dominated_plateau: None,
         }
@@ -2895,6 +2927,10 @@ pub(super) fn outer_nonconvergence_error(
              rank ends]",
             stall.kept_rank, stall.refused_trials, stall.band,
         ),
+        None => reason,
+    };
+    let reason = match &result.trials_since_accepted {
+        Some(trials) => format!("{reason}, {trials}"),
         None => reason,
     };
     let reason = match result.line_search_failure {

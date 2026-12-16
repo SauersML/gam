@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A fit whose smoothing search gets stuck says what stopped it.** When the criterion had no value
+  at the points the search tried next, for example because the inner solve found no mode there, the
+  error said only that the step size had reached its floor. It now also gives the number of trials
+  refused and rejected since the last accepted step, and the reason for the last refusal. This holds
+  for searches that use the exact Hessian; the gradient-only search reports as before.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
