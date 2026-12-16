@@ -2318,12 +2318,6 @@ pub(crate) fn ctn_outer_hvp_capability_keeps_analytic_outer_derivatives() {
     let specs = std::slice::from_ref(&spec);
     assert!(family.outer_hyper_hessian_hvp_available(specs));
 
-    // Family-supplied directional θθ operators route via
-    // `HessianDerivativeProvider::family_outer_hessian_operator` and
-    // short-circuit `outer_hessian_route_plan` at the call site, so the
-    // invariant here is the dispatcher verdict: `custom_family_outer_derivatives`
-    // must still return analytic curvature.
-
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         use_outer_hessian: true,
