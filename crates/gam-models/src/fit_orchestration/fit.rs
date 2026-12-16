@@ -1490,7 +1490,7 @@ fn publish_raw_gaussian_location_scale_predictors(
                 knots: knots.to_vec(),
                 degree,
                 beta: beta.clone(),
-                index_shift: None,
+                frozen_index_beta: None,
             };
             let share = runtime
                 .contribution(&eta_location)

@@ -26,6 +26,7 @@ use gam_problem::ResponseFamily;
 use gam_terms::basis::{BasisMetadata, PenaltySource};
 use gam_terms::smooth::{
     SmoothBasisSpec, TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
+    term_collection_has_nonzero_anchor,
 };
 use ndarray::{Array1, ArrayView1, s};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -544,6 +545,7 @@ fn add_smooths(
     if !spectra.is_empty() {
         report.measure_jet_spectra = spectra;
     }
+    let anchored = term_collection_has_nonzero_anchor(&spec);
     for (name, range) in design.column_layout().smooth_ranges {
         let term = spec.smooth_terms.iter().find(|term| term.name == name);
         let Some(column) = term.and_then(|term| single_axis(&term.basis)) else {
@@ -551,7 +553,16 @@ fn add_smooths(
         };
         let mut coefficients = Array1::<f64>::zeros(design.design.ncols());
         coefficients.slice_mut(s![range.clone()]).assign(&fit.beta.slice(s![range]));
-        let effect = design.design.dot(&coefficients);
+        let mut effect = design.design.dot(&coefficients);
+        if anchored {
+            // The fixed parts of the anchored smooths are one sum in the design. The design of this
+            // smooth without the others has its own.
+            let mut alone = spec.clone();
+            alone.smooth_terms.retain(|term| term.name == name);
+            effect += &build_term_collection_design(table.values.view(), &alone)
+                .map_err(|error| format!("failed to build the smooth {name}: {error}"))?
+                .affine_offset;
+        }
         let mut points: Vec<(f64, f64)> =
             table.values.column(column).iter().copied().zip(effect).collect();
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
