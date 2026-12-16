@@ -427,6 +427,7 @@ pub(crate) fn optimize_external_design_with_specs(
             edf_total: edf,
             smoothing_correction: covariance.correction,
             smoothing_correction_method: covariance.correction_method,
+            smoothing_correction_first_order: covariance.first_order_correction,
             smoothing_correction_absence: covariance.correction_absence,
             penalized_hessian: penalized_hessian.clone().into(),
             reparam_qs: Some(accepted.reparam_result.qs.clone()),

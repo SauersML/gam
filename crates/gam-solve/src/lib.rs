@@ -15,6 +15,8 @@ pub mod gpu_kernels;
 pub mod inference;
 pub mod inner_status;
 pub mod latent_cache;
+pub mod line_average;
+pub mod strength_average;
 pub mod loop_guard;
 pub mod mixture_link;
 pub mod model_types;

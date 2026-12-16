@@ -136,6 +136,7 @@ impl ResponseUnits {
                 .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
             let covariances = [
                 &mut inference.smoothing_correction,
+                &mut inference.smoothing_correction_first_order,
                 &mut inference.beta_covariance_frequentist,
             ];
             for covariance in covariances.into_iter().flatten() {

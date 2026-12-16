@@ -3660,17 +3660,20 @@ mod smoothing_corrected_tests {
     /// density had at the mode. A bound forty standard deviations away changes nothing.
     #[test]
     fn a_constrained_fit_is_corrected_before_it_is_truncated() {
+        let is = |matrix: &Array2<f64>, value: f64| {
+            assert!((matrix[[0, 0]] - value).abs() <= 1e-15, "{} is not {value}", matrix[[0, 0]]);
+        };
         let (reported, slack) = corrected(40.0);
-        assert_eq!(reported, array![[0.5]]);
-        assert!((slack.correction[[0, 0]] - 0.125).abs() <= 1e-15);
-        assert!((slack.covariance[[0, 0]] - 0.625).abs() <= 1e-15);
+        is(&reported, 0.5);
+        is(&slack.correction, 0.125);
+        is(&slack.covariance, 0.625);
 
         // At the wall the law is a half-normal, of variance `(1 − 2/π)·(Σ + C)`.
         let (reported, active) = corrected(0.0);
         let half_normal = 1.0 - 2.0 / std::f64::consts::PI;
-        assert!((reported[[0, 0]] - half_normal * 0.5).abs() <= 1e-15);
-        assert!((active.correction[[0, 0]] - 0.125).abs() <= 1e-15);
-        assert!((active.covariance[[0, 0]] - half_normal * 0.625).abs() <= 1e-15);
+        is(&reported, half_normal * 0.5);
+        is(&active.correction, 0.125);
+        is(&active.covariance, half_normal * 0.625);
 
         // One unit past the wall the slope is `2·(−1 − 0)`, so `C` moves the centre by `−1/4`.
         let (_, past) = corrected(-1.0);
@@ -3687,6 +3690,6 @@ mod smoothing_corrected_tests {
         let expected = law
             .truncated_covariance_psd(&ambient, &constraints)
             .expect("a truncated variance");
-        assert!((past.covariance[[0, 0]] - expected[[0, 0]]).abs() <= 1e-15);
+        is(&past.covariance, expected[[0, 0]]);
     }
 }

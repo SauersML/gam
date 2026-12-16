@@ -412,6 +412,81 @@ pub(crate) fn first_order_correction(
     }))
 }
 
+/// The smoothing correction of a covariance that is averaged over every smoothing parameter, on the
+/// variance scale ([`crate::strength_average`]). `scale` is the coefficients' covariance scale.
+pub(crate) fn averaged_smoothing_correction(
+    reml_state: &RemlState<'_>,
+    fit: &pirls::PirlsResult,
+    strengths: &Array1<f64>,
+    scale: f64,
+    hessian: &Array2<f64>,
+    inverse: &Array2<f64>,
+    rho_covariance: &Array2<f64>,
+) -> Result<Array2<f64>, EstimationError> {
+    use crate::strength_average::{NoiseVariance, QuadraticFit};
+    let failed = |reason: String| {
+        EstimationError::RemlOptimizationFailed(format!(
+            "the average over the smoothing parameters failed: {reason}"
+        ))
+    };
+    let penalties = crate::estimate::reml::applied_canonical_penalties_for(
+        &fit.reparam_result,
+        &reml_state.canonical_penalties,
+    )?;
+    let qs = &fit.reparam_result.qs;
+    let beta = qs.dot(fit.beta_transformed.as_ref());
+    let gradient = qs.dot(&fit.penalized_gradient_transformed);
+    // The data's part is assembled and not read off as `H − S`: a penalty at its limit is larger
+    // than the data by more than the digits of the difference.
+    let (gram, response) = match (reml_state.gaussian_fixed_cache_if_eligible(), &fit.firth) {
+        (Some(data), _) => (data.xtwx_orig.clone(), data.xtwy_orig.clone()),
+        (None, pirls::FirthDiagnostics::Inactive) => {
+            let design = reml_state.x();
+            let weights =
+                gam_linalg::matrix::FiniteSignedWeightsView::try_new(fit.finalweights.view())
+                    .map_err(failed)?;
+            let gram = gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(design, weights)
+                .map_err(failed)?;
+            let response =
+                gram.dot(&beta) + design.transpose_vector_multiply(&fit.likelihood_score());
+            (gram, response)
+        }
+        // The curvature of the Firth term is not in the row weights, so the difference stays, and
+        // with it the digits it loses at a limit.
+        (None, pirls::FirthDiagnostics::Active { .. }) => {
+            let mut gram = hessian.clone();
+            for (penalty, &strength) in penalties.iter().zip(strengths) {
+                let columns = penalty.col_range.clone();
+                gram.slice_mut(s![columns.clone(), columns]).scaled_add(-strength, &penalty.local);
+            }
+            (gram, hessian.dot(&beta) - &gradient)
+        }
+    };
+    let noise = if matches!(fit.likelihood.scale, LikelihoodScaleMetadata::ProfiledGaussian) {
+        let nullity = reml_state.p - fit.reparam_result.e_transformed.nrows();
+        let rows = crate::model_types::weighted_row_count(reml_state.weights);
+        NoiseVariance::Profiled {
+            estimate: scale,
+            // At the coefficients the constraints leave out, where the gradient is zero.
+            deviance: fit.deviance + fit.stable_penalty_term
+                - gradient.dot(&inverse.dot(&gradient)),
+            degrees: rows as f64 - nullity as f64,
+            floor: reml_state.gaussian_dp_floor_scale(),
+        }
+    } else {
+        NoiseVariance::Known(scale)
+    };
+    QuadraticFit {
+        gram: &gram,
+        response: &response,
+        penalties: &penalties,
+        strengths,
+        noise,
+    }
+    .smoothing_correction(inverse, rho_covariance)
+    .map_err(failed)
+}
+
 #[cfg(test)]
 mod smoothing_correction_gram_tests {
     use super::*;

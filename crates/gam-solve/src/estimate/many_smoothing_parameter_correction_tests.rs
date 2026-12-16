@@ -128,18 +128,10 @@ fn ten_smoothing_parameters_carry_the_rho_correction() {
     // The first-order term is J V_ρ Jᵀ over the identified ρ subspace: exactly
     // symmetric positive semidefinite and computed at every dimension.
     let first_order = fit
-        .smoothing_correction()
+        .smoothing_correction_first_order()
         .expect("first-order J V_ρ Jᵀ is retained at every rho dimension");
-    match fit.smoothing_correction_method() {
-        Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-            active_rank,
-            rho_dimension,
-        }) => {
-            assert_eq!(rho_dimension, TERMS);
-            assert!(active_rank >= 1 && active_rank <= TERMS);
-        }
-        other => panic!("first-order method must be the identified-subspace IFT, got {other:?}"),
-    }
+    let method = fit.smoothing_correction_method();
+    assert_eq!(method, Some(SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: TERMS }));
     let first_order_scale: f64 = first_order.iter().map(|v| v * v).sum::<f64>().sqrt();
     assert!(first_order_scale > 1e-3 * scale);
     for a in 0..p {

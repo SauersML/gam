@@ -783,6 +783,7 @@ pub fn survival_fit_from_parts(
             edf_total,
             smoothing_correction: smoothing_correction_matrix.clone(),
             smoothing_correction_method,
+            smoothing_correction_first_order: None,
             smoothing_correction_absence: smoothing_correction_absence.clone(),
             penalized_hessian: geom.penalized_hessian.clone(),
             reparam_qs: None,

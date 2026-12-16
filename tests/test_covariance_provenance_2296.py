@@ -78,7 +78,7 @@ def test_default_uncertainty_uses_and_reports_smoothing_corrected_covariance(tmp
     model.save(path)
     saved = json.loads(path.read_text())
     method = saved["model"]["fit_result"]["inference"]["smoothing_correction_method"]
-    assert set(method) == {"FirstOrderIdentifiedSubspace"}, method
+    assert set(method) == {"AveragedOverStrengths"}, method
 
 
 def test_default_uncertainty_publishes_conditional_when_no_correction_exists() -> None:

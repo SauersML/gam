@@ -10,7 +10,8 @@ use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
 };
 use crate::estimate::smoothing_correction::{
-    eigenpair_residual_bounds, first_order_correction, smoothing_correction_gram,
+    averaged_smoothing_correction, eigenpair_residual_bounds, first_order_correction,
+    smoothing_correction_gram,
 };
 use crate::model_types::{
     FactorizedSmoothingCorrection, OuterCriterionCertificate, OuterHessianAbsence,
@@ -403,7 +404,7 @@ fn constraint_normals(
 pub(super) struct CoefficientCovariance {
     /// `Vb = s·H⁻¹`, or that of the law the constraints leave of it.
     pub(super) conditional: Option<Array2<f64>>,
-    /// `Vp = Vb + J·V_ρ·Jᵀ`, truncated to the feasible set under constraints.
+    /// `Vp = Vb + C`, truncated to the feasible set under constraints.
     pub(super) corrected: Option<Array2<f64>>,
     pub(super) frequentist: Option<Array2<f64>>,
     pub(super) influence: Option<Array2<f64>>,
@@ -412,6 +413,7 @@ pub(super) struct CoefficientCovariance {
     pub(super) standard_errors: Option<Array1<f64>>,
     pub(super) correction: Option<Array2<f64>>,
     pub(super) correction_method: Option<SmoothingCorrectionMethod>,
+    pub(super) first_order_correction: Option<Array2<f64>>,
     pub(super) factorized_correction: Option<FactorizedSmoothingCorrection>,
     pub(super) correction_absence: Option<SmoothingCorrectionAbsence>,
     pub(super) rho_covariance: Option<Array2<f64>>,
@@ -430,6 +432,7 @@ impl CoefficientCovariance {
                 covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
+            covariance.average_over_strengths(fit, dispersion, untruncated.as_ref())?;
             let slope = posterior
                 .map(|law| law.slope_at_mode(fit.hessian, dispersion.covariance_scale))
                 .transpose()
@@ -596,13 +599,45 @@ impl CoefficientCovariance {
         Ok(Some(correction.factor))
     }
 
+    /// Exchanges each smoothing parameter's own part of the correction for the average over it
+    /// ([`crate::strength_average`]). `untruncated` is `s·H⁻¹` where constraints truncate `Vb`.
+    /// A fit without noise has no density to average with and keeps the first-order correction.
+    fn average_over_strengths(
+        &mut self,
+        fit: &AcceptedFit<'_, '_>,
+        dispersion: &FittedDispersion,
+        untruncated: Option<&Array2<f64>>,
+    ) -> Result<(), EstimationError> {
+        let (Some(ambient), Some(rho_covariance), false) = (
+            untruncated.or(self.conditional.as_ref()),
+            &self.rho_covariance,
+            dispersion.is_zero,
+        ) else {
+            return Ok(());
+        };
+        let averaged = averaged_smoothing_correction(
+            fit.state,
+            fit.pirls,
+            fit.lambdas,
+            dispersion.covariance_scale,
+            fit.hessian,
+            &(ambient / dispersion.covariance_scale),
+            rho_covariance,
+        )?;
+        self.first_order_correction = self.correction.replace(averaged);
+        self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
+            rho_dimension: fit.rho.len(),
+        });
+        Ok(())
+    }
+
     /// `Vp` where `Vb` is a matrix.
     ///
-    /// `J` and `V_ρ` already carry the response's units, so `J·V_ρ·Jᵀ` is on the
-    /// variance scale as `Vb` is and takes no `φ` (#582).
+    /// The correction already carries the response's units, so it is on the variance
+    /// scale as `Vb` is and takes no `φ` (#582).
     ///
     /// `constrained` is the conditional posterior with its `s·H⁻¹` and the slope at the
-    /// mode. Its corrected law is the Gaussian of covariance `s·H⁻¹ + J·V_ρ·Jᵀ` and
+    /// mode. Its corrected law is the Gaussian of covariance `s·H⁻¹ + C` and
     /// that slope, truncated once: adding the correction to the truncated `Vb` can
     /// leave a variance negative (#2705).
     fn form_corrected(

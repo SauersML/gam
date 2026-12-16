@@ -3614,6 +3614,7 @@ fn fit_bounded_term_collection_with_design(
                 smoothing_correction_method: smoothing_corrected
                     .as_ref()
                     .map(|(_, method)| *method),
+                smoothing_correction_first_order: None,
                 smoothing_correction_absence,
                 // Boundary adapter: `penalized_hessian` storage is now
                 // `UnscaledPrecision`.

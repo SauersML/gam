@@ -896,7 +896,7 @@ fn large_scale_reml_stress_coverage() {
         //     rounding band, so `Vb + C₁` nests the conditional interval pointwise.
         let correction_first_order = fitted
             .fit
-            .smoothing_correction()
+            .smoothing_correction_first_order()
             .expect("an estimated-λ fit retains the first-order smoothing correction")
             .clone();
         let correction_band = correction_first_order.nrows() as f64
