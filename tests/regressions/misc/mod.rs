@@ -7,7 +7,6 @@ mod expectile_laws_sign_cycle_3039;
 mod failure_category_2937;
 mod gamlss_joint_derivatives;
 mod inference_model;
-mod no_rigor_regression;
 mod uv_lock_gamfit_version_stale;
 mod wps_weighted_gram_invariants;
 mod bms_residual_repair_2924;

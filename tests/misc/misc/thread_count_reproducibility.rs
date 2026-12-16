@@ -108,8 +108,6 @@ fn a_fit_does_not_depend_on_the_number_of_threads() {
     let expected = run("1");
     assert_eq!(expected.len(), 6, "{expected:?}");
     for threads in ["1", "2", "2", "8", "8"] {
-        for (fit, expected) in run(threads).iter().zip(&expected) {
-            assert_eq!(fit, expected, "with {threads} threads");
-        }
+        assert_eq!(run(threads), expected, "with {threads} threads");
     }
 }

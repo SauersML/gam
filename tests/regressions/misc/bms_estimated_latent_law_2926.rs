@@ -295,6 +295,8 @@ fn a_moving_mean_of_the_score_stays_out_of_the_risk_2768() {
         fit
     });
     assert_eq!([fits[0].law, fits[1].law], ["estimated-location-scale-gaussian", declared]);
+    let gap = (fits[0].risk[1] - fits[2].risk[1]).abs();
+    assert!(gap < 0.06, "the moving mean changes the risk by {gap}");
     // This score is normal in every row, and its fit has compared the closed form.
     let kept = fits[2].keeps_closed_form();
     assert!(fits[2].skewness.is_some_and(|skewness| skewness <= 1.0), "closed form {kept}");
