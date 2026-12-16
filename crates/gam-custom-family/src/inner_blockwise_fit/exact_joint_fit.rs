@@ -1655,9 +1655,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let tr_row_measure_top =
             gam_solve::row_measure::RowSubsampleMask::from_options(options, total_joint_n);
         let hessian_started = std::time::Instant::now();
-        let hessian_scope_guard = gam_runtime::process_monitor::track_scope(format!(
-            "joint Newton hessian_qp cycle={cycle} n={total_joint_n} p={total_p}"
-        ));
         log::debug!(
             "[joint-newton-tr] phase=hessian_qp cycle={} r={:.3e}",
             cycle,
@@ -2394,9 +2391,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             // the decrement read is consistent with the dense path. Diagnostic
             // only for the convergence test — it does NOT change the QP step.
             let spectrum_started = std::time::Instant::now();
-            let spectrum_scope = gam_runtime::process_monitor::track_scope(format!(
-                "joint Newton ambient spectrum cycle={cycle} p={total_p}"
-            ));
             if let Ok(spectrum) = whitened_spectrum::WhitenedHessianSpectrum::decompose(
                 &exact_lhs,
                 &rhs_step,
@@ -2405,7 +2399,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             ) {
                 joint_spectrum = Some(spectrum);
             }
-            drop(spectrum_scope);
             let spectrum_elapsed = spectrum_started.elapsed();
             // gam#4567: unconditional. A one-second-per-occurrence bar on a per-cycle cost prints
             // nothing while that cost accumulates across cycles into the whole wall: at 133 cycles
@@ -2421,10 +2414,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             // ambient convexification can alter its identified directions.
             let exact_face_candidate = if let Some(active_rows) = warm_joint_active.as_deref() {
                 let reduced_face_started = std::time::Instant::now();
-                let reduced_face_scope = gam_runtime::process_monitor::track_scope(format!(
-                    "joint Newton reduced face cycle={cycle} p={total_p} warm_rows={}",
-                    active_rows.len(),
-                ));
                 let result = certified_reduced_face_candidate(
                     &exact_lhs,
                     &rhs_step,
@@ -2434,7 +2423,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     &joint_trust_metric_diag,
                     joint_trust_radius,
                 );
-                drop(reduced_face_scope);
                 let reduced_face_elapsed = reduced_face_started.elapsed();
                 log::debug!(
                     "[STAGE] joint-newton cycle={cycle} phase=reduced-face p={total_p} elapsed_s={:.6} warm_rows={}",
@@ -2447,22 +2435,15 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             };
             let reduced_face_kind = exact_face_candidate.as_ref().map(|(_, _, kind)| *kind);
             let metric_projection_started = std::time::Instant::now();
-            let metric_projection_scope = gam_runtime::process_monitor::track_scope(format!(
-                "joint Newton metric projection cycle={cycle} p={total_p}"
-            ));
             let solve_result = if let Some((candidate, active, _)) = exact_face_candidate {
                 Ok((candidate, active))
             } else {
                 let convexification_started = std::time::Instant::now();
-                let convexification_scope = gam_runtime::process_monitor::track_scope(format!(
-                    "joint Newton convexification cycle={cycle} p={total_p}"
-                ));
                 let constrained_geometry = symmetric_constrained_hessian_geometry(
                     &lhs,
                     constrained_levenberg_mu,
                     family.levenberg_on_ill_conditioning(),
                 )?;
-                drop(convexification_scope);
                 let convexification_elapsed = convexification_started.elapsed();
                 log::debug!(
                     "[STAGE] joint-newton cycle={cycle} phase=convexification p={total_p} elapsed_s={:.6}",
@@ -2508,7 +2489,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     )
                 }
             };
-            drop(metric_projection_scope);
             let metric_projection_elapsed = metric_projection_started.elapsed();
             log::debug!(
                 "[STAGE] joint-newton cycle={cycle} phase=metric-projection p={total_p} rows={} elapsed_s={:.6}",
@@ -3113,7 +3093,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // attribute time correctly between the Hessian/QP and the
         // backtracking step search.
         let hessian_and_qp_elapsed = hessian_started.elapsed();
-        drop(hessian_scope_guard);
         let line_search_started = std::time::Instant::now();
         log::debug!(
             "[joint-newton-tr] phase=line_search cycle={} r={:.3e} hessian_qp_elapsed={:.3}s",

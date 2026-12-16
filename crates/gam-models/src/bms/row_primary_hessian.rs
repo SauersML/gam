@@ -516,10 +516,6 @@ impl BernoulliMarginalSlopeFamily {
         });
         let context_row_count = selected_context_rows.as_ref().map_or(n, |rows| rows.len());
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS exact-cache build n={n} context_rows={context_row_count} p={} flex={flex_active}",
-            slices.total
-        ));
         if log_exact_work(n) {
             log::debug!(
                 "[BMS exact-cache] build start n={} context_rows={} p={} flex={}",
@@ -702,7 +698,6 @@ impl BernoulliMarginalSlopeFamily {
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(BernoulliMarginalSlopeExactEvalCache {
             slices,
             primary,
@@ -871,9 +866,6 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(None);
         }
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-cell-moments n={n} selected_rows={selected_row_count} degree={max_degree}"
-        ));
         if log_exact_work(n) {
             log::debug!(
                 "[BMS row-cell-moments] partition start n={} selected_rows={} degree={}",
@@ -963,7 +955,6 @@ impl BernoulliMarginalSlopeFamily {
                 moment_started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(Some(RowCellMomentsBundle {
             max_degree,
             selected_rows: selected_n,
@@ -1012,10 +1003,6 @@ impl BernoulliMarginalSlopeFamily {
         }
 
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-cell-moments upgrade n={n} degree={}->{required_degree}",
-            base.max_degree
-        ));
         let rows = base
             .rows
             .par_iter()
@@ -1053,7 +1040,6 @@ impl BernoulliMarginalSlopeFamily {
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(Some(RowCellMomentsBundle {
             max_degree: required_degree,
             selected_rows: base.selected_rows,
@@ -1799,10 +1785,6 @@ impl BernoulliMarginalSlopeFamily {
             );
         }
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-primary-hessian-device n={n} r={r} kernel={}",
-            gpu_decision.kernel.as_str()
-        ));
         #[cfg(target_os = "linux")]
         if resident {
             let device_state =
@@ -1815,7 +1797,6 @@ impl BernoulliMarginalSlopeFamily {
                     started.elapsed().as_secs_f64()
                 );
             }
-            drop(process_monitor_guard);
             return Ok(RowPrimaryEvalCache::Device(device_state));
         }
         let outputs = self.build_row_primary_hessian_device_outputs(block_states, cache)?;
@@ -1832,7 +1813,6 @@ impl BernoulliMarginalSlopeFamily {
             .map_err(|err| format!("bms_flex_row grad shape: {err}"))?;
         let packed_hess = Array2::<f64>::from_shape_vec((n, r * r), outputs.hess)
             .map_err(|err| format!("bms_flex_row hess shape: {err}"))?;
-        drop(process_monitor_guard);
         Ok(RowPrimaryEvalCache::Host(RowPrimaryEvalPin::new(
             packed_neglog,
             packed_grad,
@@ -1910,10 +1890,6 @@ impl BernoulliMarginalSlopeFamily {
                 && n > 0
             {
                 let started = std::time::Instant::now();
-                let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-                    "BMS row-primary-hessian-tiles n={n} r={r} bytes={} tile_rows={} global_budget={}",
-                    plan.bytes, BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS, plan.global_pin_budget_bytes
-                ));
                 if log_exact_work(n) {
                     log::debug!(
                         "[BMS row-primary-hessian-cache] decision=tile need_bytes={} avail_bytes={} stable_capacity={} workspace_pinned={} single_cache_budget={} global_pin_budget={} tile_rows={} n={} r={} expected_reuse_passes={} reason={} gpu_policy={} gpu_selected={} gpu_reason={}",
@@ -1959,7 +1935,6 @@ impl BernoulliMarginalSlopeFamily {
                         started.elapsed().as_secs_f64()
                     );
                 }
-                drop(process_monitor_guard);
                 return Ok(RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles::new(
                     n,
                     r,
@@ -1990,10 +1965,6 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(RowPrimaryEvalCache::Empty);
         }
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-primary-hessian-cache n={n} r={r} bytes={} single_budget={} global_budget={}",
-            plan.bytes, plan.single_cache_budget_bytes, plan.global_pin_budget_bytes
-        ));
         if log_exact_work(n) {
             log::debug!(
                 "[BMS row-primary-hessian-cache] decision=materialize need_bytes={} avail_bytes={} stable_capacity={} workspace_pinned={} single_cache_budget={} global_pin_budget={} n={} r={} expected_reuse_passes={} materialized_row_hessian_evals={} streamed_row_hessian_evals={} reason={} gpu_policy={} gpu_selected={} gpu_reason={}",
@@ -2033,7 +2004,6 @@ impl BernoulliMarginalSlopeFamily {
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(RowPrimaryEvalCache::Host(rows))
     }
 
@@ -7538,10 +7508,6 @@ impl BernoulliMarginalSlopeFamily {
         let primary = &cache.primary;
         let n = self.y.len();
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS dense-H build n={n} p={}",
-            slices.total
-        ));
         let hessian_source = if cache.row_primary_hessians.is_some() {
             "row-primary-cache"
         } else {
@@ -7725,7 +7691,6 @@ impl BernoulliMarginalSlopeFamily {
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(dense)
     }
 
@@ -7763,10 +7728,6 @@ impl BernoulliMarginalSlopeFamily {
         let primary = &cache.primary;
         let n = self.y.len();
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS fused exact-gradient+dense-H n={n} p={}",
-            slices.total
-        ));
         if log_exact_work(n) {
             log::debug!(
                 "[BMS fused exact-gradient+dense-H] eval start n={} p={} source=cache row_primary_hessian_cache={}",
@@ -8052,7 +8013,6 @@ impl BernoulliMarginalSlopeFamily {
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(ExactNewtonJointFusedDenseEvaluation {
             gradient: ExactNewtonJointGradientEvaluation {
                 log_likelihood,
@@ -8082,10 +8042,6 @@ impl BernoulliMarginalSlopeFamily {
         }
         let n = self.y.len();
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS exact-loglik eval n={n} p={}",
-            cache.slices.total
-        ));
         if log_exact_work(n) {
             log::debug!(
                 "[BMS exact-loglik] eval start n={} p={} source=cache",
@@ -8129,7 +8085,6 @@ impl BernoulliMarginalSlopeFamily {
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(log_likelihood)
     }
 }

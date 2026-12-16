@@ -213,11 +213,6 @@ fn run() -> CliResult<()> {
     let cli = Cli::parse();
     // Solver diagnostics reach stderr only when asked for with `-v`/`-vv`.
     gam::progress_log::init_logging_at(log_level_for_verbosity(cli.verbose));
-    // The process monitor's heartbeat is a debug line: run it only when debug
-    // output is on.
-    if log::max_level() >= log::LevelFilter::Debug {
-        gam_runtime::process_monitor::start();
-    }
     // #2738 — a SETTING and a CAPACITY are not enough; report the policy too.
     //
     // This line used to print `rayon_current_num_threads` beside

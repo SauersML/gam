@@ -2209,15 +2209,6 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
         options: BlockwiseFitOptions,
     ) -> Result<Self, String> {
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian-workspace build n={} p={} subsample_rows={}",
-            family.y.len(),
-            block_slices(&family).total,
-            options
-                .outer_score_subsample
-                .as_ref()
-                .map_or(family.y.len(), |subsample| subsample.len())
-        ));
         if log_exact_work(family.y.len()) {
             log::debug!(
                 "[BMS Hessian-workspace] build start n={} p={} subsample_rows={}",
@@ -2248,7 +2239,6 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
             );
         }
         let workspace = Self::from_arc_cache(family, block_states, cache, options);
-        drop(process_monitor_guard);
         workspace
     }
 
@@ -2504,11 +2494,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         // does not apply here — keep full-data semantics.
         let call = self.matvec_calls.fetch_add(1, Ordering::Relaxed) + 1;
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian-Hv call={call} n={} p={}",
-            self.family.y.len(),
-            self.cache.slices.total
-        ));
         let result = self
             .family
             .exact_newton_joint_hessian_matvec_from_cache(
@@ -2527,18 +2512,12 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         result
     }
 
     fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
         let call = self.matvec_calls.fetch_add(1, Ordering::Relaxed) + 1;
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian-Hv (into) call={call} n={} p={}",
-            self.family.y.len(),
-            self.cache.slices.total
-        ));
         self.family
             .exact_newton_joint_hessian_matvec_from_cache_into(
                 v,
@@ -2556,7 +2535,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(true)
     }
 
@@ -2584,12 +2562,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         }
         let call = self.matvec_calls.fetch_add(1, Ordering::Relaxed) + 1;
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian-Hv (mat) call={call} n={} p={} n_rhs={}",
-            self.family.y.len(),
-            total,
-            v_cols.ncols()
-        ));
         self.family
             .exact_newton_joint_hessian_matvec_mat_from_cache_into(
                 v_cols,
@@ -2608,7 +2580,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(true)
     }
 
