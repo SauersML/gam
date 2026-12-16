@@ -1328,9 +1328,10 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     let s_pen = array![[1.4_f64, 0.2], [0.2, 1.1]];
     let mut marginal_spec = dummy_blockspec(2, n);
     marginal_spec.penalties = vec![crate::custom_family::PenaltyMatrix::Dense(s_pen.clone())];
+    let rho = array![0.15_f64]; // one ρ on the marginal block penalty
+    marginal_spec.initial_log_lambdas = rho.clone();
     let specs = vec![marginal_spec, dummy_blockspec(1, n)];
     let penalty_counts = vec![1usize, 0usize];
-    let rho = array![0.15_f64]; // one ρ on the marginal block penalty
 
     // Two ψ axes on the marginal block: each carries a distinct likelihood
     // design-derivative `x_psi` AND moves the penalty (`s_psi` + `s_psi_psi`),
