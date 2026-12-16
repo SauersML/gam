@@ -4,10 +4,8 @@ Each test pins a behaviour that used to be decided in ``gamfit/*.py`` and is
 now decided by one Rust function shared with the CLI and the formula front
 door:
 
-* The multinomial alias set lived in a Python ``set`` literal next to a second
-  copy in Rust. The single Rust predicate now routes every spelling and refuses
-  what the multinomial driver cannot honour. ``fisher_rao_w``, which the Python
-  branch dropped silently, is refused without a ``response_geometry``.
+* The multinomial driver refuses what it cannot honour. ``fisher_rao_w``, which the
+  Python branch dropped silently, is refused without a ``response_geometry``.
 * Python computed the classification panel's null prevalence and clipped
   ``predict_proba``; the Rust panel owns the null model and the posterior mean
   is returned as fitted.
@@ -24,32 +22,7 @@ np = typing.cast(typing.Any, importlib.import_module("numpy"))
 pytest = typing.cast(typing.Any, importlib.import_module("pytest"))
 
 import gamfit
-from gamfit import _api
 from gamfit._binding import rust_module
-
-
-@pytest.mark.parametrize(
-    ("family", "multinomial"),
-    [
-        ("multinomial", True),
-        ("Categorical", True),
-        ("softmax", True),
-        ("multinomial_logit", True),
-        ("categorical-logit", True),
-        ("binomial", False),
-        ("gaussian", False),
-        (None, False),
-    ],
-)
-def test_multinomial_spelling_list_lives_in_the_engine(
-    family: str | None, multinomial: bool
-) -> None:
-    # The sklearn classifier's binary/multi-class split asks the engine
-    # predicate `fit_table` and the CLI route on; Python keeps no copy.
-    assert not hasattr(_api, "MULTINOMIAL_FAMILY_NAMES")
-    assert _api.is_multinomial_family(family) is multinomial
-    if family is not None:
-        assert rust_module().is_multinomial_family_name(family) is multinomial
 
 
 def _three_class_table(n: int = 240) -> dict[str, typing.Any]:
@@ -62,8 +35,8 @@ def _three_class_table(n: int = 240) -> dict[str, typing.Any]:
     return {"x": x.tolist(), "y": ["abc"[int(c)] for c in labels]}
 
 
-@pytest.mark.parametrize("family", ["multinomial", "Categorical", "softmax", "multinomial_logit"])
-def test_every_multinomial_spelling_reaches_the_vector_driver(family: str) -> None:
+@pytest.mark.parametrize("family", ["multinomial", "Multinomial"])
+def test_the_multinomial_family_reaches_the_vector_driver(family: str) -> None:
     model = gamfit.fit(_three_class_table(), "y ~ x", family=family)
     assert isinstance(model, gamfit.MultinomialModel)
     probabilities = np.asarray(model.predict({"x": np.array([-1.0, 0.0, 1.0])}), dtype=float)
@@ -71,10 +44,10 @@ def test_every_multinomial_spelling_reaches_the_vector_driver(family: str) -> No
     np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, atol=1e-9)
 
 
-@pytest.mark.parametrize("family", ["softmax", "gaussian"])
+@pytest.mark.parametrize("family", ["multinomial", "gaussian"])
 def test_fisher_rao_w_needs_a_response_geometry(family: str) -> None:
     data = _three_class_table()
-    formula = "y ~ x" if family == "softmax" else "x ~ 1"
+    formula = "y ~ x" if family == "multinomial" else "x ~ 1"
     with pytest.raises(gamfit.errors.FormulaError, match="fisher_rao_w needs response_geometry"):
         gamfit.fit(data, formula, family=family, fisher_rao_w=np.eye(2))
 

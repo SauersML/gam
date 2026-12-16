@@ -20,7 +20,8 @@ pub(crate) fn materialize_location_scale<'a>(
                 .to_string(),
         });
     }
-    let mut noise_parsed = parse_formula(&format!("{} ~ {noise_formula}", parsed.response))?;
+    let (_, mut noise_parsed) =
+        parse_matching_auxiliary_formula(noise_formula, &parsed.response, "noise_formula")?;
     apply_secondary_predictor_basis_parsimony(&mut noise_parsed.terms, data.values.nrows());
 
     let mut inference_notes = FitNotes::default();

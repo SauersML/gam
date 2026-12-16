@@ -2800,14 +2800,6 @@ impl TermCollectionDesign {
 // drivers to `gam-models` (`crate::fit_orchestration::drivers`) — they hold a
 // `gam_solve::UnifiedFitResult` and are consumed only by those drivers (#1521).
 
-#[derive(Clone)]
-pub struct StandardLatentCoordConfig {
-    pub values: std::sync::Arc<crate::latent::LatentCoordValues>,
-    pub term_index: gam_problem::types::SmoothTermIdx,
-    pub feature_cols: Vec<usize>,
-    pub analytic_penalties: Option<std::sync::Arc<crate::AnalyticPenaltyRegistry>>,
-}
-
 #[derive(Debug, Clone)]
 pub struct LinearColumnConditioning {
     col_idx: usize,

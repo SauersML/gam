@@ -952,7 +952,6 @@ pub(super) fn fit_expectile_laws(
         wiggle,
         coefficient_groups,
         penalty_block_gamma_priors,
-        latent_coord,
     } = base_request;
     // The materializer already resolved the inner family to Gaussian-identity
     // from `gaussian_config`; assert it so a future materializer change that
@@ -967,11 +966,9 @@ pub(super) fn fit_expectile_laws(
         });
     }
 
-    if wiggle.is_some() || latent_coord.is_some() {
+    if wiggle.is_some() {
         return Err(WorkflowError::InvalidConfig {
-            reason: "expectile regression does not support flexible-link wiggle or latent \
-                     coordinates"
-                .to_string(),
+            reason: "expectile regression does not support flexible-link wiggle".to_string(),
         });
     }
 
@@ -1027,7 +1024,6 @@ pub(super) fn fit_expectile_laws(
             wiggle: None,
             coefficient_groups: coefficient_groups.clone(),
             penalty_block_gamma_priors: penalty_block_gamma_priors.clone(),
-            latent_coord: None,
         };
         let result = fit_standard_model(request, None).map_err(WorkflowError::from)?;
         // Training-scale fitted mean μ = X·β (identity link, zero-checked

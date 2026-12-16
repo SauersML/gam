@@ -224,14 +224,8 @@ fn cascade_matches_or_beats_dense_duchon_on_truth_recovery() {
 /// there is no λ-independent spectrum, so the score has no interval extension
 /// and no outer derivative enclosure — a pointwise value, however exactly it is
 /// computed, cannot certify a score sign or a KKT root. The automatic route
-/// therefore stops at refinement with the retained checkpoint and gain
-/// evidence. Falling through to the dense radial posterior would erase both
-/// that certificate boundary and the estimator the route selected.
-///
-/// The refusal used to fire at the dense GRAM cap (1536 columns), which is a
-/// cache budget rather than a proof boundary; #2546 moved it to the budget the
-/// proof actually costs, so this test now asserts against the eigendecomposition
-/// wording rather than the iterative-route wording.
+/// therefore stops at refinement. Falling through to the dense radial posterior
+/// would erase both that boundary and the estimator the route selected.
 #[test]
 fn past_cliff_fit_from_formula_propagates_refinement_proof_capacity() {
     init_parallelism();

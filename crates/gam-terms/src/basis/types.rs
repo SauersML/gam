@@ -921,8 +921,6 @@ pub(crate) use sphere_kernels::{
     wahba_sphere_kernel_simd_kind,
 };
 
-pub(crate) use sphere_spectral::sobolev_s2_truncated_coefficients;
-
 /// User intent and resolved numeric state for a Matérn kernel length scale.
 ///
 /// `Auto` remains auto-owned after the planner resolves its data-dependent

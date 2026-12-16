@@ -1,6 +1,6 @@
 use super::*;
 
-const SCALAR_FAMILY_NAMES_HELP: &str = "auto, gaussian, gaussian-identity, \
+const FAMILY_NAMES_HELP: &str = "auto, gaussian, gaussian-identity, \
 binomial/bernoulli, binomial-logit/bernoulli-logit/logistic, \
 binomial-probit/bernoulli-probit/probit, \
 binomial-cloglog/bernoulli-cloglog/cloglog, latent-cloglog-binomial, \
@@ -8,7 +8,7 @@ poisson, poisson-log, gamma, gamma-log, \
 inverse-gaussian, beta/beta-regression, \
 beta-logit/beta-regression-logit, tweedie, tweedie-log, \
 negative-binomial, negative-binomial-log, \
-student-t, royston-parmar, transformation-normal; any family also accepts \
+student-t, royston-parmar, transformation-normal, multinomial; a scalar family also accepts \
 a parenthesized link argument, e.g. gamma(inverse)";
 
 /// Every scalar family head [`scalar_family_from_name`] resolves, in the
@@ -260,22 +260,9 @@ pub struct FamilyNuisanceOverrides {
     pub beta_phi: Option<f64>,
 }
 
-/// Spellings (after lowercasing and `_` → `-`) that name the vector-response
-/// multinomial-logit family.
-const MULTINOMIAL_FAMILY_NAMES: &[&str] = &[
-    "multinomial",
-    "multinomial-logit",
-    "categorical",
-    "categorical-logit",
-    "softmax",
-];
-
-/// Whether `name` denotes the multinomial-logit family. The one predicate the
-/// CLI, the Python `fit` entry point and the latent fitters route on, so every
-/// surface accepts the same spellings.
+/// Whether `name` is the family of a categorical response, which has its own driver.
 pub fn is_multinomial_family_name(name: &str) -> bool {
-    let lowered = name.to_ascii_lowercase().replace('_', "-");
-    MULTINOMIAL_FAMILY_NAMES.contains(&lowered.as_str())
+    name.eq_ignore_ascii_case("multinomial")
 }
 
 /// Resolve a scalar family NAME to its likelihood spec, plus whether the name
@@ -412,7 +399,7 @@ pub fn scalar_family_from_name(
         "royston-parmar" => (LikelihoodSpec::royston_parmar(), true),
         "tweedie" => (standard(tweedie(), Log), false),
         "tweedie-log" => (standard(tweedie(), Log), true),
-        head if MULTINOMIAL_FAMILY_NAMES.contains(&head.replace('_', "-").as_str()) => {
+        "multinomial" => {
             // K − 1 linear predictors do not fit one `ResponseFamily` and one link.
             return Err(WorkflowError::InvalidConfig {
                 reason: format!(
@@ -430,7 +417,7 @@ pub fn scalar_family_from_name(
                 reason: match canonical_family_head(head) {
                     Some(canonical) => format!("unknown family `{head}`; use `{canonical}`"),
                     None => format!(
-                        "unknown family '{name}'; expected one of: {SCALAR_FAMILY_NAMES_HELP}"
+                        "unknown family '{name}'; expected one of: {FAMILY_NAMES_HELP}"
                     ),
                 },
             }

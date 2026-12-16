@@ -88,8 +88,6 @@ pub use bspline_size::{WorkingData, needed_internal_knots};
 mod design_freezing;
 pub use design_freezing::freeze_term_collection_from_design;
 
-mod point_derivative;
-pub use point_derivative::DesignPointDerivative;
 
 /// gam#2716: the κ search box is derived over the configuration the
 /// constant-curvature basis evaluates (`data ∪ centers` for the chart gauge,

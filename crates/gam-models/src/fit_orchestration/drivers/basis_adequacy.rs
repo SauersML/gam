@@ -520,16 +520,14 @@ pub struct BasisAdequacyResponse<'a> {
 
 /// The canonical exponential family a standard fit's likelihood is, when its
 /// row law is exactly that family's: binomial-logit and Poisson-log with no
-/// link wiggle and no latent coordinate (either makes the linear predictor a
-/// non-linear function of estimated parameters, and `Xᵀ(w∘y)` is then no longer
-/// sufficient).
+/// link wiggle (which makes the linear predictor a non-linear function of
+/// estimated parameters, and `Xᵀ(w∘y)` is then no longer sufficient).
 pub fn basis_adequacy_canonical_family(
     likelihood: &LikelihoodSpec,
     has_link_wiggle: bool,
-    has_latent_coordinate: bool,
 ) -> Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily> {
     use gam_terms::inference::basis_adequacy::CanonicalExponentialFamily;
-    if has_link_wiggle || has_latent_coordinate {
+    if has_link_wiggle {
         return None;
     }
     match (&likelihood.response, &likelihood.link) {

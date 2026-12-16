@@ -22,8 +22,8 @@ pub(super) fn residual_cascade_failure(
 
 /// The one smooth of a request the residual cascade may take: a Gaussian identity
 /// fit of a single unconstrained smooth, with no other term, no offset, positive
-/// finite weights, a finite response and none of the link, constraint, prior or
-/// latent-coordinate machinery that only the dense path carries.
+/// finite weights, a finite response and none of the link, constraint or prior
+/// machinery that only the dense path carries.
 fn lone_gaussian_smooth<'r>(
     request: &'r StandardFitRequest<'_>,
 ) -> Option<&'r gam_terms::smooth::SmoothTermSpec> {
@@ -33,7 +33,6 @@ fn lone_gaussian_smooth<'r>(
     };
     let eligible = request.family.is_gaussian_identity()
         && request.wiggle.is_none()
-        && request.latent_coord.is_none()
         && request.coefficient_groups.is_empty()
         && request.penalty_block_gamma_priors.is_empty()
         && options.latent_cloglog.is_none()

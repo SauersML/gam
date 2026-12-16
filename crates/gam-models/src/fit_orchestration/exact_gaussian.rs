@@ -1053,7 +1053,6 @@ fn exact_gaussian_boundary(
         || !request.spec.random_effect_terms.is_empty()
         || request.options.linear_constraints.is_some()
         || request.wiggle.is_some()
-        || request.latent_coord.is_some()
         || !request.penalty_block_gamma_priors.is_empty()
         || request.spec.linear_terms.iter().any(|term| {
             !matches!(
