@@ -515,6 +515,11 @@ sums to zero over the training rows and the intercept carries the level.
 the constant stays in the chart as an unbounded level coordinate. `linear`
 is refused because removing a linear trend is not compatible with the cone.
 
+**Posterior.** The reported posterior is that of the fit without the shape,
+each draw moved to the nearest curve that has it, and the fitted curve is its
+mean. Where the true curve is flat, the intervals of a shape-constrained smooth
+are shorter than those of the free fit and cover less than their nominal level.
+
 **Lists.** `shape=[a, b]` imposes every listed shape. A single shape keeps
 the `δ ≥ 0` chart above; a list enters the solver as the merged inequality
 rows `A·β ≥ 0`, written in the same centred chart (difference rows annihilate
