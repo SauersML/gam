@@ -1,5 +1,5 @@
 use crate::cubic_cell_kernel as exact_kernel;
-use crate::util::span::span_index_for_breakpoints;
+use gam_runtime::span::span_index_for_breakpoints;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_ab};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::basis::ispline_ramp_basis_dense;
