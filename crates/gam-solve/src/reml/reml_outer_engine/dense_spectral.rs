@@ -442,7 +442,7 @@ impl DenseSpectralOperator {
             return self;
         };
         if cholesky_error < 1.0
-            && !crate::reml::laml_logdet::assembled_logdet_is_resolved(
+            && !crate::estimate::reml::laml_logdet::assembled_logdet_is_resolved(
                 &self.raw_eigenvalues,
                 factor.cached_logdet,
             )
