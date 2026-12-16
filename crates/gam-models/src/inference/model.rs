@@ -3711,6 +3711,15 @@ impl FittedModel {
         }
     }
 
+    /// The column of this model's prediction table that holds its point: the class's, or the
+    /// survival of each row's own window under a latent survival model.
+    pub fn prediction_point_column(&self) -> &'static str {
+        match self.payload().family_state {
+            FittedFamily::LatentSurvival { .. } => "survival_prob",
+            _ => self.predict_model_class().point_column(),
+        }
+    }
+
     /// Point columns of a joint expectile fit, one per level in increasing
     /// level order; `None` for every other estimator.
     pub fn expectile_curve_columns(&self) -> Option<Vec<String>> {

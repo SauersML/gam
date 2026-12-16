@@ -422,7 +422,8 @@ they never substitute the conditional covariance. Current cause-specific fits
 save the complete joint conditional covariance, including cross-cause blocks,
 so their supported interval spelling is `covariance_mode="conditional"`.
 
-Latent and latent-binary survival do not expose these surface intervals.
+Latent and latent-binary models predict the probability of each row's own window
+instead of surfaces; `interval=` adds its posterior standard error and central band.
 `Model.sample(...)` can draw posterior coefficients for supported saved
 survival models, but `PosteriorSamples.predict(...)` / `predict_draws(...)`
 are restricted to standard, non-link-wiggle GAMs; see

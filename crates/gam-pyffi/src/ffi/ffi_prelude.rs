@@ -152,7 +152,7 @@ pub(crate) use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PySt
 
 pub(crate) use serde::{Deserialize, Serialize};
 
-pub(crate) use std::collections::{BTreeMap, BTreeSet, HashMap};
+pub(crate) use std::collections::{BTreeSet, HashMap};
 
 pub(crate) use std::panic::{AssertUnwindSafe, catch_unwind};
 

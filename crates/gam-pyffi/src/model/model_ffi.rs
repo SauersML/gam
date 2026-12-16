@@ -1,8 +1,3 @@
-use competing_risks_decode::{
-    competing_risks_columns, competing_risks_numeric_list, competing_risks_string_list,
-    set_optional_competing_risks_matrix, set_optional_competing_risks_vector,
-};
-
 use manifold_pyclasses::{
     CircleManifold, EuclideanManifold, GrassmannManifold, ProductManifold, SpdManifold,
     SphereManifold, StiefelManifold, TorusManifold,
@@ -299,97 +294,6 @@ struct SampleConfigPayload {
     seed: u64,
 }
 
-// Every f64-bearing field below routes through `finite_safe_json` so that the
-// non-finite values a survival surface can legitimately carry (`+∞` cumulative
-// hazard / hazard in a saturated tail, or a genuine `NaN` worth surfacing for
-// debugging) survive the JSON round-trip instead of degrading to a bare `null`
-// that the typed deserializer then rejects (#1564). The serialize and
-// deserialize structs use the SAME adapters, so the wire format is symmetric.
-#[derive(Serialize)]
-struct SurvivalPredictionPayload {
-    class: &'static str,
-    model_class: String,
-    likelihood_mode: String,
-    #[serde(with = "crate::finite_safe_json::vec")]
-    times: Vec<f64>,
-    #[serde(with = "crate::finite_safe_json::matrix")]
-    hazard: Vec<Vec<f64>>,
-    #[serde(with = "crate::finite_safe_json::matrix")]
-    survival: Vec<Vec<f64>>,
-    #[serde(with = "crate::finite_safe_json::matrix")]
-    cumulative_hazard: Vec<Vec<f64>>,
-    #[serde(with = "crate::finite_safe_json::vec")]
-    linear_predictor: Vec<f64>,
-    #[serde(with = "crate::finite_safe_json::map")]
-    columns: BTreeMap<String, Vec<f64>>,
-    /// Posterior standard deviation of the survival surface and the ends of its
-    /// central posterior band, when the caller requested uncertainty via
-    /// `interval=...`.  Same shape as `survival`.  `None` otherwise.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        with = "crate::finite_safe_json::opt_matrix"
-    )]
-    survival_se: Option<Vec<Vec<f64>>>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        with = "crate::finite_safe_json::opt_matrix"
-    )]
-    survival_lower: Option<Vec<Vec<f64>>>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        with = "crate::finite_safe_json::opt_matrix"
-    )]
-    survival_upper: Option<Vec<Vec<f64>>>,
-    /// Posterior standard deviation of the linear predictor at each row's own exit
-    /// time, when uncertainty was requested.  Length equals
-    /// `linear_predictor.len()`.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        with = "crate::finite_safe_json::opt_vec"
-    )]
-    eta_se: Option<Vec<f64>>,
-    /// Exact coefficient-covariance definition behind `survival_se`/`eta_se`
-    /// (`"conditional"` or `"smoothing-corrected"`), owned by the engine
-    /// result — never an echo of the request (#2296). `None` when no
-    /// uncertainty was computed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    covariance_source: Option<String>,
-    /// Restriction horizon of the `rmst` column, in time units. Travels with
-    /// the column because an RMST without its horizon is not interpretable —
-    /// the same curve gives a different number at every `tau`. `None` exactly
-    /// when the grid supports no horizon and `rmst` is therefore absent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rmst_tau: Option<f64>,
-}
-
-#[derive(Deserialize)]
-struct SurvivalPredictionJsonPayload {
-    class: String,
-    model_class: Option<String>,
-    #[serde(default, with = "crate::finite_safe_json::opt_vec")]
-    times: Option<Vec<f64>>,
-    #[serde(default, with = "crate::finite_safe_json::opt_matrix")]
-    hazard: Option<Vec<Vec<f64>>>,
-    #[serde(default, with = "crate::finite_safe_json::opt_matrix")]
-    survival: Option<Vec<Vec<f64>>>,
-    #[serde(default, with = "crate::finite_safe_json::opt_matrix")]
-    cumulative_hazard: Option<Vec<Vec<f64>>>,
-    #[serde(default, with = "crate::finite_safe_json::opt_vec")]
-    linear_predictor: Option<Vec<f64>>,
-    #[serde(default, with = "crate::finite_safe_json::opt_map")]
-    columns: Option<BTreeMap<String, Vec<f64>>>,
-    #[serde(default, with = "crate::finite_safe_json::opt_matrix")]
-    survival_se: Option<Vec<Vec<f64>>>,
-    #[serde(default, with = "crate::finite_safe_json::opt_matrix")]
-    survival_lower: Option<Vec<Vec<f64>>>,
-    #[serde(default, with = "crate::finite_safe_json::opt_matrix")]
-    survival_upper: Option<Vec<Vec<f64>>>,
-    #[serde(default, with = "crate::finite_safe_json::opt_vec")]
-    eta_se: Option<Vec<f64>>,
-    #[serde(default)]
-    covariance_source: Option<String>,
-}
-
 #[derive(Serialize)]
 struct ValidationPayload {
     formula: String,
@@ -441,8 +345,6 @@ fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
             "write_survival_csv",
             "competing_risks_cif",
             "competing_risks_cif_from_predictions",
-            "survival_prediction_payload_from_json",
-            "competing_risks_prediction_payload_from_json",
             "sample",
             "summary",
             "summary_html",
@@ -981,268 +883,6 @@ fn flat_to_matrix_f64<'py>(
     Ok(out.into_pyarray(py).unbind())
 }
 
-fn survival_prediction_matrix_from_rows(rows: Vec<Vec<f64>>, label: &str) -> PyResult<Array2<f64>> {
-    if rows.is_empty() {
-        return Ok(Array2::<f64>::zeros((0, 0)));
-    }
-    let n_rows = rows.len();
-    let n_cols = rows[0].len();
-    for (row_idx, row) in rows.iter().enumerate() {
-        if row.len() != n_cols {
-            return Err(py_value_error(format!(
-                "{label} row {row_idx} has length {} but expected {n_cols}",
-                row.len()
-            )));
-        }
-    }
-    let data = rows.into_iter().flatten().collect::<Vec<_>>();
-    Array2::from_shape_vec((n_rows, n_cols), data)
-        .map_err(|err| py_value_error(format!("failed to reshape {label}: {err}")))
-}
-
-fn survival_prediction_parameters_from_columns(
-    columns: &BTreeMap<String, Vec<f64>>,
-    linear_predictor: &[f64],
-) -> PyResult<Array2<f64>> {
-    if columns.is_empty() {
-        if linear_predictor.is_empty() {
-            return Ok(Array2::<f64>::zeros((0, 0)));
-        }
-        return Array2::from_shape_vec((linear_predictor.len(), 1), linear_predictor.to_vec())
-            .map_err(|err| {
-                py_value_error(format!("failed to reshape survival parameters: {err}"))
-            });
-    }
-
-    let n_rows = columns.values().next().map(Vec::len).unwrap_or(0);
-    let n_cols = columns.len();
-    let mut out = Array2::<f64>::zeros((n_rows, n_cols));
-    for (col_idx, (name, values)) in columns.iter().enumerate() {
-        if values.len() != n_rows {
-            return Err(py_value_error(format!(
-                "survival parameter column '{name}' has length {} but expected {n_rows}",
-                values.len()
-            )));
-        }
-        for (row_idx, value) in values.iter().enumerate() {
-            out[[row_idx, col_idx]] = *value;
-        }
-    }
-    Ok(out)
-}
-
-fn set_survival_prediction_array1<'py>(
-    py: Python<'py>,
-    out: &Bound<'py, PyDict>,
-    key: &str,
-    values: Vec<f64>,
-) -> PyResult<()> {
-    if values.is_empty() {
-        out.set_item(key, py.None())
-    } else {
-        out.set_item(key, Array1::from_vec(values).into_pyarray(py))
-    }
-}
-
-fn set_survival_prediction_matrix<'py>(
-    py: Python<'py>,
-    out: &Bound<'py, PyDict>,
-    key: &str,
-    rows: Option<Vec<Vec<f64>>>,
-) -> PyResult<()> {
-    match rows {
-        Some(values) => out.set_item(
-            key,
-            survival_prediction_matrix_from_rows(values, key)?.into_pyarray(py),
-        ),
-        None => out.set_item(key, py.None()),
-    }
-}
-
-#[pyfunction]
-fn survival_prediction_payload_from_json(py: Python<'_>, raw: &str) -> PyResult<PyObject> {
-    let payload: SurvivalPredictionJsonPayload = serde_json::from_str(raw).map_err(|err| {
-        py_value_error(format!(
-            "failed to parse survival prediction payload: {err}"
-        ))
-    })?;
-    if payload.class != "survival_prediction" {
-        return Err(py_value_error(format!(
-            "expected survival_prediction payload, got '{}'",
-            payload.class
-        )));
-    }
-
-    let out = PyDict::new(py);
-    let model_class = payload
-        .model_class
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "survival marginal-slope".to_string());
-    out.set_item("model_class", model_class)?;
-
-    set_survival_prediction_array1(py, &out, "times", payload.times.unwrap_or_default())?;
-    set_survival_prediction_matrix(py, &out, "hazard", payload.hazard)?;
-    set_survival_prediction_matrix(py, &out, "survival", payload.survival)?;
-    set_survival_prediction_matrix(py, &out, "cumulative_hazard", payload.cumulative_hazard)?;
-
-    let linear_predictor = payload.linear_predictor.unwrap_or_default();
-    set_survival_prediction_array1(py, &out, "linear_predictor", linear_predictor.clone())?;
-    set_survival_prediction_matrix(py, &out, "survival_se", payload.survival_se)?;
-    set_survival_prediction_matrix(py, &out, "survival_lower", payload.survival_lower)?;
-    set_survival_prediction_matrix(py, &out, "survival_upper", payload.survival_upper)?;
-    set_survival_prediction_array1(py, &out, "eta_se", payload.eta_se.unwrap_or_default())?;
-    match payload.covariance_source {
-        Some(source) => out.set_item("covariance_source", source)?,
-        None => out.set_item("covariance_source", py.None())?,
-    }
-
-    let columns = payload.columns.unwrap_or_default();
-    let parameter_names = columns.keys().cloned().collect::<Vec<_>>();
-    out.set_item("parameter_names", PyTuple::new(py, parameter_names)?)?;
-    out.set_item(
-        "parameters",
-        survival_prediction_parameters_from_columns(&columns, &linear_predictor)?.into_pyarray(py),
-    )?;
-    Ok(out.into_any().unbind())
-}
-
-#[pyfunction]
-fn competing_risks_prediction_payload_from_json(py: Python<'_>, raw: &str) -> PyResult<PyObject> {
-    let payload: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|err| py_value_error(format!("invalid competing-risks prediction JSON: {err}")))?;
-    let object = payload.as_object().ok_or_else(|| {
-        py_value_error("competing-risks prediction payload must be a JSON object".to_string())
-    })?;
-    match object.get("class").and_then(serde_json::Value::as_str) {
-        Some("competing_risks_prediction") => {}
-        Some(other) => {
-            return Err(py_value_error(format!(
-                "expected competing_risks_prediction payload, got {other}"
-            )));
-        }
-        None => {
-            return Err(py_value_error(
-                "competing-risks prediction payload is missing class".to_string(),
-            ));
-        }
-    }
-
-    let out = PyDict::new(py);
-    out.set_item(
-        "model_class",
-        object
-            .get("model_class")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("competing risks survival"),
-    )?;
-    out.set_item(
-        "likelihood_mode",
-        object
-            .get("likelihood_mode")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(""),
-    )?;
-    match object
-        .get("covariance_source")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some(source) => out.set_item("covariance_source", source)?,
-        None => out.set_item("covariance_source", py.None())?,
-    }
-    match object
-        .get("interval_level")
-        .and_then(serde_json::Value::as_f64)
-    {
-        Some(level) => out.set_item("interval_level", level)?,
-        None => out.set_item("interval_level", py.None())?,
-    }
-    out.set_item(
-        "endpoint_names",
-        competing_risks_string_list(object.get("endpoint_names"), "endpoint_names")?,
-    )?;
-    out.set_item(
-        "times",
-        Array1::from_vec(competing_risks_numeric_list(object.get("times"), "times")?)
-            .into_pyarray(py),
-    )?;
-    set_optional_competing_risks_matrix(py, &out, "hazard", object.get("hazard"))?;
-    set_optional_competing_risks_matrix(py, &out, "hazard_se", object.get("hazard_se"))?;
-    set_optional_competing_risks_matrix(py, &out, "hazard_lower", object.get("hazard_lower"))?;
-    set_optional_competing_risks_matrix(py, &out, "hazard_upper", object.get("hazard_upper"))?;
-    set_optional_competing_risks_matrix(py, &out, "survival", object.get("survival"))?;
-    set_optional_competing_risks_matrix(py, &out, "survival_se", object.get("survival_se"))?;
-    set_optional_competing_risks_matrix(py, &out, "survival_lower", object.get("survival_lower"))?;
-    set_optional_competing_risks_matrix(py, &out, "survival_upper", object.get("survival_upper"))?;
-    set_optional_competing_risks_matrix(
-        py,
-        &out,
-        "cumulative_hazard",
-        object.get("cumulative_hazard"),
-    )?;
-    set_optional_competing_risks_matrix(
-        py,
-        &out,
-        "cumulative_hazard_se",
-        object.get("cumulative_hazard_se"),
-    )?;
-    set_optional_competing_risks_matrix(
-        py,
-        &out,
-        "cumulative_hazard_lower",
-        object.get("cumulative_hazard_lower"),
-    )?;
-    set_optional_competing_risks_matrix(
-        py,
-        &out,
-        "cumulative_hazard_upper",
-        object.get("cumulative_hazard_upper"),
-    )?;
-    set_optional_competing_risks_matrix(py, &out, "cif", object.get("cif"))?;
-    set_optional_competing_risks_matrix(py, &out, "cif_se", object.get("cif_se"))?;
-    set_optional_competing_risks_matrix(py, &out, "cif_lower", object.get("cif_lower"))?;
-    set_optional_competing_risks_matrix(py, &out, "cif_upper", object.get("cif_upper"))?;
-    set_optional_competing_risks_matrix(
-        py,
-        &out,
-        "overall_survival",
-        object.get("overall_survival"),
-    )?;
-    set_optional_competing_risks_matrix(
-        py,
-        &out,
-        "overall_survival_se",
-        object.get("overall_survival_se"),
-    )?;
-    set_optional_competing_risks_matrix(
-        py,
-        &out,
-        "overall_survival_lower",
-        object.get("overall_survival_lower"),
-    )?;
-    set_optional_competing_risks_matrix(
-        py,
-        &out,
-        "overall_survival_upper",
-        object.get("overall_survival_upper"),
-    )?;
-    set_optional_competing_risks_vector(
-        py,
-        &out,
-        "linear_predictor",
-        object.get("linear_predictor"),
-    )?;
-    set_optional_competing_risks_vector(py, &out, "eta_se", object.get("eta_se"))?;
-    set_optional_competing_risks_vector(py, &out, "eta_lower", object.get("eta_lower"))?;
-    set_optional_competing_risks_vector(py, &out, "eta_upper", object.get("eta_upper"))?;
-
-    let columns = PyDict::new(py);
-    for (name, values) in competing_risks_columns(object.get("columns"))? {
-        columns.set_item(name, values)?;
-    }
-    out.set_item("columns", columns)?;
-    Ok(out.into_any().unbind())
-}
-
 #[pyfunction]
 fn extract_row_ids(
     headers: Vec<String>,
@@ -1277,11 +917,13 @@ fn extract_row_ids(
     Ok(Some(row_ids))
 }
 
+/// The times a survival model's surfaces are evaluated at when the caller names none; `None` for a
+/// model without surfaces.
 fn default_survival_time_grid_from_model(
     model: &FittedModel,
     dataset: &EncodedDataset,
 ) -> Result<Option<Vec<f64>>, String> {
-    if !matches!(model.predict_model_class(), PredictModelClass::Survival) {
+    if model.predict_model_class() != PredictModelClass::Survival || predicts_own_window(model) {
         return Ok(None);
     }
     let training_hi =
@@ -5702,11 +5344,8 @@ fn gaussian_reml_fit_positions_batched_backward<'py>(
 
 #[cfg(test)]
 mod prediction_payload_tests {
-    use super::{
-        SurvivalPredictionJsonPayload, SurvivalPredictionPayload, parse_covariance_mode,
-    };
+    use super::parse_covariance_mode;
     use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions};
-    use std::collections::BTreeMap;
 
     #[test]
     fn public_covariance_modes_are_exact_and_default_to_required_smoothing() {
@@ -5726,73 +5365,6 @@ mod prediction_payload_tests {
         assert!(
             parse_covariance_mode(Some("required")).is_err(),
             "the removed compatibility spelling must not remain as a dead mode"
-        );
-    }
-
-    /// #1564 (bug 1): the REAL survival prediction payload structs must round-trip
-    /// the non-finite values a saturated Royston-Parmar tail legitimately carries.
-    /// A saturated fit has `Λ(t) = exp(η) = +∞` (with `S(t) = 0`); before the fix
-    /// `serde_json` wrote that `+∞` as a bare `null`, and the typed parse then
-    /// failed with `invalid type: null, expected f64`. This test serializes the
-    /// producer payload and parses it back through the consumer payload — the
-    /// exact engine→Python boundary — asserting the `+∞` (and a defensive `NaN`)
-    /// survive.
-    #[test]
-    fn saturated_survival_payload_round_trips_through_real_structs() {
-        let mut columns = BTreeMap::new();
-        columns.insert("survival_prob".to_string(), vec![0.0, 0.0]);
-        columns.insert("failure_prob".to_string(), vec![1.0, 1.0]);
-
-        let payload = SurvivalPredictionPayload {
-            class: "survival_prediction",
-            model_class: "survival transformation".to_string(),
-            likelihood_mode: "transformation".to_string(),
-            times: vec![1.0, 2.0],
-            // Saturated tail: cumulative hazard overflows to +∞, S(t) = 0.
-            hazard: vec![vec![0.5, f64::INFINITY], vec![0.25, 0.0]],
-            survival: vec![vec![0.6, 0.0], vec![0.7, 0.0]],
-            cumulative_hazard: vec![vec![0.5, f64::INFINITY], vec![0.36, f64::INFINITY]],
-            linear_predictor: vec![1.99, 1000.0],
-            columns,
-            // Defensive: a standard error that blew up to NaN must also survive
-            // rather than crash the parse.
-            survival_se: Some(vec![vec![0.01, f64::NAN], vec![0.02, f64::NAN]]),
-            survival_lower: None,
-            survival_upper: None,
-            eta_se: Some(vec![0.1, f64::INFINITY]),
-            covariance_source: Some("smoothing-corrected".to_string()),
-            rmst_tau: Some(2.0),
-        };
-
-        let json = serde_json::to_string(&payload).expect("serialize must succeed");
-        // The pre-fix `null` encoding is gone; the boundary now uses explicit
-        // tokens that the consumer can parse.
-        assert!(!json.contains("null"), "no bare nulls in payload: {json}");
-        assert!(json.contains("\"Infinity\""), "json: {json}");
-
-        let parsed: SurvivalPredictionJsonPayload =
-            serde_json::from_str(&json).expect("parse must succeed (was the #1564 failure)");
-
-        assert_eq!(parsed.class, "survival_prediction");
-        let cum = parsed.cumulative_hazard.expect("cumulative_hazard present");
-        assert!(cum[0][1].is_infinite() && cum[0][1] > 0.0);
-        assert!(cum[1][1].is_infinite() && cum[1][1] > 0.0);
-        let haz = parsed.hazard.expect("hazard present");
-        assert!(haz[0][1].is_infinite());
-        assert_eq!(haz[1][1], 0.0);
-        let se = parsed.survival_se.expect("survival_se present");
-        assert!(se[0][1].is_nan());
-        let eta_se = parsed.eta_se.expect("eta_se present");
-        assert!(eta_se[1].is_infinite());
-        // Finite fields are untouched.
-        assert_eq!(parsed.times.expect("times present"), vec![1.0, 2.0]);
-        assert_eq!(
-            parsed
-                .columns
-                .expect("columns present")
-                .get("survival_prob")
-                .expect("the survival predict output declares a survival_prob column"),
-            &vec![0.0, 0.0]
         );
     }
 }

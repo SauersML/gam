@@ -38,7 +38,11 @@ class TermBlock:
 
 @dataclass(frozen=True, slots=True)
 class CompetingRisksPrediction:
-    """Rust-computed joint cause-specific competing-risks prediction."""
+    """Rust-computed joint cause-specific competing-risks prediction.
+
+    The surfaces of the ``K`` causes are stacked along the rows, ``(K * n_rows, n_times)``. The
+    standard errors and the bands are ``None`` without ``interval=``.
+    """
 
     model_class: str
     likelihood_mode: str
@@ -47,30 +51,32 @@ class CompetingRisksPrediction:
     endpoint_names: tuple[str, ...]
     times: Any
     hazard: Any
-    hazard_se: Any | None
-    hazard_lower: Any | None
-    hazard_upper: Any | None
     survival: Any
-    survival_se: Any | None
-    survival_lower: Any | None
-    survival_upper: Any | None
     cumulative_hazard: Any
-    cumulative_hazard_se: Any | None
-    cumulative_hazard_lower: Any | None
-    cumulative_hazard_upper: Any | None
     cif: Any
-    cif_se: Any | None
-    cif_lower: Any | None
-    cif_upper: Any | None
     overall_survival: Any
-    overall_survival_se: Any | None
-    overall_survival_lower: Any | None
-    overall_survival_upper: Any | None
     linear_predictor: Any
-    eta_se: Any | None
-    eta_lower: Any | None
-    eta_upper: Any | None
-    columns: dict[str, list[float]]
+    columns: dict[str, Any]
+    hazard_se: Any | None = None
+    hazard_lower: Any | None = None
+    hazard_upper: Any | None = None
+    survival_se: Any | None = None
+    survival_lower: Any | None = None
+    survival_upper: Any | None = None
+    cumulative_hazard_se: Any | None = None
+    cumulative_hazard_lower: Any | None = None
+    cumulative_hazard_upper: Any | None = None
+    cif_se: Any | None = None
+    cif_lower: Any | None = None
+    cif_upper: Any | None = None
+    overall_survival_se: Any | None = None
+    overall_survival_lower: Any | None = None
+    overall_survival_upper: Any | None = None
+    eta_se: Any | None = None
+    eta_lower: Any | None = None
+    eta_upper: Any | None = None
+    #: Horizon of the ``rmst_overall`` column: the last time of the grid.
+    rmst_tau: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +164,8 @@ class SurvivalPrediction:
     #: owned by the engine result — never an echo of the request. ``None``
     #: when the prediction carries no uncertainty surfaces.
     covariance_source: str | None = None
+    #: Horizon of the ``rmst`` parameter column: the last time of the grid.
+    rmst_tau: float | None = None
 
     def _coerce_times(self, times: Any) -> Any:
         return rust_module().survival_coerce_times(times)
@@ -647,57 +655,12 @@ def survival_prediction_from_ffi_payload(
     *,
     id_column: str | None = None,
     row_ids: Sequence[str] | None = None,
-) -> SurvivalPrediction:
-    """Build a :class:`SurvivalPrediction` from the decoded Rust FFI payload.
-
-    ``predict_table`` already decoded the payload into arrays; its ``class``
-    discriminator routed it here and is not a prediction field.
-    """
+) -> SurvivalPrediction | CompetingRisksPrediction:
+    """The prediction whose fields ``predict_table`` returned; ``class`` names its type."""
     fields = {key: value for key, value in payload.items() if key != "class"}
-    return SurvivalPrediction(
-        **fields,
-        id_column=id_column,
-        row_ids=row_ids,
-    )
-
-
-def competing_risks_prediction_from_ffi_payload(
-    parsed: dict[str, Any],
-) -> CompetingRisksPrediction:
-    """Build a :class:`CompetingRisksPrediction` from the decoded Rust FFI payload."""
-    return CompetingRisksPrediction(
-        model_class=parsed["model_class"],
-        likelihood_mode=parsed["likelihood_mode"],
-        interval_level=parsed["interval_level"],
-        covariance_source=parsed["covariance_source"],
-        endpoint_names=tuple(parsed["endpoint_names"]),
-        times=parsed["times"],
-        hazard=parsed["hazard"],
-        hazard_se=parsed["hazard_se"],
-        hazard_lower=parsed["hazard_lower"],
-        hazard_upper=parsed["hazard_upper"],
-        survival=parsed["survival"],
-        survival_se=parsed["survival_se"],
-        survival_lower=parsed["survival_lower"],
-        survival_upper=parsed["survival_upper"],
-        cumulative_hazard=parsed["cumulative_hazard"],
-        cumulative_hazard_se=parsed["cumulative_hazard_se"],
-        cumulative_hazard_lower=parsed["cumulative_hazard_lower"],
-        cumulative_hazard_upper=parsed["cumulative_hazard_upper"],
-        cif=parsed["cif"],
-        cif_se=parsed["cif_se"],
-        cif_lower=parsed["cif_lower"],
-        cif_upper=parsed["cif_upper"],
-        overall_survival=parsed["overall_survival"],
-        overall_survival_se=parsed["overall_survival_se"],
-        overall_survival_lower=parsed["overall_survival_lower"],
-        overall_survival_upper=parsed["overall_survival_upper"],
-        linear_predictor=parsed["linear_predictor"],
-        eta_se=parsed["eta_se"],
-        eta_lower=parsed["eta_lower"],
-        eta_upper=parsed["eta_upper"],
-        columns=parsed["columns"],
-    )
+    if payload["class"] == "competing_risks_prediction":
+        return CompetingRisksPrediction(**fields)
+    return SurvivalPrediction(**fields, id_column=id_column, row_ids=row_ids)
 
 
 def term_blocks_for_model(model: Any) -> tuple[TermBlock, ...]:
@@ -717,7 +680,6 @@ __all__ = [
     "SurvivalPrediction",
     "TermBlock",
     "competing_risks_cif",
-    "competing_risks_prediction_from_ffi_payload",
     "extract_row_ids",
     "numeric_matrix",
     "survival_prediction_from_ffi_payload",

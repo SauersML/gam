@@ -3135,10 +3135,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
     module.add_function(wrap_pyfunction!(marginal_slope_clip_probabilities, module)?)?;
     module.add_function(wrap_pyfunction!(column_stack_f64, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        survival_prediction_payload_from_json,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(flat_to_matrix_f64, module)?)?;
     module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
     module.add_function(wrap_pyfunction!(fit_table, module)?)?;
@@ -3182,10 +3178,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(generative_replicate_chunk, module)?)?;
     module.add_function(wrap_pyfunction!(predict_array, module)?)?;
     module.add_function(wrap_pyfunction!(competing_risks_cif, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        competing_risks_prediction_payload_from_json,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(
         competing_risks_cif_from_predictions,
         module
@@ -3909,7 +3901,7 @@ fn predict_encoded_table_configured_impl(
     }
     let dataset =
         dataset_with_model_schema_from_encoded(model, &source)?;
-    predict_dataset_with_options_impl(model, model_class, dataset, &options)
+    predict_dataset_with_options_impl(model, dataset, &options)
         .map_err(PredictError::Other)
 }
 
@@ -3955,14 +3947,22 @@ fn predict_array_impl(
 
 fn predict_dataset_with_options_impl(
     model: &FittedModel,
-    model_class: PredictModelClass,
     dataset: EncodedDataset,
     options: &PyPredictOptions,
 ) -> Result<TablePrediction, String> {
-    if matches!(model_class, PredictModelClass::Survival) {
-        return predict_table_survival(model, &dataset, options);
+    let table_options = options.for_table()?;
+    match &options.time_grid {
+        Some(times) => {
+            let surfaces =
+                gam_predict::predict_survival_surfaces(model, &dataset, &table_options, times)?;
+            Ok(TablePrediction::Survival {
+                surfaces,
+                level: options.interval,
+            })
+        }
+        None => gam_predict::predict_table(model, &dataset, &table_options)
+            .map(TablePrediction::Point),
     }
-    gam_predict::predict_table(model, &dataset, &options.for_table()?).map(TablePrediction::Point)
 }
 
 fn predict_encoded_table_conformal_impl(
@@ -4188,32 +4188,166 @@ fn generative_replicates_encoded_impl(
     Ok((draws.into_raw_vec_and_offset().0, n_rows))
 }
 
-/// A table prediction as the engine produced it. Point payloads cross to
-/// Python as a dict of numpy columns; survival and competing-risks payloads
-/// keep their structured serializers and are decoded here, in Rust, so every
-/// `predict_table` result reaches Python as the same kind of object.
+/// A table prediction as the library returned it.
 enum TablePrediction {
     Point(gam_predict::Prediction),
-    Survival(String),
-    CompetingRisks(String),
+    Survival {
+        surfaces: gam_predict::SurvivalSurfaces,
+        level: Option<f64>,
+    },
 }
 
 impl TablePrediction {
     fn into_py(self, py: Python<'_>, model: &FittedModel) -> PyResult<PyObject> {
-        let (decoded, class) = match self {
-            Self::Point(prediction) => return prediction_into_py(py, model, prediction),
-            Self::Survival(raw) => (
-                survival_prediction_payload_from_json(py, &raw)?,
-                "survival_prediction",
-            ),
-            Self::CompetingRisks(raw) => (
-                competing_risks_prediction_payload_from_json(py, &raw)?,
-                "competing_risks_prediction",
-            ),
-        };
-        decoded.bind(py).cast::<PyDict>()?.set_item("class", class)?;
-        Ok(decoded)
+        match self {
+            Self::Point(prediction) => prediction_into_py(py, model, prediction),
+            Self::Survival { surfaces, level } => {
+                survival_surfaces_into_py(py, model, surfaces, level)
+            }
+        }
     }
+}
+
+/// Whether the model predicts the probability of each row's own window, and so has no surfaces over
+/// a time grid.
+fn predicts_own_window(model: &FittedModel) -> bool {
+    matches!(
+        model.payload().family_state,
+        FittedFamily::LatentSurvival { .. } | FittedFamily::LatentBinary { .. }
+    )
+}
+
+/// `parts` joined along their first axis, as one array.
+fn stacked_into_py<D: ndarray::RemoveAxis>(
+    py: Python<'_>,
+    parts: &[ndarray::Array<f64, D>],
+) -> PyResult<PyObject> {
+    let views: Vec<_> = parts.iter().map(|part| part.view()).collect();
+    let stacked = ndarray::concatenate(Axis(0), &views)
+        .map_err(|error| py_value_error(format!("survival surfaces of unequal shape: {error}")))?;
+    Ok(stacked.into_pyarray(py).into_any().unbind())
+}
+
+/// Hands survival surfaces to Python as float64 arrays under the names of gamfit's
+/// `SurvivalPrediction` and `CompetingRisksPrediction` fields. A field the prediction does not have
+/// is left out. The causes of competing risks are stacked along the rows.
+fn survival_surfaces_into_py(
+    py: Python<'_>,
+    model: &FittedModel,
+    surfaces: gam_predict::SurvivalSurfaces,
+    level: Option<f64>,
+) -> PyResult<PyObject> {
+    let out = PyDict::new(py);
+    out.set_item("model_class", prediction_model_class_label(model))?;
+    let mut columns = surfaces.columns();
+    let restricted = surfaces.restricted_mean();
+    if let Some(mean) = &restricted {
+        out.set_item("rmst_tau", mean.tau)?;
+    }
+    match surfaces {
+        gam_predict::SurvivalSurfaces::SingleEvent(result) => {
+            out.set_item("class", "survival_prediction")?;
+            columns.extend(restricted.map(|mean| ("rmst".to_string(), mean.values.to_vec())));
+            out.set_item("times", result.times.into_pyarray(py))?;
+            for (name, surface) in [
+                ("hazard", Some(result.hazard)),
+                ("survival", Some(result.survival)),
+                ("cumulative_hazard", Some(result.cumulative_hazard)),
+                ("survival_se", result.survival_se),
+                ("survival_lower", result.survival_lower),
+                ("survival_upper", result.survival_upper),
+            ] {
+                if let Some(surface) = surface {
+                    out.set_item(name, surface.into_pyarray(py))?;
+                }
+            }
+            let rows = result.linear_predictor.len();
+            out.set_item("linear_predictor", result.linear_predictor.into_pyarray(py))?;
+            if let Some(eta_se) = result.eta_se {
+                out.set_item("eta_se", eta_se.into_pyarray(py))?;
+            }
+            out.set_item("covariance_source", result.covariance_source.map(|mode| mode.as_str()))?;
+            let (names, values): (Vec<String>, Vec<Vec<f64>>) = columns.into_iter().unzip();
+            out.set_item("parameter_names", PyTuple::new(py, names)?)?;
+            let parameters =
+                Array2::from_shape_fn((rows, values.len()), |(row, column)| values[column][row]);
+            out.set_item("parameters", parameters.into_pyarray(py))?;
+        }
+        gam_predict::SurvivalSurfaces::CompetingRisks(result) => {
+            out.set_item("class", "competing_risks_prediction")?;
+            columns
+                .extend(restricted.map(|mean| ("rmst_overall".to_string(), mean.values.to_vec())));
+            out.set_item(
+                "likelihood_mode",
+                gam::families::survival::construction::survival_likelihood_modename(
+                    result.likelihood_mode,
+                ),
+            )?;
+            out.set_item("interval_level", level)?;
+            out.set_item("covariance_source", result.covariance_source.map(|mode| mode.as_str()))?;
+            out.set_item("endpoint_names", PyTuple::new(py, result.endpoint_names)?)?;
+            out.set_item("times", result.times.into_pyarray(py))?;
+            let mut by_cause = vec![
+                ("hazard", Some(result.hazard)),
+                ("survival", Some(result.survival)),
+                ("cumulative_hazard", Some(result.cumulative_hazard)),
+                ("cif", Some(result.cif)),
+                ("hazard_se", result.hazard_se),
+                ("survival_se", result.survival_se),
+                ("cumulative_hazard_se", result.cumulative_hazard_se),
+                ("cif_se", result.cif_se),
+            ];
+            let mut overall = vec![
+                ("overall_survival", Some(result.overall_survival)),
+                ("overall_survival_se", result.overall_survival_se),
+            ];
+            let mut index = vec![
+                ("linear_predictor", Some(result.linear_predictor)),
+                ("eta_se", result.eta_se),
+            ];
+            if let Some(bands) = result.bands {
+                by_cause.extend([
+                    ("hazard_lower", Some(bands.hazard_lower)),
+                    ("hazard_upper", Some(bands.hazard_upper)),
+                    ("survival_lower", Some(bands.survival_lower)),
+                    ("survival_upper", Some(bands.survival_upper)),
+                    ("cumulative_hazard_lower", Some(bands.cumulative_hazard_lower)),
+                    ("cumulative_hazard_upper", Some(bands.cumulative_hazard_upper)),
+                    ("cif_lower", Some(bands.cif_lower)),
+                    ("cif_upper", Some(bands.cif_upper)),
+                ]);
+                overall.extend([
+                    ("overall_survival_lower", Some(bands.overall_survival_lower)),
+                    ("overall_survival_upper", Some(bands.overall_survival_upper)),
+                ]);
+                index.extend([
+                    ("eta_lower", Some(bands.eta_lower)),
+                    ("eta_upper", Some(bands.eta_upper)),
+                ]);
+            }
+            for (name, surfaces) in by_cause {
+                if let Some(surfaces) = surfaces {
+                    out.set_item(name, stacked_into_py(py, &surfaces)?)?;
+                }
+            }
+            for (name, values) in index {
+                if let Some(values) = values {
+                    out.set_item(name, stacked_into_py(py, &values)?)?;
+                }
+            }
+            for (name, surface) in overall {
+                if let Some(surface) = surface {
+                    out.set_item(name, surface.into_pyarray(py))?;
+                }
+            }
+            let named = PyDict::new(py);
+            for (name, values) in columns {
+                named.set_item(name, values.into_pyarray(py))?;
+            }
+            out.set_item("columns", named)?;
+        }
+    }
+    Ok(out.into_any().unbind())
 }
 
 /// Hands a prediction to Python: the facts its shaper reads off the model, the provenance that is
@@ -4223,10 +4357,9 @@ fn prediction_into_py(
     model: &FittedModel,
     prediction: gam_predict::Prediction,
 ) -> PyResult<PyObject> {
-    let class = model.predict_model_class();
     let out = PyDict::new(py);
     out.set_item("model_class", prediction_model_class_label(model))?;
-    out.set_item("point_column", class.point_column())?;
+    out.set_item("point_column", model.prediction_point_column())?;
     out.set_item("point_shape", model.prediction_point_shape())?;
     if let Some(curves) = model.expectile_curve_columns() {
         out.set_item("point_columns", curves)?;

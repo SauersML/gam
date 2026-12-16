@@ -109,14 +109,19 @@ location-scale models that expose a fitted response-side scale add
 `posterior_mean_standard_error` (posterior SD of the response),
 `posterior_mean_lower`, and `posterior_mean_upper`. Survival predictions write `eta`,
 `survival_prob_plugin` (the plug-in `S(η̂)`), `survival_prob` (the posterior
-mean `E[S(η)]`), `failure_prob`, and `risk_score`. With `--uncertainty` they
-add `eta_std_error` (posterior SD of η), `std_error` (posterior SD of
-`survival_prob`), `mean_lower`, and `mean_upper`; the latent-window survival
-table integrates over the joint posterior of η and the window's baseline and
-has no single η SD, so it omits `eta_std_error`. Transformation-normal and
-Bernoulli marginal-slope predictions write `linear_predictor`, `mean_plugin` and
-`mean`; with `--uncertainty` they add `eta_std_error`, `std_error`, `mean_lower`
-and `mean_upper`. `Model.predict` returns the same columns in the same order.
+mean `E[S(η)]`), and `failure_prob`, all at each row's own exit time. With
+`--uncertainty` they add `eta_std_error` (posterior SD of η), `std_error`
+(posterior SD of `survival_prob`), `mean_lower`, and `mean_upper`. A latent
+survival model predicts the survival of each row's own window; its law spans η
+and the window's baseline and has no single η SD, so it omits `eta_std_error`.
+Competing-risks predictions write `eta_<cause>` and `failure_prob_<cause>` (the
+cumulative incidence) per cause and `overall_survival`; with `--uncertainty`,
+each is followed by its `_std_error`, `_lower` and `_upper`.
+Transformation-normal, Bernoulli marginal-slope and latent binary predictions
+write `linear_predictor`, `mean_plugin` and `mean`; with `--uncertainty` they add
+`eta_std_error` (not latent binary), `std_error`, `mean_lower` and `mean_upper`.
+`Model.predict` returns the same columns in the same order, except that a
+survival model other than the latent ones returns its surfaces over a time grid.
 
 ## Sample and Generate
 

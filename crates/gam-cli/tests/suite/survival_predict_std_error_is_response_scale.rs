@@ -82,7 +82,6 @@ fn survival_predict_std_error_is_the_survival_posterior_sd() {
             "survival_prob_plugin",
             "survival_prob",
             "failure_prob",
-            "risk_score",
             "eta_std_error",
             "std_error",
             "mean_lower",

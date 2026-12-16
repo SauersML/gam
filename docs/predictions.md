@@ -459,8 +459,12 @@ curve, so its band evaluates that integral at each posterior node.
 
 Covariance selection is exact. Omitting `covariance_mode` means required
 smoothing-corrected covariance; if the fit has only conditional covariance,
-prediction raises instead of silently substituting it. Latent and
-latent-binary survival still do not expose these surfaces.
+prediction raises instead of silently substituting it.
+
+Latent and latent-binary models have no survival curve to expose: they predict
+the probability of each row's own window. `predict` returns that probability,
+the window's survival or, for `"latent-binary"`, the event's probability, and
+with `interval=` a table that adds its posterior standard error and central band.
 
 ### Competing-risks CIF
 

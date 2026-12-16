@@ -1,11 +1,12 @@
 //! A saved model's prediction on a table: the function behind `gam predict` and gamfit's
-//! `Model.predict` for every model class but survival, whose surfaces are
-//! [`gam_models::survival::predict`]'s.
+//! `Model.predict` for every model class. A survival model is predicted at each row's own exit time;
+//! its surfaces over a time grid are [`crate::predict_survival_surfaces`].
 //!
 //! Rows are predicted in chunks whose size depends on the coefficient count alone, so the memory
 //! beyond the table and the published columns does not grow with the number of rows.
 
 use crate::interval_policy::{PredictionRequest, resolve_prediction_request};
+use crate::survival_table::SurvivalPass;
 use crate::{
     FittedModelPredictExt, InferenceCovarianceMode, IntervalReference, PointCovarianceProvenance,
     PredictableModel, joint_expectile_curves,
@@ -37,6 +38,25 @@ pub struct PredictOptions<'a> {
     /// Columns read in place of the model's saved offset columns.
     pub offset_column: Option<&'a str>,
     pub noise_offset_column: Option<&'a str>,
+}
+
+impl PredictOptions<'_> {
+    /// The mean and noise offsets of the table's rows, from the columns named here or saved with the
+    /// model.
+    pub(crate) fn offsets(
+        &self,
+        model: &FittedModel,
+        table: &EncodedDataset,
+        col_map: &HashMap<String, usize>,
+    ) -> Result<(Array1<f64>, Array1<f64>), String> {
+        resolve_prediction_offsets(
+            model,
+            table,
+            col_map,
+            self.offset_column.or(model.offset_column.as_deref()),
+            self.noise_offset_column.or(model.noise_offset_column.as_deref()),
+        )
+    }
 }
 
 /// Named columns, one value per row in publication order, and the covariance behind them.
@@ -150,6 +170,11 @@ pub fn predict_table(
             .ok_or_else(|| format!("prediction data is missing the model's feature column '{name}'"))
     };
     let rows = table.values.nrows();
+    if model.predict_model_class() == PredictModelClass::Survival {
+        let pass = SurvivalPass::new(model, table, &col_map, options)?;
+        let chunk = chunk_rows(saved_fit_result(model)?.beta.len());
+        return in_row_chunks(rows, chunk, |rows| pass.predict(rows));
+    }
     if (model.spline_scan.is_some() || model.residual_cascade.is_some())
         && options.offset_column.or(options.noise_offset_column).is_some()
     {
@@ -184,12 +209,7 @@ pub fn predict_table(
         );
     }
 
-    let offset_column = options.offset_column.or(model.offset_column.as_deref());
-    let noise_offset_column = options
-        .noise_offset_column
-        .or(model.noise_offset_column.as_deref());
-    let (offset, noise_offset) =
-        resolve_prediction_offsets(model, table, &col_map, offset_column, noise_offset_column)?;
+    let (offset, noise_offset) = options.offsets(model, table, &col_map)?;
     let predictor = model.predictor().map_err(|reason| {
         format!(
             "the saved {} model could not construct a predictor: {reason}",
@@ -208,18 +228,29 @@ pub fn predict_table(
         col_map: &col_map,
         offset: &offset,
         noise_offset: &noise_offset,
-        noise_offset_supplied: noise_offset_column.is_some(),
+        noise_offset_supplied: options
+            .noise_offset_column
+            .or(model.noise_offset_column.as_deref())
+            .is_some(),
         weights: weights.as_ref(),
         level: options.level,
         observation_interval: options.observation_interval,
     };
-    let chunk = chunk_rows(fit.beta.len());
+    in_row_chunks(rows, chunk_rows(fit.beta.len()), |rows| pass.predict(rows))
+}
+
+/// Predicts `rows` rows in parallel, `chunk` at a time, and joins the parts in row order.
+fn in_row_chunks(
+    rows: usize,
+    chunk: usize,
+    predict: impl Fn(Range<usize>) -> Result<Prediction, String> + Sync,
+) -> Result<Prediction, String> {
     let starts: Vec<usize> = (0..rows.max(1)).step_by(chunk).collect();
     let parts = starts
         .into_par_iter()
         .map(|start| {
             let end = (start + chunk).min(rows);
-            pass.predict(start..end).map_err(|error| {
+            predict(start..end).map_err(|error| {
                 if rows > chunk {
                     format!("{error} (rows are counted from row {start} of the table)")
                 } else {

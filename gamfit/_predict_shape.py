@@ -38,10 +38,7 @@ from __future__ import annotations
 from typing import Any
 
 from ._binding import rust_module
-from ._survival import (
-    competing_risks_prediction_from_ffi_payload,
-    survival_prediction_from_ffi_payload,
-)
+from ._survival import survival_prediction_from_ffi_payload
 
 
 def wants_table(
@@ -87,20 +84,18 @@ def shape_predict_response(
 ) -> Any:
     """Dispatch a ``predict_table`` payload to the right per-class shaper.
 
-    Survival and competing-risks payloads are recognised by their class
-    discriminator and routed to their structured containers. Every Survival
-    predict class takes that route in Rust, so every remaining payload is a
-    point payload dispatched on the Rust ``point_shape``. The dispatcher never
+    Survival surfaces, of one cause or of competing ones, carry a ``class`` and
+    go to their structured containers. Every other payload is a point payload
+    dispatched on the Rust ``point_shape``; latent survival and latent binary
+    models are among them, since they predict the probability of each row's own
+    window. The dispatcher never
     decides shape itself — it picks a shaper and the shaper consults
     :func:`wants_table`.
     """
-    payload_class = payload.get("class")
-    if payload_class == "survival_prediction":
+    if "class" in payload:
         return survival_prediction_from_ffi_payload(
             payload, id_column=id_column, row_ids=row_ids
         )
-    if payload_class == "competing_risks_prediction":
-        return competing_risks_prediction_from_ffi_payload(payload)
 
     # Rust already ordered the columns and handed each one over as a float64
     # array, so nothing here re-encodes or re-orders the payload.

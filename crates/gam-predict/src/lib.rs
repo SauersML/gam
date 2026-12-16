@@ -12,6 +12,7 @@ pub mod partial_effect;
 pub mod posterior_bands;
 pub mod posterior_predict;
 pub mod response_geometry;
+pub mod survival_table;
 pub mod table;
 pub mod term_diagnostics;
 pub mod topology_selection;
@@ -27,6 +28,7 @@ pub use gam_problem::dispersion_cov::se_from_covariance;
 pub use generative::*;
 pub use posterior_bands::*;
 pub use posterior_predict::*;
+pub use survival_table::{SurvivalSurfaces, predict_survival_surfaces};
 pub use table::*;
 
 use crate::binomial_location_scale::BinomialLocationScalePredictor;

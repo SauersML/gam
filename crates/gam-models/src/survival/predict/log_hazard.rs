@@ -340,6 +340,52 @@ impl<'a> LogHazardModel<'a> {
         Ok(chunks.into_iter().flat_map(|(_, part)| part).collect())
     }
 
+    /// The central interval at `level` of [`Self::exit_index`], whose posterior moments are `moments`,
+    /// in every row.
+    fn exit_band(
+        &self,
+        cause: usize,
+        law: &CoefficientLaw,
+        moments: &Array1<PosteriorMoment>,
+        level: f64,
+    ) -> Result<(Array1<f64>, Array1<f64>), SurvivalPredictError> {
+        let (lower, upper): (Vec<f64>, Vec<f64>) = if law.is_normal() {
+            let z = gam_math::probability::standard_normal_quantile(0.5 + 0.5 * level)?;
+            let interval = |moment: &PosteriorMoment| {
+                let spread = z * moment.variance().sqrt();
+                (moment.mean() - spread, moment.mean() + spread)
+            };
+            moments.iter().map(interval).unzip()
+        } else {
+            let functionals = Functionals {
+                scales: vec![FunctionalScale::Unbounded],
+                banded: vec![0],
+                level,
+            };
+            let block = &self.blocks[cause];
+            let split = block.start + self.time.width();
+            let chunks = map_row_chunks(self.rows(), NODE_CHUNK_FUNCTIONALS, |rows| {
+                let chunk = self.chunk(rows)?;
+                let offset = (&chunk.exit.level_offset + &chunk.offset).insert_axis(Axis(1));
+                let integrated = law.integrate(
+                    chunk.rows.len(),
+                    &functionals,
+                    &|nodes| {
+                        let time = nodes.slice(s![.., block.start..split]);
+                        let covariates = nodes.slice(s![.., split..block.end]);
+                        Ok(chunk.exit.level.dot(&time.t())
+                            + chunk.covariates.dot(&covariates.t())
+                            + &offset)
+                    },
+                    &|index: &Array2<f64>, node, row, values| values[0] = index[[row, node]],
+                )?;
+                Ok(integrated.into_iter().map(|row| row.bands[0]).collect::<Vec<_>>())
+            })?;
+            chunks.into_iter().flat_map(|(_, band)| band).unzip()
+        };
+        Ok((lower.into(), upper.into()))
+    }
+
     /// The exact normal law of `(w, w')` in every cell of the chunk under a normal coefficient
     /// posterior, `rows × time rows`, or `rows × 1` where every data row has its own time row.
     fn index_laws(
@@ -583,6 +629,11 @@ impl<'a> LogHazardModel<'a> {
         let mut out = CompetingRisksMoments::origin(causes, self.rows(), columns, band_level);
         for (cause, moments) in out.linear_predictor.iter_mut().enumerate() {
             *moments = self.exit_moments(cause, law)?;
+            if let (Some(bands), Some(level)) = (out.bands.as_mut(), band_level) {
+                let (lower, upper) = self.exit_band(cause, law, moments, level)?;
+                bands.eta_lower.push(lower);
+                bands.eta_upper.push(upper);
+            }
         }
 
         // The surfaces of one cause at one time. Under a normal law they are closed forms; the

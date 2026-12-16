@@ -2,13 +2,12 @@ use gam::smooth::BoundedCoefficientPriorSpec;
 use super::{
     CliError, CliFirthValidation,
     LikelihoodSpec, LinkChoice, LinkMode,
-    ResponseFamily, SavedModel, SurvivalLikelihoodMode,
+    ResponseFamily, SavedModel,
     compact_fit_result_for_batch,
     fit_required_columns, formula_columns, IdColumn, load_datasetwith_model_schema_extra, parse_formula,
     parse_surv_response, parse_survival_time_basis_config, predict_gam,
     validate_cli_firth_configuration, validate_fit_args_preflight,
     write_prediction_csv,
-    write_survival_binary_prediction_csv, write_survival_prediction_csv, ResponseBand,
 };
 use super::{
     Cli, Command, FitArgs, GenerateArgs, InferenceCovarianceMode, PredictArgs, SampleArgs,
@@ -58,7 +57,10 @@ use gam::families::survival::location_scale::{
     project_onto_linear_constraints,
 };
 use gam::families::survival::lognormal_kernel::FrailtyScale;
-use gam::families::survival::predict::saved_baseline_timewiggle_components;
+use gam::families::survival::SurvivalLikelihoodMode;
+use gam::families::survival::predict::{
+    require_saved_survival_likelihood_mode, saved_baseline_timewiggle_components,
+};
 use gam::families::wiggle::monotone_wiggle_basis_with_derivative_order;
 use gam::generative::sampleobservation_seeded_replicates;
 use gam::inference::data::{
@@ -90,7 +92,8 @@ use gam::types::{
     ResponseColumnKind, StandardLink, WigglePenaltyConfig,
 };
 use gam_predict::{
-    FittedModelPredictExt, PredictableModel, SavedGenerativeInput, generative_spec_for_saved_model,
+    FittedModelPredictExt, PredictOptions, PredictableModel, SavedGenerativeInput,
+    generative_spec_for_saved_model, predict_table,
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, array, s};
 use rand::SeedableRng;
@@ -101,7 +104,6 @@ use std::fs;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 
 /// Saved-fit fixtures: rebuild a `UnifiedFitResult` from saved summary parts, the
@@ -2328,20 +2330,10 @@ fn cli_surv_predict_noise_routes_to_survival_location_scale() {
 
     let pred_text = fs::read_to_string(&pred_path)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "read survival prediction csv", e));
-    // Exact header pin (the writer's column order is deterministic): a
-    // substring check could pass with reordered/renamed/duplicated columns.
-    //
-    // Two columns changed with #2670. `survival_prob_plugin` is new: with no
-    // `--mode` to select an estimand, the plug-in is published BY NAME beside
-    // the posterior mean. And the `std_error`/band columns are gone from a
-    // request that did not ask for uncertainty: they used to ride along
-    // because `mode == PosteriorMean` (the default) was itself the switch that
-    // built the uncertainty object, so every default predict paid for a band
-    // it never requested. `--uncertainty` is now the only switch, as it
-    // already was for the estimand-explicit schema (#2136).
+    // Both estimands by name (#2670), and no band that was not asked for (#2136).
     let header = pred_text.lines().next().unwrap_or("");
     assert_eq!(
-        header, "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score",
+        header, "eta,survival_prob_plugin,survival_prob,failure_prob",
         "posterior-mean survival prediction header drifted"
     );
 }
@@ -2548,28 +2540,10 @@ fn cli_bernoulli_marginal_slope_fit_saves_covariance_so_default_predict_succeeds
     let pred_text = fs::read_to_string(&pred_path)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "read prediction csv", e));
     let header = pred_text.lines().next().unwrap_or("");
-    // The bernoulli marginal slope reports an EVENT probability -- its
-    // likelihood is `binomial_probit()` and `mean_from_eta` is
-    // `eta.mapv(normal_cdf)` -- so the CLI writes the survival-BINARY schema,
-    // which keeps `mean` and adds the derived probabilities beside it. The
-    // plain-survival header this used to expect belongs to a model whose mean
-    // already IS a survival probability, and it drops the `mean` column that
-    // `csv_value_at` reads back elsewhere in this file. `mean_plugin` leads the
-    // pair: the plug-in is published by name rather than selected by a mode
-    // (#2670).
-    //
-    // And `uncertainty: false` is point-only by contract:
-    // `resolve_prediction_request` routes through
-    // `PosteriorMeanOptions::point_only()` absent a confidence level, because
-    // "passing a confidence level is the switch that populates SE/bounds"
-    // (#2136). So the default predict carries no `std_error`/bands, and the
-    // banded schema is asserted separately below. The score derivatives follow
-    // the risk score: they are integrated over the same posterior nodes
-    // (00258e517c).
+    // Both estimands by name (#2670), and no band that was not asked for (#2136).
     assert_eq!(
         header,
-        "eta,mean_plugin,mean,event_prob,failure_prob,survival_prob,risk_score,\
-         mean_score_derivative,probit_score_derivative",
+        "linear_predictor,mean_plugin,mean,mean_score_derivative,probit_score_derivative",
         "posterior-mean marginal-slope prediction header drifted"
     );
 }
@@ -5418,212 +5392,6 @@ fn build_termspec_honors_explicit_duchon_power_and_builds_well_posed() {
 }
 
 #[test]
-fn survival_prediction_csv_includes_explicit_semantics_columns() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_survival_pred_schema_{ts}.csv"));
-
-    let eta: Array1<f64> = array![0.5, -0.25];
-    let surv = eta.mapv(|v| (-v.exp()).exp().clamp(0.0, 1.0));
-    write_survival_prediction_csv(&path, None, eta.view(), surv.view(), surv.view(), None, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival prediction csv", e));
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header, "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score",
-        "survival output schema changed unexpectedly"
-    );
-
-    remove_temp_file(&path);
-}
-
-#[test]
-fn survival_binary_prediction_csv_includes_explicit_semantics_columns() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_survival_binary_pred_schema_{ts}.csv"));
-
-    let eta: Array1<f64> = array![0.5, -0.25];
-    let event = array![0.7, 0.2];
-    write_survival_binary_prediction_csv(&path, None, eta.view(), event.view(), event.view(), None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival binary prediction csv", e));
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header, "eta,mean_plugin,mean,event_prob,failure_prob,survival_prob,risk_score",
-        "survival binary output schema changed unexpectedly"
-    );
-
-    remove_temp_file(&path);
-}
-
-#[test]
-fn survival_prediction_csv_publishes_eta_and_survival_standard_errors_by_name() {
-    // `std_error` is the posterior SD of the published `survival_prob`, the
-    // response-scale quantity every prediction table's `std_error` carries;
-    // the link-scale SD of `eta` rides under its own `eta_std_error` name.
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_survival_pred_band_{ts}.csv"));
-
-    let eta: Array1<f64> = array![0.5, -0.25];
-    let surv = eta.mapv(|v| (-v.exp()).exp().clamp(0.0, 1.0));
-    let eta_se = array![0.25, 0.375];
-    let survival_se = array![0.0625, 0.125];
-    let lower = array![0.3, 0.4];
-    let upper = array![0.9, 0.8];
-    write_survival_prediction_csv(
-        &path,
-        None,
-        eta.view(),
-        surv.view(),
-        surv.view(),
-        Some(eta_se.view()),
-        Some(ResponseBand {
-            std_error: survival_se.view(),
-            lower: lower.view(),
-            upper: upper.view(),
-        }),
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival prediction csv with band", e));
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header,
-        "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score,eta_std_error,std_error,mean_lower,mean_upper",
-    );
-    // Every value here is a dyadic rational, so the `{:.12}` cell is exact.
-    for row in 0..2 {
-        assert_eq!(csv_value_at(&path, row, "eta_std_error"), eta_se[row]);
-        assert_eq!(csv_value_at(&path, row, "std_error"), survival_se[row]);
-    }
-
-    // The latent window integrates over the local posterior of
-    // `(eta, q_entry, q_exit)` and has no single eta SD: its table carries the
-    // survival band alone.
-    write_survival_prediction_csv(
-        &path,
-        None,
-        eta.view(),
-        surv.view(),
-        surv.view(),
-        None,
-        Some(ResponseBand {
-            std_error: survival_se.view(),
-            lower: lower.view(),
-            upper: upper.view(),
-        }),
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write latent-window survival csv", e));
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    assert_eq!(
-        text.lines().next().unwrap_or(""),
-        "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score,std_error,mean_lower,mean_upper",
-    );
-
-    remove_temp_file(&path);
-}
-
-#[test]
-fn prediction_band_refuses_partial_parts_as_an_internal_error() {
-    // A band is its SD and both bounds together. An evaluator that returned
-    // part of one broke its own contract; that is an internal error, never a
-    // smaller table and never the formula category a caller could fix.
-    let se = array![0.1];
-    let lower = array![0.2];
-    let upper = array![0.9];
-    let partial = [
-        (Some(se.view()), Some(lower.view()), None),
-        (Some(se.view()), None, Some(upper.view())),
-        (None, Some(lower.view()), Some(upper.view())),
-        (Some(se.view()), None, None),
-        (None, Some(lower.view()), None),
-        (None, None, Some(upper.view())),
-    ];
-    for (std_error, lower, upper) in partial {
-        let presence = (std_error.is_some(), lower.is_some(), upper.is_some());
-        match ResponseBand::from_parts(std_error, lower, upper) {
-            Err(CliError::Internal { .. }) => {}
-            Err(other) => panic!("partial band {presence:?}: wrong category {other:?}"),
-            Ok(band) => panic!(
-                "partial band {presence:?} was accepted (band present: {})",
-                band.is_some()
-            ),
-        }
-    }
-    let whole = ResponseBand::from_parts(Some(se.view()), Some(lower.view()), Some(upper.view()))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "whole band", e));
-    assert!(whole.is_some());
-    let absent = ResponseBand::from_parts(None, None, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "absent band", e));
-    assert!(absent.is_none());
-}
-
-#[test]
-fn survival_binary_prediction_csv_publishes_the_event_probability_band() {
-    // The band is on `mean`: its posterior SD under `std_error`, beside the bounds.
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_survival_binary_pred_band_{ts}.csv"));
-
-    let eta: Array1<f64> = array![0.5, -0.25];
-    let event = array![0.75, 0.25];
-    let event_se = array![0.0625, 0.03125];
-    let lower = array![0.5, 0.125];
-    let upper = array![0.875, 0.375];
-    write_survival_binary_prediction_csv(
-        &path,
-        None,
-        eta.view(),
-        event.view(),
-        event.view(),
-        Some(ResponseBand {
-            std_error: event_se.view(),
-            lower: lower.view(),
-            upper: upper.view(),
-        }),
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "write survival binary prediction csv with band", e
-        )
-    });
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header,
-        "eta,mean_plugin,mean,event_prob,failure_prob,survival_prob,risk_score,std_error,mean_lower,mean_upper",
-    );
-    for row in 0..2 {
-        assert_eq!(csv_value_at(&path, row, "std_error"), event_se[row]);
-    }
-
-    remove_temp_file(&path);
-}
-
-#[test]
 fn prediction_csv_leads_with_the_id_column() {
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join("predictions.csv");
@@ -6730,8 +6498,25 @@ fn saved_baseline_timewiggle_components_return_none_without_metadata() {
     assert!(got.is_none());
 }
 
+/// Two rows of `entry` and `exit` times.
+fn entry_exit_table() -> gam_data::EncodedDataset {
+    let column = |name: &str| SchemaColumn {
+        name: name.to_string(),
+        kind: ColumnKindTag::Continuous,
+        levels: vec![],
+    };
+    gam_data::EncodedDataset {
+        headers: vec!["entry".to_string(), "exit".to_string()],
+        values: array![[10.0, 20.0], [12.0, 24.0]],
+        schema: DataSchema {
+            columns: vec![column("entry"), column("exit")],
+        },
+        column_kinds: vec![ColumnKindTag::Continuous; 2],
+    }
+}
+
 #[test]
-fn run_predict_survival_supports_saved_baseline_timewiggle_model() {
+fn predict_table_supports_a_saved_baseline_timewiggle_model() {
     let age_entry = array![10.0, 12.0];
     let age_exit = array![20.0, 24.0];
     let baseline_cfg = SurvivalBaselineConfig {
@@ -6808,54 +6593,10 @@ fn run_predict_survival_supports_saved_baseline_timewiggle_model() {
         vec![(0.0, 0.0); 2],
     );
     payload.resolved_termspec = Some(empty_termspec());
-    payload.data_schema = Some(DataSchema {
-        columns: vec![
-            SchemaColumn {
-                name: "entry".to_string(),
-                kind: ColumnKindTag::Continuous,
-                levels: vec![],
-            },
-            SchemaColumn {
-                name: "exit".to_string(),
-                kind: ColumnKindTag::Continuous,
-                levels: vec![],
-            },
-        ],
-    });
+    payload.data_schema = Some(entry_exit_table().schema);
     let model = SavedModel::from_payload(payload);
-    let data = array![[10.0, 20.0], [12.0, 24.0]];
-    let col_map = HashMap::from([("entry".to_string(), 0usize), ("exit".to_string(), 1usize)]);
-    let out_dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let out_path = out_dir.path().join("survival_baseline_timewiggle_pred.csv");
-    let args = PredictArgs {
-        model: PathBuf::from("unused.model.json"),
-        new_data: PathBuf::from("unused.csv"),
-        out: out_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        observation_interval: false,
-        // The fit's published definition: these fixtures carry a conditional
-        // covariance only, and naming `SmoothingCorrected` is a requirement the
-        // fit refuses (#2779). The posterior-mean point needs a backend the
-        // model actually has.
-        covariance_mode: None,
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    };
-    super::run_predict_survival(
-        &args,
-        &model,
-        data.view(),
-        &col_map,
-        None,
-        &Array1::zeros(data.nrows()),
-        &Array1::zeros(data.nrows()),
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "survival predict with timewiggle", e));
+    let prediction = predict_table(&model, &entry_exit_table(), &PredictOptions::default())
+        .unwrap_or_else(|e| panic!("{} failed: {:?}", "survival predict with timewiggle", e));
     let (_, exit_w, _) = saved_baseline_timewiggle_components(
         &eta_entry,
         &eta_exit,
@@ -6872,38 +6613,23 @@ fn run_predict_survival_supports_saved_baseline_timewiggle_model() {
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "expected survival predict", e));
 
-    let mut rdr = csv::Reader::from_path(&out_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "open prediction csv", e));
-    let rows = rdr
-        .deserialize::<BTreeMap<String, String>>()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse prediction csv", e));
-    assert_eq!(rows.len(), 2);
-    for i in 0..rows.len() {
-        let eta = rows[i]["eta"]
-            .parse::<f64>()
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "eta should parse", e));
-        // The library expectation is the plug-in `S(η̂)`; the CSV publishes it by
-        // name beside the posterior-mean `survival_prob`.
-        let survival_prob = rows[i]["survival_prob_plugin"]
-            .parse::<f64>()
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "survival_prob_plugin should parse", e));
-        assert!(
-            (eta - expected.eta[i]).abs() <= 1e-12,
-            "row {i}: eta mismatch: got {eta}, expected {}",
-            expected.eta[i]
-        );
-        let expected_survival_prob = expected.mean[i].clamp(0.0, 1.0);
-        assert!(
-            (survival_prob - expected_survival_prob).abs() <= 1e-12,
-            "row {i}: survival_prob mismatch: got {survival_prob}, expected {expected_survival_prob}",
-        );
+    // The expectation is the plug-in `S(η̂)`, published by name beside the posterior mean.
+    for (column, expected) in [("eta", &expected.eta), ("survival_prob_plugin", &expected.mean)] {
+        let published = prediction.column(column).expect("a survival column");
+        assert_eq!(published.len(), 2);
+        for (row, (published, expected)) in published.iter().zip(expected).enumerate() {
+            assert!(
+                (published - expected).abs() <= 1e-12,
+                "row {row} `{column}`: got {published}, expected {expected}"
+            );
+        }
     }
 }
 
 #[test]
-fn run_predict_survival_supports_saved_latent_survival_model() {
-    let data = array![[10.0, 20.0], [12.0, 24.0]];
+fn predict_table_supports_saved_latent_window_models() {
+    let table = entry_exit_table();
+    let data = &table.values;
     let age_entry = data.column(0).to_owned();
     let age_exit = data.column(1).to_owned();
     let time_cfg = gam::families::survival::construction::SurvivalTimeBasisConfig::ISpline {
@@ -6987,54 +6713,7 @@ fn run_predict_survival_supports_saved_latent_survival_model() {
     payload.resolved_termspec = Some(empty_termspec());
     let model = SavedModel::from_payload(payload);
 
-    let col_map = HashMap::from([("entry".to_string(), 0usize), ("exit".to_string(), 1usize)]);
-    let out_dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let out_path = out_dir.path().join("latent_survival_pred.csv");
-    let args = PredictArgs {
-        model: PathBuf::from("unused.model.json"),
-        new_data: PathBuf::from("unused.csv"),
-        out: out_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        observation_interval: false,
-        // The fit's published definition: these fixtures carry a conditional
-        // covariance only, and naming `SmoothingCorrected` is a requirement the
-        // fit refuses (#2779). The posterior-mean point needs a backend the
-        // model actually has.
-        covariance_mode: None,
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    };
-
-    super::run_predict_survival(
-        &args,
-        &model,
-        data.view(),
-        &col_map,
-        None,
-        &Array1::zeros(data.nrows()),
-        &Array1::zeros(data.nrows()),
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "latent survival predict should succeed", e
-        )
-    });
-
-    let csv = fs::read_to_string(&out_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "prediction csv", e));
-    let lines = csv.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 3);
-    assert_eq!(
-        lines[0],
-        "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score"
-    );
-
+    let col_map = table.column_map();
     let zero = Array1::zeros(data.nrows());
     let spec = generative_spec_for_saved_model(
         &model,
@@ -7084,32 +6763,37 @@ fn run_predict_survival_supports_saved_latent_survival_model() {
     .expect("saved latent-binary model should expose its exact event-window law");
     assert_eq!(spec.mean, binary_spec.mean);
 
-    let posterior = gam::families::survival::predict::predict_latent_window_posterior(
-        gam::families::survival::predict::SurvivalPredictRequest {
-            model: &model,
-            data: data.view(),
-            col_map: &col_map,
-            training_headers: model.training_headers.as_ref(),
-            primary_offset: &zero,
-            noise_offset: &zero,
-            time_grid: None,
-            with_uncertainty: true,
-            estimand: gam::families::survival::predict::SurvivalPredictEstimand::PosteriorMean,
-        },
-        InferenceCovarianceMode::Conditional,
-        Some(0.95),
-    )
-    .expect("the window's posterior law");
-    let band = posterior.band.expect("a level asks for the band");
+    let options = PredictOptions {
+        level: Some(0.95),
+        ..PredictOptions::default()
+    };
+    let window = predict_table(&model, &table, &options).expect("the window's posterior law");
+    let names: Vec<&str> = window.columns.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names.join(","),
+        "eta,survival_prob_plugin,survival_prob,failure_prob,std_error,mean_lower,mean_upper"
+    );
+    let event = predict_table(&binary_model, &table, &options).expect("the event's posterior law");
+    let names: Vec<&str> = event.columns.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names.join(","),
+        "linear_predictor,mean_plugin,mean,std_error,mean_lower,mean_upper"
+    );
     for row in 0..data.nrows() {
-        assert!((posterior.survival_plugin[row] - (1.0 - spec.mean[row])).abs() < 1e-12);
-        assert!(band.standard_error[row] > 0.0);
+        let survival = |name: &str| window.column(name).expect("a survival column")[row];
+        let response = |name: &str| event.column(name).expect("an event column")[row];
+        assert!((survival("survival_prob_plugin") - (1.0 - spec.mean[row])).abs() < 1e-12);
+        assert!(survival("std_error") > 0.0);
         assert!(
-            0.0 <= band.lower[row]
-                && band.lower[row] < posterior.survival[row]
-                && posterior.survival[row] < band.upper[row]
-                && band.upper[row] <= 1.0
+            0.0 <= survival("mean_lower")
+                && survival("mean_lower") < survival("survival_prob")
+                && survival("survival_prob") < survival("mean_upper")
+                && survival("mean_upper") <= 1.0
         );
+        assert_eq!(response("mean"), survival("failure_prob"));
+        assert_eq!(response("std_error"), survival("std_error"));
+        assert_eq!(response("mean_lower"), 1.0 - survival("mean_upper"));
+        assert_eq!(response("mean_upper"), 1.0 - survival("mean_lower"));
     }
 }
 
@@ -7128,7 +6812,7 @@ fn explicit_latent_binary_family_requires_matching_saved_likelihood_metadata() {
     );
     payload.survival_likelihood = Some("latent-binary".to_string());
     let model = SavedModel::from_payload(payload);
-    let mode = super::require_saved_survival_likelihood_mode(&model)
+    let mode = require_saved_survival_likelihood_mode(&model)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "latent-binary mode", e));
     assert_eq!(mode, SurvivalLikelihoodMode::LatentBinary);
 }
@@ -7148,7 +6832,7 @@ fn explicit_latent_survival_family_requires_matching_saved_likelihood_metadata()
     );
     payload.survival_likelihood = Some("latent".to_string());
     let model = SavedModel::from_payload(payload);
-    let mode = super::require_saved_survival_likelihood_mode(&model)
+    let mode = require_saved_survival_likelihood_mode(&model)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "latent mode", e));
     assert_eq!(mode, SurvivalLikelihoodMode::Latent);
 }

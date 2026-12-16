@@ -179,6 +179,9 @@ pub struct CompetingRisksBands {
     pub cif_upper: Vec<Array2<f64>>,
     pub overall_survival_lower: Array2<f64>,
     pub overall_survival_upper: Array2<f64>,
+    /// Of each cause's linear predictor at each row's own exit time.
+    pub eta_lower: Vec<Array1<f64>>,
+    pub eta_upper: Vec<Array1<f64>>,
 }
 
 impl CompetingRisksBands {
@@ -198,6 +201,8 @@ impl CompetingRisksBands {
             cif_upper: zeros(),
             overall_survival_lower: Array2::ones((rows, columns)),
             overall_survival_upper: Array2::ones((rows, columns)),
+            eta_lower: Vec::with_capacity(causes),
+            eta_upper: Vec::with_capacity(causes),
         }
     }
 

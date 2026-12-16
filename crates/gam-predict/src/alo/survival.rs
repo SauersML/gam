@@ -120,18 +120,26 @@ fn replay(
     rows: usize,
     row: impl Fn(usize) -> Result<RowGeometry, String> + Sync,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let class = PredictModelClass::Survival;
-    let geometry = require_saved_geometry(model, class, fitted(model)?.beta.len())?;
-    let replayed = (0..rows)
+    let rows = (0..rows)
         .into_par_iter()
         .map(|index| {
             row(index).map_err(|reason| invalid(format!("saved survival ALO row {index}: {reason}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut observed_hessians = Vec::with_capacity(rows);
-    let mut scores = Vec::with_capacity(rows);
-    let mut values = Vec::with_capacity(rows);
-    for (observed_hessian, score, value) in replayed {
+    diagnostics(model, coordinates, rows)
+}
+
+fn diagnostics(
+    model: &FittedModel,
+    coordinates: Vec<Coordinate>,
+    rows: Vec<RowGeometry>,
+) -> Result<SavedModelAloDiagnostics, EstimationError> {
+    let class = PredictModelClass::Survival;
+    let geometry = require_saved_geometry(model, class, fitted(model)?.beta.len())?;
+    let mut observed_hessians = Vec::with_capacity(rows.len());
+    let mut scores = Vec::with_capacity(rows.len());
+    let mut values = Vec::with_capacity(rows.len());
+    for (observed_hessian, score, value) in rows {
         observed_hessians.push(observed_hessian);
         scores.push(score);
         values.push(value);
@@ -477,9 +485,7 @@ fn marginal_slope_alo(
     let n = event.len();
 
     let payload = model.payload();
-    let fit = payload.fit_result.as_ref().ok_or_else(|| {
-        invalid("saved survival marginal-slope ALO requires a canonical fitted coefficient state")
-    })?;
+    let fit = fitted(model)?;
     let runtime = model.saved_prediction_runtime().map_err(|error| {
         invalid(format!(
             "saved survival marginal-slope ALO runtime: {error}"
@@ -638,7 +644,7 @@ fn marginal_slope_alo(
             event: &event,
             prior_weights: observations.prior_weights,
             score_variance,
-            derivative_guard: gam_models::survival::survival_derivative_guard_for_likelihood(
+            derivative_guard: survival_derivative_guard_for_likelihood(
                 SurvivalLikelihoodMode::MarginalSlope,
             ),
             time_wiggle_knots: time_wiggle_knots.as_ref(),
@@ -662,65 +668,24 @@ fn marginal_slope_alo(
                 "saved survival marginal-slope ALO replay: {reason}"
             ))
         })?;
-    let parameter_dimension = fit.beta.len();
-    let geometry = require_saved_geometry(model, PredictModelClass::Survival, parameter_dimension)?;
-    if replay.block_dimensions.iter().sum::<usize>() != parameter_dimension {
+    let labels = ["time", "marginal", "slope"]
+        .into_iter()
+        .chain(runtime.score_warp.is_some().then_some("score-warp"))
+        .chain(runtime.link_deviation.is_some().then_some("link-deviation"))
+        .chain(influence_beta.is_some().then_some("influence-absorber"));
+    let mut coordinates = Vec::with_capacity(fit.beta.len());
+    for (label, &width) in labels.zip(&replay.block_dimensions) {
+        let start = coordinates.len();
+        coordinates.extend(coefficient_coordinates(n, label, start..start + width));
+    }
+    if coordinates.len() != fit.beta.len() {
         return Err(invalid(format!(
-            "saved survival marginal-slope ALO row program has {} raw coefficients; fit has {parameter_dimension}",
-            replay.block_dimensions.iter().sum::<usize>(),
+            "saved survival marginal-slope ALO row program has {} raw coefficients; fit has {}",
+            coordinates.len(),
+            fit.beta.len(),
         )));
     }
-    let coordinate_names = replay
-        .block_dimensions
-        .iter()
-        .enumerate()
-        .flat_map(|(block, &width)| {
-            let label = match block {
-                0 => "time",
-                1 => "marginal",
-                2 => "slope",
-                _ if runtime.score_warp.is_some() && block == 3 => "score-warp",
-                _ if runtime.link_deviation.is_some()
-                    && block == 3 + usize::from(runtime.score_warp.is_some()) =>
-                {
-                    "link-deviation"
-                }
-                _ => "influence-absorber",
-            };
-            (0..width)
-                .map(move |coefficient| format!("{label}[{coefficient}]"))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let coordinate_designs = (0..parameter_dimension)
-        .map(|_| constant_scalar_design(n))
-        .collect::<Vec<_>>();
-    let coordinate_ranges = (0..parameter_dimension)
-        .map(|coefficient| coefficient..coefficient + 1)
-        .collect::<Vec<_>>();
-    let observed_hessians = replay
-        .rows
-        .iter()
-        .map(|row| row.observed_hessian.clone())
-        .collect::<Vec<_>>();
-    let scores = replay
-        .rows
-        .iter()
-        .map(|row| row.nll_score.clone())
-        .collect::<Vec<_>>();
-    let coordinate_values = replay
-        .rows
-        .into_iter()
-        .map(|row| row.coordinate_values)
-        .collect::<Vec<_>>();
-    compute_saved_multicoordinate_core(
-        PredictModelClass::Survival,
-        coordinate_names,
-        coordinate_designs,
-        coordinate_ranges,
-        geometry,
-        observed_hessians,
-        scores,
-        coordinate_values,
-    )
+    let rows = replay.rows.into_iter();
+    let rows = rows.map(|row| (row.observed_hessian, row.nll_score, row.coordinate_values));
+    diagnostics(model, coordinates, rows.collect())
 }

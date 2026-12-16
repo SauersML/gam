@@ -768,7 +768,7 @@ fn survival_family<'a>(
             return Err(SurvivalPredictError::UnsupportedConfiguration {
                 reason: format!(
                     "the {} likelihood predicts event-window probabilities, not a survival curve; \
-                     use predict_latent_window_posterior",
+                     predict it without a time grid",
                     survival_likelihood_modename(mode)
                 ),
             });

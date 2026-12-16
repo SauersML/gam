@@ -1518,11 +1518,15 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
     assert_eq!(point.cif, published.cif, "asking for a band must not move the point");
     assert_eq!(point.overall_survival, published.overall_survival);
 
-    // Overall survival, then each cause's incidence, hazard and survival.
-    let flatten = |overall: &Array2<f64>, by_cause: [&[Array2<f64>]; 3]| -> Vec<f64> {
+    // Overall survival, then each cause's incidence, hazard, survival and linear predictor.
+    let flatten = |overall: &Array2<f64>,
+                   by_cause: [&[Array2<f64>]; 3],
+                   index: &[Array1<f64>]|
+     -> Vec<f64> {
         overall
             .iter()
             .chain(by_cause.into_iter().flatten().flat_map(|surface| surface.iter()))
+            .chain(index.iter().flatten())
             .copied()
             .collect()
     };
@@ -1535,12 +1539,17 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
             mode,
         )
         .expect("the plug-in surfaces at a feasible coefficient vector");
-        flatten(&draw.overall_survival, [&draw.cif, &draw.hazard, &draw.survival])
+        flatten(
+            &draw.overall_survival,
+            [&draw.cif, &draw.hazard, &draw.survival],
+            &draw.linear_predictor,
+        )
     });
 
     let mean = flatten(
         &published.overall_survival,
         [&published.cif, &published.hazard, &published.survival],
+        &published.linear_predictor,
     );
     let spread = flatten(
         published.overall_survival_se.as_ref().expect("overall SE"),
@@ -1549,15 +1558,18 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
             published.hazard_se.as_ref().expect("hazard SE"),
             published.survival_se.as_ref().expect("survival SE"),
         ],
+        published.eta_se.as_ref().expect("linear predictor SE"),
     );
     let bands = published.bands.as_ref().expect("bands");
     let lower = flatten(
         &bands.overall_survival_lower,
         [&bands.cif_lower, &bands.hazard_lower, &bands.survival_lower],
+        &bands.eta_lower,
     );
     let upper = flatten(
         &bands.overall_survival_upper,
         [&bands.cif_upper, &bands.hazard_upper, &bands.survival_upper],
+        &bands.eta_upper,
     );
     assert_moments_match_draws(&draws, &mean, &spread);
     let count = draws.len() as f64;

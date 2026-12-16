@@ -54,13 +54,11 @@ pub(crate) use gam::smooth::{SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec
 pub(crate) use gam::terms::smooth::build_term_collection_design;
 
 pub(crate) use gam::families::survival::{
-    SurvivalLikelihoodMode, parse_survival_likelihood_mode, parse_survival_time_basis_config,
+    parse_survival_likelihood_mode, parse_survival_time_basis_config,
 };
 
 pub(crate) use gam::families::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, fit_result_from_saved_model_for_prediction,
-    predict_latent_window_posterior, predict_survival, predict_survival_with_band,
-    require_saved_survival_likelihood_mode, resolve_termspec_for_prediction,
+    fit_result_from_saved_model_for_prediction, resolve_termspec_for_prediction,
 };
 
 pub(crate) use gam::term_builder::{
@@ -78,7 +76,7 @@ pub(crate) use gam::families::fit_orchestration::{
     resolve_weight_column,
 };
 
-pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
+pub(crate) use ndarray::{Array1, Array2, ArrayView1, s};
 
 pub(crate) use rand::{SeedableRng, rngs::StdRng};
 

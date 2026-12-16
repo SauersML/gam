@@ -111,7 +111,6 @@ __all__ = [
     "compare_models",
     "competing_risks_cif",
     "competing_risks_cif_from_predictions",
-    "competing_risks_prediction_payload_from_json",
     "compile_model",
     "cross_fit_shared_precision_groups_json",
     "ctn_required_fit_columns",
@@ -299,7 +298,6 @@ __all__ = [
     "survival_lifted_metrics_from_predictions",
     "survival_null_curve_from_train",
     "survival_parameters_matrix",
-    "survival_prediction_payload_from_json",
     "survival_score_grid_from_times",
     "survival_should_chunk",
     "sync_log_level_from_python",
@@ -1130,8 +1128,6 @@ def competing_risks_cif(times: NDArray[np.float64], cumulative_hazards: Sequence
 
 def competing_risks_cif_from_predictions(times: NDArray[np.float64], cumulative_hazards: Sequence[NDArray[np.float64]], endpoint_names: Sequence[str]) -> tuple[Any, Any]: ...
 
-def competing_risks_prediction_payload_from_json(raw: str) -> Any: ...
-
 def compile_model(model_bytes: Sequence[int]) -> _FittedModel: ...
 
 def cross_fit_shared_precision_groups_json(models: Sequence[_FittedModel], request_json: str) -> str: ...
@@ -1505,8 +1501,6 @@ def survival_lifted_metrics_from_predictions(event_times: Sequence[float], event
 def survival_null_curve_from_train(train_times: Sequence[float], train_events: Sequence[float], grid: Sequence[float]) -> NDArray[np.float64]: ...
 
 def survival_parameters_matrix(parameters: NDArray[np.float64]) -> NDArray[np.float64]: ...
-
-def survival_prediction_payload_from_json(raw: str) -> Any: ...
 
 def survival_score_grid_from_times(train_times: Sequence[float]) -> NDArray[np.float64]: ...
 

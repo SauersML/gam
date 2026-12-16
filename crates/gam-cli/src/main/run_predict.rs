@@ -144,13 +144,6 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
         return run_predict_multinomial(&args).map_err(CliError::from);
     }
     let model = SavedModel::load_from_path(&args.model)?;
-    let survival = model.predict_model_class() == PredictModelClass::Survival;
-    if survival && args.observation_interval {
-        return Err("--observation-interval is not available for survival models: a survival \
-                    prediction is a probability, with no response band beside it"
-            .to_string()
-            .into());
-    }
     let (offset_column, noise_offset_column) = effective_predict_offset_columns(&model, &args);
     // A fresh response of a prior-weighted fit has variance `σ̂²/w` (#2077), so the bands that cover
     // one read the row's own weight.
@@ -167,26 +160,6 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
     let rows = ds.values.nrows();
     require_dataset_rows("predict", &args.new_data, rows)?;
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), rows)?;
-    if survival && !args.conformal {
-        let col_map = ds.column_map();
-        let (offset, noise_offset) = resolve_prediction_offsets(
-            &model,
-            &ds,
-            &col_map,
-            offset_column,
-            noise_offset_column,
-        )?;
-        return run_predict_survival(
-            &args,
-            &model,
-            ds.values.view(),
-            &col_map,
-            ids.as_ref(),
-            &offset,
-            &noise_offset,
-        )
-        .map_err(CliError::from);
-    }
     let options = PredictOptions {
         level: (args.uncertainty || args.conformal).then_some(args.level),
         covariance_mode: args.covariance_mode,
@@ -315,137 +288,6 @@ pub(crate) fn run_latent_residual(args: LatentResidualArgs) -> CliResult<()> {
         "wrote latent conditional residuals: {} (rows={})",
         args.out.display(),
         residual.len()
-    );
-    Ok(())
-}
-
-/// The library's survival prediction at each row's own exit time, written as CSV: the posterior
-/// mean, the plug-in beside it by name and, under `--uncertainty`, the posterior standard deviations
-/// and the central interval of the posterior law of `S` (gam#3560).
-pub(crate) fn run_predict_survival(
-    args: &PredictArgs,
-    model: &SavedModel,
-    data: ndarray::ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    ids: Option<&IdColumn>,
-    primary_offset: &Array1<f64>,
-    noise_offset: &Array1<f64>,
-) -> Result<(), String> {
-    let covariance_mode = resolved_covariance_mode(args, model);
-    let request = SurvivalPredictRequest {
-        model,
-        data,
-        col_map,
-        training_headers: model.training_headers.as_ref(),
-        primary_offset,
-        noise_offset,
-        time_grid: None,
-        with_uncertainty: args.uncertainty,
-        estimand: SurvivalPredictEstimand::PosteriorMean,
-    };
-    let mode = require_saved_survival_likelihood_mode(model)?;
-    if matches!(
-        mode,
-        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
-    ) {
-        return write_latent_window_predictions(args, request, covariance_mode, mode, ids);
-    }
-    let result = if args.uncertainty {
-        predict_survival_with_band(request, covariance_mode, args.level)
-    } else {
-        predict_survival(request, covariance_mode)
-    }
-    .map_err(|e| format!("survival prediction failed: {e}"))?;
-    // Without a time grid each surface has one column, the rows' own exit times.
-    let own_exit = |surface: &Array2<f64>| surface.column(0).to_owned();
-    let mean = own_exit(&result.survival);
-    let survival_plugin = result.survival_plugin.as_ref().map(own_exit).ok_or_else(|| {
-        "internal error: posterior-mean survival prediction carries no plug-in surface".to_string()
-    })?;
-    let [std_error, lower, upper] =
-        [&result.survival_se, &result.survival_lower, &result.survival_upper]
-            .map(|surface| surface.as_ref().map(own_exit));
-    write_survival_prediction_csv(
-        &args.out,
-        ids,
-        result.linear_predictor.view(),
-        survival_plugin.view(),
-        mean.view(),
-        result.eta_se.as_ref().map(|values| values.view()),
-        ResponseBand::from_parts(
-            std_error.as_ref().map(|values| values.view()),
-            lower.as_ref().map(|values| values.view()),
-            upper.as_ref().map(|values| values.view()),
-        )?,
-    )?;
-    // The point is the conditional posterior's under every mode; the band's law is the one the
-    // library says it used.
-    cli_out!(
-        "wrote predictions: {} (rows={}){}",
-        args.out.display(),
-        mean.len(),
-        covariance_provenance_note(
-            Some(InferenceCovarianceMode::Conditional),
-            result.covariance_source
-        )
-    );
-    Ok(())
-}
-
-/// Latent survival and latent binary models predict the probability of each row's own window: its
-/// survival, or its complement the event probability.
-fn write_latent_window_predictions(
-    args: &PredictArgs,
-    request: SurvivalPredictRequest<'_>,
-    covariance_mode: InferenceCovarianceMode,
-    mode: SurvivalLikelihoodMode,
-    ids: Option<&IdColumn>,
-) -> Result<(), String> {
-    let level = args.uncertainty.then_some(args.level);
-    let result = predict_latent_window_posterior(request, covariance_mode, level)
-        .map_err(|e| format!("survival prediction failed: {e}"))?;
-    let eta = result.linear_predictor.view();
-    let band = result.band.as_ref();
-    if mode == SurvivalLikelihoodMode::Latent {
-        // The window's law spans the covariate index and the baseline, so no single index has a
-        // standard error to publish.
-        write_survival_prediction_csv(
-            &args.out,
-            ids,
-            eta,
-            result.survival_plugin.view(),
-            result.survival.view(),
-            None,
-            band.map(|band| ResponseBand {
-                std_error: band.standard_error.view(),
-                lower: band.lower.view(),
-                upper: band.upper.view(),
-            }),
-        )?;
-    } else {
-        let event = |survival: &Array1<f64>| survival.mapv(|survival| 1.0 - survival);
-        let ends = band.map(|band| (event(&band.upper), event(&band.lower)));
-        write_survival_binary_prediction_csv(
-            &args.out,
-            ids,
-            eta,
-            event(&result.survival_plugin).view(),
-            event(&result.survival).view(),
-            band.zip(ends.as_ref()).map(|(band, (lower, upper))| ResponseBand {
-                std_error: band.standard_error.view(),
-                lower: lower.view(),
-                upper: upper.view(),
-            }),
-        )?;
-    }
-    cli_out!(
-        "wrote predictions: {} (rows={}){}",
-        args.out.display(),
-        result.survival.len(),
-        covariance_provenance_note(
-            Some(InferenceCovarianceMode::Conditional),
-            level.map(|_| covariance_mode)
-        )
     );
     Ok(())
 }

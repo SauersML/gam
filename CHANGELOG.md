@@ -6,6 +6,13 @@
   - Transformation-normal and Bernoulli marginal-slope tables name their columns `linear_predictor`,
     `mean_plugin`, `mean`, `eta_std_error`, `std_error`, `mean_lower` and `mean_upper` in the CLI too.
     The CLI's own `eta`, `event_prob`, `failure_prob`, `survival_prob` and `risk_score` are gone.
+    Latent binary tables follow the same schema, and survival tables lose `risk_score`, a copy of
+    `eta`.
+  - `gam predict` predicts competing-risks models, and Python predicts latent survival and latent
+    binary models. Each front end refused what the other could do.
+  - Survival surfaces reach Python as arrays. They went through a JSON text that was then parsed
+    back, several times the memory of the surfaces, and a competing-risks prediction with an
+    infinite cumulative hazard could not be read back at all.
   - Residual-cascade models predict from Python. The CLI writes the observation band of the exact
     smoothers, and that band reads the row's prior weight.
   - An observation band of a prior-weighted fit refuses a table without the weight column. Python used

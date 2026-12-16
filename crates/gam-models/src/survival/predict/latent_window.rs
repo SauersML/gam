@@ -13,6 +13,7 @@ use crate::survival::construction::SurvivalTimeBasisConfig;
 use crate::survival::lognormal_kernel::{HazardLoading, LatentSurvivalRow, LatentSurvivalRowJet};
 use gam_solve::quadrature::QuadratureContext;
 use ndarray::Axis;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::ops::Range;
 
 /// The fitted window probability of every row, from which observation generation samples the window's
@@ -270,10 +271,12 @@ impl LatentWindows {
         let q_entry = stack.time_design_entry.dot(&beta) + &stack.eta_offset_entry;
         let q_exit = stack.time_design_exit.dot(&beta) + &stack.eta_offset_exit;
         (0..eta.len())
+            .into_par_iter()
             .map(|row| {
                 self.survival(stack, row, [eta[row], q_entry[row], q_exit[row]], self.sigma)
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()
+            .map(Array1::from)
     }
 
     /// The posterior law of each row's window survival under `covariance_mode`, with its central

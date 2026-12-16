@@ -91,7 +91,6 @@ fn cli_royston_parmar_survival_band_is_the_transformed_eta_interval_3560() {
             "survival_prob_plugin",
             "survival_prob",
             "failure_prob",
-            "risk_score",
             "eta_std_error",
             "std_error",
             "mean_lower",
