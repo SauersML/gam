@@ -20,6 +20,9 @@
   - A smooth with several penalties may be smoothed further than before (gam#1561), and a search
     that starts at the smoothest fit can end there.
   - A fit at given smoothing strengths reports the complete criterion.
+  - Models with `bounded()` coefficients, and location-scale models of the negative binomial, gamma,
+    beta and Tweedie families, had told the solver that their curvature is constant, which it is
+    not. They are now searched for several optima like the others.
   - A column that the solver cannot tell from the others is dropped by name, with the advice to
     centre or rescale the covariate. It does not refuse the fit.
 

@@ -2551,6 +2551,10 @@ impl crate::custom_family::JeffreysArming for DispersionGlmLocationScaleFamily {
 }
 
 impl CustomFamily for DispersionGlmLocationScaleFamily {
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
     // The self-limiting Jeffreys/Firth curvature bounds a coefficient the data do
     // not, but it is armed only when the unarmed fit proves it is needed (#979).
     fn joint_jeffreys_term_required(&self) -> bool {
