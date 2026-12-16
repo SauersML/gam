@@ -791,21 +791,12 @@ pub(crate) fn build_outer_hessian_operator(
             _ => (1.0, 1.0, 1.0, 0.0, false),
         };
 
-    let penalty_quad_atom = crate::estimate::reml::atoms::PenaltyQuadAtom::from_penalty_coords(
-        lambdas,
-        &solution.penalty_coords,
-        &solution.beta,
-    )?;
-    let curvature_penalty_quad_atom =
-        crate::estimate::reml::atoms::PenaltyQuadAtom::from_penalty_coords(
-            &curvature_lambdas,
-            &solution.penalty_coords,
-            &solution.beta,
-        )?;
-
-    let rho_penalty_a_k_betas: Vec<Array1<f64>> = penalty_quad_atom.block_penalty_scores().to_vec();
-    let rho_curvature_a_k_betas: Vec<Array1<f64>> =
-        curvature_penalty_quad_atom.block_penalty_scores().to_vec();
+    let PenaltyEnergies {
+        rho_rates,
+        scores: rho_penalty_a_k_betas,
+    } = PenaltyEnergies::new(lambdas, &solution.penalty_coords, &solution.beta)?;
+    let rho_curvature_a_k_betas =
+        PenaltyEnergies::new(&curvature_lambdas, &solution.penalty_coords, &solution.beta)?.scores;
     // Mode responses are fixed-β stationarity derivatives. The main evaluator
     // passes the gradient's own; without them they are solved here on the same
     // operator.
@@ -920,7 +911,7 @@ pub(crate) fn build_outer_hessian_operator(
             (Some(dense_hop), Some(matrix)) => Some(dense_hop.rotate_to_eigenbasis(matrix)),
             _ => None,
         };
-        let a_i = penalty_quad_atom.rho_frozen_d1(idx);
+        let a_i = rho_rates[idx];
         coords.push(OuterHessianCoord {
             a: a_i,
             g: curvature_a_k_beta,

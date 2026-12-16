@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
 
 pub mod assembly;
-pub mod atoms;
 pub(crate) mod continuation;
 pub(crate) mod eval;
 mod firth;
@@ -141,7 +140,6 @@ pub(crate) struct IftWarmStartCache {
 
 #[cfg(test)]
 mod tests {
-    use super::atoms::CriterionAtom;
     use super::{
         DirectionalHyperParam, EvalCacheManager, EvalShared, HyperDesignDerivative,
         HyperPenaltyDerivative, ImplicitDerivLevel, RemlConfig, RemlState,
@@ -701,7 +699,7 @@ mod tests {
             let bundle = state
                 .obtain_eval_bundle(&rho)
                 .expect("non-logit Firth bundle");
-            let atom = state
+            let terms = state
                 .tierney_kadane_terms(
                     &rho,
                     &bundle,
@@ -709,8 +707,8 @@ mod tests {
                     &[],
                 )
                 .expect("non-logit TK correction");
-            let value = CriterionAtom::value(&atom);
-            let gradient = atom.gradient().expect("TK gradient");
+            let value = terms.value;
+            let gradient = terms.gradient.expect("TK gradient");
             assert!(
                 value.is_finite() && value.abs() > 1e-12,
                 "{link:?} must receive a material finite TK correction, got {value}"

@@ -69,38 +69,25 @@ pub(crate) fn compute_outer_hessian(
             }
             _ => (1.0, 1.0, 1.0, 0.0, false),
         };
-    let penalty_quad_atom = crate::estimate::reml::atoms::PenaltyQuadAtom::from_penalty_coords(
-        lambdas,
-        &solution.penalty_coords,
-        &solution.beta,
-    )?;
-    let curvature_penalty_quad_atom =
-        crate::estimate::reml::atoms::PenaltyQuadAtom::from_penalty_coords(
-            curvature_lambdas,
-            &solution.penalty_coords,
-            &solution.beta,
-        )?;
 
     // ── ρ precomputation ──
 
-    let penalty_a_k_betas_storage: Option<Vec<Array1<f64>>> = if workspace.is_some() {
-        None
-    } else {
-        Some(penalty_quad_atom.block_penalty_scores().to_vec())
-    };
-    let curvature_a_k_betas_storage: Option<Vec<Array1<f64>>> = if workspace.is_some() {
-        None
-    } else {
-        Some(curvature_penalty_quad_atom.block_penalty_scores().to_vec())
-    };
-    let penalty_a_k_betas: &[Array1<f64>] = match workspace {
-        Some(ws) => ws.rho_penalty_a_k_betas,
-        None => penalty_a_k_betas_storage.as_deref().expect("storage set"),
-    };
-    let curvature_a_k_betas: &[Array1<f64>] = match workspace {
-        Some(ws) => ws.rho_curvature_a_k_betas,
-        None => curvature_a_k_betas_storage.as_deref().expect("storage set"),
-    };
+    // `a_k = ½ λₖ(β̂-μₖ)'Sₖ(β̂-μₖ)`, for the profiled Gaussian correction.
+    let PenaltyEnergies {
+        rho_rates: rho_a_vals,
+        scores: penalty_scores,
+    } = PenaltyEnergies::new(lambdas, &solution.penalty_coords, &solution.beta)?;
+    let curvature_storage: Vec<Array1<f64>>;
+    let (penalty_a_k_betas, curvature_a_k_betas): (&[Array1<f64>], &[Array1<f64>]) =
+        match workspace {
+            Some(ws) => (ws.rho_penalty_a_k_betas, ws.rho_curvature_a_k_betas),
+            None => {
+                curvature_storage =
+                    PenaltyEnergies::new(curvature_lambdas, &solution.penalty_coords, &solution.beta)?
+                        .scores;
+                (&penalty_scores, &curvature_storage)
+            }
+        };
 
     // The operator every mode response of this evaluation is solved on, the
     // gradient's included.
@@ -122,11 +109,6 @@ pub(crate) fn compute_outer_hessian(
         Some(vs) => vs,
         None => v_ks_storage.as_deref().expect("storage set"),
     };
-
-    // Precompute a_k = ½ λₖ(β̂-μₖ)'Sₖ(β̂-μₖ) for profiled Gaussian correction.
-    let rho_a_vals: Vec<f64> = (0..k)
-        .map(|idx| penalty_quad_atom.rho_frozen_d1(idx))
-        .collect();
 
     // Build pure Aₖ = λₖ Rₖᵀ Rₖ and Ḣₖ = Aₖ + correction for all k.
     //

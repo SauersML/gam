@@ -2225,7 +2225,7 @@ impl<'a> RemlState<'a> {
     ///   V = F(β̂) + ½ log|H₀| − ½ tr(H₀⁻¹H_φ) − TK(H₀) − ½ log|S|₊,
     /// ```
     ///
-    /// finite wherever `H₀` is positive definite, and the atom returned here
+    /// finite wherever `H₀` is positive definite, and the correction returned here
     /// is its difference from the main objective,
     ///
     /// ```text
@@ -2251,7 +2251,7 @@ impl<'a> RemlState<'a> {
         h_0: &TkSpdFactor,
         compute_gradient: bool,
         compute_hessian: bool,
-    ) -> Result<super::atoms::TierneyKadaneAtom, EstimationError> {
+    ) -> Result<TkCorrectionTerms, EstimationError> {
         let n = x_dense.nrows();
         let p = x_dense.ncols();
         let k = tk_penalties.len();
@@ -2289,13 +2289,11 @@ impl<'a> RemlState<'a> {
             );
         }
         if !compute_gradient {
-            return Ok(super::atoms::TierneyKadaneAtom::from_terms(
-                TkCorrectionTerms {
-                    value,
-                    gradient: None,
-                    hessian: None,
-                },
-            ));
+            return Ok(TkCorrectionTerms {
+                value,
+                gradient: None,
+                hessian: None,
+            });
         }
 
         // Mode responses on the Firth surface: β_ρk = −H_F⁻¹A_k(β̂ − μ_k), and
@@ -2456,16 +2454,14 @@ impl<'a> RemlState<'a> {
         } else {
             None
         };
-        Ok(super::atoms::TierneyKadaneAtom::from_terms(
-            TkCorrectionTerms {
-                value,
-                gradient: Some(gradient),
-                hessian,
-            },
-        ))
+        Ok(TkCorrectionTerms {
+            value,
+            gradient: Some(gradient),
+            hessian,
+        })
     }
 
-    /// The Firth Laplace correction atom at the current inner mode: the
+    /// The Firth Laplace correction at the current inner mode: the
     /// difference between the consistent Firth Laplace criterion and the main
     /// objective's `½ log|H_F|` (see [`Self::tierney_kadane_analytic_core`]).
     pub(crate) fn tierney_kadane_terms(
@@ -2474,28 +2470,24 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
         mode: super::reml_outer_engine::EvalMode,
         ext_coords: &[super::reml_outer_engine::HyperCoord],
-    ) -> Result<super::atoms::TierneyKadaneAtom, EstimationError> {
+    ) -> Result<TkCorrectionTerms, EstimationError> {
         if reml_is_gaussian_identity(&self.config.likelihood) {
-            return Ok(super::atoms::TierneyKadaneAtom::from_terms(
-                TkCorrectionTerms {
-                    value: 0.0,
-                    gradient: None,
-                    hessian: None,
-                },
-            ));
+            return Ok(TkCorrectionTerms {
+                value: 0.0,
+                gradient: None,
+                hessian: None,
+            });
         }
         if reml_robust_jeffreys_link(&self.config).is_none() {
-            return Ok(super::atoms::TierneyKadaneAtom::from_terms(
-                TkCorrectionTerms {
-                    value: 0.0,
-                    gradient: None,
-                    hessian: None,
-                },
-            ));
+            return Ok(TkCorrectionTerms {
+                value: 0.0,
+                gradient: None,
+                hessian: None,
+            });
         }
         let compute_gradient = compute_gradient_for_tk(mode);
         let zero_correction = || {
-            super::atoms::TierneyKadaneAtom::from_terms(TkCorrectionTerms {
+            TkCorrectionTerms {
                 value: 0.0,
                 gradient: if compute_gradient {
                     Some(Array1::zeros(rho.len() + ext_coords.len()))
@@ -2510,7 +2502,7 @@ impl<'a> RemlState<'a> {
                 } else {
                     None
                 },
-            })
+            }
         };
 
         // The refinement is part of the Firth objective at every problem scale,
@@ -2619,18 +2611,16 @@ impl<'a> RemlState<'a> {
         Ok(())
     }
 
-    pub(crate) fn apply_theta_correction_atom_to_result<A>(
+    /// Add a correction over the evaluator's own (ρ, ext) coordinates to `result`.
+    pub(crate) fn add_correction(
         &self,
         mut result: super::reml_outer_engine::RemlLamlResult,
-        correction: &A,
-    ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError>
-    where
-        A: super::atoms::ThetaCorrectionProjection + ?Sized,
-    {
-        let correction_cost = correction.cost();
-        result.cost += correction_cost;
-        result.criterion_components.fixed_beta += correction_cost;
-        if let Some(correction_hess) = correction.hessian() {
+        name: &'static str,
+        correction: &TkCorrectionTerms,
+    ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError> {
+        result.cost += correction.value;
+        result.criterion_components.fixed_beta += correction.value;
+        if let Some(correction_hess) = correction.hessian.as_ref() {
             crate::objective_base::add_rho_block_dense_to_hessian(
                 &mut result.hessian,
                 correction_hess,
@@ -2638,7 +2628,7 @@ impl<'a> RemlState<'a> {
             .map_err(EstimationError::InvalidInput)?;
         }
         if let (Some(ref mut grad), Some(correction_grad)) =
-            (result.gradient.as_mut(), correction.gradient())
+            (result.gradient.as_mut(), correction.gradient.as_ref())
         {
             if correction_grad.len() == grad.len() {
                 **grad += correction_grad;
@@ -2651,8 +2641,7 @@ impl<'a> RemlState<'a> {
                 // inconsistent total gradient and is therefore rejected
                 // outright instead of silently zero-padding or truncating.
                 crate::bail_invalid_estim!(
-                    "{} gradient coordinate count mismatch: evaluator produced {} entries, correction atom produced {}; this indicates the correction term and the unified evaluator were assembled against different coordinate sets",
-                    correction.name(),
+                    "{name} gradient has {1} entries for the evaluator's {0} coordinates",
                     grad.len(),
                     correction_grad.len()
                 );
@@ -3593,18 +3582,6 @@ impl<'a> RemlState<'a> {
             .map_err(|error| EstimationError::TrialPointRefused {
                 reason: format!("invalid smoothing posterior prior: {error:?}"),
             })
-    }
-
-    /// Emit the configured ρ-prior as a criterion atom after every REML/LAML
-    /// prior policy has been applied. Callers project cost, gradient, and
-    /// Hessian from this one object instead of making separate evaluator calls.
-    pub(crate) fn configured_rho_prior_atom(
-        &self,
-        rho: &Array1<f64>,
-    ) -> super::atoms::ConfiguredRhoPriorAtom {
-        super::atoms::ConfiguredRhoPriorAtom {
-            eval: self.evaluate_configured_rho_prior(rho),
-        }
     }
 
     /// ½·Σᵢ log(wᵢ) over the positive-weight rows — the per-observation
