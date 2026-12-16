@@ -2,6 +2,7 @@
 //! and the working vectors and `\eta`-derivatives read from it.
 
 use super::*;
+use ndarray::Zip;
 
 /// One certified PIRLS row.
 #[derive(Clone, Copy, Debug, Default)]

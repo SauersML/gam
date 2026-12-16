@@ -12,7 +12,7 @@ use gam_linalg::pairwise_reduce::{
     deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
 };
 use gam_linalg::sparse_exact::{add_symmetric_upper, dense_to_sparse_symmetric_upper};
-use rayon::iter::IntoParallelIterator;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 /// Rows of an elementwise product that one task takes. A core multiplies this
 /// many in the time it takes to wake another one.

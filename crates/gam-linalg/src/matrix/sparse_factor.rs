@@ -972,7 +972,7 @@ mod tests {
         let q = matrix(design.ncols(), design.ncols(), 23);
         let x = design.to_dense().dot(&q);
         let reparam =
-            ReparamOperator::new(design.with_sparse_factor(), Arc::new(q));
+            crate::matrix::ReparamOperator::new(design.with_sparse_factor(), Arc::new(q));
         let f = matrix(x.ncols(), 5, 2);
         let energy = reparam.structured_row_energy(f.view()).unwrap();
         let expected = x.dot(&f).map_axis(Axis(1), |row| row.dot(&row));
