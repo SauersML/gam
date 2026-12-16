@@ -756,15 +756,3 @@ pub(crate) fn gaussian_diagonal_row_kernel(
         kappa,
     })
 }
-
-/// Link identifiers for distribution parameters in multi-parameter GAMLSS families.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParameterLink {
-    Identity,
-    Log,
-    Logit,
-    Probit,
-    InverseLink,
-    /// Learnable smooth departure from a known base link.
-    Wiggle,
-}
