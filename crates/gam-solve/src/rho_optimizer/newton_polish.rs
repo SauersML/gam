@@ -30,8 +30,8 @@ pub(super) struct MintPolish<'a> {
     pub(super) projected_grad_norm: f64,
     pub(super) bounds: &'a (Array1<f64>, Array1<f64>),
     pub(super) layout: OuterThetaLayout,
-    pub(super) stationarity_bound: f64,
-    pub(super) bound_source: StationarityBoundSource,
+    /// The decrement verdict's bound at the judged point.
+    pub(super) standard: StationarityBound,
 }
 
 /// #2954 Newton polish. The mint's decrement verdict is stricter than any
@@ -59,12 +59,12 @@ pub(super) struct MintPolish<'a> {
 /// lowers the criterion by more than `band_f`, as a kept Newton step must, and
 /// the recursion judges the free coordinates by the decrement and the railed
 /// one by its bound's KKT sign (`outer_decrement_verdict` releases it again if
-/// its inward descent is resolvable). Otherwise the point is refused by name
-/// and never reaches the first-order ladder below.
+/// its inward descent is resolvable). Otherwise the point is refused by name.
 ///
 /// Called where the verdict's decrement is resolvable
 /// ([`resolvable_decrease_evidence`]). It returns the certificate the recursion
-/// mints at the point the polish reaches, or the named refusal.
+/// mints at the point the polish reaches, the named refusal, or `None` where the
+/// criterion contradicts the decrement and the first-order band must decide (#3228).
 pub(super) fn polish_the_mint(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -84,8 +84,7 @@ pub(super) fn polish_the_mint(
         projected_grad_norm,
         bounds,
         layout,
-        stationarity_bound,
-        bound_source,
+        mut standard,
     } = inputs;
     let mut record = match polish {
         Some(walk) => walk.record,
@@ -167,7 +166,6 @@ pub(super) fn polish_the_mint(
     } else {
         "the free Hessian is not positive definite".to_string()
     };
-    let mut refusal_source = bound_source;
     let plan = newton_step.as_ref().map_or(RailPlan::None, |step| {
         polish_rail_plan(
             &result.rho,
@@ -246,7 +244,7 @@ pub(super) fn polish_the_mint(
             // a literal bound says where the arithmetic stops, not where the
             // term's limit holds, so the mint refuses by that type.
             let native = native_coordinate(config.native_coordinate_order.as_deref(), index);
-            refusal_source = StationarityBoundSource::RepresentabilityFace;
+            standard.source = StationarityBoundSource::RepresentabilityFace;
             stopped = format!(
                 "{stopped}; coordinate {native} heads to its bound {bound:.6e}, a \
                  representability face rather than the term's derived limit model, so it \
@@ -310,39 +308,12 @@ pub(super) fn polish_the_mint(
                 ))
             })?;
     }
-    if backtrack_unresolved
-        && !matches!(
-            refusal_source,
-            StationarityBoundSource::RepresentabilityFace
-        )
-    {
-        refusal_source = StationarityBoundSource::NewtonBacktrackUnresolved;
-    }
     result.final_hessian = analytic_hessian.clone();
-    if matches!(
-        refusal_source,
-        StationarityBoundSource::NewtonBacktrackUnresolved
-    ) {
-        // #3228 — the decrement promised a decrease the criterion does not deliver
-        // along the Newton direction, so it is not evidence about this iterate and
-        // must not refuse it. The caller's first-order ladder decides instead.
-        //
-        // #3012 typed this refusal by the backtrack, on the reading that the
-        // decrement is the trustworthy party and the criterion failed to deliver.
-        // The measured line says otherwise. On the #3228 face fixture the polish
-        // produced a contracting Newton sequence — ΔV per step 9.513e-7, 2.378e-7,
-        // 1.486e-8, 3.716e-9, falling 4.0x, 16.0x, 4.0x and stopping at 1.85x
-        // `band_f` — on a positive-definite reduced Hessian with zero rails, while
-        // the model promised `½λ̂² = 4.988e-1` and the full step RAISED the
-        // criterion by 7.307e-1. A model whose step goes uphill by more than it
-        // promised to go down is falsified at the point it is judging, and a
-        // certificate minted from it is evidence about the model, not the iterate.
-        //
-        // Falling through cannot certify anything the gradient contradicts: a
-        // genuinely non-stationary point refuses on `|Pg|` against the coordinate
-        // band, which is the standard it should have been held to once the
-        // decrement went mute. What changes is only that the fit stops being
-        // refused by a number the criterion has already contradicted.
+    if backtrack_unresolved && standard.source != StationarityBoundSource::RepresentabilityFace {
+        // The decrement promises a decrease the criterion does not deliver along the
+        // Newton direction, so the model is falsified at the point it judges and is
+        // no evidence about the point (#3228). The caller's first-order band decides:
+        // a point that is not stationary is still refused there, on `|Pg|`.
         log::debug!(
             "[CERTIFICATE] {context}: the Newton decrement is not evidence here \
              (λ̂²={:.3e} > tolerance={:.3e}, band_f={:.3e}, {} step(s) on this face, \
@@ -377,7 +348,7 @@ pub(super) fn polish_the_mint(
         ),
         result,
         Some(projected_grad_norm),
-        StationarityBound::from_ladder(stationarity_bound, refusal_source),
+        standard,
     ))
 }
 

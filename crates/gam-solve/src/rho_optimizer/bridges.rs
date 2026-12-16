@@ -1,104 +1,41 @@
 use super::*;
 use opt::{BacktrackConfig, backtracking_line_search};
 
+/// gam's outer objective as `opt::Bfgs` sees it.
 pub(crate) struct OuterFirstOrderBridge<'a> {
     pub(crate) obj: &'a mut dyn OuterObjective,
     pub(crate) layout: OuterThetaLayout,
-    /// Inner-PIRLS progress channel (see `InnerProgressFeedback`). The bridge
-    /// reads the last inner solve's convergence report for the stationarity
-    /// certificate and raises the STUCK-stall cold re-evaluation pulse; it
-    /// never truncates the inner solve (#3536), so the line-search cost and
-    /// the gradient are evaluated at the same converged-inner objective.
+    /// Inner-PIRLS progress channel: the last inner solve's convergence flag, and
+    /// the cold re-evaluation pulse a stuck stall raises.
     pub(crate) inner_progress: Option<InnerProgressFeedback>,
-    /// Counts gradient EVALUATIONS, which is not the same thing as outer
-    /// iterations and is why this is no longer called `iter_count` (#2613): the
+    /// Gradient evaluations, for the log. These are not outer iterations: a
     /// Strong-Wolfe search evaluates the gradient at every trial that clears
-    /// Armijo, so on #2392's recovery this reached 18 while `opt::Bfgs` had
-    /// completed exactly ZERO iterations — and the refusal message published
-    /// "after 18 outer iteration(s)". Accepted outer steps are counted by
-    /// `CostStallGuard::accepted_iters`, fed from `on_step_accepted`; the
-    /// inner-PIRLS schedule reads `InnerProgressFeedback.accepted_iter` from
-    /// the same signal. This counter is for logging and for the
-    /// "no gradient evaluation has ever succeeded on this seed" probe-refusal
-    /// gate, both of which want evaluations.
+    /// Armijo. [`CostStallGuard::accepted_iters`] counts those (#2613).
     pub(crate) first_order_evals: usize,
-    /// Most recent derivative-evaluation point. Value-only line-search probes
-    /// log their distance from this reference so hidden backtracking work is
-    /// visible in STAGE traces.
+    /// Most recent derivative-evaluation point, from which the log measures a
+    /// value probe's distance.
     pub(crate) last_value_grad_rho: Option<Array1<f64>>,
-    /// Exact memo for recent line-search value probes. BFGS can re-query the
-    /// same rejected trial when switching Wolfe strategies; the SAE inner solve
-    /// behind a Value probe is deterministic, so serving an identical rho from
-    /// this memo preserves the objective while avoiding duplicate refinement
-    /// work.
+    /// Exact memo of recent value probes: BFGS re-queries a rejected trial when it
+    /// switches Wolfe strategies, and each probe is an inner solve.
     pub(crate) value_probe_cache: Vec<ValueProbeCacheEntry>,
-    /// Gradient-independent cost-stall convergence guard. `opt::Bfgs` only
-    /// terminates on a small *projected gradient norm* (its stall exit ANDs
-    /// gradient-smallness with cost-smallness), so on a fully-penalized
-    /// (double-penalty) REML surface with a shallow, weakly-identified valley —
-    /// where the REML score flatlines while `‖∇_ρ V‖` plateaus *above*
-    /// tolerance — no opt-side exit ever fires and BFGS burns its entire
-    /// `max_iterations` budget (each iteration spending many line-search +
-    /// coordinate-rescue + jiggle probes) on every seed. That is the #1089
-    /// pathology: a trivial n≈30..120 Gaussian fit emitting ~850k cost-only
-    /// evaluations until a wall-clock budget kills it. This guard adds the
-    /// missing mgcv-style score-change stop: it watches the accepted-iterate
-    /// REML objective and, once an accepted step buys no decrease past the two
-    /// values' evaluation resolutions while its model predicted none (#3018), publishes
-    /// the best-so-far iterate and signals BFGS to stop. The runner then
-    /// classifies the run as *converged at the flat-valley floor* rather than
-    /// non-converged — the remaining gradient lies along weakly-identified ρ
-    /// directions that do not reduce the objective.
+    /// Stops the run where the criterion no longer moves. `opt::Bfgs` ends on a
+    /// small projected gradient alone, which a shallow, weakly identified valley
+    /// never reaches (#1089).
     pub(crate) cost_stall: Option<CostStallGuard>,
-    /// Box bounds `(lower, upper)` on the outer parameter vector, used ONLY to
-    /// form the bound-PROJECTED gradient norm the [`CostStallGuard`] stationarity
-    /// test consumes. The cost-stall guard's documented contract is to certify a
-    /// stall as converged iff the *projected* gradient at the best iterate clears
-    /// the outer tolerance — the same KKT criterion `opt`'s primary exit uses
-    /// (`GradientTolerance{ projected: true }`). Without the bounds here the guard
-    /// fell back to the RAW gradient norm, which on a separation fit never clears
-    /// the tolerance (the bound-active log-λ directions carry a persistent
-    /// ∂V/∂ρ pushing further out of bounds), so a genuinely stationary
-    /// bound-pinned optimum was reported NON-converged and the outer search
-    /// re-seeded forever (#1082 separable-multinomial / penalized-tensor
-    /// cycling). `None` ⇒ unconstrained, no projection (raw norm). Cheap to hold
-    /// (the outer dimension is the smoothing-param count).
+    /// The box the guard's projected gradient norm is measured against. A
+    /// bound-pinned coordinate keeps an outward pull that the raw norm would count
+    /// forever (#1082). `None`: unconstrained.
     pub(crate) cost_stall_bounds: Option<(Array1<f64>, Array1<f64>)>,
-    /// Accepted-outer-step signal published by [`OuterAcceptObserver`] (#2613).
-    ///
-    /// The cost-stall guard above counts *accepted outer steps*. Before #2613
-    /// the bridge folded every `eval_grad` call into it, on the premise —
-    /// written into the fold site's own comment — that `opt::Bfgs` calls
-    /// `eval_grad` only at accepted iterates and routes line-search probes
-    /// through `eval_cost`. That premise is false: the Strong-Wolfe search
-    /// evaluates the GRADIENT at every trial that clears Armijo, because the
-    /// curvature condition `|g(α)ᵀd| ≤ c₂|g(0)ᵀd|` needs it. A zoom that
-    /// bisects toward a point therefore feeds the guard a run of iterates whose
-    /// costs differ negligibly — of course they do, they are converging — and
-    /// the guard read its window of "6 consecutive accepted steps with no
-    /// improvement" as a flat valley and halted the solver *inside* one
-    /// iteration, before `opt`'s own rescue ladder (global-best salvage, then
-    /// trust-region dogleg) gets a turn.
-    ///
-    /// `opt::OptimizerObserver`'s doc names this exact hazard — "which
-    /// conflates trial-eval probes with real outer steps" — and gam already
-    /// used `on_step_accepted` to drive the inner-PIRLS cap. This wires the
-    /// same signal to the guard, which is the place it is load-bearing.
-    ///
-    /// The ledger is mandatory (#3018): folding every evaluation when none was
-    /// wired was a second behaviour that only unit-test literals reached, and a
-    /// test that means "every evaluation is accepted" says so by pushing the
-    /// accepts itself.
+    /// The steps `opt` accepted, published by [`OuterAcceptObserver`]. The guard
+    /// folds these, not every evaluated trial: a zoom toward one point is a run of
+    /// near-equal costs inside a single iteration (#2613).
     pub(crate) accepted_steps: Arc<AcceptedStepLedger>,
     /// First-order evaluations made since the last accepted step, oldest first.
     /// Drained by [`Self::drain_accepted_steps`].
     pub(crate) pending_first_order: Vec<PendingOuterEval>,
-    /// The last iterate known to be accepted — the seed, then each accepted
-    /// step. The reference point for reconciling [`AcceptedOuterStep`] against
-    /// [`Self::pending_first_order`], and the point a refused trial's linear
-    /// model is taken at (#3018). The seed is installed here from the runner's
-    /// initial sample, so a run whose every probe is refused is judged against
-    /// the seed's own gradient and resolution from its first probe (#3219).
+    /// The last accepted iterate, starting with the seed. Accepted steps are
+    /// matched against it, and a refused trial's linear model is taken at it
+    /// (#3018, #3219).
     pub(crate) incumbent: Option<OuterIncumbent>,
     /// Kept rank of the criterion at this run's start (#2765), read from
     /// [`OuterObjective::criterion_rank`]. A trial whose criterion keeps a different
@@ -113,148 +50,42 @@ pub(crate) struct OuterFirstOrderBridge<'a> {
 
 pub(crate) const VALUE_PROBE_CACHE_CAPACITY: usize = 256;
 
-/// Sentinel embedded in the fatal [`ObjectiveEvalError`] message the bridge
-/// returns when [`CostStallGuard`] halts BFGS on a cost stall. `opt::Bfgs`
-/// preserves the message verbatim in [`BfgsError::ObjectiveFailed`]; the
-/// seed-loop runner recognizes this sentinel and rebuilds an outer result from
-/// the published best iterate. Whether that result is reported `converged` is
-/// NOT decided here — it is carried on the published [`CostStallExit`], gated on
-/// the projected gradient norm at the best iterate clearing the same outer
-/// gradient tolerance the genuine convergence path uses. A cost stall whose
-/// residual gradient still exceeds that tolerance is a flat-valley stall, not a
-/// stationary optimum, and is reported `converged = false`.
+/// Message of the fatal [`ObjectiveEvalError`] that stops BFGS at a cost stall.
+/// `opt::Bfgs` returns it verbatim in [`BfgsError::ObjectiveFailed`], and the seed
+/// loop rebuilds an outer result from the published [`CostStallExit`], whose
+/// [`StationarityClaim`] says whether it converged.
 pub(crate) const COST_STALL_CONVERGED_SENTINEL: &str = "OUTER_COST_STALL_CONVERGED";
 
-/// Sentinel used only when ARC has no finite current sample to hand to its
-/// second-order convergence gate. A consecutive run of infeasible probes may
-/// stop the trajectory at its best feasible checkpoint, but it can never
-/// certify that checkpoint as converged: the bridge does not have a synchronized
-/// Hessian there. The runner therefore always maps this sentinel to a
-/// non-converged result.
+/// Message that stops ARC at a refused trial which could not have shown progress.
+/// The bridge holds no synchronized Hessian there, so the runner always reads it
+/// as a non-converged checkpoint.
 pub(crate) const ARC_INFEASIBLE_STALL_SENTINEL: &str = "OUTER_ARC_INFEASIBLE_STALL";
 
-/// Sentinel returned when the dense-ARC route reaches a point its own terminal
-/// certificate would accept, so the search stops there instead of grinding on
-/// against a threshold nothing downstream applies (#2817).
+/// Message that stops ARC at a point its terminal certificate would accept, so the
+/// search and the certificate are one standard (#2817). `opt::Arc` itself stops on
+/// an absolute projected-gradient band, which on a flat REML valley is far
+/// stricter than the certificate's test of the decrease left.
 ///
-/// A REML search and the certificate that judges it must be ONE standard.
-/// `opt::Arc` stops on an absolute projected-gradient band; the certificate
-/// accepts on the Newton decrement `½·gᵀH⁻¹g` against the criterion's own
-/// resolution. Those are different tests in different units, and on a flat REML
-/// valley the band is the far stricter one: measured on a gaussian n=50 000,
-/// p=93, K=11 fit the band was `7.451e-4` while the certificate accepted at
-/// `2.173e-2` — 29× wider — so no seed could ever stop itself and all six runs
-/// burned their 200-iteration budget for a last-100 improvement of `4e-4` in a
-/// criterion of `5.3e4`. The matrix-free route was given the decrement stop in
-/// `a85b88535` (`MatrixFreeTrustRegion::with_model_decrement_tolerance`); the
-/// dense route, which is the one a low-dimensional ρ⊕η spatial or multinomial
-/// fit takes, had no equivalent and kept the defect.
-///
-/// The runner maps this sentinel to a CONVERGED result. Unlike
-/// [`ARC_INFEASIBLE_STALL_SENTINEL`] the bridge holds a synchronized analytic
-/// Hessian at this exact point and has evaluated the certificate's own rung on
-/// it; and the mandatory final analytic certificate re-derives its verdict from
-/// a fresh evaluation regardless, so this claims a STOP, never an exemption.
-///
-/// Two of the certificate's acceptances reach it: the decrement rung under a
-/// reduced Hessian PSD at the criterion's curvature resolution, and, at a
-/// strict-saddle incumbent whose projected gradient is inside the solver band,
-/// the certificate's own adjudication contradicting the reported negative
-/// curvature (#1082, #2612).
+/// The runner reads it as converged: the bridge took the certificate's own test
+/// ([`OuterSecondOrderBridge::curvature_stationary_exit`]), or its adjudication of
+/// a strict saddle (#1082, #2612), on a synchronized analytic Hessian at this
+/// point. The final certificate decides again from a fresh evaluation.
 pub(crate) const ARC_CURVATURE_STATIONARY_SENTINEL: &str = "OUTER_ARC_CURVATURE_STATIONARY";
 
-/// Sentinel returned when a cost stall on the dense-ARC route carries no
-/// progress since the previous one, so the search stops at its incumbent
-/// instead of spending another stall it has no evidence can buy anything
-/// (#2817). See [`opt::StallMonitor::license_continuation`].
-///
-/// The runner maps this sentinel to a NON-converged checkpoint: the point is
-/// the trajectory's best feasible iterate, and whether it is stationary is the
-/// terminal certificate's question, answered from a fresh evaluation.
-///
-/// The matrix-free route stops through the same guard and returns the same
-/// sentinel. opt drops the message there, so that runner reads
-/// [`OuterOperatorBridge::unprogressing_stop`] instead.
+/// Message that stops a trust-region search at a stall with no progress since the
+/// previous one ([`opt::StallMonitor::license_continuation`], #2817). The runner
+/// reads the incumbent as a non-converged checkpoint, which the terminal
+/// certificate judges. `opt` drops the message on the matrix-free route, so that
+/// runner reads [`OuterOperatorBridge::unprogressing_stop`] instead.
 pub(crate) const ARC_UNPROGRESSING_STALL_SENTINEL: &str = "OUTER_ARC_UNPROGRESSING_STALL";
 
-/// Verdict produced by folding one accepted outer iterate into
-/// [`CostStallGuard::observe`].
-#[derive(Debug)]
-pub(crate) enum CostStallVerdict {
-    /// The last accepted step resolvably decreased the objective, or its model
-    /// still promised a resolvable decrease (#3018). Keep descending.
-    Continue,
-    /// The last accepted step stalled (#3018) AND the projected
-    /// gradient norm at the best iterate clears the outer gradient tolerance:
-    /// a genuine stationary optimum on a (legitimately) flat REML surface.
-    Converged,
-    /// The last accepted step stalled (#3018) but the projected
-    /// gradient norm at the best iterate is still above the outer gradient
-    /// tolerance: a weakly-identified flat-valley FLOOR with residual
-    /// non-stationarity. Halting here is correct (no further cost progress is
-    /// available), but the iterate is NOT a stationary optimum and must be
-    /// reported `converged = false`.
-    FlatValleyStall { residual_grad_norm: f64 },
-    /// The last accepted step stalled (#3018) but the projected
-    /// gradient at the best iterate is above the certificate's band at the
-    /// incumbent's value (`> escape_threshold`, the value actually compared;
-    /// #2817). A genuine flat-valley floor is, by
-    /// definition, flat: its residual gradient is at most modestly above the
-    /// convergence tolerance. A residual orders of magnitude above tolerance is
-    /// NOT a flat valley — it is a *stuck* stall, the signature of an
-    /// inconsistent objective/gradient pair (the inner PIRLS did not converge at
-    /// this ρ, so the cached cost and the analytic gradient disagree and no
-    /// line-search direction can make cost progress even though the surface is
-    /// steep). Halting here would ship a near-unpenalized overfit (#1426). The
-    /// guard instead grants an escape so the optimizer keeps
-    /// descending (the inner solve runs to tighter tolerance at the next
-    /// iterate, restoring a trustworthy gradient), for a bounded number of
-    /// escapes before falling back to a `FlatValleyStall` halt so a genuinely
-    /// pathological surface still terminates.
-    StuckKeepDescending {
-        residual_grad_norm: f64,
-        /// The certificate's band at the incumbent's value, which the residual
-        /// exceeded — logged so the message can never contradict its own numbers.
-        escape_threshold: f64,
-    },
-}
-
-/// Whether `value`, computed to within `resolution`, is resolvably below
-/// `reference`, computed to within `reference_resolution` (#3018): the one test of
-/// resolved descent, owned by `opt`. It decides whether a step bought progress,
-/// whether the #2817 licence saw descent, and whether a trial refused for its rank
-/// holds descent the seed loop can cross to (#2939).
-pub(crate) use opt::resolvably_below;
+/// The stall rule's own types (#3018). [`resolvably_below`] is the one test of
+/// resolved descent: whether a step bought progress, whether the #2817 licence saw
+/// descent, and whether a trial refused for its rank holds descent the seed loop
+/// can cross to (#2939).
+pub(crate) use opt::{StallSample, StallVerdict, resolvably_below};
 
 pub(crate) use super::decrement_bands::value_representation_band;
-
-/// The resolution of a criterion value an evaluation computed (#3018): a bound
-/// `R` on its evaluation error, `|V̂ − V| ≤ R`. It is the objective band the
-/// evaluation's own evidence forms
-/// ([`outer_objective_band`](super::decrement_bands::outer_objective_band)), and
-/// the value's own representation error where it forms none. Statistical
-/// resolution bounds the decrease left at a certified point, not the error of
-/// one computed value, so it does not floor this resolved-progress test.
-pub(crate) fn sample_resolution(
-    config: &OuterConfig,
-    cost: f64,
-    evidence: &crate::estimate::outer_eval_capture::CertificateEvidence,
-) -> f64 {
-    super::decrement_bands::outer_objective_band(config, cost, evidence)
-        .ok()
-        .map(|band| band.total())
-        .filter(|band| band.is_finite())
-        .unwrap_or_else(|| value_representation_band(cost))
-}
-
-/// One sample the cost-stall guard judges (#3018).
-///
-/// `resolution` bounds the evaluation error of `value`, `|V̂ − V| ≤ resolution`
-/// ([`sample_resolution`]). `grad_norm` is the bound-projected gradient norm.
-/// `trusted` is the inner solve's convergence flag for this sample (#1426).
-/// `curvature_psd` is its reduced-Hessian verdict, `Some(false)` for a certified
-/// strict saddle.
-pub(crate) use opt::StallSample;
 
 /// Best iterate captured by a cost-stall convergence, handed from the bridge
 /// (which is moved into `opt::Bfgs`) back to the seed-loop runner via the
@@ -283,20 +114,7 @@ pub(crate) struct CostStallExit {
 }
 
 /// What accepted the incumbent a [`CostStallExit`] publishes, if anything
-/// (#2902).
-///
-/// Six paths publish an exit and only two of them may claim a stationary
-/// optimum: the stall whose incumbent met the first-order band the terminal
-/// certificate applies at that point, and ARC's own synchronized
-/// projected-gradient-and-reduced-Hessian gate. Every other path publishes a
-/// point for the runner to halt back to and claims nothing about it.
-///
-/// Carrying what accepted the point, rather than a bare flag, is what makes
-/// "this exit claims nothing" a statement a publisher has to make instead of a
-/// `false` it can forget to write — the failure that put a provisional
-/// convergence label on a still-descending iterate and left the revocation
-/// paths below to take it back (#2299). A revocation is then the withdrawal of
-/// a named claim rather than the clearing of a bit.
+/// (#2902). A publisher names it, so an exit that claims nothing says so.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum StationarityClaim {
     /// No certificate accepted this point; the terminal certificate judges the
@@ -406,22 +224,10 @@ impl CostStallGuard {
         }
     }
 
-    fn verdict(&mut self, verdict: opt::StallVerdict) -> CostStallVerdict {
+    /// Mirror what the monitor published while it reached `verdict`.
+    fn mirrored(&mut self, verdict: StallVerdict) -> StallVerdict {
         self.mirror();
-        match verdict {
-            opt::StallVerdict::Continue => CostStallVerdict::Continue,
-            opt::StallVerdict::Converged => CostStallVerdict::Converged,
-            opt::StallVerdict::Floor { residual_grad_norm } => {
-                CostStallVerdict::FlatValleyStall { residual_grad_norm }
-            }
-            opt::StallVerdict::Escape {
-                residual_grad_norm,
-                band,
-            } => CostStallVerdict::StuckKeepDescending {
-                residual_grad_norm,
-                escape_threshold: band,
-            },
-        }
+        verdict
     }
 
     /// The incumbent to stop at when a stall is not licensed to continue
@@ -431,6 +237,38 @@ impl CostStallGuard {
     pub(crate) fn unprogressing_stop(&mut self) -> Option<CostStallExit> {
         let exit = self.monitor.unprogressing_stop()?;
         Some(self.cost_stall_exit(&exit))
+    }
+
+    /// Take [`Self::unprogressing_stop`] and publish it for the seed loop. `true`
+    /// when the run must stop.
+    fn stop_unprogressing(&mut self) -> bool {
+        let Some(stop) = self.unprogressing_stop() else {
+            return false;
+        };
+        if let Ok(mut slot) = self.exit.lock() {
+            *slot = Some(stop);
+        }
+        true
+    }
+
+    /// Log a stall and the incumbent it was judged at. `trial` names what was
+    /// folded.
+    fn log_stall(&self, trial: &str, verdict: &StallVerdict) {
+        if matches!(verdict, StallVerdict::Continue) {
+            return;
+        }
+        log::debug!(
+            "[OUTER] cost stall at {trial}: {verdict:?}; incumbent value={:.6e} (resolution \
+             {:.3e}) |Pg|={:.3e} against band {:.3e}; {} consecutive refusal(s), {} of them off \
+             the run's rank; escape {}",
+            self.best_value(),
+            self.best_resolution(),
+            self.best_grad_norm(),
+            self.stationarity_band(),
+            self.infeasible_streak(),
+            self.off_stratum_streak(),
+            self.stuck_escapes(),
+        );
     }
 
     /// The declared band a stall's claim is judged by (#2817), from one owner:
@@ -453,12 +291,13 @@ impl CostStallGuard {
         &self.claim_config
     }
 
+    /// A bound on the evaluation error of a criterion value (#3018).
     pub(crate) fn value_resolution(
         &self,
         cost: f64,
         evidence: &crate::estimate::outer_eval_capture::CertificateEvidence,
     ) -> f64 {
-        sample_resolution(&self.claim_config, cost, evidence)
+        super::decrement_bands::outer_value_band(&self.claim_config, cost, Some(evidence))
     }
 
     pub(crate) fn best_value(&self) -> f64 {
@@ -580,9 +419,9 @@ impl CostStallGuard {
         &mut self,
         sample: StallSample<'_>,
         predicted_decrease: f64,
-    ) -> CostStallVerdict {
+    ) -> StallVerdict {
         let verdict = self.monitor.observe(sample, predicted_decrease);
-        self.verdict(verdict)
+        self.mirrored(verdict)
     }
 
     /// Fold one REFUSED outer trial — a non-finite cost or a typed refusal,
@@ -593,9 +432,9 @@ impl CostStallGuard {
         &mut self,
         rho: &Array1<f64>,
         predicted_decrease: f64,
-    ) -> CostStallVerdict {
+    ) -> StallVerdict {
         let verdict = self.monitor.observe_refused(rho, predicted_decrease);
-        self.verdict(verdict)
+        self.mirrored(verdict)
     }
 
     /// Fold one finite trial the solver's ratio test REJECTED (#3017). The iterate
@@ -617,50 +456,17 @@ impl CostStallGuard {
         value: f64,
         resolution: f64,
         predicted_decrease: f64,
-    ) -> CostStallVerdict {
+    ) -> StallVerdict {
         self.refused_rank = Some(kept_rank);
         let verdict =
             self.monitor
                 .observe_unescapable_refusal(rho, value, resolution, predicted_decrease);
-        self.verdict(verdict)
+        self.mirrored(verdict)
     }
 
-    /// Publish the current finite probe as a constrained-stationary point
-    /// ([`opt::StallMonitor::observe_constrained_stationary`]).
-    ///
-    /// ARC can evaluate a bound-pinned separation probe whose raw gradient still
-    /// points out of the feasible box; that point already satisfies the
-    /// constrained KKT condition. `sample.grad_norm` MUST be the bound-PROJECTED
-    /// gradient norm at the probe, so the claim certifies only a probe stationary
-    /// in its feasible subspace (#1426). A probe that resolvably regresses the
-    /// incumbent — the over-smoothing collapse corner of a multi-penalty RKHS
-    /// smooth (#1355) — is folded as an ordinary sample, so the better incumbent
-    /// is kept.
-    pub(crate) fn observe_constrained_stationary(
-        &mut self,
-        sample: StallSample<'_>,
-        predicted_decrease: f64,
-    ) -> CostStallVerdict {
-        let verdict = self
-            .monitor
-            .observe_constrained_stationary(sample, predicted_decrease);
-        self.verdict(verdict)
-    }
-
-    /// A finite analytic second-order sample must reach ARC's synchronized
-    /// projected-gradient + reduced-Hessian convergence gate. The generic
-    /// cost-stall guard may still track the best feasible iterate, but it cannot
-    /// halt the finite path from a first-order verdict. Revoke the provisional
-    /// published convergence label; retain the best/recent evidence for
-    /// budget-exhaustion recovery.
-    fn defer_finite_second_order_stall(&mut self) {
-        self.revoke_published_convergence();
-    }
-
-    /// An infeasible ARC probe carries no Hessian. Even when the generic guard's
-    /// projected-gradient band classifies the stored best as stationary, the
-    /// early-stop result is only a checkpoint until the mandatory outer
-    /// certificate re-evaluates it with exact curvature.
+    /// Withdraw the monitor's first-order claim from the published exit. Only a
+    /// synchronized reduced Hessian can accept a point on a second-order route, so
+    /// there the exit is a checkpoint.
     fn revoke_published_convergence(&mut self) {
         if let Ok(mut slot) = self.exit.lock()
             && let Some(exit) = slot.as_mut()
@@ -683,17 +489,9 @@ pub(crate) enum CachedValueProbeOutcome {
     Fatal(String),
 }
 
-/// Compact rendering of an outer θ point for the `[STAGE] outer eval` trace.
-///
-/// The trace used to report the VERDICT of an outer evaluation (its cost, its
-/// gradient norm) without the POINT the verdict was measured at, so a log of a
-/// finished search says how the criterion moved but not where — and "λ̂ railed
-/// at the box" versus "λ̂ interior" is exactly the distinction that log has to
-/// settle (#2596). Rendering θ costs one short string per evaluation on a path
-/// whose per-evaluation work is an entire penalized fit.
-///
-/// Long vectors are elided after [`OUTER_TRACE_MAX_COORDS`] coordinates so a
-/// wide model does not turn one log line into a page.
+/// Compact rendering of an outer θ point for the `[STAGE] outer eval` trace, which
+/// has to tell a λ̂ railed at the box from an interior one (#2596). Coordinates past
+/// [`OUTER_TRACE_MAX_COORDS`] are elided.
 pub(crate) fn format_outer_theta(theta: &Array1<f64>) -> String {
     const OUTER_TRACE_MAX_COORDS: usize = 12;
     let shown = theta.len().min(OUTER_TRACE_MAX_COORDS);
@@ -832,38 +630,18 @@ pub(crate) fn remember_value_probe(
     });
 }
 
-/// Classify a failure produced while evaluating one trial-point probe: a BFGS
-/// line-search value probe, or any sample the dense ARC bridge requests.
+/// Classify a failure of an evaluation a bridge makes for its solver.
 ///
-/// [`EstimationError::HessianNotPositiveDefinite`] is deliberately fatal at
-/// the general objective boundary: the same type can describe a structural
-/// Hessian defect at a seed, accepted iterate, or final certificate. A value
-/// probe is narrower. The incumbent has already supplied a feasible
-/// cost/gradient sample, and this call asks only whether one different `rho`
-/// is in the criterion's domain. If the inner penalized Hessian cannot be
-/// factored there, the mathematically correct answer to the line search is
-/// "reject this trial and shorten the step", not "abort the whole fit".
-///
-/// Keep that context-dependent verdict here instead of globally adding the
-/// Hessian variant to `is_trial_point_infeasible`: the seed, the first-order
-/// route's gradient evaluations and terminal evaluations continue to expose
-/// the failure as fatal.
-///
-/// On the dense ARC route every call is a probe (#2627). `run_plan` evaluates
-/// the seed before `OuterSecondOrderBridge` exists and hands it to `opt::Arc`
-/// through `with_initial_sample`, so each value, gradient or Hessian request
-/// the bridge receives inside `run()` is at a candidate ARC has not accepted.
-/// `opt::Arc` answers a recoverable failure there by trying the antipodal
-/// hard-case step or raising its regularization; a fatal one ends the fit.
-fn into_line_search_value_probe_error(
-    context: &str,
-    err: EstimationError,
-) -> ObjectiveEvalError {
+/// Every such evaluation is at a trial point: `run_plan` evaluates the seed itself
+/// and hands it over with `with_initial_sample`. The incumbent has a feasible
+/// sample, so an inner Hessian that cannot be factored at one other `rho`, a
+/// saturated row, or an `eta` outside an inverse link's domain says only that this
+/// `rho` is outside the criterion's domain: `opt` must shorten the step, not end
+/// the fit (#2273, #2627, #2685). The same types stay fatal through
+/// [`into_objective_error`] at a seed and at the terminal certificate, where they
+/// can describe the problem itself.
+fn into_trial_error(context: &str, err: EstimationError) -> ObjectiveEvalError {
     match err {
-        // #2685: a saturated row, or an eta outside an inverse link's domain, is
-        // a statement about the trial point's own linear predictor — the
-        // incumbent evaluated fine and this probe asks only whether one
-        // different theta is in the criterion's domain. Shorten the step.
         err @ EstimationError::HessianNotPositiveDefinite { .. }
         | err @ EstimationError::PirlsRowGeometryUnrepresentable { .. }
         | err @ EstimationError::InverseLinkDomainViolation { .. } => {
@@ -874,92 +652,14 @@ fn into_line_search_value_probe_error(
 }
 
 #[cfg(test)]
-mod line_search_value_probe_error_tests {
-    use super::*;
-
-    /// #2685: a saturated row at one value-only line-search trial rejects that
-    /// trial. The row geometry's own payload is the trial point's `eta`, so the
-    /// refusal is a statement about this theta, not about the problem.
-    #[test]
-    fn trial_row_geometry_refusal_is_local_to_the_value_probe_boundary_2685() {
-        let trial_error = EstimationError::PirlsRowGeometryUnrepresentable {
-            row: 0,
-            quantity: "saturated Bernoulli row inconsistent with response",
-            eta: 745.133_219_101_941_2,
-            value: 0.0,
-        };
-        assert!(
-            !trial_error.is_trial_point_infeasible(),
-            "the row-geometry error remains fatal outside a proven line-search probe"
-        );
-        assert!(
-            into_line_search_value_probe_error("outer eval_cost failed", trial_error)
-                .is_recoverable(),
-            "one saturated trial row must shorten the step, not abort the fit"
-        );
-        assert!(
-            into_objective_error(
-                "terminal outer evaluation failed",
-                EstimationError::PirlsRowGeometryUnrepresentable {
-                    row: 0,
-                    quantity: "saturated Bernoulli row inconsistent with response",
-                    eta: 745.133_219_101_941_2,
-                    value: 0.0,
-                },
-            )
-            .is_fatal(),
-            "seed, gradient, and terminal row-geometry failures must stay fatal"
-        );
-    }
-
-    /// #2273: an indefinite inner Hessian at one value-only line-search trial
-    /// rejects that trial without weakening the type's general classification.
-    #[test]
-    fn trial_hessian_refusal_is_local_to_the_value_probe_boundary_2273() {
-        let trial_error = EstimationError::HessianNotPositiveDefinite {
-            min_eigenvalue: -3.055_337_809_473_694_1e-4,
-        };
-        assert!(
-            !trial_error.is_trial_point_infeasible(),
-            "the Hessian error remains fatal outside a proven line-search probe"
-        );
-
-        let objective_error =
-            into_line_search_value_probe_error("outer eval_cost failed", trial_error);
-        assert!(
-            objective_error.is_recoverable(),
-            "one infeasible line-search rho must shorten the step, not abort the fit"
-        );
-        assert!(matches!(
-            objective_error.downcast_ref::<EstimationError>(),
-            Some(EstimationError::HessianNotPositiveDefinite {
-                min_eigenvalue
-            }) if min_eigenvalue.to_bits()
-                == (-3.055_337_809_473_694_1e-4_f64).to_bits()
-        ));
-
-        let terminal_error = into_objective_error(
-            "terminal outer evaluation failed",
-            EstimationError::HessianNotPositiveDefinite {
-                min_eigenvalue: -3.055_337_809_473_694_1e-4,
-            },
-        );
-        assert!(
-            terminal_error.is_fatal(),
-            "seed, gradient, and terminal Hessian failures must stay fatal"
-        );
-    }
-}
+#[path = "trial_error_tests.rs"]
+mod trial_error_tests;
 
 impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
     fn eval_cost(&mut self, x: &Array1<f64>) -> Result<f64, ObjectiveEvalError> {
-        // Consume any accepted-step signal `opt` published since the previous
-        // evaluation before doing anything else: a stalled verdict must halt
-        // this call rather than pay another inner solve first (#2613).
+        // A stall must halt this call rather than pay another inner solve first
+        // (#2613).
         self.drain_accepted_steps()?;
-        // Every call that lands here is a real line-search probe: no step
-        // budget shortens or refuses a probe, on this side or in opt.
-        //
         self.layout
             .validate_point_len(x, "outer eval_cost failed")?;
         let trial_rho_distance = trial_rho_distance(self.last_value_grad_rho.as_ref(), x);
@@ -1012,9 +712,7 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
         let result = self
             .obj
             .eval_with_order(x, OuterEvalOrder::Value)
-            .map_err(|err| {
-                into_line_search_value_probe_error("outer eval_cost failed", err)
-            })
+            .map_err(|err| into_trial_error("outer eval_cost failed", err))
             .and_then(|eval| finite_cost_or_error("outer eval_cost failed", eval.cost))
             .and_then(|cost| match self.refuse_off_stratum_trial(x, cost) {
                 Some(refusal) => {
@@ -1041,26 +739,16 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
             }
             Err(err) if err.is_recoverable() => {
                 log_refused_eval("Value", "first-order", stage_start, x, err);
+                // A refused probe has no value, so the linear model at the incumbent
+                // decides whether it stalls (#3018). This also ends a run whose every
+                // probe is refused (#3219): backtracking by a factor `β` along `d`
+                // brings the model decrease `α·|gᵀd|` down to the incumbent's
+                // resolution `R` within `⌈log_{1/β}(α₀·|gᵀd| / R)⌉ + 1` probes.
+                let predicted_decrease = self
+                    .incumbent
+                    .as_ref()
+                    .map_or(f64::NAN, |incumbent| incumbent.linear_model_decrease(x));
                 if let Some(guard) = self.cost_stall.as_mut() {
-                    // A refused probe has no value, so the linear model at the
-                    // incumbent, the one the line search takes its sufficient
-                    // decrease against, decides whether it stalls (#3018).
-                    //
-                    // This is also what ends a run whose every probe is refused
-                    // (#3219). A line search shrinks `α` by a factor `β < 1` along
-                    // `d`, so the model decrease is `p(α) = α·|g_bᵀd|`, and the
-                    // first probe with `p ≤ R_b` stalls: the direction reaches a
-                    // verdict within `⌈log_{1/β}(α₀·|g_bᵀd| / R_b)⌉ + 1` refused
-                    // probes, a number the incumbent's own gradient and resolution
-                    // fix. A stall at a stationary incumbent converges. One at a
-                    // non-stationary incumbent is granted its first escape, and
-                    // the next stall stops the run through the progress licence,
-                    // since refused probes buy no descent (#2817). A route
-                    // without the guard ends on the line search's own failure.
-                    let predicted_decrease = self
-                        .incumbent
-                        .as_ref()
-                        .map_or(f64::NAN, |incumbent| incumbent.linear_model_decrease(x));
                     let verdict = match (left_stratum, self.stratum_rank.as_ref()) {
                         (Some(refused_cost), Some(kept_rank)) => {
                             // The value lane publishes no evidence, so the trial's
@@ -1077,76 +765,7 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
                         }
                         _ => guard.observe_infeasible(x, predicted_decrease),
                     };
-                    match verdict {
-                        CostStallVerdict::Continue => {}
-                        CostStallVerdict::StuckKeepDescending {
-                            residual_grad_norm,
-                            escape_threshold,
-                        } => {
-                            // #1426: best feasible iterate carries a residual far
-                            // above tolerance — not a flat valley. Keep going.
-                            log::debug!(
-                                "[OUTER] cost-stall STUCK (infeasible BFGS probes, NOT a flat \
-                                 valley): residual |g|={:.3e} far above the certified-stationary \
-                                 band (escape threshold {:.3e}); refusing \
-                                 to halt-and-ship and continuing (escape {}, value={:.6e}).",
-                                residual_grad_norm,
-                                escape_threshold,
-                                guard.stuck_escapes(),
-                                guard.best_value(),
-                            );
-                            // An escape is a continuation, and continuing needs
-                            // evidence it buys something (#2817).
-                            if let Some(stop) = guard.unprogressing_stop() {
-                                if let Ok(mut slot) = guard.exit.lock() {
-                                    *slot = Some(stop);
-                                }
-                                return Err(ObjectiveEvalError::fatal(
-                                    COST_STALL_CONVERGED_SENTINEL.to_string(),
-                                ));
-                            }
-                        }
-                        CostStallVerdict::Converged => {
-                            log::debug!(
-                                "[OUTER] cost-stall convergence (refused BFGS probe): a refused probe whose \
-                                 linear model promised no more than the incumbent's resolution, \
-                                 after {} consecutive refusals; accepting best-so-far as a \
-                                 stationary optimum (value={:.6e}).",
-                                guard.infeasible_streak(),
-                                guard.best_value(),
-                            );
-                            return Err(ObjectiveEvalError::fatal(COST_STALL_CONVERGED_SENTINEL.to_string()));
-                        }
-                        CostStallVerdict::FlatValleyStall { residual_grad_norm } => {
-                            if left_stratum.is_some() && guard.off_stratum_streak() == guard.infeasible_streak() {
-                                log::debug!(
-                                    "[OUTER] stratum boundary (#2939): the last {} trials all keep \
-                                     a rank other than the {} this search started on, so the search \
-                                     is pinned where its rank ends; halting at the incumbent with \
-                                     residual |g|={:.3e} (value={:.6e}). The seed loop crosses to the \
-                                     lowest refused trial if it is lower, and the certificate judges \
-                                     the incumbent otherwise.",
-                                    guard.infeasible_streak(),
-                                    self.stratum_rank
-                                        .as_ref()
-                                        .map_or_else(|| "none".to_string(), |rank| rank.to_string()),
-                                    residual_grad_norm,
-                                    guard.best_value(),
-                                );
-                            } else {
-                                log::debug!(
-                                    "[OUTER] cost-stall halt (refused BFGS probe): a refused probe whose \
-                                     linear model promised no more than the incumbent's resolution, \
-                                     after {} consecutive refusals; halting at best-so-far with \
-                                     residual |g|={:.3e} (value={:.6e}).",
-                                    guard.infeasible_streak(),
-                                    residual_grad_norm,
-                                    guard.best_value(),
-                                );
-                            }
-                            return Err(ObjectiveEvalError::fatal(COST_STALL_CONVERGED_SENTINEL.to_string()));
-                        }
-                    }
+                    self.act_on_stall(verdict, "a refused BFGS probe")?;
                 }
             }
             Err(err) => log_refused_eval("Value", "first-order", stage_start, x, err),
@@ -1172,9 +791,6 @@ impl FirstOrderObjective for &mut OuterFirstOrderBridge<'_> {
 impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
     fn eval_grad(&mut self, x: &Array1<f64>) -> Result<FirstOrderSample, ObjectiveEvalError> {
         self.layout.validate_point_len(x, "outer eval failed")?;
-        // Consume any accepted-step signal `opt` published since the previous
-        // evaluation before doing anything else: a stalled verdict must halt
-        // this call rather than pay another inner solve first (#2613).
         self.drain_accepted_steps()?;
         // Rescue steps can ask for a gradient without a preceding value probe.
         // On a rank-constrained search, establish feasibility first: derivatives
@@ -1195,14 +811,12 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
             x.len(),
             self.first_order_evals
         );
-        // The evaluation publishes what its value's resolution is charged from
-        // (#3018): the stall guard's resolved-progress test needs it per sample.
         let (evaluated, evidence) = evaluate_with_certificate_evidence(
             self.cost_stall.is_some(),
             || self.obj.eval_with_order(x, OuterEvalOrder::ValueAndGradient),
         );
         let evaluated = evaluated
-            .map_err(|err| into_objective_error("outer eval failed", err))
+            .map_err(|err| into_trial_error("outer eval failed", err))
             .and_then(|eval| {
                 finite_outer_first_order_eval_or_error("outer eval failed", self.layout, eval)
             })
@@ -1232,39 +846,15 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
             format_outer_theta(&gradient),
         );
         self.first_order_evals = self.first_order_evals.saturating_add(1);
-        // Cost-stall bookkeeping (#1089, corrected by #2613). This evaluation
-        // is NOT necessarily an accepted outer iterate. The premise that used
-        // to sit here — "`eval_grad` is invoked by `opt::Bfgs` at each accepted
-        // iterate (line-search COST probes go through `eval_cost`, not here)" —
-        // is false: the Strong-Wolfe search evaluates the GRADIENT at every
-        // trial that clears Armijo, because the curvature condition needs it.
-        // So the sample is recorded here and folded by
-        // `drain_accepted_steps` once `opt` reports, through
-        // `OuterAcceptObserver`, which one it accepted. See the
-        // `accepted_steps` field doc for what the conflation cost.
-        //
-        // #1426: read the inner-PIRLS convergence flag for the solve THIS eval
-        // just ran (the feedback atomics are updated by `execute_pirls_if_needed`
-        // after each inner solve, so the snapshot now reflects this ρ).
-        // A non-finite / non-converged inner solve makes the reported
-        // cost/gradient untrustworthy; the guard must not record it as
-        // best-so-far nor count it toward a stall. `None` (no feedback wired)
-        // defaults to `true` so routes without inner-progress feedback are unchanged.
-        // It is captured HERE rather than at fold time because the snapshot is
-        // only valid immediately after this ρ's solve.
+        // This evaluation may be a rejected trial, so it is only recorded here;
+        // `drain_accepted_steps` folds it once `opt` reports which one it accepted
+        // (#2613). The inner convergence flag describes the solve this evaluation
+        // just ran, so it is read now (#1426).
         let inner_converged = inner_solve_converged(self.inner_progress.as_ref());
         if let Some(guard) = self.cost_stall.as_ref() {
             let resolution = guard.value_resolution(eval.cost, &evidence);
-            // The stall guard's stationarity test must use the bound-PROJECTED
-            // gradient norm (KKT residual), not the raw `g_norm` above — a
-            // separation fit pins log-λ directions at the bound with a
-            // persistent out-of-bounds ∂V/∂ρ that inflates the raw norm forever
-            // and otherwise blocks the converged verdict (#1082). The raw
-            // `g_norm` is kept for logging.
-            // Measured against the rail-relaxed box, the same one the terminal
-            // certificate uses (#2412): a coordinate creeping onto the ceiling
-            // must not keep an outward pull here that certification discards,
-            // or the guard never reaches the verdict certification would give.
+            // The KKT residual against the rail-relaxed box, as the terminal
+            // certificate measures it (#1082, #2412).
             let projected_grad_norm =
                 rail_projected_gradient_norm(x, &gradient, self.cost_stall_bounds.as_ref());
             let sample = PendingOuterEval {
@@ -1345,19 +935,11 @@ impl OuterFirstOrderBridge<'_> {
         })
     }
 
-    /// Consume every accepted outer step `opt` has reported since the last
-    /// evaluation and fold the corresponding iterate into the cost-stall guard
-    /// (#2613).
-    ///
-    /// Called at the top of `eval_cost` and `eval_grad`, which is the earliest
-    /// the bridge can act: `on_step_accepted` fires *after* the line search
-    /// that produced the step, so the signal is always one evaluation old. A
-    /// stalled verdict returns the sentinel `Fatal` from whichever call
-    /// observes it — an observer cannot stop `opt::Bfgs`, an error is the only
-    /// in-band way.
+    /// Fold every accepted outer step `opt` has reported since the last evaluation
+    /// into the cost-stall guard (#2613). Both evaluations start here: the accept
+    /// fires after the line search that produced the step, and an error is the only
+    /// way to stop `opt::Bfgs`.
     fn drain_accepted_steps(&mut self) -> Result<(), ObjectiveEvalError> {
-        // Drained on every route so the observer's pushes never accumulate
-        // where no guard reads them.
         let steps = self.accepted_steps.drain();
         if self.cost_stall.is_none() || steps.is_empty() {
             return Ok(());
@@ -1446,18 +1028,7 @@ impl OuterFirstOrderBridge<'_> {
             .map(|(entry, _)| entry.clone())
     }
 
-    /// Fold one ACCEPTED outer iterate into the cost-stall guard and act on the
-    /// verdict.
-    ///
-    /// When an accepted step buys no resolvable decrease and its linear model
-    /// predicted none (#3018), halt BFGS by returning a sentinel `Fatal`.
-    /// The runner rebuilds the outer result from the published best iterate —
-    /// but whether that result is reported CONVERGED is decided by the guard's
-    /// STATIONARITY test, not by cost-flatness alone: a stall whose projected
-    /// gradient still exceeds the outer gradient tolerance is a flat-valley
-    /// floor (`converged = false`), a stationary one is a real optimum
-    /// (`converged = true`). Both share the sentinel; the verdict rides on the
-    /// published `CostStallExit.claim`.
+    /// Fold one accepted outer iterate into the cost-stall guard.
     fn fold_accepted_iterate(
         &mut self,
         sample: &PendingOuterEval,
@@ -1466,111 +1037,58 @@ impl OuterFirstOrderBridge<'_> {
         let Some(guard) = self.cost_stall.as_mut() else {
             return Ok(());
         };
-            match guard.observe(
-                StallSample {
-                    point: &sample.rho,
-                    value: sample.cost,
-                    resolution: sample.resolution,
-                    grad_norm: sample.projected_grad_norm,
-                    trusted: sample.inner_converged,
-                    curvature_psd: None,
-                },
-                predicted_decrease,
-            ) {
-                CostStallVerdict::Continue => {}
-                CostStallVerdict::StuckKeepDescending {
-                    residual_grad_norm,
-                    escape_threshold,
-                } => {
-                    // #1426: cost flatlined but the projected gradient is far
-                    // above tolerance — a stuck stall from an inconsistent
-                    // (non-converged inner solve) objective/gradient, NOT a flat
-                    // valley. Do NOT halt: keep descending so the optimizer can
-                    // climb out toward the well-penalized optimum. Every inner
-                    // solve already runs to its residual tolerance (#3536), so
-                    // the remaining inconsistency is warm-start hysteresis on a
-                    // near-flat inner ridge (#2349): raise the cold-reeval pulse.
-                    // It reaches objectives that subscribe to it (today the
-                    // custom family, through
-                    // `OuterProblem::with_stuck_stall_cold_reeval_signal`) and is
-                    // inert on every other route (`InnerProgressFeedback::force_cold`).
-                    if let Some(feedback) = self.inner_progress.as_ref() {
-                        feedback.force_cold.store(true, Ordering::Relaxed);
-                    }
-                    log::debug!(
-                        "[OUTER] cost-stall STUCK (NOT a flat valley): an accepted outer step \
-                         bought no decrease past the resolution {:.3e} and its linear model \
-                         predicted none, but the projected gradient is FAR above the \
-                         certified-stationary band (|g|={:.3e} > escape threshold {:.3e}); \
-                         refusing to halt-and-ship and continuing the descent (escape {}, \
-                         value={:.6e}).",
-                        guard.best_resolution(),
-                        residual_grad_norm,
-                        escape_threshold,
-                        guard.stuck_escapes(),
-                        guard.best_value(),
-                    );
-                    // An escape is a continuation, and continuing needs evidence
-                    // it buys something: without resolved descent or a smaller
-                    // residual since the last licensed stall, the walk stops at
-                    // its incumbent, reported non-converged (#2817).
-                    if let Some(stop) = guard.unprogressing_stop() {
-                        if let Ok(mut slot) = guard.exit.lock() {
-                            *slot = Some(stop);
-                        }
-                        return Err(ObjectiveEvalError::fatal(
-                            COST_STALL_CONVERGED_SENTINEL.to_string(),
-                        ));
-                    }
-                }
-                CostStallVerdict::Converged => {
-                    // Report the band the claim was judged by, the certificate's
-                    // band at the incumbent's value (#2817). Printing only the raw
-                    // tolerance made a band acceptance read as an arithmetic
-                    // impossibility in the log.
-                    log::debug!(
-                        "[OUTER] cost-stall convergence: an accepted outer step bought no \
-                         decrease past the resolution {:.3e} and its linear model predicted none, \
-                         AND the projected gradient cleared a stationarity band (|g|={:.3e}; \
-                         bound {}); accepting best-so-far as a stationary optimum (value={:.6e}).",
-                        guard.best_resolution(),
-                        guard.best_grad_norm(),
-                        guard.stationarity_band(),
-                        guard.best_value(),
-                    );
-                    return Err(ObjectiveEvalError::fatal(COST_STALL_CONVERGED_SENTINEL.to_string()));
-                }
-                CostStallVerdict::FlatValleyStall { residual_grad_norm } => {
-                    log::debug!(
-                        "[OUTER] cost-stall FLAT-VALLEY STALL: an accepted outer step bought no \
-                         decrease past the resolution {:.3e} and its linear model predicted none, \
-                         but the projected gradient is still ABOVE the outer tolerance \
-                         (|g|={:.3e} > {:.3e}); halting on a weakly-identified ρ valley floor and \
-                         reporting NON-CONVERGED (residual outer non-stationarity, value={:.6e}).",
-                        guard.best_resolution(),
-                        residual_grad_norm,
-                        guard.stationarity_band(),
-                        guard.best_value(),
-                    );
-                    return Err(ObjectiveEvalError::fatal(COST_STALL_CONVERGED_SENTINEL.to_string()));
-                }
-            }
+        let verdict = guard.observe(
+            StallSample {
+                point: &sample.rho,
+                value: sample.cost,
+                resolution: sample.resolution,
+                grad_norm: sample.projected_grad_norm,
+                trusted: sample.inner_converged,
+                curvature_psd: None,
+            },
+            predicted_decrease,
+        );
+        // A steep point that stalls has a cost and a gradient that disagree. Every
+        // inner solve runs to its residual tolerance (#3536), so what remains is
+        // warm-start hysteresis on a near-flat inner ridge (#2349): ask for a cold
+        // re-evaluation, which only subscribed objectives act on
+        // (`InnerProgressFeedback::force_cold`).
+        if matches!(verdict, StallVerdict::Escape { .. })
+            && let Some(feedback) = self.inner_progress.as_ref()
+        {
+            feedback.force_cold.store(true, Ordering::Relaxed);
+        }
+        self.act_on_stall(verdict, "an accepted BFGS step")
+    }
+
+    /// Go on, or stop the run at the incumbent the guard published. An escape is a
+    /// continuation, and continuing needs evidence that it buys something (#2817).
+    fn act_on_stall(
+        &mut self,
+        verdict: StallVerdict,
+        trial: &str,
+    ) -> Result<(), ObjectiveEvalError> {
+        let Some(guard) = self.cost_stall.as_mut() else {
+            return Ok(());
+        };
+        guard.log_stall(trial, &verdict);
+        let stops = match verdict {
+            StallVerdict::Continue => false,
+            StallVerdict::Escape { .. } => guard.stop_unprogressing(),
+            StallVerdict::Converged | StallVerdict::Floor { .. } => true,
+        };
+        if stops {
+            return Err(ObjectiveEvalError::fatal(
+                COST_STALL_CONVERGED_SENTINEL.to_string(),
+            ));
+        }
         Ok(())
     }
 }
 
-/// Did the inner PIRLS for the most recent outer eval converge?
-///
-/// Returns the feedback's `last_converged` flag, defaulting to `true` when there
-/// is no feedback wired (`feedback == None`) or no inner solve has reported yet
-/// (`last_iters == 0`, e.g. the very first outer eval). Defaulting to `true`
-/// keeps routes without inner-progress feedback — and the cold-start iterate —
-/// on their existing behavior; the #1426 guard only *withholds trust* from an
-/// iterate KNOWN to have a non-converged inner solve, it never invents distrust.
-///
-/// IMPORTANT: this must be read AFTER the outer eval has run, so the feedback
-/// atomics, set by `execute_pirls_if_needed` post-solve, describe the solve at
-/// the current ρ.
+/// Whether the inner solve of the outer evaluation that just ran converged. `true`
+/// where no feedback is wired or no inner solve has reported: the guard withholds
+/// trust only from a solve known not to have converged (#1426).
 pub(crate) fn inner_solve_converged(feedback: Option<&InnerProgressFeedback>) -> bool {
     match feedback {
         Some(feedback) if feedback.last_iters.load(Ordering::Relaxed) != 0 => {
@@ -1588,54 +1106,29 @@ pub(crate) struct OuterSecondOrderBridge<'a> {
     pub(crate) obj: &'a mut dyn OuterObjective,
     pub(crate) layout: OuterThetaLayout,
     pub(crate) hessian_source: HessianSource,
-    /// Counts gradient/Hessian evaluations so that progress is visible even
-    /// when the upstream `opt` solver does not emit per-iteration logs of its
-    /// own. Emitted at INFO from `eval_grad` and `eval_hessian` (the calls
-    /// that gate one optimizer step); skipped on `eval_cost` so linesearch
-    /// trial points do not flood the log.
+    /// Gradient and Hessian evaluations, for the log.
     pub(crate) eval_count: usize,
-    /// Inner-PIRLS progress channel, mirroring `OuterFirstOrderBridge`.
     pub(crate) inner_progress: Option<InnerProgressFeedback>,
-    /// Most recent derivative-evaluation point, used to log value-probe
-    /// displacement in line-search / trial-acceptance STAGE traces.
+    /// See [`OuterFirstOrderBridge::last_value_grad_rho`].
     pub(crate) last_value_grad_rho: Option<Array1<f64>>,
-    /// Cost-stall convergence guard (#1089/#1237). Identical role to the field
-    /// on [`OuterFirstOrderBridge`]: `opt::Arc` evaluates every trial through
-    /// `eval_hessian`, and [`Self::accepted_trials`] folds only the trials its
-    /// ratio test accepted, so the guard counts outer descent steps (#3017). On a
-    /// near-separable multinomial fit the unpenalized softmax MLE is unbounded,
-    /// so the outer REML criterion keeps decreasing as λ→0 and several log-λ
-    /// directions slam to the lower box bound and bounce — the ARC loop cycles
-    /// to its `max_iter` cap without ever certifying a stationary point (#1237,
-    /// the #1082 multinomial timeout). The guard halts ARC the moment the REML
-    /// score stops improving, and the bound-PROJECTED KKT residual decides the
-    /// converged verdict (a bound-pinned separating direction with a persistent
-    /// out-of-bounds ∂V/∂ρ is stationary in the KKT sense even though its raw
-    /// gradient never vanishes).
+    /// See [`OuterFirstOrderBridge::cost_stall`]. On a near-separable multinomial
+    /// fit the criterion keeps falling as λ → 0 and ARC would bounce off the lower
+    /// box until its iteration cap (#1237).
     pub(crate) cost_stall: Option<CostStallGuard>,
-    /// `(lower, upper)` ρ box bounds for the bound-projected gradient norm the
-    /// [`CostStallGuard`] stationarity test consumes. See the matching field on
-    /// [`OuterFirstOrderBridge`].
+    /// See [`OuterFirstOrderBridge::cost_stall_bounds`].
     pub(crate) cost_stall_bounds: Option<(Array1<f64>, Array1<f64>)>,
     /// The criterion's statistical resolution `τ_stat`
-    /// ([`super::run::outer_criterion_resolution`]) for the online decrement
-    /// stop, which decides at the resolution it and each evaluated value's band
-    /// give ([`outer_resolution`](super::decrement_bands::outer_resolution),
-    /// #3286), or `None` on a route that does not apply the stop (which is every
-    /// route with no synchronized analytic Hessian at the evaluated point). See
-    /// [`ARC_CURVATURE_STATIONARY_SENTINEL`].
+    /// ([`super::run::outer_criterion_resolution`]) for the online decrement stop,
+    /// or `None` on a route without that stop.
     pub(crate) curvature_stationary_resolution: Option<f64>,
     /// The last evaluated trial, held until `opt::Arc`'s ratio test decides it,
     /// and the ledger the run's [`OuterAcceptObserver`] reports that decision
     /// through (#3017).
     pub(crate) accepted_trials: AcceptedTrialGate<PendingSecondOrderTrial>,
-    /// The outer configuration the terminal certificate takes its
-    /// Newton-decrement verdict under (#2954), or `None` on a route that
-    /// takes none. When set, every Hessian evaluation publishes its
-    /// certificate evidence and the online decrement stop decides on that
-    /// verdict exactly as the certificate does, falling back to the
-    /// criterion-resolution `τ` rung only where the verdict is not taken. See
-    /// [`Self::curvature_stationary_exit`].
+    /// The configuration the terminal certificate takes its Newton-decrement
+    /// verdict under (#2954), or `None` on a route that takes none. When set, every
+    /// Hessian evaluation publishes its certificate evidence and
+    /// [`Self::curvature_stationary_exit`] decides on that verdict.
     pub(crate) decrement_verdict_config: Option<&'a OuterConfig>,
 }
 
@@ -1653,7 +1146,7 @@ impl ZerothOrderObjective for OuterSecondOrderBridge<'_> {
         let eval = self
             .obj
             .eval_with_order(x, OuterEvalOrder::Value)
-            .map_err(|err| into_line_search_value_probe_error("outer eval_cost failed", err))?;
+            .map_err(|err| into_trial_error("outer eval_cost failed", err))?;
         let cost = finite_cost_or_error("outer eval_cost failed", eval.cost)?;
         log::debug!(
             "[STAGE] outer eval end order=Value elapsed={:.3}s cost={:.6e} trial_rho_distance={:.3e}",
@@ -1676,7 +1169,7 @@ impl FirstOrderObjective for OuterSecondOrderBridge<'_> {
         let eval = self
             .obj
             .eval_with_order(x, OuterEvalOrder::ValueAndGradient)
-            .map_err(|err| into_line_search_value_probe_error("outer eval failed", err))?;
+            .map_err(|err| into_trial_error("outer eval failed", err))?;
         let eval = finite_outer_first_order_eval_or_error("outer eval failed", self.layout, eval)?;
         self.eval_count += 1;
         let g_norm = eval.gradient.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -1698,12 +1191,6 @@ impl FirstOrderObjective for OuterSecondOrderBridge<'_> {
                 .collect::<Vec<_>>()
                 .join(","),
         );
-        // NOTE: the cost-stall guard lives in `eval_hessian` below, NOT here.
-        // `opt::Arc`'s per-iterate oracle (`eval_cost_grad_hessian`) calls
-        // `eval_hessian` for the (value, grad, Hessian) triple and never calls
-        // this `eval_grad` on the ARC route, so folding the guard in here would
-        // leave it dead and let the near-separable multinomial loop keep cycling
-        // to `max_iter` (#1237). See `observe_cost_stall`.
         Ok(FirstOrderSample {
             value: eval.cost,
             gradient: eval.gradient,
@@ -1742,290 +1229,103 @@ impl OuterSecondOrderBridge<'_> {
         }
     }
 
-    /// Fold one accepted ARC iterate `(ρ, cost, grad)` into the cost-stall
-    /// guard without allowing that first-order guard to halt the second-order
-    /// solver.
+    /// Fold one accepted ARC iterate into the cost-stall guard (#3017), and decide
+    /// whether the run stops there.
     ///
-    /// Cost-stall halt (#1089/#1237). `opt::Arc` evaluates the (value, gradient,
-    /// Hessian) triple at every trial point through `eval_hessian`, and
-    /// [`Self::settle_pending_trial`] folds the ones its ratio test accepted, so
-    /// observing here counts ARC's outer descent (#3017). On a
-    /// near-separable multinomial fit the unpenalized softmax MLE is unbounded:
-    /// the outer REML criterion keeps decreasing as λ→0, several log-λ
-    /// directions slam to the lower box bound and bounce, and ARC otherwise
-    /// cycles to its `max_iter` cap without certifying a stationary point. The
-    /// guard stalls the moment an accepted step buys no decrease past the two
-    /// values' resolutions and its cubic model predicted none (#3018); the
-    /// converged verdict rides on the bound-PROJECTED gradient norm
-    /// (KKT residual), NOT the raw `g_norm` — a bound-pinned separating
-    /// direction with a persistent out-of-bounds ∂V/∂ρ is KKT-stationary even
-    /// though its raw gradient never vanishes. A step that resolvably decreases
-    /// the cost, or whose model still promises a resolvable decrease, never
-    /// stalls, so genuine descent never trips the halt.
+    /// The guard's verdict is first-order, so it cannot halt a second-order search:
+    /// the certificate's own test decides (#2817), whatever the guard says, and it
+    /// refuses available descent, a strict saddle and a point that is not the
+    /// incumbent. Where that test does not accept a stalled point, going on needs
+    /// evidence that it buys something.
     fn observe_cost_stall(
         &mut self,
         trial: &PendingSecondOrderTrial,
         predicted_decrease: f64,
     ) -> Option<ObjectiveEvalError> {
-        let PendingSecondOrderTrial {
-            rho: x,
-            cost,
-            resolution,
-            gradient,
-            hessian,
-            hessian_psd,
-            curvature,
-            inner_converged,
-            evidence,
-        } = trial;
-        let (cost, hessian_psd, inner_converged) = (*cost, *hessian_psd, *inner_converged);
-        let stall_sample = |grad_norm| StallSample {
-            point: x,
-            value: cost,
-            resolution: *resolution,
-            grad_norm,
-            trusted: inner_converged,
-            curvature_psd: hessian_psd,
-        };
-        let bounds = self.cost_stall_bounds.clone();
-        let separation_bound_stationary = {
-            let Some(guard) = self.cost_stall.as_ref() else {
-                return None;
-            };
-            lower_bound_outward_active_count(x, gradient, bounds.as_ref(), guard.stationarity_band())
-                >= LOWER_BOUND_SEPARATION_ACTIVE_MIN
-        };
-        // #1426: `inner_converged` is the inner-PIRLS convergence flag for the
-        // solve behind this trial, snapshotted when it was evaluated (see the
-        // matching read in the first-order bridge). A non-converged inner solve
-        // at the λ→0 ridge reports a half-fit cost the guard must not adopt as
-        // best-so-far.
-        let Some(guard) = self.cost_stall.as_mut() else {
-            return None;
-        };
-        // What this accepted step bought against the incumbent it left, and the
-        // evaluation error of that difference: the measure the
-        // curvature-resolvability rung is gated on (#3287).
-        let step_decrease = guard.best_value() - cost;
-        let step_resolution = guard.best_resolution() + *resolution;
-        guard.stage_sample_curvature(curvature.clone());
-        // Rail-relaxed box (#2412) — see the first-order bridge's matching
-        // read. `separation_bound_stationary` above deliberately keeps the raw
-        // box: it counts coordinates pinned at the LOWER bound for the
-        // λ→0 separation fast-path (#1082/#1237), which is a different question
-        // from whether a residual is stationary.
-        let projected_g_norm = rail_projected_gradient_norm(x, gradient, bounds.as_ref());
-        let verdict = if separation_bound_stationary {
-            // #1426: certify the constrained-stationary fast-path with the REAL
-            // bound-projected gradient norm, not a hardcoded 0.0. The projection
-            // (`projected_gradient_norm`) already zeros the out-of-bounds pull on
-            // the railed separation axes, so a genuine λ→0 separation
-            // (#1082/#1237) still presents ‖g_proj‖ ≈ 0 and is certified
-            // converged exactly as before. But a flat-valley OVERFIT that merely
-            // *looks* separated on a couple of railed axes while retaining a large
-            // INTERIOR (feasible-descent) gradient component — the Gamma/log λ→0
-            // ridge of #1426 — keeps that interior mass in ‖g_proj‖, so
-            // the stall monitor honestly returns FlatValleyStall / converged=false
-            // instead of shipping the overfit silently behind a fake zero.
-            guard.observe_constrained_stationary(stall_sample(projected_g_norm), predicted_decrease)
-        } else {
-            guard.observe(stall_sample(projected_g_norm), predicted_decrease)
-        };
-        let stalled = !matches!(verdict, CostStallVerdict::Continue);
+        let projected_grad_norm = rail_projected_gradient_norm(
+            &trial.rho,
+            &trial.gradient,
+            self.cost_stall_bounds.as_ref(),
+        );
+        let guard = self.cost_stall.as_mut()?;
+        // What this step bought against the incumbent it left, and the evaluation
+        // error of that difference (#3287).
+        let step_decrease = guard.best_value() - trial.cost;
+        let step_resolution = guard.best_resolution() + trial.resolution;
+        guard.stage_sample_curvature(trial.curvature.clone());
+        let verdict = guard.observe(
+            StallSample {
+                point: &trial.rho,
+                value: trial.cost,
+                resolution: trial.resolution,
+                grad_norm: projected_grad_norm,
+                trusted: trial.inner_converged,
+                curvature_psd: trial.hessian_psd,
+            },
+            predicted_decrease,
+        );
+        guard.log_stall("an accepted ARC step", &verdict);
         match verdict {
-            CostStallVerdict::Continue => {}
-            CostStallVerdict::StuckKeepDescending {
-                residual_grad_norm,
-                escape_threshold,
-            } => {
-                // #1426: cost flatlined but the projected gradient is far above
-                // tolerance — a stuck stall, not a flat valley. Do not halt ARC.
-                // #2349: raise the cold-reeval pulse (see the BFGS-side arm for
-                // the full rationale). It reaches objectives that subscribe to it (today the
-                // custom family, through `OuterProblem::with_stuck_stall_cold_reeval_signal`),
-                // where a warm-biased ridge point is re-solved from the canonical
-                // anchored mode; every other route leaves it inert
-                // (`InnerProgressFeedback::force_cold`).
+            StallVerdict::Continue => {}
+            // As in `OuterFirstOrderBridge::fold_accepted_iterate` (#2349).
+            StallVerdict::Escape { .. } => {
                 if let Some(feedback) = self.inner_progress.as_ref() {
                     feedback.force_cold.store(true, Ordering::Relaxed);
                 }
-                log::debug!(
-                    "[OUTER] ARC cost-stall STUCK (NOT a flat valley): an accepted step bought \
-                     no decrease past the resolution {:.3e} and its cubic model predicted none, \
-                     but the projected gradient is FAR above the certified-stationary band \
-                     (|g|={:.3e} > escape threshold {:.3e}); refusing to halt-and-ship and \
-                     continuing the descent (escape {}, value={:.6e}).",
-                    guard.best_resolution(),
-                    residual_grad_norm,
-                    escape_threshold,
-                    guard.stuck_escapes(),
-                    guard.best_value(),
-                );
             }
-            CostStallVerdict::Converged => {
-                log::debug!(
-                    "[OUTER] ARC finite cost stall deferred to exact second-order convergence: \
-                     an accepted step bought no decrease past the resolution {:.3e} and its \
-                     cubic model predicted none, and the stored best projected gradient is \
-                     small (|g|={:.3e}; bound {}), but only ARC owns the synchronized \
-                     reduced-Hessian certificate (value={:.6e}).",
-                    guard.best_resolution(),
-                    guard.best_grad_norm(),
-                    guard.stationarity_band(),
-                    guard.best_value(),
-                );
-                guard.defer_finite_second_order_stall();
-            }
-            CostStallVerdict::FlatValleyStall { residual_grad_norm } => {
-                log::debug!(
-                    "[OUTER] ARC finite cost stall deferred: an accepted step bought no \
-                     decrease past the resolution {:.3e} and its cubic model predicted none, \
-                     but the stored best projected gradient remains above tolerance \
-                     (|g|={:.3e} > {:.3e}). Returning the current finite gradient + Hessian to \
-                     ARC instead of halting at a stale best point (value={:.6e}).",
-                    guard.best_resolution(),
-                    residual_grad_norm,
-                    guard.stationarity_band(),
-                    guard.best_value(),
-                );
-                guard.defer_finite_second_order_stall();
+            StallVerdict::Converged | StallVerdict::Floor { .. } => {
+                guard.revoke_published_convergence();
             }
         }
-        // #1082: an escape granted just now at a strict-saddle incumbent is
-        // adjudicated against the criterion before it is spent.
-        if let Some(stop) = self.adjudicate_strict_saddle_refusal(x) {
+        // An escape granted at a strict-saddle incumbent is adjudicated against the
+        // criterion before it is spent (#1082).
+        if let Some(stop) = self.adjudicate_strict_saddle_refusal(&trial.rho) {
             return Some(stop);
         }
-        // The guard's own verdict is FIRST-ORDER and, on this route, deferred:
-        // only ARC holds a synchronized reduced Hessian at the point, so the
-        // guard may not halt a second-order search on a gradient reading. The
-        // certificate's own second-order test decides instead (#2817), whatever
-        // the first-order band says; it refuses available descent, a strict
-        // saddle and a non-incumbent by construction.
-        //
-        // The Newton-decrement verdict (#2954) is the certificate's own
-        // stationarity decision, so it is taken at every evaluated point and
-        // stops the run the first time it certifies. The curvature-resolvability
-        // rung is held until the criterion stops moving at that rung's own
-        // resolution `τ`: this step did not resolvably buy more than `τ`.
-        let verdict = self.curvature_stationary_exit(
-            x,
-            cost,
-            gradient,
-            hessian.as_ref(),
-            hessian_psd,
-            evidence.as_ref(),
-            step_decrease,
-            step_resolution,
-        );
-        if verdict.is_some() {
-            return verdict;
+        if let Some(stop) = self.curvature_stationary_exit(trial, step_decrease, step_resolution) {
+            return Some(stop);
         }
-        // Neither test accepted the point, so continuing needs evidence that
-        // continuing buys something. Without it the run stops at its incumbent
-        // rather than spending stalls until an iteration count runs out (#2817).
-        if stalled {
-            return self.unprogressing_stall_exit();
-        }
-        None
+        let stalled = !matches!(verdict, StallVerdict::Continue);
+        (stalled && self.cost_stall.as_mut()?.stop_unprogressing())
+            .then(|| ObjectiveEvalError::fatal(ARC_UNPROGRESSING_STALL_SENTINEL.to_string()))
     }
 
-    /// Stop the run at its incumbent when a stall has bought nothing since the
-    /// previous one (#2817). See
-    /// [`opt::StallMonitor::license_continuation`].
-    fn unprogressing_stall_exit(&mut self) -> Option<ObjectiveEvalError> {
-        let guard = self.cost_stall.as_mut()?;
-        let stop = guard.unprogressing_stop()?;
-        if let Ok(mut slot) = guard.exit.lock() {
-            *slot = Some(stop);
-        }
-        Some(ObjectiveEvalError::fatal(
-            ARC_UNPROGRESSING_STALL_SENTINEL.to_string(),
-        ))
-    }
-
-    /// The certificate's own acceptance test, applied online to the point ARC
-    /// has just evaluated (#2817).
+    /// The certificate's own acceptance test, applied to a point ARC has accepted
+    /// (#2817). Returns the halt sentinel exactly when the terminal certificate
+    /// would accept the point.
     ///
-    /// Returns the halt sentinel exactly when this point is one the terminal
-    /// certificate would accept on the rung it decides stationarity on. Where
-    /// the evaluation published its certificate evidence and the route declares
-    /// its size, that rung is the Newton-decrement verdict on rounding bands
-    /// (#2954): `run::outer_decrement_verdict` with the certificate's own face
-    /// (`certificate_railed_coordinates`), read through the same
-    /// `decrement_stationarity_bound`. It stops the run iff the verdict
-    /// certifies (`½λ̂² + band_λ² ≤ band_f`) and refuses every other decided
-    /// verdict, because the certificate refuses them too. Only where that
-    /// verdict is not taken, or is a genuine saddle the certificate leaves to
-    /// its first-order ladder, does the curvature-resolvability rung below
-    /// decide, exactly as the certificate's `else` branch does.
+    /// Where the evaluation published its certificate evidence and the route
+    /// declares its size, the test is the Newton-decrement verdict (#2954) with the
+    /// certificate's face. It is taken at every accepted point: on a smoothing
+    /// parameter penalized out of the fit the gradient decays as `e^{−ρ}` and each
+    /// Newton step is one e-fold, so waiting for a stall walks several e-folds past
+    /// the first certified point.
     ///
-    /// Before this, the loop stopped on the curvature-resolvability rung alone
-    /// while the certificate had moved to the verdict, so the two disagreed by
-    /// the gap between the then-relative `floor·(1 + |V|)` and `band_f`. On a Poisson REML fit
-    /// whose `V` carries a λ-independent `Σ log y!` of `4.4e4` that gap is five
-    /// orders of magnitude (`4.4e-3` against `5e-8`): every seed of the
-    /// UCI abalone fit stopped at `½gᵀH⁻¹g ≈ 1e-4`, the screening certificate
-    /// refused each one on the verdict, and the fit was minted only by the
-    /// polish after all three seeds had run.
+    /// Where that verdict is not taken, or is a genuine saddle the certificate
+    /// leaves to its first-order ladder, the certificate's curvature-resolvability
+    /// rung decides: `½·gᵀH⁻¹g ≤ τ` at a reduced Hessian that is PSD at the
+    /// criterion's curvature resolution. A residual along a near-flat direction
+    /// inflates `gᵀH⁻¹g`, so descent still available is refused. The rung also
+    /// requires that the accepted step did not resolvably buy more than `τ`, which
+    /// would contradict it.
     ///
-    /// On the curvature-resolvability rung every input is the certificate's:
-    ///
-    /// * the reduced Hessian on the rail-relaxed free set must be PSD. That is
-    ///   the certificate's own `certificate_hessian_is_psd_at_resolution` gate, reached here
-    ///   through [`reduced_hessian_psd_at_point`] on a free set that is a
-    ///   SUPERSET of the certificate's, so this can never certify curvature the
-    ///   certificate would reject — and a strict saddle, where the criterion
-    ///   still has a descent direction, fails it outright;
-    /// * the Newton decrement `½·gᵀH⁻¹g` of the rail-projected gradient must be
-    ///   finite and no larger than the criterion resolution `τ`. This calls
-    ///   `run::newton_predicted_decrease_at_resolution` at
-    ///   `run::criterion_curvature_resolution`, the same function at the same
-    ///   resolution the certificate's rung uses, against the same tolerance;
-    /// * the point must be the best feasible iterate the trajectory has
-    ///   produced, so a trial step ARC was about to reject cannot end the run.
-    ///
-    /// It cannot stop a search that still has descent available. The decrement
-    /// is curvature-scaled rather than a gradient threshold: a residual aligned
-    /// with a near-flat Hessian direction — a linear ramp that DOES carry real
-    /// descent — inflates `gᵀH⁻¹g` and is rejected, and only a residual that is
-    /// small along the well-curved directions and nearly orthogonal to the flat
-    /// ones passes.
-    ///
-    /// The two rungs are taken at different times. The verdict is the
-    /// certificate's stationarity decision itself, so it is taken at every
-    /// point the guard folds in: a search that has reached a point its
-    /// certificate accepts gains nothing by walking on. On a smoothing
-    /// parameter penalized out of the fit the REML gradient decays as `e^{−ρ}`
-    /// and ARC's Newton step is exactly one e-fold, so each step buys only
-    /// `(1 − e^{−1})` of the decrease left; waiting for a filled stall window
-    /// walked about five e-folds past the first certified point (Gaussian `s(x)`
-    /// at n = 10⁴: certified at ρ ≈ 19.6, stopped at ρ ≈ 22.7). The
-    /// curvature-resolvability rung is not the certificate's decision where a
-    /// verdict is taken, only its fallback, and it decides only once the
-    /// criterion has stopped moving at the rung's own resolution: the accepted
-    /// step did not resolvably buy more than `τ` against the incumbent it left,
-    /// `step_decrease ≤ τ + step_resolution`, where `step_resolution` is the
-    /// two values' evaluation errors ([`resolvably_below`]). The rung says at
-    /// most `τ` of decrease is left; a step that resolvably bought more is the
-    /// criterion contradicting it. The gate used to be the cost-stall guard's
-    /// verdict, which asks whether the step bought anything resolvable at all:
-    /// where no band is published a value's error is its rounding (#3287), far
-    /// below `τ`, and a step crawling between the two is not a stall although it
-    /// contradicts nothing the rung claims. Every step the guard stalls passes
-    /// this gate too, since a decrease no larger than `step_resolution` is no
-    /// larger than `τ + step_resolution`.
+    /// The point must be the best the trajectory has produced.
     fn curvature_stationary_exit(
         &mut self,
-        x: &Array1<f64>,
-        cost: f64,
-        gradient: &Array1<f64>,
-        hessian: Option<&Array2<f64>>,
-        hessian_psd: Option<bool>,
-        evidence: Option<&crate::estimate::outer_eval_capture::CertificateEvidence>,
+        trial: &PendingSecondOrderTrial,
         step_decrease: f64,
         step_resolution: f64,
     ) -> Option<ObjectiveEvalError> {
+        let PendingSecondOrderTrial {
+            rho: x,
+            cost,
+            gradient,
+            hessian,
+            hessian_psd,
+            evidence,
+            ..
+        } = trial;
+        let (cost, evidence) = (*cost, evidence.as_ref());
         let tau_stat = self.curvature_stationary_resolution?;
         // The resolution at this point's own value (#3286): at a route that
         // declares no size, its arithmetic resolution, never zero.
@@ -2037,14 +1337,14 @@ impl OuterSecondOrderBridge<'_> {
                 evidence,
             ),
         );
-        if hessian_psd != Some(true)
+        if *hessian_psd != Some(true)
             || !cost.is_finite()
             || !resolution.is_finite()
             || resolution <= 0.0
         {
             return None;
         }
-        let hessian = hessian?;
+        let hessian = hessian.as_ref()?;
         let rail_bounds = self.cost_stall_bounds.as_ref().map(rail_relaxed_bounds);
         let projected = project_gradient_vector(x, gradient, rail_bounds.as_ref());
         let projected_norm = projected.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -2076,7 +1376,7 @@ impl OuterSecondOrderBridge<'_> {
                     projected_norm,
                     &decision.verdict,
                 )
-                .map(|(bound, _)| (decision.verdict, bound))
+                .map(|standard| (decision.verdict, standard.bound))
             });
         let rung = match verdict_decided {
             Some((verdict, bound)) => {
@@ -2094,12 +1394,9 @@ impl OuterSecondOrderBridge<'_> {
                 if !(step_decrease <= resolution + step_resolution) {
                     return None;
                 }
-                // The decrement travels with the verdict (#2817, #1082).
-                // `hessian_psd` was judged at the criterion's curvature
-                // resolution, so a negative eigenvalue below that resolution is
-                // PSD by this point's own standard; taking the decrement at the
-                // arithmetic shift alone would find no factor, and this exit
-                // could never fire at a point its verdict already accepts.
+                // `hessian_psd` was judged at the criterion's curvature resolution,
+                // so the decrement is taken there too: at the arithmetic shift alone
+                // it could find no factor (#1082).
                 let decrement = super::run::newton_predicted_decrease_at_resolution(
                     hessian,
                     &projected,
@@ -2115,12 +1412,8 @@ impl OuterSecondOrderBridge<'_> {
             }
         };
         let guard = self.cost_stall.as_mut()?;
-        // The incumbent test. `observe_cost_stall` has already folded this point
-        // in, so the guard's best is the minimum over the trajectory INCLUDING
-        // this point; `cost <= best` therefore says "this point IS the
-        // incumbent" and nothing weaker. A trial the guard declined to adopt
-        // (a non-converged inner solve, say) leaves the best where it was and
-        // cannot end the run.
+        // The guard has already folded this point in, so this says that the point is
+        // the incumbent. A trial it declined to adopt cannot end the run.
         if !(cost <= guard.best_value()) {
             return None;
         }
@@ -2150,36 +1443,16 @@ impl OuterSecondOrderBridge<'_> {
         ))
     }
 
-    /// The terminal certificate's adjudication of a strict-saddle verdict, run
-    /// when the guard refuses the stall rather than after the budget is spent
-    /// (#1082).
+    /// The terminal certificate's adjudication of a strict saddle, run when the
+    /// guard refuses the stall rather than after the budget is spent (#1082).
     ///
-    /// A stall at a strict-saddle incumbent grants an escape so cubic
-    /// regularization can exploit the negative curvature. The terminal
-    /// certificate asks the criterion first: `run::adjudicate_negative_curvature`
-    /// steps along the most negative eigenvector of the judged sub-block, both
-    /// signs, from one e-fold down to where the claim's predicted decrease reaches
-    /// the criterion's resolution. When no trial lowers the objective the claim is
-    /// `Contradicted`, and `certificate_meets_curvature_requirement` accepts the
-    /// point on its gradient rung alone.
-    ///
-    /// This calls that function on the incumbent with the certificate's inputs:
-    /// the synchronized gradient and Hessian the verdict was taken on, the
-    /// margin-railed coordinates of the search box, the objective's declared
-    /// invariance, and the criterion resolution `τ` that the certificate's
-    /// `asymptote_objective_tol` equals. It stops ARC only when the claim is
-    /// contradicted, or unresolvable at every allowed step (#3036), AND `|Pg|`
-    /// is inside the certificate's first-order band at the incumbent's value ([`CostStallGuard::stationarity_band`]); the mandatory final certificate
-    /// re-derives its verdict from a fresh evaluation regardless. A descended or
-    /// declined adjudication leaves the escape standing, and the objective is
-    /// re-evaluated at `x` so ARC's next trial starts from the state it holds.
-    ///
-    /// Measured on the penguin real-data arm at `de5cc1107` (pool job 506845):
-    /// seed 1 refused its incumbent `V = 1.092247e1` (`|g| = 6.593e-4`, band
-    /// `2.290e-3`) at `λ_min = −3.991e-4` against resolution `2.384e-4` and ran to
-    /// `max_iter`. Seeds 2 and 3 and the budget retry followed, and only then did
-    /// the terminal adjudication contradict the claim (`λ_min = −4.891e-5`, two
-    /// trials) and certify the retry's point.
+    /// `run::adjudicate_negative_curvature` steps along the most negative
+    /// eigenvector, both signs, down to where the predicted decrease reaches the
+    /// criterion's resolution, with the certificate's inputs at the incumbent. ARC
+    /// stops only when the claimed curvature is contradicted, or unresolvable at
+    /// every allowed step (#3036), and `|Pg|` is inside
+    /// [`CostStallGuard::stationarity_band`]. Otherwise the escape stands, and the
+    /// objective is re-evaluated at `x` so ARC's next trial starts from its state.
     fn adjudicate_strict_saddle_refusal(
         &mut self,
         x: &Array1<f64>,
@@ -2296,75 +1569,26 @@ impl OuterSecondOrderBridge<'_> {
         ))
     }
 
-    /// Fold one INFEASIBLE ARC trial (the objective refused it, or its cost is
-    /// not finite) into the cost-stall guard, with the decrease its step's cubic
-    /// model predicted as `opt::Arc` reported it. Mirrors `observe_cost_stall`
-    /// but routes through the guard's refused-trial test (#3018). A refused
-    /// trial whose model promised no more than the best feasible iterate's
-    /// resolution could not have shown progress, so the outer loop halts at that
-    /// iterate rather than letting ARC grind to `max_iter` probing the unbounded
-    /// λ→0 separating region (#1082/#1237). One whose model promised more is ARC
-    /// still raising σ, and ARC's own σ ceiling ends that run.
+    /// Fold one ARC trial the objective refused, or whose cost is not finite, into
+    /// the cost-stall guard with the decrease its step's cubic model predicted. One
+    /// whose model promised no more than the incumbent's resolution could not have
+    /// shown progress, so the run halts at the incumbent (#1237, #3018). One whose
+    /// model promised more is ARC still raising σ, and its σ ceiling ends that run.
     fn observe_cost_stall_infeasible(
         &mut self,
         x: &Array1<f64>,
         predicted_decrease: f64,
     ) -> Option<ObjectiveEvalError> {
         let guard = self.cost_stall.as_mut()?;
-        match guard.observe_infeasible(x, predicted_decrease) {
-            CostStallVerdict::Continue => None,
-            CostStallVerdict::StuckKeepDescending {
-                residual_grad_norm,
-                escape_threshold,
-            } => {
-                // #1426: best feasible iterate carries a residual far above
-                // tolerance — not a flat valley. Keep ARC descending.
-                log::debug!(
-                    "[OUTER] ARC cost-stall STUCK (infeasible run, NOT a flat valley): best \
-                     feasible residual |g|={:.3e} far above the certified-stationary band \
-                     (escape threshold {:.3e}); refusing to \
-                     halt-and-ship and continuing (escape {}, value={:.6e}).",
-                    residual_grad_norm,
-                    escape_threshold,
-                    guard.stuck_escapes(),
-                    guard.best_value(),
-                );
-                None
-            }
-            CostStallVerdict::Converged => {
-                log::debug!(
-                    "[OUTER] ARC infeasible-probe stall: a refused λ→0 trial whose cubic model \
-                     promised no more than the resolution {:.3e} of the best feasible iterate \
-                     ({} consecutive refusals). Its stored projected gradient is small \
-                     (|g|={:.3e}; bound {}) and its synchronized reduced Hessian does not \
-                     certify negative curvature; halting only as a NON-CONVERGED checkpoint \
-                     (value={:.6e}).",
-                    guard.best_resolution(),
-                    guard.infeasible_streak(),
-                    guard.best_grad_norm(),
-                    guard.stationarity_band(),
-                    guard.best_value(),
-                );
-                guard.revoke_published_convergence();
-                Some(ObjectiveEvalError::fatal(ARC_INFEASIBLE_STALL_SENTINEL.to_string()))
-            }
-            CostStallVerdict::FlatValleyStall { residual_grad_norm } => {
-                log::debug!(
-                    "[OUTER] ARC cost-stall halt (refused trial): a refused λ→0 trial whose cubic \
-                     model promised no more than the resolution {:.3e} of the best feasible \
-                     iterate ({} consecutive refusals), whose projected gradient is still ABOVE \
-                     the outer tolerance (|g|={:.3e} > {:.3e}); halting at the best feasible \
-                     iterate and reporting NON-CONVERGED (value={:.6e}).",
-                    guard.best_resolution(),
-                    guard.infeasible_streak(),
-                    residual_grad_norm,
-                    guard.stationarity_band(),
-                    guard.best_value(),
-                );
-                guard.revoke_published_convergence();
-                Some(ObjectiveEvalError::fatal(ARC_INFEASIBLE_STALL_SENTINEL.to_string()))
-            }
+        let verdict = guard.observe_infeasible(x, predicted_decrease);
+        guard.log_stall("a refused ARC trial", &verdict);
+        if matches!(verdict, StallVerdict::Continue | StallVerdict::Escape { .. }) {
+            return None;
         }
+        guard.revoke_published_convergence();
+        Some(ObjectiveEvalError::fatal(
+            ARC_INFEASIBLE_STALL_SENTINEL.to_string(),
+        ))
     }
 }
 
@@ -2379,22 +1603,10 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
             "[STAGE] outer eval start order=ValueGradientHessian dim={}",
             x.len()
         );
-        // Infeasible trials are the near-separable multinomial failure mode:
-        // ARC probes the unbounded λ→0 separating region where the inner softmax
-        // solve does not converge. These never reach `observe_cost_stall` below
-        // (validation rejects them), so they are held as refused trials: `opt`
-        // reports the decrease the step's cubic model predicted, and the next
-        // evaluation's settle judges the refusal by it before anything else. A
-        // refusal whose model promised no more than the incumbent's resolution
-        // halts the outer loop at that best iterate instead of grinding to
-        // `max_iter` (#1082/#1237, #3018). A typed refusal is an infeasible trial
-        // exactly like a non-finite cost, and is held the same way (#2735).
-        //
-        // #2954: the online decrement stop decides on the certificate's verdict,
-        // which reads this evaluation's own parts, and the stall guard charges
-        // the value's resolution from the same parts (#3018). The capture is
-        // taken before the error is surfaced, so a failed evaluation leaves it
-        // disarmed.
+        // The evidence is taken before the error is surfaced, so a failed evaluation
+        // leaves the capture disarmed. A refused trial and a non-finite cost are held
+        // alike until `opt` reports the decrease the step's model predicted (#2735,
+        // #3018).
         let (evaluated, evidence) = evaluate_with_certificate_evidence(
             self.decrement_verdict_config.is_some() || self.cost_stall.is_some(),
             || self.obj.eval_with_order(x, OuterEvalOrder::ValueGradientHessian),
@@ -2405,7 +1617,7 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
         let eval = match evaluated {
             Ok(eval) => eval,
             Err(err) => {
-                let err = into_line_search_value_probe_error("outer eval failed", err);
+                let err = into_trial_error("outer eval failed", err);
                 log_refusal(&err);
                 if err.is_recoverable() && self.cost_stall.is_some() {
                     self.accepted_trials.stage_refusal(x.clone());
@@ -2442,27 +1654,13 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
             self.hessian_source,
             eval.hessian,
         )?;
-        // Rail-relaxed box here too (#2412). The strict-activity test inside
-        // `reduced_hessian_psd_at_point` uses a 1e-10 proximity, which a bound
-        // that is only ever approached in the limit can never satisfy — so a
-        // coordinate running its smoothing parameter to the ceiling stays in
-        // the free set and its still-descending direction can read indefinite,
-        // blocking the guard's converged verdict.
-        //
-        // The gradient-sign requirement is kept, so this excludes only
-        // coordinates that are BOTH within the rail margin AND pushing out of
-        // the box. That leaves the guard's free set a superset of the
-        // certificate's (which drops every margin-railed coordinate outright,
-        // `certificate_hessian_is_psd_off_railed`), so the guard stays no more
-        // permissive than the authority it answers to and can never certify
-        // curvature the certificate would reject.
+        // The rail-relaxed box (#2412): a bound approached only in the limit never
+        // passes the strict-activity test. Coordinates that push inward stay free, so
+        // this free set contains the certificate's and the verdict is no more
+        // permissive.
         let rail_bounds = self.cost_stall_bounds.as_ref().map(rail_relaxed_bounds);
-        // #1082: judge definiteness at the criterion's curvature resolution
-        // (`run::criterion_curvature_resolution`) — the standard the terminal
-        // adjudication already applies — so negative curvature that no step in
-        // the adjudication's range can turn into a resolvable decrease stops
-        // reading as a strict saddle that the cost-stall guard must keep escaping
-        // from. No resolution configured keeps the arithmetic shift alone.
+        // Definiteness is judged at the criterion's curvature resolution (#1082), as
+        // the terminal adjudication judges it.
         let curvature_resolution = self
             .curvature_stationary_resolution
             .map_or(0.0, |tau_stat| {
@@ -2526,18 +1724,9 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
     }
 }
 
-// `OuterOperatorBridge` is the bridge that implements
-// `opt::OperatorObjective` for `gam`'s outer objective — parallel to
-// `OuterSecondOrderBridge` but produces `OperatorSample` whose
-// Hessian is `HessianValue::Operator(_)` (or `Dense(_)` when the
-// operator declares an exact materialization route).
-
-/// `opt::OptimizerObserver` that increments
-/// `InnerProgressFeedback.accepted_iter` on every accepted outer
-/// step. Replaces the bridge-side `eval_count / 2` heuristic on
-/// routes that see trial-and-rejection probing (ARC dense,
-/// matrix-free TR). Consumers read `accepted_iter` from the feedback
-/// channel instead of inferring it from raw eval counts.
+/// Reports what `opt` decided about each step to the bridges: accepted steps to
+/// the inner-progress channel and the ledger, refused trials to the ledger, and
+/// both kinds of step to the census.
 pub(crate) struct OuterAcceptObserver {
     /// Inner-PIRLS progress channel. `None` on routes that carry no inner
     /// progress feedback; the observer is still installed
@@ -2552,23 +1741,10 @@ pub(crate) struct OuterAcceptObserver {
     pub(crate) accepted_steps: Arc<AcceptedStepLedger>,
 }
 
-/// What a trust-region trajectory actually did, counted as `opt` reported it.
-///
-/// A walk that ends on its iteration budget hands back `final_value` and `‖g‖`
-/// and nothing else, and those two cannot tell the two failures apart:
-///
-/// * a CRAWL — every step accepted, the radius never grown, each step buying a
-///   little — which is a rate problem;
-/// * a THRASH — steps rejected, the radius collapsing — which is a model
-///   problem.
-///
-/// They need opposite repairs, and #2735 spent three issue comments inferring
-/// which one it was. `opt` reports both facts per iteration through
-/// [`OptimizerObserver`], at `debug`; the test harness's diagnostic backend is
-/// fixed at `Info` in code and deliberately not configurable from the
-/// environment, so on any run made through a test they are dark. The observer
-/// is MOVED into the solver, so the counts have to leave through a shared cell
-/// exactly as the accepted-step ledger's do.
+/// What a trust-region trajectory did, counted as `opt` reported it (#2735). A walk
+/// that ends on its iteration budget is either a crawl (every step accepted, the
+/// radius never grown) or a thrash (steps rejected, the radius collapsing), and its
+/// final value and gradient cannot say which.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OuterStepCensusData {
     /// Steps `opt` accepted.
@@ -2785,7 +1961,7 @@ impl AcceptedStepLedger {
 pub(crate) struct PendingOuterEval {
     pub(crate) rho: Array1<f64>,
     pub(crate) cost: f64,
-    /// A bound on `cost`'s evaluation error ([`sample_resolution`]).
+    /// A bound on `cost`'s evaluation error ([`CostStallGuard::value_resolution`]).
     pub(crate) resolution: f64,
     /// The criterion's gradient at `rho`, kept so the linear model at this point
     /// can price a refused trial's step should it become the incumbent (#3018).
@@ -2856,23 +2032,11 @@ pub(crate) fn evaluate_with_certificate_evidence<T>(
 /// The one evaluated trial a trust-region-type solver has not yet accepted or
 /// rejected, held until `opt` says which it was (#3017).
 ///
-/// `opt::Arc` and `opt::MatrixFreeTrustRegion` evaluate the objective (value,
-/// gradient, curvature) at every TRIAL `x_k + s`, and only then run the ratio
-/// test that decides whether `x_{k+1} = x_k + s` or `x_{k+1} = x_k`. The
-/// observer reports that decision after the evaluation and before the next
-/// one. Each iteration evaluates at most one finite trial (ARC's antipode is
-/// evaluated only when the primary trial raised an error), so the pending
-/// trial is exactly the one the next accept or reject is about. The accepted
-/// iterates are therefore identified by structure, not reconstructed from
-/// `StepInfo`'s scalars the way the first-order bridge's line-search trials
-/// must be ([`OuterFirstOrderBridge::drain_accepted_steps`]).
-///
-/// Folding every evaluated trial as an iterate is the defect this exists to
-/// end: a run of ratio-test rejections while ARC raises σ toward the Hessian's
-/// Lipschitz scale left `x_k` unchanged, and the cost-stall guard counted each
-/// one as an accepted step that failed to improve, filled its window and
-/// stopped the run with `OUTER_ARC_UNPROGRESSING_STALL` before the successful
-/// step was due.
+/// `opt::Arc` and `opt::MatrixFreeTrustRegion` evaluate the objective at every
+/// trial `x_k + s`, and only then run the ratio test. Each iteration evaluates at
+/// most one finite trial, and the observer reports the decision before the next
+/// evaluation, so the pending trial is the one that decision is about. A rejected
+/// trial left `x_k` unchanged, so it is no iterate.
 pub(crate) struct AcceptedTrialGate<S> {
     ledger: Arc<AcceptedStepLedger>,
     pending: Option<PendingTrial<S>>,
@@ -3077,15 +2241,8 @@ impl OuterOperatorBridge<'_> {
     }
 
     /// Fold one accepted iterate, reached by a step whose quadratic model
-    /// predicted `predicted_decrease` (#3018), into the stall guard, and stop
-    /// the run when a stall has bought nothing since the previous one (#2817).
-    ///
-    /// A stall is handled as the dense route handles a deferred one: a stuck
-    /// stall asks for a cold inner re-evaluation, and continuing needs
-    /// [`opt::StallMonitor::license_continuation`]. This route holds only a
-    /// Hessian operator at the bridge, so there is no second-order adjudication
-    /// to run first; the terminal certificate judges whatever point this stops
-    /// at.
+    /// predicted `predicted_decrease` (#3018), into the stall guard. This route holds
+    /// only a Hessian operator, so there is no second-order test to run here.
     fn observe_unprogressing_stall(
         &mut self,
         trial: &PendingOuterEval,
@@ -3107,17 +2264,18 @@ impl OuterOperatorBridge<'_> {
     /// Act on the guard's verdict on an accepted iterate or a refused trial:
     /// continue, or stop at the incumbent when the stall has bought nothing
     /// since the previous one (#2817).
-    fn act_on_stall(&mut self, verdict: CostStallVerdict) -> Option<ObjectiveEvalError> {
+    fn act_on_stall(&mut self, verdict: StallVerdict) -> Option<ObjectiveEvalError> {
         let guard = self.cost_stall.as_mut()?;
+        guard.log_stall("a matrix-free trial", &verdict);
         match verdict {
-            CostStallVerdict::Continue => return None,
-            CostStallVerdict::StuckKeepDescending { .. } => {
+            StallVerdict::Continue => return None,
+            StallVerdict::Escape { .. } => {
                 if let Some(feedback) = self.inner_progress.as_ref() {
                     feedback.force_cold.store(true, Ordering::Relaxed);
                 }
             }
-            CostStallVerdict::Converged | CostStallVerdict::FlatValleyStall { .. } => {
-                guard.defer_finite_second_order_stall();
+            StallVerdict::Converged | StallVerdict::Floor { .. } => {
+                guard.revoke_published_convergence();
             }
         }
         let stop = guard.unprogressing_stop()?;
@@ -3144,7 +2302,7 @@ impl ZerothOrderObjective for OuterOperatorBridge<'_> {
         let eval = self
             .obj
             .eval_with_order(x, OuterEvalOrder::Value)
-            .map_err(|err| into_objective_error("outer eval_cost failed", err))?;
+            .map_err(|err| into_trial_error("outer eval_cost failed", err))?;
         let cost = finite_cost_or_error("outer eval_cost failed", eval.cost)?;
         log::debug!(
             "[STAGE] outer eval end order=Value elapsed={:.3}s cost={:.6e} trial_rho_distance={:.3e} (operator bridge)",
@@ -3162,7 +2320,7 @@ impl FirstOrderObjective for OuterOperatorBridge<'_> {
         let eval = self
             .obj
             .eval_with_order(x, OuterEvalOrder::ValueAndGradient)
-            .map_err(|err| into_objective_error("outer eval failed", err))?;
+            .map_err(|err| into_trial_error("outer eval failed", err))?;
         let eval = finite_outer_first_order_eval_or_error("outer eval failed", self.layout, eval)?;
         self.last_value_grad_rho = Some(x.clone());
         Ok(FirstOrderSample {
@@ -3191,7 +2349,7 @@ impl OperatorObjective for OuterOperatorBridge<'_> {
             || self.obj.eval_with_order(x, OuterEvalOrder::ValueGradientHessian),
         );
         let eval = match evaluated
-            .map_err(|err| into_objective_error("outer eval failed", err))
+            .map_err(|err| into_trial_error("outer eval failed", err))
             .and_then(|eval| finite_outer_eval_or_error("outer eval failed", self.layout, eval))
         {
             Ok(eval) => eval,
@@ -3239,45 +2397,13 @@ impl OperatorObjective for OuterOperatorBridge<'_> {
     }
 }
 
-// Helpers preserved across the Phase 6 rewrite. Both were previously
-// shared with `run_operator_trust_region` (now deleted in favor of
-// `opt::MatrixFreeTrustRegion`), but they remain in use by the dense
-// ARC and BFGS arms of the seed loop.
-
-/// Euclidean norm of the bound-PROJECTED gradient at `x` under box bounds
-/// `(lower, upper)` — the KKT residual of a box-constrained minimization.
+/// The gradient with the infeasible part removed on every axis pinned at a box
+/// bound: opt's `kkt_projected_gradient`, which opt's own box-bounded solvers apply.
 ///
-/// The descent direction for minimization is `-g_i`. For a component sitting on
-/// its lower bound (`x_i ≤ lo_i`) the only feasible moves are upward (`+`): a
-/// POSITIVE `g_i` asks for a downward step (`-g_i < 0`) that would drive `x_i`
-/// below the bound — infeasible — so it is a KKT multiplier and is zeroed, while
-/// a NEGATIVE `g_i` is a genuine feasible (upward) descent that must be kept; the
-/// *retained* contribution is therefore `min(g_i, 0)`. Symmetrically at the upper
-/// bound the feasible direction is downward, the infeasible pull is `g_i < 0`,
-/// and the retained part is `max(g_i, 0)`. Interior components keep `g_i`. A
-/// point is a constrained stationary optimum iff this projected norm is ~0,
-/// matching `opt`'s `GradientTolerance{ projected: true }` exit. With no bounds
-/// this is just `‖g‖₂`.
-///
-/// This matches the KKT convention used by the P-IRLS
-/// [`crate::pirls::newton_solve::projected_gradient_norm`] (which drops
-/// the `g_i > 0` infeasible-multiplier at an active lower bound and keeps the
-/// `g_i < 0` feasible descent). An earlier version had both branches inverted —
-/// it zeroed the *feasible-descent* component and kept the infeasible pull — so a
-/// coordinate with a real interior descent off an active bound was reported as
-/// constrained-stationary, which let the outer cost-stall guard certify a railed
-/// optimum as converged (the #1074 quakes-trend / #1082 / #1426 railing).
-#[inline]
-/// KKT-projected gradient VECTOR at a box-constrained point.
-///
-/// Zeros the infeasible (bound-multiplier) component on every axis pinned at a
-/// box bound, keeping only the feasible-descent part — the exact split
-/// [`projected_gradient_norm`] takes the norm of. Callers that need the
-/// direction (e.g. the curvature-scaled flat-valley Newton decrement in
-/// `certify_outer_optimality`) consume this; `projected_gradient_norm` is its
-/// Euclidean norm. A coordinate is pinned only exactly at its bound (tolerance
-/// 0); the split is opt's `kkt_projected_gradient`, which opt's own box-bounded
-/// solvers apply.
+/// Minimization descends along `-g_i`. At a lower bound a positive `g_i` asks for a
+/// step out of the box, so it is a KKT multiplier and is zeroed, and a negative one
+/// is feasible descent and is kept; an upper bound mirrors this. A coordinate is
+/// pinned only exactly at its bound.
 pub(crate) fn project_gradient_vector(
     x: &Array1<f64>,
     gradient: &Array1<f64>,
@@ -3289,6 +2415,8 @@ pub(crate) fn project_gradient_vector(
     }
 }
 
+/// The KKT residual of a box-constrained minimization: the norm of
+/// [`project_gradient_vector`].
 pub(crate) fn projected_gradient_norm(
     x: &Array1<f64>,
     gradient: &Array1<f64>,
@@ -3304,29 +2432,12 @@ pub(crate) fn projected_gradient_norm(
 /// The search box relaxed inward by [`CERTIFICATE_RAIL_MARGIN`] — the box a
 /// projected *stationarity residual* must be measured against.
 ///
-/// A penalty creeping toward its domain's infinite-smoothing face never
-/// reaches it exactly: each outer step only shrinks the gap, so it lands
-/// strictly inside the box (the #2299 checkpoint sat at ρ=29.9938, not 30).
-/// The rail detector flags such a coordinate railed by margin, but the exact
-/// `x >= upper` / `x <= lower` test in [`project_gradient_vector`] reads it as
-/// interior and keeps its outward pull in the residual.
-///
-/// That disagreement is only safe if both layers make it. They did not: the
-/// terminal certificate relaxed the box (#2299) while every consumer inside
-/// the search projected against the raw one, so the cost-stall guard measured
-/// a residual the certificate would have discarded, never reached a stationary
-/// verdict, and let the solver run to its iteration cap on points the
-/// certificate goes on to accept (#2412). Route every projected-residual
-/// consumer through this one box so "railed" means one thing.
-///
-/// Relaxing cannot certify a non-optimum: [`project_gradient_vector`] zeros
-/// only the OUTWARD half (`.max(0.0)` / `.min(0.0)`), so a near-bound
-/// coordinate that still has feasible-descent gradient keeps it and still
-/// registers as a stationarity residual.
-///
-/// The per-coordinate margin is [`coordinate_rail_margin`], which is also what
-/// the certificate's rail flag tests against, so the relaxed endpoints and the
-/// flag are the same statement about the same coordinate.
+/// A penalty creeping toward its infinite-smoothing face never reaches the bound
+/// exactly, so an exact test reads it as interior and keeps its outward pull in the
+/// residual. The rail detector and the terminal certificate flag it by margin, and
+/// the search must measure the same residual or it runs on past points the
+/// certificate accepts (#2299, #2412). Only the outward half is removed, so a
+/// near-bound coordinate with feasible descent still counts.
 pub(crate) fn rail_relaxed_bounds(
     bounds: &(Array1<f64>, Array1<f64>),
 ) -> (Array1<f64>, Array1<f64>) {
@@ -3408,15 +2519,10 @@ pub(crate) fn rail_projected_gradient_norm(
 ///
 /// The search route passes `2·ε_f`, with `ε_f` the criterion's own resolution at the
 /// evaluated value (`decrement_bands::outer_resolution`, #3286). Along an eigenvector
-/// of `λ < 0` at a stationary
-/// point the claim predicts the decrease `½|λ|α²`, and the largest step the
-/// negative-curvature adjudication takes is one e-fold of `log λ` (`α = 1`), so
-/// a direction with `½|λ| ≤ ε_f` predicts nothing the criterion can represent
-/// anywhere in the range that could falsify it. Counting such a direction as a
-/// strict saddle is what kept the penguin probe's cost-stall guard granting
-/// escapes that each bought ~3e-5 of a 2.5e-5 resolution until the seed ran out
-/// of iterations (λ_min = −6.7e−7, job 383312). `0.0` is the arithmetic shift
-/// alone, the historical verdict bit for bit.
+/// of `λ < 0` at a stationary point the claim predicts the decrease `½|λ|α²`, and
+/// the largest step the negative-curvature adjudication takes is one e-fold of
+/// `log λ` (`α = 1`), so a direction with `½|λ| ≤ ε_f` predicts nothing the
+/// criterion can represent. `0.0` is the arithmetic shift alone.
 pub(crate) fn reduced_hessian_psd_at_point(
     x: &Array1<f64>,
     gradient: &Array1<f64>,
@@ -3582,47 +2688,6 @@ mod resolvable_curvature_1082_tests;
 #[cfg(test)]
 #[path = "cost_stall_claim_valley_2817_tests.rs"]
 mod cost_stall_claim_valley_2817_tests;
-
-pub(crate) const LOWER_BOUND_SEPARATION_ACTIVE_MIN: usize = 2;
-
-/// Count log-precision axes pinned at their lower box bound while the raw
-/// gradient still points farther out of bounds. On near-separable softmax fits,
-/// those λ→0 axes can keep lowering the raw REML score even though the move is
-/// infeasible; once several such axes are active, repeated ARC trials there are
-/// constrained-stationary separation probes, not useful descent.
-///
-/// Sign convention (mirrors the KKT split in [`projected_gradient_norm`], fixed
-/// in a14b712 for the #1074/#1082 railing class): the optimizer MINIMIZES the
-/// cost and `gradient` is ∂cost/∂ρ, so at an active lower bound the descent step
-/// `-g_i` exits the box exactly when `g_i > 0` — a POSITIVE gradient is the
-/// infeasible outward/separation pull this counts. A NEGATIVE `g_i` is feasible
-/// interior descent (kept by `projected_gradient_norm`'s `g_i.min(0.0)`) and is
-/// NOT outward, so it must NOT be counted; doing so (the prior `< -outward_floor`
-/// inversion) certified railed/under-fit axes that still had real descent as
-/// separation-stationary.
-#[inline]
-pub(crate) fn lower_bound_outward_active_count(
-    x: &Array1<f64>,
-    gradient: &Array1<f64>,
-    bounds: Option<&(Array1<f64>, Array1<f64>)>,
-    stationarity_band: f64,
-) -> usize {
-    let Some((lower, _upper)) = bounds else {
-        return 0;
-    };
-    let tol = 1.0e-10;
-    // An outward pull no larger than the band the certificate judges the point
-    // by is indistinguishable from stationarity, so only a pull above it counts
-    // (#2817: the fixed 1e-3 floor this used to impose had no derivation).
-    let outward_floor = stationarity_band;
-    (0..x.len().min(gradient.len()).min(lower.len()))
-        .filter(|&i| x[i] <= lower[i] + tol && gradient[i] > outward_floor)
-        .count()
-}
-
-#[cfg(test)]
-#[path = "lower_bound_outward_tests.rs"]
-mod lower_bound_outward_tests;
 
 #[inline]
 pub(crate) fn project_to_bounds(

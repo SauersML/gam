@@ -107,7 +107,7 @@ fn unresolvable_3018() -> (f64, f64) {
 /// (`None`: nothing), as every bridge charges it.
 fn resolution_3018(value: f64, inner_residual: Option<f64>) -> f64 {
     let evidence = inner_residual.map_or_else(CertificateEvidence::default, evidence_3018);
-    sample_resolution(&config_3018(), value, &evidence)
+    crate::rho_optimizer::decrement_bands::outer_value_band(&config_3018(), value, Some(&evidence))
 }
 
 fn evidence_3018(inner_residual: f64) -> CertificateEvidence {
@@ -221,7 +221,7 @@ fn objective_band_is_formed_from_the_evaluations_own_evidence_3018() {
 /// rounding `γ₁|V|`).
 /// Each step's linear model predicts exactly its decrease, `−gᵀs = step`, as a
 /// line search on `V0 − ρ` does. Returns every verdict.
-fn drive_guard_3018(step: f64, inner_residual: Option<f64>, steps: usize) -> Vec<CostStallVerdict> {
+fn drive_guard_3018(step: f64, inner_residual: Option<f64>, steps: usize) -> Vec<StallVerdict> {
     let config = config_3018();
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     let mut guard = CostStallGuard::new(&config, exit);
@@ -263,14 +263,14 @@ fn the_guard_resolves_a_decrease_against_the_band_sum_3018() {
     let (step, inner_residual) = resolvable_3018();
     let banded = drive_guard_3018(step, Some(inner_residual), steps);
     assert!(
-        banded.iter().all(|verdict| matches!(verdict, CostStallVerdict::Continue)),
+        banded.iter().all(|verdict| matches!(verdict, StallVerdict::Continue)),
         "steps of {step:.3e} against a band sum of {:.3e} are resolved progress and never \
          stall: {banded:?}",
         2.0 * inner_residual,
     );
     let floored = drive_guard_3018(step, None, steps);
     assert!(
-        floored.iter().all(|verdict| matches!(verdict, CostStallVerdict::Continue)),
+        floored.iter().all(|verdict| matches!(verdict, StallVerdict::Continue)),
         "the control: with no evidence each value carries only its rounding {:.3e}, so \
          {step:.3e} steps, a quarter of τ = {:.3e}, are resolved and never stall (#3287): \
          {floored:?}",
@@ -280,7 +280,7 @@ fn the_guard_resolves_a_decrease_against_the_band_sum_3018() {
     let step = sub_rounding_step_3018();
     let floored = drive_guard_3018(step, None, steps);
     assert!(
-        matches!(floored[0], CostStallVerdict::StuckKeepDescending { .. }),
+        matches!(floored[0], StallVerdict::Escape { .. }),
         "with no evidence a last-place step {step:.3e}, predicted as {step:.3e}, sits inside \
          the pair of roundings {:.3e} and the first one stalls: {floored:?}",
         2.0 * fallback_3018(V0_3018),
@@ -289,14 +289,14 @@ fn the_guard_resolves_a_decrease_against_the_band_sum_3018() {
     let (step, inner_residual) = unresolvable_3018();
     let banded = drive_guard_3018(step, Some(inner_residual), steps);
     assert!(
-        matches!(banded[0], CostStallVerdict::StuckKeepDescending { .. }),
+        matches!(banded[0], StallVerdict::Escape { .. }),
         "steps of {step:.3e} inside a band sum of {:.3e} are not resolved, and the first \
          one stalls: {banded:?}",
         4.0 * step,
     );
     let floored = drive_guard_3018(step, None, steps);
     assert!(
-        floored.iter().all(|verdict| matches!(verdict, CostStallVerdict::Continue)),
+        floored.iter().all(|verdict| matches!(verdict, StallVerdict::Continue)),
         "the control: the rounding {:.3e} admits every {step:.3e} step: {floored:?}",
         fallback_3018(V0_3018),
     );
@@ -641,7 +641,7 @@ fn drive_shifted_guard_3018(
     shift: f64,
     step: f64,
     steps: usize,
-) -> Vec<std::mem::Discriminant<CostStallVerdict>> {
+) -> Vec<std::mem::Discriminant<StallVerdict>> {
     let config = config_3018();
     let tau = tau_3018();
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
@@ -688,7 +688,7 @@ fn the_guard_verdicts_are_invariant_to_an_additive_shift_of_the_criterion_3018()
     assert!(
         resolved
             .iter()
-            .all(|kind| *kind == std::mem::discriminant(&CostStallVerdict::Continue)),
+            .all(|kind| *kind == std::mem::discriminant(&StallVerdict::Continue)),
         "steps of 4τ are resolved at |V| = 1e9 and never stall"
     );
     // A step of τ/4, predicted as τ/4, is resolved neither measured nor predicted
@@ -697,7 +697,7 @@ fn the_guard_verdicts_are_invariant_to_an_additive_shift_of_the_criterion_3018()
     let unresolved = drive_shifted_guard_3018(1.0e9, 0.25 * tau, steps);
     assert_ne!(
         unresolved[0],
-        std::mem::discriminant(&CostStallVerdict::Continue),
+        std::mem::discriminant(&StallVerdict::Continue),
         "steps of τ/4 are refused at |V| = 1e9 as at |V| = 1e5"
     );
 }
@@ -723,7 +723,7 @@ fn a_step_below_the_decrease_left_resolution_is_still_progress_3286() {
     assert!(
         verdicts
             .iter()
-            .all(|verdict| matches!(verdict, CostStallVerdict::Continue)),
+            .all(|verdict| matches!(verdict, StallVerdict::Continue)),
         "steps the bands resolve are progress whatever the decrease-left resolution is: \
          {verdicts:?}"
     );
@@ -764,7 +764,7 @@ fn an_unbanded_value_with_no_declared_size_carries_its_own_rounding_3286() {
         0.0,
     );
     assert!(
-        !matches!(verdict, CostStallVerdict::Continue),
+        !matches!(verdict, StallVerdict::Continue),
         "a decrease of {:.3e} inside the two values' rounding is not progress: {verdict:?}",
         V0_3018 - value,
     );

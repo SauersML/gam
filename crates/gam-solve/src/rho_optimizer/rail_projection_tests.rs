@@ -521,7 +521,7 @@ fn an_admissible_curvature_rung_is_reminted_from_the_active_face_2559() {
     .expect("a sub-resolution active-face decrement must certify");
     assert_eq!(face_norm.to_bits(), 1.0_f64.to_bits());
     assert_eq!(
-        effective_bound.value().to_bits(),
+        effective_bound.bound.to_bits(),
         expected_face_bound.to_bits(),
         "the emitted bound must be recomputed from the active-face decrement"
     );
@@ -554,7 +554,7 @@ fn a_gradient_magnitude_rung_remains_direct_first_order_currency_2559() {
         objective_tol,
     )
     .expect("a same-currency gradient band must remain authoritative");
-    assert_eq!(effective_bound.value().to_bits(), solver_bound.to_bits());
+    assert_eq!(effective_bound.bound.to_bits(), solver_bound.to_bits());
     assert_eq!(effective_bound.rung().label, "solver-band");
     assert!(!effective_bound.rung().derived_standard);
 }
