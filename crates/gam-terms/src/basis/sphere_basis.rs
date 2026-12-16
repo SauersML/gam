@@ -2142,7 +2142,7 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
     // #1355: assemble the operator-penalty ψ-derivatives in the SAME rotated
     // radial basis (`K·Z·V`) the forward build's operator collocation matrices
     // use (`duchon_operator_penalty_candidates` threads `radial_reparam` into
-    // `build_duchon_collocation_operator_matrices`). Differentiating the
+    // `build_duchon_collocation_operator_matriceswithworkspace`). Differentiating the
     // operator Gram in the raw `Z` frame while the REML cost is built in the
     // `Z·V` frame is a design↔penalty desync that puts the analytic
     // mass/tension log-κ gradient orders of magnitude off a central difference
@@ -2397,7 +2397,7 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
     d1.slice_mut(s![.., 0..kernel_cols]).assign(&d1_raw);
     d2.slice_mut(s![.., 0..kernel_cols]).assign(&d2_raw);
     // Fill the polynomial null-space columns of the operator design exactly as the
-    // value-side `build_duchon_collocation_operator_matrices` does: the monomial
+    // value-side `build_duchon_collocation_operator_matriceswithworkspace` does: the monomial
     // value (D0), gradient (D1), and Hessian (D2) evaluated at the collocation
     // sites. The operator penalties (mass `Σ(f−f̄)²`, tension `Σ‖∇f‖²`, stiffness
     // `Σ‖∇²f‖²`) penalize the WHOLE function, whose polynomial trend block is part
