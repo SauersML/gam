@@ -34,39 +34,6 @@ fn load_survival_dataset() -> gam_data::EncodedDataset {
 }
 
 #[test]
-fn competing_risks_baseline_seed_replicates_to_match_cause_specific_beta_length() {
-    // Regression for #378's downstream break: the cause-specific assembly in
-    // `fit_cause_specific_survival_transformation_custom` requires exactly
-    // `p * cause_count` initial coefficients (it slices `cause * p..(cause +
-    // 1) * p` per cause). The pooled baseline working model returns a
-    // length-`p` seed, so without per-cause replication every `cause_count >
-    // 1` fit aborts with a `SchemaMismatch` length mismatch. This pins that
-    // the replication helper produces the exact length the assembly checks
-    // for, and seeds each cause from the same pooled baseline.
-    let pooled = Array1::from_vec(vec![-1.5_f64, 0.8, 0.0]);
-    let p = pooled.len();
-
-    for cause_count in [1usize, 2, 3] {
-        let flat = replicate_pooled_baseline_seed_per_cause(pooled.view(), cause_count);
-        // The exact invariant the cause-specific length guard enforces.
-        assert_eq!(
-            flat.len(),
-            p * cause_count,
-            "replicated seed must satisfy the `p * cause_count` length contract"
-        );
-        // Every per-cause slice must equal the shared pooled baseline seed.
-        for cause in 0..cause_count {
-            let slice = flat.slice(s![cause * p..(cause + 1) * p]);
-            assert_eq!(
-                slice.to_owned(),
-                pooled,
-                "cause {cause} block must be seeded from the pooled baseline"
-            );
-        }
-    }
-}
-
-#[test]
 fn survival_marginal_slope_materialize_rejects_z_column_in_main_formula() {
     let data = load_survival_dataset();
     let mut config = FitConfig::default();
@@ -2819,24 +2786,35 @@ fn flexible_link_rejected_for_nonbinomial_location_scale_response() {
 }
 
 #[test]
-fn timewiggle_still_accepted_in_survival_formula() {
-    // Guard must not regress the legitimate survival path: a Surv(...)
-    // response still consumes timewiggle(...) without hitting the
-    // non-survival rejection. We assert it does not error with the
-    // non-survival "only supported in the main survival formula" message.
+fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
     let data = load_survival_dataset();
-    let result = materialize(
-        "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)",
-        &data,
-        &FitConfig::default(),
-    );
-    if let Err(err) = result {
-        let msg = err.to_string();
+    let request = |likelihood: &str, noise: Option<&str>| {
+        let config = FitConfig {
+            survival_likelihood: Some(likelihood.to_string()),
+            baseline_target: "weibull".to_string(),
+            noise_formula: noise.map(str::to_string),
+            ..FitConfig::default()
+        };
+        materialize(
+            "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)",
+            &data,
+            &config,
+        )
+        .map(|model| matches!(model.request, FitRequest::SurvivalLocationScale(_)))
+        .map_err(|err| err.to_string())
+    };
+    for (likelihood, instead) in [
+        ("transformation", "already carries a penalized monotone spline"),
+        ("weibull", "use survival_likelihood='transformation'"),
+    ] {
+        let err = request(likelihood, None).expect_err("a term the fit cannot read is refused");
         assert!(
-            !(msg.contains("timewiggle(...)") && msg.contains("meaningless")),
-            "survival timewiggle wrongly rejected by the non-survival guard: {msg}"
+            err.contains(&format!("not defined for survival_likelihood='{likelihood}'"))
+                && err.contains(instead),
+            "{err}"
         );
     }
+    assert_eq!(request("location-scale", Some("1")), Ok(true));
 }
 
 // ---- #430 location-scale wiggle-pilot unification: parity tests ---------

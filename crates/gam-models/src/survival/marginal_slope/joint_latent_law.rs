@@ -94,18 +94,11 @@ pub struct SurvivalJointLatentLaw {
     /// See [`Self::score_location`]; every entry is finite and positive.
     pub score_scale: Vec<f64>,
     /// Each coordinate's conditional location-scale map, where the latent-law
-    /// gate calibrated that score before the fit consumed it (gam#2949).
+    /// gate calibrated that score before the fit read it (gam#2949): `ζ_j = (z_j
+    /// − m_j(a))/√v_j(a)`. The law's nodes, mean and factors are then those of
+    /// `ζ`, so prediction must apply the same map to a new score.
     ///
-    /// The fit reads score `j` as `ζ_j = (z_j − m_j(a))/√v_j(a)` when this is
-    /// `Some`, so the law's nodes, mean and factors are the law of `ζ`, not of
-    /// `z`. Prediction must apply the SAME map to a new score before reading it
-    /// against this law, which is why the map travels inside the law rather
-    /// than beside it: the payload's scalar `latent_z_conditional_calibration`
-    /// carries one surface, and a `K ≥ 2` fit has one per coordinate.
-    ///
-    /// Empty (the serde default, and what every law written before this field
-    /// carries) means no coordinate was calibrated — the state the saved
-    /// contract used to refuse to write at all. Otherwise it holds exactly `K`
+    /// Empty means no coordinate was calibrated. Otherwise it holds exactly `K`
     /// entries, `None` for an uncalibrated coordinate.
     #[serde(default)]
     pub score_calibrations: Vec<Option<crate::bms::LatentZConditionalCalibration>>,
@@ -3645,9 +3638,8 @@ mod joint_latent_law_tests {
     }
 
     /// The compression's Lloyd refinement ends at a fixed point of its own step
-    /// (#2469). From these centers the partition is still moving after 60 steps,
-    /// the budget the refinement used to stop at, so a budget hands back a
-    /// partition its next step still changes.
+    /// (#2469). From these centers the partition still moves after 60 steps, so
+    /// a step budget would hand back a partition its next step changes.
     #[test]
     fn lloyd_refinement_ends_at_a_fixed_point_past_the_old_budget_2469() {
         let k = 2;

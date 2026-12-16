@@ -55,6 +55,8 @@ pub fn resolve_warm_start(
     dataset: &EncodedDataset,
     config: &FitConfig,
 ) -> Result<gam_problem::custom_family::WarmStart, WorkflowError> {
+    // The model was fitted on, and recorded, the rows that carry weight.
+    let dataset = &*crate::fit_orchestration::drop_zero_weight_rows(dataset, config)?;
     // A model stores the formula it fitted, an automatic `.` term expanded, and
     // the fit records its inputs under that formula; so the new fit's formula is
     // expanded the same way before either is compared.

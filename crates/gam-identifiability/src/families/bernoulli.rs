@@ -9,7 +9,7 @@
 //!
 //! These concrete impls (`BernoulliRowHessian`, `BernoulliDenseDesignOperator`)
 //! feed the live BMS fit driver via `bms::install_flex`, whose
-//! `install_compiled_flex_block_into_runtime` is the entry point that
+//! `install_bms_flex_block_on_total_jacobian` is the entry point that
 //! residualises each flex block against the compiled parametric anchors.
 
 use ndarray::{Array1, Array2, Array3};

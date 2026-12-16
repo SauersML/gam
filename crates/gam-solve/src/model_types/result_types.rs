@@ -1994,6 +1994,11 @@ pub struct FitOptions {
     /// This prior is part of the sampled target itself, unlike `rho_mode`,
     /// which is only used to initialize chains near the REML solution.
     pub rho_prior: gam_problem::RhoPrior,
+    /// Where the search starts, one entry per penalty block, when an earlier fit
+    /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
+    /// normalized by. That is the strength of the penalty itself, which a nested
+    /// basis of another size shares and the normalized `λ` does not.
+    pub start_log_strengths: Option<Vec<f64>>,
 }
 
 impl Default for FitOptions {
@@ -2013,6 +2018,7 @@ impl Default for FitOptions {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: gam_problem::RhoPrior::default(),
+            start_log_strengths: None,
         }
     }
 }
@@ -2490,6 +2496,9 @@ pub enum CovarianceDeclined {
         /// The family's own account of which channel it could not produce.
         /// Not named `reason`: that is this enum's serde tag.
         unavailable_channel: String,
+        /// The coefficient covariance given the fitted first stage. A
+        /// posterior-mean point integrates it; an interval must not.
+        given_first_stage: Array2<f64>,
     },
     /// Bernoulli marginal-slope, conditional latent-z calibration active, and a
     /// gam#2924 residual repair block whose joint `(z, r)` covariance escalated
@@ -2551,6 +2560,7 @@ impl CovarianceDeclined {
             }
             Self::SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
                 unavailable_channel,
+                ..
             } => {
                 format!(
                     "no coefficient covariance was published for this survival marginal-slope \
