@@ -2155,6 +2155,8 @@ fn dense_affine_design_to_python(
     out.set_item("coefficient_frame", affine.coefficient_frame)?;
     out.set_item("coefficient_start", affine.coefficient_start)?;
     out.set_item("coefficient_stop", affine.coefficient_stop)?;
+    let center = affine.posterior_center.map(|center| center.into_pyarray(py));
+    out.set_item("posterior_center", center)?;
     match affine.covariance_conditional {
         Some(covariance) => out.set_item("covariance_conditional", covariance.into_pyarray(py))?,
         None => out.set_item("covariance_conditional", py.None())?,

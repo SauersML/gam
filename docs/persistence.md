@@ -50,7 +50,8 @@ It does not contain the training data, with one exception stated below.
 
 The default point estimate is always the posterior mean. For a curved response
 map this differs from plugging the fitted coefficient mode into the inverse
-link, so a mode alone is not a complete saved model. Such models persist either
+link, so a mode alone is not a complete saved model. Such models persist the
+centre of the coefficients' posterior and either
 the conditional coefficient covariance in the saved coefficient frame or a
 same-frame strictly positive-definite penalized precision from which it can be
 reconstructed. Save and load reject a curved-link payload lacking that state;

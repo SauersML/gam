@@ -437,13 +437,16 @@ impl PredictableModel for StandardPredictor {
             )?;
             let family = spec_from_family_link(self.family.clone(), self.link_kind.as_ref());
             let strategy = strategy_from_fit(&family, fit)?;
-            // The posterior mean `E[g⁻¹(η)]` integrates the conditional
-            // posterior of η, which is centred at the mode Xβ̂ — the same β̂
-            // `summary().coefficients` exports, so `design_matrix(data) @ coef
-            // == linear_predictor` holds for every family (#1602, #398, #1536).
+            // The coefficients that `summary()` and the plug-in columns report are the mode of
+            // the posterior. Under a curved link its centre lies elsewhere, and the average and
+            // its band stand on that.
+            let mut center = self.beta.clone();
+            if let Some(shift) = fit.posterior_shift()? {
+                center += shift;
+            }
             let mut result = predict_gam_posterior_mean_from_backend(
                 input.design.clone(),
-                self.beta.view(),
+                center.view(),
                 input.offset.view(),
                 &backend,
                 &strategy,
@@ -479,17 +482,16 @@ impl PredictableModel for StandardPredictor {
                 };
                 let unc = predict_gamwith_uncertainty(
                     input.design.clone(),
-                    self.beta.view(),
+                    center.view(),
                     input.offset.view(),
                     self.family.clone(),
                     fit,
                     &unc_options,
                 )?;
                 // Adopt the covariance-mode η-scale SE, then re-derive the
-                // TransformEta credible bounds from the posterior-mean point's
-                // own η (the uncorrected η̂ = Xβ̂ per #1602) so the bounds stay
-                // centred consistently with the reported point — only their width
-                // changes with `covariance_mode`.
+                // TransformEta credible bounds from the posterior-mean point's own
+                // η, so the bounds stay centred consistently with the reported
+                // point — only their width changes with `covariance_mode`.
                 result.eta_standard_error = unc.eta_standard_error;
                 // Result-owned provenance (#2296): the SE/band adopted here
                 // came from the full-uncertainty engine, so record the exact
