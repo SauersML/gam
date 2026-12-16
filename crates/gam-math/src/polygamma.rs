@@ -421,8 +421,9 @@ pub(crate) fn ln_gamma_shift_gap_with_error(mut x: f64, shift: f64) -> (f64, f64
 }
 
 /// Binet's remainder `r(x) = lnΓ(x) − (x − ½) ln x + x − ½ ln 2π` of Stirling's
-/// formula, for `x > 0`; `NaN` otherwise. Correct to a few ulps relative at every
-/// `x`, where the formula cancels `O(x ln x)` magnitudes down to `r(x) ≈ 1/(12x)`.
+/// formula, for `x > 0`; `NaN` otherwise. Correct to a few ulps relative from
+/// `x = 1` on and to about 15 ulps just below it, where the formula cancels
+/// `O(x ln x)` magnitudes down to `r(x) ≈ 1/(12x)`.
 #[inline]
 pub fn ln_gamma_binet_remainder(x: f64) -> f64 {
     binet_walk(x, 0).0
@@ -467,7 +468,8 @@ pub fn stirling_gap_stack(x: f64, orders: usize) -> (f64, [f64; 5]) {
 ///
 /// Below `x = 1`, where `u²` leaves the series' range, `t` and `t′` are formed from
 /// `ln(1 + 1/x) = ln(1 + x) − ln x` itself (finite down to the smallest subnormal
-/// `x`), against totals several times larger than what those differences cancel.
+/// `x`). Next to `x = 1` that `t` cancels to a twenty-fifth of its terms, which costs
+/// `r` about 15 ulps there; the derivatives' `1/(2x)` keeps them to a few.
 ///
 /// From the asymptotic switch on, `r` is its Bernoulli series. The derivatives of
 /// `½ ln x`, of every step and of the series' leading term share the sign
