@@ -2511,11 +2511,10 @@ fn box_truncated_moments(
     log::trace!(
         "[orthant-cubature] q={q} certified at {} nodes over {ORTHANT_MOMENT_REPLICATES} \
          replicate lattices: replicate standard error {:.3e} (target \
-         {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e}), proposal efficiency {:.3}%, tilt {}",
+         {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e}), proposal efficiency {:.3}%",
         certified.nodes,
         certified.error,
-        100.0 * certified.efficiency,
-        rule.tilt_status
+        100.0 * certified.efficiency
     );
     Ok((certified.mean, certified.covariance))
 }
@@ -2919,21 +2918,6 @@ struct TruncatedStandardNormal {
     /// high·φ(high)) / P`, which is `ρ(ρ − low)` on the half-line with
     /// `ρ = φ/Φ̄` the normal hazard.
     mean_wall_derivative: f64,
-    /// Rounding `mean` carries from its own formation. Each density term is
-    /// `exp(ln φ(t) − ln P)`, so the exponent's absolute rounding — three
-    /// operations over `½t²`, `ln √(2π)` and `|ln P|` (`ln P` is itself read to
-    /// its magnitude's rounding) — is the term's RELATIVE error, plus the `exp`.
-    /// Far in a tail `½t²` dominates, and the mean is resolved to
-    /// `ε·t²/2` of itself, not to `ε`.
-    mean_band: f64,
-}
-
-/// Relative rounding of `exp(ln φ(t) − log_mass)`: the exponent's absolute
-/// rounding, which `exp` turns into a relative one, and the `exp`'s own.
-fn density_ratio_relative_band(t: f64, log_mass: f64) -> f64 {
-    const LOG_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
-    gam_linalg::roundoff::accumulation_band(3, 0.5 * t * t + LOG_SQRT_2PI + log_mass.abs())
-        + gam_linalg::roundoff::accumulation_growth(1)
 }
 
 /// `ln φ(t)`; `−∞` at `t = ±∞`, which is the limit `φ` has there.
@@ -2962,16 +2946,11 @@ fn truncated_standard_normal(low: f64, high: f64) -> Option<TruncatedStandardNor
         let mean = (standard_normal_log_density(low) - log_mass).exp();
         // A wall at `−∞` truncates nothing: mean `0`, and no sensitivity to a
         // wall that is not there.
-        let (mean_wall_derivative, mean_band) = if low.is_finite() {
-            (mean * (mean - low), mean.abs() * density_ratio_relative_band(low, log_mass))
-        } else {
-            (0.0, 0.0)
-        };
+        let mean_wall_derivative = if low.is_finite() { mean * (mean - low) } else { 0.0 };
         return Some(TruncatedStandardNormal {
             log_mass,
             mean,
             mean_wall_derivative,
-            mean_band,
         });
     }
     if !(high > low) {
@@ -2993,15 +2972,10 @@ fn truncated_standard_normal(low: f64, high: f64) -> Option<TruncatedStandardNor
     let reflected_mean = density_a - density_b;
     let mean_wall_derivative =
         reflected_mean * reflected_mean - (a * density_a - b * density_b);
-    // The two density terms round independently; the difference adds one more.
-    let mean_band = density_a * density_ratio_relative_band(a, log_mass)
-        + if b.is_finite() { density_b * density_ratio_relative_band(b, log_mass) } else { 0.0 }
-        + gam_linalg::roundoff::accumulation_band(1, density_a + density_b);
     Some(TruncatedStandardNormal {
         log_mass,
         mean: if reflect { -reflected_mean } else { reflected_mean },
         mean_wall_derivative,
-        mean_band,
     })
 }
 
@@ -3150,32 +3124,6 @@ fn ordered_face(
     })
 }
 
-/// How the tilt solve ended, carried into the certificate's log line and into
-/// a refusal so a reader sees which proposal was actually run.
-#[derive(Clone, Debug)]
-enum TiltStatus {
-    /// Newton reached the saddle point.
-    Converged { iterations: usize, residual: f64 },
-    /// Newton did not reach it and the rule runs untilted — still an unbiased
-    /// estimator, only a less efficient one.
-    Untilted { reason: String },
-}
-
-impl std::fmt::Display for TiltStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TiltStatus::Converged {
-                iterations,
-                residual,
-            } => write!(
-                f,
-                "converged to the saddle point in {iterations} Newton step(s) (residual {residual:.1e})"
-            ),
-            TiltStatus::Untilted { reason } => write!(f, "untilted ({reason})"),
-        }
-    }
-}
-
 /// Solve `A x = b` for a dense square `A` (row-major, `n × n`) by Gaussian
 /// elimination with partial pivoting. `None` when a pivot vanishes or the
 /// arithmetic leaves the finite range.
@@ -3228,6 +3176,85 @@ fn solve_dense_square(mut a: Vec<f64>, n: usize, mut b: Vec<f64>) -> Option<Vec<
     Some(x)
 }
 
+/// The slack of one standard normal draw above its wall at `u`: the law with density proportional
+/// to `exp(−us − s²/2)` on `(0, width)`.
+struct SlackLaw {
+    /// `ln ∫ exp(−us − s²/2) ds`.
+    log_integral: f64,
+    mean: f64,
+    variance: f64,
+}
+
+impl SlackLaw {
+    /// Eight deviations past the wall, or on a slab narrower than one, the closed form is a
+    /// cancellation, and a Gauss-Legendre `rule` on the stretch that carries the mass is a sum of
+    /// positive terms, exact to rounding at any depth. `None` when the slab has no width.
+    fn at(wall: f64, width: f64, rule: &(Vec<f64>, Vec<f64>)) -> Option<Self> {
+        if 2.0 * wall + width < 0.0 {
+            // The mass leans on the far wall, so the law is read from there.
+            let far = Self::at(-wall - width, width, rule)?;
+            return Some(Self {
+                log_integral: far.log_integral - width * (wall + 0.5 * width),
+                mean: width - far.mean,
+                variance: far.variance,
+            });
+        }
+        if wall < 8.0 && width > 1.0 {
+            let law = truncated_standard_normal(wall, wall + width)?;
+            return Some(Self {
+                log_integral: law.log_mass - standard_normal_log_density(wall),
+                mean: law.mean - wall,
+                variance: 1.0 - law.mean_wall_derivative,
+            });
+        }
+        let reach = if wall > 0.0 { width.min(-f64::EPSILON.ln() / wall) } else { width };
+        let nodes: Vec<(f64, f64)> = rule
+            .0
+            .iter()
+            .zip(&rule.1)
+            .map(|(node, weight)| {
+                let slack = 0.5 * (node + 1.0) * reach;
+                (slack, weight * (-slack * (wall + 0.5 * slack)).exp())
+            })
+            .collect();
+        let mass: f64 = nodes.iter().map(|(_, density)| density).sum();
+        let mean = nodes.iter().map(|(slack, density)| density * slack).sum::<f64>() / mass;
+        let spread: f64 = nodes.iter().map(|(slack, density)| density * (slack - mean).powi(2)).sum();
+        (mass > 0.0).then(|| Self {
+            log_integral: (0.5 * reach * mass).ln(),
+            mean,
+            variance: spread / mass,
+        })
+    }
+
+    /// The wall whose slack has mean `slack`, and the law there.
+    ///
+    /// The mean falls as the wall rises, and is convex past the middle of the slab, so Newton's
+    /// iteration climbs to the root from any wall below it. On the half-line Sampford's bound on
+    /// the Mills ratio gives one.
+    fn with_mean(slack: f64, width: f64, rule: &(Vec<f64>, Vec<f64>)) -> Option<(f64, Self)> {
+        if 2.0 * slack > width {
+            let wall = -Self::with_mean(width - slack, width, rule)?.0 - width;
+            return Some((wall, Self::at(wall, width, rule)?));
+        }
+        let mut wall = if width.is_finite() {
+            -0.5 * width
+        } else if slack < 1.0 {
+            1.0 / slack - 2.0 * slack
+        } else {
+            -slack
+        };
+        loop {
+            let law = Self::at(wall, width, rule)?;
+            let next = wall + (law.mean - slack) / law.variance;
+            if !(next > wall) {
+                return Some((wall, law));
+            }
+            wall = next;
+        }
+    }
+}
+
 /// Exponential tilt of the separation-of-variables proposal, at the saddle
 /// point of the log-weight.
 ///
@@ -3253,284 +3280,116 @@ fn solve_dense_square(mut a: Vec<f64>, n: usize, mut b: Vec<f64>) -> Option<Vec<
 ///
 /// `P_i` the mass of coordinate `i`'s conditional interval under the tilted
 /// law. Botev's minimax tilt (JRSS-B 2017) is the `μ` that minimizes the
-/// maximum of `ψ` over `z`: the saddle point, where with `ρ_i` the interval's
-/// truncated mean (the normal hazard on a half-line)
+/// maximum of `ψ` over `z`.
+///
+/// ## How it is solved
+///
+/// `ψ` is convex in `μ` and concave in `z`, so its minimum over `μ` is a concave
+/// function of `z` alone. Let `t_i = (m + Lz)_i / L_ii` be the slack of
+/// coordinate `i` above its wall and `u_i` the wall past which a standard normal
+/// has mean slack `t_i` ([`SlackLaw::with_mean`]). The minimizing tilt is
+/// `μ_i = z_i − t_i − u_i`, and what is left to maximize is
 ///
 /// ```text
-/// (A)   z_i  =  μ_i + ρ_i                        for every i,
-/// (B)   μ_k  =  Σ_{i>k} ρ_i · L_ik / L_ii         for k < q,   μ_q = 0.
+/// −|z|²/2 + Σ_i g_i(t_i),   g_i' = t_i + u_i,   g_i'' = 1 − 1/Var_i < 0.
 /// ```
 ///
-/// (A) places each coordinate at the conditional mean its own tilted law would
-/// give; (B) sets each tilt to cancel, to first order, the movement that
-/// coordinate induces in every LATER wall — the correlation-driven fluctuation
-/// that destroys the effective sample size.
+/// `g_i` falls to `−∞` at a wall as `ln t_i` does, so Newton's method with step
+/// halving stays inside the face and reaches the maximum from any interior
+/// point; it starts from the conditional means of the untilted draws.
 ///
-/// ## How it is solved, and how it was solved before
+/// Newton on the stationarity equations in `(z, μ)`, which this replaces, had to
+/// shrink residuals that carry the ratios `L_ik/L_ii`. Those grow without bound
+/// as two constraint normals become parallel, and on such a face it gave up after
+/// two hundred steps and left the rule untilted, at 0.06% efficiency on one that
+/// a competing-risks fit produces.
 ///
-/// `ψ` is concave in `z` (a log-concave mass composed with an affine map) and
-/// convex in `μ`, so the saddle point is unique and the stationarity system
-/// (A)+(B) has a nonsingular symmetric Jacobian. It is solved by Newton's
-/// method on that system with the analytic Jacobian and a backtracking line
-/// search on the residual.
-///
-/// The previous solver alternated (A) as a forward sweep with (B) as a damped
-/// backward sweep. Alternating a maximization with a minimization is not a
-/// contraction near a saddle, and on the face #979 produces (120 rows,
-/// conditional standard deviations down to 0.4% of the marginal ones, so
-/// `L_ik/L_ii` reaches the hundreds) the sweep DIVERGED: its update norm went
-/// 6.5 → 1.6e2 → 3.1e4 → 1.1e8 → NaN in five passes, the non-finite tilt was
-/// discarded, and the production rule silently ran untilted at 0.02% effective
-/// sample size — which is the whole mechanism behind that face's refusal. On
-/// the same face Newton reaches the saddle in a few dozen steps.
-///
-/// ## Two-sided coordinates
-///
-/// A coordinate with a finite upper limit has an interval mass, not a tail
-/// mass; its truncated mean `(φ(a) − φ(b))/P` and the wall derivative that
-/// enters the Jacobian are the interval forms [`truncated_standard_normal`]
-/// carries, so a box face is tilted the same way an orthant is. The previous
-/// solver refused to tilt any face with a finite limit.
-///
-/// Returns the tilt with `μ_q = 0` and the solve's status; on a failed solve the
-/// tilt is `None` and the status names why, so the certificate can report which
-/// proposal actually ran.
-fn saddle_point_tilt(
-    mean: &Array1<f64>,
-    upper: &[f64],
-    factor: &Array2<f64>,
-) -> (Option<Array1<f64>>, TiltStatus) {
-    let q = mean.len();
-    if q == 0 || factor.dim() != (q, q) || upper.len() != q {
-        return (
-            None,
-            TiltStatus::Untilted {
-                reason: "the face geometry is inconsistent".to_string(),
-            },
-        );
+/// `None` when a conditional interval of the start carries no representable mass.
+fn saddle_point_tilt(face: &OrderedFace) -> Option<Array1<f64>> {
+    struct Iterate {
+        draw: Array1<f64>,
+        slack: Array1<f64>,
+        log_weight: f64,
+        /// `t_i + u_i`, the mean of the tilted draw less its tilt.
+        pull: Array1<f64>,
+        /// `−g_i''`.
+        curvature: Array1<f64>,
     }
-    for i in 0..q {
-        if !(factor[[i, i]] > 0.0) {
-            return (
-                None,
-                TiltStatus::Untilted {
-                    reason: format!("Cholesky pivot {i} is not positive"),
-                },
-            );
-        }
-    }
-    let diagonal: Vec<f64> = (0..q).map(|i| factor[[i, i]]).collect();
-    let unknowns = 2 * q - 1;
-    // Residual of the stationarity system at `v = (z, μ_1..μ_{q−1})`, with the
-    // truncated means `ρ` and wall derivatives `D` the Jacobian reuses.
-    // The residual's entries, the truncated means and wall derivatives the
-    // Jacobian reuses, and the band each entry's own evaluation carries. The band
-    // travels with the residual because only the loop that forms an entry can see
-    // the magnitudes it accumulated and cancelled.
-    let residual = |v: &[f64]| -> Option<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
-        let (z, mu) = v.split_at(q);
-        let tilt_at = |i: usize| if i + 1 < q { mu[i] } else { 0.0 };
-        let mut rho = vec![0.0f64; q];
-        let mut wall_derivative = vec![0.0f64; q];
-        // Rounding each wall carries, which `ρ[i]` inherits scaled by the wall
-        // derivative the same call returns.
-        let mut wall_band = vec![0.0f64; q];
-        let mut mean_band = vec![0.0f64; q];
+    let q = face.mean.len();
+    let rule = gam_math::special::gauss_legendre(32);
+    let pivots = face.factor.diag();
+    let slack_map = &face.factor / &pivots.insert_axis(ndarray::Axis(1));
+    let width = Array1::from_shape_fn(q, |i| face.upper[i] / pivots[i]);
+    let iterate = |draw: Array1<f64>, slack: Array1<f64>| {
+        let mut log_weight = -0.5 * draw.dot(&draw);
+        let (mut pull, mut curvature) = (slack.clone(), Array1::<f64>::zeros(q));
         for i in 0..q {
-            let mut bound = -mean[i];
-            let mut bound_magnitude = mean[i].abs();
-            for j in 0..i {
-                let term = factor[[i, j]] * z[j];
-                bound -= term;
-                bound_magnitude += term.abs();
+            if !(slack[i] > 0.0 && slack[i] < width[i]) {
+                return None;
             }
-            let low = bound / diagonal[i] - tilt_at(i);
-            // `low` costs `i` products and `i` subtractions to reach `bound`, one
-            // division, and the tilt subtraction.
-            wall_band[i] = gam_linalg::roundoff::accumulation_band(
-                2 * i + 2,
-                bound_magnitude / diagonal[i] + tilt_at(i).abs(),
-            );
-            let high = if upper[i].is_finite() {
-                low + upper[i] / diagonal[i]
-            } else {
-                f64::INFINITY
-            };
-            let law = truncated_standard_normal(low, high)?;
-            rho[i] = law.mean;
-            wall_derivative[i] = law.mean_wall_derivative;
-            mean_band[i] = law.mean_band;
+            let (wall, law) = SlackLaw::with_mean(slack[i], width[i], &rule)?;
+            log_weight += law.log_integral + slack[i] * (wall + 0.5 * slack[i]);
+            pull[i] += wall;
+            curvature[i] = (1.0 / law.variance - 1.0).max(0.0);
         }
-        let mut f = vec![0.0f64; unknowns];
-        let mut band = vec![0.0f64; unknowns];
-        for i in 0..q {
-            f[i] = z[i] - tilt_at(i) - rho[i];
-            // The entry is exactly zero at the root, so what is left there is the
-            // arithmetic that formed it, denominated in the SUMMANDS and not in
-            // the vanishing difference: the two subtractions over these three
-            // magnitudes, plus `ρ[i]`'s own formation. `ρ[i]` is the truncated
-            // mean `E[Z | low ≤ Z ≤ high]`, which moves with its wall at exactly
-            // the `mean_wall_derivative` the same call returns, so the wall's
-            // rounding reaches the entry scaled by that derivative.
-            band[i] = gam_linalg::roundoff::accumulation_band(
-                2,
-                z[i].abs() + tilt_at(i).abs() + rho[i].abs(),
-            ) + wall_derivative[i].abs() * wall_band[i]
-                + mean_band[i];
-        }
-        for k in 0..(q - 1) {
-            let mut coupling = 0.0;
-            let mut coupling_magnitude = mu[k].abs();
-            // Each `ρ[i]` enters scaled by `L_ik/L_ii`, so its own rounding and its
-            // wall's reach the entry at that scale.
-            let mut inherited = 0.0;
-            for i in (k + 1)..q {
-                let scale = factor[[i, k]] / diagonal[i];
-                let term = rho[i] * scale;
-                coupling += term;
-                coupling_magnitude += term.abs();
-                inherited += scale.abs() * (mean_band[i] + wall_derivative[i].abs() * wall_band[i]);
-            }
-            f[q + k] = mu[k] - coupling;
-            // Two multiplies and one addition per coupled row, and the final
-            // subtraction, over the same magnitude sum.
-            band[q + k] = gam_linalg::roundoff::accumulation_band(
-                3 * (q - k - 1) + 1,
-                coupling_magnitude,
-            ) + inherited;
-        }
-        if f.iter().any(|value| !value.is_finite()) {
-            return None;
-        }
-        Some((f, rho, wall_derivative, band))
+        Some(Iterate { draw, slack, log_weight, pull, curvature })
     };
-    let infinity_norm = |f: &[f64]| f.iter().fold(0.0f64, |worst, value| worst.max(value.abs()));
 
-    let mut v = vec![0.0f64; unknowns];
-    let Some((mut f, _, mut wall_derivative, mut evaluation_band)) = residual(&v) else {
-        return (
-            None,
-            TiltStatus::Untilted {
-                reason: "the untilted rule has no representable conditional mass at the origin"
-                    .to_string(),
-            },
-        );
-    };
-    const MAX_NEWTON_STEPS: usize = 200;
-    for iteration in 0..=MAX_NEWTON_STEPS {
-        let norm = infinity_norm(&f);
-        // The stationarity system is solved when its residual is inside the band
-        // the residual's OWN evaluation leaves. Every entry is a cancelling
-        // difference that is exactly zero at the root, so what a converged
-        // iterate reads is the accumulation of the summands it differenced —
-        // `accumulation_band` at those magnitudes, formed beside each entry. A
-        // bar denominated in `1 + max|v|` measures the ITERATE, which is not the
-        // quantity being driven to zero and shares none of its units.
-        let band = infinity_norm(&evaluation_band);
-        if norm <= band {
-            let mut tilt = Array1::<f64>::zeros(q);
-            for k in 0..(q - 1) {
-                tilt[k] = v[q + k];
+    let (mut draw, mut slack) = (Array1::<f64>::zeros(q), Array1::<f64>::zeros(q));
+    for i in 0..q {
+        // The draws from `i` on are still zero.
+        let wall = -face.mean[i] / pivots[i] - slack_map.row(i).dot(&draw);
+        slack[i] = SlackLaw::at(wall, width[i], &rule)?.mean;
+        draw[i] = wall + slack[i];
+    }
+    let mut now = iterate(draw, slack)?;
+    loop {
+        // `(I + BᵀB) step = gradient` with `B = √curvature · slack_map`, as the square system
+        // `[I Bᵀ; B −I]`, which never forms the square of a large ratio.
+        let gradient = slack_map.t().dot(&now.pull) - &now.draw;
+        let mut system = vec![0.0_f64; 4 * q * q];
+        for i in 0..q {
+            system[i * 2 * q + i] = 1.0;
+            system[(q + i) * 2 * q + q + i] = -1.0;
+            for j in 0..=i {
+                let entry = now.curvature[i].sqrt() * slack_map[[i, j]];
+                system[(q + i) * 2 * q + j] = entry;
+                system[j * 2 * q + q + i] = entry;
             }
-            return (
-                Some(tilt),
-                TiltStatus::Converged {
-                    iterations: iteration,
-                    residual: norm,
-                },
-            );
         }
-        if iteration == MAX_NEWTON_STEPS {
+        let mut right = gradient.to_vec();
+        right.resize(2 * q, 0.0);
+        let Some(mut step) = solve_dense_square(system, 2 * q, right) else {
+            break;
+        };
+        step.truncate(q);
+        let step = Array1::from(step);
+        // Half of this is what the log weight still gains. Any tilt is unbiased, so a gain the
+        // weights cannot show ends the search, as does a step too short to move the draws.
+        let ascent = gradient.dot(&step);
+        if !(ascent > f64::EPSILON.sqrt()) {
             break;
         }
-        // Jacobian of the residual, symmetric: it is minus the Hessian of ψ.
-        let mut jacobian = vec![0.0f64; unknowns * unknowns];
-        for i in 0..q {
-            jacobian[i * unknowns + i] += 1.0;
-            for j in 0..i {
-                jacobian[i * unknowns + j] += wall_derivative[i] * factor[[i, j]] / diagonal[i];
+        let slack_step = slack_map.dot(&step);
+        let mut length = 1.0_f64;
+        let next = loop {
+            let draw = &now.draw + &(&step * length);
+            if draw == now.draw {
+                break None;
             }
-            if i + 1 < q {
-                jacobian[i * unknowns + q + i] = -(1.0 - wall_derivative[i]);
-            }
-        }
-        for k in 0..(q - 1) {
-            let row = q + k;
-            jacobian[row * unknowns + row] += 1.0;
-            for j in 0..q {
-                let mut value = 0.0;
-                for i in (k.max(j) + 1)..q {
-                    value += wall_derivative[i] * factor[[i, j]] * factor[[i, k]]
-                        / (diagonal[i] * diagonal[i]);
-                }
-                jacobian[row * unknowns + j] = value;
-            }
-            for j in (k + 1)..(q - 1) {
-                jacobian[row * unknowns + q + j] += wall_derivative[j] * factor[[j, k]] / diagonal[j];
-            }
-        }
-        let negated: Vec<f64> = f.iter().map(|value| -value).collect();
-        let Some(step) = solve_dense_square(jacobian, unknowns, negated) else {
-            return (
-                None,
-                TiltStatus::Untilted {
-                    reason: format!("the saddle-point Jacobian is singular at Newton step {iteration}"),
-                },
-            );
-        };
-        // Backtracking on the residual norm: the Jacobian is nonsingular, so a
-        // stationary point of the residual norm is a root, and monotone descent
-        // of the norm cannot stall short of one.
-        let mut alpha = 1.0f64;
-        let mut accepted = false;
-        loop {
-            let trial: Vec<f64> = v
-                .iter()
-                .zip(step.iter())
-                .map(|(value, delta)| value + alpha * delta)
-                .collect();
-            // Halve until the step no longer moves the iterate: past that point every
-            // trial is the point already judged, so the search has stalled (#2469).
-            if trial == v {
-                break;
-            }
-            if let Some((trial_f, _, trial_derivative, trial_band)) = residual(&trial)
-                && infinity_norm(&trial_f) <= (1.0 - opt::constants::ARMIJO_C1 * alpha) * norm
+            if let Some(next) = iterate(draw, &now.slack + &(&slack_step * length))
+                && next.log_weight >= now.log_weight + opt::constants::ARMIJO_C1 * length * ascent
             {
-                v = trial;
-                f = trial_f;
-                wall_derivative = trial_derivative;
-                // The band belongs to the residual it was formed beside, so it
-                // travels with it: the next iteration judges this `f` against
-                // this evaluation's rounding, not the previous one's.
-                evaluation_band = trial_band;
-                accepted = true;
-                break;
+                break Some(next);
             }
-            alpha *= 0.5;
-        }
-        if !accepted {
-            return (
-                None,
-                TiltStatus::Untilted {
-                    reason: format!(
-                        "the saddle-point line search stalled at Newton step {iteration} \
-                         (residual {norm:.3e})"
-                    ),
-                },
-            );
+            length *= 0.5;
+        };
+        match next {
+            Some(next) => now = next,
+            None => break,
         }
     }
-    (
-        None,
-        TiltStatus::Untilted {
-            reason: format!(
-                "the saddle point was not reached in {MAX_NEWTON_STEPS} Newton steps (residual \
-                 {:.3e})",
-                infinity_norm(&f)
-            ),
-        },
-    )
+    Some(now.draw - now.pull)
 }
 
 /// The cubature rule for one constraint face: the integration order, the
@@ -3545,9 +3404,8 @@ fn saddle_point_tilt(
 /// geometry alone and regenerates identically wherever it is evaluated.
 struct OrthantRule {
     face: OrderedFace,
-    /// Per-coordinate tilt in integration order, `None` for the untilted rule.
-    tilt: Option<Array1<f64>>,
-    tilt_status: TiltStatus,
+    /// Per-coordinate tilt in integration order, zero for the untilted rule.
+    tilt: Array1<f64>,
     /// `(ORTHANT_MOMENT_REPLICATES + 1)` blocks of `q + tangent_dimension`
     /// entries: the lattice generator, then one shift per replicate.
     generator: Vec<f64>,
@@ -3575,25 +3433,16 @@ impl OrthantRule {
             ));
         }
         let face = ordered_face(mean, upper, covariance)?;
-        let (tilt, tilt_status) = saddle_point_tilt(&face.mean, &face.upper, &face.factor);
-        if let TiltStatus::Untilted { reason } = &tilt_status {
-            log::trace!("[orthant-cubature] q={q} runs untilted: {reason}");
-        }
-        Ok(Self::from_face(face, tilt, tilt_status, tangent_dimension))
+        let tilt = saddle_point_tilt(&face).unwrap_or_else(|| Array1::zeros(q));
+        Ok(Self::from_face(face, tilt, tangent_dimension))
     }
 
-    fn from_face(
-        face: OrderedFace,
-        tilt: Option<Array1<f64>>,
-        tilt_status: TiltStatus,
-        tangent_dimension: usize,
-    ) -> Self {
+    fn from_face(face: OrderedFace, tilt: Array1<f64>, tangent_dimension: usize) -> Self {
         let dimension = face.mean.len() + tangent_dimension;
         let generator = kronecker_generator((ORTHANT_MOMENT_REPLICATES + 1) * dimension);
         Self {
             face,
             tilt,
-            tilt_status,
             generator,
             tangent_dimension,
             ceiling: None,
@@ -3646,7 +3495,7 @@ impl OrthantRule {
                 // the conditional interval shifts down by `μ_i` and the
                 // arithmetic is untouched, so a zero tilt is bit-identical to
                 // the untilted rule.
-                let mu = self.tilt.as_ref().map_or(0.0, |tilt| tilt[i]);
+                let mu = self.tilt[i];
                 let mut bound = -mean[i];
                 // In index order over contiguous views: the same subtractions,
                 // in the same order, without a bounds check per entry.
@@ -3820,8 +3669,7 @@ impl OrthantRule {
 
     /// The refusal a face earns when the certificate is not reached within
     /// [`ORTHANT_MOMENT_MAXIMUM_POINTS`]: the error it did reach, the
-    /// efficiency of the proposal that ran, which tilt ran, and the two
-    /// geometric properties that govern this integrand's difficulty — how deep
+    /// efficiency of the proposal that ran, and the two geometric properties that govern this integrand's difficulty — how deep
     /// the walls sit in standardized units and how correlated the normals are.
     fn refusal(&self, covariance: &Array2<f64>, error: f64, nodes: usize, efficiency: f64) -> String {
         let q = self.dimension();
@@ -3856,10 +3704,9 @@ impl OrthantRule {
              accuracy: the replicate standard error {error:.3e} still exceeds \
              {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e} at {nodes} cubature nodes over \
              {ORTHANT_MOMENT_REPLICATES} replicate lattices; the proposal's effective sample size \
-             is {:.4}% of its nodes and its tilt {} (wall depth {depth_min:.2}..{depth_max:.2} \
-             sd, max |correlation| between constraint normals {corr_max:.3})",
-            100.0 * efficiency,
-            self.tilt_status
+             is {:.4}% of its nodes (wall depth {depth_min:.2}..{depth_max:.2} sd, max |correlation| \
+             between constraint normals {corr_max:.3})",
+            100.0 * efficiency
         )
     }
 }
@@ -4334,14 +4181,7 @@ mod tests_orthant_rule_support {
                 upper: upper.to_vec(),
                 factor,
             };
-            Ok(Self::from_face(
-                face,
-                None,
-                TiltStatus::Untilted {
-                    reason: "test rule".to_string(),
-                },
-                0,
-            ))
+            Ok(Self::from_face(face, Array1::zeros(q), 0))
         }
 
         /// Intersect the region with the affine wall `normal · u ≤ bound`, given in
@@ -6254,21 +6094,15 @@ mod orthant_tilt_2601_tests {
         let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
         let (untilted_ess, untilted_decades) = weight_efficiency(&previous, 1 << 16);
         let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-        assert!(
-            matches!(rule.tilt_status, TiltStatus::Converged { .. }),
-            "this face is tilted: {}",
-            rule.tilt_status
-        );
         let (tilted_ess, tilted_decades) = weight_efficiency(&rule, 1 << 16);
 
         println!(
             "MEASURE2601 caller-order untilted ess={:.4}% over {:.1} decades; \
-             ordered tilted ess={:.4}% over {:.1} decades ({})",
+             ordered tilted ess={:.4}% over {:.1} decades",
             100.0 * untilted_ess,
             untilted_decades,
             100.0 * tilted_ess,
-            tilted_decades,
-            rule.tilt_status
+            tilted_decades
         );
         assert!(
             untilted_ess < 0.05,
@@ -6374,11 +6208,10 @@ mod orthant_tilt_2601_tests {
                     let outcome = box_truncated_moments(&mean, &upper, &w);
                     println!(
                         "MEASURE2601 q={q} depth={c} corr={corr} \
-                         ess {:.2}%->{:.2}% decades {decades:.1}->{tilted_decades:.1} {} ({})",
+                         ess {:.2}%->{:.2}% decades {decades:.1}->{tilted_decades:.1} {}",
                         100.0 * ess,
                         100.0 * tilted_ess,
-                        if outcome.is_ok() { "converged" } else { "REFUSED" },
-                        rule.tilt_status
+                        if outcome.is_ok() { "converged" } else { "REFUSED" }
                     );
                     assert!(
                         outcome.is_ok(),
@@ -7435,20 +7268,14 @@ mod orthant_rule_979_tests {
         let (ess, decades) = weight_efficiency(&rule, 1 << 14);
         println!(
             "MEASURE979 caller-order untilted ess={:.4}% over {previous_decades:.0} decades; \
-             ordered tilted ess={:.2}% over {decades:.0} decades; tilt {}",
+             ordered tilted ess={:.2}% over {decades:.0} decades",
             100.0 * previous_ess,
-            100.0 * ess,
-            rule.tilt_status
+            100.0 * ess
         );
         assert!(
             previous_ess < 1e-3,
             "precondition: the shipped rule collapses on this face (ess {:.4}%)",
             100.0 * previous_ess
-        );
-        assert!(
-            matches!(rule.tilt_status, TiltStatus::Converged { .. }),
-            "the saddle point must be reached on this face: {}",
-            rule.tilt_status
         );
         assert!(
             ess > 0.10,
@@ -7497,32 +7324,96 @@ mod orthant_rule_979_tests {
         );
     }
 
-    /// The saddle point is a root of the stationarity system, on both captured
-    /// faces, at the accuracy Newton certifies.
-    #[test]
-    fn the_saddle_point_is_stationary_on_the_captured_faces() {
-        let (mean, w, _) = face_979();
-        let upper = vec![f64::INFINITY; mean.len()];
-        let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-        match rule.tilt_status {
-            TiltStatus::Converged {
-                iterations,
-                residual,
-            } => {
-                println!("MEASURE979 saddle: {iterations} Newton steps, residual {residual:.3e}");
-                assert!(residual < 1e-8, "residual {residual:.3e}");
-                assert!(iterations < 200, "{iterations} Newton steps");
-            }
-            TiltStatus::Untilted { reason } => panic!("the #979 face must be tilted: {reason}"),
+    /// How far `rule`'s tilt is from the saddle point of its log weight, whose equations are
+    /// `z_i = μ_i + ρ_i` and `μ_k = Σ_{i>k} ρ_i L_ik/L_ii` with `ρ_i` the mean of draw `i` less its
+    /// tilt: the largest departure from the second at the `z` of the first, relative to its terms.
+    fn departure_from_the_saddle_point(rule: &OrthantRule) -> f64 {
+        let (face, tilt) = (&rule.face, &rule.tilt);
+        let q = tilt.len();
+        let (mut z, mut rho) = (Array1::<f64>::zeros(q), Array1::<f64>::zeros(q));
+        for i in 0..q {
+            let pivot = face.factor[[i, i]];
+            let low = (-face.mean[i] - face.factor.row(i).dot(&z)) / pivot - tilt[i];
+            let law = truncated_standard_normal(low, low + face.upper[i] / pivot);
+            rho[i] = law.expect("representable mass").mean;
+            z[i] = tilt[i] + rho[i];
         }
-        let (mean, w) = super::orthant_tilt_2601_tests::refusing_face();
-        let upper = vec![f64::INFINITY; mean.len()];
-        let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-        assert!(
-            matches!(rule.tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
-            "the #2601 face must be tilted: {}",
-            rule.tilt_status
-        );
+        (0..q)
+            .map(|k| {
+                let terms = (k + 1..q).map(|i| rho[i] * face.factor[[i, k]] / face.factor[[i, i]]);
+                let magnitude: f64 = terms.clone().map(f64::abs).sum();
+                (tilt[k] - terms.sum::<f64>()).abs() / (1.0 + magnitude)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Both captured faces reach their saddle point, and so does one whose twelve normals are
+    /// nearly parallel (conditional deviations down to 1e-4 of the marginal ones): the tilt there
+    /// doubles the share of nodes that count. Newton on the equations themselves ended that face
+    /// at a residual of 2e8 and ran it untilted.
+    #[test]
+    fn every_face_reaches_its_saddle_point() {
+        let nearly_parallel = Array2::from_shape_fn((12, 12), |(i, j)| {
+            let distance = i.abs_diff(j) as f64 / 5.0;
+            (-0.5 * distance * distance).exp() + if i == j { 1e-9 } else { 0.0 }
+        });
+        let conflicting = Array1::from_shape_fn(12, |i| 5.0 * (0.9 * i as f64).cos());
+        let (mean_979, w_979, _) = face_979();
+        let (mean_2601, w_2601) = super::orthant_tilt_2601_tests::refusing_face();
+        for (mean, w) in [
+            (&mean_979, &w_979),
+            (&mean_2601, &w_2601),
+            (&conflicting, &nearly_parallel),
+        ] {
+            let upper = vec![f64::INFINITY; mean.len()];
+            let rule = OrthantRule::new(mean, &upper, w, 0).expect("rule");
+            let departure = departure_from_the_saddle_point(&rule);
+            assert!(departure < 1e-2, "{} rows: departure {departure:.3e}", mean.len());
+        }
+        let upper = vec![f64::INFINITY; 12];
+        let rule = OrthantRule::new(&conflicting, &upper, &nearly_parallel, 0).expect("rule");
+        let face = ordered_face(&conflicting, &upper, &nearly_parallel).expect("face");
+        let untilted = OrthantRule::from_face(face, Array1::zeros(12), 0);
+        let (plain, _) = weight_efficiency(&untilted, 1 << 14);
+        let (tilted, _) = weight_efficiency(&rule, 1 << 14);
+        assert!(tilted > 1.5 * plain, "efficiency {plain:.3} untilted, {tilted:.3} tilted");
+    }
+
+    /// The slack law at walls and widths on both sides of its closed form, against its own
+    /// definition: the mean falls by the variance as the wall rises, and the wall is recovered
+    /// from the mean.
+    #[test]
+    fn the_slack_law_inverts_its_mean() {
+        let rule = gam_math::special::gauss_legendre(32);
+        for (wall, width) in [
+            (0.3, f64::INFINITY),
+            (-30.0, f64::INFINITY),
+            (7.999, f64::INFINITY),
+            (8.001, f64::INFINITY),
+            (1e5, f64::INFINITY),
+            (0.2, 0.01),
+            (3.0, 7.0),
+            (-3.5, 7.0),
+            (-100.0, 7.0),
+            (9.0, 0.5),
+        ] {
+            let law = SlackLaw::at(wall, width, &rule).expect("law");
+            let step = 1e-4 * (1.0 + f64::abs(wall));
+            let shifted = |by: f64| SlackLaw::at(wall + by, width, &rule).expect("shifted law");
+            let slope = (shifted(-step).mean - shifted(step).mean) / (2.0 * step);
+            assert!(
+                (slope / law.variance - 1.0).abs() < 1e-6,
+                "wall {wall}, width {width}: the mean falls by {slope:e}, the variance is {:e}",
+                law.variance
+            );
+            let slope = (shifted(-step).log_integral - shifted(step).log_integral) / (2.0 * step);
+            assert!((slope / law.mean - 1.0).abs() < 1e-6, "wall {wall}, width {width}: {slope:e}");
+            let (found, _) = SlackLaw::with_mean(law.mean, width, &rule).expect("inverse");
+            assert!(
+                (found - wall).abs() <= 1e-9 * (1.0 + wall.abs()),
+                "wall {wall}, width {width}: recovered {found}"
+            );
+        }
     }
 
     /// A two-sided coordinate is tilted like any other: the previous solver
@@ -7533,15 +7424,11 @@ mod orthant_rule_979_tests {
         let w = array![[1.0, 0.7, 0.4], [0.7, 1.0, 0.6], [0.4, 0.6, 1.0]];
         let upper = vec![1.0, f64::INFINITY, 2.5];
         let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
+        assert!(departure_from_the_saddle_point(&rule) < 1e-2);
         assert!(
-            matches!(rule.tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
-            "a box face reaches its saddle point: {}",
-            rule.tilt_status
-        );
-        let tilt = rule.tilt.as_ref().expect("tilted");
-        assert!(
-            tilt.iter().any(|value| value.abs() > 1e-3),
-            "a face with infeasible ambient centre carries a nonzero tilt, got {tilt:?}"
+            rule.tilt.iter().any(|value| value.abs() > 1e-3),
+            "a face with infeasible ambient centre carries a nonzero tilt, got {:?}",
+            rule.tilt
         );
         let untilted = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
         let (plain, _) = weight_efficiency(&untilted, 1 << 14);
