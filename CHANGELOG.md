@@ -12,28 +12,18 @@
   Fits whose curvature lies above -1/72 keep their numbers.
 
 - **The standard fit was reviewed for wrong answers.** These results change:
-  - *Coefficients under constraints.* A standard fit with `shape=`, `nonnegative()`,
-    `nonpositive()` or `linear(min=, max=)` reports the mean of the posterior without the
-    constraints, each draw moved to its nearest point that satisfies them, and `sample()`
-    draws from that law. It reported the mean of the posterior cut off at the constraints,
-    which lies inside every constraint that binds, by up to a standard error each, and these
-    shifts add up along a curve. In a simulation of a monotone smooth on a step (2,000 rows,
-    20 basis functions) the error falls from 0.029 to 0.018 and the 95% intervals cover 93%
-    instead of 68%. With 10 basis functions it falls from 0.035 to 0.028, but there the
-    smooth without the constraint is still better (0.023), and the intervals cover only 68%.
-    Its mean and its intervals are those of the moved draws. Where constraints bind, the
-    intervals cover less often than those of the smooth without them, and a coefficient that
-    sits on its bound can have the interval [0, 0].
   - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
     constraints bind. Its smoothing parameters, its dispersion and its `reml_score` are those of
     the fit without the constraints, so that score cannot compare the two. A Gamma, Beta or
-    Tweedie fit counted what a bound took out of it as noise. Smoothing-corrected predictions beside a parametric covariate used the
-    solver's internal columns, and an improper posterior could be certified as proper when the
-    curvature was above about 1e6. A Gaussian response of size 1e-7 lost its shape, and one of
-    size 1e9 was refused: the fit now runs in the response's own units.
+    Tweedie fit counted what a bound took out of it as noise. Smoothing-corrected predictions
+    beside a parametric covariate used the solver's internal columns, and an improper posterior
+    could be certified as proper when the curvature was above about 1e6. A Gaussian response of
+    size 1e-7 lost its shape, and one of size 1e9 was refused: the fit now runs in the response's
+    own units.
     The posterior takes up the constraints that its own draws can reach. It chose them by their
     distance from the unconstrained estimate, which kept rows no draw comes near and could keep
     one of these in place of a binding one, with a posterior mean far outside the constraints.
+    A coefficient with a bound of its own never rounds past it, which refused predictions.
   - *Corrected standard errors* no longer fade with the number of smooths. With 10 independent
     smooths each was 25% too small, with 20 smooths 38%.
   - *Posterior means* of wide linear predictors come from one error-controlled rule. A Cauchit

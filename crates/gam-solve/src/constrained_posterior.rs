@@ -1,13 +1,5 @@
 //! The posterior of a fit whose coefficients satisfy `Aβ ≥ b`.
 //!
-//! There are two laws ([`ConstraintLaw`]). A standard fit is made without its
-//! constraints and reports the law of the feasible point nearest to its posterior
-//! draw; [`projected_face`] has that law and the reason for it. A likelihood that
-//! exists only where `Aβ ≥ b` holds, such as a baseline hazard, has no fit without
-//! its constraints, and its posterior is the Gaussian truncated to them, which the
-//! rest of this note describes. Both share the decomposition below: a node of the
-//! law of `u` is made in another way, and everything read from it is the same.
-//!
 //! # What the posterior is when inequality constraints are active
 //!
 //! A shape- or box-constrained fit restricts the PRIOR SUPPORT to the feasible
@@ -155,16 +147,14 @@ fn log1mexp_of_log_removed_mass(d: f64) -> f64 {
     }
     gam_math::probability::log1mexp_positive(-d)
 }
-use gam_linalg::triangular::{CholeskyGuard, cholesky_factor_in_place};
-use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate, s};
+use gam_linalg::triangular::forward_substitution_lower_matrix;
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use serde::{Deserialize, Serialize};
 
 mod boundary_mode;
 pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
 mod orthant_rule;
-mod projected_face;
-use orthant_rule::{OrthantRule, box_truncated_moments, certified_orthant_moments};
-use projected_face::{HeldRows, ProjectedFace};
+use orthant_rule::{OrthantRule, box_truncated_moments};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
 mod cone_laplace;
@@ -256,10 +246,7 @@ pub struct ConstrainedPosteriorCorrection {
     /// is not — and of either sign for a coordinate that also carries an upper
     /// limit, where the far face pulls the mean back down.
     pub normal_mean_shift: Array1<f64>,
-    /// Indices, into the caller's constraint system, of the rows retained: the face,
-    /// or the face twice where a Gaussian wider than its metric is projected. The first
-    /// half of the coordinates is then what the rows read at its draw, and the second
-    /// half what they read after the move.
+    /// Indices, into the caller's constraint system, of the rows retained.
     pub rows: Vec<usize>,
     /// Upper limit on each retained coordinate: `u_k ≤ normal_upper_limits[k]`,
     /// with `f64::INFINITY` where the coordinate is a half-line.
@@ -288,12 +275,6 @@ pub struct ConstrainedPosteriorCorrection {
 }
 
 impl ConstrainedPosteriorCorrection {
-    /// The rows of the face, each once.
-    fn face(&self) -> &[usize] {
-        let (first, second) = self.rows.split_at(self.rows.len() / 2);
-        if first == second { first } else { &self.rows }
-    }
-
     /// `Σ ← Σ − G Δ Gᵀ`, in place. The correction is rank `q`, so this never
     /// allocates a second `p × p` matrix next to the one being corrected.
     pub fn apply_to_covariance_in_place(&self, covariance: &mut Array2<f64>) {
@@ -701,14 +682,32 @@ pub enum ConstrainedPosteriorMomentStatus {
     },
 }
 
-/// What inequality constraints do to a Gaussian posterior.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum ConstraintLaw {
-    /// It is conditioned on them.
-    Truncated,
-    /// Its draws move to the nearest point that satisfies them, in the metric `Σ⁻¹` of
-    /// the fit at its smoothing parameters. `normals` is `ΣAᵀ`.
-    Projected { normals: Array2<f64> },
+/// The rows of `Aβ ≥ b` that hold one coefficient alone: `s·β_j ≥ b` as `(j, s, b)`.
+pub struct CoefficientBounds(Vec<(usize, f64, f64)>);
+
+impl CoefficientBounds {
+    pub fn of(constraints: &LinearInequalityConstraints) -> Self {
+        let alone = |(row, &bound): (ArrayView1<'_, f64>, &f64)| {
+            let mut entries = row.iter().enumerate().filter(|(_, value)| **value != 0.0);
+            match (entries.next(), entries.next()) {
+                (Some((index, value)), None) => {
+                    Some((index, value.signum(), bound / value.abs()))
+                }
+                _ => None,
+            }
+        };
+        Self(constraints.a.outer_iter().zip(&constraints.b).filter_map(alone).collect())
+    }
+
+    /// Put a coefficient that rounding left outside its bound onto it. What is non-negative
+    /// under the constraints, as a hazard is, would come out below zero.
+    pub fn hold(&self, coefficients: &mut Array1<f64>) {
+        for &(index, sign, bound) in &self.0 {
+            if sign * coefficients[index] < bound {
+                coefficients[index] = sign * bound;
+            }
+        }
+    }
 }
 
 /// Persisted identity of an inequality-constrained Laplace posterior.
@@ -719,8 +718,6 @@ pub enum ConstraintLaw {
 /// survive without fabricating either unavailable moment.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConstrainedPosteriorGeometry {
-    /// What the constraints do to the Gaussian `N(unconstrained_center, Σ)`.
-    pub law: ConstraintLaw,
     /// Exact inequality system `Aβ ≥ b` in the same coefficient frame as the
     /// locations, correction lift, and ambient precision.
     pub constraints: LinearInequalityConstraints,
@@ -761,29 +758,6 @@ impl ConstrainedPosteriorGeometry {
         crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * self.coefficient_unit
     }
 
-    /// The posterior of [`ConstraintLaw::Projected`]: `N(unconstrained_center, Σ)` with
-    /// every draw moved to its nearest feasible point, `mode` being where its centre
-    /// moves and `normals` being `ΣAᵀ`.
-    pub fn projected(
-        constraints: LinearInequalityConstraints,
-        mode: Array1<f64>,
-        unconstrained_center: Array1<f64>,
-        normals: Array2<f64>,
-    ) -> Result<Self, String> {
-        let correction = projected_posterior_correction(
-            normals.view(),
-            None,
-            &unconstrained_center,
-            &mode,
-            &constraints,
-        )?;
-        Ok(Self {
-            law: ConstraintLaw::Projected { normals },
-            ..Self::with_moments(constraints, mode, unconstrained_center, correction)
-        })
-    }
-
-    /// The posterior of [`ConstraintLaw::Truncated`].
     pub fn with_moments(
         constraints: LinearInequalityConstraints,
         mode: Array1<f64>,
@@ -791,7 +765,6 @@ impl ConstrainedPosteriorGeometry {
         correction: Option<ConstrainedPosteriorCorrection>,
     ) -> Self {
         Self {
-            law: ConstraintLaw::Truncated,
             constraints,
             mode,
             unconstrained_center: Some(unconstrained_center),
@@ -808,7 +781,6 @@ impl ConstrainedPosteriorGeometry {
         decline: ConePosteriorMomentDecline,
     ) -> Self {
         Self {
-            law: ConstraintLaw::Truncated,
             constraints,
             mode,
             unconstrained_center: None,
@@ -829,7 +801,6 @@ impl ConstrainedPosteriorGeometry {
         approximation: BoundaryModeApproximation,
     ) -> Self {
         Self {
-            law: ConstraintLaw::Truncated,
             constraints,
             mode,
             unconstrained_center: None,
@@ -898,9 +869,6 @@ impl ConstrainedPosteriorGeometry {
         self.coefficient_unit *= scale;
         self.constraints.b *= scale;
         locate(&mut self.mode);
-        if let ConstraintLaw::Projected { normals } = &mut self.law {
-            *normals *= scale * scale;
-        }
         if let Some(center) = self.unconstrained_center.as_mut() {
             locate(center);
         }
@@ -918,93 +886,12 @@ impl ConstrainedPosteriorGeometry {
     pub(crate) fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
         self.constraints.a = conditioning.right_multiply_by_m_inv(&self.constraints.a);
         self.mode = conditioning.backtransform_beta(&self.mode);
-        if let ConstraintLaw::Projected { normals } = &mut self.law {
-            *normals = conditioning.left_multiply_by_m(normals);
-        }
         if let Some(center) = self.unconstrained_center.as_mut() {
             *center = conditioning.backtransform_beta(center);
         }
         if let Some(correction) = self.correction.as_mut() {
             correction.lift = conditioning.left_multiply_by_m(&correction.lift);
         }
-    }
-
-    /// The constraints of this projected posterior in the coordinates of the face that
-    /// `correction`, its moments, retains.
-    fn projected_face(
-        &self,
-        correction: &ConstrainedPosteriorCorrection,
-    ) -> Result<ProjectedFace, String> {
-        let ConstraintLaw::Projected { normals } = &self.law else {
-            return Err("a truncated posterior does not move its draws".to_string());
-        };
-        let rows = constraint_face_candidates(normals.view(), &self.mode, &self.constraints)?;
-        let center = self.unconstrained_center()?;
-        ProjectedFace::new(&rows, correction.face(), center, &self.constraints)
-    }
-
-    /// Move each row of `draws`, a draw of this law's Gaussian, to its nearest feasible
-    /// point: a draw of [`ConstraintLaw::Projected`]. `precision` is `Σ⁻¹` of the metric up
-    /// to a factor.
-    ///
-    /// The face that carries the moments moves almost every draw. One that is still outside
-    /// has met a constraint that is too far away for the moments, or too close to a
-    /// combination of the others for the face. The quadratic program over all of them moves
-    /// that draw.
-    pub fn project_draws(
-        &self,
-        precision: &Array2<f64>,
-        draws: &mut Array2<f64>,
-    ) -> Result<(), String> {
-        let drawn = draws.clone();
-        if let Some(correction) = self.correction()? {
-            self.move_along_face(correction, draws)?;
-        }
-        // In the units of the solve, whose tolerance the program answers to.
-        let unit = self.coefficient_unit;
-        let mut constraints = self.constraints.canonicalized()?;
-        let slack = draws.dot(&constraints.a.t()) - &constraints.b;
-        constraints.b /= unit;
-        for (index, slack) in slack.outer_iter().enumerate() {
-            if slack.iter().all(|&value| value >= -self.feasibility_tolerance()) {
-                continue;
-            }
-            let start = &drawn.row(index) / unit;
-            let (moved, _) = crate::active_set::solve_quadratic_with_linear_constraints(
-                precision,
-                &precision.dot(&start),
-                &start,
-                &constraints,
-                None,
-            )
-            .map_err(|error| format!("draw {index} of a constrained posterior: {error}"))?;
-            draws.row_mut(index).assign(&(moved * unit));
-        }
-        Ok(())
-    }
-
-    /// Move each row of `draws` to the nearest point that satisfies the constraints as the
-    /// face of `correction` reads them.
-    fn move_along_face(
-        &self,
-        correction: &ConstrainedPosteriorCorrection,
-        draws: &mut Array2<f64>,
-    ) -> Result<(), String> {
-        let face = self.projected_face(correction)?;
-        let retained = correction.face();
-        let rows = self.constraints.a.select(Axis(0), retained);
-        let bounds = self.constraints.b.select(Axis(0), retained);
-        // The lift of the metric, which carries the move, comes last.
-        let lift = correction.lift.slice(s![.., correction.rows.len() - retained.len()..]);
-        let mut held = HeldRows::default();
-        let mut moved = Array1::<f64>::zeros(retained.len());
-        for mut draw in draws.rows_mut() {
-            let read = rows.dot(&draw) - &bounds;
-            let mut point = face.standardized(read.view()).to_vec();
-            face.nearest(&mut point, &mut held, moved.view_mut())?;
-            draw += &lift.dot(&(&moved - &read));
-        }
-        Ok(())
     }
 
     pub fn posterior_mean(&self) -> Result<Array1<f64>, String> {
@@ -1014,16 +901,17 @@ impl ConstrainedPosteriorGeometry {
             return Ok(approximation.mean.clone());
         }
         let center = self.unconstrained_center()?;
-        Ok(self
-            .correction()?
-            .map(|correction| correction.posterior_mean(center))
-            .unwrap_or_else(|| center.clone()))
+        let mut mean = match self.correction()? {
+            Some(correction) => correction.posterior_mean(center),
+            None => center.clone(),
+        };
+        CoefficientBounds::of(&self.constraints).hold(&mut mean);
+        Ok(mean)
     }
 
     /// The slope of the log density that this law keeps when its Gaussian widens, for
-    /// `Σ = scale·precision⁻¹`. A truncated law has the slope `Σ⁻¹(ĉ − β̂)` at its mode, which is
-    /// zero unless the constraints hold the mode away from the centre. The Gaussian of a
-    /// projected law has its own mode at the centre, where the slope is zero.
+    /// `Σ = scale·precision⁻¹`: `Σ⁻¹(ĉ − β̂)` at the mode, which is zero unless the constraints
+    /// hold the mode away from the centre.
     pub fn slope_at_mode(
         &self,
         precision: &Array2<f64>,
@@ -1031,7 +919,7 @@ impl ConstrainedPosteriorGeometry {
     ) -> Result<Array1<f64>, String> {
         let displacement = self.unconstrained_center()? - &self.mode;
         // A posterior of zero dispersion is a point, which has no slope to keep.
-        Ok(if scale == 0.0 || matches!(self.law, ConstraintLaw::Projected { .. }) {
+        Ok(if scale == 0.0 {
             Array1::zeros(displacement.len())
         } else {
             precision.dot(&displacement) / scale
@@ -1051,25 +939,14 @@ impl ConstrainedPosteriorGeometry {
     /// beside an active constraint.
     ///
     /// The moments are taken again, because a lift derived from another covariance is not a
-    /// projector for this one (#2705). A projected law keeps the metric that moves its draws.
+    /// projector for this one (#2705).
     pub fn under(
         &self,
         normals: ArrayView2<'_, f64>,
         shift: &Array1<f64>,
     ) -> Result<Self, String> {
         let center = self.unconstrained_center()? + shift;
-        let correction = match &self.law {
-            ConstraintLaw::Truncated => {
-                constrained_posterior_correction(normals, &center, &self.constraints)?
-            }
-            ConstraintLaw::Projected { normals: metric } => projected_posterior_correction(
-                metric.view(),
-                Some(normals),
-                &center,
-                &self.mode,
-                &self.constraints,
-            )?,
-        };
+        let correction = constrained_posterior_correction(normals, &center, &self.constraints)?;
         Ok(Self {
             unconstrained_center: Some(center),
             correction,
@@ -1127,17 +1004,6 @@ impl ConstrainedPosteriorGeometry {
             .any(|value| !value.is_finite())
         {
             return Err("constrained posterior geometry contains a non-finite value".to_string());
-        }
-        if let ConstraintLaw::Projected { normals } = &self.law
-            && (normals.dim() != (dimension, self.constraints.a.nrows())
-                || normals.iter().any(|value| !value.is_finite()))
-        {
-            return Err(format!(
-                "projected posterior needs finite covariances of {dimension} coefficients with \
-                 {} constraint rows, got {:?}",
-                self.constraints.a.nrows(),
-                normals.dim()
-            ));
         }
         match &self.moment_status {
             ConstrainedPosteriorMomentStatus::Available => {
@@ -1203,10 +1069,10 @@ impl ConstrainedPosteriorGeometry {
                     correction.rows.len()
                 ));
             }
-            let mut unique_rows = correction.face().to_vec();
+            let mut unique_rows = correction.rows.clone();
             unique_rows.sort_unstable();
             unique_rows.dedup();
-            if unique_rows.len() != correction.face().len()
+            if unique_rows.len() != correction.rows.len()
                 || unique_rows
                     .iter()
                     .any(|&row| row >= self.constraints.a.nrows())
@@ -1495,7 +1361,7 @@ pub fn constrained_posterior_correction(
         constraints,
     )?;
     if rows.first().is_some_and(|(_, slack, _)| *slack < 0.0) {
-        measure_from_nearest_feasible(&mut rows, unconstrained_center, constraints)?;
+        measure_from_mode(&mut rows, unconstrained_center, constraints)?;
     }
     within_reach(rows, |near, others| {
         let Some((face, lift)) = liftable_face(near, unconstrained_center, constraints)? else {
@@ -1515,14 +1381,15 @@ pub fn constrained_posterior_correction(
             normal_upper_limits: face.upper,
         };
         let mean = correction.posterior_mean(unconstrained_center);
-        standardize_slack(others, &mean, constraints, |_, variance| variance.sqrt())?;
+        standardize_slack(others, &mean, constraints)?;
         Ok(Some(correction))
     })
 }
 
-/// Measure `rows` from the feasible point nearest to `center` in the metric `Σ⁻¹`. Those that
-/// hold it there come first: others can touch it too, and the ones that hold it imply them.
-fn measure_from_nearest_feasible(
+/// Measure `rows` from the mode under all of them, the feasible point nearest to `center` in
+/// the metric `Σ⁻¹`. Those that hold it there come first: others can touch it too, and the
+/// ones that hold it imply them.
+fn measure_from_mode(
     rows: &mut [RowNearFace],
     center: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
@@ -1530,122 +1397,31 @@ fn measure_from_nearest_feasible(
     let Some((face, lift)) = liftable_face(rows, center, constraints)? else {
         return Ok(());
     };
-    let region = ProjectedFace::new(rows, &face.rows, center, constraints)?;
-    let mut moved = Array1::<f64>::zeros(face.rows.len());
-    let mut start = vec![0.0; face.rows.len()];
-    let mut held = HeldRows::default();
-    region.nearest(&mut start, &mut held, moved.view_mut())?;
-    let others = rows.iter().map(|(row, _, _)| *row).filter(|row| !face.rows.contains(row));
-    let order: Vec<usize> = face.rows.iter().copied().chain(others).collect();
-    let holding: Vec<usize> = held.rows.iter().map(|&position| order[position]).collect();
-    let read = constraints.a.select(Axis(0), &face.rows).dot(center)
-        - constraints.b.select(Axis(0), &face.rows);
-    let mode = center + &lift.dot(&(moved - read));
-    standardize_slack(rows, &mode, constraints, |_, variance| variance.sqrt())?;
+    // With `W = LLᵀ`, the point `center + G·L·s` is `|s|` away and the row `a` changes there by
+    // `sᵀL⁻¹·A·Σa`. The unit is the largest distance, so the solver's tolerance is relative.
+    let order: Vec<usize> = rows.iter().map(|(row, _, _)| *row).collect();
+    let columns: Vec<ArrayView1<'_, f64>> = rows.iter().map(|(_, _, column)| column.view()).collect();
+    let columns = ndarray::stack(Axis(1), &columns).map_err(|error| error.to_string())?;
+    let retained = constraints.a.select(Axis(0), &face.rows);
+    let normals = forward_substitution_lower_matrix(face.factor.view(), &retained.dot(&columns));
+    let unit = rows.iter().fold(1.0_f64, |unit, (_, slack, _)| unit.max(slack.abs()));
+    let near = constraints.a.select(Axis(0), &order);
+    let bounds = (constraints.b.select(Axis(0), &order) - near.dot(center)) / unit;
+    let region = LinearInequalityConstraints::new(normals.reversed_axes(), bounds)?;
+    let origin = Array1::<f64>::zeros(face.rows.len());
+    let (nearest, holding) = crate::active_set::solve_quadratic_with_linear_constraints(
+        &Array2::eye(origin.len()),
+        &origin,
+        &origin,
+        &region,
+        None,
+    )
+    .map_err(|error| format!("the mode of a constrained posterior: {error}"))?;
+    let mode = center + &lift.dot(&face.factor.dot(&(nearest * unit)));
+    standardize_slack(rows, &mode, constraints)?;
+    let holding: Vec<usize> = holding.into_iter().map(|position| order[position]).collect();
     rows.sort_by_key(|(row, _, _)| !holding.contains(row));
     Ok(())
-}
-
-/// The retained rows under a Gaussian of a projected law that is wider than the metric.
-struct GaussianOnFace {
-    /// `Σ_cAᵀ` of the retained rows, `W_c = AΣ_cAᵀ` and its lower Cholesky factor.
-    normals: Array2<f64>,
-    covariance: Array2<f64>,
-    factor: Array2<f64>,
-}
-
-impl GaussianOnFace {
-    /// `normals` is `Σ_cAᵀ` for every row of `constraints`.
-    fn new(
-        normals: ArrayView2<'_, f64>,
-        retained: &[usize],
-        constraints: &LinearInequalityConstraints,
-    ) -> Result<Self, String> {
-        let normals = normals.select(Axis(1), retained);
-        let mut covariance = constraints.a.select(Axis(0), retained).dot(&normals);
-        gam_linalg::matrix::symmetrize_in_place(&mut covariance);
-        let factor = cholesky_factor_in_place(covariance.view(), CholeskyGuard::FiniteStrict)
-            .ok_or("the smoothing-corrected covariance of the constraint rows is not definite")?;
-        Ok(Self { normals, covariance, factor })
-    }
-}
-
-/// The correction of [`ConstraintLaw::Projected`]. `metric` is `ΣAᵀ` of the metric, and
-/// `own` that of the Gaussian where it is a wider one ([`projected_face`]).
-fn projected_posterior_correction(
-    metric: ArrayView2<'_, f64>,
-    own: Option<ArrayView2<'_, f64>>,
-    unconstrained_center: &Array1<f64>,
-    mode: &Array1<f64>,
-    constraints: &LinearInequalityConstraints,
-) -> Result<Option<ConstrainedPosteriorCorrection>, String> {
-    // Without a row to bind, the law is its Gaussian.
-    let mut rows = constraint_face_candidates(own.unwrap_or(metric), mode, constraints)?;
-    for (row, _, column) in &mut rows {
-        column.assign(&metric.column(*row));
-    }
-    rows.retain(|(row, _, column)| constraints.a.row(*row).dot(column) > 0.0);
-    within_reach(rows, |near, others| {
-        let Some((face, lift)) = liftable_face(near, unconstrained_center, constraints)? else {
-            return Ok(None);
-        };
-        let q = face.rows.len();
-        let projected = ProjectedFace::new(near, &face.rows, unconstrained_center, constraints)?;
-        let along = lift.clone();
-        let (projected, lift, covariance, copies) = match own {
-            None => (projected, lift, face.w, 1),
-            Some(own) => {
-                let own = GaussianOnFace::new(own, &face.rows, constraints)?;
-                let regression = cholesky_solve_right(&own.factor, &own.normals)?;
-                let departure = lift_identity_departure(&regression, constraints, &face.rows)?;
-                if departure > ORTHANT_MOMENT_RELATIVE_TOLERANCE {
-                    return Err(format!(
-                        "the smoothing-corrected covariance of {q} constraint rows is too close \
-                         to singular: its lift misses the identity that defines it by \
-                         {departure:.3e}"
-                    ));
-                }
-                let lift = concatenate![Axis(1), regression - &lift, lift];
-                (projected.spread_by(&own.factor), lift, own.covariance, 2)
-            }
-        };
-        let width = projected.widening()?;
-        let rows = face.rows.repeat(copies);
-        let covariance =
-            Array2::from_shape_fn((copies * q, copies * q), |(i, j)| covariance[[i % q, j % q]]);
-        let normal_center = constraints.a.select(Axis(0), &rows).dot(unconstrained_center)
-            - constraints.b.select(Axis(0), &rows);
-        let moments = certified_orthant_moments(&OrthantRule::projected(projected), &covariance)?;
-        let mut removed = covariance - &moments.covariance;
-        gam_linalg::matrix::symmetrize_in_place(&mut removed);
-        let mut shift = moments.mean - normal_center;
-        // The moments of the draw itself are the Gaussian's.
-        let before = (copies - 1) * q;
-        removed.slice_mut(s![..before, ..before]).fill(0.0);
-        shift.slice_mut(s![..before]).fill(0.0);
-        let correction = ConstrainedPosteriorCorrection {
-            lift,
-            removed_normal_variance: removed,
-            normal_mean_shift: shift,
-            rows,
-            normal_upper_limits: face.upper.repeat(copies),
-        };
-        let mean = correction.posterior_mean(unconstrained_center);
-        standardize_slack(others, &mean, constraints, |row, variance| {
-            let Some(own) = own else {
-                return variance.sqrt();
-            };
-            // The part of a normal along the retained ones is moved with them, and the
-            // rest keeps the spread of the Gaussian.
-            let normal = constraints.a.row(row);
-            let part = normal.dot(&along);
-            let moved = part.dot(&face.sigma_at.t().dot(&normal)).max(0.0);
-            let rest = &normal - &part.dot(&constraints.a.select(Axis(0), &face.rows));
-            let spread = &own.column(row) - &own.select(Axis(1), &face.rows).dot(&part);
-            width * moved.sqrt() + rest.dot(&spread).max(0.0).sqrt()
-        })?;
-        Ok(Some(correction))
-    })
 }
 
 /// A face of independent rows among `candidates`, and its lift `G = Σ Aᵀ W⁻¹` to the
@@ -1951,9 +1727,8 @@ fn reached(rows: &[RowNearFace]) -> usize {
 
 /// The correction by the rows its own law reaches.
 ///
-/// Conditioning a Gaussian on a convex set leaves it as log-concave as it was, and moving
-/// it to the nearest point of one lengthens no distance. Either way a row's value keeps
-/// the tail `exp(−t²/2)` around its mean, `t` in standard deviations of the Gaussian. The
+/// Conditioning a Gaussian on a convex set leaves it as log-concave as it was, so a row's value
+/// keeps the tail `exp(−t²/2)` around its mean, `t` in standard deviations of the Gaussian. The
 /// mean of the law depends on the rows, and many of them together move it by several of
 /// these, so the rows left out are judged again from the mean the others give.
 ///
@@ -1978,18 +1753,16 @@ fn within_reach(
     }
 }
 
-/// Measure `rows` from `location` in units of `deviation`, which is given the row and its
-/// variance `aᵀΣa`, and sort them.
+/// Measure `rows` from `location` in their standard deviations, and sort them.
 fn standardize_slack(
     rows: &mut [RowNearFace],
     location: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
-    deviation: impl Fn(usize, f64) -> f64,
 ) -> Result<(), String> {
     for (index, slack, sigma_row) in rows.iter_mut() {
         let row = constraints.a.row(*index);
         let distance = row.dot(location) - constraints.b[*index];
-        *slack = distance / deviation(*index, row.dot(sigma_row));
+        *slack = distance / row.dot(sigma_row).sqrt();
         if !slack.is_finite() {
             return Err(format!("constraint row {index} produced a non-finite standardized slack"));
         }
@@ -2038,7 +1811,7 @@ fn constraint_face_candidates(
             candidates.push((index, 0.0, sigma_row));
         }
     }
-    standardize_slack(&mut candidates, location, constraints, |_, variance| variance.sqrt())?;
+    standardize_slack(&mut candidates, location, constraints)?;
     Ok(candidates)
 }
 
@@ -2528,6 +2301,39 @@ mod tests {
     use gam_math::probability::{normal_cdf, standard_normal_quantile};
     use ndarray::{Axis, array};
 
+    /// Far outside its bound, a coefficient's mean is nearer to the bound than its centre is
+    /// resolved, and comes out on either side of it.
+    #[test]
+    fn a_mean_never_rounds_past_the_bound_of_its_coefficient() {
+        let covariance = array![[1.0, 0.3], [0.3, 2.0]];
+        for sign in [1.0, -1.0] {
+            let constraints = LinearInequalityConstraints::new(array![[3.0 * sign, 0.0]], array![0.0])
+                .expect("one bound");
+            let mut rounded = 0;
+            for step in 1..100 {
+                let center = array![-1.37e8 * sign * f64::from(step).sqrt(), 1.0];
+                let correction = constrained_posterior_correction_from_covariance(
+                    &covariance,
+                    &center,
+                    &constraints,
+                )
+                .expect("the moments of one bound")
+                .expect("a binding bound");
+                rounded += usize::from(sign * correction.posterior_mean(&center)[0] < 0.0);
+                let mean = ConstrainedPosteriorGeometry::with_moments(
+                    constraints.clone(),
+                    array![0.0, 1.0],
+                    center,
+                    Some(correction),
+                )
+                .posterior_mean()
+                .expect("a mean");
+                assert!(sign * mean[0] >= 0.0, "step {step}, sign {sign}: {:e}", mean[0]);
+            }
+            assert!(rounded > 0, "sign {sign}: no centre rounds past the bound");
+        }
+    }
+
     fn equal_tailed_interval(
         covariance: &Array2<f64>,
         geometry: &ConstrainedPosteriorGeometry,
@@ -2674,7 +2480,6 @@ mod tests {
                 .expect("correction")
                 .expect("active half-space");
         let geometry = ConstrainedPosteriorGeometry {
-            law: ConstraintLaw::Truncated,
             constraints,
             mode: array![0.0],
             unconstrained_center: Some(center),
@@ -2732,7 +2537,6 @@ mod tests {
             let posterior_variance =
                 1.0 - correction.removed_variance_diagonal()[0];
             let geometry = ConstrainedPosteriorGeometry {
-            law: ConstraintLaw::Truncated,
                 constraints: constraints.clone(),
                 mode: array![center_value.max(0.0)],
                 unconstrained_center: Some(center),
@@ -2823,7 +2627,6 @@ mod tests {
             "both walls must be retained for a two-dimensional face"
         );
         let geometry = ConstrainedPosteriorGeometry {
-            law: ConstraintLaw::Truncated,
             constraints: constraints.clone(),
             mode: array![-0.05, -0.05, 0.1],
             unconstrained_center: Some(center.clone()),
@@ -4358,7 +4161,6 @@ mod tests {
         .expect("correction")
         .expect("active");
         let geometry = ConstrainedPosteriorGeometry {
-            law: ConstraintLaw::Truncated,
             constraints,
             mode: array![0.6, 0.0],
             unconstrained_center: Some(centre),

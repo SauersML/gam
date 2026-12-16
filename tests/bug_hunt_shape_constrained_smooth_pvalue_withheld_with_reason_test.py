@@ -4,8 +4,8 @@ A ``shape=`` smooth lives in the cone ``δ ≥ 0``, and the null ``f = 0`` is th
 cone's apex. Under a flat truth the estimate sits on the boundary, so the Wald
 χ² and the LR spectral reference do not describe the statistic's null law. The
 boundary-aware references (chi-bar-square, active-set conditioning) are laws of
-the cone projection of one estimate. The engine's estimate is a posterior mean
-over projections, on many faces at once. So no calibrated p-value exists.
+the cone projection. The engine's estimate is the truncated posterior mean,
+which lies strictly inside the cone. So no calibrated p-value exists.
 
 Before this change both surfaces dropped the number without saying why:
 ``summary().smooth_terms`` left ``p_value`` blank, and ``smooth_significance``

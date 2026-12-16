@@ -10,9 +10,9 @@
 //! cᵀβ = cᵀβ_unc + cᵀt + (Gᵀc)ᵀ(u − E_untrunc[u]),
 //! ```
 //!
-//! where `cᵀt` is an independent scalar Gaussian and `u` are the retained
-//! constraint normals under the posterior's [`ConstraintLaw`]. An interval comes from
-//! the quantiles of that convolution, not from `posterior_mean ± z·posterior_sd`.
+//! where `cᵀt` is an independent scalar Gaussian and `u` is the retained
+//! orthant-truncated Gaussian. An interval comes from the quantiles of that
+//! convolution, not from `posterior_mean ± z·posterior_sd`.
 //!
 //! # How many contrasts share one cubature
 //!
@@ -26,8 +26,7 @@
 
 use super::orthant_rule::{OrthantRule, certified_orthant_moments};
 use super::{
-    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstraintLaw, GaussianOnFace,
-    scalar_truncated_quantile,
+    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, scalar_truncated_quantile,
 };
 use gam_math::probability::{normal_cdf_and_pdf, standard_normal_quantile};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
@@ -52,9 +51,7 @@ const POINT_BIN: f64 = 1e-3;
 
 /// Half-width of a [`NodeHistogram`] in standard deviations. A log-concave law, which
 /// every projection of a truncated Gaussian is, keeps at most `e^{1−16} < 4e-7` of its
-/// mass outside that many of its own; it is counted in the end bins. A law with most of
-/// its mass on a bound is no such law, and is binned in those of
-/// [`ProjectedFace::deviation`](super::projected_face::ProjectedFace::deviation).
+/// mass outside that many of its own; it is counted in the end bins.
 const HISTOGRAM_REACH: f64 = 16.0;
 
 /// Every scalar projection of one constrained posterior (see the module doc).
@@ -66,10 +63,8 @@ pub struct ConstrainedProjectionLaw<'a> {
     truncation: Option<ProjectionTruncation<'a>>,
 }
 
-/// The retained constraint-normal coordinates `u` of a constrained law.
+/// The retained constraint-normal coordinates `u` of a truncated law.
 struct ProjectionTruncation<'a> {
-    geometry: &'a ConstrainedPosteriorGeometry,
-    ambient_covariance: &'a Array2<f64>,
     correction: &'a ConstrainedPosteriorCorrection,
     normal_center: Array1<f64>,
     normal_covariance: Array2<f64>,
@@ -94,15 +89,8 @@ enum ProjectedLaw {
     /// `[0, upper]`: a projection carried entirely by the one retained normal.
     Scalar { ambient_mean: f64, lift: f64, center: f64, variance: f64, upper: f64 },
     /// The orthant nodes' conditional means convolved with an independent
-    /// `N(0, residual_sd²)`. A value within `end_resolution` of an end of the nodes'
-    /// range is that end, where the law puts mass on its bounds.
-    Nodes {
-        histogram: NodeHistogram,
-        residual_sd: f64,
-        mean: f64,
-        variance: f64,
-        end_resolution: f64,
-    },
+    /// `N(0, residual_sd²)`.
+    Nodes { histogram: NodeHistogram, residual_sd: f64, mean: f64, variance: f64 },
 }
 
 /// A projection that still has to be read off the nodes.
@@ -113,8 +101,6 @@ struct PendingProjection {
     mean: f64,
     /// `Var((Gᵀc)ᵀu)`.
     node_variance: f64,
-    /// The standard deviation that bounds the tails of `(Gᵀc)ᵀu`.
-    deviation: f64,
 }
 
 impl<'a> ConstrainedProjectionLaw<'a> {
@@ -158,8 +144,6 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                     ));
                 }
                 Some(ProjectionTruncation {
-                    geometry,
-                    ambient_covariance,
                     correction,
                     normal_center,
                     normal_covariance,
@@ -248,11 +232,7 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                 ambient_variance,
                 removable[row],
             )?;
-            if matches!(truncation.geometry.law, ConstraintLaw::Truncated)
-                && lift.len() == 1
-                && residual_variance == 0.0
-                && lift[0] != 0.0
-            {
+            if lift.len() == 1 && residual_variance == 0.0 && lift[0] != 0.0 {
                 laws.push(ProjectedLaw::Scalar {
                     ambient_mean,
                     lift: lift[0],
@@ -270,32 +250,19 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                 lift: lift.to_owned(),
                 residual_sd: residual_variance.sqrt(),
                 node_variance: f64::NAN,
-                deviation: f64::NAN,
             });
         }
         if let (Some(truncation), false) = (&self.truncation, pending.is_empty()) {
             let cubature = truncation.cubature()?;
-            let moved = match cubature.rule.projected_face() {
-                Some(face) => Some((face, face.widening()?)),
-                None => None,
-            };
             for projection in &mut pending {
                 projection.node_variance =
                     projection.lift.dot(&cubature.covariance.dot(&projection.lift));
-                projection.deviation = match moved {
-                    Some((face, width)) => face.deviation(projection.lift.view(), width),
-                    None => projection.node_variance.max(0.0).sqrt(),
-                };
             }
             let normal_mean =
                 &truncation.normal_center + &truncation.correction.normal_mean_shift;
             let histograms = cubature.histograms(&normal_mean, &pending)?;
             for (projection, histogram) in pending.into_iter().zip(histograms) {
                 laws[projection.row] = ProjectedLaw::Nodes {
-                    end_resolution: match truncation.geometry.law {
-                        ConstraintLaw::Truncated => 0.0,
-                        ConstraintLaw::Projected { .. } => histogram.width,
-                    },
                     histogram,
                     residual_sd: projection.residual_sd,
                     mean: projection.mean,
@@ -359,25 +326,11 @@ impl ProjectionTruncation<'_> {
     fn cubature(&self) -> Result<&ProjectionCubature, String> {
         self.cubature
             .get_or_init(|| {
-                let rule = match self.geometry.law {
-                    ConstraintLaw::Truncated => OrthantRule::new(
-                        &self.normal_center,
-                        &self.upper_limits,
-                        &self.normal_covariance,
-                    )?,
-                    ConstraintLaw::Projected { .. } => {
-                        let face = self.geometry.projected_face(self.correction)?;
-                        let retained = self.correction.face();
-                        OrthantRule::projected(if retained.len() == self.correction.rows.len() {
-                            face
-                        } else {
-                            let constraints = &self.geometry.constraints;
-                            let own = self.ambient_covariance.dot(&constraints.a.t());
-                            let own = GaussianOnFace::new(own.view(), retained, constraints)?;
-                            face.spread_by(&own.factor)
-                        })
-                    }
-                };
+                let rule = OrthantRule::new(
+                    &self.normal_center,
+                    &self.upper_limits,
+                    &self.normal_covariance,
+                )?;
                 let certified = certified_orthant_moments(&rule, &self.normal_covariance)?;
                 Ok(ProjectionCubature {
                     rule,
@@ -414,7 +367,9 @@ impl ProjectionCubature {
         let offsets = lifts.dot(normal_mean);
         let empty: Vec<NodeHistogram> = projections
             .iter()
-            .map(|projection| NodeHistogram::empty(projection.mean, projection.deviation))
+            .map(|projection| {
+                NodeHistogram::empty(projection.mean, projection.node_variance.max(0.0).sqrt())
+            })
             .collect();
         let mut total = empty.clone();
         let mut total_log_scale = f64::NEG_INFINITY;
@@ -587,7 +542,7 @@ impl ProjectedLaw {
                 };
                 Ok((quantile(alpha)?, quantile(1.0 - alpha)?))
             }
-            Self::Nodes { histogram, residual_sd, mean, variance, end_resolution } => {
+            Self::Nodes { histogram, residual_sd, mean, variance } => {
                 let sd = variance.max(0.0).sqrt();
                 if sd == 0.0 {
                     return Ok((*mean, *mean));
@@ -608,13 +563,7 @@ impl ProjectedLaw {
                         let (cdf, density) = histogram.convolved(quantile.point, *residual_sd);
                         quantile.advance(cdf, density)?;
                     };
-                    Ok(if value < low + end_resolution {
-                        low
-                    } else if value > high - end_resolution {
-                        high
-                    } else {
-                        value
-                    })
+                    Ok(value.clamp(low, high))
                 };
                 Ok((quantile(alpha, mean - z * sd)?, quantile(1.0 - alpha, mean + z * sd)?))
             }
