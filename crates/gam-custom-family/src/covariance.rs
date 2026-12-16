@@ -2499,134 +2499,64 @@ pub fn first_order_smoothing_correction(
             outer_hessian.dim()
         ));
     }
-    let identified = match identified_rho_covariance(outer_hessian, outer_gradient, excluded_outer)?
-    {
-        Ok(identified) => identified,
-        Err(absence) => return Ok(Err(absence)),
-    };
-    let Some(inverted) = identified.inverted.as_ref() else {
-        // Every outer coordinate is railed: no free rho direction survives, so
-        // Var(rho) is the zero-dimensional zero matrix and the inflation
-        // C = A Var(rho) A^T is EXACTLY the p x p zero matrix at identified
-        // interior rank 0. This is an exact value, not a missing one — the same
-        // identity `gam-predict/src/lib.rs:325-336` relies on when `lambdas` is
-        // empty ("Vp = Vb exactly ... an identity, not a fallback to a weaker
-        // uncertainty definition"). Returning `Ok(None)` here made it
-        // indistinguishable from the genuinely-undefined non-PD-interior case
-        // below and left the fit reporting no corrected covariance at all.
-        return Ok(Ok((Array2::<f64>::zeros((p_total, p_total)), 0)));
-    };
-    let included = &identified.included;
-    let ki = included.len();
-
-    // C = (V·U_inc) · V_ρ · (V·U_inc)ᵀ — symmetric PSD by construction.
-    let mut u_inc = Array2::<f64>::zeros((p_total, ki));
-    for (col, &o) in included.iter().enumerate() {
-        u_inc.column_mut(col).assign(&u_mat.column(o));
-    }
-    let a_mat = v_cond.dot(&u_inc);
-    let mut correction = a_mat.dot(&inverted.inverse).dot(&a_mat.t());
-
+    let (theta_covariance, active_rank) =
+        match identified_theta_covariance(outer_hessian, outer_gradient, excluded_outer) {
+            Ok(identified) => identified,
+            Err(absence) => return Ok(Err(absence)),
+        };
+    let response = v_cond.dot(u_mat);
+    let mut correction = response.dot(&theta_covariance).dot(&response.t());
     symmetrize_dense_in_place(&mut correction);
-    Ok(Ok((correction, inverted.active_rank)))
+    Ok(Ok((correction, active_rank)))
 }
 
-/// `V_ρ` on the identified subspace of the non-excluded outer coordinates.
+/// `V_θ` over all outer coordinates with its rank: the inverse of the outer Hessian on the
+/// identified subspace of the coordinates outside `excluded_outer`, and zero elsewhere.
 ///
-/// Outer coordinates in `excluded_outer` (box rails and typed AsymptoteRail
-/// coordinates) have no finite ρ-variance and are left out; with every
-/// coordinate excluded `included` is empty and nothing is inverted. A curvature
-/// the certificate could not have passed is the typed absence
-/// `SmoothingCorrectionAbsence::InteriorRhoHessianRefused`.
-pub(crate) struct IdentifiedRhoCovariance {
-    /// The outer coordinates `V_ρ` is defined over, in outer order.
-    pub(crate) included: Vec<usize>,
-    /// The identified-subspace inverse over `included`; `None` exactly when
-    /// `included` is empty, where there is nothing to invert.
-    pub(crate) inverted: Option<gam_solve::estimate::InvertedRhoHessian>,
-}
-
-pub(crate) fn identified_rho_covariance(
+/// A direction whose curvature sits under the certificate's own gradient floor `Σ_k |g_k| v_k²` is
+/// a saturated strength, where `∂β̂/∂ρ → 0`, and is dropped. A curvature the certificate could not
+/// have passed is the typed absence.
+pub fn identified_theta_covariance(
     outer_hessian: &Array2<f64>,
     outer_gradient: &Array1<f64>,
     excluded_outer: &[usize],
-) -> Result<
-    Result<IdentifiedRhoCovariance, gam_solve::model_types::SmoothingCorrectionAbsence>,
-    String,
-> {
-    let k_outer = outer_hessian.nrows();
-    if outer_hessian.ncols() != k_outer {
-        return Err(format!(
-            "smoothing correction: outer Hessian shape {:?} is not square",
-            outer_hessian.dim()
-        ));
+) -> Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence> {
+    let dimension = outer_hessian.nrows();
+    let included: Vec<usize> =
+        (0..dimension).filter(|index| !excluded_outer.contains(index)).collect();
+    let mut covariance = Array2::<f64>::zeros((dimension, dimension));
+    if included.is_empty() {
+        return Ok((covariance, 0));
     }
-    if !outer_gradient.is_empty() && outer_gradient.len() != k_outer {
-        return Err(format!(
-            "smoothing correction: outer gradient has {} coordinate(s) for {k_outer}",
-            outer_gradient.len()
-        ));
-    }
-    // Interior V_ρ: strict SPD inverse of the non-excluded outer sub-block.
-    let included: Vec<usize> = (0..k_outer)
-        .filter(|o| !excluded_outer.contains(o))
-        .collect();
-    let ki = included.len();
-    if ki == 0 {
-        return Ok(Ok(IdentifiedRhoCovariance {
-            included,
-            inverted: None,
-        }));
-    }
-    let mut h_sub = Array2::<f64>::zeros((ki, ki));
-    for (i, &oi) in included.iter().enumerate() {
-        for (j, &oj) in included.iter().enumerate() {
-            h_sub[[i, j]] = outer_hessian[[oi, oj]];
-        }
-    }
-    let g_sub = if outer_gradient.is_empty() {
-        Array1::<f64>::zeros(0)
+    let mut hessian = outer_hessian
+        .select(ndarray::Axis(0), &included)
+        .select(ndarray::Axis(1), &included);
+    let gradient = if outer_gradient.is_empty() {
+        Array1::zeros(0)
     } else {
-        included
-            .iter()
-            .map(|&o| outer_gradient[o])
-            .collect::<Array1<f64>>()
+        outer_gradient.select(ndarray::Axis(0), &included)
     };
-    // The ρ-Hessian's triangles are separate accumulations of the same mixed
-    // partial (Clairaut), so their skew part is assembly error, not rounding:
-    // symmetrize it and forward that measured defect as a `‖δH‖₂` component,
-    // exactly as the standard lane does (#2748), since the inverter takes an
-    // exactly mirrored ρ-Hessian.
-    let symmetrization_defect = gam_linalg::matrix::symmetrization_defect_2norm(&h_sub);
-    gam_linalg::matrix::symmetrize_in_place(&mut h_sub);
-    let measured_hessian_error = [gam_linalg::curvature_resolution::MeasuredHessianError::new(
+    // The two triangles accumulate the same mixed partial separately, so their difference is an
+    // error of the assembly, and the inverse is told its size (#2748).
+    let assembly_error = [gam_linalg::curvature_resolution::MeasuredHessianError::new(
         "outer rho-Hessian symmetrization defect |(H - H')/2|_2",
-        symmetrization_defect,
+        gam_linalg::matrix::symmetrization_defect_2norm(&hessian),
     )];
-    match gam_solve::estimate::invert_identified_rho_hessian(
-        &h_sub,
+    gam_linalg::matrix::symmetrize_in_place(&mut hessian);
+    let inverted = gam_solve::estimate::invert_identified_rho_hessian(
+        &hessian,
         0,
-        &g_sub,
+        &gradient,
         None,
-        &measured_hessian_error,
-    ) {
-        Ok(inverted) => Ok(Ok(IdentifiedRhoCovariance {
-            included,
-            inverted: Some(inverted),
-        })),
-        Err(refusal) => {
-            log::debug!(
-                "[smoothing-correction] branch=unavailable reason=interior-rho-hessian-refused \
-                     rho_dimension={k_outer} railed={}: {refusal}",
-                k_outer - ki,
-            );
-            Ok(Err(
-                gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
-                    refusal,
-                },
-            ))
-        }
+        &assembly_error,
+    )
+    .map_err(|refusal| {
+        gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused { refusal }
+    })?;
+    for ((row, column), &value) in inverted.inverse.indexed_iter() {
+        covariance[[included[row], included[column]]] = value;
     }
+    Ok((covariance, inverted.active_rank))
 }
 
 #[cfg(test)]
