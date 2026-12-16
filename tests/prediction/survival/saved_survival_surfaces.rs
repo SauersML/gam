@@ -241,6 +241,15 @@ fn log_normal_location_scale() {
     check("Surv(t1, event) ~ x", &options, &sample, [1.0, 2.0, 4.0, 8.0]);
 }
 
+/// The fit takes the monotone part of the baseline out and puts `log t` into the location. The
+/// saved model once did not say so if there was a smooth, and predicted no change with time.
+#[test]
+fn log_normal_location_scale_with_a_smooth_and_delayed_entries() {
+    let sample = Sample { law: Law::LogNormal, entry: (0.0, 2.0), end: 16.0, ..RISING };
+    let options = ["--survival-likelihood", "location-scale"];
+    check("Surv(t0, t1, event) ~ s(x)", &options, &sample, [1.0, 2.0, 4.0, 8.0]);
+}
+
 /// The time anchor is the origin of the baseline's coordinates (#2705). It changes
 /// the coefficients and must not change the model.
 #[test]

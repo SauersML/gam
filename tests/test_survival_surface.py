@@ -70,3 +70,8 @@ def test_nobody_has_failed_at_time_zero_from_any_cause() -> None:
     assert np.all(np.asarray(result.overall_survival)[:, 0] == 1.0)
     for name in ("cif", "hazard", "cumulative_hazard"):
         assert np.all(np.asarray(getattr(result, name))[:, 0] == 0.0), name
+
+    # Intervals take the covariance that is corrected for the smoothing parameters (#2346).
+    result = model.predict({"time": [5.0], "event": [1.0], "x": [0.5]}, interval=0.9)
+    assert result.covariance_source == "smoothing-corrected"
+    assert np.all(np.asarray(result.cif_se)[:, 1:] > 0.0)
