@@ -97,8 +97,23 @@ fn expand_cli_automatic_formula(
     Ok(automatic.formula)
 }
 
+/// Mistakes that would otherwise show as a syntax error, or only after the fit.
+fn refuse_swapped_arguments_and_missing_folder(args: &FitArgs, formula: &str) -> Result<(), String> {
+    if !formula.contains('~') && args.data.to_string_lossy().contains('~') {
+        return Err("the data file comes first: gam fit DATA FORMULA --out MODEL".to_string());
+    }
+    match args.out.as_deref().and_then(Path::parent) {
+        Some(folder) if !folder.as_os_str().is_empty() && !folder.is_dir() => Err(format!(
+            "the folder '{}' given in --out does not exist",
+            folder.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
     let resolved_invocation = resolve_fit_invocation(&args)?;
+    refuse_swapped_arguments_and_missing_folder(&args, &resolved_invocation.formula)?;
     let fit_config = resolved_invocation.fit_config;
     let formula_text =
         expand_cli_automatic_formula(&args, resolved_invocation.formula, &fit_config)?;

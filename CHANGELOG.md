@@ -6,6 +6,13 @@
 - **The benchmark runner reads every timing record of a length-scale search.** Single-block searches wrote
   the trial's coordinates in front of the elapsed time, where the runner's pattern did not allow
   them, so it dropped those records. Both searches now write one record format, and one summary.
+- **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
+  column, the row or the option at fault. A missing column gives the same message from the data
+  file and from the formula, and a fit that finds no optimum comes with advice. `gam fit` says at
+  once when the data file and the formula are swapped or when the folder given in `--out` does not
+  exist; the missing folder used to show only after the fit. Code that compares message texts has to
+  change. In Rust, `WorkflowError::FormulaDsl` has no `context` field any more.
+
 - **P-IRLS runs on the CPU only; the CUDA version is deleted.** Its loop worked on a design held as
   one dense matrix, and formula fits keep theirs as an operator or a sparse matrix: in 14 binomial
   and Poisson fits with Duchon, tensor, P-spline, group and linear terms at 20,000 and 100,000 rows,

@@ -1952,13 +1952,13 @@ fn workflow_survival_marginal_slope_routes_slope_linkwiggle_into_score_warp_only
     assert!(
         inference_notes
             .iter()
-            .any(|note| note.contains("link-deviation block")),
+            .any(|note| note.contains("bends the link")),
         "workflow notes should mention main-formula linkwiggle routing"
     );
     assert!(
         inference_notes
             .iter()
-            .any(|note| note.contains("score-warp block")),
+            .any(|note| note.contains("bends the score")),
         "workflow notes should mention slope_formula linkwiggle routing"
     );
 }
