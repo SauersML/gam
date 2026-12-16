@@ -101,6 +101,9 @@
 - **A marginal-slope fit no longer fails when a basis column is zero on every row.** It stopped with
   "the score or its meat is not finite".
 
+- **A `curv()` smooth has one penalty in a survival marginal-slope model too.** These fits gave it a
+  second one that does not see the curvature. Their results change; how much was not measured.
+
 - **p-values of expectile fits use the right variance.** The weights of an expectile fit are its loss's
   asymmetry, and the smooth test took them for inverse variances. At `tau = 0.9` that understates
   the score's variance by a third, so a true null was rejected about twice as often as it should be.
@@ -134,8 +137,8 @@
   refused with the name to use. `period_start=a, period_end=b` is now `period=b-a, origin=a`; `side=`
   is `bc_left=` or `bc_right=`; `units=radians` is `radians=true`; `k_x=5, k_z=8` is `k=[5, 8]`.
   The values of `identifiability=` and `knot_placement=` have one name each too, and an error for
-  an unknown value lists the valid ones. `curv()` no longer takes `double_penalty=`, which had no
-  effect.
+  an unknown value lists the valid ones. `curv()` and `matern()` no longer take `double_penalty=`,
+  which had no effect, and `gamfit.smooth.ConstantCurvature` and `Matern` refuse it when it is true.
   A `bs=` has one name for each basis: `tps`, `ps`, `duchon` and `sphere`, not `thinplate`, `bspline`,
   `p-spline`, `bs`, `ds`, `sos` or `s2`. The functions are `s()`, `tps()` and `sphere()`, not
   `smooth()`, `thinplate()`, `thin_plate()`, `sos()`, `spherical()` or `s2()`.
