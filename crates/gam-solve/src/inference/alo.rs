@@ -1,5 +1,5 @@
 use crate::estimate::EstimationError;
-use gam_linalg::matrix::DesignMatrix;
+use gam_linalg::matrix::{DesignMatrix, symmetrize_in_place};
 use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
 use gam_linalg::utils::{
     CertifiedSpdFactor, certified_spd_factorize, validate_finite_symmetric_matrix,
@@ -213,7 +213,7 @@ fn validate_multiblock_alo_input(input: &MultiBlockAloInput<'_>) -> Result<(), E
     Ok(())
 }
 
-/// The likelihood of row `index`, once its `b` coordinates are aligned, finite and symmetric.
+/// The likelihood of row `index`, once its `b` coordinates are aligned and finite.
 fn alo_row_geometry(
     input: &MultiBlockAloInput<'_>,
     index: usize,
@@ -222,13 +222,15 @@ fn alo_row_geometry(
     let invalid = |reason: String| {
         EstimationError::InvalidInput(format!("multi-block ALO row {index}: {reason}"))
     };
-    let row = (input.row)(index).map_err(invalid)?;
+    let mut row = (input.row)(index).map_err(invalid)?;
     let shape = (row.observed_hessian.dim(), row.nll_score.len(), row.coordinate_values.len());
     if shape != ((b, b), b, b) {
         return Err(invalid(format!(
             "Hessian, score and coordinate values have shapes {shape:?}, expected {b} coordinates"
         )));
     }
+    // A row program may round the two halves on their own, and the solver takes one.
+    symmetrize_in_place(&mut row.observed_hessian);
     validate_finite_symmetric_matrix(
         &row.observed_hessian,
         SymmetricAssembly::Mirrored,
@@ -834,6 +836,31 @@ mod tests {
         }
         assert!((result.leverage[0] - expected_leverage).abs() < 2e-12);
         assert!((result.cook_distance[0] - expected_cook).abs() < 2e-12);
+    }
+
+    /// One unit in the last place between the halves once refused the whole model.
+    #[test]
+    fn the_halves_of_a_row_hessian_may_differ_by_their_rounding() {
+        let coordinate_designs = [(); 2].map(|()| DesignMatrix::from(Array2::ones((1, 1))));
+        let penalized_hessian = Array2::eye(2);
+        for lower in [0.1, 0.1_f64.next_up()] {
+            let input = MultiBlockAloInput {
+                n_obs: 1,
+                coordinate_designs: &coordinate_designs,
+                coordinate_coefficient_ranges: &[0..1, 1..2],
+                penalized_hessian: &penalized_hessian,
+                row: &|_| {
+                    Ok(AloRowGeometry {
+                        nll_score: Array1::from_vec(vec![0.2, -0.1]),
+                        observed_hessian: ndarray::array![[0.3, 0.1], [lower, 0.2]],
+                        coordinate_values: Array1::zeros(2),
+                    })
+                },
+            };
+            // The precision is the identity, so the leverage is the trace of the Hessian.
+            let found = compute_multiblock_alo(&input).expect("the leave-one-out shortcut");
+            assert!((found.leverage[0] - 0.5).abs() < 1e-15);
+        }
     }
 
     #[test]
