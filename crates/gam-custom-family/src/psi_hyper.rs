@@ -2914,10 +2914,9 @@ pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
     )
 }
 
-/// Certify a solved coefficient mode as a mode of the trial point's posterior, and refresh its
-/// block predictors: the solve converged, and the family does not prove the converged point is no
-/// mode of this posterior (gam#3003). Every published mode passes this one certificate, whichever
-/// start it was solved from (gam#3173).
+/// Certify that a coefficient mode's solve converged, and refresh its block predictors. Every mode
+/// a trial point is priced at passes this one certificate, whichever start it was solved from
+/// (gam#3173). The mode a fit publishes also passes [`crate::fit::refuse_unidentified_mode`].
 pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -2968,24 +2967,6 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
     }
 
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-    // gam#3003: a converged mode the family proves is not a mode of this trial
-    // point's posterior refuses the trial point, as an unconverged one does.
-    if let Some(refusal) = family
-        .coefficient_mode_refusal(
-            specs,
-            &inner.block_states,
-            inner.log_likelihood,
-            inner.penalty_value,
-            &inner.s_lambdas,
-        )
-        .map_err(CustomFamilyError::from)?
-    {
-        return Err(match refusal {
-            CoefficientModeRefusal::NotIdentified { reason } => {
-                CustomFamilyError::ModeNotIdentified { reason }
-            }
-        });
-    }
     Ok(())
 }
 
