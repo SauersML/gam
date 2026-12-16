@@ -382,8 +382,9 @@ fn location_scale_predictors() -> Vec<MovingBlock> {
     vec![MovingBlock::new(PT, 2, 0.4), MovingBlock::new(PLS, 1, 1.9)]
 }
 
+/// The location part puts the warp's index where [`mean_beta`] does.
 fn location_scale_beta() -> Array1<f64> {
-    Array1::from_vec(vec![0.7, -0.4, 0.9, 0.5, -0.3])
+    Array1::from_vec(vec![1.3, 0.9, -0.5, 0.5, -0.3])
 }
 
 fn with_warp(beta: Array1<f64>, width: usize) -> Array1<f64> {
@@ -509,8 +510,10 @@ fn mean_wiggle(
     }
 }
 
+/// The rows' indices lie in every interval of [`wiggle_knots`], so each basis
+/// function is in use, and none within a difference step of a knot.
 fn mean_beta() -> Array1<f64> {
-    Array1::from_vec(vec![0.5, -0.4, 0.3])
+    Array1::from_vec(vec![1.3, 0.9, -0.5])
 }
 
 /// The warp basis at the index of [`mean_beta`] on `design`.
