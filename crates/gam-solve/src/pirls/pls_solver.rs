@@ -475,7 +475,6 @@ fn minimum_norm_pls_solve(
     Ok((beta, (rank - penalty_trace).clamp(0.0, rank)))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
