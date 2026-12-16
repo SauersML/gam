@@ -1,4 +1,4 @@
-mod competing_risks_survival;
+mod competing_risks;
 mod integration_large_scale_survival_marginal_slope;
 mod survival_bug_hunt_regressions;
 mod survival_fit_from_parts_rejects_mismatched_lambda_lengths;
@@ -17,10 +17,8 @@ mod survival_marginal_slope_weibull_n3000_seed_startup_2627;
 mod survival_multi_z_marginal_slope;
 mod survival_right_censored_shorthand_posterior_sample;
 mod bug_hunt_survival_outer_converged_honest;
-mod competing_risks_cif_invariant_to_cause_label_permutation_1593;
 mod owed_1388;
 mod owed_1389;
-mod owed_979;
 mod survival_interval_coverage;
 mod survival_transformation_persists_conditional_covariance_2373;
 mod survival_transformation_resumes_flat_stall_checkpoint_2373;

@@ -3,4 +3,4 @@ mod survival_location_scale_exact_newton_workspace_state_reuse;
 mod survival_location_scale_penalized_edf_below_ncoef_2106;
 mod survival_location_scale_smooth_block_gradient_mismatch;
 mod transformation_survival_python_path_aborts_on_outer_trial;
-mod weibull_by_factor_per_group_baseline;
+mod weibull_by_factor;

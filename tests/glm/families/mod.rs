@@ -21,5 +21,5 @@ mod owed_1463;
 mod owed_1477;
 mod estimated_dispersion;
 mod exact_gaussian_response;
-mod family_of_the_response;
+mod names_of_families;
 mod gamma_fits;
