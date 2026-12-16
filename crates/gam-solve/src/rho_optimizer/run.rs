@@ -825,8 +825,9 @@ impl OuterProblem {
     }
 
     /// The answer is only where another search starts: stop at the first certified point,
-    /// without following the criterion along the coordinates that show no minimum
-    /// ([`flat_tail`](super::flat_tail)). The later search does that at its own end.
+    /// without the Newton steps it still has and without following the criterion along the
+    /// coordinates that show no minimum ([`flat_tail`](super::flat_tail)). The later search
+    /// does both at its own end.
     pub(crate) fn with_preliminary(mut self, preliminary: bool) -> Self {
         self.preliminary = preliminary;
         self
@@ -4155,13 +4156,14 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // criterion has contradicted.
     //
     // A certified point takes the Newton steps it still has (`settle_the_mint`), except the
-    // parent's own, which a resumed fit keeps bit by bit (#3002). A search that was offered
-    // the parent's point and ended elsewhere is an ordinary one.
+    // parent's own, which a resumed fit keeps bit by bit (#3002), and the end of a preliminary
+    // search. A search that was offered the parent's point and ended elsewhere is an ordinary one.
     let parents_point = config.initial_rho_is_prior_terminal_certificate
         && config.initial_rho.as_ref().is_some_and(|rho| outer_theta_bitwise_eq(rho, &result.rho));
     let certified = decrement_decided.as_ref().and_then(|(decision, _)| match &decision.verdict {
         opt::DecrementVerdict::Certified(evidence) => {
-            (evidence.lambda_sq > evidence.band_f && !parents_point).then_some(evidence)
+            (evidence.lambda_sq > evidence.band_f && !parents_point && !config.preliminary)
+                .then_some(evidence)
         }
         _ => None,
     });
