@@ -205,9 +205,9 @@ fn separated_frozen_score_fit_refuses_by_naming_its_unpenalized_ray_3467() {
 /// gam#4592: under the global-empirical latent law the same rows do not reproduce the planted law
 /// exactly, and the inner solve reaches a finite mode (slope ≈ 12.4, objective fixed to 6e-14,
 /// steps of 6e-15). Before, the reduced-face step refused the trial point on its own KKT check on
-/// the way there. That mode must certify, although its residual of 3e-2 to 8e-2 stays above the
-/// tolerance: the penalized Hessian has λ_max = 3.2e14, so one ulp of β moves the gradient by
-/// about 0.85, and the row terms' formation bands say so.
+/// the way there. That mode must certify. It currently does not: the certificate refuses a
+/// residual of 8.3e-2 as `active_set_incomplete` at a penalized Hessian of condition 1e14 with
+/// λ_max = 3.2e14, where one ulp of β moves the gradient by about 0.85.
 #[test]
 fn separated_global_empirical_fit_certifies_its_finite_mode_3467() {
     super::initialize_cpu_fitting();

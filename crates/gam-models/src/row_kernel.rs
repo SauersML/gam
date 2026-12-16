@@ -1034,77 +1034,37 @@ pub fn row_kernel_gradient_accumulation<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     cache: &RowKernelCache<K>,
     rows: &RowSet,
-) -> Result<GradientAccumulation, String> {
-    let (absolute_sums, row_count) =
-        row_kernel_absolute_pullback(kern, cache, rows, |row| Ok(cache.gradients[row]))?;
-    let tile = row_count.min(gam_problem::outer_subsample::ARROW_ROW_CHUNK);
-    Ok(GradientAccumulation {
-        accumulation_depth: K * tile
-            + gam_problem::outer_subsample::arrow_row_chunk_count(row_count),
-        absolute_sums,
-    })
-}
-
-/// What [`row_kernel_gradient`] inherits from the rounding of the primaries its
-/// rows are evaluated at.
-///
-/// A stored primary `p_b` is known to no better than `u·|p_b|`, and `g_{i,a}` moves
-/// by `|H_{i,ab}|` times that. Where the row curvature is large this exceeds the
-/// rounding of the sum: on a separated fit with a penalized Hessian of 3e14, one ulp
-/// of the slope moves the gradient by more than 0.5 (gam#4592). The rounding of the
-/// products behind `p_b` is left out, so the band can only be too narrow.
-fn row_kernel_gradient_formation_bands<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-    cache: &RowKernelCache<K>,
-    rows: &RowSet,
-) -> Result<Array1<f64>, String> {
-    let (bands, _) = row_kernel_absolute_pullback(kern, cache, rows, |row| {
-        let primaries = kern.primaries(row)?;
-        let hessian = &cache.hessians[row];
-        // A saturated tail has an infinite primary and no curvature in it.
-        Ok(std::array::from_fn(|a| {
-            (0..K)
-                .filter(|&b| hessian[a][b] != 0.0)
-                .map(|b| gam_linalg::roundoff::UNIT_ROUNDOFF * (hessian[a][b] * primaries[b]).abs())
-                .sum()
-        }))
-    })?;
-    Ok(bands)
-}
-
-/// `Σ_i Σ_a |(Jᵢᵀ e_a)_j · w_i v_{i,a}|` per coefficient `j`, with `v_i` from
-/// `row_vector`, and the number of rows summed.
-fn row_kernel_absolute_pullback<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-    cache: &RowKernelCache<K>,
-    rows: &RowSet,
-    row_vector: impl Fn(usize) -> Result<[f64; K], String> + Send + Sync,
-) -> Result<(Array1<f64>, usize), String> {
+) -> GradientAccumulation {
     let p = cache.p;
-    let (sums, _scratch, row_count) = rows.par_try_reduce_fold(
+    let (absolute_sums, _scratch, row_count) = rows.par_reduce_fold(
         cache.n,
         || (vec![0.0_f64; p], vec![0.0_f64; p], 0_usize),
         |(mut acc, mut product, count), row, w| {
-            let v = row_vector(row)?;
+            let g = &cache.gradients[row];
             for a in 0..K {
                 let mut axis = [0.0_f64; K];
-                axis[a] = w * v[a];
+                axis[a] = w * g[a];
                 product.iter_mut().for_each(|value| *value = 0.0);
                 kern.jacobian_transpose_action(row, &axis, &mut product);
                 for (total, value) in acc.iter_mut().zip(&product) {
                     *total += value.abs();
                 }
             }
-            Ok::<_, String>((acc, product, count + 1))
+            (acc, product, count + 1)
         },
         |(mut a, scratch, a_count), (b, _, b_count)| {
             for (total, value) in a.iter_mut().zip(&b) {
                 *total += value;
             }
-            Ok((a, scratch, a_count + b_count))
+            (a, scratch, a_count + b_count)
         },
-    )?;
-    Ok((Array1::from_vec(sums), row_count))
+    );
+    let tile = row_count.min(gam_problem::outer_subsample::ARROW_ROW_CHUNK);
+    GradientAccumulation {
+        accumulation_depth: K * tile
+            + gam_problem::outer_subsample::arrow_row_chunk_count(row_count),
+        absolute_sums: Array1::from_vec(absolute_sums),
+    }
 }
 
 /// Log-likelihood from cached row kernels: ℓ = -Σ_i w_i · nll_i over `rows`.
@@ -2538,11 +2498,11 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
     }
 
     fn joint_gradient_accumulation(&self) -> Result<Option<GradientAccumulation>, String> {
-        row_kernel_gradient_accumulation(&*self.kern, &self.cache, &self.rows).map(Some)
-    }
-
-    fn joint_gradient_formation_bands(&self) -> Result<Option<Array1<f64>>, String> {
-        row_kernel_gradient_formation_bands(&*self.kern, &self.cache, &self.rows).map(Some)
+        Ok(Some(row_kernel_gradient_accumulation(
+            &*self.kern,
+            &self.cache,
+            &self.rows,
+        )))
     }
 
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
@@ -2889,8 +2849,7 @@ mod gram_inner_contraction_tests {
         let rows = RowSet::All;
         let cache = build_row_kernel_cache(&kernel, &rows).expect("row-kernel cache");
         let gradient = row_kernel_gradient(&kernel, &cache, &rows);
-        let accumulation =
-            row_kernel_gradient_accumulation(&kernel, &cache, &rows).expect("accumulation");
+        let accumulation = row_kernel_gradient_accumulation(&kernel, &cache, &rows);
         // Independent reference: every product through the four design rows, in
         // absolute value, summed serially.
         let mut reference = vec![0.0_f64; p];
@@ -2931,123 +2890,6 @@ mod gram_inner_contraction_tests {
             .expect("the row-kernel workspace publishes an accumulation");
         assert_eq!(published.accumulation_depth, accumulation.accumulation_depth);
         assert_eq!(published.absolute_sums, accumulation.absolute_sums);
-    }
-
-    /// One coefficient, read by every row as its primary, against `½c(β − yᵢ)²`.
-    struct StiffKernel {
-        beta: f64,
-        curvature: f64,
-        targets: Vec<f64>,
-    }
-
-    impl gam_math::jet_tower::RowProgram<1> for StiffKernel {
-        fn n_rows(&self) -> usize {
-            self.targets.len()
-        }
-        fn primaries(&self, _: usize) -> Result<[f64; 1], String> {
-            Ok([self.beta])
-        }
-        fn eval<S: gam_math::jet_scalar::JetScalar<1>>(
-            &self,
-            row: usize,
-            p: &[S; 1],
-        ) -> Result<S, String> {
-            let gap = p[0].sub(&S::constant(self.targets[row]));
-            Ok(gap.mul(&gap).scale(0.5 * self.curvature))
-        }
-    }
-
-    impl RowKernel<1> for StiffKernel {
-        fn n_coefficients(&self) -> usize {
-            1
-        }
-        fn jacobian_action(&self, _: usize, d_beta: &[f64]) -> [f64; 1] {
-            [d_beta[0]]
-        }
-        fn jacobian_transpose_action(&self, _: usize, v: &[f64; 1], out: &mut [f64]) {
-            out[0] += v[0];
-        }
-        fn add_pullback_hessian(&self, _: usize, h: &[[f64; 1]; 1], target: &mut Array2<f64>) {
-            target[[0, 0]] += h[0][0];
-        }
-        fn add_diagonal_quadratic(&self, _: usize, h: &[[f64; 1]; 1], diag: &mut [f64]) {
-            diag[0] += h[0][0];
-        }
-    }
-
-    /// gam#4592: the targets sit on two neighbouring numbers, so the optimum lies
-    /// between them and no coefficient has a smaller gradient than either. The bands
-    /// must cover that residual, and must not cover one of ten bands.
-    #[test]
-    fn a_mode_between_two_numbers_is_within_its_bands_and_a_real_residual_is_not_4592() {
-        let (lower, curvature) = (12.4_f64, 4.0e13);
-        let targets: Vec<f64> = [lower, lower.next_up()].repeat(4);
-        let hessian = curvature * targets.len() as f64;
-        let read = |beta: f64| {
-            let targets = targets.clone();
-            let workspace = RowKernelHessianWorkspace::new(StiffKernel { beta, curvature, targets })
-                .expect("workspace");
-            let gradient = workspace.joint_gradient_evaluation().unwrap().unwrap().gradient[0];
-            let sum = workspace.joint_gradient_accumulation().unwrap().unwrap();
-            let sum_band = gam_linalg::roundoff::accumulation_growth(sum.accumulation_depth)
-                * sum.absolute_sums[0];
-            let formation = workspace
-                .joint_gradient_formation_bands()
-                .unwrap()
-                .expect("the row-kernel workspace publishes formation bands")[0];
-            (gradient.abs(), sum_band, formation)
-        };
-        for beta in [lower, lower.next_up()] {
-            let (residual, sum_band, formation) = read(beta);
-            assert!(residual > 0.1, "the optimum is not representable, residual {residual:.3e}");
-            assert!(sum_band < 1.0e-3 * residual, "the sum alone resolves {sum_band:.3e}");
-            assert!(residual <= sum_band + formation, "{residual:.3e} above {formation:.3e}");
-        }
-        let band = read(lower).2;
-        let (residual, sum_band, formation) = read(lower + 10.0 * band / hessian);
-        assert!(
-            residual > 5.0 * (sum_band + formation),
-            "a residual of ten bands is {residual:.3e} against {:.3e}",
-            sum_band + formation
-        );
-    }
-
-    /// gam#4592: the bands sum every curvature entry, the mixed ones included, against
-    /// an independent serial reference.
-    #[test]
-    fn formation_bands_cover_the_rounding_of_the_primaries_4592() {
-        use gam_math::jet_tower::RowProgram;
-        let (n, p) = (64, 8);
-        let kernel = SyntheticKernel::new(n, p, 0x4592);
-        let rows = RowSet::All;
-        let cache = build_row_kernel_cache(&kernel, &rows).expect("row-kernel cache");
-        let mut reference = vec![0.0_f64; p];
-        for row in 0..n {
-            let primaries = kernel.primaries(row).expect("primaries");
-            for (j, total) in reference.iter_mut().enumerate() {
-                for (a, design) in kernel.designs.iter().enumerate() {
-                    for (b, primary) in primaries.iter().enumerate() {
-                        let moved = cache.hessians[row][a][b] * primary * 0.5 * f64::EPSILON;
-                        *total += (design[[row, j]] * moved).abs();
-                    }
-                }
-            }
-        }
-        let bands = RowKernelHessianWorkspace::new(kernel)
-            .expect("workspace")
-            .joint_gradient_formation_bands()
-            .expect("the row-kernel workspace measures its primaries")
-            .expect("the row-kernel workspace publishes formation bands");
-        assert_eq!(bands.len(), p);
-        for (j, &expected) in reference.iter().enumerate() {
-            assert!(expected > 0.0, "coordinate {j} has no curvature to inherit from");
-            let gap = (bands[j] - expected).abs();
-            assert!(
-                gap <= 2.0 * gam_linalg::roundoff::accumulation_band(16 * n + 4, expected),
-                "coordinate {j}: band {} against the serial reference {expected} (gap {gap:.3e})",
-                bands[j]
-            );
-        }
     }
 
     #[test]
