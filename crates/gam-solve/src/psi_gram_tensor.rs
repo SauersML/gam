@@ -1543,6 +1543,7 @@ impl PsiGramTensor {
             xtwx_orig: self.gram_at(psi),
             xtwy_orig: self.rhs_at(psi),
             centered_weighted_y_sq: self.zt_w_z,
+            reference: None,
             row_prediction_is_stale: true,
             xtwx_sparse_orig: None,
             // #1868: the caller (`install_psi_gram_statistics`) attaches the
