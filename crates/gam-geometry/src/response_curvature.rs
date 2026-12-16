@@ -390,7 +390,7 @@ impl Cloud {
     }
 
     /// The minimum of `W` next to `flat`, by Newton steps that stay between a curvature where `W`
-    /// falls and one where it rises.
+    /// falls and one where it rises; or a point without `least_room`, if `W` still falls there.
     fn minimum(&self, flat: &Point, least_room: f64) -> Result<Point, String> {
         let mut bracket = Bracket::new();
         let mut at = flat.clone();
@@ -401,11 +401,7 @@ impl Cloud {
                 bracket.high = at.kappa;
             }
             if bracket.low == f64::NEG_INFINITY && at.room < least_room {
-                return Err(
-                    "these responses do not determine a curvature: the more negative it is, the \
-                     better it fits them. There may be too few of them"
-                        .to_string(),
-                );
+                break;
             }
             // Where `V` bends down this is on the wrong side of `at`, outside the bracket.
             let mut newton = at.kappa - at.slope / at.bend;
@@ -477,8 +473,9 @@ pub fn estimate_curvature(
     let best = cloud.minimum(&flat, least_room)?;
     if best.room < least_room {
         return Err(format!(
-            "these responses reach the end of hyperbolic space of curvature {:.4}, as far as the \
-             place of their center is known, and their curvature cannot be estimated",
+            "these responses do not determine a curvature: at {:.4} they reach so near the end of \
+             hyperbolic space that the place of their center is not known well enough. There may \
+             be too few of them",
             best.kappa
         ));
     }
@@ -773,7 +770,7 @@ mod tests {
         };
         let plain = estimate_curvature(values.view(), None, 0.95).expect("an estimate").curvature;
         assert!((fit(&values, Array1::from_elem(120, 7.0)) - plain).abs() < 1.0e-6);
-        let uneven = Array1::from_shape_fn(120, |row| 0.5 + (row % 4) as f64);
+        let uneven = Array1::from_shape_fn(120, |row| 1.0 + 0.25 * (row % 4) as f64);
         assert!((fit(&values, uneven) - plain).abs() > 1.0e-3);
         let more = concatenate![Axis(0), values, array![[5.0, -3.0]]];
         let with_a_zero = Array1::from_shape_fn(121, |row| f64::from(row < 120));

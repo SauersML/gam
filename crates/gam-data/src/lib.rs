@@ -3534,7 +3534,7 @@ mod tests {
         match &error {
             DataError::ColumnNotFound { name, available, .. } => {
                 assert_eq!(name, "absent");
-                assert_eq!(available, &["x".to_string(), "y".to_string()]);
+                assert_eq!(available, &headers);
             }
             other => panic!("expected ColumnNotFound, got {other:?}"),
         }

@@ -103,7 +103,9 @@ __all__ = [
 
 __version__: str
 
-class GamfitError(Exception): ...
+class GamfitError(Exception):
+    category: str | None
+    variant: str | None
 
 class ConvergenceError(GamfitError, RuntimeError): ...
 
