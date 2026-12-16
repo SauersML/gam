@@ -198,7 +198,6 @@ pub use psi_calculus::*;
 pub use psi_hyper::*;
 pub use rho_domain::*;
 pub use warm_start::*;
-pub(crate) use whitened_spectrum::*;
 
 #[cfg(test)]
 mod jeffreys_arming_979_tests;

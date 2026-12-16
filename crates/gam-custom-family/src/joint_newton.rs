@@ -874,6 +874,7 @@ pub(crate) fn load_joint_gradient_evaluation<F: CustomFamily + Clone + Send + Sy
 #[cfg(test)]
 mod penalized_hessian_rank_tests {
     use super::*;
+    use crate::whitened_spectrum::WhitenedHessianSpectrum;
 
     /// gam#979: a small positive penalty mode is identified coefficient
     /// curvature, not a gauge. At the survival marginal-slope width (`p=26`),
