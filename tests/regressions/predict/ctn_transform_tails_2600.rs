@@ -155,7 +155,7 @@ fn the_scores_do_not_depend_on_the_unit_of_the_response() {
     for unit in [1.0e-9, 1.0e9] {
         let gap = (&scores(unit) - &reference).iter().fold(0.0_f64, |m, d| m.max(d.abs()));
         eprintln!("#2600 unit {unit:e}: largest difference of a score {gap:.3e}");
-        assert!(gap < 1.0e-4, "in units of {unit:e} a score moves by {gap:e}");
+        assert!(gap < 1.0e-10, "in units of {unit:e} a score moves by {gap:e}");
     }
 }
 
