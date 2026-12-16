@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Sparse autoencoders and the torch bridge moved to
+  [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
+  `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
+  are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
+  of gam-sae holds the code as it left.
+
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
   searched gradient-only and reached the terminal certificate with no curvature to price the

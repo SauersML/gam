@@ -169,8 +169,7 @@ fn is_test_only_source_file(path: &Path) -> bool {
     }
     // Split-out unit-test submodules follow the repo's `tests_<topic>.rs` naming
     // convention and are always declared `#[cfg(test)] mod tests_<topic>;` in
-    // their parent (e.g. crates/gam-sae/src/manifold/tests_row_jet_and_outer_objective_780.rs,
-    // crates/gam-solve/src/estimate/tests_diagnostics.rs). They live alongside the
+    // their parent (e.g. crates/gam-solve/src/estimate/tests_diagnostics.rs). They live alongside the
     // production source under `src/` rather than under a `tests/` directory, so the
     // path-component check below never sees them. Recognize the `tests_` prefix the
     // same way the `tests.rs` exact name and the `_tests.rs` suffix already are —
@@ -607,15 +606,6 @@ fn production_code() {
 
 #[test]
 fn sanctioned_fd_allowlist_membership_is_correct() {
-    // #1440: the SAE #1273 outer-ρ files carry NO finite difference (the fallback
-    // was removed; the descent direction is the plain analytic gradient), so they
-    // are NOT allowlisted.
-    assert!(!fd_ok_markers_allowed(Path::new(
-        "/Users/anyone/gam/crates/gam-sae/src/manifold/outer_objective.rs"
-    )));
-    assert!(!fd_ok_markers_allowed(Path::new(
-        "crates/gam-sae/src/manifold/construction.rs"
-    )));
     // The outer-gradient FD audit is gone (#2901). `run_plan.rs` ran its Ridders
     // probe at an armed seed and `outer_eval_capture.rs` held its record; the
     // runner now lends an armed test an analytic seed probe, and the test forms
@@ -641,12 +631,6 @@ fn sanctioned_fd_allowlist_membership_is_correct() {
     // path is not allowlisted.
     assert!(!fd_ok_markers_allowed(Path::new(
         "crates/gam-solve/src/pirls/reweight.rs"
-    )));
-    // The sphere-boost GN chart Jacobian is analytic in production; its
-    // finite-difference oracle is test-only, so the production file is not
-    // allowlisted.
-    assert!(!fd_ok_markers_allowed(Path::new(
-        "crates/gam-sae/src/chart_canonicalization.rs"
     )));
     // (#1440) The survival pilot W-metric chain is now the closed-form
     // `c_derivatives` chain, so `row_math.rs` carries no FD and is NOT allowlisted.
@@ -806,9 +790,8 @@ fn fd_identifier_token_accepts_real_finite_difference_names() {
 
 #[test]
 fn fd_identifier_token_rejects_fdr_statistics_hex_seeds_and_file_descriptors() {
-    // The measured false positives on main: FDR (false discovery rate) names in
-    // `crates/gam-sae/src/sparse_dict/*` and a hex seed constant in
-    // `crates/gam-sae/src/manifold/support_seed.rs`. Plus a bare file-descriptor
+    // Names measured as false positives: FDR (false discovery rate) names and a
+    // hex seed constant. Plus a bare file-descriptor
     // binding, which has no adjacent `_`/`-` and so was never matched even by
     // the old markers.
     for rejected in [

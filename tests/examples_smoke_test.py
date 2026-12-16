@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
@@ -12,10 +11,6 @@ import pytest
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-# An example that imports torch belongs to the torch population: it runs in
-# tests/torch/test_torch_examples_run.py, which is collected where torch is
-# installed, instead of failing here on every worker without torch.
-IMPORTS_TORCH = re.compile(r"^\s*(?:import|from)\s+torch\b", re.MULTILINE)
 # An example whose measured cost is legitimate but too large for the default job is
 # marked slow, beside its measurement, and runs where slow tests are scheduled.
 SLOW_EXAMPLES = {
@@ -32,7 +27,6 @@ EXAMPLES = tuple(
         marks=(pytest.mark.slow,) if path.name in SLOW_EXAMPLES else (),
     )
     for path in sorted((REPOSITORY_ROOT / "examples").glob("*.py"))
-    if not IMPORTS_TORCH.search(path.read_text(encoding="utf-8"))
 )
 
 
