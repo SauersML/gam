@@ -4265,7 +4265,7 @@ fn survival_flex_fifth_contraction_matches_differenced_fourth_2893() {
     for row in [0usize, 7, 19] {
         let w = family
             .row_composition(&states)
-            .and_then(|composition| Ok(composition.row(row, 1)?.primary_direction(&direction)))
+            .and_then(|composition| Ok(composition.row(row, 1)?.primary_jacobian().dot(&direction)))
             .expect("primary image of the direction");
         let base = family
             .build_row_flex_fifth_base_with_states(row, &states, &primary)
@@ -4310,7 +4310,7 @@ fn survival_flex_fourth_contraction_matches_differenced_third_along_q_axes_932()
     for row in [0usize, 7, 19] {
         let image = family
             .row_composition(&states)
-            .and_then(|composition| Ok(composition.row(row, 1)?.primary_direction(&direction)))
+            .and_then(|composition| Ok(composition.row(row, 1)?.primary_jacobian().dot(&direction)))
             .expect("primary image of the direction");
         let q_mass = image[primary.q0].abs() + image[primary.q1].abs() + image[primary.qd1].abs();
         assert!(
@@ -6560,13 +6560,6 @@ fn timewiggle_scalars(
 /// equal central differences of the family's own forward `q` at the same
 /// nonzero β, in both the time and marginal directions and on all three
 /// channels (`q0`, `q1`, `qd1`).
-///
-/// It lives in-crate because the derivation does. The two integration gates in
-/// `tests/basis_smooth/optimization/effective_jacobian_at_timewiggle.rs`
-/// construct the callbacks without a family at all, so the only
-/// `timewiggle_primary_rows` reachable from outside this crate are ones the
-/// test derives itself — and checking those against the test's own `q` says
-/// nothing about the derivation production runs.
 #[test]
 fn timewiggle_primary_rows_match_finite_differences_of_q_2473() {
     let n = 4usize;
@@ -6686,7 +6679,7 @@ fn timewiggle_primary_rows_match_finite_differences_of_q_2473() {
     }
 }
 
-/// gam#2473, the `K > 1` arm the two integration gates cannot reach.
+/// gam#2473, the `K > 1` arm.
 ///
 /// At `K = 1` the pre-`981c3174d` `c_i = sqrt(1 + (s·g)²)` and the current
 /// `c_i = sqrt(1 + s²·gᵀΣg)` coincide for `Σ = [1]`, so a `P_G = 1` gate stays

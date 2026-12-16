@@ -444,12 +444,6 @@ impl ZetaRow<'_> {
         }
     }
 
-    /// The motion of the row's primaries along a coefficient direction.
-    pub(crate) fn primary_direction(&self, direction: &Array1<f64>) -> Array1<f64> {
-        self.layout
-            .primary_image(&self.jq, &zeta_image_of(&self.images, direction, self.layout.width))
-    }
-
     /// The derivative of every primary in every coefficient.
     pub(crate) fn primary_jacobian(&self) -> Array2<f64> {
         let layout = self.layout;

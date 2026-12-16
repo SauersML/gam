@@ -77,8 +77,8 @@ fn timewiggle_time_jacobian_nonzero_at_zero_beta_linearization() {
             knots: knots.clone(),
             degree,
             entry: offset_entry.clone(),
-            exit: offset_exit,
-            exit_rate: array![1.0, 1.0, 1.0],
+            exit: offset_exit.clone(),
+            exit_rate: array![1.0, 0.5, 2.0],
         }),
     );
     let empty: Vec<f64> = Vec::new();
@@ -92,21 +92,38 @@ fn timewiggle_time_jacobian_nonzero_at_zero_beta_linearization() {
         .expect("timewiggle time jacobian at beta=0");
     assert_eq!(jac.dim(), (3 * n, p_tw));
 
-    // q0 rows (0..n) must equal the wiggle basis at the entry pilot
-    // coordinate (c_i = 1 at β_g = 0), not the broken all-zero placeholder.
-    let basis_entry =
-        monotone_wiggle_basis_with_derivative_order(offset_entry.view(), &knots, degree, 0)
-            .expect("entry basis");
+    // The q0 and q1 rows are the wiggle basis at the pilot coordinates and the
+    // rate rows its derivative times the coordinate's rate (c_i = 1 at β_g = 0),
+    // not the broken all-zero placeholder.
+    let basis = |at: &Array1<f64>, order: usize| {
+        monotone_wiggle_basis_with_derivative_order(at.view(), &knots, degree, order)
+            .expect("wiggle basis")
+    };
+    let entry = basis(&offset_entry, 0);
+    let exit = basis(&offset_exit, 0);
+    let slope = basis(&offset_exit, 1);
     for i in 0..n {
         for j in 0..p_tw {
-            assert_close(
-                jac[[i, j]],
-                basis_entry[[i, j]],
-                1e-12,
-                &format!("q0 wiggle col ({i},{j})"),
-            );
+            for (channel, expected) in
+                [entry[[i, j]], exit[[i, j]], slope[[i, j]] * [1.0, 0.5, 2.0][i]].into_iter().enumerate()
+            {
+                assert_close(
+                    jac[[channel * n + i, j]],
+                    expected,
+                    1e-12,
+                    &format!("channel {channel} wiggle col ({i},{j})"),
+                );
+            }
         }
     }
+    // Away from β = 0 the rows belong to the family's composition; the block
+    // does not guess them from its own coefficients.
+    let moved = vec![0.1; p_tw];
+    let state = crate::custom_family::FamilyLinearizationState { beta: &moved, ..state };
+    assert!(
+        crate::custom_family::BlockEffectiveJacobian::effective_jacobian_at(&jac_cb, &state).is_err(),
+        "a moved wiggle needs the family's own rows"
+    );
     // The time block must carry a positive structural eigenspace: its Gram
     // Jᵀ J is not the zero matrix.
     let gram = jac.t().dot(&jac);

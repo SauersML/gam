@@ -99,7 +99,7 @@ pub(crate) use gam_problem::{InverseLink, StandardLink};
 
 pub(crate) use crate::fnv1a::Fnv1a;
 
-pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, Axis, s};
+pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
 pub(crate) use rayon::prelude::*;
 
@@ -156,7 +156,7 @@ mod timewiggle_geometry;
 
 pub use alo_replay::*;
 pub(crate) use anchor::*;
-pub use block_jacobians::*;
+pub(crate) use block_jacobians::*;
 pub(crate) use block_layout::*;
 pub use error::*;
 pub(crate) use family::*;
