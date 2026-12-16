@@ -3569,21 +3569,6 @@ pub(crate) fn clamped_knot_vector_from_internal_positions(
     Ok(Array::from_vec(knots))
 }
 
-/// Place `num_centers` Duchon centers on 1-D data via the equal-mass strategy.
-///
-/// Thin public wrapper around `select_equal_mass_centers` specialised to a
-/// single covariate dimension. The returned vector is sorted.
-pub fn auto_centers_1d_equal_mass(
-    data: ArrayView1<'_, f64>,
-    num_centers: usize,
-) -> Result<Array1<f64>, BasisError> {
-    let column = data.to_owned().insert_axis(Axis(1));
-    let centers = select_equal_mass_centers(column.view(), num_centers)?;
-    let mut flat: Vec<f64> = centers.column(0).iter().copied().collect();
-    flat.sort_by(f64::total_cmp);
-    Ok(Array1::from_vec(flat))
-}
-
 #[cfg(test)]
 mod knot_selection_tie_break_cost_tests {
     use super::{select_thin_plate_knot_rows, select_thin_plate_knots};

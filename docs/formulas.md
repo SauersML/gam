@@ -412,8 +412,7 @@ is needed.
 The basis dimension is `k = internal_knots + degree + 1`. Setting `k=` or
 `knots=` fixes the size: an explicit `k` is honoured exactly, down to
 `k = degree + 1` (zero interior knots), and never grows. Passing both `k`
-and `knots` is an error. A declared `domain=` also fixes the size, and a
-Python smooth override (`smooths=`) keeps its size. The cyclic default
+and `knots` is an error. A declared `domain=` also fixes the size. The cyclic default
 (`b` functions become `2b` on the same period), the factor-smooth marginal
 (`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, each
 knot interval split once, unless a `domain=` or `knot_placement=` is given)

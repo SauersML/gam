@@ -22,11 +22,10 @@ Everything else lives in a public submodule, imported on first access
 | `gamfit.errors` | exception hierarchy rooted at `GamfitError`, plus `GamInferenceWarning` |
 | `gamfit.results` | prediction, summary, diagnostics, and posterior-sample result types |
 | `gamfit.plot` | matplotlib plotting (optional `gamfit[plot]` extra) |
-| `gamfit.smooth` | formula term specifications (`BSpline`, `Duchon`, `LatentCoord`, ...) |
-| `gamfit.basis` | raw basis / penalty matrix builders and compositional `Smooth` |
+| `gamfit.smooth` | smooth terms and their bases (`BSpline`, `Duchon`, ...), and `LatentCoord` |
 | `gamfit.penalties` | analytic latent-coordinate penalties |
 | `gamfit.reml` | array-level Gaussian / GLM REML and ridge primitives |
-| `gamfit.topology` | latent topologies and topology selection |
+| `gamfit.topology` | topology selection and stacking |
 | `gamfit.manifolds`, `gamfit.geometry` | manifold descriptors |
 | `gamfit.inference` | conformal, Bartlett, and shared-precision inference helpers |
 | `gamfit.response_geometry` | compositional / spherical response transforms |
@@ -216,42 +215,7 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-## Basis and ridge primitives
-
-::: gamfit.basis.bspline_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.bspline_basis_derivative
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.matern_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.periodic_spline_curve_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.sphere_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.sphere_basis_jet
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.smoothness_penalty
-    options:
-      show_root_heading: true
-      heading_level: 3
+## Ridge primitives
 
 ::: gamfit.reml.gaussian_weighted_ridge
     options:
@@ -312,11 +276,6 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.smooth.PeriodicSplineCurve
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.smooth.Duchon
     options:
       show_root_heading: true
@@ -347,44 +306,7 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.smooth.Categorical
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.smooth.ShapeConstraintLiteral
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.results.TermBlock
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Topology and smooth descriptors
-
-::: gamfit.topology.Circle
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.Cylinder
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.Torus
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.Sphere
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.EuclideanPatch
     options:
       show_root_heading: true
       heading_level: 3
@@ -711,13 +633,6 @@ the extra when matplotlib is missing.
 ## Staged coordinates
 
 ::: gamfit.CtnStage1
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Smooth specs
-
-::: gamfit.smooth.Smooth
     options:
       show_root_heading: true
       heading_level: 3

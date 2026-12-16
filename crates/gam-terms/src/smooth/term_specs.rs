@@ -127,16 +127,7 @@ pub enum ShapeConstraint {
     Concave,
 }
 
-/// Parse a shape-constraint string into a [`ShapeConstraint`].
-///
-/// This is the single source of truth shared by the formula DSL
-/// (`s(x, shape=...)`) and the `smooths={...}` override path
-/// (`Smooth.shape_constraint`). The accepted spellings cover the canonical
-/// Python `ShapeConstraintLiteral` strings exactly
-/// (`"none"` / `"monotone_increasing"` / `"monotone_decreasing"` /
-/// `"convex"` / `"concave"`) plus a few common aliases. Hyphens and case are
-/// normalized, so `"Monotone-Increasing"` and `"mono_inc"` both resolve to
-/// [`ShapeConstraint::MonotoneIncreasing`].
+/// Read the `shape=` option of a smooth. Hyphens and case do not matter.
 pub fn parse_shape_constraint(raw: &str) -> Result<ShapeConstraint, String> {
     let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {

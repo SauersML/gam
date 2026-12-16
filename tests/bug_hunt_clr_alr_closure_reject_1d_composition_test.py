@@ -19,7 +19,7 @@ is required.
 
 The mathematics of clr/alr/closure is defined on a single composition, and the
 rest of the NumPy-facing surface accepts a 1-D vector of points
-(``gamfit.basis.bspline_basis``, ``gamfit.basis.sphere_basis``, ...). The natural,
+(``gamfit.smooth.BSpline.evaluate``, ...). The natural,
 useful behaviour is to accept a 1-D composition and return its 1-D coordinates,
 consistent with the 2-D batch row.
 
