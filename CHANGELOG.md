@@ -21,6 +21,10 @@
   now come from the same evaluator. **Refit any such model saved by an earlier version**: its
   coefficients are stored in the rotated order, and nothing in the saved file says so. Models whose
   cyclic design was built in memory are not affected.
+- **`mjs(x, multiscale=true)` contains the straight lines, as `mjs(x)` does.** Its basis only
+  approached them, so outside the data the curve went back towards the mean. Its second penalty,
+  which should shrink the straight part alone, also shrank curves when the model had a linear `x`
+  beside it. Fits with this option change.
 - **The second penalty of a thin-plate smooth reports its strength in the right units.** Its
   scale left out the factor it had been divided by before the smooth was centered. A single fit
   does not change; a strength shared by several fits does.

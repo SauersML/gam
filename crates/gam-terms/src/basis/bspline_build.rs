@@ -2184,10 +2184,10 @@ pub(crate) fn rebuild_metric_consistent_ridge(
 ///
 /// A restriction `Zᵀ R Z` of the ridge is not the ridge of the restricted smooth: the chart `Z`
 /// drops directions and does not preserve norms, so it would also charge directions that the
-/// curvature charges (#1266, #1476). The curvature is the sum over the smooth's `Primary`
-/// penalties in their own units: `bs="sz"` has one for every level. A smooth without any, such as
-/// a Wahba sphere on two centers, is null everywhere, and its ridge is right as it stands. Where
-/// the curvature leaves nothing free the ridge becomes zero, which
+/// curvature charges (#1266, #1476). The curvature is the sum in their own units of all penalties
+/// for which [`PenaltySource::is_curvature`] holds: `bs="sz"` has one for every level. A smooth
+/// without any, such as a Wahba sphere on two centers, is null everywhere, and its ridge is right
+/// as it stands. Where the curvature leaves nothing free the ridge becomes zero, which
 /// [`filter_penalty_candidates`] drops.
 pub(crate) fn rebuild_null_ridges(candidates: &mut [PenaltyCandidate]) -> Result<(), BasisError> {
     let is_ridge = |candidate: &PenaltyCandidate| {
@@ -2201,7 +2201,7 @@ pub(crate) fn rebuild_null_ridges(candidates: &mut [PenaltyCandidate]) -> Result
     };
     let curvature = candidates
         .iter()
-        .filter(|candidate| matches!(candidate.source, PenaltySource::Primary))
+        .filter(|candidate| candidate.source.is_curvature())
         .map(physical)
         .collect::<Result<Vec<_>, _>>()?;
     if curvature.is_empty() {
