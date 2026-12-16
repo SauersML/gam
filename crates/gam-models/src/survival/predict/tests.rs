@@ -2064,8 +2064,16 @@ fn royston_parmar_model(
     data: &gam_data::EncodedDataset,
     config: &crate::fit_orchestration::FitConfig,
 ) -> SavedModel {
+    survival_model(data, config, "Surv(entry, time, event) ~ x")
+}
+
+fn survival_model(
+    data: &gam_data::EncodedDataset,
+    config: &crate::fit_orchestration::FitConfig,
+    formula: &str,
+) -> SavedModel {
     let payload = crate::inference::model_payload_builders::fit_formula_to_payload(
-        "Surv(entry, time, event) ~ x".to_string(),
+        formula.to_string(),
         data,
         config,
     )
@@ -2193,7 +2201,7 @@ fn royston_parmar_cells_match_their_own_one_row_basis() {
 }
 
 /// A single-hazard fit reports the criterion its smoothing selection minimizes. The parametric
-/// Weibull fit of `~ x` has no penalty and its shape is far from the bound, so there the criterion
+/// Weibull fit of `~ 1` has no penalty and its shape is far from the bound, so there the criterion
 /// is the negative log-likelihood plus half the log-determinant of the Hessian.
 #[test]
 fn a_single_hazard_fit_reports_its_marginal_likelihood() {
@@ -2203,7 +2211,7 @@ fn a_single_hazard_fit_reports_its_marginal_likelihood() {
         survival_likelihood: Some("weibull".to_string()),
         ..crate::fit_orchestration::FitConfig::default()
     };
-    let model = royston_parmar_model(&data, &config);
+    let model = survival_model(&data, &config, "Surv(entry, time, event) ~ 1");
     let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
     assert!(fit.lambdas.is_empty(), "the parametric fit selects no smoothing");
     let hessian = fit.geometry.as_ref().expect("geometry").penalized_hessian.as_array();
