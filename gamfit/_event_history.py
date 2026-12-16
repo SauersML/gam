@@ -92,15 +92,10 @@ class EventHistoryPredictor:
     def __init__(self, native: _rust._EventHistoryPredictor) -> None:
         self._predictor = native
 
-    @staticmethod
-    def load(path: str | os.PathLike[str]) -> EventHistoryPredictor:
-        """Load what :meth:`save` wrote. Another kind of model, or a file of
-        another version, is refused."""
-        return EventHistoryPredictor(rust_module()._EventHistoryPredictor.load(os.fspath(path)))
-
     def save(self, path: str | os.PathLike[str]) -> None:
-        """Write the predictor to ``path``. Reloaded, it forecasts what it
-        forecasts here. No training subject's records are in the file."""
+        """Write the predictor to ``path`` for :func:`gamfit.load`. Reloaded, it
+        forecasts what it forecasts here. No training subject's records are in
+        the file."""
         self._predictor.save(os.fspath(path))
 
     @property

@@ -29,7 +29,7 @@ use super::family::{
 };
 use super::posterior::{CoefficientPosterior, PosteriorStates};
 use gam_problem::saved_model::{
-    SavedModelError, read_saved_model_file, read_saved_model_text, saved_model_text,
+    SavedModelError, read_saved_model_bytes, read_saved_model_file, saved_model_text,
     write_saved_model,
 };
 use gam_terms::smooth::TermCollectionSpec;
@@ -331,7 +331,7 @@ impl EventHistoryPredictor {
     /// Load a saved model, refusing another kind or version, or a document
     /// that does not hold a model.
     pub fn load(path: &Path) -> Result<Self, SavedModelError> {
-        Self::from_saved_text(&read_saved_model_file(path)?)
+        Self::from_saved_bytes(read_saved_model_file(path)?.as_bytes())
     }
 
     /// The saved document's text.
@@ -343,11 +343,11 @@ impl EventHistoryPredictor {
         )
     }
 
-    /// The model in a saved document's text, refusing another kind or
+    /// The model in a saved document's bytes, refusing another kind or
     /// version, or a document that does not hold a model.
-    pub fn from_saved_text(text: &str) -> Result<Self, SavedModelError> {
-        Self::derive(read_saved_model_text(
-            text,
+    pub fn from_saved_bytes(bytes: &[u8]) -> Result<Self, SavedModelError> {
+        Self::derive(read_saved_model_bytes(
+            bytes,
             EVENT_HISTORY_MODEL_KIND,
             EVENT_HISTORY_MODEL_VERSION,
         )?)

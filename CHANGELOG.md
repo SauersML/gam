@@ -24,7 +24,7 @@
   of the log-rates, whose mean rate is a factor `exp(1/(2y))` too high after `y` events. The draws
   now follow the posterior's skewness: at five events the excess falls from a tenth to a hundredth.
 - **A saved event-history predictor can be loaded from Python** (gam#2966):
-  `gamfit.EventHistoryPredictor.load(path)` reads what `model.save(path)` wrote. In Rust the
+  `gamfit.load(path)` reads what `model.save(path)` wrote. In Rust the
   forecast functions are methods of `EventHistoryPredictor`. Files saved by earlier versions are
   refused.
 - **An event-history rank step reads the finer order once.** Whether to add a latent factor used to

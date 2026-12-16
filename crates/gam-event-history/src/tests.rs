@@ -3576,7 +3576,7 @@ fn a_saved_predictor_forecasts_what_its_fit_forecasts_2966() {
             "the saved document names the training subject {:?}",
             censored.id
         );
-        let reloaded = EventHistoryPredictor::from_saved_text(&text).expect("a reloaded predictor");
+        let reloaded = EventHistoryPredictor::from_saved_bytes(text.as_bytes()).expect("a reloaded predictor");
         // The population tier too, which opens at the reference law rather
         // than at a history.
         let population = PopulationForecastRequest {
@@ -3620,7 +3620,7 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
         .saved_text()
         .expect("a saved document");
     assert!(
-        EventHistoryPredictor::from_saved_text(&text).is_ok(),
+        EventHistoryPredictor::from_saved_bytes(text.as_bytes()).is_ok(),
         "the document this fit wrote must load"
     );
     // The envelope names the kind and the version first, so both are one
@@ -3630,7 +3630,7 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
         ("another kind", text.replace("\"kind\":\"event-history\"", "\"kind\":\"joint\"")),
     ] {
         assert_ne!(damaged, text, "the fixture must actually rewrite {what}");
-        let refusal = EventHistoryPredictor::from_saved_text(&damaged)
+        let refusal = EventHistoryPredictor::from_saved_bytes(damaged.as_bytes())
             .err()
             .unwrap_or_else(|| panic!("a document of {what} must be refused"));
         emit(&format!("[2966 refusal] {what}: {refusal}"));
@@ -3640,7 +3640,7 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
     // centred model and the block arithmetic catches on any.
     let widened = text.replace("\"block_widths\":[1,1,1]", "\"block_widths\":[2,1,1]");
     assert_ne!(widened, text, "the fixture must actually widen a block");
-    let refusal = EventHistoryPredictor::from_saved_text(&widened)
+    let refusal = EventHistoryPredictor::from_saved_bytes(widened.as_bytes())
         .err()
         .expect("a document whose blocks and coefficients disagree must be refused");
     emit(&format!("[2966 refusal] widened block: {refusal}"));
