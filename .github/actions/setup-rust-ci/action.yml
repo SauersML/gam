@@ -27,11 +27,13 @@ runs:
         sudo rm -rf "${AGENT_TOOLSDIRECTORY:-}" || true
         df -h /
 
-    - name: Install Rust 1.93.0
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        toolchain: 1.93.0
-        components: ${{ inputs.components }}
+    - name: Install the toolchain rust-toolchain.toml pins
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        channel=$(sed -nE 's/^channel = "([^"]+)"/\1/p' rust-toolchain.toml)
+        rustup toolchain install "$channel" --profile minimal ${COMPONENTS:+--component "$COMPONENTS"}
 
     # v0.0.10 bundles a current sccache whose GitHub Actions Cache backend
     # speaks the new cache service API. The old @v0.0.6 left sccache unable to
