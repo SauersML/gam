@@ -11,6 +11,10 @@
   the smoothing parameters again from a cold start and found them too coarsely. Each iteration now
   starts from the last one's.
 
+- **`warm_start_from` resumes on a table with zero-weight rows.** The model recorded the rows it was
+  fitted on and the refit compared the whole table with them, so the same data counted as other
+  data and the search ran again.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
