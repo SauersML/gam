@@ -10,7 +10,7 @@
 //! `duchon(pc1..pc16, order=0, power=9, length_scale=1)` that is ~1e-15 of
 //! the true derivative, the analytic outer gradient silently dropped every
 //! κ-dependence that enters through the design, and the κ line search walked
-//! uphill on every trial (the `gam fit --transformation-normal` timeout).
+//! uphill on every trial (the timeout of the transformation-normal fit).
 //!
 //! The gate differences the FORWARD design the basis actually ships, through
 //! its own frozen chart, against the operator's materialized first and second
