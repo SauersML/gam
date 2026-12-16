@@ -633,8 +633,9 @@
   | thirty weak groups of five rows (one level) | 89 % | 95 % |
 
   So for a weak wave in strong noise the 95 % band still covers about 80 %, and gam#4631 stays open.
-  Where there is nothing to find, the band is wider than it need be. Averaged over curves as rough as
-  the average itself expects them, it covers 95 %.
+  Averaged over curves as rough as the average itself expects them, the band covers 95 %; this wave is
+  rare among those, and a better band for it needs another prior. Where there is nothing to find, the
+  band is wider than it need be: with no effect at all it covers about 99 % instead of 96 %.
 
 - **One smoothing-corrected covariance for constrained and free fits, truncated once to the
   constraints** (gam#3229). A constrained fit published the average of its truncated laws at two
