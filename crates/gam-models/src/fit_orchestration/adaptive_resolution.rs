@@ -12,7 +12,7 @@ use gam_terms::smooth::AdaptiveResolution;
 ///
 /// Every open adaptive term proposes a level of its NESTED refinement chain: a
 /// one-dimensional B-spline the size that the working model of the current fit
-/// needs, chosen over every size its data identify ([`needed_resolution`]), and
+/// needs, chosen over every size ([`needed_resolution`]), and
 /// any other basis the next one
 /// ([`gam_terms::smooth::refined_adaptive_resolution`]). There is no
 /// trigger threshold: neither an EDF-saturation margin nor a lack-of-fit
@@ -41,8 +41,10 @@ use gam_terms::smooth::AdaptiveResolution;
 /// terms that fit the residual rank together, then alone in formula order. A
 /// term whose single refinement is not certified better, whose refit did not
 /// converge, or whose realized refinement is not nested, is closed and never
-/// proposed again, so the loop terminates after at most one rejected refit per
-/// term plus one accepted refit per level grown.
+/// proposed again. A number of knots declined that way closes only itself and
+/// what lies above it: the working model may have asked for more than one level,
+/// and the best size below is still open. No size of a term is refitted alone
+/// after it was declined, so the loop terminates.
 ///
 /// The sizes are compared by their Laplace evidence. The model returned is one
 /// complete fit at the size they settle on; where that fit does not converge,
@@ -59,9 +61,10 @@ pub(super) fn fit_at_certified_resolution(
         ..config.clone()
     };
     let mut current = fit_once(formula, data, &config)?;
-    let mut open: Vec<bool> = standard_result(&current).map_or_else(Vec::new, |first| {
+    let mut open: Vec<usize> = standard_result(&current).map_or_else(Vec::new, |first| {
         let can_nest = gam_terms::smooth::adaptive_refinement_can_nest;
-        first.adaptive_bases.iter().map(|basis| basis.as_ref().is_some_and(can_nest)).collect()
+        let nests = first.adaptive_bases.iter().map(|basis| basis.as_ref().is_some_and(can_nest));
+        nests.map(|nests| if nests { usize::MAX } else { 0 }).collect()
     });
     let mut declined: Vec<String> = Vec::new();
     let mut smaller: Vec<(FitConfig, FormulaFitResult)> = Vec::new();
@@ -115,22 +118,19 @@ fn complete_fit(
 }
 
 /// The next size of `current` whose evidence is certified better, with the
-/// configuration that fits it, or `None` where growth ends.
+/// configuration that fits it, or `None` where growth ends. A term is `open` to
+/// numbers of knots below its entry, and closed at zero.
 fn certified_refinement(
     formula: &str,
     data: &Dataset,
     config: &FitConfig,
     current: &FormulaFitResult,
-    open: &mut [bool],
+    open: &mut [usize],
     declined: &mut Vec<String>,
 ) -> Result<Option<(FitConfig, FormulaFitResult)>, WorkflowError> {
     let Some(current_standard) = standard_result(current) else {
         return Ok(None);
     };
-    let refinements = adaptive_refinements(current_standard, data, open)?;
-    if refinements.is_empty() {
-        return Ok(None);
-    }
     // Without a certified error bar on the current criterion there is no
     // honest comparison to make, so the basis stays where it is.
     let Some(current_evidence) = certified_evidence(current_standard)? else {
@@ -151,81 +151,85 @@ fn certified_refinement(
     let term_count = current_standard.adaptive_bases.len();
     let spare_rank = spare_design_rank(current_standard, data);
 
-    let mut attempts: Vec<Vec<&AdaptiveRefinement>> = Vec::new();
-    let joint = joint_refinement_prefix(&refinements, spare_rank);
-    if joint.len() > 1 {
-        attempts.push(joint);
-    }
-    attempts.extend(refinements.iter().map(|refinement| vec![refinement]));
-
-    for attempt in attempts {
-        if attempt
-            .iter()
-            .any(|refinement| !open[refinement.term_index])
-        {
-            continue;
+    let mut refinements = adaptive_refinements(current_standard, data, open)?;
+    while !refinements.is_empty() {
+        let mut attempts: Vec<Vec<&AdaptiveRefinement>> = Vec::new();
+        let joint = joint_refinement_prefix(&refinements, spare_rank);
+        if joint.len() > 1 {
+            attempts.push(joint);
         }
-        let candidate_config = config_with_refinements(&config, term_count, &attempt);
-        // A refit that does not converge certifies nothing, which is the
-        // same state as one that converges and certifies no criterion gain:
-        // the absence of evidence that the larger basis is better. It used
-        // to be the one outcome that discarded the incumbent — a converged,
-        // certified fit was thrown away because a refinement this loop
-        // proposes UNCONDITIONALLY refused, and the refusal reported the
-        // caller's own model as under-resolved although nothing had
-        // measured it so (#4529). It now closes the attempt on the same
-        // rule as a non-improving refit, records why, and leaves the
-        // incumbent standing. Only a refit that breaks the loop's own
-        // invariant — a different estimator representation for the same
-        // formula — is still an error.
-        let candidate = match fit_once(formula, data, &candidate_config) {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                declined.push(refinement_declined_note(&attempt, &error.to_string()));
-                if let [single] = attempt.as_slice() {
-                    open[single.term_index] = false;
+        attempts.extend(refinements.iter().map(|refinement| vec![refinement]));
+
+        for attempt in attempts {
+            if attempt
+                .iter()
+                .any(|refinement| open[refinement.term_index] == 0)
+            {
+                continue;
+            }
+            let candidate_config = config_with_refinements(&config, term_count, &attempt);
+            // A refit that does not converge certifies nothing, which is the
+            // same state as one that converges and certifies no criterion gain:
+            // the absence of evidence that the larger basis is better. It used
+            // to be the one outcome that discarded the incumbent — a converged,
+            // certified fit was thrown away because a refinement this loop
+            // proposes UNCONDITIONALLY refused, and the refusal reported the
+            // caller's own model as under-resolved although nothing had
+            // measured it so (#4529). It now closes the attempt on the same
+            // rule as a non-improving refit, records why, and leaves the
+            // incumbent standing. Only a refit that breaks the loop's own
+            // invariant — a different estimator representation for the same
+            // formula — is still an error.
+            let candidate = match fit_once(formula, data, &candidate_config) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    declined.push(refinement_declined_note(&attempt, &error.to_string()));
+                    if let [single] = attempt.as_slice() {
+                        open[single.term_index] = single.sizes_left();
+                    }
+                    continue;
+                }
+            };
+            let Some(candidate_standard) = standard_result(&candidate) else {
+                return Err(refinement_failure(
+                    &attempt,
+                    "the refinement refit changed estimator representation".to_string(),
+                    None,
+                ));
+            };
+            // Evidence is compared only between truly nested bases. A realized
+            // refinement that is not nested (farthest-point tie orbits capped
+            // differently, a knot that moved) is never compared, and its terms
+            // are closed: there is no valid evidence statement about them.
+            let not_nested =
+                non_nested_refinements(current_standard, candidate_standard, &attempt)?;
+            if !not_nested.is_empty() {
+                for term_index in not_nested {
+                    open[term_index] = 0;
                 }
                 continue;
             }
-        };
-        let Some(candidate_standard) = standard_result(&candidate) else {
-            return Err(refinement_failure(
-                &attempt,
-                "the refinement refit changed estimator representation".to_string(),
-                None,
-            ));
-        };
-        // Evidence is compared only between truly nested bases. A realized
-        // refinement that is not nested (farthest-point tie orbits capped
-        // differently, a knot that moved) is never compared, and its terms
-        // are closed: there is no valid evidence statement about them.
-        let not_nested =
-            non_nested_refinements(current_standard, candidate_standard, &attempt)?;
-        if !not_nested.is_empty() {
-            for term_index in not_nested {
-                open[term_index] = false;
+            let ceiling = criterion_ceiling(candidate_standard)?;
+            let improves =
+                ceiling.is_some_and(|ceiling| certified_evidence_gain(current_evidence, ceiling));
+            for refinement in &attempt {
+                log::debug!(
+                    "[growth] '{}' {} -> {}: {} coefficients in the model, gain {:.6}, certified {improves}",
+                    refinement.term_name,
+                    refinement.current,
+                    refinement.proposed,
+                    candidate_standard.design.design.ncols(),
+                    ceiling.map_or(f64::NAN, |ceiling| current_evidence.score - ceiling),
+                );
             }
-            continue;
+            if improves {
+                return Ok(Some((candidate_config, candidate)));
+            }
+            if let [single] = attempt.as_slice() {
+                open[single.term_index] = single.sizes_left();
+            }
         }
-        let ceiling = criterion_ceiling(candidate_standard)?;
-        let improves =
-            ceiling.is_some_and(|ceiling| certified_evidence_gain(current_evidence, ceiling));
-        for refinement in &attempt {
-            log::debug!(
-                "[growth] '{}' {} -> {}: {} coefficients in the model, gain {:.6}, certified {improves}",
-                refinement.term_name,
-                refinement.current,
-                refinement.proposed,
-                candidate_standard.design.design.ncols(),
-                ceiling.map_or(f64::NAN, |ceiling| current_evidence.score - ceiling),
-            );
-        }
-        if improves {
-            return Ok(Some((candidate_config, candidate)));
-        }
-        if let [single] = attempt.as_slice() {
-            open[single.term_index] = false;
-        }
+        refinements = adaptive_refinements(current_standard, data, open)?;
     }
     Ok(None)
 }
@@ -488,6 +492,16 @@ struct AdaptiveRefinement {
     added_width: usize,
 }
 
+impl AdaptiveRefinement {
+    /// What its term stays open to once a refit declined it alone.
+    fn sizes_left(&self) -> usize {
+        match self.proposed {
+            AdaptiveResolution::InternalKnots(size) => size,
+            _ => 0,
+        }
+    }
+}
+
 /// The furthest point of `current`'s nested refinement chain one proposal
 /// takes, or `None` when even one level is unidentifiable.
 ///
@@ -547,7 +561,7 @@ fn spare_design_rank(result: &StandardFitResult, data: &Dataset) -> usize {
 fn adaptive_refinements(
     result: &StandardFitResult,
     data: &Dataset,
-    open: &mut [bool],
+    open: &mut [usize],
 ) -> Result<Vec<AdaptiveRefinement>, WorkflowError> {
     let term_count = result.resolvedspec.smooth_terms.len();
     if result.adaptive_bases.len() != term_count
@@ -569,7 +583,7 @@ fn adaptive_refinements(
     let spare_rank = spare_design_rank(result, data);
     let mut refinements = Vec::new();
     for (term_index, basis) in result.adaptive_bases.iter().enumerate() {
-        let Some(basis) = basis.as_ref().filter(|_| open[term_index]) else {
+        let Some(basis) = basis.as_ref().filter(|_| open[term_index] > 0) else {
             continue;
         };
         let term_name = &result.resolvedspec.smooth_terms[term_index].name;
@@ -583,6 +597,12 @@ fn adaptive_refinements(
             .ok_or_else(|| invariant("lost its adaptive provenance"))?;
         let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
             .ok_or_else(|| invariant("references covariates the data does not carry"))?;
+        let support = match support {
+            AdaptiveResolution::InternalKnots(most) => {
+                AdaptiveResolution::InternalKnots(most.min(open[term_index] - 1))
+            }
+            other => other,
+        };
         let directions = match current {
             AdaptiveResolution::HarmonicDegree(_) => result
                 .basis_adequacy
@@ -625,7 +645,7 @@ fn adaptive_refinements(
                 proposed,
                 added_width,
             }),
-            None => open[term_index] = false,
+            None => open[term_index] = 0,
         }
     }
     Ok(refinements)
