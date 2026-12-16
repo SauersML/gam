@@ -3735,48 +3735,6 @@ mod spatial_trial_recovery_tests {
     }
 }
 
-/// Surface the two ways the exact spatial-κ route can fail to produce a
-/// candidate at all: it was unavailable, or it errored.
-///
-/// # ⚠ It deliberately does NOT grade the candidate's score (#2748)
-///
-/// It used to. A candidate whose realized score was worse than the incumbent's
-/// by more than `max(1e-6, |score|·1e-8)` was turned into a
-/// `RemlOptimizationFailed` and **killed the whole fit** — measured on
-/// `geo_disease_eas_matern_k6`, where a `1.267594e3 → 1.267595e3` regression
-/// (`8e-7` relative, some eighty times that bar) took down all four of its
-/// non-flexible benchmark lanes, `rust_gam` included.
-///
-/// Two things were wrong with that, and neither is the size of the bar.
-///
-/// 1. **The incumbent exists.** κ optimization is a refinement of a fit that
-///    has already been produced and scored. "The refinement did not improve on
-///    the incumbent" is an argument for shipping the incumbent, not for
-///    destroying it — which is exactly what the sibling
-///    `JointSpatialKappaOutcome::DeclinedKeepIncumbent` arm concluded when the
-///    joint route graded its own candidate one level in. Two graders of the
-///    same comparison reaching opposite responses is the defect, and the
-///    response that keeps a valid fit is the right one.
-/// 2. **A comparison between two measured numbers needs no tolerance.** The
-///    caller now keeps whichever of the incumbent and the candidate has the
-///    smaller score. `argmin` over two values is monotone by construction: it
-///    cannot ship something worse than what it was handed, at any drift, so
-///    there is nothing left for a bar to calibrate.
-fn require_available_spatial_optimization_result<T>(
-    result: Result<Option<T>, EstimationError>,
-) -> Result<T, EstimationError> {
-    match result {
-        Ok(Some(value)) => Ok(value),
-        Ok(None) => Err(EstimationError::RemlOptimizationFailed(
-            "spatial kappa optimization is unavailable for one or more eligible spatial terms"
-                .to_string(),
-        )),
-        Err(err) => Err(EstimationError::RemlOptimizationFailed(format!(
-            "spatial kappa optimization failed: {err}"
-        ))),
-    }
-}
-
 fn external_opts_for_design(
     family: &LikelihoodSpec,
     design: &TermCollectionDesign,
