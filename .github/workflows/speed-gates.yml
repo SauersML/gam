@@ -49,7 +49,6 @@ on:
       - "crates/gam-models/src/multinomial_reml.rs"
       - "crates/gam-models/src/row_math.rs"
       - "crates/gam-models/src/tests.rs"
-      - "crates/gam-sae/src/manifold/**"
       - "scripts/speed_gates.py"
       - ".github/workflows/speed-gates.yml"
       - ".github/actions/setup-rust-ci/**"
