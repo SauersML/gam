@@ -19,7 +19,7 @@ use super::marginal::{
     subject_marginal,
 };
 use super::preserve::{ReferenceGrid, ReferenceStrata, stratum_normalisers};
-use super::scalar::{Tangent, add_real, recip};
+use super::scalar::{Jet, Tangent, add_real, recip};
 use gam_custom_family::fit_custom_family;
 use gam_problem::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 mod objective;
 
 /// A scalar that can be seeded with up to two directions and read back.
-pub(crate) trait Directional: JetField + Send + Sync {
+pub(crate) trait Directional: Jet + Send + Sync {
     fn seeded(value: f64, u: f64, v: f64) -> Self;
     fn eps(&self) -> f64;
     fn eps_del(&self) -> f64;
@@ -1173,7 +1173,7 @@ pub(crate) struct ReferenceLawShape<'a> {
 /// which is what lets a saved predictor evaluate the same law the fit
 /// evaluated: [`EventHistoryFamily::reference_values`] is this function plus
 /// the family's typed-refusal relay (gam#2966).
-pub(crate) fn reference_normalisers<S: JetField>(
+pub(crate) fn reference_normalisers<S: Jet>(
     tables: &ReferenceTables,
     shape: &ReferenceLawShape<'_>,
     beta: &[S],
@@ -1959,44 +1959,36 @@ impl Built {
 /// Bytes the family's evaluation may hold at once: the streamed backward
 /// kernel row for one gap, the carried `P × S` conditional expectations,
 /// the per-node densities of every node and the one forward kernel built at
-/// a time (`G³` Lagrange bases and `2G²` inner coordinates per axis, and the
-/// log ratio and inner weights over the grid), per parallel subject, in the widest scalar the outer solve uses (sixteen channels
-/// for mixed reference sensitivities nested over two outer directions).
-fn transient_footprint_bytes(
-    order: usize,
-    atoms: usize,
-    max_nodes: usize,
-    marks: usize,
-    total_width: usize,
-) -> Result<f64, EventHistoryError> {
-    let s = product_grid_size(order, atoms)? as f64;
+/// a time (the bases at one row's inner points, `3K + 1` numbers per target
+/// point, and the log ratio and inner weights over the grid), per parallel
+/// subject, in the widest scalar the outer solve uses (sixteen channels for mixed
+/// reference sensitivities nested over two outer directions).
+fn transient_footprint_bytes(order: usize, size: EvaluationSize) -> Result<f64, EventHistoryError> {
+    let s = product_grid_size(order, size.axes)? as f64;
     let g = order as f64;
-    let n = max_nodes as f64;
+    let n = size.nodes as f64;
     let per_subject = 4.0 * s
-        + total_width as f64 * s
-        + n * s * (4.0 + marks as f64)
-        + atoms as f64 * (g * g * g + 2.0 * g * g)
+        + size.width as f64 * s
+        + n * s * (4.0 + size.marks as f64)
+        + 2.0 * (g + 1.0) * s
+        + (3.0 * size.axes as f64 + 1.0) * s
         + 2.0 * s;
     let channels = 16.0;
     let bytes = 8.0 * channels * per_subject * rayon::current_num_threads() as f64;
     Ok(bytes)
 }
 
-fn preflight(
-    order: usize,
-    atoms: usize,
-    max_nodes: usize,
-    marks: usize,
-    total_width: usize,
-) -> Result<(), EventHistoryError> {
-    let bytes = transient_footprint_bytes(order, atoms, max_nodes, marks, total_width)?;
+fn preflight(order: usize, size: EvaluationSize) -> Result<(), EventHistoryError> {
+    let bytes = transient_footprint_bytes(order, size)?;
     let budget = gam_runtime::resource::ResourcePolicy::default_library()
         .max_single_materialization_bytes as f64;
     if bytes > budget {
         return Err(EventHistoryError::InvalidInput {
             reason: format!(
-                "an event-history evaluation at Gauss-Hermite order {order} over {atoms} atoms ({} grid points) with {max_nodes} nodes per subject needs about {:.1} GiB across {} threads, above this machine's {:.1} GiB materialisation budget; offer fewer atoms or a shorter follow-up per subject",
-                product_grid_size(order, atoms)?,
+                "an event-history evaluation at Gauss-Hermite order {order} over {} atoms ({} grid points) with {} nodes per subject needs about {:.1} GiB across {} threads, above this machine's {:.1} GiB materialisation budget; offer fewer atoms or a shorter follow-up per subject",
+                size.axes,
+                product_grid_size(order, size.axes)?,
+                size.nodes,
                 bytes / f64::from(1u32 << 30),
                 rayon::current_num_threads(),
                 budget / f64::from(1u32 << 30)
@@ -2512,30 +2504,50 @@ fn reference_tables(
     })
 }
 
-/// Whether a fit at Gauss-Hermite `order` over `axes` interpolated latent axes
-/// can be certified: its certificate reads the next rung, `2·order − 1`, and
-/// that rule's tensor-product Lagrange interpolant, whose Lebesgue constant is
-/// the per-axis one to the power `axes`
-/// ([`GaussHermite::tensor_lebesgue_constant`], gam#4585), must amplify
-/// roundoff over the longest subject by no more than the certificate's
-/// tolerance.
-pub(crate) fn certifiable(order: usize, axes: usize, max_subject_nodes: usize, tolerance: f64) -> bool {
-    GaussHermite::new(2 * order - 1).is_ok_and(|rule| {
-        rule.tensor_lebesgue_constant(axes) * f64::EPSILON * max_subject_nodes as f64 <= tolerance
-    })
+/// What the memory of one family evaluation depends on beside its order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvaluationSize {
+    /// The latent axes integrated over.
+    pub axes: usize,
+    /// The nodes of the longest subject.
+    pub nodes: usize,
+    pub marks: usize,
+    /// The coefficients of every block together.
+    pub width: usize,
+}
+
+impl EvaluationSize {
+    fn of(family: &EventHistoryFamily) -> Self {
+        Self {
+            axes: family.atoms,
+            nodes: family.nodes.max_subject_nodes(),
+            marks: family.marks(),
+            width: family.total_width(),
+        }
+    }
+
+    /// The evaluation a rank decision over `family` reads: one more atom, with
+    /// a loading per mark and a rate.
+    pub(crate) fn grown(family: &EventHistoryFamily) -> Self {
+        let size = Self::of(family);
+        Self { axes: size.axes + 1, width: size.width + size.marks + 1, ..size }
+    }
+}
+
+/// Whether a fit at Gauss-Hermite `order` can be certified: its certificate
+/// reads the next rung, `2·order − 1`, whose rule must exist and whose
+/// evaluation must fit the memory budget ([`preflight`]).
+pub(crate) fn certifiable(order: usize, size: EvaluationSize) -> bool {
+    let next_order = 2 * order - 1;
+    GaussHermite::new(next_order).is_ok() && preflight(next_order, size).is_ok()
 }
 
 /// The Gauss-Hermite order a decision the grid cannot resolve is raised to,
 /// `2·order − 1`, when that rung is itself [`certifiable`]; `None` at the
 /// ladder's top certifiable rung.
-fn next_certifiable_order(
-    order: usize,
-    axes: usize,
-    max_subject_nodes: usize,
-    tolerance: f64,
-) -> Option<usize> {
+fn next_certifiable_order(order: usize, size: EvaluationSize) -> Option<usize> {
     let next_order = 2 * order - 1;
-    certifiable(next_order, axes, max_subject_nodes, tolerance).then_some(next_order)
+    certifiable(next_order, size).then_some(next_order)
 }
 
 /// The certified fit at ONE rank: the Gauss-Hermite order and the time mesh
@@ -2660,13 +2672,7 @@ pub(crate) fn fit_at_rank(
             spec.quadrature_tolerance,
         )?;
         let family = family.with_reference(reference);
-        preflight(
-            order,
-            atoms,
-            nodes.max_subject_nodes(),
-            marks,
-            family.total_width(),
-        )?;
+        preflight(order, EvaluationSize::of(&family))?;
         Ok(Built {
             nodes,
             family,
@@ -2757,11 +2763,8 @@ pub(crate) fn fit_at_rank(
             .family
             .exact_gradient(&fit.block_states)
             .map_err(|reason| typed_failure(&built.family, reason))?;
-        // Gauss-Hermite refinement: admissible while the interpolant's
-        // roundoff amplification stays below the certificate's tolerance.
         // Without a latent block there is no latent integral to certify.
         let next_order = 2 * order - 1;
-        let max_nodes = built.nodes.max_subject_nodes();
         let gauss_hermite = if atoms == 0 || pinned.is_some() {
             RefinementCheck {
                 candidate: order,
@@ -2769,17 +2772,6 @@ pub(crate) fn fit_at_rank(
                 log_likelihood: value,
             }
         } else {
-            let rule = GaussHermite::new(next_order)?;
-            if !built.family.held_rates.iter().all(|r| *r == Some(0.0))
-                && !certifiable(order, atoms, max_nodes, spec.quadrature_tolerance)
-            {
-                return Err(EventHistoryError::NumericalFailure {
-                    reason: format!(
-                        "the Gauss-Hermite certificate cannot be checked at order {next_order}: the Lagrange interpolant's Lebesgue constant {:.3e} over {atoms} axes amplifies roundoff above the tolerance {} over {max_nodes} nodes; the latent integral at order {order} is uncertified",
-                        rule.tensor_lebesgue_constant(atoms), spec.quadrature_tolerance
-                    ),
-                });
-            }
             let order_candidate = build(next_order, refinement)?;
             let mut gauss_hermite =
                 check(&order_candidate, &fit, &current_gradient, &covariance, &sd)?;
@@ -3086,13 +3078,12 @@ fn assemble(
 fn added_atom_probe(fit: &EventHistoryFit, log_rate: f64) -> Result<(EventHistoryFamily, Vec<ParameterBlockState>), EventHistoryError> {
     let marks = fit.marks();
     let atoms = fit.rank() + 1;
-    preflight(fit.family.gh.order, atoms, fit.nodes.max_subject_nodes(), marks,
-        fit.family.block_offsets()[marks] + marks * atoms)?;
     let mut rates: Vec<Option<f64>> = fit.log_rates.iter().map(|r| Some(r.exp())).collect();
     rates.push(Some(log_rate.exp()));
     let probe = EventHistoryFamily::new(fit.nodes.clone(), fit.family.designs.clone(),
         atoms, fit.family.gh.order, fit.time_scale, rates, fit.family.quadrature_tolerance)?
         .with_reference(fit.family.reference.clone());
+    preflight(fit.family.gh.order, EvaluationSize::of(&probe))?;
     let mut states = fit.fit.block_states[..marks].to_vec();
     let mut loadings = Array1::zeros(marks * atoms);
     for d in 0..marks {
@@ -3159,7 +3150,7 @@ fn added_atom_probe_on_mesh(
         fit.family.quadrature_tolerance,
     )?
     .with_reference(reference);
-    preflight(fit.family.gh.order, atoms, nodes.max_subject_nodes(), marks, probe.total_width())?;
+    preflight(fit.family.gh.order, EvaluationSize::of(&probe))?;
     let mut loadings = Array1::zeros(marks * atoms);
     for d in 0..marks {
         for k in 0..fit.rank() {
@@ -3188,9 +3179,9 @@ struct CurvaturePair {
 /// product of filtered residual means, this integrates the existing process
 /// under the full observation law and differentiates reference centring too.
 /// `None` where no ladder rung remains to check it against.
-fn added_atom_curvature(fit: &EventHistoryFit, log_rate: f64, tolerance: f64) -> Result<Option<CurvaturePair>, EventHistoryError> {
+fn added_atom_curvature(fit: &EventHistoryFit, log_rate: f64) -> Result<Option<CurvaturePair>, EventHistoryError> {
     let (probe, states) = added_atom_probe(fit, log_rate)?;
-    added_factor_curvature_pair(&probe, &states, tolerance)
+    added_factor_curvature_pair(&probe, &states)
 }
 
 /// The curvature over the added atom's loadings, one per mark: the block of
@@ -3209,22 +3200,18 @@ fn loading_curvature(probe: &EventHistoryFamily, states: &[ParameterBlockState])
 /// curvature is read at the probe's order and at the ladder's next rung
 /// (`2·order − 1`, the step the fit's certificate takes), and the proposal
 /// prices the difference by what it moves ([`proposal_start_shift`]). `None`
-/// where that rung would amplify interpolation roundoff past `tolerance`
-/// ([`next_certifiable_order`]): the curvature at this order can no longer be
-/// checked. A factor held static has no interpolant and is always checkable.
+/// where that rung is out of reach ([`certifiable`]): the curvature at this
+/// order can no longer be checked.
 fn added_factor_curvature_pair(
     probe: &EventHistoryFamily,
     states: &[ParameterBlockState],
-    tolerance: f64,
 ) -> Result<Option<CurvaturePair>, EventHistoryError> {
     let order = probe.gh.order;
     let next_order = 2 * order - 1;
-    let interpolates = !probe.held_rates.iter().all(|r| *r == Some(0.0));
-    if interpolates && !certifiable(order, probe.atoms, probe.nodes.max_subject_nodes(), tolerance) {
+    if !certifiable(order, EvaluationSize::of(probe)) {
         return Ok(None);
     }
     let coarse = loading_curvature(probe, states)?;
-    preflight(next_order, probe.atoms, probe.nodes.max_subject_nodes(), probe.marks(), probe.total_width())?;
     let mut fine = probe.clone();
     fine.gh = Arc::new(GaussHermite::new(next_order)?);
     let refined = loading_curvature(&fine, states)?;
@@ -3312,7 +3299,7 @@ fn propose_atom(
     let marks = fit.marks();
     let rank = fit.rank();
     let order = fit.family.gh.order;
-    let curvature = match added_atom_curvature(fit, atom.log_rate, tolerance) {
+    let curvature = match added_atom_curvature(fit, atom.log_rate) {
         Ok(Some(curvature)) => curvature,
         Ok(None) => {
             return Ok(Proposal::Unresolved(
@@ -4039,9 +4026,7 @@ fn raise_incumbent(
             // proposed factor's, so the rung must be certifiable over both.
             let Some(next_order) = next_certifiable_order(
                 order,
-                rank + 1,
-                fit.nodes.max_subject_nodes(),
-                rank_spec.quadrature_tolerance,
+                EvaluationSize::grown(&fit.family),
             ) else {
                 log::debug!(
                     "[event-history] rank {rank} → {}: the decision is unresolved at Gauss-Hermite order {order} ({reason}), the ladder's top certifiable rung: the path stops at the certified rank-{rank} model with growth unresolved",
@@ -4133,8 +4118,8 @@ pub(crate) fn fit_event_history(
         let mut next_grid = None;
         let (chosen, certificate, steps) = select_reference_grid(refinement, spec.quadrature_tolerance, |level| {
             let finer = level + 1;
-            preflight(fit.family.gh.order, fit.rank(), reference_intervals(spec.quadrature_order, finer)? + 1,
-                fit.marks(), total)?;
+            let nodes = reference_intervals(spec.quadrature_order, finer)? + 1;
+            preflight(fit.family.gh.order, EvaluationSize { nodes, ..EvaluationSize::of(&fit.family) })?;
             let tables = reference_tables(cohort, strata, &fit.frozen_specs, &widths,
                 spec.quadrature_order, finer, &fit.nodes)?;
             let family = fit.family.clone().with_reference(Some(Arc::new(tables)));

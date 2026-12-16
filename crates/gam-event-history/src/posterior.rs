@@ -327,7 +327,7 @@ impl ProductRule {
                 .iter()
                 .map(|x| std::f64::consts::SQRT_2 * x)
                 .collect(),
-            weights: gh.normal_weights.clone(),
+            weights: gh.normal_rules[order - 1].1.clone(),
         })
     }
 
