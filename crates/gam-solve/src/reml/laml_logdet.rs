@@ -96,6 +96,18 @@ pub(crate) struct DataRoot {
     factorizations: usize,
 }
 
+impl DataRoot {
+    /// How far the root's columns are from those of an exact root, as a share of `‖b_j‖`: one
+    /// rounding for the weighting, and `p·ε` for each QR that a row went through.
+    ///
+    /// The bound that holds for every input grows with `n·p`, but roundings do not all add up:
+    /// on 20,000 rows of a 61-column Matérn basis the singular values were off by `1081·ε·σ_max`
+    /// after 20 QRs, where this gives `1221·ε`.
+    fn rounding(&self) -> f64 {
+        (self.factorizations * self.column_norms.len() + 1) as f64 * f64::EPSILON
+    }
+}
+
 /// One design's memoized data root. It is keyed on the weights alone, so the
 /// owner must clear it whenever the design it borrows is replaced.
 #[derive(Default)]
@@ -408,10 +420,11 @@ fn root_scale_hessian_operator_inner(
     // `BᵀB` and the caller's `H` are two assemblies of the same sum, so they may differ by their
     // own roundoff and nothing more. That has two parts. The caller formed `XᵀWX` as a Gram, so
     // entry `(i, j)` carries up to `γ_n·‖b_i‖‖b_j‖` (`b = √W·X`), and the QR root's `RᵀR`
-    // reproduces `BᵀB` to `2γ_{n·p}·‖b_i‖‖b_j‖` from its columnwise backward error; the rest is
-    // the assembly roundoff of the penalty sum, `64·p·ε·max|H|`.
-    let gram_growth = gam_math::roundoff::accumulation_growth(data_root.source_rows.max(1))
-        + 2.0 * gam_math::roundoff::accumulation_growth(data_root.source_rows.max(1) * p.max(1));
+    // reproduces `BᵀB` to `2·qr_growth·‖b_i‖‖b_j‖` from its columnwise backward error; the rest
+    // is the assembly roundoff of the penalty sum, `64·p·ε·max|H|`.
+    let qr_growth = data_root.rounding();
+    let gram_growth =
+        gam_math::roundoff::accumulation_growth(data_root.source_rows.max(1)) + 2.0 * qr_growth;
     let assembly_band = 64.0 * (p as f64) * f64::EPSILON * scale.max(1.0);
     let mut worst = 0.0_f64;
     let mut reconstruction_tolerance = 0.0_f64;
@@ -454,13 +467,11 @@ fn root_scale_hessian_operator_inner(
     // Every mode must be resolved from zero, or `2·log σ` prices roundoff as curvature and the
     // root calls an `H` positive definite whose smallest mode it cannot tell from zero. A
     // backward-stable SVD of the `m×p` root moves every `σ_i` by `O(max(m,p)·ε·σ_max)`. Before
-    // it, each QR that a row went through moved column `j` of the data half by
-    // `O(p·ε·‖b_j‖)`. To first order that moves `σ_i` by `u_iᵀ·ΔB·v_i`, where only the data's
-    // part of `u_i` counts: many rows do not blur a mode that the penalty holds, and they do
-    // blur one that nothing holds.
+    // it, the QRs moved column `j` of the data half by `qr_growth·‖b_j‖`. To first order that
+    // moves `σ_i` by `u_iᵀ·ΔB·v_i`, where only the data's part of `u_i` counts: many rows do not
+    // blur a mode that the penalty holds, and they do blur one that nothing holds.
     let sigma_max = singular.iter().fold(0.0_f64, |acc, &sigma| acc.max(sigma));
     let root_band = (rows.len().max(p) as f64) * f64::EPSILON * sigma_max;
-    let qr_growth = (data_root.factorizations * p) as f64 * f64::EPSILON;
     let mut logdet = 0.0_f64;
     let (mut softest, mut softest_band) = (f64::INFINITY, 0.0_f64);
     for i in 0..p {
@@ -530,13 +541,10 @@ fn root_scale_hessian_operator_inner(
     let vectors_t =
         vectors_t.ok_or_else(|| "root SVD omitted requested right vectors".to_string())?;
     // ── The first-order error of `log|H| = 2·Σ ln σ_i`. The SVD moves each `σ_i` by at most
-    //    `root_band`. The data half's QR moves column `j` of `B` by `Δb_j`, at most
-    //    `γ_{m·p}·‖b_j‖`, and with it `log|BᵀB|` by `2·Σ_j Δb_jᵀ·B·H⁻¹e_j`, where
-    //    `‖B·H⁻¹e_j‖ = √(H⁻¹)_jj`. Of `m ≤ 5n/4` rows, `n` are the design's; the rest is the `p`
-    //    rows of `R` each block of at least `4p` rows takes along. The assembled matrix's band
-    //    `p·ε·‖H‖·Σ 1/σ_i²` is not this route's error: it is what the root was taken to avoid.
-    let qr_rows = data_root.source_rows + data_root.source_rows / 4;
-    let qr_growth = gam_math::roundoff::accumulation_growth(qr_rows.max(1) * p);
+    //    `root_band`. The data half's QRs move column `j` of `B` by `Δb_j`, at most
+    //    `qr_growth·‖b_j‖`, and with it `log|BᵀB|` by `2·Σ_j Δb_jᵀ·B·H⁻¹e_j`, where
+    //    `‖B·H⁻¹e_j‖ = √(H⁻¹)_jj`. The assembled matrix's band `p·ε·‖H‖·Σ 1/σ_i²` is not this
+    //    route's error: it is what the root was taken to avoid.
     let from_svd: f64 = singular.iter().map(|sigma| root_band / sigma).sum();
     let from_qr: f64 = (0..p)
         .map(|j| {
