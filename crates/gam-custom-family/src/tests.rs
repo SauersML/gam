@@ -332,6 +332,20 @@ pub(crate) fn solve_blockweighted_system(
         })
 }
 
+/// Intercept and slope at six points of [-1, 1] under one ridge, at log strength and start 0.
+fn penalized_line(name: &str) -> ParameterBlockSpec {
+    let design = Array2::from_shape_fn((6, 2), |(row, column)| {
+        if column == 0 { 1.0 } else { 0.4 * row as f64 - 1.0 }
+    });
+    ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(Array2::eye(2))],
+        nullspace_dims: vec![0],
+        initial_log_lambdas: array![0.0],
+        initial_beta: Some(Array1::zeros(2)),
+        ..spec_from_dense(name, design)
+    }
+}
+
 /// The derivatives of a likelihood whose curvature does not move with `β`, as a provider that
 /// supplies none.
 fn curvature_without_drift() -> JointDerivProvider {
@@ -3237,11 +3251,8 @@ fn cached_mode_is_corrected_when_the_requested_accuracy_tightens_979() {
         second_scale: 1.0,
     };
     let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.75]),
-        ..spec_from_dense("quartic cache accuracy", array![[1.0]])
+        ..penalized_coefficient("quartic cache accuracy")
     }];
     let loose_options = BlockwiseFitOptions {
         inner_tol: 1e-2,
@@ -5530,20 +5541,7 @@ pub(crate) fn rejected_outer_trial_never_displaces_the_incumbent_mode_2668() {
     let family = OneBlockGaussianFamily {
         y: array![0.3, -1.1, 0.8, 2.0, -0.4, 1.5],
     };
-    let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(2))],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(Array1::zeros(2)),
-        ..spec_from_dense("incumbent_seed", array![
-            [1.0, -1.0],
-            [1.0, -0.6],
-            [1.0, -0.2],
-            [1.0, 0.2],
-            [1.0, 0.6],
-            [1.0, 1.0],
-        ])
-    }];
+    let specs = vec![penalized_line("incumbent_seed")];
     let options = BlockwiseFitOptions::default();
     let layout = label_layout(&specs);
     let accepted_steps = Arc::new(AtomicUsize::new(0));

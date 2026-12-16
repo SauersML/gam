@@ -2384,36 +2384,14 @@ fn make_heterogeneous_eta_specs(n: usize) -> Vec<ParameterBlockSpec> {
     let p1 = 2;
     vec![
         ParameterBlockSpec {
-            name: "big_block".to_string(),
-            // 3n rows — mimics survival time block stacking
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::from_elem((3 * n, p0), 1.0),
-            )),
-            offset: Array1::zeros(3 * n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(Array1::from_elem(p0, 1.0)),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            // 3n rows — mimics survival time block stacking
+            ..spec_from_dense("big_block", Array2::from_elem((3 * n, p0), 1.0))
         },
         ParameterBlockSpec {
-            name: "small_block".to_string(),
-            // n rows — mimics threshold/log-sigma block
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::from_elem((n, p1), 1.0),
-            )),
-            offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(Array1::from_elem(p1, 1.0)),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            // n rows — mimics threshold/log-sigma block
+            ..spec_from_dense("small_block", Array2::from_elem((n, p1), 1.0))
         },
     ]
 }
@@ -3409,9 +3387,6 @@ pub(crate) fn per_penalty_edf_uses_realized_penalty_rank_2288() {
     // no longer pass accidentally.
     let specs = vec![
         ParameterBlockSpec {
-            name: "first_two_penalty_block".to_string(),
-            design: DesignMatrix::from(Array2::<f64>::zeros((2, 3))),
-            offset: Array1::zeros(2),
             penalties: vec![
                 PenaltyMatrix::Dense(array![[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],]),
                 PenaltyMatrix::Dense(array![[0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0],]),
@@ -3420,11 +3395,7 @@ pub(crate) fn per_penalty_edf_uses_realized_penalty_rank_2288() {
             // nullities, so rank must come from the realized roots.
             nullspace_dims: vec![],
             initial_log_lambdas: array![1.0_f64.ln(), 0.5_f64.ln()],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..spec_from_dense("first_two_penalty_block", Array2::<f64>::zeros((2, 3)))
         },
         ParameterBlockSpec {
             penalties: vec![

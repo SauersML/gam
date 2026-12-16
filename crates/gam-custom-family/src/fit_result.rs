@@ -478,7 +478,6 @@ pub fn custom_family_blockwise_edf(
 #[cfg(test)]
 mod assembly_convergence_tests {
     use super::*;
-    use gam_linalg::matrix::DesignMatrix;
     use ndarray::array;
 
     /// What the assembly says of a fit with one penalized coefficient after one outer iteration.
@@ -486,17 +485,9 @@ mod assembly_convergence_tests {
         criterion_certificate: Option<gam_solve::rho_optimizer::OuterCriterionCertificate>,
     ) -> String {
         let spec = ParameterBlockSpec {
-            name: "penalized".to_string(),
-            design: DesignMatrix::from(Array2::<f64>::ones((2, 1))),
-            offset: Array1::zeros(2),
             penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-            nullspace_dims: Vec::new(),
             initial_log_lambdas: array![0.0],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..gam_problem::test_support::spec_from_dense("penalized", Array2::<f64>::ones((2, 1)))
         };
         let edf = custom_family_blockwise_edf(
             &array![[2.0]],
@@ -727,7 +718,6 @@ pub(crate) fn checked_penalizedobjective(
 #[cfg(test)]
 mod edf_trace_admission_2901_tests {
     use super::*;
-    use gam_linalg::matrix::DesignMatrix;
     use ndarray::array;
 
     /// #2901: `H ⪰ λS` bounds each penalty's trace by its rank, so a Hessian that
@@ -741,17 +731,9 @@ mod edf_trace_admission_2901_tests {
     fn the_custom_family_edf_certifies_numerically_and_publishes_an_uncertified_negative_trace_2901(
     ) {
         let specs = vec![ParameterBlockSpec {
-            name: "rank_two_block".to_string(),
-            design: DesignMatrix::from(Array2::<f64>::zeros((2, 2))),
-            offset: Array1::zeros(2),
             penalties: vec![PenaltyMatrix::Dense(array![[4.0, 0.0], [0.0, 4.0]])],
-            nullspace_dims: vec![],
             initial_log_lambdas: array![0.0],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..gam_problem::test_support::spec_from_dense("rank_two_block", Array2::<f64>::zeros((2, 2)))
         }];
         let lambdas = array![1.0];
         let BlockwiseEdf {

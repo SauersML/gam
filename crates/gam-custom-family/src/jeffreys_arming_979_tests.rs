@@ -117,17 +117,10 @@ fn quartic_family() -> ArmableQuarticFamily {
 
 fn quartic_specs() -> Vec<ParameterBlockSpec> {
     vec![ParameterBlockSpec {
-        name: "quartic".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.75]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..gam_problem::test_support::spec_from_dense("quartic", array![[1.0]])
     }]
 }
 
@@ -408,17 +401,10 @@ fn armed_outer_gradient_without_a_contracted_completion_is_the_value_derivative_
         coupling: 0.3,
     };
     let block = |name: &str| ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.75]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..gam_problem::test_support::spec_from_dense(name, array![[1.0]])
     };
     let specs = vec![block("first"), block("second")];
     let options = quartic_options();

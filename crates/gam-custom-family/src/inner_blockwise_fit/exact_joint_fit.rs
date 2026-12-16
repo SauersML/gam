@@ -220,11 +220,6 @@ mod descending_ray_reading_4592_tests {
     /// marginal block, and the unpenalized constant slope.
     fn fixture_specs() -> (Vec<ParameterBlockSpec>, Vec<(usize, usize)>, Vec<Array2<f64>>) {
         let block = |name: &str, width: usize, penalized: bool| ParameterBlockSpec {
-            name: name.to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, width)),
-            )),
-            offset: Array1::zeros(1),
             penalties: if penalized {
                 vec![PenaltyMatrix::Dense(Array2::eye(width))]
             } else {
@@ -232,11 +227,7 @@ mod descending_ray_reading_4592_tests {
             },
             nullspace_dims: if penalized { vec![0] } else { Vec::new() },
             initial_log_lambdas: if penalized { array![0.0] } else { Array1::zeros(0) },
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..gam_problem::test_support::spec_from_dense(name, Array2::zeros((1, width)))
         };
         let specs = vec![block("time", 2, true), block("marginal", 1, true), block("slope", 1, false)];
         let ranges = vec![(0, 2), (2, 3), (3, 4)];

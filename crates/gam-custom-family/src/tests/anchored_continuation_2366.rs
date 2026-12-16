@@ -16,7 +16,6 @@ use crate::anchored_continuation::{
     AnchoredContinuationRefusal, ContinuationSeed, MAX_REFINEMENTS, SweptEndpoint,
     anchored_continuation_seed, coefficient_objective_homotopy_seed, settle_on_one_mode,
 };
-use crate::penalty_labels::penalty_label_layout_with_joint;
 use crate::test_support::outerobjectivegradienthessian_labeled;
 
 /// A one-coefficient family with two known, unequal modes.
@@ -299,11 +298,8 @@ fn a_sweep_that_loses_the_mode_is_refined_2366() {
 
 fn double_well_spec(initial_beta: f64) -> ParameterBlockSpec {
     ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
         initial_beta: Some(array![initial_beta]),
-        ..spec_from_dense("well", array![[1.0]])
+        ..penalized_coefficient("well")
     }
 }
 
@@ -314,16 +310,9 @@ fn double_well_options() -> BlockwiseFitOptions {
         outer_max_iter: 50,
         outer_tol: 1e-8,
         rho_lower_bound: Some(-10.0),
-        compute_covariance: false,
         use_outer_hessian: false,
-        early_exit_threshold: None,
-        outer_score_subsample: None,
         auto_outer_subsample: false,
-        cache_session: None,
-        warm_start: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
-        joint_penalties: None,
+        ..BlockwiseFitOptions::default()
     }
 }
 
@@ -372,9 +361,7 @@ fn cold_direct_mode(
     rho: f64,
 ) -> f64 {
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(specs);
     let eval = outerobjectivegradienthessian_labeled(
         family,
         specs,
@@ -399,9 +386,7 @@ fn continuation_mode(
     rho: f64,
 ) -> f64 {
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(specs);
     let (_, anchor) = resolvability_rho_domain(specs, &layout, 1, options.rho_lower_bound)
         .expect("the resolvability domain of a single penalized term");
     let certified = anchored_continuation_seed(
@@ -668,9 +653,7 @@ fn the_homotopy_ladder_solves_its_zero_member_once_2661() {
     let family = TiltedDoubleWellFamily::with_homotopy(TILT, &builds, &zero_builds);
     let specs = vec![double_well_spec(-2.0)];
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(&specs);
 
     let seed = coefficient_objective_homotopy_seed(
         &family,
@@ -857,9 +840,7 @@ fn a_mode_at_its_root_to_rounding_certifies_2973() {
         curvature: 1.0,
     };
     let specs = [rounded_quadratic_spec()];
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(&specs);
     let mut mode: Option<crate::assembly::ConstrainedWarmStart> = None;
     for lambda in [1.0e9_f64, 2.0e9] {
         let evaluation = outerobjectivegradienthessian_labeled(
@@ -889,9 +870,7 @@ fn a_walk_across_a_fold_publishes_one_mode_per_theta_2973() {
     let family = TiltedDoubleWellFamily::new(TILT);
     let specs = [double_well_spec(2.0)];
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(&specs);
     let accepted = Arc::new(AtomicUsize::new(0));
     let mut state = CustomOuterState::new_with_cold_signal(
         None,
@@ -970,9 +949,7 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
     let family = TiltedDoubleWellFamily::new(TILT);
     let specs = [double_well_spec(2.0)];
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(&specs);
     let rho = array![0.5];
     let deep = deep_well_seed_3173();
     let evaluate = |incumbent: &crate::assembly::ConstrainedWarmStart| {
@@ -1041,8 +1018,7 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
     let family = TiltedDoubleWellFamily::new(TILT);
     let specs = [double_well_spec(2.0)];
     let options = double_well_options();
-    let layout = penalty_label_layout_with_joint(&specs, vec![1], Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(&specs);
     let solves = std::cell::Cell::new(0);
     let incumbent_refuses = std::cell::Cell::new(false);
     let step = |mode: &mut crate::assembly::ConstrainedWarmStart, rho: f64| {
@@ -1440,9 +1416,7 @@ fn a_published_mode_near_its_fold_is_probed_past_its_saddle_3173() {
     let family = DecoupledTwoBlockDoubleWellFamily;
     let specs = [double_well_spec(2.0), decoupled_quadratic_spec()];
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("two-penalty label layout");
+    let layout = label_layout(&specs);
     let quadratic_rho: f64 = 2.0;
     let evaluate = |well_rho: f64| {
         evaluate_labeled_lowest_mode(

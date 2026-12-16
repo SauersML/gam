@@ -169,17 +169,8 @@ fn fit_result(
     inner_max_cycles: usize,
 ) -> BlockwiseInnerResult {
     let spec = ParameterBlockSpec {
-        name: "location".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![start]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..spec_from_dense("location", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles,

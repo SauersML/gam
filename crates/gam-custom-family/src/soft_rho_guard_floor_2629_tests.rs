@@ -70,17 +70,11 @@ fn gaussian_face_fixture() -> (OneBlockGaussianFamily, Vec<ParameterBlockSpec>) 
         penalty[[j, j]] = 1.0;
     }
     let specs = vec![ParameterBlockSpec {
-        name: "gaussian_face".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
-        offset: Array1::zeros(N),
         penalties: vec![PenaltyMatrix::Dense(penalty)],
         nullspace_dims: vec![1],
         initial_log_lambdas: Array1::zeros(1),
         initial_beta: Some(Array1::zeros(P)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..gam_problem::test_support::spec_from_dense("gaussian_face", design)
     }];
     (OneBlockGaussianFamily { y }, specs)
 }

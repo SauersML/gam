@@ -968,19 +968,10 @@ mod block_penalty_roots_tests {
         }
         let penalty = a.t().dot(&a);
         let spec = ParameterBlockSpec {
-            name: "reweighted_difference".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::<f64>::eye(p),
-            )),
-            offset: Array1::zeros(p),
             penalties: vec![PenaltyMatrix::Dense(penalty)],
             nullspace_dims: vec![1],
             initial_log_lambdas: array![log_lambda],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..gam_problem::test_support::spec_from_dense("reweighted_difference", Array2::<f64>::eye(p))
         };
         (vec![spec], vec![array![log_lambda]])
     }

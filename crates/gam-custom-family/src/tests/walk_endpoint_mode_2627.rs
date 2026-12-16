@@ -52,26 +52,7 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
         },
         evaluations: Arc::clone(&evaluations),
     };
-    let specs = vec![ParameterBlockSpec {
-        name: "walk_endpoint".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, -1.0],
-            [1.0, -0.6],
-            [1.0, -0.2],
-            [1.0, 0.2],
-            [1.0, 0.6],
-            [1.0, 1.0],
-        ])),
-        offset: Array1::zeros(6),
-        penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(2))],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(Array1::zeros(2)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    }];
+    let specs = vec![penalized_line("walk_endpoint")];
     let options = BlockwiseFitOptions::default();
     let layout = label_layout(&specs);
     // One outer evaluation from `seed`, with the number of family evaluations
@@ -203,26 +184,7 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
         },
         evaluations: Arc::clone(&evaluations),
     };
-    let specs = vec![ParameterBlockSpec {
-        name: "published_mode".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, -1.0],
-            [1.0, -0.6],
-            [1.0, -0.2],
-            [1.0, 0.2],
-            [1.0, 0.6],
-            [1.0, 1.0],
-        ])),
-        offset: Array1::zeros(6),
-        penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(2))],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(Array1::zeros(2)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    }];
+    let specs = vec![penalized_line("published_mode")];
     let options = BlockwiseFitOptions::default();
     let layout = label_layout(&specs);
     let criterion = crate::outer_search::OuterCriterion {

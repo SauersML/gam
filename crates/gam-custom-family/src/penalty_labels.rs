@@ -286,17 +286,10 @@ mod tests {
     ) -> ParameterBlockSpec {
         let penalty_count = penalties.len();
         ParameterBlockSpec {
-            name: "layout".to_string(),
-            design: crate::DesignMatrix::from(Array2::<f64>::eye(2)),
-            offset: Array1::zeros(2),
             penalties,
             nullspace_dims: vec![0; penalty_count],
             initial_log_lambdas: Array1::from_vec(initial_log_lambdas),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..gam_problem::test_support::spec_from_dense("layout", Array2::<f64>::eye(2))
         }
     }
 
