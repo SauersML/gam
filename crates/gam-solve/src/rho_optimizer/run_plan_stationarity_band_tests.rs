@@ -964,7 +964,6 @@ fn only_exact_curvature_rungs_are_the_derived_standard_2458() {
         StationarityBoundSource::ArithmeticLimited,
         StationarityBoundSource::CurvatureResolvability,
         StationarityBoundSource::FixedPointResidual,
-        StationarityBoundSource::CallerRequirement,
         StationarityBoundSource::NewtonDecrement,
         StationarityBoundSource::NewtonDecrementUndecided,
         StationarityBoundSource::RepresentabilityFace,
@@ -1010,7 +1009,6 @@ fn only_exact_curvature_rungs_are_the_derived_standard_2458() {
         | StationarityBoundSource::ArithmeticLimited
         | StationarityBoundSource::CurvatureResolvability
         | StationarityBoundSource::FixedPointResidual
-        | StationarityBoundSource::CallerRequirement
         | StationarityBoundSource::NewtonDecrement
         | StationarityBoundSource::NewtonDecrementUndecided
         | StationarityBoundSource::RepresentabilityFace
