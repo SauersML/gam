@@ -296,7 +296,7 @@ impl FixedDuchonBasis {
                             *partial = monomial_partial(exponents, point, axes);
                         }
                     }
-                    Ok(())
+                    Ok::<(), BasisError>(())
                 },
             )?;
         Ok(out)
