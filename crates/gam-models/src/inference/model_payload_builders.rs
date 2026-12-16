@@ -233,8 +233,8 @@ impl RealizedRawPenaltyTopology {
         let canonical = CentredWarp::new(knots, degree)
             .and_then(|warp| warp.penalties(&metadata.derivative_orders, metadata.double_penalty))
             .map_err(|reason| {
-            format!("failed to realize standard link-wiggle penalty topology: {reason}")
-        })?;
+                format!("failed to realize standard link-wiggle penalty topology: {reason}")
+            })?;
         if canonical.metadata != *metadata {
             return Err(format!(
                 "standard link-wiggle penalty topology {:?} disagrees with the canonical topology {:?} rebuilt from the fitted knots and derivative orders",

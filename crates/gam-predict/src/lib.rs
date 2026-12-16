@@ -68,7 +68,6 @@ use gam_models::inference::model::{
 };
 use gam_problem::{BlockRole, EstimationError};
 use gam_runtime::resource::prediction_chunk_rows;
-use gam_terms::basis::BasisOptions;
 use gam_solve::constrained_posterior::{
     ConstrainedMixtureProjectionLaw, ConstrainedPosteriorGeometry, ConstrainedProjectionLaw,
 };
@@ -78,6 +77,7 @@ use gam_solve::mixture_link::{
 };
 use gam_solve::model_types::{FitGeometry, FittedLinkState, UnifiedFitResult};
 use gam_solve::quadrature::QuadratureContext;
+use gam_terms::basis::BasisOptions;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};

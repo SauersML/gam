@@ -10,7 +10,8 @@ use crate::survival::location_scale::{
 use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 use crate::transformation_normal::CtnResponseChart;
 use crate::wiggle::{
-    CentredWarp, WigglePenaltyMetadata, monotone_wiggle_basis_with_derivative_order, validate_monotone_wiggle_beta_nonnegative,
+    CentredWarp, WigglePenaltyMetadata, monotone_wiggle_basis_with_derivative_order,
+    validate_monotone_wiggle_beta_nonnegative,
 };
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_problem::types::{
