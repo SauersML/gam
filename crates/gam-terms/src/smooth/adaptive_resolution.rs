@@ -12,7 +12,7 @@
 //! the spec. An explicit user size carries no adaptive provenance and is never
 //! touched.
 
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, CowArray, Ix2};
 use serde::{Deserialize, Serialize};
 
 use super::{ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec};
@@ -123,9 +123,6 @@ fn radial_center_strategy(basis: &SmoothBasisSpec) -> Option<(&CenterStrategy, &
 fn radial_center_strategy_any(basis: &SmoothBasisSpec) -> Option<(&CenterStrategy, &[usize])> {
     use SmoothBasisSpec as B;
     match basis {
-        B::ByVariable { inner, .. } => {
-            radial_center_strategy_any(inner)
-        }
         B::ThinPlate {
             feature_cols, spec, ..
         } => Some((&spec.center_strategy, feature_cols.as_slice())),
@@ -153,9 +150,6 @@ fn radial_center_strategy_mut(
 ) -> Option<(&mut CenterStrategy, Vec<usize>)> {
     use SmoothBasisSpec as B;
     match basis {
-        B::ByVariable { inner, .. } => {
-            radial_center_strategy_mut(inner)
-        }
         B::ThinPlate {
             feature_cols, spec, ..
         } => Some((&mut spec.center_strategy, feature_cols.clone())),
@@ -197,6 +191,7 @@ fn radial_center_strategy_mut(
 ///   selection. Equal-mass, k-means, grid and spectral plans re-place every
 ///   center and never nest.
 pub fn adaptive_refinement_can_nest(basis: &SmoothBasisSpec) -> bool {
+    let basis = multiplied_smooth(basis);
     match adaptive_resolution_of(basis) {
         Some(AdaptiveResolution::Centers(_)) => {
             radial_center_strategy(basis).is_some_and(|(strategy, _)| {
@@ -351,15 +346,50 @@ pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) ->
     }
 }
 
-/// The current resolution of `basis` when nobody chose it, else `None`.
-///
-/// Radial and Wahba-sphere smooths are recognised through the row-gating
-/// wrappers (`by=`, factor sum-to-zero), which do not change what their
-/// centers resolve. Every other family is adaptive only ungated: a row-gated
-/// smooth is supported by its gate's rows alone, so the covariate's distinct
-/// values do not bound its basis, and it keeps its starting resolution.
+/// The smooth a `by=` variable multiplies, or `basis` itself.
+fn multiplied_smooth(basis: &SmoothBasisSpec) -> &SmoothBasisSpec {
+    match basis {
+        SmoothBasisSpec::ByVariable { inner, .. } => multiplied_smooth(inner),
+        plain => plain,
+    }
+}
+
+/// The rows of `data` on which a `by=` variable does not multiply the smooth by zero. They
+/// are the rows it is fitted on, so its resolution is what they support: the rows of a level,
+/// or those with a value other than zero.
+fn fitted_rows(data: ArrayView2<'_, f64>, by_col: usize, by: &ByVariableSpec) -> Option<Vec<usize>> {
+    let values = column(data, by_col)?;
+    let rows = values.iter().enumerate().filter(|&(_, &value)| by.factor(value) != 0.0);
+    Some(rows.map(|(row, _)| row).collect())
+}
+
+/// `data` held to `rows`, without a copy when they are all of them.
+fn held_to<'a>(data: ArrayView2<'a, f64>, rows: &[usize]) -> CowArray<'a, f64, Ix2> {
+    if rows.len() == data.nrows() {
+        data.into()
+    } else {
+        data.select(Axis(0), rows).into()
+    }
+}
+
+/// Whether two terms are levels of one `s(x, by=g)`, which a formula turns into a term for
+/// every level of the factor `g`.
+pub fn levels_of_one_smooth(a: &SmoothBasisSpec, b: &SmoothBasisSpec) -> bool {
+    use SmoothBasisSpec::ByVariable;
+    match (a, b) {
+        (
+            ByVariable { inner: a, by_col: g, by: ByVariableSpec::Level { .. } },
+            ByVariable { inner: b, by_col: h, by: ByVariableSpec::Level { .. } },
+        ) => g == h && a.structural_feature_cols() == b.structural_feature_cols(),
+        _ => false,
+    }
+}
+
+/// The current resolution of `basis` when nobody chose it, else `None`. A `by=` variable
+/// does not change it.
 pub fn adaptive_resolution_of(basis: &SmoothBasisSpec) -> Option<AdaptiveResolution> {
     use SmoothBasisSpec as B;
+    let basis = multiplied_smooth(basis);
     if let Some((strategy, cols)) = radial_center_strategy(basis) {
         return Some(AdaptiveResolution::Centers(
             strategy.planned_num_centers(cols.len()),
@@ -439,72 +469,19 @@ fn tensor_margin_width(margin: &crate::basis::BSplineBasisSpec, intervals: usize
     }
 }
 
-/// The observations of `data` the basis of `basis` is identified on: a
-/// factor-by level's block sees only the rows of its level, a factor-by smooth
-/// that shares one spec across its levels is identified on its smallest level,
-/// and every other smooth sees every row. This is the `n` a loop's starting
-/// resolution is sized from, so a level of a `by=` factor is not handed a
-/// basis its own rows cannot support (#1561: sized from the pooled rows,
-/// `s(x, bs='tp', by=group)` at 100 rows a level got an ill-conditioned block
-/// no λ could recover; #3179).
-///
-/// `observations[i]` is how many observations row `i` carries (`None`: one
-/// each): its prior weight where the family reads weights as frequencies, so
-/// `w` on a row and `w` replicated rows start the loop at the same basis, and
-/// `0` for a row a zero weight excludes. The count is the rounded sum.
-pub fn smooth_identification_rows(
-    basis: &SmoothBasisSpec,
-    data: ArrayView2<'_, f64>,
-    observations: Option<ArrayView1<'_, f64>>,
-) -> usize {
-    let carried = |row: usize| observations.map_or(1.0, |counts| counts[row]);
-    let level_observations = |by_col: usize| -> Vec<(u64, f64)> {
-        let mut counts: Vec<(u64, f64)> = Vec::new();
-        if let Some(values) = column(data, by_col) {
-            for (row, &value) in values.iter().enumerate().filter(|(_, v)| v.is_finite()) {
-                let bits = gam_data::canonical_level_bits(value);
-                match counts.iter_mut().find(|(level, _)| *level == bits) {
-                    Some((_, count)) => *count += carried(row),
-                    None => counts.push((bits, carried(row))),
-                }
-            }
-        }
-        counts
-    };
-    let total = match basis {
-        SmoothBasisSpec::ByVariable {
-            by_col,
-            by: ByVariableSpec::Level { value_bits, .. },
-            ..
-        } => {
-            let level = gam_data::canonical_level_bits(f64::from_bits(*value_bits));
-            level_observations(*by_col)
-                .into_iter()
-                .find(|(bits, _)| *bits == level)
-                .map_or(0.0, |(_, count)| count)
-        }
-        _ => (0..data.nrows()).map(carried).sum(),
-    };
-    total.round() as usize
-}
-
-/// The basis inside a `by=` wrapper, which does not change what its centers
-/// resolve.
-fn radial_inner(basis: &SmoothBasisSpec) -> &SmoothBasisSpec {
-    use SmoothBasisSpec as B;
-    match basis {
-        B::ByVariable { inner, .. } => radial_inner(inner),
-        other => other,
-    }
-}
-
 /// The resolution the standard formula workflow starts a basis it grows at:
 /// the penalized-resolution pilot, the smallest basis whose penalized span
-/// holds every direction an optimally smoothed fit on the basis's rows keeps
-/// ([`smooth_identification_rows`]), held to what the data can identify
-/// ([`adaptive_resolution_support`]). `None` for a basis the loop does not
-/// grow ([`adaptive_resolution_of`]), which keeps its provisioned formula
-/// default: the pilot is a start the loop refines, not a final basis (#3149).
+/// holds every direction an optimally smoothed fit on the basis's rows keeps,
+/// held to what the data can identify ([`adaptive_resolution_support`]).
+/// `None` for a basis the loop does not grow ([`adaptive_resolution_of`]), which
+/// keeps its provisioned formula default: the pilot is a start the loop refines,
+/// not a final basis (#3149).
+///
+/// `observations[i]` is how many observations row `i` carries (`None`: one each): its prior
+/// weight where the family reads weights as frequencies, so `w` on a row and `w` replicated
+/// rows start the loop at the same basis, and `0` for a row a zero weight excludes. A `by=`
+/// smooth starts where the plain smooth of its own rows does, so a level is not handed a
+/// basis its rows cannot support (#1561, #3179).
 ///
 /// * open B-spline: the order-`m` null space plus the `⌈n^{1/3}⌉` directions
 ///   the roughest admissible truth keeps (the penalized resolution rank of the
@@ -525,11 +502,17 @@ pub fn starting_resolution(
     observations: Option<ArrayView1<'_, f64>>,
 ) -> Option<AdaptiveResolution> {
     use SmoothBasisSpec as B;
+    if let B::ByVariable { inner, by_col, by } = basis {
+        let rows = fitted_rows(data, *by_col, by)?;
+        let own = observations.map(|counts| counts.select(Axis(0), &rows));
+        let counts = own.as_ref().map(|counts| counts.view());
+        return starting_resolution(inner, held_to(data, &rows).view(), counts);
+    }
     let current = adaptive_resolution_of(basis)?;
-    let n = smooth_identification_rows(basis, data, observations);
+    let n = observations.map_or(data.nrows(), |counts| counts.sum().round() as usize);
     let start = match (&current, basis) {
         (AdaptiveResolution::Centers(planned), _) => {
-            let centers = match radial_inner(basis) {
+            let centers = match basis {
                 B::Duchon {
                     feature_cols, spec, ..
                 } => {
@@ -685,12 +668,17 @@ fn column(data: ArrayView2<'_, f64>, col: usize) -> Option<ArrayView1<'_, f64>> 
 ///   direction to the intercept, `L(L + 2) ≤ u − 1`, within the engine's
 ///   largest supported degree.
 ///
-/// `None` when `basis` is not adaptive or references a column `data` lacks.
+/// A `by=` smooth is held to the rows it is fitted on. `None` when `basis` is not adaptive or
+/// references a column `data` lacks.
 pub fn adaptive_resolution_support(
     basis: &SmoothBasisSpec,
     data: ArrayView2<'_, f64>,
 ) -> Option<AdaptiveResolution> {
     use SmoothBasisSpec as B;
+    if let B::ByVariable { inner, by_col, by } = basis {
+        let rows = fitted_rows(data, *by_col, by)?;
+        return adaptive_resolution_support(inner, held_to(data, &rows).view());
+    }
     let current = adaptive_resolution_of(basis)?;
     if let Some((_, cols)) = radial_center_strategy(basis) {
         if cols.iter().any(|&c| c >= data.ncols()) {
@@ -766,7 +754,7 @@ pub fn adaptive_resolution_width(
     resolution: &AdaptiveResolution,
 ) -> usize {
     use SmoothBasisSpec as B;
-    match (basis, resolution) {
+    match (multiplied_smooth(basis), resolution) {
         (_, AdaptiveResolution::Centers(c)) => *c,
         (_, AdaptiveResolution::PeriodicBasis(b)) => *b,
         (_, AdaptiveResolution::HarmonicDegree(l)) => l.saturating_mul(l + 2),
@@ -803,6 +791,9 @@ pub fn apply_adaptive_resolution(
     resolution: &AdaptiveResolution,
 ) -> Result<(), String> {
     use SmoothBasisSpec as B;
+    if let B::ByVariable { inner, .. } = basis {
+        return apply_adaptive_resolution(inner, data, start, resolution);
+    }
     let current = adaptive_resolution_of(basis).ok_or_else(|| {
         "adaptive resolution requested for a basis nobody left unsized".to_string()
     })?;

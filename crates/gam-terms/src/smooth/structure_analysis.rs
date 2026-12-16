@@ -4,6 +4,7 @@ use crate::basis::{
     SphericalSplineIdentifiability,
 };
 
+use super::term_design::factor_by_level_gate;
 use super::{FactorSmoothFlavour, SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability};
 
 use std::collections::BTreeSet;
@@ -121,25 +122,6 @@ fn compare_smooth_ownership_priority(
         .then(lhs_idx.cmp(&rhs_idx))
 }
 
-/// The `(by_col, level_bits)` row-gate of a factor-`by=` level smooth
-/// (`s(x, by=fac)`, treatment-contrast level), or `None` for any other smooth
-/// (including numeric-`by` scaling, which is NOT row-gated).
-///
-/// A level-gated smooth's design is zero on every row outside its level, so its
-/// columns are NOT in the column span of an un-gated (full-support) smooth on
-/// the same covariate. Ownership/orthogonalization must therefore skip it
-/// (otherwise the per-group deviation is residualized away to zero — #1276).
-fn factor_by_level_gate_of(term: &SmoothTermSpec) -> Option<(usize, u64)> {
-    match &term.basis {
-        SmoothBasisSpec::ByVariable {
-            by_col,
-            by: crate::smooth::ByVariableSpec::Level { value_bits, .. },
-            ..
-        } => Some((*by_col, *value_bits)),
-        _ => None,
-    }
-}
-
 /// The grouping column of a sum-to-zero factor *deviation* smooth
 /// (`s(g, x, bs="sz")`), or `None` for any other smooth.
 ///
@@ -187,10 +169,9 @@ fn smooth_is_owned_by_prior_term(owner: &SmoothTermSpec, target: &SmoothTermSpec
     // against the population smooth collapses it to zero (#1276). Identifiability
     // of the deviation comes from its own factor-level gate + penalty, handled
     // by `factor_by_level_gate` in design construction — not from ownership.
-    if let Some(target_gate) = factor_by_level_gate_of(target) {
-        if factor_by_level_gate_of(owner) != Some(target_gate) {
-            return false;
-        }
+    let gate = factor_by_level_gate(target);
+    if gate.is_some() && factor_by_level_gate(owner) != gate {
+        return false;
     }
     // A sum-to-zero factor deviation smooth is orthogonal to any owner that does
     // not vary with its grouping factor (its columns sum to zero across that

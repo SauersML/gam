@@ -2289,11 +2289,13 @@ pub(crate) fn fit_materialized_standard_with_notes(
 ///   the outcome of an experiment the engine chose to run.
 ///
 /// Every refinement proposes the whole chain level at once, jointly for the
-/// terms that fit the residual rank together, then alone in formula order. A
-/// term whose single refinement is not certified better, whose refit did not
-/// converge, or whose realized refinement is not nested, is closed and never
-/// proposed again, so the loop terminates after at most one rejected refit per
-/// term plus one accepted refit per level grown.
+/// terms that fit the residual rank together, then smooth by smooth in formula
+/// order. The levels of a factor `by=` are one smooth: a factor with twenty
+/// levels is one refit and not twenty. A smooth whose own refinement is not
+/// certified better, whose refit did not converge, or whose realized refinement
+/// is not nested, is closed and never proposed again, so the loop terminates
+/// after at most one rejected refit per smooth plus one accepted refit per
+/// level grown.
 fn finish_adaptive_spatial_fit(
     formula: &str,
     data: &Dataset,
@@ -2329,22 +2331,22 @@ fn finish_adaptive_spatial_fit(
         let term_count = current_standard.adaptive_bases.len();
         let spare_rank = spare_design_rank(current_standard, data);
 
-        let mut attempts: Vec<Vec<&AdaptiveRefinement>> = Vec::new();
+        let smooths = refined_smooths(&refinements, spare_rank, |term_index| {
+            &current_standard.resolvedspec.smooth_terms[term_index].basis
+        });
         let joint = joint_refinement_prefix(&refinements, spare_rank);
-        if joint.len() > 1 {
-            attempts.push(joint);
-        }
-        attempts.extend(refinements.iter().map(|refinement| vec![refinement]));
+        let joint = (joint.len() > smooths[0].len()).then_some((joint, false));
+        let smooths = smooths.into_iter().map(|smooth| (smooth, true));
 
         let mut accepted = None;
-        for attempt in attempts {
+        for (attempt, one_smooth) in joint.into_iter().chain(smooths) {
             if attempt
                 .iter()
                 .any(|refinement| !open[refinement.term_index])
             {
                 continue;
             }
-            let candidate_config = config_with_refinements(&config, term_count, &attempt);
+            let candidate_config = config_with_refinements(&config, term_count, attempt);
             // A refit that does not converge certifies nothing, which is the
             // same state as one that converges and certifies no criterion gain:
             // the absence of evidence that the larger basis is better. It used
@@ -2361,16 +2363,16 @@ fn finish_adaptive_spatial_fit(
             {
                 Ok(candidate) => candidate,
                 Err(error) => {
-                    declined.push(refinement_declined_note(&attempt, &error.to_string()));
-                    if let [single] = attempt.as_slice() {
-                        open[single.term_index] = false;
+                    declined.push(refinement_declined_note(attempt, &error.to_string()));
+                    if one_smooth {
+                        attempt.iter().for_each(|refinement| open[refinement.term_index] = false);
                     }
                     continue;
                 }
             };
             let Some(candidate_standard) = standard_result(&candidate) else {
                 return Err(refinement_failure(
-                    &attempt,
+                    attempt,
                     "the refinement refit changed estimator representation".to_string(),
                     None,
                 ));
@@ -2380,7 +2382,7 @@ fn finish_adaptive_spatial_fit(
             // differently, a knot that moved) is never compared, and its terms
             // are closed: there is no valid evidence statement about them.
             let not_nested =
-                non_nested_refinements(current_standard, candidate_standard, &attempt)?;
+                non_nested_refinements(current_standard, candidate_standard, attempt)?;
             if !not_nested.is_empty() {
                 for term_index in not_nested {
                     open[term_index] = false;
@@ -2395,8 +2397,8 @@ fn finish_adaptive_spatial_fit(
                 accepted = Some((candidate_config, candidate));
                 break;
             }
-            if let [single] = attempt.as_slice() {
-                open[single.term_index] = false;
+            if one_smooth {
+                attempt.iter().for_each(|refinement| open[refinement.term_index] = false);
             }
         }
         match accepted {
@@ -2515,7 +2517,7 @@ fn certified_evidence_gain(current: CertifiedEvidence, candidate_ceiling: f64) -
 fn non_nested_refinements(
     current: &StandardFitResult,
     candidate: &StandardFitResult,
-    attempt: &[&AdaptiveRefinement],
+    attempt: &[AdaptiveRefinement],
 ) -> Result<Vec<usize>, WorkflowError> {
     let freeze = |result: &StandardFitResult| {
         gam_terms::smooth::freeze_term_collection_from_design(&result.resolvedspec, &result.design)
@@ -2562,25 +2564,43 @@ fn non_nested_refinements(
 fn joint_refinement_prefix(
     refinements: &[AdaptiveRefinement],
     spare_rank: usize,
-) -> Vec<&AdaptiveRefinement> {
-    let mut used = 0usize;
-    let mut prefix = Vec::new();
-    for refinement in refinements {
-        match used.checked_add(refinement.added_width) {
-            Some(total) if total <= spare_rank => {
-                used = total;
-                prefix.push(refinement);
+) -> &[AdaptiveRefinement] {
+    let mut spare = spare_rank;
+    let fitting = refinements
+        .iter()
+        .take_while(|refinement| match spare.checked_sub(refinement.added_width) {
+            Some(rest) => {
+                spare = rest;
+                true
             }
-            _ => break,
-        }
-    }
-    prefix
+            None => false,
+        })
+        .count();
+    &refinements[..fitting]
+}
+
+/// `refinements` cut into the smooths of the formula: the levels of a factor `by=`
+/// together, unless the design's residual rank does not hold them all at once.
+fn refined_smooths<'a>(
+    refinements: &'a [AdaptiveRefinement],
+    spare_rank: usize,
+    basis: impl Fn(usize) -> &'a gam_terms::smooth::SmoothBasisSpec,
+) -> Vec<&'a [AdaptiveRefinement]> {
+    refinements
+        .chunk_by(|a, b| {
+            gam_terms::smooth::levels_of_one_smooth(basis(a.term_index), basis(b.term_index))
+        })
+        .flat_map(|levels| {
+            let whole = joint_refinement_prefix(levels, spare_rank).len() == levels.len();
+            levels.chunks(if whole { levels.len() } else { 1 })
+        })
+        .collect()
 }
 
 fn config_with_refinements(
     config: &FitConfig,
     term_count: usize,
-    refinements: &[&AdaptiveRefinement],
+    refinements: &[AdaptiveRefinement],
 ) -> FitConfig {
     let mut candidate = config.clone();
     let plan = candidate.adaptive_resolution.get_or_insert_with(Vec::new);
@@ -2594,14 +2614,14 @@ fn config_with_refinements(
 }
 
 fn refinement_failure(
-    refinements: &[&AdaptiveRefinement],
+    refinements: &[AdaptiveRefinement],
     reason: String,
     refit_failure: Option<WorkflowError>,
 ) -> WorkflowError {
     let join = |part: &dyn Fn(&AdaptiveRefinement) -> String| {
         refinements
             .iter()
-            .map(|refinement| part(refinement))
+            .map(part)
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -2620,7 +2640,7 @@ fn refinement_failure(
 /// The fit the caller receives is the certified incumbent, so this note is the
 /// only place the refused experiment is visible; printing it is what keeps
 /// "the engine stopped growing this basis" from being silent (#4529).
-fn refinement_declined_note(refinements: &[&AdaptiveRefinement], reason: &str) -> String {
+fn refinement_declined_note(refinements: &[AdaptiveRefinement], reason: &str) -> String {
     let proposals = refinements
         .iter()
         .map(|refinement| {

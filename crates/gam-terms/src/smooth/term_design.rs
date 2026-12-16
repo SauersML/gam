@@ -950,29 +950,12 @@ fn constraint_block_first_derivative(
     let n = data.nrows();
     let mut blocks = Vec::<Array2<f64>>::new();
     if chart.has_parametric_block {
-        if let Some((by_col, value_bits)) = factor_by_level_gate(termspec) {
+        if let Some(indicator) = factor_by_level_indicator(data, termspec)? {
             let slope_axes = factor_by_level_slope_axes(linear_terms, termspec);
             let mut derivative = Array2::<f64>::zeros((n, 1 + slope_axes.len()));
-            if slope_axes.contains(&deriv_col) {
-                let p_data = data.ncols();
-                if by_col >= p_data {
-                    gam_problem::bail_dim_basis!(
-                        "factor-by smooth term '{}' by column {by_col} out of bounds for \
-                         {p_data} columns",
-                        termspec.name
-                    );
-                }
-                let by = data.column(by_col);
-                let value_bits = gam_data::canonical_level_bits(f64::from_bits(value_bits));
-                for (j, &axis) in slope_axes.iter().enumerate() {
-                    if axis != deriv_col {
-                        continue;
-                    }
-                    for (row, &value) in by.iter().enumerate() {
-                        if gam_data::canonical_level_bits(value) == value_bits {
-                            derivative[[row, j + 1]] = 1.0;
-                        }
-                    }
+            for (j, &axis) in slope_axes.iter().enumerate() {
+                if axis == deriv_col {
+                    derivative.column_mut(j + 1).assign(&indicator);
                 }
             }
             blocks.push(derivative);
@@ -2472,7 +2455,7 @@ fn apply_global_smooth_identifiability(
 /// in the rest. The slope deviations are therefore projected out of each level
 /// smooth too, and carried once, by the `LevelSlopes` term `build_termspec`
 /// adds: `G − 1` contrast columns `(x − c)·Q[g, ·]` under ONE strength.
-fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
+pub(super) fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
     match &termspec.basis {
         SmoothBasisSpec::ByVariable {
             by_col,
@@ -2480,6 +2463,21 @@ fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
             ..
         } => Some((*by_col, *value_bits)),
         _ => None,
+    }
+}
+
+/// One on the rows of the level a [`factor_by_level_gate`] term is for and zero on the others.
+fn factor_by_level_indicator(
+    data: ArrayView2<'_, f64>,
+    termspec: &SmoothTermSpec,
+) -> Result<Option<Array1<f64>>, BasisError> {
+    match &termspec.basis {
+        SmoothBasisSpec::ByVariable {
+            by_col,
+            by: by @ ByVariableSpec::Level { .. },
+            ..
+        } => Ok(Some(column_product(data, &[*by_col])?.mapv_into(|value| by.factor(value)))),
+        _ => Ok(None),
     }
 }
 
@@ -2554,38 +2552,19 @@ fn build_parametric_constraint_block_for_term(
     termspec: &SmoothTermSpec,
 ) -> Result<Array2<f64>, BasisError> {
     let n = data.nrows();
-    let p_data = data.ncols();
 
     // Factor-by-level smooth: center against the gated level indicator `1_g`
     // so the within-level constant is removed (it belongs to the
     // treatment-coded factor main effect), and against `x·1_g` for every
     // handed-off slope axis (it belongs to the `LevelSlopes` term) — not
     // against the global `[1 | overlapping axes]`.
-    if let Some((by_col, value_bits)) = factor_by_level_gate(termspec) {
-        if by_col >= p_data {
-            gam_problem::bail_dim_basis!(
-                "factor-by smooth term '{}' by column {by_col} out of bounds for {p_data} columns",
-                termspec.name
-            );
-        }
+    if let Some(indicator) = factor_by_level_indicator(data, termspec)? {
         let slope_axes = factor_by_level_slope_axes(linear_terms, termspec);
-        if let Some(&axis) = slope_axes.iter().find(|&&axis| axis >= p_data) {
-            gam_problem::bail_dim_basis!(
-                "factor-by smooth term '{}' slope axis {axis} out of bounds for {p_data} columns",
-                termspec.name
-            );
-        }
         let mut c = Array2::<f64>::zeros((n, 1 + slope_axes.len()));
-        let by = data.column(by_col);
-        let value_bits = gam_data::canonical_level_bits(f64::from_bits(value_bits));
-        for (row, &value) in by.iter().enumerate() {
-            if gam_data::canonical_level_bits(value) == value_bits {
-                c[[row, 0]] = 1.0;
-                for (j, &axis) in slope_axes.iter().enumerate() {
-                    c[[row, j + 1]] = data[[row, axis]];
-                }
-            }
+        for (j, &axis) in slope_axes.iter().enumerate() {
+            c.column_mut(j + 1).assign(&(column_product(data, &[axis])? * &indicator));
         }
+        c.column_mut(0).assign(&indicator);
         return Ok(c);
     }
 

@@ -412,12 +412,13 @@ Python smooth override (`smooths=`) keeps its size. The cyclic default
 knot interval split once, unless a `domain=` or `knot_placement=` is given)
 and the harmonic `sphere` degree grow by the same loop. Thin-plate, Duchon,
 `curv`, `mjs` and Wahba `sphere` smooths with automatic centers in at most
-three dimensions (farthest-point placement) grow their center count, also
-inside `by=`. These do not grow: an explicit `k`/`knots`, a `by=` smooth of
-any non-radial basis (only the rows its gate selects support it), radial
-smooths whose center plan re-places every center (the equal-mass default
-above three dimensions, k-means, grid, spectral), and Matérn, which keeps
-its default count.
+three dimensions (farthest-point placement) grow their center count. A
+`by=` smooth grows as the smooth without `by=` does, from the rows it is
+fitted on: those of its level, or those where the variable is not zero. The
+levels of one factor grow together. These do not grow: an explicit
+`k`/`knots`, radial smooths whose center plan re-places every center (the
+equal-mass default above three dimensions, k-means, grid, spectral), and
+Matérn, which keeps its default count.
 
 ### Choosing `k` {#choosing-k}
 
@@ -437,9 +438,8 @@ close to the basis dimension is the symptom, and
 [`summary().basis_checks`](diagnostics.md#basis-checks)
 is the test: it looks for structure left in the residuals along the
 covariate. A small p-value means the basis ran out. For `s(x)`, drop the
-`k=` and let the default grow. A basis that never grows by itself (a
-non-radial `by=` smooth, a Matérn smooth, or any smooth with an explicit
-size) needs a larger `k`.
+`k=` and let the default grow. A basis that never grows by itself (a Matérn
+smooth, or any smooth with an explicit size) needs a larger `k`.
 
 ```python
 import numpy as np

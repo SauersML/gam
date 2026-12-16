@@ -6,6 +6,11 @@
   **Breaking:** `Model.basis_check(data)` is removed. It refitted the model to return the rows of
   `summary().basis_checks`.
 
+- **A `by=` smooth sizes its own basis.** The default basis of `s(x, by=g)` and `s(x, by=z)` was fixed
+  at about a dozen functions, while `s(x)` grew its basis for as long as the larger one fitted
+  better. A `by=` smooth now grows too, from the rows it is fitted on. The levels of a factor grow
+  together, so a factor with many levels costs one more fit, not one for each level.
+
 - **An anchored end replaces the intercept only where it sets the level.** `s(x, by=z,
   bc_left=anchored)` with a numeric `z` lost the model's intercept, although `f(x)*z` is zero at
   `z = 0`. With a factor `g` the formula got the main effect of `g` as well, which moved every curve

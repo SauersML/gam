@@ -156,6 +156,40 @@ fn factor_smooth_resolves_group_curves_beyond_a_fixed_basis_dimension() {
     );
 }
 
+/// `s(x, by=g)` has a curve for each level of `g` and `s(x, by=z)` a coefficient of `z`.
+/// Each is sized from the rows it is fitted on, as `s(x)` is.
+#[test]
+fn a_by_smooth_resolves_what_a_plain_smooth_does() {
+    let mut rng = StdRng::seed_from_u64(30782);
+    let ux = Uniform::new(0.0, 1.0).unwrap();
+    let noise = Normal::new(0.0, NOISE_SD).unwrap();
+    let (mut rows, mut by_level, mut by_value) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..2000 {
+        let x: f64 = ux.sample(&mut rng);
+        let z = 2.0 * ux.sample(&mut rng) - 1.0;
+        let wave = (2.0 * PI * 9.0 * x).sin();
+        let (level, curve) = if i % 2 == 0 { ("a", wave) } else { ("b", x) };
+        by_level.push(curve);
+        by_value.push(wave * z);
+        rows.push(vec![
+            num(x),
+            level.to_string(),
+            num(z),
+            num(curve + noise.sample(&mut rng)),
+            num(wave * z + noise.sample(&mut rng)),
+        ]);
+    }
+    let data = dataset(&["x", "g", "z", "y", "v"], &rows);
+    for (formula, truth) in [("y ~ s(x, by=g)", &by_level), ("v ~ s(x, by=z)", &by_value)] {
+        let (width, fitted) = fit(formula, &data);
+        let err = centered_rmse(&fitted, truth);
+        assert!(
+            err < RECOVERY_BOUND,
+            "{formula}: recovery RMSE {err:.4} (width {width}) must sit below {RECOVERY_BOUND}"
+        );
+    }
+}
+
 /// Legendre polynomial `P_l(t)` by the three-term recurrence.
 fn legendre(l: usize, t: f64) -> f64 {
     let (mut p0, mut p1) = (1.0, t);

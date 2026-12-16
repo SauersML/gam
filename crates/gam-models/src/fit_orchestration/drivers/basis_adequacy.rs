@@ -442,15 +442,10 @@ fn fitted_curves(
     data: ArrayView2<'_, f64>,
     rows: &[usize],
 ) -> Option<Vec<Vec<(usize, f64)>>> {
-    let level = gam_data::canonical_level_bits;
     let column = |col: usize| (col < data.ncols()).then(|| select_rows(data.column(col), rows));
     match basis {
         SmoothBasisSpec::ByVariable { inner, by_col, by } => {
-            let mut factor = column(*by_col)?;
-            if let gam_terms::smooth::ByVariableSpec::Level { value_bits, .. } = by {
-                let own = level(f64::from_bits(*value_bits));
-                factor.mapv_inplace(|value| f64::from(level(value) == own));
-            }
+            let factor = column(*by_col)?.mapv_into(|value| by.factor(value));
             let mut curves = fitted_curves(inner, data, rows)?;
             for curve in &mut curves {
                 curve.iter_mut().for_each(|(row, weight)| *weight *= factor[*row]);
@@ -461,7 +456,8 @@ fn fitted_curves(
         SmoothBasisSpec::FactorSmooth { spec } => {
             let mut levels = std::collections::BTreeMap::<u64, Vec<(usize, f64)>>::new();
             for (row, &value) in column(spec.group_col)?.iter().enumerate() {
-                levels.entry(level(value)).or_default().push((row, 1.0));
+                let level = gam_data::canonical_level_bits(value);
+                levels.entry(level).or_default().push((row, 1.0));
             }
             Some(levels.into_values().collect())
         }

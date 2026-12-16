@@ -2,7 +2,7 @@ use super::*;
 
 /// The standard workflow's per-term adaptive resolution plan and the
 /// observations each row carries, which size the pilot a missing entry starts
-/// at ([`gam_terms::smooth::smooth_identification_rows`]).
+/// at ([`gam_terms::smooth::starting_resolution`]).
 #[derive(Clone, Copy)]
 pub(crate) struct AdaptivePlan<'a> {
     pub(crate) resolutions: &'a [Option<gam_terms::smooth::AdaptiveResolution>],

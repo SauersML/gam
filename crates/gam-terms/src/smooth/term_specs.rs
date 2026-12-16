@@ -333,6 +333,20 @@ pub enum ByVariableSpec {
     Level { value_bits: u64, label: String },
 }
 
+impl ByVariableSpec {
+    /// What multiplies the smooth in a row whose `by=` value is `value`: the value itself, or
+    /// for a level one on its own rows and zero on the others.
+    pub fn factor(&self, value: f64) -> f64 {
+        let level = gam_data::canonical_level_bits;
+        match self {
+            Self::Numeric => value,
+            Self::Level { value_bits, .. } => {
+                f64::from(level(value) == level(f64::from_bits(*value_bits)))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorSmoothSpec {
     pub continuous_cols: Vec<usize>,
@@ -7047,19 +7061,7 @@ pub(crate) fn apply_by_variable_to_local_build(
             data.ncols()
         );
     }
-    let weights = match by {
-        ByVariableSpec::Numeric => data.column(by_col).to_owned(),
-        ByVariableSpec::Level { value_bits, .. } => {
-            let value_bits = gam_data::canonical_level_bits(f64::from_bits(*value_bits));
-            data.column(by_col).mapv(|value| {
-                if gam_data::canonical_level_bits(value) == value_bits {
-                    1.0
-                } else {
-                    0.0
-                }
-            })
-        }
-    };
+    let weights = data.column(by_col).mapv(|value| by.factor(value));
     if weights.iter().any(|value| !value.is_finite()) {
         crate::bail_invalid_basis!(
             "by-variable smooth term '{term_name}' has non-finite by-column values"

@@ -7,7 +7,7 @@ use crate::basis::{MaternBasisSpec, OperatorPenaltySpec, PenaltySource};
 use crate::smooth::ShapeConstraint;
 use crate::inference::formula_dsl::parse_formula;
 use gam_data::{DataSchema, SchemaColumn};
-use ndarray::{Array1, Array2, array};
+use ndarray::{Array1, Array2, array, s};
 use std::collections::BTreeMap;
 
 /// #2293 regression: distinct-value counting for factor levels must route
@@ -1731,10 +1731,12 @@ fn weighted_rows_start_the_loop_where_their_replication_does() {
         .basis
         .clone();
     let excluded = Array1::from_iter((0..n).map(|i| if i % 2 == 0 { 0.0 } else { 1.0 }));
-    assert_eq!(
-        crate::smooth::smooth_identification_rows(&basis, weighted.values.view(), Some(excluded.view())),
-        n / 2
-    );
+    let start = |observations: Option<ArrayView1<'_, f64>>, rows: usize| {
+        let data = weighted.values.slice(s![..rows, ..]);
+        crate::smooth::starting_resolution(&basis, data, observations)
+    };
+    assert_eq!(start(Some(excluded.view()), n), start(None, n / 2));
+    assert_ne!(start(None, n), start(None, n / 2), "the two row counts start apart");
 }
 
 /// The provisioned open B-spline default: `unique / 4` internal knots, held
@@ -4338,6 +4340,42 @@ fn by_level_radial_univariate_floor_sizes_from_the_smallest_level_3179() {
         start(&ds_small, "y ~ s(x, bs=duchon)"),
         "the loop must start a by-level duchon(x) where the smallest level's own starts"
     );
+}
+
+/// A `by=` smooth is sized from the rows it is fitted on: those of its level, or those
+/// where the variable is not zero. The levels of one factor are one smooth.
+#[test]
+fn a_by_smooth_is_sized_from_its_own_rows() {
+    use crate::smooth::{
+        AdaptiveResolution, adaptive_resolution_support, levels_of_one_smooth, starting_resolution,
+    };
+    let n = 900;
+    let rows = (0..n).map(|i| {
+        let x = i as f64 / n as f64;
+        vec![x.sin(), x, f64::from(u8::from(i % 3 == 0)), f64::from(u8::from(i % 9 != 0))]
+    });
+    let mut ds = continuous_dataset(&["y", "x", "g", "z"], rows.collect());
+    ds.column_kinds[2] = ColumnKindTag::Categorical;
+    ds.schema.columns[2].kind = ColumnKindTag::Categorical;
+    ds.schema.columns[2].levels = vec!["a".into(), "b".into()];
+    let spec = build_formula("y ~ s(x, by=g) + s(x, by=z) + s(x)", &ds);
+    let bases: Vec<_> = spec.smooth_terms.iter().map(|term| &term.basis).collect();
+    assert_eq!(bases.len(), 4);
+    for (basis, rows) in bases.iter().zip([600, 300, 800, 900]) {
+        let knots = pilot_internal_knots(rows, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER);
+        assert_eq!(
+            starting_resolution(basis, ds.values.view(), None),
+            Some(AdaptiveResolution::InternalKnots(knots)),
+            "{rows} rows"
+        );
+        assert_eq!(
+            adaptive_resolution_support(basis, ds.values.view()),
+            Some(AdaptiveResolution::InternalKnots(rows - DEFAULT_BSPLINE_DEGREE - 1))
+        );
+    }
+    assert!(levels_of_one_smooth(bases[0], bases[1]));
+    assert!(!levels_of_one_smooth(bases[1], bases[2]));
+    assert!(!levels_of_one_smooth(bases[2], bases[3]));
 }
 
 /// A continuous `by=` smooth is a varying coefficient `f(x)·z` whose constant
