@@ -3020,6 +3020,8 @@ fn fit_bounded_term_collection_with_design(
     // dispersion `phi` must satisfy `phi = RSS / (n - edf)`, the stationarity
     // condition of the Laplace criterion in `phi`, solved for below.
     let p_fit = fit_design.ncols();
+    // A row of weight zero says nothing about the scale, so it doesn't count.
+    let n_obs = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
     let profiles_gaussian_scale = matches!(
         resolved_likelihood_scale,
         gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
@@ -3061,7 +3063,6 @@ fn fit_bounded_term_collection_with_design(
             fit: UnifiedFitResult,
             adapter: BoundedLinearFamily,
         }
-        let n_obs = y.len() as f64;
         let measure = |phi: f64,
                        fit: UnifiedFitResult,
                        adapter: BoundedLinearFamily|
@@ -3297,7 +3298,7 @@ fn fit_bounded_term_collection_with_design(
     ) {
         Some(certified_profiled_gaussian_scale(
             deviance,
-            y.len() as f64 - edf_total,
+            n_obs - edf_total,
             "bounded Gaussian",
         )?)
     } else {

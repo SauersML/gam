@@ -873,6 +873,81 @@ mod adaptive_bounded_duchon_tests {
         }
     }
 
+    /// A row of weight zero says nothing, so a bounded fit with such rows has the criterion, the
+    /// scale and the covariance of the fit without them. Both columns repeat a pattern of ±1 that
+    /// the 40 extra rows continue, which leaves the means and spreads the fit solves in as they
+    /// are. Counted as observations, these rows would take the variance down by about 40 %.
+    #[test]
+    fn rows_of_weight_zero_change_nothing_in_a_bounded_fit() {
+        let column = |name: &str, feature: usize, ridge: bool, geometry| LinearTermSpec {
+            name: name.to_string(),
+            feature_col: feature,
+            feature_cols: vec![feature],
+            categorical_levels: vec![],
+            double_penalty: ridge,
+            coefficient_geometry: geometry,
+            coefficient_min: None,
+            coefficient_max: None,
+            frozen_function_mass: None,
+        };
+        let bounds = LinearCoefficientGeometry::Bounded {
+            min: 0.0,
+            max: 1.0,
+            prior: BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 },
+        };
+        let spec = TermCollectionSpec {
+            linear_terms: vec![
+                column("x", 0, false, bounds),
+                column("z", 1, true, LinearCoefficientGeometry::Unconstrained),
+            ],
+            random_effect_terms: vec![],
+            smooth_terms: vec![],
+            level: Default::default(),
+        };
+        let n = 60usize;
+        let fit = |extra: usize, compute_inference: bool| {
+            let data = Array2::from_shape_fn((n + extra, 2), |(i, j)| {
+                let up = if j == 0 { i % 2 == 0 } else { i % 4 < 2 };
+                if up { 1.0 } else { -1.0 }
+            });
+            let y = Array1::from_shape_fn(n + extra, |i| {
+                let noise = 0.2 * (37.0 * i as f64).sin();
+                let weighted = 0.3 + 0.6 * data[[i, 0]] - 0.4 * data[[i, 1]] + noise;
+                if i < n { weighted } else { 50.0 + i as f64 }
+            });
+            let weights = Array1::from_shape_fn(n + extra, |i| if i < n { 2.0 } else { 0.0 });
+            fit_term_collection_forspec(
+                data.view(),
+                y.view(),
+                weights.view(),
+                Array1::zeros(n + extra).view(),
+                &spec,
+                LikelihoodSpec::gaussian_identity(),
+                &FitOptions { compute_inference, ..FitOptions::default() },
+            )
+            .expect("bounded gaussian fit")
+            .fit
+        };
+        for inference in [true, false] {
+            let (alone, padded) = (fit(0, inference), fit(40, inference));
+            let same = |what: &str, a: f64, b: f64| {
+                assert!(
+                    (a - b).abs() < 1e-4 * a.abs(),
+                    "inference {inference}, {what}: {a} without the rows of weight zero, {b} with"
+                );
+            };
+            same("criterion", fit_score(&alone), fit_score(&padded));
+            same("standard deviation", alone.standard_deviation, padded.standard_deviation);
+            if inference {
+                let a = alone.beta_covariance().expect("covariance");
+                let b = padded.beta_covariance().expect("covariance");
+                for i in 0..a.nrows() {
+                    same("variance of a coefficient", a[[i, i]], b[[i, i]]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn term_collection_design_emits_linear_coefficient_constraints() {
         let data = array![[0.0], [1.0], [2.0], [3.0]];
