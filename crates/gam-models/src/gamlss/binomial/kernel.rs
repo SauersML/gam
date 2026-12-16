@@ -24,9 +24,6 @@ pub(crate) struct NonWiggleQDerivs {
     pub(crate) q_ll: f64,
     pub(crate) q_tl_ls: f64,
     pub(crate) q_ll_ls: f64,
-    /// `∂_t ∂²_ls q` and `∂³_ls q`: every further `η_ls` derivative flips the sign (#2677).
-    pub(crate) q_tl_ls_ls: f64,
-    pub(crate) q_ll_ls_ls: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -53,8 +50,6 @@ pub(crate) fn nonwiggle_q_derivs(eta_t: f64, sigma: f64) -> NonWiggleQDerivs {
     let q_ll = -eta_t * inv_sigma;
     let q_tl_ls = -inv_sigma;
     let q_ll_ls = eta_t * inv_sigma;
-    let q_tl_ls_ls = inv_sigma;
-    let q_ll_ls_ls = -eta_t * inv_sigma;
     NonWiggleQDerivs {
         q_t,
         q_ls,
@@ -62,8 +57,6 @@ pub(crate) fn nonwiggle_q_derivs(eta_t: f64, sigma: f64) -> NonWiggleQDerivs {
         q_ll,
         q_tl_ls,
         q_ll_ls,
-        q_tl_ls_ls,
-        q_ll_ls_ls,
     }
 }
 
@@ -309,42 +302,6 @@ pub(crate) fn binomial_expected_q_information_derivatives(
     certify(f, f1, f2)
 }
 
-pub(crate) fn binomial_expected_location_scale_second_coefficients(
-    q: NonWiggleQDerivs,
-    f: f64,
-    f1: f64,
-    f2: f64,
-    d_eta_t_u: f64,
-    d_eta_ls_u: f64,
-    d_eta_t_v: f64,
-    d_eta_ls_v: f64,
-) -> (f64, f64, f64) {
-    let u = nonwiggle_q_directional(q, d_eta_t_u, d_eta_ls_u);
-    let v = nonwiggle_q_directional(q, d_eta_t_v, d_eta_ls_v);
-    let q_uv = q.q_tl * (d_eta_t_u * d_eta_ls_v + d_eta_t_v * d_eta_ls_u)
-        + q.q_ll * d_eta_ls_u * d_eta_ls_v;
-    let q_t_uv = q.q_tl_ls * d_eta_ls_u * d_eta_ls_v;
-    let q_ls_uv = q.q_tl_ls * (d_eta_ls_u * d_eta_t_v + d_eta_ls_v * d_eta_t_u)
-        + q.q_ll_ls * d_eta_ls_u * d_eta_ls_v;
-    let scalar = f2 * u.delta_q * v.delta_q + f1 * q_uv;
-    let tt = scalar * q.q_t * q.q_t
-        + 2.0 * f1 * u.delta_q * q.q_t * v.delta_q_t
-        + 2.0 * f1 * v.delta_q * q.q_t * u.delta_q_t
-        + 2.0 * f * (q.q_t * q_t_uv + u.delta_q_t * v.delta_q_t);
-    let tl = scalar * q.q_t * q.q_ls
-        + f1 * u.delta_q * (v.delta_q_t * q.q_ls + q.q_t * v.delta_q_ls)
-        + f1 * v.delta_q * (u.delta_q_t * q.q_ls + q.q_t * u.delta_q_ls)
-        + f * (q_t_uv * q.q_ls
-            + q.q_t * q_ls_uv
-            + u.delta_q_t * v.delta_q_ls
-            + v.delta_q_t * u.delta_q_ls);
-    let ll = scalar * q.q_ls * q.q_ls
-        + 2.0 * f1 * u.delta_q * q.q_ls * v.delta_q_ls
-        + 2.0 * f1 * v.delta_q * q.q_ls * u.delta_q_ls
-        + 2.0 * f * (q.q_ls * q_ls_uv + u.delta_q_ls * v.delta_q_ls);
-    (tt, tl, ll)
-}
-
 /// `(f, f′, f″, f‴)` of the per-row expected information in q, `f = w·μ′²/(μ(1−μ))`:
 /// [`binomial_expected_q_information_derivatives`] through one more order, from the inverse
 /// link's fourth derivative `d4 = μ⁗`, by the same quotient algebra so the four stay one
@@ -390,85 +347,123 @@ pub(crate) fn binomial_expected_q_information_third_derivatives(
     Ok((f, f1, f2, f3))
 }
 
-/// Row coefficients `(tt, tl, ll)` of the expected information's third directional derivative
-/// `D³I[u, v, w]` for the non-wiggle map `q = −η_t·e^{−η_ls}`: each row's `I_ab = f(q)·q_a·q_b`
-/// differentiated along three predictor perturbations `[d_eta_t, d_eta_ls]`. By the product rule
-/// every direction lands on one of the three factors. The `f(q)` factor differentiates through
-/// the set partitions of the directions it receives (Faà di Bruno), with `f = [f, f′, f″, f‴]`,
-/// and every partial of the map beyond first order is a pure `η_ls` derivative, since `q` is
-/// linear in `η_t` (#2677).
-pub(crate) fn binomial_expected_location_scale_third_coefficients(
-    q: NonWiggleQDerivs,
-    f: [f64; 4],
-    directions: [[f64; 2]; 3],
-) -> (f64, f64, f64) {
-    let t = |index: usize| directions[index][0];
-    let ls = |index: usize| directions[index][1];
-    let members = |mask: usize| (0..3usize).filter(move |&bit| mask & (1 << bit) != 0);
-    let ls_product = |mask: usize| members(mask).map(ls).product::<f64>();
-    // Σ over the members of the mask of the product that reads that one member through `t`
-    // and every other member through `ls`.
-    let one_t_rest_ls = |mask: usize| {
-        members(mask)
-            .map(|chosen| {
-                members(mask)
-                    .map(|index| if index == chosen { t(index) } else { ls(index) })
-                    .product::<f64>()
-            })
-            .sum::<f64>()
-    };
-    // Directional derivatives of q along the directions of a non-empty mask.
-    let q_along = |mask: usize| match mask.count_ones() {
-        1 => {
-            let index = mask.trailing_zeros() as usize;
-            q.q_t * t(index) + q.q_ls * ls(index)
-        }
-        2 => q.q_tl * one_t_rest_ls(mask) + q.q_ll * ls_product(mask),
-        _ => q.q_tl_ls * one_t_rest_ls(mask) + q.q_ll_ls * ls_product(mask),
-    };
-    // Directional derivatives of the partials `q_t` and `q_ls` along a possibly empty mask.
-    let q_t_along = |mask: usize| match mask.count_ones() {
-        0 => q.q_t,
-        1 => q.q_tl * ls_product(mask),
-        2 => q.q_tl_ls * ls_product(mask),
-        _ => q.q_tl_ls_ls * ls_product(mask),
-    };
-    let q_ls_along = |mask: usize| match mask.count_ones() {
-        0 => q.q_ls,
-        1 => q.q_tl * one_t_rest_ls(mask) + q.q_ll * ls_product(mask),
-        2 => q.q_tl_ls * one_t_rest_ls(mask) + q.q_ll_ls * ls_product(mask),
-        _ => q.q_tl_ls_ls * one_t_rest_ls(mask) + q.q_ll_ls_ls * ls_product(mask),
-    };
-    let f_along = |mask: usize| match mask.count_ones() {
-        0 => f[0],
-        1 => f[1] * q_along(mask),
-        2 => {
-            let low = mask & mask.wrapping_neg();
-            let high = mask ^ low;
-            f[2] * q_along(low) * q_along(high) + f[1] * q_along(mask)
-        }
-        _ => {
-            f[3] * q_along(1) * q_along(2) * q_along(4)
-                + f[2]
-                    * (q_along(3) * q_along(4) + q_along(5) * q_along(2) + q_along(6) * q_along(1))
-                + f[1] * q_along(7)
-        }
-    };
-    let (mut tt, mut tl, mut ll) = (0.0, 0.0, 0.0);
-    for assignment in 0..27usize {
-        let mut masks = [0usize; 3];
-        let mut code = assignment;
-        for direction in 0..3usize {
-            masks[code % 3] |= 1 << direction;
-            code /= 3;
-        }
-        let [f_mask, first_mask, second_mask] = masks;
-        let scalar = f_along(f_mask);
-        tt += scalar * q_t_along(first_mask) * q_t_along(second_mask);
-        tl += scalar * q_t_along(first_mask) * q_ls_along(second_mask);
-        ll += scalar * q_ls_along(first_mask) * q_ls_along(second_mask);
+// One row's expected information is `I_ab(η) = f(q)·q_a·q_b`. It is not the
+// Hessian of a scalar in `η` (#2353), but at every `η` it is the Hessian in `δ`
+// at `δ = 0` of
+//
+//     ½·f(q(η))·(q(η + δ) − q(η))²,
+//
+// since the squared factor vanishes there. This row therefore owns the
+// information and every directional derivative of it: the matrix axes move `δ`,
+// the directions move `η`, which both copies of the map read (#932).
+//
+// `η` is measured from the row's own predictors, `q(τ, λ) = (q0 − τ)·e^{−λ}`,
+// with the threshold in units of the row's σ, so `1/σ` scales a direction or a
+// matrix axis once instead of entering every channel. `f` enters through its
+// Taylor polynomial in `q(η) − q0`, exact through the third directional
+// derivative at `η = 0`.
+row_atom! {
+    fn binomial_ls_information_row [order2_at_zero, third_at_zero, fourth_at_zero, fifth_at_zero](
+        delta_threshold, delta_log_sigma | threshold, log_sigma;
+        q0: f64, f: f64, f1: f64, f2: f64, f3: f64
+    ) {
+        0.5 * (f
+            + f1 * ((q0 - threshold) * exp(-log_sigma) - q0)
+            + 0.5 * f2
+                * ((q0 - threshold) * exp(-log_sigma) - q0)
+                * ((q0 - threshold) * exp(-log_sigma) - q0)
+            + f3 / 6.0
+                * ((q0 - threshold) * exp(-log_sigma) - q0)
+                * ((q0 - threshold) * exp(-log_sigma) - q0)
+                * ((q0 - threshold) * exp(-log_sigma) - q0))
+            * ((q0 - threshold - delta_threshold) * exp(-log_sigma - delta_log_sigma)
+                - (q0 - threshold) * exp(-log_sigma))
+            * ((q0 - threshold - delta_threshold) * exp(-log_sigma - delta_log_sigma)
+                - (q0 - threshold) * exp(-log_sigma))
     }
-    (tt, tl, ll)
+}
+
+/// One row of the binomial location-scale expected information: the map point
+/// `q0 = −η_t/σ` and the information stack `(f, f′, f″, f‴)` there. Each method
+/// returns the row coefficients `[tt, tl, ll]` over the predictors
+/// `(η_t, η_ls)`, the last three along predictor directions `[d_η_t, d_η_ls]`.
+#[derive(Clone, Copy)]
+pub(crate) struct BinomialLsInformationRow {
+    pub(crate) q0: f64,
+    pub(crate) inv_sigma: f64,
+    pub(crate) stack: [f64; 4],
+}
+
+impl BinomialLsInformationRow {
+    #[inline(always)]
+    fn direction(&self, [d_eta_t, d_eta_ls]: [f64; 2]) -> [f64; 2] {
+        [self.inv_sigma * d_eta_t, d_eta_ls]
+    }
+
+    #[inline(always)]
+    fn coefficients(&self, tt: f64, tl: f64, ll: f64) -> [f64; 3] {
+        [
+            self.inv_sigma * (self.inv_sigma * tt),
+            self.inv_sigma * tl,
+            ll,
+        ]
+    }
+
+    #[inline(always)]
+    pub(crate) fn information(&self) -> [f64; 3] {
+        let [f, f1, f2, f3] = self.stack;
+        let row = binomial_ls_information_row_order2_at_zero(self.q0, f, f1, f2, f3);
+        self.coefficients(
+            row.hessian_at(0, 0),
+            row.hessian_at(0, 1),
+            row.hessian_at(1, 1),
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn first_directional(&self, u: [f64; 2]) -> [f64; 3] {
+        let [f, f1, f2, f3] = self.stack;
+        let [[tt, tl], [_, ll]] = binomial_ls_information_row_third_contracted_at_zero(
+            self.q0,
+            f,
+            f1,
+            f2,
+            f3,
+            &self.direction(u),
+        );
+        self.coefficients(tt, tl, ll)
+    }
+
+    #[inline(always)]
+    pub(crate) fn second_directional(&self, u: [f64; 2], v: [f64; 2]) -> [f64; 3] {
+        let [f, f1, f2, f3] = self.stack;
+        let [[tt, tl], [_, ll]] = binomial_ls_information_row_fourth_contracted_at_zero(
+            self.q0,
+            f,
+            f1,
+            f2,
+            f3,
+            &self.direction(u),
+            &self.direction(v),
+        );
+        self.coefficients(tt, tl, ll)
+    }
+
+    #[inline(always)]
+    pub(crate) fn third_directional(&self, u: [f64; 2], v: [f64; 2], w: [f64; 2]) -> [f64; 3] {
+        let [f, f1, f2, f3] = self.stack;
+        let [[tt, tl], [_, ll]] = binomial_ls_information_row_fifth_contracted_at_zero(
+            self.q0,
+            f,
+            f1,
+            f2,
+            f3,
+            &self.direction(u),
+            &self.direction(v),
+            &self.direction(w),
+        );
+        self.coefficients(tt, tl, ll)
+    }
 }
 
 pub(crate) fn binomial_location_scalerow(
@@ -1368,6 +1363,160 @@ mod row_program_oracle_tests {
         assert!(!channel_agrees(f64::NAN, f64::NAN, majorant));
         assert!(!channel_agrees(f64::INFINITY, f64::INFINITY, majorant));
         assert!(!channel_agrees(f64::NEG_INFINITY, channel, majorant));
+    }
+}
+
+#[cfg(test)]
+mod information_row_932_tests {
+    //! `binomial_ls_information_row` against the product-rule coefficients it
+    //! replaced, for agreement in every build and for speed in the release
+    //! profile. The third directional derivative is graded by differencing the
+    //! second (`..._third_directional_matches_difference_of_second_2677`).
+    use super::*;
+    use gam_math::paired_timing::{SpeedGate, paired_interleaved};
+
+    #[derive(Clone, Copy)]
+    struct Row {
+        eta_t: f64,
+        sigma: f64,
+        stack: [f64; 4],
+        u: [f64; 2],
+        v: [f64; 2],
+    }
+
+    /// Logistic threshold-scale rows with the information stack `w·(p, p′, p″, p‴)`,
+    /// `p = μ(1 − μ)`.
+    fn rows() -> Vec<Row> {
+        (0..512)
+            .map(|index| {
+                let x = f64::from(index);
+                let eta_t = 1.6 * (x * 0.17 + 0.3).sin() - 0.4 * (x * 0.09).cos();
+                let sigma = (0.8 * (x * 0.11 + 0.2).sin() - 0.25 * (x * 0.07).cos()).exp();
+                let weight = 0.55 + 0.45 * (x * 0.19 + 1.0).sin().abs();
+                let mu = 1.0 / (1.0 + (eta_t / sigma).exp());
+                let p = mu * (1.0 - mu);
+                let slope = 1.0 - 2.0 * mu;
+                Row {
+                    eta_t,
+                    sigma,
+                    stack: [1.0, slope, 1.0 - 6.0 * p, slope * (1.0 - 12.0 * p)]
+                        .map(|factor| weight * p * factor),
+                    u: [0.7 * (x * 0.23 + 0.4).cos(), -0.6 * (x * 0.29 + 0.1).sin()],
+                    v: [-0.5 * (x * 0.21 + 0.9).sin(), 0.8 * (x * 0.27 + 0.5).cos()],
+                }
+            })
+            .collect()
+    }
+
+    fn information_row(row: &Row) -> BinomialLsInformationRow {
+        BinomialLsInformationRow {
+            q0: binomial_location_scale_q0(row.eta_t, row.sigma),
+            inv_sigma: row.sigma.recip(),
+            stack: row.stack,
+        }
+    }
+
+    fn hand_first(row: &Row) -> [f64; 3] {
+        let [f, f1, _, _] = row.stack;
+        let q = nonwiggle_q_derivs(row.eta_t, row.sigma);
+        let u = nonwiggle_q_directional(q, row.u[0], row.u[1]);
+        [
+            f1 * u.delta_q * q.q_t * q.q_t + 2.0 * f * q.q_t * u.delta_q_t,
+            f1 * u.delta_q * q.q_t * q.q_ls + f * (u.delta_q_t * q.q_ls + q.q_t * u.delta_q_ls),
+            f1 * u.delta_q * q.q_ls * q.q_ls + 2.0 * f * q.q_ls * u.delta_q_ls,
+        ]
+    }
+
+    fn hand_second(row: &Row) -> [f64; 3] {
+        let [f, f1, f2, _] = row.stack;
+        let q = nonwiggle_q_derivs(row.eta_t, row.sigma);
+        let ([u_t, u_ls], [v_t, v_ls]) = (row.u, row.v);
+        let u = nonwiggle_q_directional(q, u_t, u_ls);
+        let v = nonwiggle_q_directional(q, v_t, v_ls);
+        let q_uv = q.q_tl * (u_t * v_ls + v_t * u_ls) + q.q_ll * u_ls * v_ls;
+        let q_t_uv = q.q_tl_ls * u_ls * v_ls;
+        let q_ls_uv = q.q_tl_ls * (u_ls * v_t + v_ls * u_t) + q.q_ll_ls * u_ls * v_ls;
+        let scalar = f2 * u.delta_q * v.delta_q + f1 * q_uv;
+        [
+            scalar * q.q_t * q.q_t
+                + 2.0 * f1 * u.delta_q * q.q_t * v.delta_q_t
+                + 2.0 * f1 * v.delta_q * q.q_t * u.delta_q_t
+                + 2.0 * f * (q.q_t * q_t_uv + u.delta_q_t * v.delta_q_t),
+            scalar * q.q_t * q.q_ls
+                + f1 * u.delta_q * (v.delta_q_t * q.q_ls + q.q_t * v.delta_q_ls)
+                + f1 * v.delta_q * (u.delta_q_t * q.q_ls + q.q_t * u.delta_q_ls)
+                + f * (q_t_uv * q.q_ls
+                    + q.q_t * q_ls_uv
+                    + u.delta_q_t * v.delta_q_ls
+                    + v.delta_q_t * u.delta_q_ls),
+            scalar * q.q_ls * q.q_ls
+                + 2.0 * f1 * u.delta_q * q.q_ls * v.delta_q_ls
+                + 2.0 * f1 * v.delta_q * q.q_ls * u.delta_q_ls
+                + 2.0 * f * (q.q_ls * q_ls_uv + u.delta_q_ls * v.delta_q_ls),
+        ]
+    }
+
+    fn assert_agree(
+        order: &str,
+        rows: &[Row],
+        derived: impl Fn(&Row) -> [f64; 3],
+        hand: impl Fn(&Row) -> [f64; 3],
+    ) {
+        let (mut scale, mut worst) = (0.0_f64, 0.0_f64);
+        for row in rows {
+            for (got, want) in derived(row).into_iter().zip(hand(row)) {
+                scale = scale.max(want.abs());
+                worst = worst.max((got - want).abs());
+            }
+        }
+        assert!(scale > 0.1, "{order}: the rows are too flat to grade ({scale:e})");
+        assert!(
+            worst <= 32.0 * f64::EPSILON * scale,
+            "{order}: worst difference {worst:e} at scale {scale:e}"
+        );
+    }
+
+    /// One pass over the rows, each moved by the nudge so none can be hoisted.
+    fn pass(rows: &[Row], nudge: f64, coefficients: impl Fn(&Row) -> [f64; 3]) -> f64 {
+        rows.iter()
+            .map(|row| {
+                let nudged = Row {
+                    eta_t: row.eta_t + nudge,
+                    ..*row
+                };
+                coefficients(&nudged).iter().sum::<f64>()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn information_row_matches_and_outruns_the_product_rule_932() {
+        let rows = rows();
+        let first = |row: &Row| information_row(row).first_directional(row.u);
+        let second = |row: &Row| information_row(row).second_directional(row.u, row.v);
+        assert_agree("first", &rows, first, hand_first);
+        assert_agree("second", &rows, second, hand_second);
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let mut gate = SpeedGate::open("BINOMIAL-LS-INFO-932");
+        let timing = paired_interleaved(
+            15,
+            256,
+            0x932_0_B1F1,
+            |nudge| pass(&rows, nudge, first),
+            |nudge| pass(&rows, nudge, hand_first),
+        );
+        gate.faster("order=first", &timing, "derived", "hand");
+        let timing = paired_interleaved(
+            15,
+            256,
+            0x932_0_B1F2,
+            |nudge| pass(&rows, nudge, second),
+            |nudge| pass(&rows, nudge, hand_second),
+        );
+        gate.faster("order=second", &timing, "derived", "hand");
+        gate.finish();
     }
 }
 

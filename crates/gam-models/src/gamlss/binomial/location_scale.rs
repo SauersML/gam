@@ -202,157 +202,129 @@ impl BinomialLocationScaleFamily {
         )
     }
 
-    pub(crate) fn expected_joint_information_from_designs(
+    /// `map(i, row)` over the rows of the expected joint information at the current predictors.
+    /// The last stack entry costs one more inverse-link derivative, so it is formed only for a
+    /// `third` directional derivative and is zero otherwise.
+    fn map_expected_information_rows<T: Send>(
         &self,
         block_states: &[ParameterBlockState],
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
+        third: bool,
+        map: impl Fn(usize, BinomialLsInformationRow) -> T + Sync,
+    ) -> Result<Vec<T>, String> {
         validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if eta_t.len() != n
-            || eta_ls.len() != n
-            || self.weights.len() != n
-            || x_t.nrows() != n
-            || x_ls.nrows() != n
-        {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialLocationScaleFamily expected information input size mismatch"
-                    .to_string(),
-            }
-            .into());
-        }
         let core = binomial_location_scale_core(
             &self.y,
             &self.weights,
-            eta_t,
-            eta_ls,
+            &block_states[Self::BLOCK_T].eta,
+            &block_states[Self::BLOCK_LOG_SIGMA].eta,
             None,
             &self.link_kind,
         )?;
-        let rows: Vec<(f64, f64, f64)> = (0..n)
+        (0..self.y.len())
             .into_par_iter()
-            .map(|i| -> Result<_, String> {
-                let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
-                let (f, _, _) = binomial_expected_q_information_derivatives(
-                    self.weights[i],
-                    core.q0[i],
-                    &self.link_kind,
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                )?;
-                Ok((f * q.q_t * q.q_t, f * q.q_t * q.q_ls, f * q.q_ls * q.q_ls))
+            .map(|i| -> Result<T, String> {
+                let q0 = core.q0[i];
+                let stack = if third {
+                    let d4 =
+                        gam_solve::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(
+                            &self.link_kind,
+                            q0,
+                        )
+                        .map_err(|error| {
+                            format!(
+                                "binomial location-scale inverse-link fourth derivative failed at row {i}: {error}"
+                            )
+                        })?;
+                    binomial_expected_q_information_third_derivatives(
+                        self.weights[i],
+                        q0,
+                        &self.link_kind,
+                        core.mu[i],
+                        core.dmu_dq[i],
+                        core.d2mu_dq2[i],
+                        core.d3mu_dq3[i],
+                        d4,
+                    )
+                    .map(|(f, f1, f2, f3)| [f, f1, f2, f3])
+                } else {
+                    binomial_expected_q_information_derivatives(
+                        self.weights[i],
+                        q0,
+                        &self.link_kind,
+                        core.mu[i],
+                        core.dmu_dq[i],
+                        core.d2mu_dq2[i],
+                        core.d3mu_dq3[i],
+                    )
+                    .map(|(f, f1, f2)| [f, f1, f2, 0.0])
+                }
+                .map_err(|error| format!("binomial location-scale row {i}: {error}"))?;
+                Ok(map(
+                    i,
+                    BinomialLsInformationRow {
+                        q0,
+                        inv_sigma: core.sigma[i].recip(),
+                        stack,
+                    },
+                ))
             })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut coeff_tt = Array1::<f64>::zeros(n);
-        let mut coeff_tl = Array1::<f64>::zeros(n);
-        let mut coeff_ll = Array1::<f64>::zeros(n);
-        for (i, (tt, tl, ll)) in rows.into_iter().enumerate() {
-            coeff_tt[i] = tt;
-            coeff_tl[i] = tl;
-            coeff_ll[i] = ll;
-        }
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let total = pt + pls;
-        let h_tt = xt_diag_x_dense(x_t, &coeff_tt)?;
-        let h_tl = xt_diag_y_dense(x_t, &coeff_tl, x_ls)?;
-        let h_ll = xt_diag_x_dense(x_ls, &coeff_ll)?;
-        let mut h = Array2::<f64>::zeros((total, total));
-        h.slice_mut(s![0..pt, 0..pt]).assign(&h_tt);
-        h.slice_mut(s![0..pt, pt..total]).assign(&h_tl);
-        h.slice_mut(s![pt..total, pt..total]).assign(&h_ll);
-        mirror_upper_to_lower(&mut h);
-        Ok(Some(h))
+            .collect()
     }
 
-    pub(crate) fn expected_joint_information_directional_from_designs(
+    /// The predictor perturbations `[X_t·d_t, X_ls·d_ls]` of one coefficient direction.
+    fn predictor_direction(
         &self,
-        block_states: &[ParameterBlockState],
         x_t: &Array2<f64>,
         x_ls: &Array2<f64>,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if eta_t.len() != n
-            || eta_ls.len() != n
-            || self.weights.len() != n
-            || x_t.nrows() != n
-            || x_ls.nrows() != n
-        {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialLocationScaleFamily expected dI input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let total = pt + pls;
-        if d_beta_flat.len() != total {
+        d_beta: &Array1<f64>,
+    ) -> Result<[Array1<f64>; 2], String> {
+        let (n, pt, pls) = (self.y.len(), x_t.ncols(), x_ls.ncols());
+        if x_t.nrows() != n || x_ls.nrows() != n || d_beta.len() != pt + pls {
             return Err(GamlssError::DimensionMismatch {
                 reason: format!(
-                    "BinomialLocationScaleFamily expected dI direction length mismatch: got {}, expected {}",
-                    d_beta_flat.len(),
-                    total
+                    "BinomialLocationScaleFamily direction of length {} does not fit designs {:?} and {:?} over {n} rows",
+                    d_beta.len(),
+                    x_t.dim(),
+                    x_ls.dim()
                 ),
             }
             .into());
         }
-        let d_eta_t = fast_av(x_t, &d_beta_flat.slice(s![0..pt]));
-        let d_eta_ls = fast_av(x_ls, &d_beta_flat.slice(s![pt..total]));
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            None,
-            &self.link_kind,
-        )?;
-        let rows: Vec<(f64, f64, f64)> = (0..n)
-            .into_par_iter()
-            .map(|i| -> Result<_, String> {
-                let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
-                let u = nonwiggle_q_directional(q, d_eta_t[i], d_eta_ls[i]);
-                let (f, f1, _) = binomial_expected_q_information_derivatives(
-                    self.weights[i],
-                    core.q0[i],
-                    &self.link_kind,
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                )?;
-                let tt = f1 * u.delta_q * q.q_t * q.q_t + 2.0 * f * q.q_t * u.delta_q_t;
-                let tl = f1 * u.delta_q * q.q_t * q.q_ls
-                    + f * (u.delta_q_t * q.q_ls + q.q_t * u.delta_q_ls);
-                let ll = f1 * u.delta_q * q.q_ls * q.q_ls + 2.0 * f * q.q_ls * u.delta_q_ls;
-                Ok((tt, tl, ll))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut coeff_tt = Array1::<f64>::zeros(n);
-        let mut coeff_tl = Array1::<f64>::zeros(n);
-        let mut coeff_ll = Array1::<f64>::zeros(n);
-        for (i, (tt, tl, ll)) in rows.into_iter().enumerate() {
-            coeff_tt[i] = tt;
-            coeff_tl[i] = tl;
-            coeff_ll[i] = ll;
-        }
-        let d_h_tt = xt_diag_x_dense(x_t, &coeff_tt)?;
-        let d_h_tl = xt_diag_y_dense(x_t, &coeff_tl, x_ls)?;
-        let d_h_ll = xt_diag_x_dense(x_ls, &coeff_ll)?;
-        let mut d_h = Array2::<f64>::zeros((total, total));
-        d_h.slice_mut(s![0..pt, 0..pt]).assign(&d_h_tt);
-        d_h.slice_mut(s![0..pt, pt..total]).assign(&d_h_tl);
-        d_h.slice_mut(s![pt..total, pt..total]).assign(&d_h_ll);
-        mirror_upper_to_lower(&mut d_h);
-        Ok(Some(d_h))
+        Ok([
+            fast_av(x_t, &d_beta.slice(s![..pt])),
+            fast_av(x_ls, &d_beta.slice(s![pt..])),
+        ])
+    }
+
+    /// The symmetric joint matrix over the two designs whose row coefficients are `[tt, tl, ll]`.
+    fn joint_matrix(
+        x_t: &Array2<f64>,
+        x_ls: &Array2<f64>,
+        [tt, tl, ll]: &[Array1<f64>; 3],
+    ) -> Result<Array2<f64>, String> {
+        let pt = x_t.ncols();
+        let total = pt + x_ls.ncols();
+        let mut joint = Array2::<f64>::zeros((total, total));
+        joint
+            .slice_mut(s![..pt, ..pt])
+            .assign(&xt_diag_x_dense(x_t, tt)?);
+        joint
+            .slice_mut(s![..pt, pt..])
+            .assign(&xt_diag_y_dense(x_t, tl, x_ls)?);
+        joint
+            .slice_mut(s![pt.., pt..])
+            .assign(&xt_diag_x_dense(x_ls, ll)?);
+        mirror_upper_to_lower(&mut joint);
+        Ok(joint)
+    }
+
+    fn joint_matrix_from_rows(
+        x_t: &Array2<f64>,
+        x_ls: &Array2<f64>,
+        rows: &[[f64; 3]],
+    ) -> Result<Array2<f64>, String> {
+        let coefficients = std::array::from_fn(|entry| rows.iter().map(|row| row[entry]).collect());
+        Self::joint_matrix(x_t, x_ls, &coefficients)
     }
 
     pub(crate) fn expected_joint_information_second_directional_from_designs(
@@ -360,95 +332,15 @@ impl BinomialLocationScaleFamily {
         block_states: &[ParameterBlockState],
         x_t: &Array2<f64>,
         x_ls: &Array2<f64>,
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if eta_t.len() != n
-            || eta_ls.len() != n
-            || self.weights.len() != n
-            || x_t.nrows() != n
-            || x_ls.nrows() != n
-        {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialLocationScaleFamily expected d2I input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let total = pt + pls;
-        if d_beta_u_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialLocationScaleFamily expected d2I u direction length mismatch: got {}, expected {}",
-                d_beta_u_flat.len(),
-                total
-            ) }.into());
-        }
-        if d_betav_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialLocationScaleFamily expected d2I v direction length mismatch: got {}, expected {}",
-                d_betav_flat.len(),
-                total
-            ) }.into());
-        }
-        let d_eta_t_u = fast_av(x_t, &d_beta_u_flat.slice(s![0..pt]));
-        let d_eta_ls_u = fast_av(x_ls, &d_beta_u_flat.slice(s![pt..total]));
-        let d_eta_t_v = fast_av(x_t, &d_betav_flat.slice(s![0..pt]));
-        let d_eta_ls_v = fast_av(x_ls, &d_betav_flat.slice(s![pt..total]));
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            None,
-            &self.link_kind,
-        )?;
-        let rows: Vec<(f64, f64, f64)> = (0..n)
-            .into_par_iter()
-            .map(|i| -> Result<_, String> {
-                let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
-                let (f, f1, f2) = binomial_expected_q_information_derivatives(
-                    self.weights[i],
-                    core.q0[i],
-                    &self.link_kind,
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                )?;
-                Ok(binomial_expected_location_scale_second_coefficients(
-                    q,
-                    f,
-                    f1,
-                    f2,
-                    d_eta_t_u[i],
-                    d_eta_ls_u[i],
-                    d_eta_t_v[i],
-                    d_eta_ls_v[i],
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut coeff_tt = Array1::<f64>::zeros(n);
-        let mut coeff_tl = Array1::<f64>::zeros(n);
-        let mut coeff_ll = Array1::<f64>::zeros(n);
-        for (i, (tt, tl, ll)) in rows.into_iter().enumerate() {
-            coeff_tt[i] = tt;
-            coeff_tl[i] = tl;
-            coeff_ll[i] = ll;
-        }
-        let d2_h_tt = xt_diag_x_dense(x_t, &coeff_tt)?;
-        let d2_h_tl = xt_diag_y_dense(x_t, &coeff_tl, x_ls)?;
-        let d2_h_ll = xt_diag_x_dense(x_ls, &coeff_ll)?;
-        let mut d2_h = Array2::<f64>::zeros((total, total));
-        d2_h.slice_mut(s![0..pt, 0..pt]).assign(&d2_h_tt);
-        d2_h.slice_mut(s![0..pt, pt..total]).assign(&d2_h_tl);
-        d2_h.slice_mut(s![pt..total, pt..total]).assign(&d2_h_ll);
-        mirror_upper_to_lower(&mut d2_h);
-        Ok(Some(d2_h))
+        d_beta_u: &Array1<f64>,
+        d_beta_v: &Array1<f64>,
+    ) -> Result<Array2<f64>, String> {
+        let [u_t, u_ls] = self.predictor_direction(x_t, x_ls, d_beta_u)?;
+        let [v_t, v_ls] = self.predictor_direction(x_t, x_ls, d_beta_v)?;
+        let rows = self.map_expected_information_rows(block_states, false, |i, row| {
+            row.second_directional([u_t[i], u_ls[i]], [v_t[i], v_ls[i]])
+        })?;
+        Self::joint_matrix_from_rows(x_t, x_ls, &rows)
     }
 
     /// `{D³I[u, v, e_a]}` of the expected joint information along every coefficient axis, the
@@ -461,292 +353,32 @@ impl BinomialLocationScaleFamily {
         block_states: &[ParameterBlockState],
         x_t: &Array2<f64>,
         x_ls: &Array2<f64>,
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
+        d_beta_u: &Array1<f64>,
+        d_beta_v: &Array1<f64>,
     ) -> Result<Vec<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if eta_t.len() != n
-            || eta_ls.len() != n
-            || self.weights.len() != n
-            || x_t.nrows() != n
-            || x_ls.nrows() != n
-        {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialLocationScaleFamily expected d3I input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let total = pt + pls;
-        if d_beta_u_flat.len() != total || d_beta_v_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialLocationScaleFamily expected d3I direction lengths {} / {}, expected {total}",
-                    d_beta_u_flat.len(),
-                    d_beta_v_flat.len()
-                ),
-            }
-            .into());
-        }
-        let d_eta_t_u = fast_av(x_t, &d_beta_u_flat.slice(s![0..pt]));
-        let d_eta_ls_u = fast_av(x_ls, &d_beta_u_flat.slice(s![pt..total]));
-        let d_eta_t_v = fast_av(x_t, &d_beta_v_flat.slice(s![0..pt]));
-        let d_eta_ls_v = fast_av(x_ls, &d_beta_v_flat.slice(s![pt..total]));
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            None,
-            &self.link_kind,
-        )?;
-        let rows = (0..n)
-            .into_par_iter()
-            .map(|i| -> Result<[(f64, f64, f64); 2], String> {
-                let d4 = gam_solve::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(
-                    &self.link_kind,
-                    core.q0[i],
-                )
-                .map_err(|error| {
-                    format!(
-                        "binomial location-scale inverse-link fourth derivative failed at row {i}: {error}"
-                    )
-                })?;
-                let (f, f1, f2, f3) = binomial_expected_q_information_third_derivatives(
-                    self.weights[i],
-                    core.q0[i],
-                    &self.link_kind,
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                    d4,
-                )
-                .map_err(|error| format!("binomial location-scale row {i}: {error}"))?;
-                let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
-                let u = [d_eta_t_u[i], d_eta_ls_u[i]];
-                let v = [d_eta_t_v[i], d_eta_ls_v[i]];
-                Ok([
-                    binomial_expected_location_scale_third_coefficients(
-                        q,
-                        [f, f1, f2, f3],
-                        [u, v, [1.0, 0.0]],
-                    ),
-                    binomial_expected_location_scale_third_coefficients(
-                        q,
-                        [f, f1, f2, f3],
-                        [u, v, [0.0, 1.0]],
-                    ),
-                ])
+        let [u_t, u_ls] = self.predictor_direction(x_t, x_ls, d_beta_u)?;
+        let [v_t, v_ls] = self.predictor_direction(x_t, x_ls, d_beta_v)?;
+        let rows = self.map_expected_information_rows(block_states, true, |i, row| {
+            let (u, v) = ([u_t[i], u_ls[i]], [v_t[i], v_ls[i]]);
+            [
+                row.third_directional(u, v, [1.0, 0.0]),
+                row.third_directional(u, v, [0.0, 1.0]),
+            ]
+        })?;
+        [x_t, x_ls]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(block, design)| design.columns().into_iter().map(move |axis| (block, axis)))
+            .map(|(block, axis)| {
+                let coefficients = std::array::from_fn(|entry| {
+                    axis.iter()
+                        .zip(&rows)
+                        .map(|(design_entry, triples)| design_entry * triples[block][entry])
+                        .collect()
+                });
+                Self::joint_matrix(x_t, x_ls, &coefficients)
             })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut axes = Vec::with_capacity(total);
-        for axis in 0..total {
-            let (block_design, column, lane) = if axis < pt {
-                (x_t, axis, 0)
-            } else {
-                (x_ls, axis - pt, 1)
-            };
-            let mut coeff_tt = Array1::<f64>::zeros(n);
-            let mut coeff_tl = Array1::<f64>::zeros(n);
-            let mut coeff_ll = Array1::<f64>::zeros(n);
-            for (i, triples) in rows.iter().enumerate() {
-                let design_entry = block_design[[i, column]];
-                let (tt, tl, ll) = triples[lane];
-                coeff_tt[i] = design_entry * tt;
-                coeff_tl[i] = design_entry * tl;
-                coeff_ll[i] = design_entry * ll;
-            }
-            let d3_h_tt = xt_diag_x_dense(x_t, &coeff_tt)?;
-            let d3_h_tl = xt_diag_y_dense(x_t, &coeff_tl, x_ls)?;
-            let d3_h_ll = xt_diag_x_dense(x_ls, &coeff_ll)?;
-            let mut d3_h = Array2::<f64>::zeros((total, total));
-            d3_h.slice_mut(s![0..pt, 0..pt]).assign(&d3_h_tt);
-            d3_h.slice_mut(s![0..pt, pt..total]).assign(&d3_h_tl);
-            d3_h.slice_mut(s![pt..total, pt..total]).assign(&d3_h_ll);
-            mirror_upper_to_lower(&mut d3_h);
-            axes.push(d3_h);
-        }
-        Ok(axes)
-    }
-
-    pub(crate) fn expected_joint_contracted_trace_hessian_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        x_t: &Array2<f64>,
-        x_ls: &Array2<f64>,
-        trace_weight: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if eta_t.len() != n
-            || eta_ls.len() != n
-            || self.weights.len() != n
-            || x_t.nrows() != n
-            || x_ls.nrows() != n
-        {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialLocationScaleFamily expected contracted trace input size mismatch"
-                    .to_string(),
-            }
-            .into());
-        }
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let total = pt + pls;
-        if trace_weight.dim() != (total, total) {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialLocationScaleFamily expected contracted trace weight shape {:?} == ({total}, {total})",
-                    trace_weight.dim()
-                ),
-            }
-            .into());
-        }
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            None,
-            &self.link_kind,
-        )?;
-        let rows: Vec<(f64, f64, f64)> = (0..n)
-            .into_par_iter()
-            .map(|i| -> Result<_, String> {
-                let mut trace_tt = 0.0;
-                for a in 0..pt {
-                    for b in 0..pt {
-                        trace_tt += x_t[[i, a]] * trace_weight[[a, b]] * x_t[[i, b]];
-                    }
-                }
-                let mut trace_tl = 0.0;
-                for a in 0..pt {
-                    for b in 0..pls {
-                        trace_tl += x_t[[i, a]]
-                            * (trace_weight[[a, pt + b]] + trace_weight[[pt + b, a]])
-                            * x_ls[[i, b]];
-                    }
-                }
-                let mut trace_ll = 0.0;
-                for a in 0..pls {
-                    for b in 0..pls {
-                        trace_ll += x_ls[[i, a]] * trace_weight[[pt + a, pt + b]] * x_ls[[i, b]];
-                    }
-                }
-                let q = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
-                let (f, f1, f2) = binomial_expected_q_information_derivatives(
-                    self.weights[i],
-                    core.q0[i],
-                    &self.link_kind,
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                )?;
-                let (tt_tt, tt_tl, tt_ll) = binomial_expected_location_scale_second_coefficients(
-                    q, f, f1, f2, 1.0, 0.0, 1.0, 0.0,
-                );
-                let (tl_tt, tl_tl, tl_ll) = binomial_expected_location_scale_second_coefficients(
-                    q, f, f1, f2, 1.0, 0.0, 0.0, 1.0,
-                );
-                let (ll_tt, ll_tl, ll_ll) = binomial_expected_location_scale_second_coefficients(
-                    q, f, f1, f2, 0.0, 1.0, 0.0, 1.0,
-                );
-                Ok((
-                    trace_tt * tt_tt + trace_tl * tt_tl + trace_ll * tt_ll,
-                    trace_tt * tl_tt + trace_tl * tl_tl + trace_ll * tl_ll,
-                    trace_tt * ll_tt + trace_tl * ll_tl + trace_ll * ll_ll,
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut coeff_tt = Array1::<f64>::zeros(n);
-        let mut coeff_tl = Array1::<f64>::zeros(n);
-        let mut coeff_ll = Array1::<f64>::zeros(n);
-        for (i, (tt, tl, ll)) in rows.into_iter().enumerate() {
-            coeff_tt[i] = tt;
-            coeff_tl[i] = tl;
-            coeff_ll[i] = ll;
-        }
-        let h_tt = xt_diag_x_dense(x_t, &coeff_tt)?;
-        let h_tl = xt_diag_y_dense(x_t, &coeff_tl, x_ls)?;
-        let h_ll = xt_diag_x_dense(x_ls, &coeff_ll)?;
-        let mut h = Array2::<f64>::zeros((total, total));
-        h.slice_mut(s![0..pt, 0..pt]).assign(&h_tt);
-        h.slice_mut(s![0..pt, pt..total]).assign(&h_tl);
-        h.slice_mut(s![pt..total, pt..total]).assign(&h_ll);
-        mirror_upper_to_lower(&mut h);
-        Ok(Some(h))
-    }
-
-    pub(crate) fn expected_joint_information_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: Option<&[ParameterBlockSpec]>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(specs)? else {
-            return Ok(None);
-        };
-        self.expected_joint_information_from_designs(block_states, &x_t, &x_ls)
-    }
-
-    pub(crate) fn expected_joint_information_directional_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: Option<&[ParameterBlockSpec]>,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(specs)? else {
-            return Ok(None);
-        };
-        self.expected_joint_information_directional_from_designs(
-            block_states,
-            &x_t,
-            &x_ls,
-            d_beta_flat,
-        )
-    }
-
-    pub(crate) fn expected_joint_information_second_directional_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: Option<&[ParameterBlockSpec]>,
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(specs)? else {
-            return Ok(None);
-        };
-        self.expected_joint_information_second_directional_from_designs(
-            block_states,
-            &x_t,
-            &x_ls,
-            d_beta_u_flat,
-            d_betav_flat,
-        )
-    }
-
-    pub(crate) fn expected_joint_contracted_trace_hessian_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: Option<&[ParameterBlockSpec]>,
-        trace_weight: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(specs)? else {
-            return Ok(None);
-        };
-        self.expected_joint_contracted_trace_hessian_from_designs(
-            block_states,
-            &x_t,
-            &x_ls,
-            trace_weight,
-        )
+            .collect()
     }
 
     pub(crate) fn exact_newton_joint_psi_terms_for_specs(
@@ -924,21 +556,8 @@ impl BinomialLocationScaleFamily {
         //
         // The off-diagonal block is generally nonzero. That is exactly the
         // coupling term the broken blockwise outer-gradient path was dropping.
-        let (coeff_tt, coeff_tl, coeff_ll) =
-            self.exact_newton_joint_hessian_row_coefficients(block_states)?;
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-
-        let h_tt = xt_diag_x_dense(x_t, &coeff_tt)?;
-        let h_tl = xt_diag_y_dense(x_t, &coeff_tl, x_ls)?;
-        let h_ll = xt_diag_x_dense(x_ls, &coeff_ll)?;
-        let total = pt + pls;
-        let mut h = Array2::<f64>::zeros((total, total));
-        h.slice_mut(s![0..pt, 0..pt]).assign(&h_tt);
-        h.slice_mut(s![0..pt, pt..total]).assign(&h_tl);
-        h.slice_mut(s![pt..total, pt..total]).assign(&h_ll);
-        mirror_upper_to_lower(&mut h);
-        Ok(Some(h))
+        let (tt, tl, ll) = self.exact_newton_joint_hessian_row_coefficients(block_states)?;
+        Self::joint_matrix(x_t, x_ls, &[tt, tl, ll]).map(Some)
     }
 
     pub(crate) fn exact_newton_joint_hessian_from_design_matrices(
@@ -1026,58 +645,24 @@ impl BinomialLocationScaleFamily {
         //     + 0.5 tr(H^{-1} dot H_k)
         //     - 0.5 tr(S^+ A_k).
         validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if eta_t.len() != n || eta_ls.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialLocationScaleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        if d_beta_flat.len() != pt + pls {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialLocationScaleFamily joint d_beta length mismatch: got {}, expected {}",
-                    d_beta_flat.len(),
-                    pt + pls
-                ),
-            }
-            .into());
-        }
-        let d_eta_t = fast_av(x_t, &d_beta_flat.slice(s![0..pt]));
-        let d_eta_ls = fast_av(x_ls, &d_beta_flat.slice(s![pt..pt + pls]));
+        let [d_eta_t, d_eta_ls] = self.predictor_direction(x_t, x_ls, d_beta_flat)?;
         let core = binomial_location_scale_core(
             &self.y,
             &self.weights,
-            eta_t,
-            eta_ls,
+            &block_states[Self::BLOCK_T].eta,
+            &block_states[Self::BLOCK_LOG_SIGMA].eta,
             None,
             &self.link_kind,
         )?;
-        let (coeff_tt, coeff_tl, coeff_ll) =
-            binomial_location_scale_first_directional_coefficients(
-                &self.y,
-                &self.weights,
-                &core,
-                &d_eta_t,
-                &d_eta_ls,
-                &self.link_kind,
-            )?;
-
-        let d_h_tt = xt_diag_x_dense(x_t, &coeff_tt)?;
-        let d_h_tl = xt_diag_y_dense(x_t, &coeff_tl, x_ls)?;
-        let d_h_ll = xt_diag_x_dense(x_ls, &coeff_ll)?;
-        let total = pt + pls;
-        let mut d_h = Array2::<f64>::zeros((total, total));
-        d_h.slice_mut(s![0..pt, 0..pt]).assign(&d_h_tt);
-        d_h.slice_mut(s![0..pt, pt..total]).assign(&d_h_tl);
-        d_h.slice_mut(s![pt..total, pt..total]).assign(&d_h_ll);
-        mirror_upper_to_lower(&mut d_h);
-        Ok(Some(d_h))
+        let (tt, tl, ll) = binomial_location_scale_first_directional_coefficients(
+            &self.y,
+            &self.weights,
+            &core,
+            &d_eta_t,
+            &d_eta_ls,
+            &self.link_kind,
+        )?;
+        Self::joint_matrix(x_t, x_ls, &[tt, tl, ll]).map(Some)
     }
 
     pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_from_designs(
@@ -1133,66 +718,27 @@ impl BinomialLocationScaleFamily {
         // fourth-order beta-curvature contraction needed to make the joint
         // rho-Hessian path consistent with the first-order joint solve.
         validate_block_count::<GamlssError>("BinomialLocationScaleFamily", 2, block_states.len())?;
-        let n = self.y.len();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if eta_t.len() != n || eta_ls.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialLocationScaleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let total = pt + pls;
-        if d_beta_u_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialLocationScaleFamily joint d_beta_u length mismatch: got {}, expected {}",
-                d_beta_u_flat.len(),
-                total
-            ) }.into());
-        }
-        if d_betav_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialLocationScaleFamily joint d_betav length mismatch: got {}, expected {}",
-                d_betav_flat.len(),
-                total
-            ) }.into());
-        }
-        let d_eta_t_u = fast_av(x_t, &d_beta_u_flat.slice(s![0..pt]));
-        let d_eta_ls_u = fast_av(x_ls, &d_beta_u_flat.slice(s![pt..total]));
-        let d_eta_tv = fast_av(x_t, &d_betav_flat.slice(s![0..pt]));
-        let d_eta_lsv = fast_av(x_ls, &d_betav_flat.slice(s![pt..total]));
+        let [d_eta_t_u, d_eta_ls_u] = self.predictor_direction(x_t, x_ls, d_beta_u_flat)?;
+        let [d_eta_tv, d_eta_lsv] = self.predictor_direction(x_t, x_ls, d_betav_flat)?;
         let core = binomial_location_scale_core(
             &self.y,
             &self.weights,
-            eta_t,
-            eta_ls,
+            &block_states[Self::BLOCK_T].eta,
+            &block_states[Self::BLOCK_LOG_SIGMA].eta,
             None,
             &self.link_kind,
         )?;
-        let (coeff_tt, coeff_tl, coeff_ll) =
-            binomial_location_scalesecond_directional_coefficients(
-                &self.y,
-                &self.weights,
-                &core,
-                &d_eta_t_u,
-                &d_eta_ls_u,
-                &d_eta_tv,
-                &d_eta_lsv,
-                &self.link_kind,
-            )?;
-
-        let d2_h_tt = xt_diag_x_dense(x_t, &coeff_tt)?;
-        let d2_h_tl = xt_diag_y_dense(x_t, &coeff_tl, x_ls)?;
-        let d2_h_ll = xt_diag_x_dense(x_ls, &coeff_ll)?;
-        let mut d2_h = Array2::<f64>::zeros((total, total));
-        d2_h.slice_mut(s![0..pt, 0..pt]).assign(&d2_h_tt);
-        d2_h.slice_mut(s![0..pt, pt..total]).assign(&d2_h_tl);
-        d2_h.slice_mut(s![pt..total, pt..total]).assign(&d2_h_ll);
-        mirror_upper_to_lower(&mut d2_h);
-        Ok(Some(d2_h))
+        let (tt, tl, ll) = binomial_location_scalesecond_directional_coefficients(
+            &self.y,
+            &self.weights,
+            &core,
+            &d_eta_t_u,
+            &d_eta_ls_u,
+            &d_eta_tv,
+            &d_eta_lsv,
+            &self.link_kind,
+        )?;
+        Self::joint_matrix(x_t, x_ls, &[tt, tl, ll]).map(Some)
     }
 
     pub(crate) fn exact_newton_joint_psi_terms_from_designs(
@@ -2644,7 +2190,12 @@ impl CustomFamily for BinomialLocationScaleFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Array2<f64>>, String> {
-        self.expected_joint_information_for_specs(block_states, Some(specs))
+        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
+            return Ok(None);
+        };
+        let rows =
+            self.map_expected_information_rows(block_states, false, |_, row| row.information())?;
+        Self::joint_matrix_from_rows(&x_t, &x_ls, &rows).map(Some)
     }
 
     fn joint_jeffreys_information_directional_derivative_with_specs(
@@ -2653,11 +2204,14 @@ impl CustomFamily for BinomialLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.expected_joint_information_directional_for_specs(
-            block_states,
-            Some(specs),
-            d_beta_flat,
-        )
+        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
+            return Ok(None);
+        };
+        let [u_t, u_ls] = self.predictor_direction(&x_t, &x_ls, d_beta_flat)?;
+        let rows = self.map_expected_information_rows(block_states, false, |i, row| {
+            row.first_directional([u_t[i], u_ls[i]])
+        })?;
+        Self::joint_matrix_from_rows(&x_t, &x_ls, &rows).map(Some)
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -2667,12 +2221,17 @@ impl CustomFamily for BinomialLocationScaleFamily {
         d_beta_u_flat: &Array1<f64>,
         d_betav_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.expected_joint_information_second_directional_for_specs(
+        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
+            return Ok(None);
+        };
+        self.expected_joint_information_second_directional_from_designs(
             block_states,
-            Some(specs),
+            &x_t,
+            &x_ls,
             d_beta_u_flat,
             d_betav_flat,
         )
+        .map(Some)
     }
 
     fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
@@ -2681,7 +2240,45 @@ impl CustomFamily for BinomialLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.expected_joint_contracted_trace_hessian_for_specs(block_states, Some(specs), weight)
+        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
+            return Ok(None);
+        };
+        let (n, pt) = (self.y.len(), x_t.ncols());
+        let total = pt + x_ls.ncols();
+        if weight.dim() != (total, total) || x_t.nrows() != n || x_ls.nrows() != n {
+            return Err(GamlssError::DimensionMismatch {
+                reason: format!(
+                    "BinomialLocationScaleFamily contracted trace weight {:?} does not fit designs {:?} and {:?} over {n} rows",
+                    weight.dim(),
+                    x_t.dim(),
+                    x_ls.dim()
+                ),
+            }
+            .into());
+        }
+        /// `Σ_ab left_a·entry(a, b)·right_b`.
+        fn bilinear(
+            left: ArrayView1<'_, f64>,
+            right: ArrayView1<'_, f64>,
+            entry: impl Fn(usize, usize) -> f64,
+        ) -> f64 {
+            let along_right = |a: usize| -> f64 {
+                right.iter().enumerate().map(|(b, r)| entry(a, b) * r).sum()
+            };
+            left.iter().enumerate().map(|(a, l)| l * along_right(a)).sum()
+        }
+        let rows = self.map_expected_information_rows(block_states, false, |i, row| {
+            let (t, ls) = (x_t.row(i), x_ls.row(i));
+            let trace_tt = bilinear(t, t, |a, b| weight[[a, b]]);
+            let trace_tl = bilinear(t, ls, |a, b| weight[[a, pt + b]] + weight[[pt + b, a]]);
+            let trace_ll = bilinear(ls, ls, |a, b| weight[[pt + a, pt + b]]);
+            let (e_t, e_ls) = ([1.0, 0.0], [0.0, 1.0]);
+            [(e_t, e_t), (e_t, e_ls), (e_ls, e_ls)].map(|(u, v)| {
+                let [tt, tl, ll] = row.second_directional(u, v);
+                trace_tt * tt + trace_tl * tl + trace_ll * ll
+            })
+        })?;
+        Self::joint_matrix_from_rows(&x_t, &x_ls, &rows).map(Some)
     }
 
     fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {

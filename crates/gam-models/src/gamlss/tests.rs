@@ -4524,7 +4524,6 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
                     &v,
                 )
                 .expect("second information derivative")
-                .expect("second information derivative present")
         };
         let mut scale = 0.0_f64;
         let mut worst = 0.0_f64;
