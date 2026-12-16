@@ -1130,6 +1130,23 @@ mod tests {
         assert_eq!(beta[2], 0.0);
     }
 
+    /// `y ~ 0 + year`: column zero is a covariate near 2020, and the log of the mean count as its
+    /// coefficient would start every row at a predictor in the thousands.
+    #[test]
+    pub(crate) fn a_start_without_an_intercept_is_the_constant_mean_on_every_row() {
+        let years = array![[2019.0, 1.0], [2020.0, 0.0], [2021.0, 0.0], [2022.0, 1.0]];
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(years.clone()));
+        let y = array![3.0, 5.0, 4.0, 8.0];
+        let w = array![1.0, 2.0, 0.5, 4.0];
+        let beta =
+            start_coefficients(&design, &ResponseFamily::Poisson, &InverseLink::Standard(StandardLink::Log), y.view(), w.view());
+        let log_mean = (y.dot(&w) / w.sum()).ln();
+        for start in years.dot(&beta) {
+            assert!((start / log_mean - 1.0).abs() < 1e-3, "start {start}, log mean {log_mean}");
+        }
+        assert_eq!(beta[1], 0.0);
+    }
+
     #[test]
     pub(crate) fn sparse_native_decision_rejects_dense_design() {
         let x = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![

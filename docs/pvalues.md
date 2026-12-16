@@ -55,7 +55,9 @@ trend or a smooth curve needs less of it than a rough one.
 
 The other terms are projected out unpenalized, so neither their true curves
 nor their fitted smoothing parameters can move `s`, however strongly the
-covariates are correlated. A true random effect is the exception: `group(g)`,
+covariates are correlated. The price is some power: whatever the term shares with
+the others counts for neither, so a real effect needs more rows when the other terms
+have many coefficients. A true random effect is the exception: `group(g)`,
 the curves of `fs(x, g)` and the slopes of `s(x, g, bs="re")`. It keeps its
 fitted prior, which adds its variance to `C`, so a covariate that is constant
 within groups is judged against the variation between groups. In a model with one
