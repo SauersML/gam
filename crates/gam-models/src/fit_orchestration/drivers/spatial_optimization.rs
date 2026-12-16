@@ -634,23 +634,6 @@ impl SpatialHyperKind {
             SpatialHyperKind::Isotropic => "spatial-iso-joint",
         }
     }
-
-    /// Human-readable adjective for error strings ("anisotropic" / "isotropic").
-    fn adjective(self) -> &'static str {
-        match self {
-            SpatialHyperKind::Anisotropic => "anisotropic",
-            SpatialHyperKind::Isotropic => "isotropic",
-        }
-    }
-
-    /// Name of the directional coordinate being optimized ("psi" / "kappa"),
-    /// used only in hyper-direction construction error messages.
-    fn coord_name(self) -> &'static str {
-        match self {
-            SpatialHyperKind::Anisotropic => "psi",
-            SpatialHyperKind::Isotropic => "kappa",
-        }
-    }
 }
 
 /// Shared context for the exact joint spatial optimizer's closures. Holds the
@@ -734,21 +717,8 @@ impl<'d> SpatialJointContext<'d> {
     }
 
     fn eval_efs(&mut self, theta: &Array1<f64>) -> Result<gam_problem::EfsEval, EstimationError> {
-        self.cache
-            .ensure_theta(theta)?;
-        let kind = self.kind;
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            self.data,
-            self.cache.spec(),
-            self.cache.design(),
-            &self.cache.spatial_terms,
-        )?
-        .ok_or_else(|| {
-            EstimationError::InvalidInput(format!(
-                "failed to build {} hyper_dirs for exact-joint EFS",
-                kind.adjective(),
-            ))
-        })?;
+        self.cache.ensure_theta(theta)?;
+        let hyper_dirs = self.cache.hyper_dirs_for_current_design(self.data, self.kind)?;
         let design_revision = Some(self.cache.design_revision());
         let warm_beta = self.evaluator.current_beta();
         evaluate_joint_reml_efs_at_theta(

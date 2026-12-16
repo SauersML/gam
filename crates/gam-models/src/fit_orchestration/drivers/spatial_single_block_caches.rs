@@ -113,9 +113,8 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
         )?
         .ok_or_else(|| {
             EstimationError::InvalidInput(format!(
-                "failed to build {} hyper_dirs at current {}",
-                kind.adjective(),
-                kind.coord_name(),
+                "{}: a spatial term has no length-scale derivatives at this trial point",
+                kind.label(),
             ))
         })?;
         // Every accepted step realizes a new design revision, so this rebuild
