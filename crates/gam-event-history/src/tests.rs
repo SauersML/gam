@@ -6356,3 +6356,42 @@ fn readings_are_checked_and_become_nodes_of_their_own_2961() {
     cohort.subjects[0].events = vec![Event { time: 1.0, mark: 1 }];
     assert!(cohort.validate().is_err(), "an event of a measured mark is accepted");
 }
+
+/// Where every cell has one width the mesh ceiling is level 1. The step from there to
+/// level 2 is checked like any other: a fit that level 1 resolves is returned, and one
+/// it does not resolve is refused with the move it still makes. A hundred people move the
+/// slope by 0.29 posterior sd from level 0 to 1 and by 0.019 from 1 to 2; forty times as
+/// many by `√40` times that.
+#[test]
+fn a_fit_at_the_mesh_ceiling_is_checked_before_it_is_refused() {
+    let fitted = |scale: usize| {
+        let mut cohort = EventHistoryCohort {
+            mark_names: vec!["event".to_string()],
+            mark_kinds: vec![MarkKind::Recurrent],
+            covariate_names: Vec::new(),
+            covariate_levels: Vec::new(),
+            covariates: Array2::zeros((1, 0)),
+            subjects: (0..100 * scale)
+                .map(|i| SubjectHistory {
+                    readings: Vec::new(),
+                    id: format!("s{i}"),
+                    entry: 0.0,
+                    exit: 2.0,
+                    events: vec![Event { time: if i < 40 * scale { 1.0 } else { 2.0 }, mark: 0 }],
+                    segments: vec![CovariateSegment { start: 0.0, row: 0 }, CovariateSegment { start: 1.0, row: 0 }],
+                })
+                .collect(),
+        };
+        cohort.validate().expect("valid");
+        assert_eq!(cohort.mesh_refinement_ceiling(), 1);
+        // Without covariates, the linear term's column is time.
+        let mut spec = EventHistorySpec::new(vec![linear_spec()]);
+        spec.quadrature_order = 2;
+        super::family::fit_at_rank(&cohort, &spec, 0, None, None, None, 0, 2)
+    };
+    let resolved = fitted(1).expect("level 1 resolves the slope").quadrature;
+    assert_eq!((resolved.mesh_refinement, resolved.mesh.candidate), (1, 2));
+    assert!(resolved.mesh.coefficient_shift <= 0.05, "{:?}", resolved.mesh);
+    let refusal = fitted(40).err().expect("level 1 does not resolve the slope").to_string();
+    assert!(refusal.contains("mesh refinement 1 still moves"), "{refusal}");
+}

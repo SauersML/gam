@@ -1,6 +1,5 @@
-//! The crate's test-only rounding-bound tracker (#2961 bar ruling): two routes
-//! to one quantity agree within the sum of their own forward rounding bounds,
-//! above a magnitude floor.
+//! The crate's test-only rounding-bound tracker: a value beside the forward
+//! rounding bound of the route that produced it.
 #![cfg(test)]
 
 use crate::scalar::Jet;
@@ -45,12 +44,6 @@ impl Bound {
     /// This route's own rounding bound.
     pub(crate) fn rounding(&self) -> f64 {
         f64::EPSILON * self.scale
-    }
-
-    /// The bar on the difference of two routes to one quantity: the sum of
-    /// their own bounds.
-    pub(crate) fn bar(&self, other: &Bound) -> f64 {
-        self.rounding() + other.rounding()
     }
 }
 
@@ -124,20 +117,4 @@ impl JetField for Bound {
     fn with_value(&self, value: f64) -> Self {
         Self { value, ..*self }
     }
-}
-
-/// `|production - oracle| <= bar`, with the oracle above the bar.
-pub(crate) fn agrees(production: &Bound, oracle: &Bound, name: &str) {
-    let bar = production.bar(oracle);
-    assert!(
-        oracle.value.abs() > bar,
-        "{name}: {} is below its bar {bar}",
-        oracle.value
-    );
-    assert!(
-        (production.value - oracle.value).abs() <= bar,
-        "{name}: production {}, oracle {}, bar {bar}",
-        production.value,
-        oracle.value
-    );
 }

@@ -649,8 +649,10 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
 /// `z₀` halved the residual is no Gaussian law: the finite joint law is chosen, saved
 /// with the first score's map, and read back by prediction. Where one side of `z₀` is
 /// doubled and the side turns with the sign of `x`, so does the shape, and the chosen
-/// law's weights move with it. That `z₀` is centred at every `x`: its mean would jump
-/// at `x = 0`, and a map linear in the model's terms has no arm that follows a jump.
+/// law's weights move with it. That `z₀` is centred at every `x`. Its mean would jump by
+/// 0.8 at `x = 0`, which no arm follows, because a score's calibration is linear in the
+/// model's terms: with the slopes and the shape exactly right, that alone leaves
+/// `mean |Ŝ − S| = 0.029`. The certificate compares the arms and does not see it.
 #[test]
 fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
     use gam_models::bms::{LatentLawConsumed, MovingLawArm};
