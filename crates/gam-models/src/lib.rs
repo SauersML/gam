@@ -27,7 +27,6 @@ pub mod model_types {
 pub mod inference;
 pub mod fit_orchestration;
 pub mod fit_request;
-pub mod protocol;
 pub mod report;
 pub mod response_geometry;
 
