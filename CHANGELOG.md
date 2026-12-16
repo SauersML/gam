@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A default smooth grows also when a smoothing parameter runs to its limit.** The basis of a
+  default smooth grows while the criterion certifies that a larger one is better. A fit whose
+  penalty was best at infinity recorded no error bound for its criterion, so it was never compared
+  and stayed at its first, coarse basis: `te(x, z)` on data of `x * sin(z)` could miss most of the
+  surface, without a warning.
+
 - **`precision_hyperpriors` no longer changes which model is fitted.** A prior on any term made the
   fit skip the search for the length scales of its spatial smooths and for the curvature of `curv()`,
   and fit a `bounded()` coefficient without its bounds. With a flexible link the prior itself was
@@ -160,6 +166,7 @@
   accepted, with `a` once, and a period can start at `origin=-pi`.
   `penalty_order=` of `linkwiggle()` and `timewiggle()` takes `1`, `2`, `3` or a list such as
   `[1, 2]`, not `slope`, `curvature`, `curvature-change` or `all`.
+||||||| 48064fe375
 
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
