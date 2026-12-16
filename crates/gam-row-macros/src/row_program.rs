@@ -4974,7 +4974,11 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
     }
     let result = parse_program_expr(&body.result, &bindings, &constant_names, &leaf_indices)?;
     let has_information_surfaces = primaries.len() > 2
-        && !(emissions.generic || emissions.runtime || emissions.fifth || emissions.full);
+        && !(emissions.generic
+            || emissions.runtime
+            || emissions.fifth
+            || emissions.full
+            || emissions.witnesses);
     for statement in &statements {
         match statement {
             Statement::Local { value, .. } => {
@@ -6143,10 +6147,11 @@ mod tests {
         let moved = emitted_function(program(quote!(third)), "weighed_third_contracted");
         assert!(!moved.contains("* 0.0") && !moved.contains("0.0 *"), "{moved}");
 
-        let scalar_surface = syn::parse2::<Input>(program(quote!(generic, order2)))
-            .expect("parse row program");
-        let error = expand(scalar_surface).expect_err("an information has no scalar surface");
-        assert!(error.to_string().contains("`information` needs"), "{error}");
+        for scalar in [quote!(generic, order2), quote!(witnesses, order2)] {
+            let program = syn::parse2::<Input>(program(scalar)).expect("parse row program");
+            let error = expand(program).expect_err("an information has no scalar surface");
+            assert!(error.to_string().contains("`information` needs"), "{error}");
+        }
     }
 
     /// Every definition sinks to its first use, so a statement's derivative
