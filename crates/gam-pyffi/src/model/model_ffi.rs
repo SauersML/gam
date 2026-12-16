@@ -1097,24 +1097,19 @@ fn saved_model_kind(model_bytes: Vec<u8>) -> String {
     {
         return kind;
     }
-    #[derive(Deserialize)]
-    struct ContainerTags {
-        #[serde(default)]
-        schema: Option<String>,
-        #[serde(default)]
-        model_class: Option<String>,
-    }
-    let gam_kind = gam::inference::model::SAVED_MODEL_KIND.to_string();
-    let Ok(tags) = serde_json::from_slice::<ContainerTags>(&model_bytes) else {
-        return gam_kind;
-    };
-    if tags.schema.as_deref() == Some(RESPONSE_GEOMETRY_SCHEMA) {
-        return "response_geometry".to_string();
-    }
-    if tags.model_class.as_deref() == Some(gam::families::multinomial::MULTINOMIAL_MODEL_CLASS) {
+    if gam::families::multinomial::MultinomialModelEnvelope::is_payload(&model_bytes) {
         return "multinomial".to_string();
     }
-    gam_kind
+    #[derive(Deserialize)]
+    struct ContainerSchema {
+        schema: String,
+    }
+    if serde_json::from_slice::<ContainerSchema>(&model_bytes)
+        .is_ok_and(|container| container.schema == RESPONSE_GEOMETRY_SCHEMA)
+    {
+        return "response_geometry".to_string();
+    }
+    gam::inference::model::SAVED_MODEL_KIND.to_string()
 }
 
 /// Write a saved gamfit model's bytes to `path` through the one saved-model

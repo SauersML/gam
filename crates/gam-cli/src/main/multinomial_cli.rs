@@ -1,25 +1,15 @@
 use super::*;
 
 use gam::families::multinomial::{
-    MULTINOMIAL_MODEL_CLASS, MultinomialFitRequest, MultinomialModelEnvelope,
-    MultinomialPredictionIntervals, MultinomialSavedModel, fit_penalized_multinomial_formula,
-    predict_multinomial_formula, predict_multinomial_formula_with_intervals,
-    predict_multinomial_formula_with_intervals_in_mode,
+    MultinomialFitRequest, MultinomialModelEnvelope, MultinomialPredictionIntervals,
+    MultinomialSavedModel, fit_penalized_multinomial_formula, predict_multinomial_formula,
+    predict_multinomial_formula_with_intervals, predict_multinomial_formula_with_intervals_in_mode,
 };
 
-/// Peek a model file's JSON discriminator to detect a persisted multinomial
-/// envelope before committing to a full `SavedModel` deserialize. Returns
-/// `false` for a standard `SavedModel` file (no matching discriminator) and for
-/// an unreadable / non-JSON file — in the latter case the caller's own
-/// `SavedModel::load_from_path` surfaces the real error.
+/// Whether the file at `path` holds a multinomial model, read from its `model_class` alone. A file
+/// that cannot be read or parsed answers `false`: the caller's own load reports the real error.
 pub(crate) fn is_multinomial_model_file(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    value.get("model_class").and_then(|v| v.as_str()) == Some(MULTINOMIAL_MODEL_CLASS)
+    std::fs::read(path).is_ok_and(|bytes| MultinomialModelEnvelope::is_payload(&bytes))
 }
 
 /// Reject a multinomial model at the entry of a post-fit command that has no
@@ -171,34 +161,30 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
 
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), ds.values.nrows())?;
 
-    let (probs, bands) = if args.uncertainty {
+    let failed = |error| format!("multinomial predict failed: {error}");
+    let write = |mean: &Array2<f64>, bands: Option<&MultinomialPredictionIntervals>| {
+        write_multinomial_prediction_csv(&args.out, ids.as_ref(), &saved.class_levels, mean, bands)
+    };
+    let covariance_source = if args.uncertainty {
         let bands = match args.covariance_mode {
             Some(mode) => {
                 predict_multinomial_formula_with_intervals_in_mode(&saved, &ds, args.level, mode)
             }
             None => predict_multinomial_formula_with_intervals(&saved, &ds, args.level),
         }
-        .map_err(|e| format!("multinomial predict failed: {e}"))?;
-        (bands.mean.clone(), Some(bands))
+        .map_err(failed)?;
+        write(&bands.mean, Some(&bands))?;
+        Some(bands.covariance_source)
     } else {
-        let probs = predict_multinomial_formula(&saved, &ds)
-            .map_err(|e| format!("multinomial predict failed: {e}"))?;
-        (probs, None)
+        write(&predict_multinomial_formula(&saved, &ds).map_err(failed)?, None)?;
+        None
     };
-
-    write_multinomial_prediction_csv(
-        &args.out,
-        ids.as_ref(),
-        &saved.class_levels,
-        &probs,
-        bands.as_ref(),
-    )?;
     cli_out!(
         "wrote predictions: {} (rows={}, classes={}){}",
         args.out.display(),
-        probs.nrows(),
+        ds.values.nrows(),
         saved.class_levels.len(),
-        covariance_provenance_note(None, bands.as_ref().map(|bands| bands.covariance_source))
+        covariance_provenance_note(None, covariance_source)
     );
     Ok(())
 }
