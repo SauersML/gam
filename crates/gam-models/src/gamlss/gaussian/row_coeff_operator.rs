@@ -813,8 +813,8 @@ impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleHessianWorkspace 
     /// assembled gradient asked the inner solve for a residual of 1e-11 that its
     /// arithmetic cannot represent.
     ///
-    /// Each row's score also inherits an error from its predictors: `η_k = X_k β_k`
-    /// is formed to within `δη_k = γ_{p_k+1}·Σ_l |X_k,il β_k,l|`, and the score
+    /// Each row's score also inherits an error from its predictors: `η_k = o_k + X_k β_k`
+    /// is formed to within `δη_k = γ_{p_k+1}·Σ_l |X_k,il β_k,l| + u·|η_k|`, and the score
     /// `(s_μ, s_ls)` moves by the row Hessian times that, so row `i` contributes
     /// `|X_k,ij|·(|H_k,μ|·δη_μ + |H_k,ls|·δη_ls)` to coordinate `j` of block `k`.
     ///
@@ -822,8 +822,7 @@ impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleHessianWorkspace 
     /// row sum's: `s_μ = (y − μ)/σ²` resolves `μ` only to its own ulp, which at a
     /// noise SD below 1e-3 of the spread is about 1e-12 of σ, and the Newton iterate
     /// then alternates between two coefficient vectors whose computed residuals
-    /// differ by that much (1.4e-7 and 8.8e-8 against a target of 1e-11). The
-    /// offset's term is omitted from `δη`, so the band can only be too narrow.
+    /// differ by that much (1.4e-7 and 8.8e-8 against a target of 1e-11).
     fn joint_gradient_accumulation(
         &self,
     ) -> Result<Option<gam_linalg::roundoff::GradientAccumulation>, String> {
@@ -840,7 +839,8 @@ impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleHessianWorkspace 
         };
         let mu_sums = absolute_design_sums(self.xmu.as_ref(), &weights.scoremu);
         let ls_sums = absolute_design_sums(self.x_ls.as_ref(), &weights.score_ls);
-        let predictor_formation = |design: &Array2<f64>, beta: &Array1<f64>, block: &str| {
+        let predictor_formation = |design: &Array2<f64>, state: &ParameterBlockState, block: &str| {
+            let beta = &state.beta;
             if design.ncols() != beta.len() || design.nrows() != n {
                 return Err(format!(
                     "Gaussian location-scale {block} design is {}x{} for {} coefficients and {n} rows",
@@ -850,10 +850,11 @@ impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleHessianWorkspace 
                 ));
             }
             let growth = gam_linalg::roundoff::accumulation_growth(beta.len() + 1);
-            Ok(design.mapv(f64::abs).dot(&beta.mapv(f64::abs)) * growth)
+            let addition = state.eta.mapv(|eta| gam_linalg::roundoff::UNIT_ROUNDOFF * eta.abs());
+            Ok(design.mapv(f64::abs).dot(&beta.mapv(f64::abs)) * growth + addition)
         };
-        let mu_formation = predictor_formation(self.xmu.as_ref(), &mu_state.beta, "mean")?;
-        let ls_formation = predictor_formation(self.x_ls.as_ref(), &ls_state.beta, "log-sigma")?;
+        let mu_formation = predictor_formation(self.xmu.as_ref(), mu_state, "mean")?;
+        let ls_formation = predictor_formation(self.x_ls.as_ref(), ls_state, "log-sigma")?;
         let mut mu_term = Array1::<f64>::zeros(n);
         let mut ls_term = Array1::<f64>::zeros(n);
         for i in 0..n {

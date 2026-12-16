@@ -1035,26 +1035,27 @@ pub fn row_kernel_gradient<const K: usize>(
 /// (gam#4592): a primary is off by as much as the products `J_{i,ab} β_b` behind it, and the
 /// row curvature turns that into an error of the gradient. On a separated fit with a
 /// curvature of 2e12 along the slope it is 1e-3, far above the rounding of the sum. The
-/// offsets' rounding and the kernel's own are left out, so the band can only be too narrow.
+/// rounding inside the kernel is left out, so the band can only be too narrow.
 pub fn row_kernel_gradient_accumulation<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     cache: &RowKernelCache<K>,
     rows: &RowSet,
     coefficients: &Array1<f64>,
-) -> GradientAccumulation {
+) -> Result<GradientAccumulation, String> {
     let p = cache.p;
     let width = p.max(1);
-    let (absolute_sums, formation, _jacobian, row_count) = rows.par_reduce_fold(
+    let (absolute_sums, formation, _jacobian, row_count) = rows.par_try_reduce_fold(
         cache.n,
         || (Array1::zeros(p), Array1::zeros(p), vec![0.0_f64; K * p], 0_usize),
         |(mut sums, mut formation, mut jacobian, count), row, w| {
+            let primaries = kern.primaries(row)?;
             let mut errors = [0.0_f64; K];
             for (a, reach) in jacobian.chunks_exact_mut(width).enumerate() {
                 let mut axis = [0.0_f64; K];
                 axis[a] = 1.0;
                 reach.fill(0.0);
                 kern.jacobian_transpose_action(row, &axis, reach);
-                errors[a] = inner_product_rounding(reach, coefficients);
+                errors[a] = predictor_rounding(reach, coefficients, primaries[a]);
             }
             for (a, reach) in jacobian.chunks_exact(width).enumerate() {
                 let score = w * cache.gradients[row][a].abs();
@@ -1065,29 +1066,33 @@ pub fn row_kernel_gradient_accumulation<const K: usize>(
                     formation[j] += reach.abs() * inherited;
                 }
             }
-            (sums, formation, jacobian, count + 1)
+            Ok::<_, String>((sums, formation, jacobian, count + 1))
         },
         |(sums, formation, jacobian, count), (more_sums, more_formation, _, more)| {
-            (sums + more_sums, formation + more_formation, jacobian, count + more)
+            Ok((sums + more_sums, formation + more_formation, jacobian, count + more))
         },
-    );
+    )?;
     let tile = row_count.min(gam_problem::outer_subsample::ARROW_ROW_CHUNK);
-    GradientAccumulation {
+    Ok(GradientAccumulation {
         accumulation_depth: K * tile
             + gam_problem::outer_subsample::arrow_row_chunk_count(row_count),
         absolute_sums,
         formation: Some(formation),
-    }
+    })
 }
 
-/// The rounding of `offset + Σ_j factors[j] · coefficients[j]`, without the offset's own: a
-/// zero factor costs no operation, and the last addition is the offset's.
-fn inner_product_rounding(factors: &[f64], coefficients: &Array1<f64>) -> f64 {
+/// The rounding of `predictor = offset + Σ_j factors[j] · coefficients[j]`. A zero factor
+/// costs no operation. The offset is data and exact, but adding it rounds at the predictor's
+/// own size, which is all there is where the coefficients are small. An infinite predictor,
+/// a saturated tail, has no nearest other value and adds nothing of its own.
+fn predictor_rounding(factors: &[f64], coefficients: &Array1<f64>, predictor: f64) -> f64 {
     let products = factors.iter().zip(coefficients).filter(|(factor, _)| **factor != 0.0);
     let (terms, magnitude) = products.fold((0, 0.0), |(terms, magnitude), (factor, value)| {
         (terms + 1, magnitude + (factor * value).abs())
     });
+    let own = if predictor.is_finite() { predictor.abs() } else { 0.0 };
     gam_linalg::roundoff::accumulation_growth(terms + 1) * magnitude
+        + gam_linalg::roundoff::UNIT_ROUNDOFF * own
 }
 
 /// Log-likelihood from cached row kernels: ℓ = -Σ_i w_i · nll_i over `rows`.
@@ -2537,12 +2542,8 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
     }
 
     fn joint_gradient_accumulation(&self) -> Result<Option<GradientAccumulation>, String> {
-        Ok(Some(row_kernel_gradient_accumulation(
-            &*self.kern,
-            &self.cache,
-            &self.rows,
-            &self.coefficients,
-        )))
+        row_kernel_gradient_accumulation(&*self.kern, &self.cache, &self.rows, &self.coefficients)
+            .map(Some)
     }
 
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
@@ -2723,6 +2724,8 @@ mod gram_inner_contraction_tests {
         p: usize,
         // Designs[k]: n × p, contributes the k-th primary scalar.
         designs: [Array2<f64>; 4],
+        /// Added to every primary.
+        offset: f64,
     }
 
     /// The state whose predictors are a [`SyntheticKernel`]'s primaries, each the mean of its
@@ -2750,6 +2753,7 @@ mod gram_inner_contraction_tests {
                 n,
                 p,
                 designs: [d0, d1, d2, d3],
+                offset: 0.0,
             }
         }
     }
@@ -2765,7 +2769,7 @@ mod gram_inner_contraction_tests {
             }
             let width = self.p.max(1) as f64;
             Ok(std::array::from_fn(|axis| {
-                self.designs[axis].row(row).sum() / width
+                self.offset + self.designs[axis].row(row).sum() / width
             }))
         }
 
@@ -2884,7 +2888,8 @@ mod gram_inner_contraction_tests {
         let gradient = row_kernel_gradient(&kernel, &cache, &rows);
         let states = synthetic_states(p);
         let accumulation =
-            row_kernel_gradient_accumulation(&kernel, &cache, &rows, &states[0].beta);
+            row_kernel_gradient_accumulation(&kernel, &cache, &rows, &states[0].beta)
+                .expect("accumulation");
         // Independent reference: every product through the four design rows, in
         // absolute value, summed serially.
         let mut reference = vec![0.0_f64; p];
@@ -2927,6 +2932,17 @@ mod gram_inner_contraction_tests {
         assert_eq!(published.absolute_sums, accumulation.absolute_sums);
     }
 
+    /// What a workspace over `kernel` publishes as the rounding its primaries pass on.
+    fn published_formation(kernel: SyntheticKernel) -> Array1<f64> {
+        let states = synthetic_states(kernel.p);
+        RowKernelHessianWorkspace::new(kernel, &states)
+            .expect("workspace")
+            .joint_gradient_accumulation()
+            .expect("the row-kernel workspace measures its summands")
+            .and_then(|accumulation| accumulation.formation)
+            .expect("the row-kernel workspace publishes what its primaries' rounding moves")
+    }
+
     /// gam#4592: where the products behind a primary cancel, their rounding is far above the
     /// spacing of the primary itself. The workspace must publish at least what two orders of
     /// the same sum move the gradient by, or a mode at that resolution is refused.
@@ -2941,6 +2957,7 @@ mod gram_inner_contraction_tests {
             }
         }
         let cache = build_row_kernel_cache(&kernel, &RowSet::All).expect("row-kernel cache");
+        let growth = gam_linalg::roundoff::accumulation_growth(p + 1);
         let mut moved = vec![0.0_f64; p];
         let mut reference = vec![0.0_f64; p];
         for row in 0..n {
@@ -2948,22 +2965,18 @@ mod gram_inner_contraction_tests {
                 let forward: f64 = design.row(row).iter().sum();
                 let backward: f64 = design.row(row).iter().rev().sum();
                 let magnitude: f64 = design.row(row).iter().map(|entry| entry.abs()).sum();
+                let error = growth * magnitude
+                    + gam_linalg::roundoff::UNIT_ROUNDOFF * forward.abs();
                 for (a, design) in kernel.designs.iter().enumerate() {
                     for j in 0..p {
                         let reach = design[[row, j]] * cache.hessians[row][a][b] / p as f64;
                         moved[j] += (reach * (forward - backward)).abs();
-                        reference[j] += (reach * magnitude).abs();
+                        reference[j] += (reach * error).abs();
                     }
                 }
             }
         }
-        let growth = gam_linalg::roundoff::accumulation_growth(p + 1);
-        let bands = RowKernelHessianWorkspace::new(kernel, &synthetic_states(p))
-            .expect("workspace")
-            .joint_gradient_accumulation()
-            .expect("the row-kernel workspace measures its summands")
-            .and_then(|accumulation| accumulation.formation)
-            .expect("the row-kernel workspace publishes what its primaries' rounding moves");
+        let bands = published_formation(kernel);
         assert_eq!(bands.len(), p);
         for j in 0..p {
             // Each of the two orders is within one band of the exact sum.
@@ -2973,12 +2986,47 @@ mod gram_inner_contraction_tests {
                 bands[j],
                 moved[j]
             );
-            let expected = growth * reference[j];
+            let expected = reference[j];
             assert!(
                 (bands[j] - expected).abs()
                     <= 2.0 * gam_linalg::roundoff::accumulation_band(16 * n + p + 8, expected),
                 "coordinate {j}: band {} against the serial reference {expected}",
                 bands[j]
+            );
+        }
+    }
+
+    /// gam#4592: under a large offset the inner product is small, and adding the two loses
+    /// more of it than its own products do.
+    #[test]
+    fn formation_bands_cover_the_addition_of_an_offset_4592() {
+        let (n, p) = (64, 8);
+        let mut kernel = SyntheticKernel::new(n, p, 0x4592);
+        kernel.offset = 30.0;
+        for design in kernel.designs.iter_mut() {
+            *design *= 1e-6;
+        }
+        let cache = build_row_kernel_cache(&kernel, &RowSet::All).expect("row-kernel cache");
+        let mut moved = vec![0.0_f64; p];
+        for row in 0..n {
+            for (b, design) in kernel.designs.iter().enumerate() {
+                let inner = design.row(row).sum() / p as f64;
+                // Exact, because the offset is the larger summand.
+                let lost = inner - ((kernel.offset + inner) - kernel.offset);
+                for (a, design) in kernel.designs.iter().enumerate() {
+                    for j in 0..p {
+                        moved[j] += (design[[row, j]] * cache.hessians[row][a][b] * lost).abs();
+                    }
+                }
+            }
+        }
+        let bands = published_formation(kernel);
+        for j in 0..p {
+            assert!(
+                0.0 < moved[j] && moved[j] <= bands[j],
+                "coordinate {j}: band {:.3e} for a movement of {:.3e}",
+                bands[j],
+                moved[j]
             );
         }
     }
