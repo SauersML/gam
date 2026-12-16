@@ -5179,12 +5179,8 @@ fn build_termspec_honors_explicit_duchon_power_and_builds_well_posed() {
     // `2(p+s) > d+2`, and an early design escalated the explicit *power* to the
     // minimum admissible `s`. That contract is UNSOUND: at `d=4` it lifts `s`
     // to 2, giving `2s = 4 = d`, which VIOLATES the pure-Duchon conditional-
-    // positive-definiteness gate `2s < d`. Commit f59909437 (#1817, "Auto-raise
-    // Duchon nullspace order to satisfy operator collocation margin") replaced
-    // power-escalation with nullspace-ORDER escalation at basis-build time
-    // (`duchon_order_for_operator_margin`, unit-tested in `duchon_kernel_math`):
-    // lifting `p` is monotone-safe (`2s < d` is untouched, so it can never
-    // invalidate a power the user already satisfied).
+    // positive-definiteness gate `2s < d`. An operator penalty whose order the
+    // kernel does not define is left out instead (#1817).
     //
     // At the term-spec layer the explicit power/order are honored VERBATIM, and
     // the formula builder sets every operator penalty `Disabled` for a

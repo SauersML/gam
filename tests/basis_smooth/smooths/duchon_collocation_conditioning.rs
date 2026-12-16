@@ -9,8 +9,8 @@
 //! is meant to. This file guards that the collocation sample is well-conditioned
 //! by probing the EMITTED penalty.
 //!
-//! The redesigned core has LANDED: `build_duchon_collocation_operator_matrices`
-//! emits D0/D1/D2 including the polynomial null-space value/gradient/Hessian, so
+//! The redesigned core has LANDED: the collocation builder emits D0/D1/D2
+//! including the polynomial null-space value/gradient/Hessian, so
 //! the Hilbert-scale function penalties act on the full β-basis and the emitted
 //! `OperatorTension` block resolves every basis direction. This is now a LIVE
 //! regression guard on that conditioning contract (it passes on `main`), not a
@@ -29,15 +29,8 @@
 //! wiggly directions. We assert with absolute energy bounds tied to the penalty's
 //! own trace, never to any reference tool.
 //!
-//! NOTE ON A PUBLIC σ_min HOOK. `gam::basis` exposes
-//! `build_duchon_collocation_operator_matrices`, which returns a public
-//! `CollocationOperatorMatrices { d0, d1, d2, collocation_points, .. }` from
-//! which a caller could form `D1ᵀD1` and take its σ_min directly. We deliberately
-//! probe the penalty EMITTED by `build_duchon_basis` instead: that is the matrix
-//! the fit actually uses, and the farthest-point collocation SAMPLE selection is
-//! internal to the build (the public matrix builder takes externally supplied
-//! centers/weights). Probing the emitted block guards the end-to-end contract —
-//! that the sample chosen by the redesign resolves all basis directions.
+//! The penalty probed is the one `build_duchon_basis` EMITS: that is the matrix the
+//! fit uses, on the farthest-point sample the build itself selects.
 
 use faer::Side;
 use gam::basis::{

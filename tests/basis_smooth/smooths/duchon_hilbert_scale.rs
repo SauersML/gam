@@ -31,7 +31,8 @@
 
 use gam::basis::{
     CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
-    OneDimensionalBoundary, PenaltySource, SpatialIdentifiability, build_duchon_basis,
+    OneDimensionalBoundary, OperatorPenaltySpec, PenaltySource, SpatialIdentifiability,
+    build_duchon_basis,
 };
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
@@ -118,6 +119,44 @@ fn all_on_by_default() {
             "default duchon(x, k=20) must emit {required:?} as an ACTIVE penalty \
              (all-on-by-default Hilbert scale); active sources were {sources:?}"
         );
+    }
+}
+
+/// #1817: an operator penalty of order `q` exists only when `2(p + s) > d + q`. With all
+/// three asked for, a kernel that lacks one is built without that one, and keeps the others.
+#[test]
+fn an_operator_penalty_the_kernel_does_not_define_is_left_out() {
+    let on = || OperatorPenaltySpec::Active {
+        initial_log_lambda: 0.0,
+        prior: None,
+    };
+    for (d, order, power, tension, stiffness) in [
+        (2, DuchonNullspaceOrder::Linear, 0.5, true, true),
+        (2, DuchonNullspaceOrder::Linear, 0.0, true, false),
+        (3, DuchonNullspaceOrder::Zero, 1.0, false, false),
+    ] {
+        let spec = DuchonBasisSpec {
+            power,
+            nullspace_order: order,
+            operator_penalties: DuchonOperatorPenaltySpec {
+                mass: on(),
+                tension: on(),
+                stiffness: on(),
+            },
+            ..default_duchon_spec(20, d)
+        };
+        let sources = active_sources(&spec, &synthetic_data(220, d, 7));
+        for (source, expected) in [
+            (PenaltySource::OperatorMass, true),
+            (PenaltySource::OperatorTension, tension),
+            (PenaltySource::OperatorStiffness, stiffness),
+        ] {
+            assert_eq!(
+                has_source(&sources, &source),
+                expected,
+                "d={d}, power={power}: {source:?} in {sources:?}"
+            );
+        }
     }
 }
 

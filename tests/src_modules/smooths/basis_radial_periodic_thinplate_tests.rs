@@ -4734,146 +4734,32 @@ fn test_pairwise_distance_bounds_sampled_conservative_on_large() {
 }
 
 #[test]
-fn test_pure_duchon_auto_raises_order_for_undefined_gradient_collocation() {
-    // CURRENT CONTRACT (#1817): a low-order/low-power config whose gradient
-    // collocation would be undefined at the origin is AUTO-REPAIRED — the
-    // null-space order p is raised (leaving the spectral power s and the CPD
-    // condition untouched) until the pointwise/collocation margin
-    // `2(p+s) > d + max_op` holds, rather than hard-erroring. This supersedes
-    // the pre-#1817 strict-reject policy this test used to pin.
-    //
-    // d=3, requested Zero (p=1), s=1, D2 operators (max_op=2): unraised
-    // `2(p+s)=2(1+1)=4 <= d+1=4`, so the D1 gradient collocation was undefined.
-    // The margin auto-raise lifts Zero -> Linear (p=2), giving `2(p+s)=6`, which
-    // clears both the D1 (`>d+1=4`) and D2 (`>d+2=5`) collocation floors.
-    let raw_err = validate_duchon_collocation_orders(None, 1, 1.0, 3, 2)
-        .expect_err("the requested p=1, s=1 configuration has undefined D1 collocation");
-    assert!(
-        raw_err.to_string().contains("D1 collocation"),
-        "the raw inadmissibility must be diagnosed as D1 collocation, got: {raw_err}"
-    );
-    let effective = duchon_order_for_operator_margin(3, 1.0, DuchonNullspaceOrder::Zero, 2);
-    assert_eq!(
-        effective,
-        DuchonNullspaceOrder::Linear,
-        "d=3, Zero(p=1), s=1, max_op=2 must auto-raise to Linear so 2(p+s)=6 > d+2"
-    );
-    validate_duchon_collocation_orders(None, duchon_p_from_nullspace_order(effective), 1.0, 3, 2)
-        .expect("the raised p=2, s=1 configuration must satisfy the D2 margin");
-    // The eight unit-cube corners span the raised affine null space
-    // `{1, x, y, z}` (rank 4) and leave 8-4=4 constrained radial degrees of
-    // freedom, so the collocation operators build on a non-degenerate basis.
-    let centers = array![
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 0.0],
-        [1.0, 0.0, 1.0],
-        [0.0, 1.0, 1.0],
-        [1.0, 1.0, 1.0]
-    ];
-    let ops = build_duchon_collocation_operator_matrices(
-        centers.view(),
-        None,
-        None,
-        1.0,
-        DuchonNullspaceOrder::Zero,
-        None,
-        None,
-        2,
-    )
-    .expect("gradient/Laplacian collocation must build after the #1817 order auto-raise");
-    assert_eq!(
-        ops.polynomial_block_cols, 4,
-        "the realized polynomial block must be the raised affine {{1,x,y,z}} block"
-    );
-    let z = ops
-        .kernel_nullspace_transform
-        .as_ref()
-        .expect("pure Duchon collocation must expose its kernel constraint transform");
-    assert_eq!(
-        z.dim(),
-        (8, 4),
-        "raised affine constraints leave four radial modes"
-    );
-    for m in [&ops.d0, &ops.d1, &ops.d2] {
-        assert!(
-            m.iter().all(|v| v.is_finite()),
-            "auto-raised collocation operator matrices must be finite"
-        );
-        assert!(
-            m.iter().any(|v| *v != 0.0),
-            "auto-raised collocation operator matrices must be nonzero"
-        );
-    }
-}
-
-#[test]
-fn test_pure_duchon_auto_raises_order_for_divergent_laplacian_collocation() {
-    // CURRENT CONTRACT (#1817): the 2-D thin-plate config whose collision
-    // Laplacian used to diverge (D2 collocation of `r^2 log r`) is auto-repaired
-    // by raising the null-space order rather than rejected.
-    //
-    // d=2, requested Linear (p=2), s=0, D2 operators (max_op=2): unraised
-    // `2(p+s)=2(2+0)=4 <= d+2=4`, so the D2 Laplacian collocation was divergent.
-    // The margin auto-raise lifts Linear -> Degree(2) (p=3), giving `2(p+s)=6`,
-    // which clears the strict D2 floor `>d+2=4`.
-    let raw_err = validate_duchon_collocation_orders(None, 2, 0.0, 2, 2)
-        .expect_err("the requested p=2, s=0 configuration has divergent D2 collocation");
-    assert!(
-        raw_err.to_string().contains("D2 collocation"),
-        "the raw inadmissibility must be diagnosed as D2 collocation, got: {raw_err}"
-    );
-    let effective = duchon_order_for_operator_margin(2, 0.0, DuchonNullspaceOrder::Linear, 2);
-    assert_eq!(
-        effective,
-        DuchonNullspaceOrder::Degree(2),
-        "d=2, Linear(p=2), s=0, max_op=2 must auto-raise to Degree(2) so 2(p+s)=6 > d+2"
-    );
-    validate_duchon_collocation_orders(None, duchon_p_from_nullspace_order(effective), 0.0, 2, 2)
-        .expect("the raised p=3, s=0 configuration must satisfy the D2 margin");
-    // The raised quadratic null space `{1, x, y, x^2, xy, y^2}` has 6 columns, so
-    // the centers must span it: a 3x3 grid (9 points) has full rank-6 polynomial
-    // block, so the collocation operators build at the auto-raised order.
-    let mut centers = Array2::<f64>::zeros((9, 2));
-    for (idx, (i, j)) in (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).enumerate() {
-        centers[[idx, 0]] = i as f64;
-        centers[[idx, 1]] = j as f64;
-    }
-    let ops = build_duchon_collocation_operator_matrices(
-        centers.view(),
-        None,
-        None,
-        0.0,
-        DuchonNullspaceOrder::Linear,
-        None,
-        None,
-        2,
-    )
-    .expect("Laplacian collocation must build after the #1817 order auto-raise");
-    assert_eq!(
-        ops.polynomial_block_cols, 6,
-        "the realized polynomial block must be the raised quadratic block"
-    );
-    let z = ops
-        .kernel_nullspace_transform
-        .as_ref()
-        .expect("pure Duchon collocation must expose its kernel constraint transform");
-    assert_eq!(
-        z.dim(),
-        (9, 3),
-        "raised quadratic constraints leave three radial modes"
-    );
-    for m in [&ops.d0, &ops.d1, &ops.d2] {
-        assert!(
-            m.iter().all(|v| v.is_finite()),
-            "auto-raised collocation operator matrices must be finite"
-        );
-        assert!(
-            m.iter().any(|v| *v != 0.0),
-            "auto-raised collocation operator matrices must be nonzero"
-        );
+/// A derivative the kernel does not have at a centre has no collocation, and the builder
+/// says so. It must not answer in a null space of another order: that penalty would belong
+/// to a different basis than the design.
+fn duchon_collocation_refuses_a_derivative_the_kernel_does_not_have() {
+    let grid = Array2::from_shape_fn((27, 3), |(i, axis)| (i / 3usize.pow(axis as u32) % 3) as f64);
+    for (dim, order, power, missing) in [
+        (3usize, DuchonNullspaceOrder::Zero, 1.0, "D1 collocation"),
+        (2, DuchonNullspaceOrder::Linear, 0.0, "D2 collocation"),
+    ] {
+        let centers = grid.slice(s![..3usize.pow(dim as u32), ..dim]);
+        let refusal = build_duchon_collocation_operator_matriceswithworkspace(
+            centers,
+            centers,
+            None,
+            None,
+            power,
+            order,
+            None,
+            None,
+            2,
+            None,
+            &mut BasisWorkspace::default(),
+        )
+        .err()
+        .expect("the kernel has no such derivative");
+        assert!(refusal.to_string().contains(missing), "d={dim}: {refusal}");
     }
 }
 
@@ -4946,7 +4832,8 @@ fn test_duchon_matern_block_origin_includes_kappa_power() {
 fn test_duchon_aniso_collocation_uses_metric_weights() {
     let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
     let eta = vec![2.0_f64.ln(), -2.0_f64.ln()];
-    let ops = build_duchon_collocation_operator_matrices(
+    let ops = build_duchon_collocation_operator_matriceswithworkspace(
+        centers.view(),
         centers.view(),
         None,
         Some(1.0),
@@ -4955,6 +4842,8 @@ fn test_duchon_aniso_collocation_uses_metric_weights() {
         Some(&eta),
         None,
         2,
+        None,
+        &mut BasisWorkspace::default(),
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "anisotropic Duchon collocation", e));
 

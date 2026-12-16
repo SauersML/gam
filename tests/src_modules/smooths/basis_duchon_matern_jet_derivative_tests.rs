@@ -638,7 +638,8 @@ fn test_collocation_derivatives_are_finite_at_rzero() {
     assert!(m_ops.d1.iter().all(|v| v.is_finite()));
     assert!(m_ops.d2.iter().all(|v| v.is_finite()));
 
-    let d_ops = build_duchon_collocation_operator_matrices(
+    let d_ops = build_duchon_collocation_operator_matriceswithworkspace(
+        centers.view(),
         centers.view(),
         None,
         Some(0.8),
@@ -647,6 +648,8 @@ fn test_collocation_derivatives_are_finite_at_rzero() {
         None,
         None,
         2,
+        None,
+        &mut BasisWorkspace::default(),
     )
     .expect("duchon ops");
     assert!(d_ops.d1.iter().all(|v| v.is_finite()));
@@ -1735,7 +1738,8 @@ fn build_closed_form_operator_penalty(
     nullspace_order: DuchonNullspaceOrder,
     aniso_log_scales: Option<&[f64]>,
 ) -> Array2<f64> {
-    let ops = build_duchon_collocation_operator_matrices(
+    let ops = build_duchon_collocation_operator_matriceswithworkspace(
+        centers,
         centers,
         None,
         Some(length_scale),
@@ -1744,6 +1748,8 @@ fn build_closed_form_operator_penalty(
         aniso_log_scales,
         None,
         q.max(1),
+        None,
+        &mut BasisWorkspace::default(),
     )
     .expect("collocation operator matrices");
     let p_order =
