@@ -1198,8 +1198,12 @@ impl OrthantRule {
         self.shifts.len()
     }
 
+    /// How many values a node's `point` holds.
     pub(super) fn dimension(&self) -> usize {
-        self.generator.len() - self.tangent_dimension
+        match &self.nodes {
+            NodeLaw::Truncated(face) => face.face.mean.len(),
+            NodeLaw::Projected(face) => face.readings(),
+        }
     }
 
     /// Make nodes `first..last` of replicate lattice `replicate` and hand them
@@ -1225,7 +1229,7 @@ impl OrthantRule {
     }
 
     fn block(&self, shift: &[f64], first: usize, nodes: usize) -> Result<NodeBlock, String> {
-        let q = self.dimension();
+        let q = self.generator.len() - self.tangent_dimension;
         let coordinate = |dimension: usize, node: usize| {
             folded_lattice_coordinate(
                 (first + node) as f64 + 0.5,
@@ -1243,11 +1247,10 @@ impl OrthantRule {
         let (log_weight, point) = match &self.nodes {
             NodeLaw::Truncated(face) => face.nodes(nodes, &coordinate)?,
             NodeLaw::Projected(face) => {
-                let mut point = Array2::<f64>::zeros((q, nodes));
+                let mut point = Array2::<f64>::zeros((face.readings(), nodes));
                 let mut held = HeldRows::default();
                 for (node, values) in point.columns_mut().into_iter().enumerate() {
-                    let mut drawn: Vec<f64> = (0..q).map(|i| normal(i, node)).collect();
-                    face.nearest(&mut drawn, &mut held, values)?;
+                    face.node((0..q).map(|i| normal(i, node)).collect(), &mut held, values)?;
                 }
                 (vec![0.0; nodes], point)
             }

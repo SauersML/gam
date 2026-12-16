@@ -1158,7 +1158,7 @@ fn sample_standard_truncated(
          inequality-truncated posterior identity; refit with the current schema"
             .to_string()
     })?;
-    if constrained.law == ConstraintLaw::Projected {
+    if matches!(constrained.law, ConstraintLaw::Projected { .. }) {
         return sample_projected(fit, &geometry.coefficient_gauge, cfg);
     }
     // In the units of the solve, whose tolerance the feasible start answers to.

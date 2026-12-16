@@ -4,7 +4,7 @@
 
 use super::inference_factor::{OriginalBasisHessianFactor, penalty_block_traces};
 use super::*;
-use crate::constrained_posterior::{ConstrainedPosteriorGeometry, projected_posterior_correction};
+use crate::constrained_posterior::ConstrainedPosteriorGeometry;
 use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
@@ -304,26 +304,20 @@ pub(super) fn constrained_posterior(
 ) -> Result<ConstrainedPosteriorGeometry, EstimationError> {
     let qs = &pirls.reparam_result.qs;
     let mode = qs.dot(pirls.beta_transformed.as_ref());
-    if dispersion.is_zero {
-        return Ok(ConstrainedPosteriorGeometry::projected(
-            constraints.clone(),
-            mode.clone(),
-            mode,
-            None,
-        ));
-    }
     let normals = constraint_normals(pirls, factor, dispersion, constraints)?;
-    // The score and `H` share the solver's scale, so `H⁻¹g` carries no `φ`.
-    let center = pirls.beta_transformed.as_ref()
-        - &factor.certified_vector_solve(
+    let center = if dispersion.is_zero {
+        mode.clone()
+    } else {
+        // The score and `H` share the solver's scale, so `H⁻¹g` carries no `φ`.
+        let step = factor.certified_vector_solve(
             &pirls.stabilizedhessian_transformed,
             &pirls.penalized_gradient_transformed,
             "constrained posterior unconstrained centre",
         )?;
-    let center = qs.dot(&center);
-    let correction = projected_posterior_correction(normals.view(), &center, &mode, constraints)
-        .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))?;
-    Ok(ConstrainedPosteriorGeometry::projected(constraints.clone(), mode, center, correction))
+        qs.dot(&(pirls.beta_transformed.as_ref() - &step))
+    };
+    ConstrainedPosteriorGeometry::projected(constraints.clone(), mode, center, normals)
+        .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))
 }
 
 /// `Vb·Aᵀ` in the original basis.

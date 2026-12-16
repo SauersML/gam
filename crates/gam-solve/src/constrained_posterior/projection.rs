@@ -244,7 +244,7 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                 ambient_variance,
                 removable[row],
             )?;
-            if truncation.geometry.law == ConstraintLaw::Truncated
+            if matches!(truncation.geometry.law, ConstraintLaw::Truncated)
                 && lift.len() == 1
                 && residual_variance == 0.0
                 && lift[0] != 0.0
@@ -281,7 +281,7 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                 laws[projection.row] = ProjectedLaw::Nodes {
                     end_resolution: match truncation.geometry.law {
                         ConstraintLaw::Truncated => 0.0,
-                        ConstraintLaw::Projected => histogram.width,
+                        ConstraintLaw::Projected { .. } => histogram.width,
                     },
                     histogram,
                     residual_sd: projection.residual_sd,
@@ -352,12 +352,9 @@ impl ProjectionTruncation<'_> {
                         &self.upper_limits,
                         &self.normal_covariance,
                     )?,
-                    ConstraintLaw::Projected => {
-                        OrthantRule::projected(self.geometry.projected_face(
-                            self.ambient_covariance,
-                            &self.correction.rows,
-                        )?)
-                    }
+                    ConstraintLaw::Projected { .. } => OrthantRule::projected(
+                        self.geometry.projected_face(self.ambient_covariance, self.correction)?,
+                    ),
                 };
                 let certified = certified_orthant_moments(&rule, &self.normal_covariance)?;
                 Ok(ProjectionCubature {
