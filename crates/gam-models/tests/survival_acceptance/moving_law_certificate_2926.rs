@@ -20,7 +20,6 @@
 
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 use gam_models::bms::{LatentLawConsumed, MovingLawArm, MovingLawCertificate};
 use gam_models::fit_orchestration::FitConfig;
@@ -30,6 +29,7 @@ use gam_models::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_survival,
 };
+use gam_test_support::rng::TestRng;
 use ndarray::Array1;
 use std::collections::HashMap;
 
@@ -37,16 +37,6 @@ const LOCATION_LEVEL: f64 = -1.15;
 const LOCATION_TREND: f64 = 0.95;
 const BETA_X: f64 = 0.4;
 const SLOPE: f64 = 0.9;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 /// Root of a monotone function on `[low, high]` by bisection, `increasing` giving
 /// its direction.
@@ -93,13 +83,13 @@ struct Fixture {
 }
 
 fn fixture(n: usize, seed: u64, law: impl Fn(f64) -> Components) -> Fixture {
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(n);
     let mut truth = Vec::with_capacity(n);
     for _ in 0..n {
-        let x = next_gauss(&mut state);
+        let x = rng.normal();
         let components = law(x);
-        let pick = next_unit(&mut state);
+        let pick = rng.unit();
         let mut cumulative = 0.0;
         let &(_, mean, sd) = components
             .iter()
@@ -108,9 +98,9 @@ fn fixture(n: usize, seed: u64, law: impl Fn(f64) -> Components) -> Fixture {
                 pick < cumulative
             })
             .unwrap_or_else(|| components.last().expect("a component"));
-        let z = mean + sd * next_gauss(&mut state);
-        let u = next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6);
-        let censor = 0.35 + 5.0 * next_unit(&mut state);
+        let z = mean + sd * rng.normal();
+        let u = rng.unit().clamp(1e-6, 1.0 - 1e-6);
+        let censor = 0.35 + 5.0 * rng.unit();
         // `S(t | x, z)` decreases in `t`: invert `S(T) = u` for `log T`.
         let log_time = root(|log_t| survival(&components, x, z, log_t.exp()), u, false, -6.0, 6.0);
         let event_time = log_time.exp();

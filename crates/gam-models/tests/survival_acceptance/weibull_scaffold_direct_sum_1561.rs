@@ -20,10 +20,9 @@ use gam_models::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     SurvivalTimeBasisConfig, build_survival_time_basis, predict_survival,
 };
+use gam_test_support::rng::TestRng;
 use ndarray::{Array1, Array2};
 use std::collections::HashMap;
-
-use gam_linalg::utils::splitmix64;
 
 const N: usize = 400;
 const SHAPE: f64 = 1.5;
@@ -31,23 +30,19 @@ const LOG_SCALE: f64 = 0.7;
 const COVARIATE_EFFECT: f64 = 0.6;
 const GRID: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
 
-fn next_unit(state: &mut u64) -> f64 {
-    ((splitmix64(state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-}
-
 /// Weibull proportional-hazards rows `H(t | x) = exp(k (log t − log λ) + β x)`
 /// with uniform administrative censoring.
 fn cohort() -> (Vec<f64>, Vec<f64>, gam_data::EncodedDataset) {
-    let mut state = 0x1561_0000_0005_u64;
+    let mut rng = TestRng::new(0x1561_0000_0005);
     let mut exit = Vec::with_capacity(N);
     let mut xs = Vec::with_capacity(N);
     let mut rows = Vec::with_capacity(N);
     for _ in 0..N {
-        let x = -1.0 + 2.0 * next_unit(&mut state);
-        let cumulative = -next_unit(&mut state).ln();
+        let x = -1.0 + 2.0 * rng.unit();
+        let cumulative = -rng.unit().ln();
         let event_time =
             (LOG_SCALE + (cumulative.ln() - COVARIATE_EFFECT * x) / SHAPE).exp();
-        let censor = 0.3 + 5.0 * next_unit(&mut state);
+        let censor = 0.3 + 5.0 * rng.unit();
         let time = event_time.min(censor);
         let event = u8::from(event_time <= censor);
         exit.push(time);

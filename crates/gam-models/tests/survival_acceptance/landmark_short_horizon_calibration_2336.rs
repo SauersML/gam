@@ -29,10 +29,10 @@ use gam_models::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictResult,
     SurvivalPredictionCovarianceMode, predict_survival,
 };
+use gam_test_support::rng::TestRng;
 use ndarray::Array1;
 use std::collections::HashMap;
 
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 
 const N: usize = 4_000;
@@ -49,16 +49,6 @@ const SCORE_LOG_HR: f64 = 0.12;
 const FORMULA: &str = "Surv(entry, exit, event) ~ age0 + sex";
 const HEADERS: [&str; 6] = ["entry", "exit", "event", "age0", "sex", "z"];
 const SEED: u64 = 0x2336_0000_0001;
-
-fn next_unit(state: &mut u64) -> f64 {
-    ((splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64).clamp(1e-12, 1.0 - 1e-12)
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 /// Standard-normal quantile by bisection on `Φ`, deliberately not imported
 /// from the crate under test. Accurate for tail probabilities far below
@@ -102,14 +92,14 @@ fn headers() -> Vec<String> {
 /// on (0.05, 5.5) years with a light loss to follow-up, and events follow a
 /// constant proportional hazard.
 fn build_cohort(seed: u64, entry: f64) -> Cohort {
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut age = Vec::with_capacity(N);
     let mut sex = Vec::with_capacity(N);
     let mut score = Vec::with_capacity(N);
     for _ in 0..N {
-        age.push(18.0 + 62.0 * next_unit(&mut state));
-        sex.push(if next_unit(&mut state) < 0.5 { 1.0 } else { 0.0 });
-        score.push(next_gauss(&mut state));
+        age.push(18.0 + 62.0 * rng.unit());
+        sex.push(if rng.unit() < 0.5 { 1.0 } else { 0.0 });
+        score.push(rng.normal());
     }
     // A frozen standardized score, as the deployment transform hands over.
     let mean = score.iter().sum::<f64>() / N as f64;
@@ -128,9 +118,9 @@ fn build_cohort(seed: u64, entry: f64) -> Cohort {
         for (j, &h) in HORIZONS.iter().enumerate() {
             truth[j] += -(-hazard * h).exp_m1() / N as f64;
         }
-        let event_time = -next_unit(&mut state).ln() / hazard;
-        let administrative = 0.05 + 5.45 * next_unit(&mut state);
-        let lost = -next_unit(&mut state).ln() / 0.04;
+        let event_time = -rng.unit().ln() / hazard;
+        let administrative = 0.05 + 5.45 * rng.unit();
+        let lost = -rng.unit().ln() / 0.04;
         let censor = administrative.min(lost);
         let observed = event_time.min(censor);
         let happened = event_time <= censor;

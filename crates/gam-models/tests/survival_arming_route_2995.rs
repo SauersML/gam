@@ -23,10 +23,10 @@
 
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
+use gam_test_support::rng::TestRng;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SLOPE: f64 = 0.85;
@@ -83,16 +83,6 @@ fn initialize() {
     gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 }
 
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gaussian(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
 /// Event time from `Φ(−η(T)) = u`, `η = q(t, x)·√(1 + b²) + b·z` with the
 /// Weibull chart's `q(t) = −Φ⁻¹(exp(−(t/λ)^k))` shifted by the covariate.
 fn planted_event_time(u: f64, z: f64, location_shift: f64) -> f64 {
@@ -109,15 +99,15 @@ fn dataset(n: usize, seed: u64) -> gam_data::EncodedDataset {
         .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(n);
     for _ in 0..n {
-        let z = next_gaussian(&mut state);
-        let x = next_gaussian(&mut state);
-        let u = next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6);
-        let group = u8::from(next_unit(&mut state) < 1.0 / 6.0);
+        let z = rng.normal();
+        let x = rng.normal();
+        let u = rng.unit().clamp(1e-6, 1.0 - 1e-6);
+        let group = u8::from(rng.unit() < 1.0 / 6.0);
         let event_time = planted_event_time(u, z, COVARIATE_EFFECT * x);
-        let censor = 0.35 + 5.0 * next_unit(&mut state);
+        let censor = 0.35 + 5.0 * rng.unit();
         let (time, event) = if event_time <= censor {
             (event_time, 1u8)
         } else {

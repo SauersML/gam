@@ -45,18 +45,8 @@ const LOCATION_LEVEL: f64 = -1.15;
 /// and the marginal survival curve is decreasing, as the family requires.
 const LOCATION_TREND: f64 = 0.95;
 
-use gam_linalg::utils::splitmix64;
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
+use gam_test_support::rng::TestRng;
 
 fn planted_slope(time: f64) -> f64 {
     SLOPE_LEVEL + SLOPE_TREND * time.ln()
@@ -91,15 +81,15 @@ pub(super) fn build_dataset(n: usize) -> (gam_data::EncodedDataset, Vec<f64>, Ve
         .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
-    let mut state: u64 = 0x2765_2767_5CA1_AB1E_u64;
+    let mut rng = TestRng::new(0x2765_2767_5CA1_AB1E);
 
     let mut raw_scores: Vec<f64> = Vec::with_capacity(n);
     let mut draws: Vec<f64> = Vec::with_capacity(n);
     let mut censor: Vec<f64> = Vec::with_capacity(n);
     for _ in 0..n {
-        raw_scores.push(next_gauss(&mut state));
-        draws.push(next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6));
-        censor.push(next_unit(&mut state));
+        raw_scores.push(rng.normal());
+        draws.push(rng.unit().clamp(1e-6, 1.0 - 1e-6));
+        censor.push(rng.unit());
     }
     // The latent score is standardized by construction, as the family expects.
     let mean = raw_scores.iter().sum::<f64>() / n as f64;

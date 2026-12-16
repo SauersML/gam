@@ -32,10 +32,10 @@ use gam_models::survival::{
     predict_survival,
 };
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
+use gam_test_support::rng::TestRng;
 use ndarray::Array1;
 use std::collections::HashMap;
 
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 
 const N: usize = 2_400;
@@ -47,10 +47,6 @@ const SLOPE: f64 = 1.6;
 const LOCATION_LEVEL: f64 = -1.15;
 /// Marginal probit index drift per unit `log t`; positive so `q` increases.
 const LOCATION_TREND: f64 = 0.95;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
 
 /// A finite law: ascending nodes and weights summing to one.
 #[derive(Clone)]
@@ -224,9 +220,9 @@ fn build_dataset_with_draws(
         .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut draws: Vec<f64> = (0..N)
-        .map(|_| draw(law, next_unit(&mut state).clamp(1e-12, 1.0 - 1e-12)))
+        .map(|_| draw(law, rng.unit().clamp(1e-12, 1.0 - 1e-12)))
         .collect();
     if standardize {
         let mean = draws.iter().sum::<f64>() / N as f64;
@@ -240,8 +236,8 @@ fn build_dataset_with_draws(
     let mut times = Vec::with_capacity(N);
     let mut scores = Vec::with_capacity(N);
     for z in draws {
-        let u = next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6);
-        let censor = 0.35 + 5.0 * next_unit(&mut state);
+        let u = rng.unit().clamp(1e-6, 1.0 - 1e-6);
+        let censor = 0.35 + 5.0 * rng.unit();
         // Invert `Φ(−(α(q(T), b) + b z)) = u` for `log T` by bisection; the
         // index is increasing in `t`.
         let target = -normal_quantile(u) - SLOPE * z;

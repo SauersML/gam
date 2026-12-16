@@ -23,7 +23,6 @@
 
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_models::inference::model::FittedModel;
@@ -33,6 +32,7 @@ use gam_models::survival::{
     predict_survival,
 };
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
+use gam_test_support::rng::TestRng;
 use ndarray::{Array1, Array2};
 use std::collections::HashMap;
 
@@ -44,10 +44,6 @@ const LOCATION_LEVEL: f64 = -1.15;
 const LOCATION_TREND: f64 = 0.95;
 /// `Corr(z₀, z₁ | x) = 0.8·x` for `x ∈ [−1, 1]`.
 const CORRELATION_AMPLITUDE: f64 = 0.8;
-
-fn next_unit(state: &mut u64) -> f64 {
-    ((splitmix64(state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-}
 
 fn planted_index(time: f64) -> f64 {
     LOCATION_LEVEL + LOCATION_TREND * time.ln()
@@ -91,24 +87,24 @@ fn build_fixture_with(seed: u64, plant: impl Fn(f64) -> f64) -> Fixture {
         .iter()
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(N);
     let mut times = Vec::with_capacity(N);
     let mut xs = Vec::with_capacity(N);
     let mut scores = Vec::with_capacity(N);
     for _ in 0..N {
-        let x = 2.0 * next_unit(&mut state) - 1.0;
-        let radius = (-2.0 * next_unit(&mut state).ln()).sqrt();
-        let angle = std::f64::consts::TAU * next_unit(&mut state);
+        let x = 2.0 * rng.unit() - 1.0;
+        let radius = (-2.0 * rng.unit().ln()).sqrt();
+        let angle = std::f64::consts::TAU * rng.unit();
         let (e0, e1) = (plant(radius * angle.cos()), radius * angle.sin());
         let rho = CORRELATION_AMPLITUDE * x;
         let z = [e0, rho * e0 + (1.0 - rho * rho).sqrt() * e1];
         let drive = SLOPES[0] * z[0] + SLOPES[1] * z[1];
-        let u = next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6);
+        let u = rng.unit().clamp(1e-6, 1.0 - 1e-6);
         // Φ(−η(T)) = u  ⇔  q(T)·c(x) + bᵀz = −Φ⁻¹(u).
         let q = (-normal_quantile(u) - drive) / conditional_scale(x);
         let event_time = ((q - LOCATION_LEVEL) / LOCATION_TREND).exp();
-        let censor = 0.35 + 5.0 * next_unit(&mut state);
+        let censor = 0.35 + 5.0 * rng.unit();
         let (time, event) = if event_time <= censor {
             (event_time, 1u8)
         } else {
