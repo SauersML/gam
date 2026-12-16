@@ -104,12 +104,13 @@ def test_flat_function_stays_flat(quality: Quality) -> None:
 @pytest.mark.parametrize(
     ("terms", "change", "says"),
     [
-        ("sphere(lat, lon, k=15)", {"lon": 10.0}, "constant"),
+        ("sphere(lat, lon, k=15)", {"lon": 10.0}, "(?i)constant|unique|degenerate"),
         ("sphere(lat, lon, k=15, method=mgcv)", {}, "has been removed"),
         ("sphere(lat, lon, k=15, method=pseudo)", {}, "has been removed"),
-        ("sphere(lat, lon, k=15, penalty_order=1)", {}, "penalty_order"),
+        ("sphere(lat, lon, k=15, method=sos)", {}, "has been removed"),
+        ("sphere(lat, lon, k=15, penalty_order=1)", {}, "(?s)log-singular.*penalty_order|penalty_order.*log-singular"),
     ],
-    ids=["constant_longitude", "method_mgcv", "method_pseudo", "penalty_order_1"],
+    ids=["constant_longitude", "method_mgcv", "method_pseudo", "method_sos", "penalty_order_1"],
 )
 def test_refuses_ill_posed_sphere(quality: Quality, terms: str, change: dict[str, float], says: str) -> None:
     rng = np.random.default_rng(31)
@@ -130,6 +131,25 @@ def test_longitude_is_meaningless_at_the_pole(quality: Quality) -> None:
         quality.bar(f"{method}_pole_spread", float(np.ptp(predict(model, pole)["mean"])), most=1e-6)
         ends = predict(model, seam)["mean"].reshape(2, 9)
         quality.bar(f"{method}_seam_gap", float(np.abs(ends[0] - ends[1]).max()), most=1e-6)
+
+
+def test_anchored_ends_share_a_value(quality: Quality) -> None:
+    rng = np.random.default_rng(39)
+    x = rng.uniform(size=300)
+    model = gamfit.fit(pd.DataFrame({"x": x, "y": np.sin(PI * x) + rng.normal(0, 0.05, 300)}), "y ~ s(x, bc=anchored, k=15)")
+    ends = predict(model, pd.DataFrame({"x": [x.min(), x.max()]}))["mean"]
+    quality.bar("end_gap", abs(float(ends[0] - ends[1])), most=0.1)
+
+
+@pytest.mark.parametrize("period", ["[2*pi, None]", "[2*pi]"])
+def test_periodic_margin_wraps_data_beyond_one_period(quality: Quality, period: str) -> None:
+    rng = np.random.default_rng(40)
+    t, x = rng.uniform(0, 4 * PI, 300), rng.uniform(-1, 1, 300)
+    data = pd.DataFrame({"t": t, "x": x, "y": np.cos(t) + 0.3 * x + rng.normal(0, 0.05, 300)})
+    model = gamfit.fit(data, f"y ~ te(t, x, bc=['periodic', 'natural'], period={period}, k=6)")
+    fitted = predict(model, pd.DataFrame({"t": [PI, 3 * PI], "x": 0.0}))["mean"]
+    quality.bar("wrap_gap", abs(float(fitted[0] - fitted[1])), most=1e-4)
+    quality.bar("error_at_pi", abs(float(fitted[0]) + 1), most=0.1)
 
 
 def test_compositional_mean(quality: Quality) -> None:

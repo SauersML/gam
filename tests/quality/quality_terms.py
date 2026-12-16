@@ -79,6 +79,7 @@ CASES = [
     Case("factor_smooth_fs", group_curve, 0.2, 500, "y ~ s(x, g, bs='fs')", "mgcv", mgcv("y ~ s(x, g, bs = 'fs')"), ("mgcv",), 0.12, effects=(0.7, 0.4)),
     Case("factor_smooth_sz", group_curve, 0.2, 500, "y ~ s(x) + s(g, x, bs='sz')", "mgcv", mgcv("y ~ s(x) + s(g, x, bs = 'sz')"), ("mgcv",), 0.12, effects=(0.7, 0.4)),
     Case("smooth_by_factor", two_levels, 0.2, 600, "y ~ s(x, by=g2, k=15) + g2", "mgcv", mgcv("y ~ s(x, by = g2, k = 15) + g2"), ("mgcv",), 0.10),
+    Case("smooth_by_group_with_intercepts", group_shift, 0.2, 320, "y ~ s(x) + s(x, by=g) + group(g)", "mgcv", mgcv("y ~ s(x) + s(x, by = g) + s(g, bs = 're')"), ("mgcv",), 0.10, effects=(1.0, 0.0)),
     Case("convex", lambda d, u: 0.5 * d["x"].to_numpy() ** 2 - 0.3 * d["x"].to_numpy(), 0.16, 150, "y ~ s(x, k=12, shape=convex)", "scam", scam("cx"), ("scam",), 0.08, "signed"),
     Case("monotone", lambda d, u: 1 / (1 + np.exp(-10 * (d["x"].to_numpy() - 0.5))), 0.15, 200, "y ~ s(x, k=12, shape=monotone_increasing)", "scam", scam("mpi"), ("scam",), 0.07, "unit"),
     Case("kriging", lambda d, u: np.sin(2 * PI * d["x"].to_numpy()) * np.cos(2 * PI * d["z"].to_numpy()), 0.2, 300, "y ~ matern(x, z, nu=1.5, k=60)", "fields", KRIGING, ("fields",), 0.12, "plane"),

@@ -38,6 +38,8 @@ class Case:
     replicates: int = 8
     # Share of the first covariate mixed into the others.
     concurvity: float = 0.0
+    # Extra training points far from the rest, each with high leverage.
+    isolated: tuple[float, ...] = ()
 
 
 def simulated(case: Case) -> list[Split]:
@@ -50,8 +52,9 @@ def simulated(case: Case) -> list[Split]:
     def draw(rng: np.random.Generator) -> Split:
         columns = [rng.uniform(low, high, case.n) for low, high in case.ranges]
         columns[1:] = [case.concurvity * columns[0] + (1 - case.concurvity) * column for column in columns[1:]]
+        columns[0] = np.append(columns[0], case.isolated)
         train = pd.DataFrame(dict(zip(names, columns)))
-        train["y"] = case.truth(*columns) + rng.normal(0.0, case.noise, case.n)
+        train["y"] = case.truth(*columns) + rng.normal(0.0, case.noise, columns[0].size)
         return Split(train, test, {"mean": case.truth(*grid)})
 
     return replicates(draw, case.replicates, seed=1)
@@ -104,8 +107,12 @@ def smooth_and_surface(x: np.ndarray, z: np.ndarray, w: np.ndarray) -> np.ndarra
     return np.sin(2 * PI * x) + np.sin(PI * z) * np.cos(PI * w)
 
 
-def fast_cylinder(theta: np.ndarray, z: np.ndarray) -> np.ndarray:
-    return np.sin(4 * theta) * np.cos(PI * z)
+def drifting_wave(x: np.ndarray) -> np.ndarray:
+    return np.sin(1.7 * x) + 0.35 * x
+
+
+def fast_cylinder(frequency: int) -> Truth:
+    return lambda theta, z: np.sin(frequency * theta) * np.cos(PI * z)
 
 
 def eight_waves(x: np.ndarray) -> np.ndarray:
@@ -154,10 +161,12 @@ CASES = [
     Case("tensor_3d", three_way, 0.1, 500, "y ~ te(x, z, w, k=5)", mgcv("y ~ te(x, z, w, k = 5)"), 0.1, (UNIT, UNIT, UNIT), 4),
     Case("thin_plate_linear_truth", line, 0.3, 200, "y ~ s(x, bs='tps', k=20, double_penalty=false)", mgcv("y ~ s(x, bs = 'tp', k = 20)"), 0.06),
     Case("smooth_plus_linear", two_waves, 0.1, 300, "y ~ s(x, bs='cr', k=15) + linear(x)", mgcv("y ~ s(x, bs = 'cr', k = 15) + x"), 0.06),
+    Case("isolated_points", drifting_wave, 0.25, 120, "y ~ s(x)", mgcv("y ~ s(x)"), 0.10, isolated=(1.8, 2.4, 3.1, 3.9)),
     Case("concurvity", two_smooths, 0.2, 400, "y ~ s(x, bs='cr', k=10) + s(z, bs='cr', k=10)", mgcv("y ~ s(x, bs = 'cr', k = 10) + s(z, bs = 'cr', k = 10)"), 0.15, (UNIT, UNIT), concurvity=0.8),
     Case("concurvity_default_basis", two_smooths, 0.2, 400, "y ~ s(x) + s(z)", mgcv("y ~ s(x) + s(z)"), 0.15, (UNIT, UNIT), concurvity=0.8),
     Case("smooth_plus_tensor", smooth_and_surface, 0.1, 500, "y ~ s(x) + te(z, w, k=6)", mgcv("y ~ s(x) + te(z, w, k = 6)"), 0.08, (UNIT, UNIT, UNIT), 4),
-    Case("cylinder_high_frequency", fast_cylinder, 0.1, 576, "y ~ te(x, z, boundary=['periodic','clamped'], period=[2*pi, None], k=12)", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(12, 12))", more=KNOTS), 0.08, (CIRCLE, UNIT), 4),
+    Case("cylinder_frequency_4", fast_cylinder(4), 0.1, 576, "y ~ te(x, z, boundary=['periodic','clamped'], period=[2*pi, None], k=12)", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(12, 12))", more=KNOTS), 0.08, (CIRCLE, UNIT), 4),
+    Case("cylinder_frequency_8", fast_cylinder(8), 0.1, 1296, "y ~ te(x, z, boundary=['periodic','clamped'], period=[2*pi, None], k=20)", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(20, 20))", more=KNOTS), 0.08, (CIRCLE, UNIT), 2),
     Case("cylinder", cylinder, 0.1, 300, f"y ~ {CYLINDER}", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(8, 8))", more=KNOTS), 0.1, (CIRCLE, UNIT)),
     Case("torus", torus, 0.1, 400, f"y ~ {TORUS}", mgcv("y ~ te(x, z, bs = c('cc', 'cc'), k = c(9, 9))", more=KNOTS_2D), 0.12, (CIRCLE, CIRCLE)),
 ]
