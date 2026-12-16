@@ -1,8 +1,8 @@
 """Generate the high-precision reference tables for the tail-probability tests.
 
-Run from the repository root with ``python crates/gam-math/tests/tail_references/generate.py``.
+Run from the repository root with ``python crates/gam-math/tests/suite/tail_references/generate.py``.
 It needs only ``mpmath``, is deterministic, and rewrites the ``*.tsv`` files next
-to it. The Rust test ``crates/gam-math/tests/tail_references.rs`` reads them.
+to it. The Rust test ``crates/gam-math/tests/suite/tail_references.rs`` reads them.
 
 Every reference is evaluated at the DOUBLE the Rust side receives: a target
 probability picks a statistic, the statistic is rounded to ``f64``, and the tail
