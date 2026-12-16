@@ -108,7 +108,6 @@ fn poisson_fixture(seed: u64, n: usize, base_mean: f64, amp: f64, formula: &str)
             sas_link: None,
             optimize_sas: false,
             compute_inference: false,
-            skip_rho_posterior_inference: true,
             max_iter: 300,
             tol: 1.0e-8,
             nullspace_dims: design.nullspace_dims.clone(),

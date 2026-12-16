@@ -116,7 +116,7 @@ pub(crate) enum Command {
     /// Rank fitted models on their smoothing-corrected AIC and print the
     /// comparison as JSON.
     Compare(CompareArgs),
-    /// Posterior-sample (NUTS where available, Laplace fallback otherwise).
+    /// Posterior-sample (HMC on the exact posterior where available, Laplace otherwise).
     Sample(SampleArgs),
     /// Draw synthetic responses from the fitted model for given covariates.
     Generate(GenerateArgs),
@@ -573,7 +573,7 @@ pub(crate) struct SampleArgs {
     #[arg(
         long = "samples",
         value_parser = parse_positive_usize_cli,
-        help = "Post-warmup draws per chain (default: family-dependent)"
+        help = "Post-warmup draws per chain (default: 1000)"
     )]
     pub(crate) samples: Option<usize>,
     #[arg(

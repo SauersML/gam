@@ -75,7 +75,6 @@ fn evaluate(family: ResponseFamily, link: StandardLink, rho: f64, armed: bool) -
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1e-7,
         nullspace_dims: vec![2],

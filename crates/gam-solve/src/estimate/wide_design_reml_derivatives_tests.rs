@@ -178,7 +178,6 @@ fn with_state<T>(
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1e-10,
         nullspace_dims: vec![0; specs.len()],

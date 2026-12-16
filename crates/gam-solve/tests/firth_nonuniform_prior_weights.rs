@@ -64,7 +64,6 @@ fn firth_opts() -> ExternalOptimOptions {
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1.0e-12,
         nullspace_dims: vec![0, 0],

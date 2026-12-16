@@ -390,15 +390,6 @@ pub(crate) fn reml_robust_jeffreys_link(config: &RemlConfig) -> Option<InverseLi
     reml_jeffreys_supported_link(&config.likelihood)
 }
 
-/// `upper`/`tail_prob` calibrating the proper distribution prior derived for an
-/// unset smoothing coordinate. The tail statement `P(d > upper) = tail_prob` on the
-/// marginal-SD distance scale `d = exp(−ρ/2)` calibrates the exponential rate
-/// `θ = −ln(tail_prob)/upper`. We use `upper = 10`, `tail_prob = 0.01`
-/// ⇒ `θ = −ln(0.01)/10 ≈ 0.4605`.
-pub(crate) const RHO_DISTRIBUTION_PC_UPPER: f64 = 10.0;
-
-pub(crate) const RHO_DISTRIBUTION_PC_TAIL_PROB: f64 = 0.01;
-
 #[inline]
 pub(crate) fn reml_fixed_glm_dispersion(
     likelihood: &GlmLikelihoodSpec,

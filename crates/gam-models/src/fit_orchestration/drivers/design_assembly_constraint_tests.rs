@@ -48,22 +48,6 @@ fn remap_test_bspline(feature_col: usize) -> SmoothBasisSpec {
 }
 
 #[test]
-fn superseded_fit_options_skip_only_rho_posterior_inference() {
-    let options = FitOptions {
-        compute_inference: true,
-        max_iter: 17,
-        ..FitOptions::default()
-    };
-
-    let superseded = superseded_fit_options(&options);
-
-    assert!(superseded.compute_inference);
-    assert!(superseded.skip_rho_posterior_inference);
-    assert_eq!(superseded.max_iter, 17);
-    assert!(!options.skip_rho_posterior_inference);
-}
-
-#[test]
 fn remap_feature_columns_rewrites_every_index_bearing_field() {
     // Exhaustively verify that TermCollectionSpec::remap_feature_columns
     // re-resolves *every* stored column index across every basis variant —
