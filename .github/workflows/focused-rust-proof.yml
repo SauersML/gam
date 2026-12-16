@@ -65,8 +65,6 @@ jobs:
 
       - uses: SauersML/gam/.github/actions/setup-bench-r@main
         if: inputs.r_packages != ''
-        with:
-          r-version: "4.4.3"
       - name: Install R packages
         if: inputs.r_packages != ''
         run: |
