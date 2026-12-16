@@ -537,7 +537,6 @@ impl ParametricColumnConditioning {
             }
             inf.reparam_qs = None;
         }
-        result.constraint_kkt = None;
         // `result.artifacts.pirls` is a self-consistent geometric bundle in the
         // PIRLS internal basis (`x_transformed`, `beta_transformed`,
         // `penalized_hessian_transformed`, and the per-observation
