@@ -374,6 +374,8 @@ pub(crate) struct OuterConfig {
     /// recovery loop escape/re-optimize instead of contradicting the certificate
     /// later during fit assembly.
     pub(crate) require_measured_psd: bool,
+    /// See [`OuterProblem::with_preliminary`].
+    pub(crate) preliminary: bool,
     /// A strict saddle was CERTIFIED earlier in this solve, so every later run
     /// searches on the declared analytic Hessian (#2939).
     ///
@@ -422,6 +424,7 @@ impl Default for OuterConfig {
             tolerance: 1e-5,
             required_projected_gradient_norm: None,
             require_measured_psd: false,
+            preliminary: false,
             max_iter: UNBOUNDED_OUTER_ITERATIONS,
             model_domain_bounds: None,
             model_domain_limit_faces: None,
@@ -472,6 +475,7 @@ pub struct OuterProblem {
     /// See [`OuterConfig::required_projected_gradient_norm`] (#2568).
     required_projected_gradient_norm: Option<f64>,
     require_measured_psd: bool,
+    preliminary: bool,
     max_iter: usize,
     bounds: Option<(Array1<f64>, Array1<f64>)>,
     limit_faces: Option<(Vec<bool>, Vec<bool>)>,
@@ -518,6 +522,7 @@ impl OuterProblem {
             tolerance: 1e-5,
             required_projected_gradient_norm: None,
             require_measured_psd: false,
+            preliminary: false,
             max_iter: UNBOUNDED_OUTER_ITERATIONS,
             bounds: None,
             limit_faces: None,
@@ -819,6 +824,14 @@ impl OuterProblem {
         self
     }
 
+    /// The answer is only where another search starts: stop at the first certified point,
+    /// without following the criterion along the coordinates that show no minimum
+    /// ([`flat_tail`](super::flat_tail)). The later search does that at its own end.
+    pub(crate) fn with_preliminary(mut self, preliminary: bool) -> Self {
+        self.preliminary = preliminary;
+        self
+    }
+
     /// Derive the capability flags from the builder state.
     /// `fixed_point_available` is set to `false` here; `build_objective`
     /// overrides it based on whether an EFS closure is actually provided.
@@ -841,6 +854,7 @@ impl OuterProblem {
             tolerance: self.tolerance,
             required_projected_gradient_norm: self.required_projected_gradient_norm,
             require_measured_psd: self.require_measured_psd,
+            preliminary: self.preliminary,
             max_iter: self.max_iter,
             model_domain_bounds: self.bounds.clone(),
             model_domain_limit_faces: self.limit_faces.clone(),
@@ -3344,13 +3358,17 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
 
 /// Follow the criterion from a certified point along the coordinates that show no minimum
 /// ([`flat_tail`](super::flat_tail)). `Some` where it falls: the lower state as a reseed, and
-/// the refusal that names it. Otherwise the objective holds the certified point again.
+/// the refusal that names it. Otherwise the objective holds the certified point again. The
+/// certified point of a preliminary search is taken as it is.
 fn fall_from_certified_point(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
     result: &mut OuterResult,
 ) -> Result<Option<(EstimationError, CertifyReseed)>, EstimationError> {
+    if config.preliminary {
+        return Ok(None);
+    }
     match super::flat_tail::walk_tails(obj, config, context, result, None) {
         FlatTail::Settled => Ok(None),
         FlatTail::Minimum => {

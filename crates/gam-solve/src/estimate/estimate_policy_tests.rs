@@ -137,6 +137,7 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             penalties.iter().cloned().map(PenaltySpec::Dense).collect(),
             None,
             None,
+            false,
             &opts,
         )
         .unwrap_or_else(|error| panic!("{name}: fit failed: {error:?}"));
@@ -2580,6 +2581,7 @@ fn cache_invariance_arm(
         s_list,
         None,
         None,
+        false,
         &opts,
     )
     .unwrap_or_else(|error| {

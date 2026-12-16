@@ -1999,6 +1999,10 @@ pub struct FitOptions {
     /// normalized by. That is the strength of the penalty itself, which a nested
     /// basis of another size shares and the normalized `λ` does not.
     pub start_log_strengths: Option<Vec<f64>>,
+    /// The fit is only where another search starts. Its own search stops at the first
+    /// certified point and does not follow the criterion along level smoothing parameters:
+    /// the later search does that at its own end, on the model that is published.
+    pub preliminary: bool,
 }
 
 impl Default for FitOptions {
@@ -2019,6 +2023,7 @@ impl Default for FitOptions {
             rho_prior: gam_problem::RhoPrior::default(),
             persistent_warm_start_store: None,
             start_log_strengths: None,
+            preliminary: false,
         }
     }
 }

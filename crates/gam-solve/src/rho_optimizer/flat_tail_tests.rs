@@ -255,3 +255,26 @@ fn a_fall_within_the_error_of_its_values_is_not_a_fall() {
     assert!(sharp.is_some_and(|(_, fall)| fall > 1900.0), "a fall of 2000 was lost");
     assert!(blurred.is_none(), "followed a fall inside the error: {blurred:?}");
 }
+
+/// The start is certified, and the criterion falls by about 2000 further along. A search whose
+/// answer only starts another one stays there, while the same search on its own goes to the
+/// minimum at −1.4.
+#[test]
+fn a_preliminary_search_stays_at_its_first_certified_point() {
+    let end = |preliminary: bool| {
+        let (outcome, _) = on_contrasts(
+            vec![(4.0, 1.0e-3)],
+            100_000,
+            array![28.0],
+            None,
+            |problem, obj| {
+                let problem = problem.clone().with_preliminary(preliminary);
+                problem.run_certified(obj, "penalized contrast")
+            },
+        );
+        outcome.expect("a certified point").rho()[0]
+    };
+    let (first, last) = (end(true), end(false));
+    assert!(first > 27.0, "the preliminary search left its certified start for rho={first}");
+    assert!((last + 1.386).abs() < 0.1, "the final search ended at rho={last}");
+}
