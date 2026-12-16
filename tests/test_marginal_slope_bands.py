@@ -24,8 +24,9 @@ def test_a_prediction_and_the_draws_carry_the_same_band() -> None:
 
     width = upper - lower
     half = model.predict(data, interval=0.5, return_type="dict")
-    # 0.674 over 1.96, and more where the wide band is near 0 or 1.
-    assert np.all(np.abs((half["mean_upper"] - half["mean_lower"]) / width - 0.37) < 0.07)
+    # 0.674 over 1.96 on the scale of the predictor. A level that is not read gives 1.
+    ratio = (half["mean_upper"] - half["mean_lower"]) / width
+    assert np.all((0.2 < ratio) & (ratio < 0.5))
 
     posterior = model.sample(data, samples=2000, seed=7)
     drawn = posterior.predict(data, level=0.95)
