@@ -331,8 +331,17 @@ pub fn normal_cdf_and_pdf(x: f64) -> (f64, f64) {
 /// The bounded arithmetic of the certified Taylor models.
 #[cfg(test)]
 mod test_support {
-    use crate::double_double::{DoubleDouble, SMALLEST_SUBNORMAL, two_product};
+    use crate::double_double::{DoubleDouble, SMALLEST_SUBNORMAL};
     use crate::roundoff::{UNIT_ROUNDOFF, inflated};
+
+    /// `p = fl(ab)` and the remainder `e = fma(a, b, −p)`: `|p + e − ab| ≤ η/2`.
+    fn two_product(a: f64, b: f64) -> DoubleDouble {
+        let product = a * b;
+        DoubleDouble {
+            high: product,
+            low: a.mul_add(b, -product),
+        }
+    }
 
     /// A double-double value with a rigorous bound on its distance from the exact result.
     #[derive(Clone, Copy, Debug)]

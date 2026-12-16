@@ -3739,7 +3739,6 @@ dependencies = [
  "gam-workspace-hack",
  "libm",
  "statrs 0.19.0",
- "wide 1.5.0",
 ]
 
 [[package]]
