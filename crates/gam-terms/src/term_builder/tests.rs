@@ -2623,7 +2623,7 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
             let energy: f64 = column.iter().map(|v| v * v).sum();
             fingerprint.push_str(&format!(" |{sum:.10e},{energy:.10e}"));
         }
-        for penalty in &design.smooth.penalties {
+        for penalty in &design.penalties {
             let block = &penalty.local;
             let trace: f64 = (0..block.nrows()).map(|i| block[[i, i]]).sum();
             let energy: f64 = block.iter().map(|v| v * v).sum();
@@ -5603,7 +5603,7 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
              the intercept, linear and random-effect columns"
         );
         assert!(
-            !full.smooth.penalties.is_empty(),
+            full.smooth.terms.iter().any(|term| !term.active_penalties.is_empty()),
             "`{formula}`: the full rebuild realizes the smooth penalties"
         );
 

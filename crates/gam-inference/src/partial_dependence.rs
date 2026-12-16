@@ -758,7 +758,6 @@ mod tests {
                         marginal: marginal(),
                         flavour: FactorSmoothFlavour::Sz,
                         group_frozen_levels: Some(vec![0.0_f64.to_bits(), 1.0_f64.to_bits()]),
-                        frozen_global_orthogonality: None,
                         adaptive: false,
                     },
                 },

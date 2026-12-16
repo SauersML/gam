@@ -314,7 +314,6 @@ impl Smooth<'_> {
                 },
                 flavour,
                 group_frozen_levels: None,
-                frozen_global_orthogonality: None,
                 adaptive: size.inferred,
             },
         })

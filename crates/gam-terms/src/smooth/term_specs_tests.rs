@@ -1074,7 +1074,6 @@ mod factor_smooth_null_component_tests {
             marginal: marginal(),
             flavour,
             group_frozen_levels: None,
-            frozen_global_orthogonality: None,
             adaptive: false,
         };
         build_factor_smooth(
@@ -1324,7 +1323,6 @@ mod factor_smooth_heldout_group_tests {
                     marginal: pinned_marginal(),
                     flavour,
                     group_frozen_levels: frozen,
-                    frozen_global_orthogonality: None,
                     adaptive: false,
                 },
             },
@@ -1506,7 +1504,6 @@ mod frozen_factor_level_collection_tests {
                     marginal: marginal(),
                     flavour: FactorSmoothFlavour::Sz,
                     group_frozen_levels: Some(vec![5.0_f64.to_bits(), 4.0_f64.to_bits()]),
-                    frozen_global_orthogonality: None,
                     adaptive: false,
                 },
             }),

@@ -646,90 +646,31 @@ pub fn freeze_term_collection_from_design(
         .iter_mut()
         .zip(design.smooth.terms.iter())
     {
-        // A term REPLAYED from a spec this freeze already wrote decides
-        // nothing; the fit already did, and the spec it was rebuilt from is that
-        // decision. Refreezing from its metadata would fold the chart's `T` into
-        // the basis a second time.
-        //
-        // READ FROM THE SPEC, NOT FROM THE ABSENCE OF A GAUGE (gam#2959). "No
-        // gauge and a residualization" was a faithful proxy for "replayed" only
-        // while a replayed term exported no gauge; it now exports one, so the
-        // proxy would have silently stopped firing and every replayed term would
-        // have been refrozen. The spec's own `frozen_parametric_residualization`
-        // is the direct statement — it is what put the collection on the replay
-        // path in the first place — and this loop has not written to it yet, so
-        // it still holds the INPUT spec's value here.
-        if let Some(chart) = term.frozen_parametric_residualization.as_ref() {
-            // A replay whose term an outer search moved re-derived its row-space
-            // correction on the rows it was built from; the freeze keeps the
-            // correction the design applied, not the one the spec carried
-            // before the move, or a saved model would replay an `R` of a design
-            // it no longer has (#3171).
-            if chart.correction_is_stale {
-                term.frozen_parametric_residualization = fitted.parametric_residualization.clone();
+        let chart = fitted.collection_gauge.as_ref().map(|gauge| &gauge.chart);
+        // The spec of a replayed term is already frozen, and freezing it again would put `T` into
+        // its basis. Its `R` is the one of this design, which a search may have moved (#3171).
+        if let Some(frozen) = &mut term.frozen_parametric_residualization {
+            if let Some(chart) = chart {
+                frozen.clone_from(chart);
             }
             continue;
         }
-        // Factor-smooth kinds cannot absorb the collection chart into their
-        // metadata; they persist it as an unabsorbed chart below instead.
-        let absorbs_collection_chart = !matches!(
-            &term.basis,
-            SmoothBasisSpec::FactorSmooth { .. }
-        );
-        match fitted.collection_gauge.as_ref() {
-            Some(gauge) if absorbs_collection_chart => {
-                // The fit built this term as `((B·z_local)·Q)·T` and then
-                // subtracted `C·R`, and its metadata records the composition
-                // `z_local·Q·T`. Floating-point products do not reassociate, so
-                // a replay from that one composed chart rebuilds a design that
-                // differs from the fit's in the last bits (#3001). The frozen
-                // spec therefore keeps the local chart in its basis, `Q` on the
-                // term, and `T` with `R` on the residualization chart, and the
-                // replay applies them in the fit's order.
-                term.joint_null_rotation = gauge.joint_null_rotation.clone();
-                let local_metadata = super::term_design::with_replaced_identifiability_transform(
+        // The replay applies the term's own chart, `Q` and `T` one after another, as the fit
+        // did, so each is saved apart and not the composition in the metadata (#3001).
+        let (metadata, rotation) = match &fitted.collection_gauge {
+            Some(gauge) => {
+                let own = gauge.local_identifiability_transform.as_ref();
+                let metadata = super::term_design::with_replaced_identifiability_transform(
                     &fitted.metadata,
-                    gauge.local_identifiability_transform.as_ref(),
+                    own,
                 )?;
-                freeze_smooth_basis_from_metadata(&mut term.basis, &local_metadata, &term.name)?;
+                (metadata, gauge.joint_null_rotation.clone())
             }
-            _ => {
-                // Persist joint-null absorption rotation captured at fit time
-                // so save → load → predict re-applies `X_new_raw · Q`
-                // identically to in-memory prediction. `None` when the smooth
-                // had no joint null space, or when rotation was suppressed
-                // (shape-constrained smooths whose cone geometry would not
-                // survive arbitrary orthogonal rotation). Without this
-                // propagation, models reloaded from disk produce wrong η at
-                // predict-time for any smooth with `Some(Q)`.
-                term.joint_null_rotation = fitted.joint_null_rotation.clone();
-                freeze_smooth_basis_from_metadata(&mut term.basis, &fitted.metadata, &term.name)?;
-            }
-        }
-        // Persist the span-preserving parametric orthogonalization (#2747):
-        // its coefficient chart `T` and its row-space correction `R`, which
-        // multiplies the CONSTRAINT block rather than the basis. Without it a
-        // reloaded model rebuilds an unresidualized design its own
-        // coefficients no longer match.
-        term.frozen_parametric_residualization = fitted.parametric_residualization.clone();
-        // Persist the global-orthogonality chart the metadata could not absorb
-        // (factor-smooth kinds residualized against an overlapping owner
-        // smooth, #978). Without this, save → load → predict rebuilds the
-        // unresidualized full-width design and the fitted coefficients no
-        // longer match it.
-        if let Some(z) = fitted.unabsorbed_global_orthogonality.as_ref() {
-            match &mut term.basis {
-                SmoothBasisSpec::FactorSmooth { spec } => {
-                    spec.frozen_global_orthogonality = Some(z.clone());
-                }
-                _ => {
-                    crate::bail_invalid_estim!(
-                        "freeze: term '{}' carries an unabsorbed global-orthogonality transform but its basis kind has no frozen carrier for it",
-                        term.name
-                    );
-                }
-            }
-        }
+            None => (fitted.metadata.clone(), None),
+        };
+        freeze_smooth_basis_from_metadata(&mut term.basis, &metadata, &term.name)?;
+        term.joint_null_rotation = rotation;
+        term.frozen_parametric_residualization = chart.cloned();
     }
 
     // ── random-effect terms ─────────────────────────────────────────────

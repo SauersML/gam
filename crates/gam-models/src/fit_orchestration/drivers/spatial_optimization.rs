@@ -2676,53 +2676,6 @@ pub(crate) fn constant_curvature_term_indices(spec: &TermCollectionSpec) -> Vec<
         .collect()
 }
 
-#[derive(Debug, Clone)]
-struct SingleSmoothTermRealization {
-    design_local: DesignMatrix,
-    term: SmoothTerm,
-}
-
-/// Wrap a fresh `LocalSmoothTermBuild` (produced by `build_single_local_smooth_term`)
-/// into a `SingleSmoothTermRealization`. Mirrors the single-term portion of
-/// `build_smooth_design_from_planned_terms`, but skips the joint center
-/// planner and per-term workspace fork — the realizer drives κ-only rebuilds
-/// directly with its persistent workspace so basis caches survive across BFGS
-/// κ proposals.
-fn wrap_local_build_as_realization(
-    mut local: LocalSmoothTermBuild,
-    termspec: &SmoothTermSpec,
-) -> Result<SingleSmoothTermRealization, String> {
-    let p_local = local.dim;
-
-    let applied_rotation = local
-        .absorb_joint_null(&termspec.name)
-        .map_err(|error| error.to_string())?;
-
-    let smooth_term = SmoothTerm {
-        parametric_residualization: None,
-        // A single-term realization decides no gauge. The caller splices this
-        // into a collection design and re-applies THAT collection's gauge
-        // (#2747); it must never claim one of its own.
-        collection_gauge: None,
-        name: termspec.name.clone(),
-        coeff_range: 0..p_local,
-        shape: termspec.shape.clone(),
-        active_penalties: local.active_penalties.clone(),
-        dropped_penalties: local.dropped_penalties.clone(),
-        metadata: local.metadata.clone(),
-        linear_constraints_local: local.linear_constraints.clone(),
-        joint_null_rotation: applied_rotation,
-        // Single-term realizations never run the global ownership pass, so
-        // there is no overlap residualization to export here (#978).
-        unabsorbed_global_orthogonality: None,
-    };
-
-    Ok(SingleSmoothTermRealization {
-        design_local: local.design,
-        term: smooth_term,
-    })
-}
-
 /// Extract the κ-invariant pieces of a freshly-built spatial basis — center
 /// cloud (in standardized coords) and `input_scale` — and bake them into a
 /// `SmoothTermSpec` whose `center_strategy` becomes `UserProvided` and whose
@@ -2889,26 +2842,6 @@ fn spatial_joint_null_rotation_shape(
     })
 }
 
-fn rebuild_smooth_auxiliary_state(
-    smooth: &mut SmoothDesign,
-    dropped_penaltyinfo_by_term: &[Vec<DroppedPenaltyBlockInfo>],
-) -> Result<(), String> {
-    if dropped_penaltyinfo_by_term.len() != smooth.terms.len() {
-        return Err(SmoothError::dimension_mismatch(format!(
-            "smooth dropped-penalty cache mismatch: terms={}, dropped_sets={}",
-            smooth.terms.len(),
-            dropped_penaltyinfo_by_term.len()
-        ))
-        .into());
-    }
-
-    smooth.dropped_penaltyinfo = dropped_penaltyinfo_by_term
-        .iter()
-        .flat_map(|infos| infos.iter().cloned())
-        .collect();
-    Ok(())
-}
-
 fn rebuild_term_collection_auxiliary_state(
     spec: &TermCollectionSpec,
     design: &mut TermCollectionDesign,
@@ -2928,7 +2861,6 @@ fn rebuild_term_collection_auxiliary_state(
         &design.smooth,
         design.design.ncols(),
     );
-    design.dropped_penaltyinfo = design.smooth.dropped_penaltyinfo.clone();
     Ok(())
 }
 
@@ -2970,9 +2902,8 @@ struct FrozenTermCollectionIncrementalRealizer<'d> {
     spec: TermCollectionSpec,
     design: TermCollectionDesign,
     fixed_blocks: Vec<DesignBlock>,
-    dropped_penaltyinfo_by_term: Vec<Vec<DroppedPenaltyBlockInfo>>,
-    smooth_penalty_ranges: Vec<Range<usize>>,
-    full_penalty_ranges: Vec<Range<usize>>,
+    /// Where each smooth's penalties are in `design.penalties`.
+    penalty_ranges: Vec<Range<usize>>,
     /// Persistent workspace for basis cache reuse across κ proposals.
     /// Distance matrices are cached here so they're computed once and
     /// reused across repeated `apply_log_kappa_to_term` calls.
@@ -3007,59 +2938,23 @@ impl<'d> std::fmt::Debug for FrozenTermCollectionIncrementalRealizer<'d> {
     }
 }
 
-/// Translate the authoritative emitted global penalty layout into the two
-/// coordinate systems the incremental realizer updates.
-///
-/// The model-global ranges come directly from `TermCollectionDesign`; the
-/// smooth-local ranges are their exact translation past the recorded leading
-/// penalty prefix. Keeping this outside the constructor makes the layout
-/// invariant independently testable without constructing any κ-specific
-/// spatial caches.
-fn emitted_smooth_penalty_ranges(
-    design: &TermCollectionDesign,
-) -> Result<(Vec<Range<usize>>, Vec<Range<usize>>), String> {
-    let leading = design.leading_penalty_blocks_before_smooth();
-    let mut smooth_penalty_ranges = Vec::with_capacity(design.smooth.terms.len());
-    let mut full_penalty_ranges = Vec::with_capacity(design.smooth.terms.len());
-    let mut smooth_cursor = 0usize;
+/// Where each smooth's penalties are in `design.penalties`, with an empty range for a smooth
+/// that has none.
+fn smooth_penalty_ranges(design: &TermCollectionDesign) -> Result<Vec<Range<usize>>, String> {
+    let mut next = design.leading_penalty_blocks_before_smooth();
+    let mut ranges = Vec::with_capacity(design.smooth.terms.len());
     for term_idx in 0..design.smooth.terms.len() {
-        let full_range = design.smooth_term_penalty_range(term_idx)?;
-        match full_range {
-            Some(full_range) => {
-                let local_start = full_range.start.checked_sub(leading).ok_or_else(|| {
-                    "incremental realizer smooth penalty range precedes the emitted smooth prefix"
-                        .to_string()
-                })?;
-                let local_end = full_range.end.checked_sub(leading).ok_or_else(|| {
-                    "incremental realizer smooth penalty range precedes the emitted smooth prefix"
-                        .to_string()
-                })?;
-                if local_start != smooth_cursor {
-                    return Err(format!(
-                        "incremental realizer non-contiguous emitted smooth layout at term {term_idx}: expected local start {smooth_cursor}, got {local_start}"
-                    ));
-                }
-                smooth_cursor = local_end;
-                smooth_penalty_ranges.push(local_start..local_end);
-                full_penalty_ranges.push(full_range);
-            }
-            None => {
-                smooth_penalty_ranges.push(smooth_cursor..smooth_cursor);
-                let global_cursor = leading.checked_add(smooth_cursor).ok_or_else(|| {
-                    "incremental realizer empty smooth penalty range overflow".to_string()
-                })?;
-                full_penalty_ranges.push(global_cursor..global_cursor);
-            }
+        let range = design.smooth_term_penalty_range(term_idx)?.unwrap_or(next..next);
+        if range.start != next {
+            return Err(format!(
+                "the penalties of smooth term {term_idx} start at {} and not at {next}",
+                range.start
+            ));
         }
+        next = range.end;
+        ranges.push(range);
     }
-    if smooth_cursor != design.smooth.penalties.len() {
-        return Err(format!(
-            "incremental realizer smooth penalty mismatch: ranged={}, actual={}",
-            smooth_cursor,
-            design.smooth.penalties.len()
-        ));
-    }
-    Ok((smooth_penalty_ranges, full_penalty_ranges))
+    Ok(ranges)
 }
 
 impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
@@ -3087,88 +2982,16 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             .into());
         }
 
-        // Cache the exact ranges reported by the emitted global layout. Do not
-        // reconstruct a second global offset from term specs or coefficient
-        // blocks: unpenalized fixed/random effects own columns but emit no
-        // penalty, and multi-penalty smooths own more than one coordinate.
-        let (smooth_penalty_ranges, full_penalty_ranges) = emitted_smooth_penalty_ranges(&design)?;
-        // The emitted collection design is also the authority for the replay
-        // specification. In particular, global smooth identifiability can
-        // restrict a source term's coefficient chart and eliminate a dependent
-        // double-penalty ridge. Retaining the caller's raw pre-assembly spec
-        // would let the first κ proposal rebuild in that obsolete chart even
-        // though every cached range below describes the emitted chart (#2433).
-        //
-        // Freeze once at this ownership boundary so value rebuilds, analytic
-        // derivatives, and the geometry cache all start from the same centers,
-        // scaling, identifiability transform, and penalty topology.
-        //
-        // A collection GAUGE's half is frozen in the TERM-LOCAL chart
-        // (gam#2760, #3001). The gauge carries the fixed row space `C` AND the
-        // fixed reference coefficient chart `T0`; a moving-psi value is
-        // represented canonically as `P_C X_local(psi) T0`. The freeze writes
-        // a gauged term's local chart `z_local` into its basis and its `Q` onto
-        // the term, never the metadata's composed `z_local·Q·T0`. A replay spec
-        // carrying that composition would apply `T0` once in the local rebuild
-        // and once again when the gauge performs its fixed-chart placement.
-        //
-        // MEASURED, when the freeze still wrote the composition, on the
-        // `kappa_loop_n_scaling` fixture's own spec
-        // (`examples/probe_2760_replay_gauge_double_apply`, 12 centers, n = 600,
-        // one Duchon term, `arm=Delete`, `C = [1]`, replay chart
-        // `FrozenTransform(12, 11)`) — the orthogonality residual of the
-        // singly-charted rebuild against the gauge's own block:
-        //
-        //   ℓ = 1.0 (the fit's own)   1.5e-12   the frozen chart is right here
-        //   ℓ = 0.5                   9.0e-1    and stale everywhere else
-        //   ℓ = 2.0                   9.5e-1
-        //
-        // so the gauge resolves a direction and DELETES one, at every ψ
-        // including the seed. The term then reaches the splice one column short
-        // (11 → 10 against a cached 11) and every κ fixture on a Duchon term
-        // refuses in 0.2 s with `incremental realizer width mismatch`. On the
-        // `Residualize` arm the second application is idempotent (`P² = P`),
-        // which is why the Matérn fixture the gauge work was verified on stayed
-        // green while every Duchon one went red.
-        //
-        // The local build honours the persisted `Q` instead of re-deriving
-        // one, and `wrap_local_build_as_realization` applies it before the
-        // gauge applies `T0`: the collection's own order. Everything else the
-        // freeze decides (centers, input scale, radial chart, penalty topology)
-        // is psi-invariant.
+        let penalty_ranges = smooth_penalty_ranges(&design)?;
+        // The design in hand decides what a rebuild starts from, not the caller's spec: the
+        // collection can restrict a smooth's chart and drop a penalty, and a rebuild from the
+        // caller's spec would bring both back (#2433). The freeze keeps a smooth's own chart and
+        // `Q` apart from the collection's `T`, which `place_smooth_term` applies to each rebuild
+        // (#2760, #3001).
         let spec = freeze_term_collection_from_design(&spec, &design)
             .map_err(|e| format!("failed to freeze incremental replay specification: {e}"))?;
         let fixed_blocks = build_term_collection_fixed_blocks(data, &spec)
             .map_err(|e| format!("failed to cache fixed term-collection blocks: {e}"))?;
-
-        // The collection design is the authority for the realized coefficient
-        // chart and penalty topology. Do not rebuild each source term in
-        // isolation here: that bypasses `apply_global_smooth_identifiability`,
-        // whose constrained-primary analysis can legitimately eliminate a
-        // double-penalty ridge. Re-deriving the term therefore manufactured a
-        // second, incompatible topology before the incremental realizer even
-        // received its first κ proposal (#2433).
-        //
-        // Carry the collection's certified dropped-penalty facts directly.
-        // Later κ rebuilds still pass through `replace_term_realization`, whose
-        // topology guard compares each new realization with the authoritative
-        // emitted penalty range and continues to hard-fail a genuine topology
-        // change.
-        let dropped_penaltyinfo_by_term: Vec<Vec<DroppedPenaltyBlockInfo>> = design
-            .smooth
-            .terms
-            .iter()
-            .map(|term| {
-                term.dropped_penalties
-                    .iter()
-                    .cloned()
-                    .map(|penalty| DroppedPenaltyBlockInfo {
-                        termname: Some(term.name.clone()),
-                        penalty,
-                    })
-                    .collect()
-            })
-            .collect();
 
         let geometry_slots = spec.smooth_terms.len();
         Ok(Self {
@@ -3176,9 +2999,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             spec,
             design,
             fixed_blocks,
-            dropped_penaltyinfo_by_term,
-            smooth_penalty_ranges,
-            full_penalty_ranges,
+            penalty_ranges,
             basisworkspace: gam_terms::basis::BasisWorkspace::with_policy(policy.clone()),
             spatial_realization_geometry: vec![None; geometry_slots],
             design_revision: 0,
@@ -3817,11 +3638,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         if any_changed {
             self.refresh_full_design_operator()
                 .map_err(EstimationError::InvalidInput)?;
-            rebuild_smooth_auxiliary_state(
-                &mut self.design.smooth,
-                &self.dropped_penaltyinfo_by_term,
-            )
-            .map_err(EstimationError::InvalidInput)?;
             rebuild_term_collection_auxiliary_state(&self.spec, &mut self.design)
                 .map_err(EstimationError::InvalidInput)?;
             self.design_revision = self.design_revision.wrapping_add(1);
@@ -4026,281 +3842,73 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             local.design.ncols(),
             t_build.elapsed().as_secs_f64(),
         );
-        let realization = wrap_local_build_as_realization(local, &build_spec)
-            .map_err(EstimationError::InvalidInput)?;
-        self.replace_term_realization(term_idx, realization, &trial_report)?;
+        let gauge = self
+            .design
+            .smooth
+            .terms
+            .get(term_idx)
+            .and_then(|term| term.collection_gauge.as_ref());
+        let placed = place_smooth_term(&build_spec, local, gauge)
+            .map_err(|e| collection_gauge_placement_error(&termname, &trial_report, e))?;
+        self.replace_term_realization(term_idx, placed, &trial_report)?;
         Ok(true)
     }
 
+    /// Put a rebuilt smooth where the old one was. It needs the same columns and the same
+    /// penalties, because the coefficients and the smoothing parameters of the search are theirs.
     fn replace_term_realization(
         &mut self,
         term_idx: usize,
-        realization: SingleSmoothTermRealization,
+        (design_local, term): (DesignMatrix, SmoothTerm),
         trial_report: &str,
     ) -> Result<(), EstimationError> {
         let t_replace = std::time::Instant::now();
-        let SingleSmoothTermRealization { design_local, term } = realization;
-        let SmoothTerm {
-            name,
-            active_penalties,
-            dropped_penalties,
-            metadata,
-            linear_constraints_local,
-            joint_null_rotation,
-            ..
-        } = term;
-        // THE GAUGE IS THE COLLECTION'S (#2747). This rebuild is TERM-LOCAL, so
-        // it cannot see the constraint block `[1 | owned linear axes | owner
-        // smooths]` the collection made this term orthogonal to — the same
-        // blindness the penalty-topology note below records for #2750, on the
-        // design instead of on the penalty set.
-        //
-        // Before this, the splice wrote a term-local design and chart into the
-        // slot while leaving the collection's `R` behind, and `R` is a function
-        // of the design, hence of the ψ this realizer exists to move. The fit
-        // then shipped `X(ψ̂)·Z − C·R(ψ₀)`: measured at `‖XᵀC‖/(‖X‖‖C‖) =
-        // 4.15e-1` on `y ~ x1 + matern(x1, x2)` against the `1e-8` bar the
-        // global step asserts whenever it applies a transform, with `2.39e-14`
-        // for the same spec and rows when the pair is derived rather than
-        // replayed. The κ search was therefore also minimizing a criterion for
-        // a model the fit did not ship.
-        //
-        // `C`, the arm, and `T0` are psi-INDEPENDENT and travel on the term.
-        // Placement recomputes only the left-projection correction `R(psi)`,
-        // through the same entry point the collection build itself uses. This
-        // makes the value replay identical to the analytic fixed-chart jet and
-        // prevents penalty normalization from acquiring arbitrary RRQR motion.
-        let collection_gauge = self
-            .design
-            .smooth
-            .terms
-            .get(term_idx)
-            .and_then(|target| target.collection_gauge.clone());
-        // Everything the width check below decides on, captured BEFORE the gauge
-        // consumes the local build (gam#2760). A refusal that reports only the
-        // two widths cannot say which of the two halves moved — the local basis
-        // dimension or the gauge's deletion — and those have different causes and
-        // different repairs.
-        let pre_gauge_cols = design_local.ncols();
-        let gauge_report = match collection_gauge.as_ref() {
-            Some(gauge) => format!(
-                "arm={:?}, constraint_block={}x{}, owner_terms={:?}, local_columns={}",
-                gauge.arm,
-                gauge.constraint_block.nrows(),
-                gauge.constraint_block.ncols(),
-                gauge.owner_terms,
-                gauge.local_columns,
-            ),
-            None => "none".to_string(),
+        let name = &term.name;
+        let (Some(current), Some(penalty_range)) = (
+            self.design.smooth.terms.get(term_idx),
+            self.penalty_ranges.get(term_idx).cloned(),
+        ) else {
+            return Err(EstimationError::InvalidInput(format!(
+                "incremental realizer smooth term {term_idx} out of range"
+            )));
         };
-        let had_collection_gauge = collection_gauge.is_some();
-        let (
-            design_local,
-            metadata,
-            active_penalties,
-            dropped_penalties,
-            linear_constraints_local,
-            joint_null_rotation,
-            regauged_residualization,
-        ) = match collection_gauge {
-            Some(gauge) => {
-                let placed = gam_terms::smooth::place_term_in_collection_gauge(
-                    &gauge,
-                    gam_terms::smooth::LocalTermRealization {
-                        design: design_local,
-                        metadata: &metadata,
-                        active_penalties: &active_penalties,
-                        dropped_penalties,
-                        linear_constraints_local: linear_constraints_local.as_ref(),
-                        joint_null_rotation: joint_null_rotation.as_ref(),
-                        duchon_operator_penalties: self
-                            .spec
-                            .smooth_terms
-                            .get(term_idx)
-                            .and_then(gam_terms::smooth::duchon_operator_penalty_request),
-                        bspline_null_ridge: self
-                            .spec
-                            .smooth_terms
-                            .get(term_idx)
-                            .and_then(gam_terms::smooth::bspline_null_ridge_request),
-                        termname: &name,
-                    },
-                )
-                .map_err(|e| collection_gauge_placement_error(&name, trial_report, e))?;
-                (
-                    placed.design,
-                    placed.metadata,
-                    placed.active_penalties,
-                    placed.dropped_penalties,
-                    placed.linear_constraints_local,
-                    // Folded into `metadata` above, exactly as a collection-built
-                    // term reports it.
-                    None,
-                    Some(placed.parametric_residualization),
-                )
-            }
-            None => (
-                design_local,
-                metadata,
-                active_penalties,
-                dropped_penalties,
-                linear_constraints_local,
-                joint_null_rotation,
-                None,
-            ),
-        };
-        // The gauge can add drops (a penalty that becomes vacuous under the
-        // congruence), so the per-term dropped-block report is restated from the
-        // post-gauge set rather than from the local build's.
-        let dropped_penaltyinfo: Vec<DroppedPenaltyBlockInfo> = dropped_penalties
-            .iter()
-            .map(|info| DroppedPenaltyBlockInfo {
-                termname: Some(name.clone()),
-                penalty: info.clone(),
-            })
-            .collect();
-        let coeff_range = self
-            .design
-            .smooth
-            .terms
-            .get(term_idx)
-            .ok_or_else(|| EstimationError::InvalidInput(format!("incremental realizer smooth term {term_idx} out of range")))?
-            .coeff_range
-            .clone();
-        if design_local.ncols() != coeff_range.len() {
-            // A collection-gauged term has a fixed coefficient transform. Its
-            // local-input width is checked inside placement and its output width
-            // is `T0.ncols()`, so reaching this branch with a gauge is an
-            // invariant violation, never a moving-rank domain wall. An ungauged
-            // radial basis may still lose a numerical chart direction at this
-            // psi; that remains a recoverable trial refusal.
+        let coeff_range = current.coeff_range.clone();
+        let (rows, width) = (design_local.nrows(), design_local.ncols());
+        if width != coeff_range.len() {
             let reason = format!(
-                "incremental realizer width mismatch for term {term_idx} ('{name}'): rebuilt_cols={}, \
-                 cached_cols={}; the local rebuild produced {pre_gauge_cols} column(s) before the \
-                 collection gauge ({gauge_report}) and {} after it. Trial: {trial_report}",
-                design_local.ncols(),
-                coeff_range.len(),
-                design_local.ncols(),
+                "the rebuild of smooth term '{name}' has {width} columns, and its place in the \
+                 model has {}. Trial: {trial_report}",
+                coeff_range.len()
             );
-            if had_collection_gauge {
-                return Err(EstimationError::InvalidInput(format!(
-                    "{reason}. A fixed collection coefficient chart cannot change width; the \
-                     replay is not the collection-gauged model (gam#2760)"
-                )));
-            }
-            // NARROWER and WIDER are not the same finding (gam#2959). The old
-            // text said "loses a numerical chart direction" for both, and every
-            // observed instance was the other one: the Duchon ψ/κ
-            // finite-difference fixtures all refuse with
-            // `rebuilt_cols = cached_cols + 1`, at a ψ a hair off the seed, so
-            // the rebuild GAINED the column the collection does not carry. A
-            // rebuild that is wider has not lost a direction; it has failed to
-            // apply a narrowing the collection applied, and the three carriers
-            // that narrowing can travel on are now in `trial_report` above.
-            if design_local.ncols() > coeff_range.len() {
-                // A WIDER rebuild IS NOT A TRIAL-POINT PROPERTY (gam#2959), and
-                // that is why this arm is an error rather than a refusal.
-                //
-                // `TrialPointRefused` tells the outer κ/ψ search that the model
-                // does not exist AT THIS ψ, so it retreats and tries another.
-                // That is right for a basis that loses a direction at one ψ. It
-                // is wrong here: every ψ-invariant narrowing the collection
-                // applied is, by definition, not a function of ψ, so a rebuild
-                // that fails to apply one fails to apply it everywhere. Measured
-                // on the run this was found in: the mismatch reproduces at the
-                // SEED itself — `psi=[-0.0], length_scale=Some(1.0),
-                // geometry_cached=true` gives the same `local_cols=8` against a
-                // 7-column slot as `psi=[-0.004]` does — so there is no ψ to
-                // retreat to. Refusing it per trial made a search burn every
-                // trial and report a ψ boundary that does not exist, which is
-                // what roughly twenty Duchon fixtures observed: all of them die
-                // at their FIRST trial.
-                //
-                // The narrower case keeps its refusal below: a realized basis
-                // CAN resolve one fewer direction at a particular ψ, and
-                // retreating from that ψ is the correct response.
-                return Err(EstimationError::InvalidInput(format!(
-                    "{reason}. The rebuild is WIDER than the collection's slot, so it did not \
-                     lose a chart direction — it did not apply a narrowing the collection \
-                     applied. That narrowing is ψ-invariant, so no trial point can satisfy this \
-                     and the search must not retreat from it. MEASURED CAUSE (gam#2959): the \
-                     collection replays this term's `frozen_parametric_residualization` — the \
-                     #2747 chart `T` with its row-space correction `R` — and a term-local \
-                     rebuild applies neither, so the excess is the chart's column deficit. \
-                     Applying `T` here alone would fix the width and SHIP A WRONG DESIGN: the \
-                     collection's realized block is `X·T − C·R`, and #2747 measured the \
-                     uncorrected form at ‖XᵀC‖/(‖X‖‖C‖) = 1.6e-1…4.9e-1 against the 1e-8 bar \
-                     this same step asserts. The placement has to go through the collection \
-                     gauge. Cross-check the other two carriers before concluding: the radial \
-                     chart (frozen_radial_chart against realized_radial_chart) and the \
-                     joint-null absorption (frozen_joint_null against realized_joint_null)"
-                )));
-            }
-            return Err(EstimationError::TrialPointRefused {
-                reason: format!(
-                    "{reason}. This ungauged realized basis loses a numerical chart direction at \
-                     this psi, so the model does not exist at the trial (gam#2760)"
-                ),
+            // A basis can lose a direction at one length scale, and the search steps back from
+            // there. A gauged smooth is always as wide as its `T`, and a rebuild that is too wide
+            // missed something that no trial moves. Both are faults, at every trial (#2959).
+            return Err(if term.collection_gauge.is_none() && width < coeff_range.len() {
+                EstimationError::TrialPointRefused { reason }
+            } else {
+                EstimationError::InvalidInput(reason)
             });
         }
-        if design_local.nrows() != self.design.design.nrows() {
-            return Err(EstimationError::InvalidInput(SmoothError::dimension_mismatch(format!(
-                "incremental realizer row mismatch for term {}: rebuilt_rows={}, design_rows={}",
-                term_idx,
-                design_local.nrows(),
+        if rows != self.design.design.nrows() {
+            return Err(EstimationError::InvalidInput(format!(
+                "the rebuild of smooth term '{name}' has {rows} rows, and the model has {}",
                 self.design.design.nrows()
-            )).to_string()));
+            )));
         }
 
-        let smooth_penalty_range = self
-            .smooth_penalty_ranges
-            .get(term_idx)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(format!("incremental realizer missing smooth penalty range for term {term_idx}"))
-            })?
-            .clone();
-        let full_penalty_range = self
-            .full_penalty_ranges
-            .get(term_idx)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(format!("incremental realizer missing full penalty range for term {term_idx}"))
-            })?
-            .clone();
-        // TOPOLOGY IS FROZEN WITH THE CHART (#2750). A ψ trial may move penalty
-        // VALUES; it may not move the penalty SET. The cached topology is the
-        // COLLECTION's — it was decided after the global parametric
-        // orthogonalization — while this rebuild is TERM-LOCAL and cannot see
-        // that gauge, so a candidate the collection dropped as vacuous can
-        // reappear here. Measured on `measure_jet_formula_fit_robustness_sweep`
-        // seed 4: the cold collection drops `DoublePenaltyNullspace` with
-        // reason `ZeroMatrix` (the parametric block had already absorbed the
-        // affine head) and a trial rebuild at a different representer range
-        // emits it again, aborting the outer search mid-flight.
-        //
-        // Align by `(original_index, source)` (`align_rebuilt_penalties`): keep the
-        // candidates the cached topology kept, in cached order, and record the
-        // rest as dropped. Anything the cache holds that the rebuild did NOT
-        // produce, or produced as a different kind of block, is a real
-        // inconsistency — a ρ coordinate with no matrix behind it, or a matrix
-        // of another penalty family — and still refuses, naming both topologies
-        // (#2953).
-        let cached_penalties: Vec<(usize, gam_terms::basis::PenaltySource)> = self
-            .design
-            .smooth
-            .terms
-            .get(term_idx)
-            .map(|term| {
-                term.active_penalties
-                    .iter()
-                    .map(|active| (active.info.original_index, active.info.source.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // A rebuild with the same NUMBER of blocks is aligned the same way. Pairing
-        // by position alone let a count-1 Primary cache take an OperatorMass rebuild
-        // without a refusal. An identical topology aligns to the identity.
+        // A trial moves the values of the penalties and not which penalties there are (#2750).
+        // The rebuild's are matched to the current ones by index and kind. Extra ones, which the
+        // collection had dropped, are dropped again. A current one without a match is refused, at
+        // this trial or altogether (#2953).
+        let cached_penalties: Vec<(usize, gam_terms::basis::PenaltySource)> = current
+            .active_penalties
+            .iter()
+            .map(|active| (active.info.original_index, active.info.source.clone()))
+            .collect();
+        let (active_penalties, dropped_penalties) =
+            (term.active_penalties, term.dropped_penalties);
         let (active_penalties, dropped_penalties) = if cached_penalties.len()
-            == smooth_penalty_range.len()
+            == penalty_range.len()
         {
             let rebuilt_active: Vec<(usize, gam_terms::basis::PenaltySource)> = active_penalties
                 .iter()
@@ -4380,101 +3988,35 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         } else {
             (active_penalties, dropped_penalties)
         };
-        if active_penalties.len() != smooth_penalty_range.len() {
-            return Err(EstimationError::InvalidInput(SmoothError::dimension_mismatch(format!(
-                "incremental realizer topology changed for term '{}': active_penalties={}, cached_penalties={}",
-                name,
+        if active_penalties.len() != penalty_range.len() {
+            return Err(EstimationError::InvalidInput(format!(
+                "the rebuild of smooth term '{name}' has {} penalties, and the model has {} for it",
                 active_penalties.len(),
-                smooth_penalty_range.len()
-            )).to_string()));
+                penalty_range.len()
+            )));
+        }
+        if let Some(wrong) =
+            active_penalties.iter().find(|active| active.matrix.dim() != (width, width))
+        {
+            return Err(EstimationError::InvalidInput(format!(
+                "a penalty of the rebuilt smooth term '{name}' is {:?} for {width} columns",
+                wrong.matrix.dim()
+            )));
         }
 
         self.design.smooth.term_designs[term_idx] = design_local;
-
-        for (offset, active_penalty) in active_penalties.iter().enumerate() {
-            let smooth_penalty_idx = smooth_penalty_range.start + offset;
-            let full_penalty_idx = full_penalty_range.start + offset;
-            let penalty_local = &active_penalty.matrix;
-
-            if penalty_local.nrows() != coeff_range.len()
-                || penalty_local.ncols() != coeff_range.len()
-            {
-                return Err(EstimationError::InvalidInput(
-                    SmoothError::dimension_mismatch(format!(
-                        "incremental realizer penalty shape mismatch for term '{}' penalty {}: \
-                         penalty is {}x{} but coeff_range has {} columns",
-                        name,
-                        offset,
-                        penalty_local.nrows(),
-                        penalty_local.ncols(),
-                        coeff_range.len()
-                    ))
-                    .to_string(),
-                ));
-            }
-
-            let smooth_penalty = self
-                .design
-                .smooth
-                .penalties
-                .get_mut(smooth_penalty_idx)
-                .ok_or_else(|| {
-                    EstimationError::InvalidInput(format!(
-                        "incremental realizer smooth penalty {} out of range for term {}",
-                        smooth_penalty_idx, term_idx
-                    ))
-                })?;
-            // With per-term block-local penalties, col_range already targets
-            // this specific term, so .local is p_k × p_k.
-            smooth_penalty.local.assign(penalty_local);
-
-            let full_bp = self
-                .design
-                .penalties
-                .get_mut(full_penalty_idx)
-                .ok_or_else(|| {
-                    EstimationError::InvalidInput(format!(
-                        "incremental realizer full penalty {} out of range for term {}",
-                        full_penalty_idx, term_idx
-                    ))
-                })?;
-            // With per-term block-local penalties, col_range already targets
-            // this specific term, so .local is p_k × p_k.
-            full_bp.local.assign(penalty_local);
-
-            self.design.smooth.nullspace_dims[smooth_penalty_idx] = active_penalty.nullity;
-            self.design.nullspace_dims[full_penalty_idx] = active_penalty.nullity;
-
-            self.design.smooth.penaltyinfo[smooth_penalty_idx].global_index = smooth_penalty_idx;
-            self.design.smooth.penaltyinfo[smooth_penalty_idx].termname = Some(name.clone());
-            self.design.smooth.penaltyinfo[smooth_penalty_idx].penalty =
-                active_penalty.info.clone();
-
-            self.design.penaltyinfo[full_penalty_idx].global_index = full_penalty_idx;
-            self.design.penaltyinfo[full_penalty_idx].termname = Some(name.clone());
-            self.design.penaltyinfo[full_penalty_idx].penalty = active_penalty.info.clone();
+        for (penalty_idx, active) in penalty_range.zip(&active_penalties) {
+            self.design.penalties[penalty_idx].local.assign(&active.matrix);
+            self.design.nullspace_dims[penalty_idx] = active.nullity;
+            self.design.penaltyinfo[penalty_idx].penalty = active.info.clone();
         }
-
-        let target_term = self.design.smooth.terms.get_mut(term_idx).ok_or_else(|| {
-            EstimationError::InvalidInput(format!("incremental realizer smooth term {term_idx} disappeared during replacement"))
-        })?;
-        target_term.active_penalties = active_penalties;
-        target_term.dropped_penalties = dropped_penalties;
-        target_term.metadata = metadata;
-        target_term.linear_constraints_local = linear_constraints_local;
-        target_term.joint_null_rotation = joint_null_rotation;
-        // `R` moves with the design it was derived from, or the freeze ships a
-        // pair that describes two different models (#2747). `None` on the
-        // `Delete` arm is the right answer there, not a missing one.
-        if let Some(chart) = regauged_residualization {
-            target_term.parametric_residualization = chart;
-        }
-        self.dropped_penaltyinfo_by_term[term_idx] = dropped_penaltyinfo;
+        let target_term = &mut self.design.smooth.terms[term_idx];
+        *target_term = SmoothTerm { coeff_range, active_penalties, dropped_penalties, ..term };
         log::debug!(
             "[STAGE] collection-gauge placement + splice (term {}, '{}', cols={}): {:.3}s",
             term_idx,
             target_term.name,
-            coeff_range.len(),
+            width,
             t_replace.elapsed().as_secs_f64(),
         );
         Ok(())

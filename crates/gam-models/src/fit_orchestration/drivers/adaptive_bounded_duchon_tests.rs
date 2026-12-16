@@ -158,13 +158,8 @@ mod adaptive_bounded_duchon_tests {
             }
         }
 
-        // Independent consumer cross-check: the incremental κ realizer's
-        // production range resolver translates the actual emitter layout into
-        // smooth-local coordinates without constructing a second spec cursor.
-        let (smooth_ranges, full_ranges) = emitted_smooth_penalty_ranges(&design)
-            .expect("incremental realizer accepts composed emitted layout");
-        assert_eq!(smooth_ranges, vec![0..2, 2..4]);
-        assert_eq!(full_ranges, vec![first, second]);
+        // The search over length scales reads the same places.
+        assert_eq!(smooth_penalty_ranges(&design).expect("consistent layout"), [first, second]);
     }
 
     #[test]

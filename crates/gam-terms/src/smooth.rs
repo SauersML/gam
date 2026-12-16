@@ -39,15 +39,13 @@ pub use self::structure_warnings::collect_smooth_structure_warnings;
 mod term_design;
 pub(crate) use term_design::{anchored_end_sets_the_level, factor_by_level_slope_axes};
 pub use term_design::{
-    CollectionGaugedTerm, LocalTermRealization, RealizedCollectionGauge,
     TermCollectionDerivativeDesign,
     apply_smooth_transform_to_design,
     build_term_collection_derivative_design, build_term_collection_design,
     build_term_collection_prediction_design, build_term_prediction_columns,
     build_planned_term_collection_design,
-    bspline_null_ridge_request, build_term_collection_design_with_policy,
-    duchon_operator_penalty_request, frozen_term_collection_layout,
-    orthogonality_relative_residual_for_design, place_term_in_collection_gauge,
+    build_term_collection_design_with_policy, frozen_term_collection_layout,
+    orthogonality_relative_residual_for_design, place_smooth_term,
     term_collection_has_global_intercept, term_collection_has_nonzero_anchor,
 };
 

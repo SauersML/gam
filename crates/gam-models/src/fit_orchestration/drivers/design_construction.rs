@@ -4321,8 +4321,8 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
         // must differentiate the design the criterion is built on, and that
         // design lives in the composition `z_local · T0` the realized term's
         // metadata records — the same frozen chart the Duchon arm below replays
-        // from its metadata. Built on `z_local` alone, every jet came out
-        // `local_columns` wide against a `coeff_range` one gauge rank narrower,
+        // from its metadata. Built on `z_local` alone, every jet came out as wide
+        // as the local build against a `coeff_range` one gauge rank narrower,
         // the width check below declined the term, and the whole measure-jet ψ
         // search aborted at revision 0 (`failed to build anisotropic hyper_dirs
         // at current psi` on the 3-D/5-D helix and the 1-D formula fixtures).
@@ -4516,27 +4516,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
     // design jet into the collection's fixed row-space complement (gam#2760).
     // The shared implicit operator covers first, diagonal-second, and cross-
     // second axes; dense fallbacks are projected here by the identical object.
-    // gam#2760 — the same stage-2 joint-null rotation the isotropic arm applies
-    // in `try_build_spatial_term_log_kappa_derivative`. The realized design this
-    // derivative is graded against is `X·Q`, so an unrotated per-axis block is a
-    // derivative of a different model. Before the row-space projector: `Q` acts
-    // on coefficients, the projector on rows.
-    if let Some(rotation) = smooth_term.joint_null_rotation.as_ref() {
-        let Some(rotated) = aniso_result
-            .rotated_by_joint_null(rotation)
-            .map_err(EstimationError::from)?
-        else {
-            log::debug!(
-                "[spatial-kappa] term {term_idx}: per-axis ψ declined -- the realized design \
-                 carries a joint-null rotation of {} coefficients that the per-axis derivative \
-                 blocks do not admit",
-                rotation.rotation.nrows()
-            );
-            return Ok(None);
-        };
-        aniso_result = rotated;
-    }
-
     if let Some(gauge) = smooth_term.collection_gauge.as_ref() {
         let projector =
             FixedRowSpaceProjector::from_constraint_block(gauge.constraint_block.view())

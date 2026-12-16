@@ -5,7 +5,7 @@
 //! forces the inner marginal to a single penalty (free per-level null space, to
 //! match mgcv), so the L-1-block penalty keeps a non-trivial null space and the
 //! raw builder computes a joint-null absorption rotation `Q` in the FULL
-//! `p·(L-1)`-column design space. `apply_global_smooth_identifiability` then tried
+//! `p·(L-1)`-column design space. `place_smooth_terms` then tried
 //! to fold that full-design `Q` into the term's PER-MARGINAL metadata, a hard
 //! dimension mismatch that crashed every sz fit ("identifiability transform
 //! mismatch: existing is pxr, extra is (p·(L-1))x(p·(L-1))").

@@ -126,17 +126,10 @@ mod spatial_aniso_psi_layout_2760_tests {
         // lives in the two places the collection keeps it. Without a rotation
         // the two layouts could not disagree and the pin would be empty.
         //
-        // The REPLAY SPEC carries it so the term-local build reproduces the
-        // collection's block — that is the field the enrollment predicate used
-        // to read, and the whole reason the two readers disagreed. The
-        // COLLECTION GAUGE carries it because that is where a collection keeps
-        // `Q`: `place_term_in_collection_gauge` folds `Q` into the term's chart
-        // metadata and the spliced term then reports `joint_null_rotation:
-        // None`, "exactly as a collection-built term reports it". So on this
-        // path the per-axis producer receives `Q` already composed into the
-        // frozen chart it is handed, which is why removing the predicate's
-        // rotation clause is sound here; the producer's own rotation covers the
-        // standalone realization, where the term does carry it separately.
+        // The replay spec carries it so that the smooth's own build is the collection's, and
+        // the enrollment predicate used to read that field. The gauge carries it because the
+        // collection's chart was chosen on the rotated block. The metadata has it composed into
+        // the chart that the per-axis derivatives are built in.
         assert!(
             cache.spec().smooth_terms[0].joint_null_rotation.is_some(),
             "the replay spec must carry the collection's joint-null rotation (gam#2760)"
@@ -158,14 +151,6 @@ mod spatial_aniso_psi_layout_2760_tests {
             gauge_rotation.joint_nullity > 0,
             "a recorded rotation always absorbs a non-trivial joint null space"
         );
-        assert!(
-            cache.design().smooth.terms[0]
-                .joint_null_rotation
-                .is_none(),
-            "a spliced collection term reports no separate rotation: the gauge folded it into \
-             the chart"
-        );
-
         // The decision itself: the same on the spec that sized θ and on the
         // spec that builds the directions.
         assert_eq!(

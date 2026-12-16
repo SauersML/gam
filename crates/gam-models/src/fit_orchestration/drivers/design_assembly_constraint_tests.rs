@@ -143,7 +143,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                         flavour: FactorSmoothFlavour::Sz,
                         group_frozen_levels: Some(vec![0, 1]),
                         adaptive: false,
-                        frozen_global_orthogonality: None,
                     },
                 },
                 shape: ShapeConstraint::None.into(),
@@ -1294,7 +1293,9 @@ fn standalone_tps_keeps_centered_linear_nullspace() {
     let design = build_term_collection_design(data.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "tps design", e));
 
     assert_eq!(design.smooth.term_designs[0].ncols(), 2);
-    assert_eq!(design.smooth.nullspace_dims, vec![1]);
+    let nullities: Vec<usize> =
+        design.smooth.terms[0].active_penalties.iter().map(|penalty| penalty.nullity).collect();
+    assert_eq!(nullities, [1]);
     let intercept = Array2::<f64>::ones((data.nrows(), 1));
     let rel = orthogonality_relative_residual_for_design(
         &design.smooth.term_designs[0],

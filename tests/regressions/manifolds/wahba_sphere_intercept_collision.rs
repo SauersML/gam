@@ -10,7 +10,7 @@
 //! identifiability audit FATAL.
 //!
 //! The fix routes the Wahba sphere through
-//! `apply_global_smooth_identifiability`'s parametric orthogonalization (it is
+//! `place_smooth_terms`'s parametric orthogonalization (it is
 //! now in `smooth_requires_parametric_orthogonality`), composes the resulting
 //! transform onto `z`, and FREEZES the composed realized-design transform onto
 //! `SphericalSplineBasisSpec::identifiability` so the predict-time rebuild

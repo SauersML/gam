@@ -1396,27 +1396,6 @@ impl ImplicitDesignPsiDerivative {
         }
     }
 
-    pub fn append_full_transform(mut self, transform: &Array2<f64>) -> Result<Self, BasisError> {
-        if self.row_projection.is_some() {
-            return Err(BasisError::InvalidInput(
-                "implicit psi coefficient transforms must be composed before the fixed row-space projector is installed"
-                    .to_string(),
-            ));
-        }
-        if transform.nrows() != self.p_out() {
-            crate::bail_dim_basis!(
-                "implicit psi derivative transform has {} rows but operator has {} output columns",
-                transform.nrows(),
-                self.p_out()
-            );
-        }
-        self.full_ident_transform = Some(match self.full_ident_transform.take() {
-            Some(existing) => fast_ab(&existing, transform),
-            None => transform.clone(),
-        });
-        Ok(self)
-    }
-
     /// Compose the finished coefficient-space derivative operator with a fixed
     /// collection row-space projector.
     ///

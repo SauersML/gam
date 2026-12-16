@@ -647,17 +647,12 @@ pub(crate) fn combine_slope_surface_designs(
     let mut penalties = Vec::new();
     let mut nullspace_dims = Vec::new();
     let mut penaltyinfo = Vec::new();
-    let mut dropped_penaltyinfo = Vec::new();
     let mut linear_ranges = Vec::new();
     let mut random_effect_ranges = Vec::new();
     let mut exchangeable_ranges = Vec::new();
     let mut random_effect_levels = Vec::new();
     let mut combined = designs[0].clone();
     combined.smooth.term_designs.clear();
-    combined.smooth.penalties.clear();
-    combined.smooth.nullspace_dims.clear();
-    combined.smooth.penaltyinfo.clear();
-    combined.smooth.dropped_penaltyinfo.clear();
     combined.smooth.terms.clear();
 
     for (surface_idx, design) in designs.into_iter().enumerate() {
@@ -677,7 +672,6 @@ pub(crate) fn combine_slope_surface_designs(
             }
         }
         nullspace_dims.extend(design.nullspace_dims.iter().copied());
-        dropped_penaltyinfo.extend(design.dropped_penaltyinfo.iter().cloned());
         linear_ranges.extend(design.linear_ranges.iter().cloned().map(|(name, range)| {
             (
                 format!("slope[z{surface_idx}]::{name}"),
@@ -703,7 +697,6 @@ pub(crate) fn combine_slope_surface_designs(
     combined.penalties = penalties;
     combined.nullspace_dims = nullspace_dims;
     combined.penaltyinfo = penaltyinfo;
-    combined.dropped_penaltyinfo = dropped_penaltyinfo;
     combined.linear_constraints = None;
     combined.intercept_range = 0..0;
     combined.linear_ranges = linear_ranges;
@@ -1102,7 +1095,6 @@ pub(crate) fn tensorize_slope_design_over_time(
     // names the covariate terms — the per-column ranges simply no longer address
     // single coefficients once each term owns a whole time margin.
     tensored.penaltyinfo = Vec::new();
-    tensored.dropped_penaltyinfo = Vec::new();
     tensored.linear_ranges = Vec::new();
     tensored.random_effect_ranges = Vec::new();
     tensored.exchangeable_ranges = Vec::new();

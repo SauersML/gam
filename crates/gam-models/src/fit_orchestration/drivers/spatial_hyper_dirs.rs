@@ -194,52 +194,16 @@ fn try_build_spatial_term_log_kappa_derivative(
     let mut implicit_operator = derivative_bundle.implicit_operator;
     let BasisPsiDerivativeResult {
         design_derivative: mut local_x_psi,
-        penalties_derivative: mut local_s_psi,
+        penalties_derivative: local_s_psi,
         implicit_operator: local_implicit_first_unused,
     } = derivative_bundle.first;
     let BasisPsiSecondDerivativeResult {
         designsecond_derivative: mut local_x_psi_psi,
-        penaltiessecond_derivative: mut local_s_psi_psi,
+        penaltiessecond_derivative: local_s_psi_psi,
         implicit_operator: local_implicit_second_unused,
     } = derivative_bundle.second;
     assert!(local_implicit_first_unused.is_none());
     assert!(local_implicit_second_unused.is_none());
-
-    if let Some(rotation) = smooth_term.joint_null_rotation.as_ref() {
-        let q = &rotation.rotation;
-        if let Some(op) = implicit_operator.take() {
-            implicit_operator = Some(op.append_full_transform(q).map_err(EstimationError::from)?);
-        } else {
-            if local_x_psi.ncols() != q.nrows() || local_x_psi_psi.ncols() != q.nrows() {
-                return Ok(None);
-            }
-            local_x_psi = fast_ab(&local_x_psi, q);
-            local_x_psi_psi = fast_ab(&local_x_psi_psi, q);
-        }
-        let rotate_penalty = |s_local: Array2<f64>| -> Option<Array2<f64>> {
-            if s_local.nrows() != q.nrows() || s_local.ncols() != q.nrows() {
-                return None;
-            }
-            let qt_s = gam_linalg::faer_ndarray::fast_atb(q, &s_local);
-            Some(gam_linalg::faer_ndarray::fast_ab(&qt_s, q))
-        };
-        let Some(rotated_s_psi) = local_s_psi
-            .into_iter()
-            .map(|s| rotate_penalty(s))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        local_s_psi = rotated_s_psi;
-        let Some(rotated_s_psi_psi) = local_s_psi_psi
-            .into_iter()
-            .map(|s| rotate_penalty(s))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        local_s_psi_psi = rotated_s_psi_psi;
-    }
 
     // gam#2760: the collection owns a FIXED row-space constraint `C`, while
     // its per-realization coefficient whitening is only a coordinate chart.

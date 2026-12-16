@@ -259,9 +259,8 @@ mod spatial_realizer_chart_2760_tests {
             );
         }
         eprintln!(
-            "[gam#2760 {label}] replay == collection: max|ΔX|={design_gap:.2e}, penalties {}, gauge arm={:?}, rotation carried={}",
+            "[gam#2760 {label}] replay == collection: max|ΔX|={design_gap:.2e}, penalties {}, rotation carried={}",
             design.penalties.len(),
-            gauge.arm,
             gauge.joint_null_rotation.is_some()
         );
     }
@@ -311,29 +310,16 @@ mod spatial_realizer_chart_2760_tests {
         .expect("term-local build");
         let unrotated = local.design.to_dense();
         let placed = |block: Array2<f64>| -> Array2<f64> {
-            gam_terms::smooth::place_term_in_collection_gauge(
-                gauge,
-                gam_terms::smooth::LocalTermRealization {
-                    design: gam_linalg::matrix::DesignMatrix::Dense(
-                        gam_linalg::matrix::DenseDesignMatrix::from(block),
-                    ),
-                    metadata: &local.metadata,
-                    active_penalties: &local.active_penalties,
-                    dropped_penalties: local.dropped_penalties.clone(),
-                    linear_constraints_local: None,
-                    joint_null_rotation: None,
-                    duchon_operator_penalties: gam_terms::smooth::duchon_operator_penalty_request(
-                        &spec.smooth_terms[0],
-                    ),
-                    bspline_null_ridge: gam_terms::smooth::bspline_null_ridge_request(
-                        &spec.smooth_terms[0],
-                    ),
-                    termname: "duchon_1d",
-                },
-            )
-            .expect("gauge placement")
-            .design
-            .to_dense()
+            let mut local = local.clone();
+            local.design = gam_linalg::matrix::DesignMatrix::Dense(
+                gam_linalg::matrix::DenseDesignMatrix::from(block),
+            );
+            // The caller applied it to the block, or left it out on purpose.
+            local.joint_null_rotation = None;
+            gam_terms::smooth::place_smooth_term(&spec.smooth_terms[0], local, Some(gauge))
+                .expect("gauge placement")
+                .0
+                .to_dense()
         };
         let without_rotation = max_abs(&(&placed(unrotated.clone()) - &base));
         let with_rotation = max_abs(&(&placed(unrotated.dot(&rotation.rotation)) - &base));

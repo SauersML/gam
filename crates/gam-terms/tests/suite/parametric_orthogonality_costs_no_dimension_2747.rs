@@ -1,7 +1,7 @@
 //! gam#2747: the span-preserving parametric orthogonalization, end to end
 //! through `build_term_collection_design`.
 //!
-//! `apply_global_smooth_identifiability` exists to enforce one invariant — the
+//! `place_smooth_terms` exists to enforce one invariant — the
 //! realized smooth block is orthogonal to `[intercept | owned linear axes |
 //! owner smooths]` — and it enforced it by DELETING one coefficient direction
 //! per constraint direction. `76a520c45` established that the deletion is

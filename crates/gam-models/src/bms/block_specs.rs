@@ -999,7 +999,6 @@ fn reparameterize_slope_design_reduced(
         penalties: new_penalties,
         nullspace_dims: new_nullspace_dims,
         penaltyinfo: Vec::new(),
-        dropped_penaltyinfo: Vec::new(),
         linear_constraints: None,
         intercept_range: 0..0,
         linear_ranges: Vec::new(),
@@ -1009,10 +1008,6 @@ fn reparameterize_slope_design_reduced(
         random_effect_levels: Vec::new(),
         smooth: gam_terms::smooth::SmoothDesign {
             term_designs: Vec::new(),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            penaltyinfo: Vec::new(),
-            dropped_penaltyinfo: Vec::new(),
             terms: Vec::new(),
         },
     })
@@ -1758,7 +1753,6 @@ mod runaway_tests {
             penalties: Vec::new(),
             nullspace_dims: Vec::new(),
             penaltyinfo: Vec::new(),
-            dropped_penaltyinfo: Vec::new(),
             linear_constraints: None,
             intercept_range,
             linear_ranges,
@@ -1768,10 +1762,6 @@ mod runaway_tests {
             random_effect_levels: Vec::new(),
             smooth: gam_terms::smooth::SmoothDesign {
                 term_designs: Vec::new(),
-                penalties: Vec::new(),
-                nullspace_dims: Vec::new(),
-                penaltyinfo: Vec::new(),
-                dropped_penaltyinfo: Vec::new(),
                 terms: Vec::new(),
             },
         }

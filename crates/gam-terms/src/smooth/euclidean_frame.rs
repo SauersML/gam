@@ -119,7 +119,6 @@ mod tests {
                 marginal: open_marginal(scale),
                 flavour,
                 group_frozen_levels: Some([0.0_f64, 1.0, 2.0].map(f64::to_bits).to_vec()),
-                frozen_global_orthogonality: None,
                 adaptive: false,
             },
         }

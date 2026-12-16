@@ -354,13 +354,6 @@ pub struct FactorSmoothSpec {
     pub marginal: BSplineBasisSpec,
     pub flavour: FactorSmoothFlavour,
     pub group_frozen_levels: Option<Vec<u64>>,
-    /// Fit-time global-orthogonality chart `Z` for this term (`s(x) + fs(x, g)`
-    /// overlap residualization, #978), in the post-joint-null-`Q` coordinates
-    /// (the raw rebuild recomputes any `Q` itself; `fs` penalties are
-    /// typically full-rank so `Q` is absent). Training-row dependent, hence
-    /// persisted; replayed verbatim by `apply_global_smooth_identifiability`.
-    #[serde(default)]
-    pub frozen_global_orthogonality: Option<Array2<f64>>,
     /// `true` when nobody chose the shared marginal's size: it is the formula
     /// default's starting resolution, which the standard formula workflow
     /// refines from the converged fit's own evidence. An explicit `k=` is
@@ -475,206 +468,47 @@ pub struct SmoothTermSpec {
     pub frozen_parametric_residualization: Option<ParametricResidualizationChart>,
 }
 
-/// The predict-time replay record of a span-preserving parametric
-/// orthogonalization (#2747): this term's realized block is `X·T − C·R`.
+/// How a smooth's block is kept orthogonal to `C`, the columns other terms carry: it is
+/// `X·T − C·R`, with `X` the smooth's own build after its joint-null rotation `Q`.
 ///
-/// `T` is recorded here, beside `R`, rather than folded into the basis metadata
-/// (#3001). The fit applies the term-local chart, the joint-null rotation `Q`
-/// and `T` as three successive products, `((B·z_local)·Q)·T`, and floating-point
-/// products do not reassociate: a replay that forms `B·(z_local·Q·T)` from one
-/// composed chart rebuilds a design that differs from the fit's in the last
-/// bits, so the saved model does not predict its own fitted values. The frozen
-/// spec therefore keeps the local chart in its basis, `Q` on
-/// [`SmoothTermSpec::joint_null_rotation`], and `T` here, and the replay applies
-/// them in the fit's order.
-///
-/// `R` is TRAINING-ROW data and is never re-derived, for the same reason
-/// `frozen_global_orthogonality` is not (#978): the fit already decided this
-/// term's residualization, and rederiving it from prediction rows would
-/// silently evaluate a different model. `C` itself IS rebuilt at the new rows —
-/// that is what `C` is — from a recipe that is deterministic given the spec: the
-/// intercept and owned linear axes come from
-/// `build_parametric_constraint_block_for_term`, and the owner smooths are named
-/// here rather than re-derived, because which owners bound is decided by a
-/// cross-residual on the FIT rows.
+/// A saved model replays this record. The fit applies `((B·z)·Q)·T` as three products, and one
+/// product with `z·Q·T` rounds differently, so the model would not predict its own fitted
+/// values (#3001). The frozen spec therefore keeps `z` in its basis, `Q` on
+/// [`SmoothTermSpec::joint_null_rotation`] and `T` here. `C` is made on the new rows. `R` and
+/// the list of owners are facts of the training rows and are not derived again (#978).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParametricResidualizationChart {
-    /// Indices into `TermCollectionSpec::smooth_terms` of the owner smooths
-    /// whose realized designs joined the constraint block, in the order
-    /// `build_constraint_block` stacked them.
+    /// The smooths whose blocks are in `C`, as indices into `TermCollectionSpec::smooth_terms`,
+    /// in the order they are stacked.
     pub owner_terms: Vec<usize>,
-    /// Whether the parametric block (intercept + owned linear axes) led the
-    /// constraint block. Recorded rather than recomputed so a spec that changes
-    /// shape cannot silently re-order the columns `correction`'s rows index.
+    /// Whether the intercept and the products of linear terms lead `C`.
     pub has_parametric_block: bool,
-    /// `T`, `p × k`: the collection's coefficient chart, stated on the columns of
-    /// the term-local build after its joint-null rotation.
+    /// `T`, `p × k`.
     pub coefficient_transform: Array2<f64>,
-    /// `R`, `q × k`, stated against the RAW constraint columns.
+    /// `R`, `q × k`.
     pub correction: Array2<f64>,
-    /// Whether `correction` has stopped being the value of the fixed projection
-    /// on this term's design: set when an outer search moves the term's own
-    /// basis parameters (its length scale or anisotropy) on a frozen spec.
-    ///
-    /// `R` is a function of the realized design, so it moves with those
-    /// parameters while `C` and `T` do not (the gauge's own contract,
-    /// `X_g(ψ) = P_C·X_local(ψ)·T0`). A frozen `R` replayed at a moved ψ forms
-    /// `X(ψ)·T0 − C·R(ψ₀)`, which is not orthogonal to `C` and is not the design
-    /// the outer search's incremental realizer or its ψ-derivatives describe
-    /// (#2747, #3171). A stale correction is re-derived on the rows being built,
-    /// which are the training rows whenever a search moved ψ; prediction never
-    /// moves ψ and keeps the fit's `R` bit for bit. Never serialized: a saved
-    /// chart is always current.
+    /// Set when a search moved the smooth's own basis parameters on a frozen spec. `C` and `T`
+    /// do not depend on them, but `R` is a function of the design: the old one leaves a block
+    /// orthogonal to nothing (#2747, #3171). A stale `R` is derived again on the rows being
+    /// built, which are the training rows whenever a search moved something. Never saved.
     #[serde(skip)]
     pub correction_is_stale: bool,
 }
 
-/// Which construction `apply_global_smooth_identifiability` chose to make one
-/// term's realized block orthogonal to its constraint block.
+/// What a rebuild of one smooth needs to take its place in the collection again.
 ///
-/// Frozen with the block rather than re-decided per rebuild: the containment
-/// test that picks between them is a function of the realized design, hence of
-/// any basis parameter an outer search is moving, and a fit that re-decided it
-/// per trial would step the model DIMENSION mid-search (`Delete` costs a
-/// coefficient direction, `Residualize` costs none).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SmoothCollectionGaugeArm {
-    /// `X·Z`, `Z` spanning `null((XᵀC)ᵀ)` — free only under containment, and
-    /// then identical to the pre-`76a520c45` path.
-    Delete,
-    /// `X·T − C·R`, span-preserving — always licensed.
-    Residualize,
-    /// `T0` was REPLAYED from a frozen [`ParametricResidualizationChart`], so
-    /// which of the two constructions above originally derived it is not
-    /// recorded anywhere (gam#2959).
-    ///
-    /// The chart is serialized and the arm is not, so a gauge rebuilt from a
-    /// chart cannot state the original arm, and its SHAPE does not state it
-    /// either: a `Delete` transform is always narrower than its input, but a
-    /// `Residualize` one is `positive_spectral_frame_from_gram`, which drops the
-    /// residual Gram's null directions and so can be narrower too. The two are
-    /// therefore not distinguishable from `T` alone.
-    ///
-    /// Nothing is lost by saying so, because the arm has exactly one functional
-    /// consumer — `derive_smooth_collection_coefficient_transform`, which
-    /// DERIVES `T0` at the cold build — and a replayed gauge already carries the
-    /// `T0` that derivation produced. `realize_smooth_collection_gauge` never
-    /// reads the arm: it forms `X·T0 − C·R` and recomputes `R` from the moved
-    /// design whichever construction chose `T0`. Asking the derivation for a
-    /// frame under this arm is therefore a contradiction, and it refuses.
-    Replayed,
-}
-
-/// The COLLECTION's gauge for one smooth term: the realized constraint block it
-/// was made orthogonal to, and which construction did it.
-///
-/// # Why this is freezable, and why a term-local rebuild needs it
-///
-/// `C = [intercept | owned linear axes | owner smooths' realized blocks]` is a
-/// function of the data and of OTHER terms — never of this term's own basis
-/// parameters. So `C` is invariant along an outer search over this term's `ψ`
-/// (a length scale, a curvature, a measure-jet dial), while the two objects
-/// derived FROM it are not: `T` and `R` are both functions of the realized
-/// design, so both move with `ψ`.
-///
-/// That asymmetry is the whole content of gam#2747's second half. The spatial
-/// outer search rebuilds one term LOCALLY per trial and splices the result into
-/// the collection design; a term-local build cannot see `C`, so before this
-/// existed the splice replaced the design and its chart while leaving the
-/// collection's `R` behind, and the fit shipped `X(ψ̂)·Z − C·R(ψ₀)` — a block
-/// orthogonal to nothing, with `‖XᵀC‖/(‖X‖‖C‖)` measured at `4.15e-1` against
-/// the `1e-8` bar the same step asserts whenever it applies a transform.
-///
-/// Carrying the ψ-INDEPENDENT half forward and re-deriving the ψ-dependent half
-/// is therefore not an optimization — it is the only formulation under which
-/// the criterion an outer search minimizes and the model the fit ships are the
-/// same object.
+/// Nothing here depends on the smooth's own basis parameters except the chart's `R`, so a search
+/// over a length scale keeps it all and derives only `R`.
 #[derive(Debug, Clone)]
 pub struct SmoothCollectionGauge {
-    /// Which construction the collection chose.
-    pub arm: SmoothCollectionGaugeArm,
-    /// `C`, `n × q`, exactly as `build_constraint_block` stacked it.
+    /// `C` on the rows of this design, `n × q`.
     pub constraint_block: Array2<f64>,
-    /// Indices into the collection's smooth terms of the owner smooths whose
-    /// realized designs joined `C`, in stack order. Recorded for the same
-    /// reason [`ParametricResidualizationChart::owner_terms`] is.
-    pub owner_terms: Vec<usize>,
-    /// Whether the parametric block led `C`.
-    pub has_parametric_block: bool,
-    /// The TERM-LOCAL identifiability chart the gauged block was derived ON —
-    /// `z_local`, before this gauge composed its own `T` on top of it (gam#2760).
-    ///
-    /// The term's `BasisMetadata` records the COMPOSITION `z_local · Q · T0`, the
-    /// chart its coefficients and penalties live in. A caller that rebuilds the
-    /// design — a moving-`ψ` trial or a predict-time replay — must rebuild in
-    /// `z_local`, then apply `Q`, the separately stored fixed
-    /// [`Self::coefficient_transform`] and the row-space correction, in that
-    /// order. Starting from the composition would apply `T0` twice, and even a
-    /// composition applied once rounds differently from the fit's three products
-    /// (#3001); `freeze_term_collection_from_design` freezes this chart for that
-    /// reason.
-    ///
-    /// Measured before this existed, on a one-Duchon-term collection with
-    /// `C = [1]` and the `Delete` arm: the replay spec carried
-    /// `FrozenTransform(12, 11)`, the doubly-charted rebuild had orthogonality
-    /// residual `1.5e-12` at the fit's own `ℓ` and `9.0e-1` one octave away. The
-    /// term reached the splice one column short and every κ fixture on a Duchon
-    /// term refused in 0.2 s.
-    ///
-    /// `None` means the term-local build applied no chart of its own. The radial
-    /// families under `OrthogonalToParametric` defer entirely to this gauge and
-    /// report an identity placeholder instead (`freeze_raw_spatial_metadata`), so
-    /// for them this is `Some(I)`; either way it carries no rotation.
-    ///
-    /// Like `C` and the arm, this is ψ-INDEPENDENT: it is a center-space
-    /// constraint (`1ᵀα = 0`, a linear-orthogonality frame) or a frozen replay
-    /// chart, never a function of the realized design.
+    pub chart: ParametricResidualizationChart,
+    /// `z`, the chart of the smooth's own build. The metadata has the composition `z·Q·T`, which
+    /// a rebuild must not start from: it would apply `T` twice (#2760).
     pub local_identifiability_transform: Option<Array2<f64>>,
-    /// The stage-2 joint-null absorption rotation `Q` the collection applied to
-    /// this term's TERM-LOCAL build BEFORE it derived
-    /// [`Self::coefficient_transform`] (gam#2760).
-    ///
-    /// The aggregation loop rotates the local design and penalties by `Q`, and
-    /// `T0` is then derived on `X_local · Q`, so the complete fixed map from the
-    /// local build's own coordinates to the collection's is `Q · T0`. Once the
-    /// gauge has composed `Q · T0` into the term's metadata the term reports
-    /// `None` for its own rotation, and `Q` cannot be recovered from the
-    /// composition, so it travels here: a moving-ψ replay rebuilds in the local
-    /// chart above, applies `Q`, and only then the fixed `T0` — the order the
-    /// collection used.
-    ///
-    /// Measured before this existed, on the `kappa_loop_n_scaling` Duchon spec
-    /// at the fit's OWN length scale: the replay put the unrotated block through
-    /// the chart derived on the rotated one, every design column and every
-    /// penalty block came out wrong (`‖ΔS‖_F/‖S‖_F` 0.69–1.41, nullities
-    /// `[1,10,0,0,1] → [4,10,2,1,3]`), and the criterion sat 679 above the
-    /// collection's at n = 1000 — the "route agreement" gap the joint κ search
-    /// was then minimizing against.
-    ///
-    /// ψ-INDEPENDENT like the rest of this gauge: an orthogonal chart chosen once
-    /// at the reference realization and never re-derived.
+    /// `Q`. `T` was chosen on the rotated block, so a rebuild rotates first (#2760).
     pub joint_null_rotation: Option<crate::basis::JointNullRotation>,
-    /// The collection coefficient chart derived at the fit's reference
-    /// realization, in TERM-LOCAL coefficient coordinates.
-    ///
-    /// This is a coordinate section, not a statistical parameter.  A spatial
-    /// outer move therefore replays this fixed `T0` and projects the moving
-    /// value design on the LEFT through the fixed row-space complement of `C`:
-    /// `X_g(psi) = P_C X_local(psi) T0`.  Re-deriving RRQR/eigenvectors
-    /// `T(psi)` at every trial makes the objective depend on an arbitrary
-    /// moving coefficient chart; after per-penalty Frobenius normalization it
-    /// even changes the meaning of fixed `rho`.  Penalties and local inequality
-    /// rows are consequently transported through this same fixed transform.
-    pub coefficient_transform: Array2<f64>,
-    /// The width of the TERM-LOCAL block this gauge was derived on, before the
-    /// arm ran (gam#2760).
-    ///
-    /// The collection's stored width is
-    /// `coefficient_transform.ncols()`. A moving-psi rebuild whose LOCAL width
-    /// differs from this value is not the basis the fixed chart was derived on
-    /// and is a defect; numerical rank may change at a trial, but it must never
-    /// change the number or identity of coefficient coordinates.
-    pub local_columns: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -690,60 +524,12 @@ pub struct SmoothTerm {
     /// Optional term-local inequality constraints in local coefficient coordinates.
     /// `A_local * beta_local >= b_local`.
     pub linear_constraints_local: Option<LinearInequalityConstraints>,
-    /// Joint-null absorption rotation. `Some(Q)` records the orthonormal
-    /// `(p_local × p_local)` matrix that was applied to this term's design
-    /// and per-block penalties at construction time:
-    /// `term_design ← X_raw · Q`, `active_penalties[k].matrix ← Qᵀ · S_raw · Q`.
-    /// The smooth's coefficient vector therefore lives in the rotated
-    /// (`γ`) coordinate system, with `β_raw = Q · γ` recovering the raw
-    /// pre-rotation parameterization. `None` means either no joint null
-    /// space (penalty already full-rank) or rotation was suppressed —
-    /// suppression fires when the smooth carries shape constraints
-    /// (lower bounds or local linear inequalities) that would lose their
-    /// cone geometry under a general orthogonal rotation.
-    ///
-    /// Prediction-side replay: callers building a new-data design `X_new_raw`
-    /// from the *raw* basis must right-multiply by `Q` to obtain
-    /// `X_new = X_new_raw · Q` matching this term's coefficient system.
-    ///
-    /// Persistence replay: `freeze_term_collection_from_design` copies this
-    /// rotation into `SmoothTermSpec`, which is serialized with fitted-model
-    /// payloads and reused by the predict-time basis builder. Saved models
-    /// therefore replay the same `X_new_raw · Q` transform as in-memory
-    /// prediction.
-    pub joint_null_rotation: Option<crate::basis::JointNullRotation>,
-    /// Global-orthogonality transform that `apply_global_smooth_identifiability`
-    /// applied to this term's design but could NOT embed into `metadata`
-    /// (factor-smooth kinds: `sz` metadata is per-marginal, `fs` metadata has
-    /// no transform slot — #978). `freeze_term_collection_from_design` copies
-    /// it onto the term's basis spec (`frozen_global_orthogonality`) so the
-    /// predict-side rebuild replays it instead of emitting the unresidualized
-    /// (wider) design that the fitted coefficients no longer match.
-    /// Chart convention is per kind: post-`Q` `Z` for `sz` (the raw rebuild
-    /// reapplies `Q` itself, #700), full `Q·Z` chart for `fs`.
-    pub unabsorbed_global_orthogonality: Option<Array2<f64>>,
-    /// The span-preserving parametric orthogonalization applied to this term
-    /// (#2747): its realized block is `X·T − C·R`.
-    /// `freeze_term_collection_from_design` copies this onto
-    /// `SmoothTermSpec::frozen_parametric_residualization` so a predict-time
-    /// rebuild subtracts the same correction instead of emitting a design the
-    /// fitted coefficients do not match.
-    pub parametric_residualization: Option<ParametricResidualizationChart>,
-    /// The ψ-INDEPENDENT half of the global step, exported so a TERM-LOCAL
-    /// rebuild can put its result back into this collection's gauge instead of
-    /// silently leaving it out (#2747). `None` when the collection applied no
-    /// global transform to this term, and therefore also on every replay — a
-    /// replay is already in the gauge by construction.
-    ///
-    /// This is deliberately NOT frozen onto `SmoothTermSpec`: it is a fit-time
-    /// object for fit-time rebuilds. Predict-time replay is served by
-    /// [`ParametricResidualizationChart`] / `frozen_global_orthogonality`,
-    /// which carry the ψ-DEPENDENT half the fit settled on.
+    /// What the collection took from this smooth, or `None` when it took nothing. The freeze
+    /// saves its chart; a rebuild of the smooth goes through [`place_smooth_term`] with it.
     pub collection_gauge: Option<SmoothCollectionGauge>,
 }
 
 impl SmoothTerm {
-
     /// Dimension of the **joint** null space of this term's active penalties:
     /// the coefficient directions penalized by *no* penalty.
     ///
@@ -830,21 +616,11 @@ pub struct PenaltyBlockInfo {
     pub penalty: ActivePenaltyInfo,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DroppedPenaltyBlockInfo {
-    pub termname: Option<String>,
-    pub penalty: DroppedPenaltyInfo,
-}
-
+/// The realized smooths of a collection. Each term has its own penalties, and its
+/// `coeff_range` counts from the first column of the first smooth.
 #[derive(Debug, Clone)]
 pub struct SmoothDesign {
     pub term_designs: Vec<DesignMatrix>,
-    /// Per-term block-local penalties.  Each `col_range` is relative to the
-    /// smooth block (i.e. indexing into the concatenation of `term_designs`).
-    pub penalties: Vec<BlockwisePenalty>,
-    pub nullspace_dims: Vec<usize>,
-    pub penaltyinfo: Vec<PenaltyBlockInfo>,
-    pub dropped_penaltyinfo: Vec<DroppedPenaltyBlockInfo>,
     pub terms: Vec<SmoothTerm>,
 }
 
@@ -880,20 +656,6 @@ impl SmoothDesign {
     pub fn nrows(&self) -> usize {
         self.term_designs.first().map_or(0, DesignMatrix::nrows)
     }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RawSmoothDesign {
-    pub term_designs: Vec<DesignMatrix>,
-    /// Sum of every fixed affine term contribution on the realized rows.
-    pub affine_offset: Array1<f64>,
-    /// Per-term block-local penalties.  Each `col_range` is relative to the
-    /// smooth block (i.e. indexing into the concatenation of `term_designs`).
-    pub penalties: Vec<BlockwisePenalty>,
-    pub nullspace_dims: Vec<usize>,
-    pub penaltyinfo: Vec<PenaltyBlockInfo>,
-    pub dropped_penaltyinfo: Vec<DroppedPenaltyBlockInfo>,
-    pub terms: Vec<SmoothTerm>,
 }
 
 /// Penalty-source tag of the latent-scale ridge a `bounded()` coefficient
@@ -2031,7 +1793,6 @@ pub struct TermCollectionDesign {
     pub penalties: Vec<BlockwisePenalty>,
     pub nullspace_dims: Vec<usize>,
     pub penaltyinfo: Vec<PenaltyBlockInfo>,
-    pub dropped_penaltyinfo: Vec<DroppedPenaltyBlockInfo>,
     /// Optional global inequality constraints:
     /// `A * beta >= b`.
     pub linear_constraints: Option<LinearInequalityConstraints>,
@@ -2863,9 +2624,7 @@ pub fn spatial_term_uses_per_axis_psi(resolvedspec: &TermCollectionSpec, term_id
         // realizer's, so a predicate that reads the field answers `d` on one and
         // `1` on the other and the joint route refuses on the shape mismatch
         // (`psi_dim=6, hyper_dirs=1` on every `--scale-dimensions` Duchon fit).
-        // `Q` is instead applied where it belongs, by the per-axis producer
-        // (`AnisoBasisPsiDerivatives::rotated_by_joint_null`), exactly as the
-        // isotropic arm has always applied it.
+        // The derivatives are built in the composed chart of the term's metadata.
         SmoothBasisSpec::Duchon { spec, .. } => {
             crate::basis::duchon_spec_supports_axis_psi(spec, d)
         }
@@ -6371,18 +6130,15 @@ pub fn build_random_effect_block(
     })
 }
 
+#[derive(Clone)]
 pub struct LocalSmoothTermBuild {
     pub dim: usize,
     pub design: DesignMatrix,
     /// Fixed row-wise term contribution for an affine basis chart.
     pub affine_offset: Option<Array1<f64>>,
     pub active_penalties: Vec<ActivePenalty>,
-    /// Joint-null absorption rotation for this smooth. `Some(rotation)`
-    /// records `Q = [U_range | U_null]` spanning `null(Σ_k penalties[k])`,
-    /// the joint null across all active penalty blocks on this smooth.
-    /// `None` means the joint penalty is full-rank (joint nullity = 0) or
-    /// there are no penalties. Stage-2 commit A: plumbing only — populated
-    /// by commit B, applied by commit D.
+    /// `Q = [U_range | U_null]` of the sum of the penalties, not applied yet: see
+    /// [`Self::absorb_joint_null`]. `None` when that sum has full rank or there is no penalty.
     pub joint_null_rotation: Option<crate::basis::JointNullRotation>,
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub metadata: BasisMetadata,
@@ -8008,115 +7764,6 @@ pub(crate) fn build_single_local_smooth_term_for(
         dropped_penalties: dropped_penalties_t,
         metadata,
         linear_constraints,
-    })
-}
-
-/// Build smooth terms whose spatial centers have already been planned.
-pub(crate) fn build_smooth_design_from_planned_terms(
-    data: ArrayView2<'_, f64>,
-    planned_terms: &[SmoothTermSpec],
-    workspace: &mut crate::basis::BasisWorkspace,
-    demand: SmoothPenaltyDemand,
-) -> Result<RawSmoothDesign, BasisError> {
-    let policy = workspace.policy().clone();
-    let local_builds: Vec<LocalSmoothTermBuild> = {
-        use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-        planned_terms
-            .par_iter()
-            .map(|term| {
-                let mut term_workspace = crate::basis::BasisWorkspace::with_policy(policy.clone());
-                build_single_local_smooth_term_for(data, &term, &mut term_workspace, demand)
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
-
-    let mut local_designs: Vec<DesignMatrix> = Vec::with_capacity(local_builds.len());
-    let mut affine_offset = Array1::<f64>::zeros(data.nrows());
-    let mut terms_out = Vec::<SmoothTerm>::with_capacity(planned_terms.len());
-    let mut penalties_global = Vec::<BlockwisePenalty>::new();
-    let mut nullspace_dims_global = Vec::<usize>::new();
-    let mut penaltyinfo_global = Vec::<PenaltyBlockInfo>::new();
-    let mut dropped_penaltyinfo_global = Vec::<DroppedPenaltyBlockInfo>::new();
-    let mut col_start = 0usize;
-    for (term, mut built) in planned_terms.iter().zip(local_builds.into_iter()) {
-        let p_local = built.dim;
-        let col_end = col_start + p_local;
-
-        let applied_rotation = built.absorb_joint_null(&term.name)?;
-
-        for active_penalty in &built.active_penalties {
-            let global_index = penalties_global.len();
-            penalties_global.push(
-                BlockwisePenalty::new(col_start..col_end, active_penalty.matrix.clone())
-                    .with_energy_factor(active_penalty.info.energy_factor.clone()),
-            );
-            nullspace_dims_global.push(active_penalty.nullity);
-            penaltyinfo_global.push(PenaltyBlockInfo {
-                global_index,
-                termname: Some(term.name.clone()),
-                penalty: active_penalty.info.clone(),
-            });
-        }
-        for info in &built.dropped_penalties {
-            dropped_penaltyinfo_global.push(DroppedPenaltyBlockInfo {
-                termname: Some(term.name.clone()),
-                penalty: info.clone(),
-            });
-        }
-
-        if let Some(term_offset) = built.affine_offset.as_ref() {
-            if term_offset.len() != data.nrows() {
-                crate::bail_dim_basis!(
-                    "smooth term '{}' affine offset has {} rows but the realized data has {}",
-                    term.name,
-                    term_offset.len(),
-                    data.nrows()
-                );
-            }
-            affine_offset += term_offset;
-        }
-
-        // Move the per-term design out of `built` rather than cloning it.
-        local_designs.push(built.design);
-
-        terms_out.push(SmoothTerm {
-            parametric_residualization: None,
-            name: term.name.clone(),
-            coeff_range: col_start..col_end,
-            shape: term.shape.clone(),
-            active_penalties: built.active_penalties,
-            dropped_penalties: built.dropped_penalties,
-            metadata: built.metadata,
-            linear_constraints_local: built.linear_constraints,
-            joint_null_rotation: applied_rotation,
-            unabsorbed_global_orthogonality: None,
-            // The RAW build precedes the global step, so it decides no gauge;
-            // `apply_global_smooth_identifiability` fills this in (#2747).
-            collection_gauge: None,
-        });
-
-        col_start = col_end;
-    }
-
-    assert_eq!(
-        penalties_global.len(),
-        nullspace_dims_global.len(),
-        "global smooth penalty/nullspace bookkeeping diverged"
-    );
-    assert_eq!(
-        penalties_global.len(),
-        penaltyinfo_global.len(),
-        "global smooth penalty metadata bookkeeping diverged"
-    );
-
-    Ok(RawSmoothDesign {
-        term_designs: local_designs,
-        affine_offset,
-        penalties: penalties_global,
-        nullspace_dims: nullspace_dims_global,
-        penaltyinfo: penaltyinfo_global,
-        dropped_penaltyinfo: dropped_penaltyinfo_global,
-        terms: terms_out,
     })
 }
 

@@ -198,7 +198,7 @@ fn smooth_is_owned_by_prior_term(owner: &SmoothTermSpec, target: &SmoothTermSpec
 /// Static (spec-only) description of the hierarchical smooth-ownership decomposition.
 ///
 /// This is the single source of truth for the deterministic ownership policy that
-/// `apply_global_smooth_identifiability` uses during the fit: the processing order of
+/// `place_smooth_terms` uses during the fit: the processing order of
 /// smooth terms, the feature columns each term spans, the candidate lower-order owners of
 /// each term (nested/duplicate feature sets), and the basis-family rank used as a
 /// tie-breaker. The fit engine consumes this structure and additionally applies a numerical
@@ -220,7 +220,7 @@ pub(crate) struct SmoothStructureAnalysis {
 
 /// Compute the static hierarchical smooth-ownership decomposition from the smooth-term specs.
 ///
-/// `smoothspecs` is the same slice that `apply_global_smooth_identifiability` receives.
+/// `smoothspecs` is the same slice that `place_smooth_terms` receives.
 pub(crate) fn analyze_smooth_ownership(smoothspecs: &[SmoothTermSpec]) -> SmoothStructureAnalysis {
     let term_feature_cols: Vec<Vec<usize>> =
         smoothspecs.iter().map(smooth_term_feature_cols).collect();

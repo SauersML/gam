@@ -13,7 +13,7 @@
 //! coefficient-space constraint), so its realized basis still spans the
 //! constant.
 //!
-//! Fix: `apply_global_smooth_identifiability` now treats parametric-orthogonality
+//! Fix: `place_smooth_terms` now treats parametric-orthogonality
 //! as a universal invariant for kernel/radial spatial smooths (Matérn included,
 //! not just ThinPlate/Duchon), so the realized design is residualized against the
 //! intercept before the audit. This test asserts the fit is accepted for both a
