@@ -11,7 +11,6 @@ use gam_problem::{
     MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink,
 };
 use ndarray::{Array1, Array2};
-use statrs::function::beta::ln_beta;
 use std::sync::OnceLock;
 
 /// The half-width of the sinh-arcsinh latent's own domain: the largest `|u|`
@@ -1840,6 +1839,19 @@ fn logistic_uwith_derivatives(eta: f64) -> LogisticU {
     }
 }
 
+/// The changes of `ln u` and `ln(1 − u)`, `u = logistic(x)`, over a step from `x`.
+fn logistic_log_changes(x: f64, u: f64, one_minus_u: f64, step: f64) -> (f64, f64) {
+    // `softplus(c) − softplus(c + step)`, with `slope = logistic(c)`.
+    let softplus_drop = |c: f64, slope: f64, step: f64| {
+        if step.abs() < 1.0 {
+            -(slope * step.exp_m1()).ln_1p()
+        } else {
+            gam_math::special::softplus(c) - gam_math::special::softplus(c + step)
+        }
+    };
+    (softplus_drop(-x, one_minus_u, -step), softplus_drop(x, u, step))
+}
+
 /// The tail of the latent kernel `K(x) = I_{logistic(x)}(a, b)` on the side of `x`
 /// away from the mode, relative to the density at `x`, with its shape partials.
 ///
@@ -1864,20 +1876,7 @@ fn beta_logistic_latent_tail<const N: usize>(x: f64, a: f64, b: f64) -> (bool, [
     }
     let outward = if upper { 1.0 } else { -1.0 };
     let LogisticU { u, one_minus_u, du, .. } = logistic_uwith_derivatives(x);
-    // `softplus(c) − softplus(c + step)`, with `slope = logistic(c)`.
-    let softplus_drop = |c: f64, slope: f64, step: f64| {
-        if step.abs() < 1.0 {
-            -(slope * step.exp_m1()).ln_1p()
-        } else {
-            gam_math::special::softplus(c) - gam_math::special::softplus(c + step)
-        }
-    };
-    let changes = |y: f64| {
-        (
-            softplus_drop(-x, one_minus_u, -outward * y),
-            softplus_drop(x, u, outward * y),
-        )
-    };
+    let changes = |y: f64| logistic_log_changes(x, u, one_minus_u, outward * y);
     let log_mass = |(r, q): (f64, f64)| a * r + b * q;
     let width = (a * one_minus_u - b * u)
         .abs()
@@ -1903,7 +1902,7 @@ fn beta_logistic_latent_tail<const N: usize>(x: f64, a: f64, b: f64) -> (bool, [
 /// other is its complement, so neither loses its digits where it is small.
 fn beta_logistic_latent_probabilities(x: f64, a: f64, b: f64) -> [f64; 2] {
     let (upper, [mass]) = beta_logistic_latent_tail(x, a, b);
-    let tail = beta_logistic_log_d1(a, b, logistic_uwith_derivatives(x)).exp() * mass;
+    let tail = beta_logistic_log_d1(a, b, x).exp() * mass;
     if upper { [1.0 - tail, tail] } else { [tail, 1.0 - tail] }
 }
 
@@ -1911,7 +1910,7 @@ fn beta_logistic_latent_probabilities(x: f64, a: f64, b: f64) -> [f64; 2] {
 /// saturates when `u` rounds to `1.0` (x > 36.7) or when a tail probability leaves
 /// `f64` (#2902 row 34).
 pub(crate) fn beta_logistic_latent_log_probabilities(x: f64, a: f64, b: f64) -> (f64, f64, f64) {
-    let log_d1 = beta_logistic_log_d1(a, b, logistic_uwith_derivatives(x));
+    let log_d1 = beta_logistic_log_d1(a, b, x);
     let (upper, [mass]) = beta_logistic_latent_tail(x, a, b);
     let log_tail = log_d1 + mass.ln();
     let log_rest = gam_math::special::log_abs_one_minus_exp(log_tail);
@@ -1932,9 +1931,15 @@ pub(crate) fn beta_logistic_binomial_log_probabilities(
     (log_mu, log_one_minus_mu, s.ln() + log_latent_d1)
 }
 
-#[inline]
-fn beta_logistic_log_d1(a: f64, b: f64, logistic: LogisticU) -> f64 {
-    a * logistic.ln_u + b * logistic.ln_one_minus_u - ln_beta(a, b)
+/// `ln K′(x) = a·ln u + b·ln(1 − u) − ln B(a, b)`. Those three are of the size of the
+/// shapes and their sum is not, so it is formed from the mode `ln(a/b)`, where `u` is
+/// `p = a/(a + b)`: `a·ln(u/p) + b·ln((1 − u)/(1 − p)) + g(a) + g(b) − g(a + b)`, with
+/// `g` the Stirling gap.
+fn beta_logistic_log_d1(a: f64, b: f64, x: f64) -> f64 {
+    use gam_math::special::stirling_gap;
+    let (c, mode) = (a + b, (a / b).ln());
+    let (r, q) = logistic_log_changes(mode, a / c, b / c, x - mode);
+    a * r + b * q + stirling_gap(a) + stirling_gap(b) - stirling_gap(c)
 }
 
 /// The beta shapes `a = exp(log_shape_center − epsilon)` and
@@ -1983,7 +1988,7 @@ fn beta_logistic_latent_argument(eta: f64, a: f64, b: f64) -> (f64, f64) {
 /// Bell polynomials `Y_n`.
 fn beta_logistic_latent_derivatives(x: f64, a: f64, b: f64) -> [f64; 6] {
     let logistic = logistic_uwith_derivatives(x);
-    let d1 = beta_logistic_log_d1(a, b, logistic).exp();
+    let d1 = beta_logistic_log_d1(a, b, x).exp();
     let c = a + b;
     let one_minus_2u = logistic.one_minus_u - logistic.u;
     let u1 = logistic.du;
@@ -2076,17 +2081,23 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
     let u3 = u2 * one_minus_2u - 2.0 * u1 * u1;
     let u4 = u3 * one_minus_2u - 6.0 * u1 * u2;
     let of_latent = |stack: [f64; 3]| latent.compose_unary(stack);
-    let density = (a * of_latent([ln_u, one_minus_u, -u1])
-        + b * of_latent([ln_one_minus_u, -u, -u1])
-        + minus_log_beta)
-        .exp();
+    let log_d1 = beta_logistic_log_d1(a.v, b.v, latent.v);
+    let exp_from = |mut log_density: Tower2<2>| {
+        log_density.v = log_d1;
+        log_density.exp()
+    };
+    let density = exp_from(
+        a * of_latent([ln_u, one_minus_u, -u1])
+            + b * of_latent([ln_one_minus_u, -u, -u1])
+            + minus_log_beta,
+    );
     let slope = a * of_latent([one_minus_u, -u1, -u2]) + negated(b * of_latent([u, u1, u2]));
     let slope_squared = slope * slope;
     let curvature = c * of_latent([u1, u2, u3]);
     let third = c * of_latent([u2, u3, u4]);
 
     // `K` at a fixed `x`, then the motion of `x`.
-    let fixed_density = (a * ln_u + b * ln_one_minus_u + minus_log_beta).exp();
+    let fixed_density = exp_from(a * ln_u + b * ln_one_minus_u + minus_log_beta);
     let (upper, [mass, by_a, by_b, by_aa, by_ab, by_bb]) =
         beta_logistic_latent_tail(latent.v, a.v, b.v);
     let mut tail = Tower2::constant(mass);
@@ -3785,7 +3796,7 @@ mod tests {
             };
             let centre = at(0.0);
             assert!(
-                (centre.jet.mu - 0.5).abs() <= 1e-7,
+                (centre.jet.mu - 0.5).abs() <= 1e-11,
                 "log shape {log_shape_center}: mean {} at eta 0",
                 centre.jet.mu
             );
