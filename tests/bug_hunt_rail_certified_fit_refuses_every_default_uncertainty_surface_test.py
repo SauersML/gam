@@ -25,7 +25,7 @@ every DEFAULT uncertainty surface refuses with the same string:
     predict(interval="conformal", calibration=...)      same
     diagnose(data)                                      same
 
-``Model.diagnose(data, *, y=None, interval=0.95)`` takes no ``covariance_mode``,
+``Model.diagnose(data, *, interval=0.95)`` takes no ``covariance_mode``,
 so the only workaround is ``interval=None``, i.e. giving up the intervals
 entirely. The split-conformal band is worse in kind: its documented guarantee is
 distribution-free -- "finite-sample marginal coverage >= conformal_level

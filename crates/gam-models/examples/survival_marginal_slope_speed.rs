@@ -129,7 +129,7 @@ fn weibull(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
         scores.swap(i, (splitmix64(&mut state) % (i as u64 + 1)) as usize);
     }
     let mut rows = Vec::with_capacity(n);
-    let (mut exit_sum, mut first_entry) = (0.0, f64::INFINITY);
+    let mut exit_sum = 0.0;
     for (i, &z) in scores.iter().enumerate() {
         let sex = (i % 2) as f64;
         let entry = 20.0 + (i % 5) as f64;
@@ -137,7 +137,6 @@ fn weibull(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
         let time = event_time(-6.99 + 0.25 * sex, 1.706, 0.8, z, entry, unit(&mut state))?;
         let exit = time.min(censor);
         exit_sum += exit;
-        first_entry = first_entry.min(entry);
         rows.push(vec![entry, exit, f64::from(time <= censor), sex, z, 1.0]);
     }
     Ok(Shape {
@@ -148,7 +147,6 @@ fn weibull(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
             baseline_target: "weibull".to_string(),
             baseline_scale: Some(exit_sum / n as f64),
             baseline_shape: Some(1.0),
-            survival_time_anchor: Some(first_entry),
             weight_column: Some("weight".to_string()),
             ..base_config(frame)
         },

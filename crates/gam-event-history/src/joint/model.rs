@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Kind of the saved joint event model in the shared saved-model envelope.
-const JOINT_EVENT_MODEL_KIND: &str = "joint";
+pub const JOINT_EVENT_MODEL_KIND: &str = "joint";
 
 /// Version of the saved joint event model. Version 3 saves the frozen encoding
 /// schema, so earlier payloads are refused.

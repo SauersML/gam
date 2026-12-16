@@ -20,8 +20,9 @@ print(cross_val_score(GAMRegressor(), X, y, cv=5, scoring="r2"))
 
 - Without a formula the estimator fits `y ~ .`, one term per column. The formula
   it used is in `formula_`.
-- The arguments are `formula`, `family`, `offset` and `config`. Pass row weights to
-  `fit(X, y, sample_weight=w)`.
+- The arguments are `formula`, `family`, `offset` and `options`, which holds any other
+  argument of `gamfit.fit`: `GAMClassifier(options={"link": "probit"})`. Pass row weights
+  to `fit(X, y, sample_weight=w)`.
 - `regressor.model_` is the full gamfit model, with intervals, plots and sampling.
 - Columns of a plain NumPy array are named `x0`, `x1`, ...
 
