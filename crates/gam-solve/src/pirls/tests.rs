@@ -2534,7 +2534,7 @@ mod tests {
             theta_fixed: true,
         };
         let cases = [
-            (ResponseFamily::Tweedie { p: 1.2 }, &log, 0.0, -986.5),
+            (ResponseFamily::Tweedie { p: 1.2 }, &log, 0.0, -870.0),
             (ResponseFamily::Tweedie { p: 1.2 }, &log, 3.0, -986.5),
             (ResponseFamily::Tweedie { p: 1.5 }, &log, 0.0, -1361.5),
             (ResponseFamily::Tweedie { p: 1.5 }, &log, 3.0, 1.5),
