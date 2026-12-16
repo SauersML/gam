@@ -158,8 +158,6 @@ mod per_term_edf_tests {
                 edf_total: 28.0,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
-                smoothing_correction_first_order: None,
-                smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(36)),
                 reparam_qs: None,
@@ -272,8 +270,6 @@ mod per_term_edf_tests {
                 edf_total,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
-                smoothing_correction_first_order: None,
-                smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
                 reparam_qs: None,
@@ -348,8 +344,6 @@ mod per_term_edf_tests {
                 edf_total,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
-                smoothing_correction_first_order: None,
-                smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
                 reparam_qs: None,
@@ -554,8 +548,6 @@ mod per_term_edf_tests {
                 edf_total: p as f64,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
-                smoothing_correction_first_order: None,
-                smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
                 reparam_qs: None,
@@ -1002,18 +994,12 @@ pub struct CurvatureFloorClearance {
     /// own floor and yet refused, because the floor is `max_k |g_k|` while the
     /// binding end of the sandwich is `min_k |g_k|`: the deciding matrix's
     /// eigenvalue was never on the record at all. It is now.
-    ///
-    /// `#[serde(default)]` so a certificate serialized before this field
-    /// existed still deserializes; those carry no measurement here, which is
-    /// honest — none was taken.
-    #[serde(default)]
     pub floored_min_eigenvalue: f64,
     /// The MEASURED curvature resolution `‖δH‖₂` the definiteness test was
     /// taken at (#2748): the maximum of the identities that are exactly zero in
     /// exact arithmetic (the symmetrization defect, the penalty-map invariance
     /// residual). `0.0` when neither could be taken, in which case the
     /// historical `√ε·max(1, max|H_ii|)` arithmetic shift is what decided.
-    #[serde(default)]
     pub measured_resolution: f64,
     /// The shift the verdict was ACTUALLY decided at (#2748): the larger of
     /// [`Self::measured_resolution`] and the arithmetic shift
@@ -1030,10 +1016,6 @@ pub struct CurvatureFloorClearance {
     /// Measured on gam#2748's `geo_disease` k=12 cell: `lambda_min(H+diag|g|)`
     /// `= -1.129942e-8` cleared at `1.490116e-8`, and the smoothing correction
     /// then refused the same direction at `2.191651e-16`.
-    ///
-    /// `#[serde(default)]` so a certificate serialized before this field
-    /// existed still deserializes; those carry no measurement here.
-    #[serde(default)]
     pub decided_at_resolution: f64,
     /// Whether `H + diag(|g|)` is positive semidefinite on that sub-block.
     pub cleared: bool,
@@ -1066,9 +1048,7 @@ pub struct RailedCoordinateFact {
     pub upper: f64,
     /// The width-capped margin in force for THIS coordinate.
     pub margin: f64,
-    /// What the bound it is railed at is (#2954). `#[serde(default)]` reads a
-    /// fact stored before this field as [`RailFaceKind::Unrecorded`].
-    #[serde(default)]
+    /// What the bound it is railed at is (#2954).
     pub face: RailFaceKind,
 }
 
@@ -1083,16 +1063,12 @@ pub struct RailedCoordinateFact {
 /// log-strength range, the precision box a term without penalty geometry falls
 /// back to, a box a route declares without deriving it) is a representability
 /// face, and projection-only stationarity there says nothing about the data.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RailFaceKind {
     /// A bound the route derived from the term's limit model.
     LimitModel,
     /// A literal bound: box-KKT does not certify here.
     Representability,
-    /// A fact stored before certificates recorded the face kind, so which face
-    /// it sat on is unknown. No live certificate records it.
-    #[default]
-    Unrecorded,
 }
 
 impl std::fmt::Display for RailedCoordinateFact {
@@ -1165,13 +1141,12 @@ impl std::fmt::Display for CertifiedRung {
 ///
 /// # Serialized form
 ///
-/// Serializes as the legacy `Option<bool>` under the legacy key, because
-/// `hessian_psd` is a published Python contract (`gamfit/_summary.py`) whose
-/// domain is `null | true | false`, and because stored model bytes carry this
-/// field with no version tag. The round trip is therefore deliberately LOSSY:
-/// `NotSpent` and `NoEstimand` both reload as `NotAvailable`. That is sound
-/// because the three are acceptance-identical, and screening certificates are
-/// never persisted — only the winner mints.
+/// Serializes as an `Option<bool>` under the key `hessian_psd`, a published
+/// Python contract (`gamfit/_summary.py`) whose domain is `null | true | false`.
+/// The round trip is therefore deliberately LOSSY: every unmeasured state
+/// reloads as `NotAvailable`. That is sound because those states are
+/// acceptance-identical, and screening certificates are never persisted — only
+/// the winner mints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "Option<bool>", into = "Option<bool>")]
 pub enum CurvatureEvidence {
@@ -1208,11 +1183,8 @@ pub enum CurvatureEvidence {
     /// Reachable only where an analytic Hessian exists AND the objective can be
     /// re-evaluated at trial points, which is exactly where the escape runs.
     ///
-    /// Serializes as `null` under the legacy `hessian_psd` key and reloads as
-    /// [`Self::NotAvailable`] — the same deliberate lossiness the module doc
-    /// already records for `NotSpent`/`NoEstimand`, and sound for the same
-    /// reason: the four are acceptance-identical, and the adjudication is a
-    /// statement about a run, not a property of a stored model.
+    /// Serializes as `null` and reloads as [`Self::NotAvailable`]: the
+    /// adjudication is a statement about a run, not a property of a stored model.
     CriterionContradicted,
     /// A Hessian was measured and reported a negative direction whose claim
     /// the criterion **cannot resolve at any step the adjudication may take**
@@ -1230,8 +1202,8 @@ pub enum CurvatureEvidence {
 }
 
 impl CurvatureEvidence {
-    /// The raw PSD verdict when one was measured, `None` otherwise — the
-    /// legacy projection, and what the published `hessian_psd` surface shows.
+    /// The raw PSD verdict when one was measured, `None` otherwise: what the
+    /// published `hessian_psd` surface shows.
     pub fn psd(self) -> Option<bool> {
         match self {
             Self::Measured { psd } => Some(psd),
@@ -1351,45 +1323,37 @@ impl std::fmt::Display for CurvatureAdmissibility {
 pub struct OuterCriterionCertificate {
     pub stationarity: OuterStationarityCertificate,
     /// What curvature evidence this certificate has, and why it has no more
-    /// than that (#2561). Serializes as the legacy `hessian_psd` optional
-    /// bool; read the raw verdict through [`Self::hessian_psd`].
+    /// than that (#2561). Serializes as the optional bool `hessian_psd`; read
+    /// the raw verdict through [`Self::hessian_psd`].
     #[serde(rename = "hessian_psd")]
     pub curvature: CurvatureEvidence,
     /// Leading smoothing coordinates (ρ block) pinned within
     /// `CERTIFICATE_RAIL_MARGIN` of either box bound at the optimum.
     pub lambdas_railed: Vec<usize>,
     /// The interval and margin each railed coordinate was judged against
-    /// (#2530). Empty when nothing is railed. `#[serde(default)]` so a
-    /// certificate stored before this field existed still deserializes — those
-    /// carry no facts, which is honest: none were recorded.
-    #[serde(default)]
+    /// (#2530). Empty when nothing is railed.
     pub railed_facts: Vec<RailedCoordinateFact>,
     /// The gradient-residue floor's verdict on that same curvature, when it was
     /// computed. `hessian_psd` above stays the raw measurement; this records
     /// whether the most negative interior direction is below the instrument's
     /// own resolution, and by how much.
-    #[serde(default)]
     pub curvature_floor: Option<CurvatureFloorClearance>,
     /// The Newton steps the mint took from the point the search handed over
-    /// before this certificate judged it (#2954). `None` when none were taken,
-    /// and for a certificate stored before this field existed.
-    #[serde(default)]
+    /// before this certificate judged it (#2954). `None` when none were taken.
     pub newton_polish: Option<NewtonPolishRecord>,
     /// How far the reported criterion value can sit from the criterion's true
     /// minimum, when the certificate's own evidence bounds it (#3331). `Some`
     /// only when the Newton decrement certified the point: the decrement is the
     /// one verdict that bounds the decrease left to the minimum. A first-order
     /// (gradient-band) certificate bounds the slope, not the value, so it
-    /// carries `None`, as does a certificate stored before this field existed.
-    #[serde(default)]
+    /// carries `None`.
     pub criterion_error: Option<CriterionErrorBound>,
     /// The rounding band of the reported criterion value at the certified
     /// point, whatever verdict the point earned. It bounds the point's true
     /// criterion value from both sides, so the returned value plus this band is
     /// an upper bound on the criterion's minimum even where no decrement
     /// verdict bounds the decrease left. `None` where the producer measured no
-    /// band, and for a certificate stored before this field existed.
-    #[serde(default)]
+    /// band.
     pub value_band: Option<f64>,
 }
 
@@ -1442,14 +1406,10 @@ pub struct NewtonPolishRecord {
     pub decreases: Vec<f64>,
     /// Whether the last step was a settling step (#3012): the decrease left to
     /// the minimum was resolvable, the full step's own model decrease was not.
-    #[serde(default)]
     pub settled: bool,
-    /// The coordinates the polish railed, in order. `#[serde(default)]` so a
-    /// record stored before this field existed still deserializes.
-    #[serde(default)]
+    /// The coordinates the polish railed, in order.
     pub rails: Vec<NewtonPolishRail>,
     /// The θ point the search handed over, where the polish began.
-    #[serde(default)]
     pub entry: Vec<f64>,
 }
 
@@ -1477,8 +1437,7 @@ impl OuterCriterionCertificate {
             && self.stationarity.projected_norm() <= self.stationarity.bound()
     }
 
-    /// The raw PSD verdict, `None` when no curvature question was answered
-    /// — the legacy `hessian_psd` projection every existing consumer wants.
+    /// The raw PSD verdict, `None` when no curvature question was answered.
     /// Ask [`Self::curvature`] directly to learn WHY there is no verdict.
     pub fn hessian_psd(&self) -> Option<bool> {
         self.curvature.psd()
@@ -3079,12 +3038,6 @@ impl std::fmt::Debug for FitArtifacts {
     }
 }
 
-/// Serde default for `max_node_criterion_rise` on models written before the
-/// field existed: the rise was not measured, which is not the same as zero.
-fn unmeasured_criterion_rise() -> f64 {
-    f64::NAN
-}
-
 /// Which posterior covariance definition an uncertainty surface was built from.
 ///
 /// This is the library's ONE covariance-definition vocabulary, and it lives
@@ -3145,29 +3098,6 @@ pub enum SmoothingCorrectionMethod {
         active_rank: usize,
         rho_dimension: usize,
     },
-    /// Sigma-point integration of the smoothing-parameter posterior over a
-    /// finite node set. No fit mints this any more: the correction is the
-    /// analytic first-order one for every smoothing dimension. The variant is
-    /// kept only so models saved by earlier releases still deserialize, and it
-    /// is never reported as exact WPS.
-    SigmaPointCubature {
-        rank: usize,
-        n_points: usize,
-        /// Worst criterion rise `V(node) − V(ρ̂)` over the evaluation nodes the
-        /// correction was built from, against the `1/2` a one-sigma node is
-        /// asserted to sit at.
-        ///
-        /// This is the honest characterisation of the approximation, and it
-        /// replaces the perturbation ledger: what makes a sigma-point estimate
-        /// trustworthy is not that the rho-Hessian was left unperturbed, it is
-        /// that the nodes sit where the posterior actually has mass. A value of
-        /// `3309` — measured, before #2728 — says a node with posterior weight
-        /// `e^-3309` was carrying weight 1/2.
-        ///
-        /// `NaN` on a fit deserialized from before this field existed.
-        #[serde(default = "unmeasured_criterion_rise")]
-        max_node_criterion_rise: f64,
-    },
 }
 
 /// Why a fit that selected smoothing parameters retains no smoothing-uncertainty correction.
@@ -3180,12 +3110,6 @@ pub enum SmoothingCorrectionAbsence {
     OuterHessianUndeclared { reason: OuterHessianAbsence },
     /// The interior ρ-Hessian was formed but refused inversion on its identified subspace.
     InteriorRhoHessianRefused { refusal: String },
-    /// The optimum is certified on an infinite-smoothing rail, where ρ has no finite variance.
-    ///
-    /// No longer produced: the correction excludes railed coordinates exactly as the outer
-    /// certificate does (at a rail `∂β̂/∂ρ_k → 0`, so they contribute nothing). Kept so fits
-    /// saved before that change still load.
-    RailCertified { detail: String },
     /// The corrected covariance could not be truncated to the constrained feasible set.
     ConstrainedTruncationRefused { detail: String },
     /// A fit whose inference stayed factorized (the dense covariance bundle was not reserved)
@@ -3237,10 +3161,6 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
             Self::InteriorRhoHessianRefused { refusal } => {
                 write!(f, "the interior rho-Hessian refused inversion: {refusal}")
             }
-            Self::RailCertified { detail } => write!(
-                f,
-                "the optimum is certified on an infinite-smoothing rail with no finite rho-variance: {detail}"
-            ),
             Self::ConstrainedTruncationRefused { detail } => write!(
                 f,
                 "the corrected covariance could not be truncated to the feasible set: {detail}"
@@ -3276,7 +3196,6 @@ pub struct FactorizedSmoothingCorrection {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(from = "FitInferenceWire")]
 pub struct FitInference {
     pub edf_by_block: Vec<f64>,
     /// Raw per-penalty-block trace `tr_kk = λ_kk·tr(H⁻¹ S_kk)`, one entry per
@@ -3290,17 +3209,13 @@ pub struct FitInference {
     /// `Σ_kk(rank(S_kk) − tr_kk)` block-sum over-counts whenever several
     /// penalties share one coefficient range (`te`/`ti`, anisotropic, adaptive),
     /// reporting a per-term EDF that can exceed the model total (issue #1219).
-    /// May be empty for fits produced before this field existed or by paths that
-    /// do not record traces; consumers fall back to `coefficient_influence`.
-    #[serde(default)]
+    /// May be empty for paths that do not record traces; consumers fall back to `coefficient_influence`.
     pub penalty_block_trace: Vec<f64>,
     /// Why each block's trace is confined to `[0, rank_k]`, or that it is not
     /// certified (#2901), aligned 1:1 with `penalty_block_trace`. An
     /// `Uncertified` block publishes its raw trace and an unclamped
     /// `edf_by_block` entry, and `edf_total` is unclamped whenever any block is not
-    /// certified. Empty for fits saved before this field existed and for paths
-    /// that record no rank bound.
-    #[serde(default)]
+    /// certified. Empty for paths that record no rank bound.
     pub edf_rank_bound: Vec<crate::estimate::EdfRankBound>,
     pub edf_total: f64,
     pub smoothing_correction: Option<Array2<f64>>,
@@ -3308,26 +3223,10 @@ pub struct FitInference {
     /// `smoothing_correction_factorized`. Required whenever either is present;
     /// `None` means no correction was retained.
     pub smoothing_correction_method: Option<SmoothingCorrectionMethod>,
-    /// The exact first-order IFT smoothing-parameter-uncertainty correction
-    /// read by the #946 WPS-corrected-EDF/AIC channel (see
-    /// `model_comparison_from_unified`'s `method_certified_exact` gate). A fresh
-    /// fit sets it equal to `smoothing_correction`; it differs only on models
-    /// saved by earlier releases whose primary pair held a sigma-point
-    /// cubature. `Some` exactly when `smoothing_correction_method_first_order`
-    /// is `Some(FirstOrderIdentifiedSubspace{..})`; `None` when the first-order
-    /// geometry itself was unavailable.
-    #[serde(default)]
-    pub smoothing_correction_first_order: Option<Array2<f64>>,
-    /// Provenance for `smoothing_correction_first_order`. Always either `None`
-    /// or `Some(FirstOrderIdentifiedSubspace{..})` — this field never holds
-    /// `SigmaPointCubature`.
-    #[serde(default)]
-    pub smoothing_correction_method_first_order: Option<SmoothingCorrectionMethod>,
     /// The typed reason a fit that selected smoothing parameters publishes no
     /// `beta_covariance_corrected`. `None` whenever the corrected covariance is published, in
     /// full or as the factorized branch's `smoothing_correction_factorized` (#3283), or the fit
     /// has no smoothing coordinate.
-    #[serde(default)]
     pub smoothing_correction_absence: Option<SmoothingCorrectionAbsence>,
     /// Penalised Hessian `H = X'W_HX + S(λ)` with NO dispersion scaling.
     /// When [`UnifiedFitResult::geometry`] is present, this matrix shares its
@@ -3336,15 +3235,11 @@ pub struct FitInference {
     /// is in the saved/raw coefficient frame.
     /// Stored as `UnscaledPrecision` so callers that need the φ-scaled
     /// covariance `Vb` know they must pair this with [`Self::dispersion`].
-    /// `#[serde(transparent)]` on the newtype keeps the on-disk encoding
-    /// identical to the pre-newtype `Array2<f64>` storage.
     pub penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision,
     pub reparam_qs: Option<Array2<f64>>,
     /// Dispersion/scale used to scale all coefficient covariance matrices.
     /// [`Dispersion`] is a validated newtype with no meaningful default (its
-    /// source tag and φ are always established by the fit), so this field is
-    /// required on the wire — no `#[serde(default)]`, which would both demand a
-    /// nonexistent `Default` impl and silently fabricate an unvalidated scale.
+    /// source tag and φ are always established by the fit).
     pub dispersion: Dispersion,
     /// Marginal standard errors published WITHOUT a coefficient covariance.
     ///
@@ -3357,22 +3252,18 @@ pub struct FitInference {
     /// errors from it (#2955). [`UnifiedFitResult::try_from_parts`] refuses a
     /// fit that carries both, so a published diagonal has no second copy to go
     /// stale.
-    #[serde(default)]
     pub factorized_standard_errors: Option<Array1<f64>>,
     /// The factorized branch's smoothing correction and corrected standard
     /// errors (#3283). `Some` only beside [`Self::factorized_standard_errors`]:
     /// a fit that publishes a covariance carries its correction in
     /// [`Self::smoothing_correction`] and its corrected covariance in
     /// [`UnifiedFitResult::covariance_corrected`].
-    #[serde(default)]
     pub smoothing_correction_factorized: Option<FactorizedSmoothingCorrection>,
     /// Frequentist covariance Ve = H⁻¹ X'WX H⁻¹ * φ̂.
-    #[serde(default)]
     pub beta_covariance_frequentist: Option<Array2<f64>>,
     /// Coefficient-space influence matrix F = H⁻¹ X'WX. Its trace is the total EDF.
     /// Where inequality constraints bind, it is the mode's influence on its active
     /// face, `Z(ZᵀHZ)⁻¹Zᵀ·X'WX`.
-    #[serde(default)]
     pub coefficient_influence: Option<Array2<f64>>,
     /// Weighted Gram `X'WX = H − S(λ)`, in the penalized Hessian's frame (the
     /// coefficient gauge's active frame when geometry is present; read it in
@@ -3390,7 +3281,6 @@ pub struct FitInference {
     /// covariance scale, so the corrected-EDF correction never reads it; the
     /// smooth score test refuses a term whose score covariance it leaves
     /// indefinite.
-    #[serde(default)]
     pub weighted_gram: Option<Array2<f64>>,
     /// The penalized Hessian's identified coefficient subspace at the fitted
     /// smoothing parameters (#2901 V22): its rank, the directions no observation
@@ -3399,95 +3289,13 @@ pub struct FitInference {
     /// not price `½log|H|₊` on a band-identified subspace: a Firth fit's
     /// structural rank, a sparse Hessian's strict factorization, or a route that
     /// does not form this Hessian.
-    #[serde(default)]
     pub identified_subspace: Option<IdentifiedCoefficientSubspace>,
     /// The working residual `‖z − Xβ̂‖²_W` over the `n⁺` rows that carry
     /// curvature, in the metric of [`Self::weighted_gram`]. The smooth score
     /// test's estimated scale reads the full model's unpenalized residual off
     /// it (gam#3832). `None` where the fit publishes no working model in that
     /// metric.
-    #[serde(default)]
     pub working_residual: Option<WorkingResidual>,
-}
-
-/// The wire form [`FitInference`] deserializes through.
-///
-/// A payload written before the one-store schema (#2955) also carries
-/// `beta_covariance`, `beta_standard_errors`, `beta_covariance_corrected` and
-/// `beta_standard_errors_corrected`. The covariance copies were checked bit for
-/// bit against the top-level stores when the model was saved, so they are
-/// dropped. The standard errors of a fit that published no covariance, the
-/// factorized branch's diagonal, lived only in `beta_standard_errors`, so they
-/// are carried into [`FitInference::factorized_standard_errors`].
-#[derive(Deserialize)]
-struct FitInferenceWire {
-    edf_by_block: Vec<f64>,
-    #[serde(default)]
-    penalty_block_trace: Vec<f64>,
-    #[serde(default)]
-    edf_rank_bound: Vec<crate::estimate::EdfRankBound>,
-    edf_total: f64,
-    smoothing_correction: Option<Array2<f64>>,
-    smoothing_correction_method: Option<SmoothingCorrectionMethod>,
-    #[serde(default)]
-    smoothing_correction_first_order: Option<Array2<f64>>,
-    #[serde(default)]
-    smoothing_correction_method_first_order: Option<SmoothingCorrectionMethod>,
-    #[serde(default)]
-    smoothing_correction_absence: Option<SmoothingCorrectionAbsence>,
-    penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision,
-    reparam_qs: Option<Array2<f64>>,
-    dispersion: Dispersion,
-    #[serde(default)]
-    factorized_standard_errors: Option<Array1<f64>>,
-    #[serde(default)]
-    smoothing_correction_factorized: Option<FactorizedSmoothingCorrection>,
-    #[serde(default)]
-    beta_covariance: Option<serde::de::IgnoredAny>,
-    #[serde(default)]
-    beta_standard_errors: Option<Array1<f64>>,
-    #[serde(default)]
-    beta_covariance_frequentist: Option<Array2<f64>>,
-    #[serde(default)]
-    coefficient_influence: Option<Array2<f64>>,
-    #[serde(default)]
-    weighted_gram: Option<Array2<f64>>,
-    #[serde(default)]
-    identified_subspace: Option<IdentifiedCoefficientSubspace>,
-    #[serde(default)]
-    working_residual: Option<WorkingResidual>,
-}
-
-impl From<FitInferenceWire> for FitInference {
-    fn from(wire: FitInferenceWire) -> Self {
-        let factorized_standard_errors = match (wire.factorized_standard_errors, wire.beta_covariance)
-        {
-            (Some(standard_errors), _) => Some(standard_errors),
-            (None, None) => wire.beta_standard_errors,
-            (None, Some(_)) => None,
-        };
-        Self {
-            edf_by_block: wire.edf_by_block,
-            penalty_block_trace: wire.penalty_block_trace,
-            edf_rank_bound: wire.edf_rank_bound,
-            edf_total: wire.edf_total,
-            smoothing_correction: wire.smoothing_correction,
-            smoothing_correction_method: wire.smoothing_correction_method,
-            smoothing_correction_first_order: wire.smoothing_correction_first_order,
-            smoothing_correction_method_first_order: wire.smoothing_correction_method_first_order,
-            smoothing_correction_absence: wire.smoothing_correction_absence,
-            penalized_hessian: wire.penalized_hessian,
-            reparam_qs: wire.reparam_qs,
-            dispersion: wire.dispersion,
-            factorized_standard_errors,
-            smoothing_correction_factorized: wire.smoothing_correction_factorized,
-            beta_covariance_frequentist: wire.beta_covariance_frequentist,
-            coefficient_influence: wire.coefficient_influence,
-            weighted_gram: wire.weighted_gram,
-            identified_subspace: wire.identified_subspace,
-            working_residual: wire.working_residual,
-        }
-    }
 }
 
 /// The coefficient directions the REML criterion scored `½log|H|₊` over at the
@@ -4139,8 +3947,6 @@ mod assembly_inner_status_gate_tests {
                 edf_total: 1.0,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
-                smoothing_correction_first_order: None,
-                smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(hessian),
                 reparam_qs: None,
@@ -4395,10 +4201,9 @@ mod assembly_inner_status_gate_tests {
         );
     }
 
-    /// #2901: each block's EDF rank-bound status survives the saved-fit wire, and a fit
-    /// written before the field existed parses back with it empty.
+    /// #2901: each block's EDF rank-bound status survives a saved fit.
     #[test]
-    fn the_edf_rank_bound_status_round_trips_and_reads_empty_when_absent_2901() {
+    fn the_edf_rank_bound_status_round_trips_2901() {
         let mut parts = parts_with_inner_status(PirlsStatus::Converged);
         let bounds = vec![crate::estimate::EdfRankBound::Uncertified {
             smallest_pivot: -3.3509,
@@ -4412,25 +4217,14 @@ mod assembly_inner_status_gate_tests {
         let fit = UnifiedFitResult::try_from_parts(parts).expect("a consistent fit mints");
         let encoded = serde_json::to_value(&fit).expect("serialize the fit");
         let decoded: UnifiedFitResult =
-            serde_json::from_value(encoded.clone()).expect("the fit parses back");
+            serde_json::from_value(encoded).expect("the fit parses back");
         assert_eq!(decoded.edf_rank_bound(), bounds.as_slice());
-
-        let mut absent = encoded;
-        absent["inference"]
-            .as_object_mut()
-            .expect("the fit serializes its inference block")
-            .remove("edf_rank_bound")
-            .expect("the status was written");
-        let decoded: UnifiedFitResult =
-            serde_json::from_value(absent).expect("a fit without the status parses");
-        assert!(decoded.edf_rank_bound().is_empty(), "{:?}", decoded.edf_rank_bound());
     }
 
     /// #2954: a certificate saves its Newton polish and each railed coordinate's
-    /// face kind, and one saved before either existed parses back with no polish
-    /// and every face `Unrecorded`, never as a face kind it did not record.
+    /// face kind.
     #[test]
-    fn a_certificate_saved_before_the_polish_and_face_kinds_reads_them_as_unrecorded_2954() {
+    fn a_certificate_saves_its_polish_and_face_kinds_2954() {
         let certificate = OuterCriterionCertificate {
             stationarity: OuterStationarityCertificate::AnalyticGradient {
                 grad_norm: 2e-7,
@@ -4472,27 +4266,11 @@ mod assembly_inner_status_gate_tests {
         };
         let encoded = serde_json::to_value(&certificate).expect("serialize the certificate");
         let decoded: OuterCriterionCertificate =
-            serde_json::from_value(encoded.clone()).expect("the certificate parses back");
+            serde_json::from_value(encoded).expect("the certificate parses back");
         assert_eq!(decoded.railed_facts[0].face, RailFaceKind::LimitModel);
         let polish = decoded.newton_polish.expect("the polish round-trips");
         assert_eq!(polish.rails.len(), 1);
         assert_eq!(polish.rails[0].face, RailFaceKind::LimitModel);
-
-        let mut older = encoded;
-        older
-            .as_object_mut()
-            .expect("the certificate serializes as an object")
-            .remove("newton_polish")
-            .expect("the polish was written");
-        older["railed_facts"][0]
-            .as_object_mut()
-            .expect("a railed fact serializes as an object")
-            .remove("face")
-            .expect("the face kind was written");
-        let decoded: OuterCriterionCertificate =
-            serde_json::from_value(older).expect("an older certificate parses");
-        assert!(decoded.newton_polish.is_none());
-        assert_eq!(decoded.railed_facts[0].face, RailFaceKind::Unrecorded);
     }
 
     /// #2954: a coordinate the certificate's polish carried onto a face seeds
@@ -4676,64 +4454,6 @@ mod assembly_inner_status_gate_tests {
         assert!(message.contains("factorized smoothing correction shape mismatch"), "{message}");
     }
 
-    /// #2955: an inference block written before the one-store schema carries the
-    /// covariance copies. The reader drops them and the standard errors come from
-    /// the top-level store, and a fit that published only standard errors keeps
-    /// them as its factorized standard errors.
-    #[test]
-    fn a_covariance_copies_inference_block_reads_the_top_level_store_2955() {
-        let mut parts = parts_with_inner_status(PirlsStatus::Converged);
-        parts.covariance_conditional = Some(Array2::from_diag(&Array1::from_vec(vec![4.0, 9.0])));
-        let dense = UnifiedFitResult::try_from_parts(parts).expect("a dense fit mints");
-        let mut encoded = serde_json::to_value(&dense).expect("serialize the dense fit");
-        let inference = encoded["inference"]
-            .as_object_mut()
-            .expect("the fit serializes its inference block");
-        inference.insert(
-            "beta_covariance".to_string(),
-            serde_json::to_value(dense.beta_covariance()).expect("encode the copy"),
-        );
-        inference.insert(
-            "beta_standard_errors".to_string(),
-            serde_json::to_value(Array1::from_vec(vec![7.0, 7.0])).expect("encode a copy"),
-        );
-        let decoded: UnifiedFitResult =
-            serde_json::from_value(encoded).expect("the copies-schema fit parses");
-        decoded
-            .validate_numeric_finiteness()
-            .expect("the copies-schema fit mints");
-        assert_eq!(
-            decoded.beta_standard_errors(),
-            Some(Array1::from_vec(vec![2.0, 3.0])),
-            "the standard errors come from the top-level store, not the copy"
-        );
-
-        let only_standard_errors = UnifiedFitResult::try_from_parts(parts_with_inner_status(
-            PirlsStatus::Converged,
-        ))
-        .expect("a fit without a covariance mints");
-        let mut encoded =
-            serde_json::to_value(&only_standard_errors).expect("serialize the covariance-free fit");
-        let inference = encoded["inference"]
-            .as_object_mut()
-            .expect("the fit serializes its inference block");
-        inference.remove("factorized_standard_errors");
-        inference.insert(
-            "beta_standard_errors".to_string(),
-            serde_json::to_value(Array1::from_vec(vec![1.5, 2.5])).expect("encode the diagonal"),
-        );
-        let decoded: UnifiedFitResult =
-            serde_json::from_value(encoded).expect("the copies-schema fit parses");
-        decoded
-            .validate_numeric_finiteness()
-            .expect("the copies-schema fit mints");
-        assert_eq!(
-            decoded.beta_standard_errors(),
-            Some(Array1::from_vec(vec![1.5, 2.5])),
-            "a fit that published only standard errors keeps them"
-        );
-    }
-
     #[test]
     fn zero_dimensional_outer_artifacts_canonicalize_to_fixed_evidence() {
         let mut parts = parts_with_inner_status(PirlsStatus::Converged);
@@ -4845,8 +4565,7 @@ mod assembly_inner_status_gate_tests {
     /// #4556 P3. The identity has to survive the fit result's own wire, or a
     /// saved model is compared on nothing: `compare_models` reads it from the
     /// summary, the summary reads it from the fit result, and the payload
-    /// persists that fit result. A wire written before the field existed decodes
-    /// as no provenance rather than failing or acquiring one.
+    /// persists that fit result.
     #[test]
     fn the_training_response_fingerprint_survives_the_fit_results_wire_4556() {
         let identity = 0x0123_4567_89ab_cdef_u64;
@@ -4863,19 +4582,6 @@ mod assembly_inner_status_gate_tests {
             decoded.training_response_fingerprint(),
             Some(identity),
             "the identity of the training rows must survive save and load"
-        );
-
-        let mut older = serde_json::to_value(&fit).expect("serialize fit");
-        older
-            .as_object_mut()
-            .expect("fit serializes as an object")
-            .remove("training_response_fingerprint");
-        let older: UnifiedFitResult =
-            serde_json::from_value(older).expect("a model saved before the field still loads");
-        assert_eq!(
-            older.training_response_fingerprint(),
-            None,
-            "a wire that carries no identity establishes none"
         );
     }
 
@@ -5293,11 +4999,6 @@ pub struct UnifiedFitResult {
     /// Value identity of the training response and weights
     /// ([`fn@training_response_fingerprint`], #4556 P3), when the fit was built
     /// where those rows were in hand.
-    ///
-    /// `#[serde(default)]`, so a model saved before this field existed loads as
-    /// "no established provenance" rather than failing, which is exactly what
-    /// it is.
-    #[serde(default)]
     training_response_fingerprint: Option<u64>,
     /// Log-smoothing parameters (all blocks concatenated in block order).
     pub log_lambdas: Array1<f64>,
@@ -5329,10 +5030,7 @@ pub struct UnifiedFitResult {
     ///
     /// This mirrors the decline already carried one field up:
     /// `log_likelihood = 0.0` tagged [`LogLikelihoodNormalization::UserProvided`]
-    /// at the same boundary. Wire-compatible in both directions — a payload
-    /// written before this field became optional carries a bare number and
-    /// still deserializes as `Some`. The key itself stays mandatory: a payload
-    /// that omits it is malformed, not a fit whose criterion is absent.
+    /// at the same boundary.
     reml_score: Option<f64>,
     /// The quadratic penalty `βᵀSβ` of the published coefficients.
     pub stable_penalty_term: f64,
@@ -5341,7 +5039,6 @@ pub struct UnifiedFitResult {
     /// and it is absent on exactly the fits whose criterion is absent.
     penalized_objective: Option<f64>,
     /// Whether the converged fit used a GPU execution path for its final inner solve.
-    #[serde(default)]
     pub used_device: bool,
     /// Number of outer (smoothing parameter) iterations.
     pub outer_iterations: usize,
@@ -5376,28 +5073,22 @@ pub struct UnifiedFitResult {
     #[serde(skip)]
     pub block_states: Vec<gam_problem::ParameterBlockState>,
     /// Joint coefficient vector (first block for standard GAMs, concatenated for multi-block).
-    #[serde(default)]
     pub beta: Array1<f64>,
     /// Maximum absolute linear predictor value at convergence.
-    #[serde(default)]
     pub max_abs_eta: f64,
     /// Constraint KKT diagnostics (monotone-constrained fits).
-    #[serde(default)]
     pub constraint_kkt: Option<crate::pirls::ConstraintKktDiagnostics>,
     /// Solver artifacts (e.g. cached PIRLS result for ALO).
-    #[serde(default)]
     pub artifacts: FitArtifacts,
     /// Inner iterations of the final certified inner solve at the reported
     /// smoothing parameters: P-IRLS iterations on the standard path, blockwise
     /// cycles on the custom-family path.
-    #[serde(default)]
     pub inner_cycles: usize,
     /// Number of outer REML cost-only evaluations the fit executed (each
     /// trust-region / line-search probe drives one, paying an inner P-IRLS
     /// solve). Diagnostic only — guards regressions in outer work (#1575) and
     /// is not part of the statistical contract. Zero for paths that do not run
     /// the standard external REML optimizer.
-    #[serde(default)]
     pub outer_cost_evals: usize,
     /// Number of *actual* full-n inner P-IRLS solves the fit performed (the
     /// cache-missing solves across the seed-grid prepass, screening, multistart,
@@ -5406,7 +5097,6 @@ pub struct UnifiedFitResult {
     /// requests including single-slot cache hits. Diagnostic only; not part of
     /// the statistical contract. Zero for paths that do not run the standard
     /// external REML optimizer.
-    #[serde(default)]
     pub inner_pirls_solves: usize,
 }
 
@@ -5578,12 +5268,6 @@ impl FitInference {
         }
         if let Some(v) = self.smoothing_correction.as_ref() {
             validate_all_finite_estimation("fit_result.smoothing_correction", v.iter().copied())?;
-        }
-        if let Some(v) = self.smoothing_correction_first_order.as_ref() {
-            validate_all_finite_estimation(
-                "fit_result.smoothing_correction_first_order",
-                v.iter().copied(),
-            )?;
         }
         if let Some(v) = self.reparam_qs.as_ref() {
             validate_all_finite_estimation("fit_result.reparam_qs", v.iter().copied())?;
@@ -5827,10 +5511,7 @@ impl UnifiedFitResult {
     /// [`NO_CRITERION_AT_EXACT_FIT`] is the one explanation to refuse with.
     ///
     /// The answer is decided by [`Self::at_zero_dispersion_boundary`] and not
-    /// by the stored number alone. Payloads written before the criterion could
-    /// be absent carry `0.0` at that boundary — the placeholder, not a
-    /// criterion — so a legacy model loaded from disk gets the same honest
-    /// answer as a fresh fit, without a migration pass over saved artifacts.
+    /// by the stored number alone.
     pub fn reml_score(&self) -> Option<f64> {
         self.reml_score
             .filter(|_| !self.at_zero_dispersion_boundary())
@@ -7015,10 +6696,6 @@ impl UnifiedFitResult {
                     "frequentist covariance",
                 ),
                 (&mut inference.smoothing_correction, "smoothing correction"),
-                (
-                    &mut inference.smoothing_correction_first_order,
-                    "first-order smoothing correction",
-                ),
             ] {
                 if let Some(matrix) = slot.take() {
                     *slot = Some(push_forward(&matrix, label)?);
@@ -7137,25 +6814,6 @@ impl UnifiedFitResult {
         self.inference
             .as_ref()
             .and_then(|inference| inference.smoothing_correction_method)
-    }
-
-    /// The exact first-order IFT smoothing-parameter-uncertainty correction.
-    /// This is the accessor the #946 WPS corrected-EDF/AIC channel reads: it is
-    /// populated whenever the first-order geometry was computable, including on
-    /// models saved by earlier releases whose primary correction was a
-    /// sigma-point cubature.
-    pub fn smoothing_correction_first_order(&self) -> Option<&Array2<f64>> {
-        self.inference
-            .as_ref()
-            .and_then(|inf| inf.smoothing_correction_first_order.as_ref())
-    }
-
-    /// Provenance for [`Self::smoothing_correction_first_order`]. Always
-    /// either `None` or `Some(FirstOrderIdentifiedSubspace{..})`.
-    pub fn smoothing_correction_method_first_order(&self) -> Option<SmoothingCorrectionMethod> {
-        self.inference
-            .as_ref()
-            .and_then(|inference| inference.smoothing_correction_method_first_order)
     }
 
     /// The typed reason this fit retains no smoothing correction, minted at fit time (#2677).
@@ -7418,23 +7076,14 @@ mod curvature_evidence_serialized_contract_2561_tests {
     };
 
     /// `hessian_psd` is a PUBLISHED contract with an external consumer
-    /// (`gamfit/_summary.py`, domain `null | true | false`) and it is carried in
-    /// stored model bytes that have no version tag. #2561 replaced the raw
-    /// `Option<bool>` field with `CurvatureEvidence` and kept the wire form
-    /// via `#[serde(from = "Option<bool>", into = "Option<bool>")]`.
+    /// (`gamfit/_summary.py`, domain `null | true | false`). Deleting the serde
+    /// attributes of [`CurvatureEvidence`] would still compile, and would turn the
+    /// published JSON into Rust variant names (#2561).
     ///
-    /// Nothing gated that. The type is `Serialize + Deserialize` by derive, so
-    /// deleting the two serde attributes still compiles and still passes every
-    /// test that exercises the enum in memory — while silently changing the
-    /// published JSON from `null | true | false` to a Rust variant name and
-    /// making every previously-stored certificate unloadable.
-    ///
-    /// The round trip is deliberately LOSSY and the doc says so: every unmeasured
-    /// state reloads as `NotAvailable`. Asserting the loss rather than working
-    /// around it is the point — it records that those states are
-    /// acceptance-identical, which is the fact that makes the loss sound.
+    /// The round trip is deliberately LOSSY: every unmeasured state reloads as
+    /// `NotAvailable`, because those states are acceptance-identical.
     #[test]
-    fn curvature_evidence_serializes_as_the_legacy_optional_bool_2561() {
+    fn curvature_evidence_serializes_as_an_optional_bool_2561() {
         // A stationary certificate whose only free conjunct is the evidence
         // under test, so what it publishes is about that evidence alone.
         let certificate_with = |curvature: CurvatureEvidence| -> OuterCriterionCertificate {
@@ -7474,7 +7123,6 @@ mod curvature_evidence_serialized_contract_2561_tests {
                 "the published `hessian_psd` domain is `null | true | false`; \
                  {evidence:?} serialized as {wire}"
             );
-            // The certificate publishes it under the legacy key.
             let published = serde_json::to_value(certificate_with(evidence))
                 .expect("certificate serializes");
             assert_eq!(
@@ -7484,17 +7132,17 @@ mod curvature_evidence_serialized_contract_2561_tests {
             );
         }
 
-        // Legacy documents reload, and a `null` NEVER becomes a measurement.
+        // A `null` NEVER becomes a measurement.
         for (wire, expected) in [
             ("true", CurvatureEvidence::Measured { psd: true }),
             ("false", CurvatureEvidence::Measured { psd: false }),
             ("null", CurvatureEvidence::NotAvailable),
         ] {
             let parsed: CurvatureEvidence =
-                serde_json::from_str(wire).expect("legacy hessian_psd reloads");
+                serde_json::from_str(wire).expect("the evidence reloads");
             assert_eq!(
                 parsed, expected,
-                "legacy {wire} must reload as {expected:?}"
+                "{wire} must reload as {expected:?}"
             );
         }
 

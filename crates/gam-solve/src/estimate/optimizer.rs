@@ -422,19 +422,11 @@ pub(crate) fn optimize_external_design_with_specs(
                 * &(&accepted.solveworking_response - &accepted.final_eta);
             WorkingResidual::of(accepted.solveweights.view(), scores.view())
         };
-        // The primary correction is the first-order one, which the corrected EDF
-        // and AIC read under its own name (#946).
-        let smoothing_correction_method_first_order = covariance
-            .correction
-            .as_ref()
-            .and(covariance.correction_method.clone());
         inference = Some(FitInference {
             edf_by_block: factors.edf.edf_by_block,
             penalty_block_trace: factors.edf.penalty_block_trace,
             edf_rank_bound: factors.edf.rank_bound,
             edf_total: edf,
-            smoothing_correction_first_order: covariance.correction.clone(),
-            smoothing_correction_method_first_order,
             smoothing_correction: covariance.correction,
             smoothing_correction_method: covariance.correction_method,
             smoothing_correction_absence: covariance.correction_absence,

@@ -3597,18 +3597,10 @@ fn fit_bounded_term_collection_with_design(
                 penalty_block_trace,
                 edf_rank_bound: Vec::new(),
                 edf_total,
-                // This lane publishes only the first-order correction, so its
-                // retained first-order pair is its primary pair.
                 smoothing_correction: smoothing_corrected
                     .as_ref()
                     .map(|(correction, _)| correction.clone()),
                 smoothing_correction_method: smoothing_corrected
-                    .as_ref()
-                    .map(|(_, method)| *method),
-                smoothing_correction_first_order: smoothing_corrected
-                    .as_ref()
-                    .map(|(correction, _)| correction.clone()),
-                smoothing_correction_method_first_order: smoothing_corrected
                     .as_ref()
                     .map(|(_, method)| *method),
                 smoothing_correction_absence,

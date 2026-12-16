@@ -25,7 +25,7 @@
 //! `2·(edf + 1)` for scale-estimated families.
 
 use crate::estimate::{EstimationError, UnifiedFitResult};
-use crate::model_types::{SmoothingCorrectionMethod, reduced_covariance};
+use crate::model_types::reduced_covariance;
 use gam_problem::types::{
     GlmLikelihoodSpec, LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily,
 };
@@ -50,7 +50,6 @@ pub enum CorrectedEdfUnavailable {
     MissingWeightedGram,
     MissingSmoothingCorrection,
     MissingCovarianceScale,
-    MissingMethodProvenance,
 }
 
 impl CorrectedEdfUnavailable {
@@ -68,10 +67,6 @@ impl CorrectedEdfUnavailable {
             Self::MissingCovarianceScale => {
                 "the fit has no engine-level likelihood family, so the \
                  coefficient-covariance scale of the correction is undefined"
-            }
-            Self::MissingMethodProvenance => {
-                "the retained smoothing correction is not the first-order \
-                 identified-subspace correction the corrected AIC is defined from"
             }
         }
     }
@@ -115,7 +110,7 @@ pub struct InformationCriteria {
 /// reconstruction (where the stored `H` need not satisfy `H·F = X'WX`) that
 /// drove the corrected EDF below the conditional EDF.
 ///
-/// Missing artifacts or method provenance produce `corrected=None` with a
+/// Missing artifacts produce `corrected=None` with a
 /// typed reason; malformed present inputs are errors.
 pub fn corrected_edf(
     edf_conditional: f64,
@@ -123,7 +118,6 @@ pub fn corrected_edf(
     smoothing_correction: Option<ArrayView2<'_, f64>>,
     covariance_scale: Option<f64>,
     smoothing_dimension: usize,
-    method_certified_exact: bool,
 ) -> Result<CorrectedEdf, EstimationError> {
     if !edf_conditional.is_finite() || edf_conditional < 0.0 {
         return Err(EstimationError::InvalidInput(format!(
@@ -144,9 +138,6 @@ pub fn corrected_edf(
             unavailable_reason: Some(reason),
         })
     };
-    if !method_certified_exact {
-        return unavailable(CorrectedEdfUnavailable::MissingMethodProvenance);
-    }
     let Some(xwx) = weighted_gram else {
         return unavailable(CorrectedEdfUnavailable::MissingWeightedGram);
     };
@@ -312,14 +303,8 @@ pub fn information_criteria_from_parts(
 /// Conditional and WPS-corrected AIC of a converged fit at the supplied
 /// normalized log-likelihood.
 ///
-/// The correction is read from the RETAINED first-order pair
-/// ([`UnifiedFitResult::smoothing_correction_first_order`]), not the fit's
-/// primary `smoothing_correction()`: the optimizer's auto-selector escalates the
-/// primary pair to a cubature upgrade exactly when smoothing-parameter
-/// uncertainty is large enough to matter, and a cubature correction is a named
-/// approximation outside the exact channel. The first-order IFT correction on
-/// the identified outer-Hessian subspace is always computed before that decision
-/// and retained alongside any upgrade (#946).
+/// The correction is the first-order one on the identified subspace of the outer Hessian
+/// ([`UnifiedFitResult::smoothing_correction`]).
 pub fn information_criteria(
     fit: &UnifiedFitResult,
     log_likelihood: f64,
@@ -353,15 +338,11 @@ pub fn information_criteria(
             })
         })
         .transpose()?;
-    let method_certified_exact = matches!(
-        fit.smoothing_correction_method_first_order(),
-        Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. })
-    );
     // The Gram stays in the active coordinates of the fit's gauge. The correction is a
     // lift from them, so it has a form there even where the Gram has none in the saved
     // coefficients.
     let correction = fit
-        .smoothing_correction_first_order()
+        .smoothing_correction()
         .map(|correction| match fit.geometry.as_ref() {
             Some(geometry) => reduced_covariance(&geometry.coefficient_gauge, correction),
             None => Ok(correction.clone()),
@@ -376,7 +357,6 @@ pub fn information_criteria(
         correction.as_ref().map(|correction| correction.view()),
         covariance_scale,
         fit.log_lambdas.len(),
-        method_certified_exact,
     )?;
     let scale_dof = scale_parameter_count(spec, &fit.likelihood_scale);
     information_criteria_from_parts(log_likelihood, edf, scale_dof)
@@ -392,7 +372,7 @@ mod tests {
         // X'WX = I, s = 2 → correction is tr(corr)/s.
         let xwx = Array2::<f64>::eye(3);
         let corr = array![[2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 6.0]];
-        let edf = corrected_edf(3.0, Some(xwx.view()), Some(corr.view()), Some(2.0), 1, true)
+        let edf = corrected_edf(3.0, Some(xwx.view()), Some(corr.view()), Some(2.0), 1)
             .expect("corrected EDF");
         // tr(corr)/s = (2+4+6)/2 = 6, so corrected = 3 + 6 = 9, ρ-df = 6.
         assert_eq!(edf.corrected, Some(9.0));
@@ -402,7 +382,7 @@ mod tests {
 
     #[test]
     fn corrected_edf_reports_unavailable_without_inputs() {
-        let edf = corrected_edf(5.5, None, None, Some(1.0), 1, true).expect("availability result");
+        let edf = corrected_edf(5.5, None, None, Some(1.0), 1).expect("availability result");
         assert_eq!(edf.conditional, 5.5);
         assert_eq!(edf.corrected, None);
         assert_eq!(edf.rho_uncertainty_df(), None);

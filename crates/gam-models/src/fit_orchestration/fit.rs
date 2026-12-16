@@ -2958,18 +2958,10 @@ fn survival_unified_fit_result(
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
-        // This lane computes only the first-order correction, so its retained
-        // first-order pair is its primary pair, as on the custom-family lane.
         smoothing_correction: smoothing_corrected
             .as_ref()
             .map(|(correction, _)| correction.clone()),
         smoothing_correction_method: smoothing_corrected.as_ref().map(|(_, method)| *method),
-        smoothing_correction_first_order: smoothing_corrected
-            .as_ref()
-            .map(|(correction, _)| correction.clone()),
-        smoothing_correction_method_first_order: smoothing_corrected
-            .as_ref()
-            .map(|(_, method)| *method),
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         reparam_qs: None,

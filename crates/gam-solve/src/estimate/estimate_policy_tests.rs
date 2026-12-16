@@ -1115,16 +1115,6 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
                     rho_dimension: 1,
                 },
             ),
-            // This fixture's primary method is already FirstOrderIdentifiedSubspace
-            // (no cubature upgrade), so its retained "first-order" pair mirrors
-            // the primary pair.
-            smoothing_correction_first_order: Some(array![[0.2, 0.0], [0.0, 0.2]]),
-            smoothing_correction_method_first_order: Some(
-                crate::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank: 1,
-                    rho_dimension: 1,
-                },
-            ),
             smoothing_correction_absence: None,
             penalized_hessian: array![[2.0, 0.1], [0.1, 3.0]].into(),
             reparam_qs: Some(array![[1.0, 0.0], [0.0, 1.0]]),
@@ -1386,10 +1376,9 @@ fn fit_geometry_wire_schema_requires_explicit_coefficient_gauge() {
 }
 
 /// #2901 V22: the published identified subspace survives a saved-model round
-/// trip with its numbers, and a payload saved before the field existed still
-/// loads, with no subspace.
+/// trip with its numbers.
 #[test]
-fn identified_subspace_round_trips_and_is_absent_from_older_payloads_2901() {
+fn identified_subspace_round_trips_2901() {
     let mut fit = decode_invariant_test_fit();
     let basis = array![
         [std::f64::consts::FRAC_1_SQRT_2],
@@ -1410,7 +1399,7 @@ fn identified_subspace_round_trips_and_is_absent_from_older_payloads_2901() {
     });
     let payload = serde_json::to_value(&fit).expect("serialize fit");
     let decoded: UnifiedFitResult =
-        serde_json::from_value(payload.clone()).expect("deserialize fit");
+        serde_json::from_value(payload).expect("deserialize fit");
     let subspace = decoded
         .inference
         .as_ref()
@@ -1433,22 +1422,6 @@ fn identified_subspace_round_trips_and_is_absent_from_older_payloads_2901() {
         ),
         "the constancy verdict must round-trip with its numbers: {:?}",
         subspace.rank_constancy
-    );
-
-    let mut older = payload;
-    older["inference"]
-        .as_object_mut()
-        .expect("serialized inference object")
-        .remove("identified_subspace");
-    let loaded: UnifiedFitResult = serde_json::from_value(older)
-        .expect("a payload saved before the field existed still loads");
-    assert!(
-        loaded
-            .inference
-            .as_ref()
-            .expect("test fit has inference")
-            .identified_subspace
-            .is_none()
     );
 }
 

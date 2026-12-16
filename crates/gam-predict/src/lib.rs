@@ -3410,15 +3410,8 @@ mod tests {
             penalty_block_trace: vec![0.0],
             edf_rank_bound: Vec::new(),
             edf_total: 0.0,
-            smoothing_correction: Some(smoothing_correction.clone()),
+            smoothing_correction: Some(smoothing_correction),
             smoothing_correction_method: Some(
-                SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank: 1,
-                    rho_dimension: 1,
-                },
-            ),
-            smoothing_correction_first_order: Some(smoothing_correction),
-            smoothing_correction_method_first_order: Some(
                 SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                     active_rank: 1,
                     rho_dimension: 1,
@@ -3459,8 +3452,6 @@ mod tests {
         factorized.covariance_corrected = None;
         let inference = factorized.inference.as_mut().expect("fit inference");
         inference.smoothing_correction = None;
-        inference.smoothing_correction_first_order = None;
-        inference.smoothing_correction_method_first_order = None;
         inference.factorized_standard_errors = Some(conditional);
         inference.smoothing_correction_factorized =
             Some(gam_solve::model_types::FactorizedSmoothingCorrection {
@@ -4438,8 +4429,6 @@ mod tests {
             edf_total: p as f64,
             smoothing_correction: None,
             smoothing_correction_method: None,
-            smoothing_correction_first_order: None,
-            smoothing_correction_method_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: Array2::<f64>::eye(p).into(),
             reparam_qs: None,
