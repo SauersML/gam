@@ -154,19 +154,22 @@ limit:
 --calibration FILE) --level L` runs the same routes; exactly one of the two
 labeled tables is required.
 
-With `training_data` it is the full-conformal set of the fit that re-selects
-the smoothing strength by REML on the labeled rows plus the candidate test row,
-for a Gaussian-identity model fitted without prior weights, offsets, or a link
-wiggle. The test row is treated exactly like a training row, so the
-finite-sample coverage theorem holds. The saved model keeps only the `p x p`
-frozen penalty `S_lambda` and its smoothing-parameter count, never per-row
-training data, so the labeled rows (normally the training table, response
-column included) are passed again at predict time. The output adds
-`conformal_certificate`: `0` (exact_frozen, nothing to re-select) or `1`
-(honest_refit) where the guarantee holds, and a negative code for a typed
-refusal (`-1` several smoothing parameters, `-2` a model saved without the
-count, `-3` to `-6` a degenerate criterion or refit), where the row carries the
-frozen-smoothing set with no finite-sample guarantee.
+With `training_data` it is the full-conformal set: for every candidate response,
+the labeled rows plus the test row are refitted and the candidate is kept unless
+too many labeled rows conform better than it. It covers Gaussian-identity,
+Bernoulli-logit, Poisson-log, negative-binomial-log and Gamma-log models fitted
+without prior weights; offsets are honoured. The saved model keeps only the
+`p x p` penalty, never per-row training data, so the labeled rows (normally the
+training table, response column included) are passed again at predict time.
+
+Gaussian, Bernoulli and Poisson fits re-select the smoothing strengths with the
+test row included, so it is treated exactly like a training row and the
+finite-sample coverage theorem holds. The output column `conformal_certificate`
+says so per row: `0` (exact_frozen, nothing to re-select), `1` (honest_refit) or
+`2` (conservative_frozen). A negative code is a typed refusal, where the row
+carries the frozen-penalty set with no finite-sample guarantee: `-7` for the
+negative-binomial theta and the Gamma dispersion, which are fitted on the labeled
+rows alone, and the other codes for a model or criterion that cannot re-select.
 
 ```python
 import numpy as np

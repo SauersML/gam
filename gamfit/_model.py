@@ -194,20 +194,16 @@ class Model:
             --conformal``. Exactly one of ``training_data`` or ``calibration``
             is required. With ``training_data`` it is the full-conformal set
             built on the labeled rows plus the candidate test row: every
-            labeled row is used for both fitting and calibration. A
-            Gaussian-identity model gets the set of the fit that re-selects the
-            smoothing strength by REML on the augmented rows (#942 Layer 3), so
-            the finite-sample ``conformal_level`` coverage theorem holds; it
-            costs one Cholesky per test point plus a cold REML refit at each
-            finite endpoint. A Bernoulli-logit model with one selected strength
-            re-selects it by augmented LAML once per label, using a canonical
-            start and the augmented design's resolvability domain. A failed
-            selection raises an error. Other Bernoulli-logit models (a subset of
-            ``{0, 1}``), Poisson-log and negative-binomial-log (candidates
-            enumerated up to a data-derived tail beyond which none can conform;
-            NB theta frozen at its fitted value) and Gamma-log (Pearson score,
-            so the set is a band in ``y / mu``) refit the augmented penalized
-            likelihood per candidate at the frozen penalty. Discrete ties are
+            labeled row is used for both fitting and calibration.
+            Gaussian-identity, Bernoulli-logit and Poisson-log models re-select
+            their smoothing strengths on the augmented rows, so the
+            finite-sample ``conformal_level`` coverage theorem holds; a failed
+            selection raises an error. Counts are decided one by one up to the
+            largest labeled count, past which every candidate shares one
+            penalty and a data-derived tail ends the set.
+            Negative-binomial-log (theta frozen at its fitted value) and
+            Gamma-log (Pearson score, so the set is a band in ``y / mu``) refit
+            per candidate at the frozen penalty. Discrete ties are
             broken by one independent uniform per prediction row. Numerical
             uncertainty is enclosed conservatively. Offsets are honoured. A model
             fitted with prior
@@ -221,9 +217,8 @@ class Model:
             numerical enclosure) where the guarantee holds; a
             negative code is a typed refusal where the row carries the
             frozen-penalty set with no finite-sample guarantee for the
-            selection step (several smoothing parameters, a payload without the
-            count, a degenerate criterion, or ``-7`` glm_frozen_penalty for a
-            count/Gamma fit that selected a smoothing parameter or NB theta).
+            selection step (``-7`` glm_frozen_penalty for a negative-binomial
+            or Gamma fit, or a payload or criterion that cannot re-select).
             Coverage is marginal under exchangeability of the supplied rows
             and a fixed symmetric design/penalty construction, not conditional
             on features. A training-only learned basis need not satisfy this.

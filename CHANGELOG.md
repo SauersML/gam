@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Full-conformal sets of Poisson fits end, and binomial fits with several strengths certify.** A
+  Poisson set was always `[0, inf)`: each candidate count re-selects the smoothing strengths, and
+  nothing ordered the scores of counts fitted at different strengths. The strengths are now selected
+  on the augmented counts capped at their second largest. That is symmetric in the rows, so coverage
+  is untouched, and it stops moving once the candidate passes the largest labeled count, so the
+  existing score tail ends the set. The criterion for several strengths carries its exact Hessian;
+  without it the search could stop just short of its certificate and refuse the row. One strength is
+  that criterion at `K = 1` and no longer has code of its own.
+
 - **`select_topology` no longer smooths over the weight or offset column.** The formula it builds
   took every column except the response as a predictor, so `weights="w"` raced surfaces in
   `(x, w)`. The predictors are now the columns the fit does not otherwise read, the rule the
