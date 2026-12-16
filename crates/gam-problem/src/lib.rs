@@ -90,7 +90,6 @@ pub use block_spec::{
     ParameterBlockState,
 };
 pub use constraint_set::{
-    ConstraintRowId,
     ConstraintSet,
     ContractFeasibleStep,
     ContractFeasibleStepError,
