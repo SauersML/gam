@@ -36,7 +36,8 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use ndarray::{Array2, s};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use gam::test_support::capture_logs;
+use log::LevelFilter;
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
@@ -49,61 +50,6 @@ const N: usize = 5_000;
 /// at centers=10 each block contributes 10 kernel columns + 4 parametric
 /// columns = 14 raw columns — identical to production.
 const CENTERS: usize = 10;
-
-// ── log capture ───────────────────────────────────────────────────────────────
-
-#[derive(Default)]
-struct CapturedLogs {
-    lines: Mutex<Vec<String>>,
-}
-
-impl CapturedLogs {
-    fn push(&self, line: String) {
-        if let Ok(mut g) = self.lines.lock() {
-            g.push(line);
-        }
-    }
-    fn snapshot(&self) -> Vec<String> {
-        self.lines.lock().map(|g| g.clone()).unwrap_or_default()
-    }
-}
-
-struct CapturingLogger {
-    sink: Arc<CapturedLogs>,
-}
-
-impl log::Log for CapturingLogger {
-    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
-        meta.level() <= log::Level::Debug
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let line = format!("{}", record.args());
-        eprintln!("{line}");
-        self.sink.push(line);
-    }
-    fn flush(&self) {}
-}
-
-static INIT_LOGGER: Once = Once::new();
-static LOG_SINK: OnceLock<Arc<CapturedLogs>> = OnceLock::new();
-
-fn log_sink() -> &'static Arc<CapturedLogs> {
-    LOG_SINK.get_or_init(|| Arc::new(CapturedLogs::default()))
-}
-
-fn install_logger() {
-    INIT_LOGGER.call_once(|| {
-        let logger = Box::leak(Box::new(CapturingLogger {
-            sink: log_sink().clone(),
-        }));
-        if log::set_logger(logger).is_ok() {
-            log::set_max_level(log::LevelFilter::Debug);
-        }
-    });
-}
 
 // ── PRNG ──────────────────────────────────────────────────────────────────────
 
@@ -211,7 +157,11 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
 
 #[test]
 fn large_scale_survival_marginal_slope_canonical_gauge_fix() {
-    install_logger();
+    let capture = capture_logs(LevelFilter::Debug, |line| {
+        line.contains("applying CompiledMap T:")
+            || line.contains("canonical-gauge pipeline will attribute")
+            || line.contains("block 2 fully aliased")
+    });
     init_parallelism();
 
     // Disable GPU on macOS: no CUDA driver present in CI.
@@ -265,7 +215,7 @@ fn large_scale_survival_marginal_slope_canonical_gauge_fix() {
     //
     // T must be 0 and M must be 0. G >= 0 is allowed (may be 0 if the V+M
     // path detected no aliasing via the W-metric path at this n).
-    let logs = log_sink().snapshot();
+    let logs = capture.lines();
     let active_marker = "[smgs phase-4b compiled-map] applying CompiledMap T:";
     let active_lines: Vec<&String> = logs
         .iter()

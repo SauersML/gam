@@ -59,7 +59,7 @@ use ndarray::{Array1, Array2, Array3};
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::fixtures::Splitmix64;
+use crate::survival::fixtures::Splitmix64;
 
 /// Numerically differentiate `eta_fn: R^p → R^m` at `beta` using central
 /// differences with step size `eps`. Returns the `(m, p)` Jacobian matrix

@@ -1,6 +1,6 @@
 //! End-to-end determinism contract for the public Rust fitting API.
 //!
-//! Rayon owns one process-global pool, so the parent test launches this test
+//! Rayon owns one process-global pool, so the parent test launches the suite
 //! binary afresh for every thread count.  The child prints the exact IEEE-754
 //! words of the user-visible fitted coefficients, smoothing parameters, and
 //! log-likelihood; comparing text therefore compares bits, not a tolerance.
@@ -160,6 +160,9 @@ fn thread_count_fit_child_survival() {
 #[test]
 fn fits_are_bit_identical_across_rayon_thread_counts_and_runs() {
     let exe = std::env::current_exe().expect("current test binary");
+    let (_, module) = module_path!()
+        .split_once("::")
+        .expect("this test is a module of the suite binary");
     for kind in ["gaussian", "gaussian_wide", "binomial", "survival"] {
         let mut baseline = None;
         for threads in [1, 2, 8] {
@@ -167,7 +170,7 @@ fn fits_are_bit_identical_across_rayon_thread_counts_and_runs() {
                 let output = Command::new(&exe)
                     .args([
                         "--exact",
-                        &format!("thread_count_fit_child_{kind}"),
+                        &format!("{module}::thread_count_fit_child_{kind}"),
                         "--nocapture",
                     ])
                     .env("RAYON_NUM_THREADS", threads.to_string())

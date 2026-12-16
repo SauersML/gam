@@ -23,6 +23,7 @@ mod issue_1477_tweedie_ps_basis_biased_mean;
 mod issue_2026_tweedie_estimated_power;
 mod location_scale_failure_category_2937;
 mod owed_1426;
+mod owed_1426_determinant_pair_sign;
 mod owed_1448;
 mod owed_1463;
 mod owed_1477;

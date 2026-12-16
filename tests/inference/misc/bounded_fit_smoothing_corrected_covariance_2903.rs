@@ -26,30 +26,8 @@
 use csv::StringRecord;
 use gam::model_types::SmoothingCorrectionMethod;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
-use std::sync::Once;
 
 const N: usize = 400;
-
-/// Routes the fit's Info lines (the certificate and the `[smoothing-correction]`
-/// outcome) to stderr, so a red run says why the corrected covariance is absent.
-struct StderrInfoLogger;
-
-impl log::Log for StderrInfoLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Debug
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            eprintln!("{}", record.args());
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-static LOGGER: StderrInfoLogger = StderrInfoLogger;
-static INIT_LOGGER: Once = Once::new();
 
 /// Deterministic LCG uniform stream (no RNG crate dependency).
 struct Lcg {
@@ -107,11 +85,6 @@ fn build_poisson_frame() -> gam::data::EncodedDataset {
 
 #[test]
 fn bounded_fit_publishes_smoothing_corrected_covariance_2903() {
-    INIT_LOGGER.call_once(|| {
-        if log::set_logger(&LOGGER).is_ok() {
-            log::set_max_level(log::LevelFilter::Debug);
-        }
-    });
     let data = build_poisson_frame();
     let cfg = FitConfig {
         family: Some("poisson".to_string()),

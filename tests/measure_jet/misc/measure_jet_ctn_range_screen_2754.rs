@@ -26,45 +26,13 @@
 //! The screen runs before the design is built and logs what it resolved, so
 //! the resolver's reaching is asserted on that record, independently of the
 //! fit.
-//!
-//! ## Why this is its own test binary
-//!
-//! It installs a process-global `log` sink and raises the max level to `Info`.
-//! That is process state, and `log::debug!` evaluates its format arguments
-//! eagerly, so a logger installed by one test silently taxes every other test in
-//! the same process — `measure_jet`'s target carries a wall-clock speed gate.
 
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use gam::utils::splitmix64;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// Counts the resolver's own record. The screen emits exactly one `info` line
-/// per entry point it runs at, naming the count of terms it moved.
-static SCREENED_RECORDS: AtomicUsize = AtomicUsize::new(0);
-
-struct ScreenSink;
-
-impl log::Log for ScreenSink {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Debug
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        let line = format!("{}", record.args());
-        if line.contains("[#2750] screened the representer range")
-            && line.contains("transformation-normal")
-        {
-            println!("[2754-ctn]   {line}");
-            SCREENED_RECORDS.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-static SCREEN_SINK: ScreenSink = ScreenSink;
+use gam::test_support::capture_logs;
+use log::LevelFilter;
 
 const N: usize = 600;
 
@@ -109,9 +77,11 @@ fn dataset() -> gam::data::EncodedDataset {
 #[test]
 fn transformation_normal_entry_reaches_the_measure_jet_range_screen_2754() {
     init_parallelism();
-    if log::set_logger(&SCREEN_SINK).is_ok() {
-        log::set_max_level(log::LevelFilter::Debug);
-    }
+    // The screen emits exactly one record per entry point it runs at.
+    let screen = capture_logs(LevelFilter::Debug, |line| {
+        line.contains("[#2750] screened the representer range")
+            && line.contains("transformation-normal")
+    });
     let ds = dataset();
     let config = FitConfig {
         family: Some("transformation-normal".to_string()),
@@ -123,7 +93,7 @@ fn transformation_normal_entry_reaches_the_measure_jet_range_screen_2754() {
         &ds,
         &config,
     );
-    let screened = SCREENED_RECORDS.load(Ordering::Relaxed);
+    let screened = screen.lines().len();
     match fit {
         Ok(FitResult::TransformationNormal(_)) => {}
         Ok(_) => panic!(

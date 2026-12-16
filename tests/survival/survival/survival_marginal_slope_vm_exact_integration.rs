@@ -26,71 +26,12 @@ use gam::matrix::LinearOperator;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use gam::test_support::capture_logs;
+use log::LevelFilter;
 
-use crate::fixtures::Splitmix64;
+use crate::survival::fixtures::Splitmix64;
 
 const N: usize = 300;
-
-#[derive(Default)]
-struct CapturedLogs {
-    lines: Mutex<Vec<String>>,
-}
-
-impl CapturedLogs {
-    fn push(&self, line: String) {
-        if let Ok(mut guard) = self.lines.lock() {
-            guard.push(line);
-        }
-    }
-
-    fn snapshot(&self) -> Vec<String> {
-        // A poisoned lock still holds every line captured before the panic, and
-        // those lines are the whole point of the snapshot — recover them rather
-        // than reporting an empty log.
-        self.lines
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
-    }
-}
-
-struct CapturingLogger {
-    sink: Arc<CapturedLogs>,
-}
-
-impl log::Log for CapturingLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Debug
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let line = format!("{}", record.args());
-        eprintln!("{line}");
-        self.sink.push(line);
-    }
-    fn flush(&self) {}
-}
-
-static INIT_LOGGER: Once = Once::new();
-static LOG_SINK: OnceLock<Arc<CapturedLogs>> = OnceLock::new();
-
-fn log_sink() -> &'static Arc<CapturedLogs> {
-    LOG_SINK.get_or_init(|| Arc::new(CapturedLogs::default()))
-}
-
-fn install_logger() {
-    INIT_LOGGER.call_once(|| {
-        let logger = Box::leak(Box::new(CapturingLogger {
-            sink: log_sink().clone(),
-        }));
-        if log::set_logger(logger).is_ok() {
-            log::set_max_level(log::LevelFilter::Debug);
-        }
-    });
-}
 
 fn build_dataset() -> gam::inference::data::EncodedDataset {
     let headers = vec![
@@ -134,7 +75,9 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
 
 #[test]
 fn survival_marginal_slope_v_plus_m_exact_engages_and_lifts_beta_to_raw_width() {
-    install_logger();
+    let capture = capture_logs(LevelFilter::Debug, |line| {
+        line.contains("applying CompiledMap T:")
+    });
     init_parallelism();
     #[cfg(target_os = "macos")]
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
@@ -175,7 +118,7 @@ fn survival_marginal_slope_v_plus_m_exact_engages_and_lifts_beta_to_raw_width() 
 
     // Fit existence is the sealed convergence proof (SPEC 20).
 
-    let logs = log_sink().snapshot();
+    let logs = capture.lines();
     // After T13's channel-aware Gram migration the closed-form
     // `compile_from_raw_grams` path handles the shared-constant alias.
     // The compiled-map log line proves the closed-form cutover engaged.
@@ -184,9 +127,8 @@ fn survival_marginal_slope_v_plus_m_exact_engages_and_lifts_beta_to_raw_width() 
     assert!(
         compiled_map_seen,
         "expected log line containing {:?}; this proves the closed-form \
-         compiled-map cutover engaged. Captured {} log lines.",
+         compiled-map cutover engaged.",
         compiled_map_marker,
-        logs.len(),
     );
 
     // After the lift, β block widths must match the RAW design widths

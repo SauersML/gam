@@ -1,11 +1,5 @@
-// `fixtures` and `gpu_gate` are NOT declared as submodules here. Each
-// integration test that needs one of them includes the source directly via
-// a `#[path]` attribute so per-binary `dead_code` lints only fire when a
-// test actually drags in unused helpers, instead of every test that touches
-// the `common` module (this file exists primarily to host the
-// `assert_manual_ad_band!` macro below).
-
-#[macro_export]
+/// Checks a hand-derived value against several autodiff references: it must be
+/// as close to the nearest one as the references are to each other.
 macro_rules! assert_manual_ad_band {
     ($case:expr, $x:expr, $quantity:expr, $manual:expr, $( $name:expr => $value:expr ),+ $(,)?) => {{
         let case: &str = $case;
@@ -39,3 +33,9 @@ macro_rules! assert_manual_ad_band {
         }
     }};
 }
+
+mod families;
+mod misc;
+mod optimization;
+mod smooths;
+mod survival;

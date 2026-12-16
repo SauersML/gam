@@ -233,8 +233,8 @@ codegen-units = 1
 [profile.dev.package.gam]
 opt-level = 2
 
-# Test profile — strip full DWARF and only keep line tables. With ~300
-# integration test targets under `tests/`, the default `debug = true` profile
+# Test profile — strip full DWARF and only keep line tables. With many
+# integration tests, the default `debug = true` profile
 # emits ~150–500 MB of DWARF per linked test binary; on a vanilla ubuntu-latest
 # runner the link stage exhausts the ~30 GB the workflow frees after wiping
 # preinstalled toolchains, surfacing as `linking with cc failed: exit status:
@@ -330,6 +330,9 @@ codegen-units = 16
 # and diagnostic output. The test library already uses opt-level 2 above.
 [profile.test.package.gam]
 opt-level = 2
+# The integration suite is one large crate, so its code generation has to run in
+# parallel. The tests' own code is not where a fit spends its time.
+codegen-units = 16
 
 # Dev/`maturin develop` profile — same rationale as [profile.test]. Cargo's
 # default dev profile emits full DWARF (`debug = 2`), which is what lets

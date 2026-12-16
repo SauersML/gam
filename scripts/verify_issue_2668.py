@@ -17,7 +17,7 @@ import tomllib
 # Each row names the test binary it lives in. #2899 (5f1c8e4d80) moved rows 5 and 18
 # out of the root regressions binary into gam-predict's lib tests with their names kept.
 HARNESSES = {
-    "regressions": (["test", "-p", "gam", "--test", "regressions", "--no-run"], "regressions"),
+    "suite": (["test", "-p", "gam", "--test", "suite", "--no-run"], "suite"),
     "gam-predict-lib": (["test", "-p", "gam-predict", "--lib", "--no-run"], "gam_predict"),
 }
 
@@ -124,8 +124,8 @@ def main():
     # Rows that drive the CLI spawn `target/<profile>/gam` beside the test binary
     # (`gam_test_support::cli_harness::resolve_gam_binary`), so that path must be the
     # binary just built, or the receipt does not name the code those rows ran.
-    if binaries["regressions"].parent.parent / "gam" != cli:
-        parser.error(f"{cli} is not the gam the regressions binary spawns")
+    if binaries["suite"].parent.parent / "gam" != cli:
+        parser.error(f"{cli} is not the gam the suite binary spawns")
 
     names = {}
     for harness, binary in binaries.items():

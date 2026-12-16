@@ -32,7 +32,7 @@ use gam::families::bms::{
 use gam::families::survival::marginal_slope::{RigidVectorValueWorkspace, survival_marginal_slope_vector_neglog};
 use ndarray::{Array1, Array2};
 
-use crate::fixtures::Splitmix64;
+use crate::survival::fixtures::Splitmix64;
 
 /// Draw two independent standard normals. Each call to `Splitmix64::next_gauss`
 /// performs one Box-Muller step and discards the second sample; the pair form

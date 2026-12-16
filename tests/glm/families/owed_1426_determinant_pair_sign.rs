@@ -26,36 +26,14 @@
 //!
 //! If this gate is RED, the determinant pair is still inverted — which (given
 //! the rank-guarded H-side fix in `intrinsic_hessian_pseudo_logdet_parts`)
-//! localizes the remaining defect to the PENALTY pseudo-logdet side. The
-//! capturing-logger pattern mirrors `tests/quality/diag_1271_logdet_probe.rs`
-//! (no env access).
+//! localizes the remaining defect to the PENALTY pseudo-logdet side.
 
 use csv::StringRecord;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use std::sync::Mutex;
-
-static DIAG_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-struct CaptureLogger;
-
-impl log::Log for CaptureLogger {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Debug
-    }
-    fn log(&self, record: &log::Record) {
-        let msg = format!("{}", record.args());
-        if msg.contains("#1271-diag") {
-            if let Ok(mut g) = DIAG_LINES.lock() {
-                g.push(msg);
-            }
-        }
-    }
-    fn flush(&self) {}
-}
-
-static LOGGER: CaptureLogger = CaptureLogger;
+use gam::test_support::capture_logs;
+use log::LevelFilter;
 
 /// Deterministic LCG (the `tests/issue_1426_gammalog_recovery.rs` `LCG_SEED = 7`
 /// generator): Gamma(shape=2, scale) = −scale·(ln u1 + ln u2), μ(x)=exp(0.6 sin
@@ -113,15 +91,7 @@ fn parse_lambda_max(line: &str) -> Option<f64> {
 #[test]
 fn gammalog_determinant_pair_has_correct_occam_sign() {
     init_parallelism();
-    // Install the capturing logger so the `[#1271-diag]` Info trace lands in
-    // `DIAG_LINES`. Ignore Err: a global logger may already be installed by
-    // another test sharing this binary.
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Debug);
-    }
-    if let Ok(mut g) = DIAG_LINES.lock() {
-        g.clear();
-    }
+    let trace = capture_logs(LevelFilter::Debug, |line| line.contains("#1271-diag"));
 
     let data = build_data(7, 1500);
     let cfg = FitConfig {
@@ -137,16 +107,14 @@ fn gammalog_determinant_pair_has_correct_occam_sign() {
 
     // Collect (lambda_max, logS, half_diff) from every captured evaluation.
     let mut points: Vec<(f64, f64, f64)> = Vec::new();
-    if let Ok(g) = DIAG_LINES.lock() {
-        for line in g.iter() {
-            if let (Some(lam), Some(log_s), Some(half_diff)) = (
-                parse_lambda_max(line),
-                parse_scalar(line, "logS"),
-                parse_scalar(line, "half_diff"),
-            ) {
-                if lam.is_finite() && lam > 0.0 && log_s.is_finite() && half_diff.is_finite() {
-                    points.push((lam, log_s, half_diff));
-                }
+    for line in &trace.lines() {
+        if let (Some(lam), Some(log_s), Some(half_diff)) = (
+            parse_lambda_max(line),
+            parse_scalar(line, "logS"),
+            parse_scalar(line, "half_diff"),
+        ) {
+            if lam.is_finite() && lam > 0.0 && log_s.is_finite() && half_diff.is_finite() {
+                points.push((lam, log_s, half_diff));
             }
         }
     }
@@ -154,8 +122,8 @@ fn gammalog_determinant_pair_has_correct_occam_sign() {
     assert!(
         points.len() >= 2,
         "captured only {} usable [#1271-diag] evaluation lines for the gamma/log fit; need >= 2 \
-         distinct λ points to test the determinant-pair sign (logger may not be installed, or the \
-         REML path changed its trace format)",
+         distinct λ points to test the determinant-pair sign (did the REML path change its trace \
+         format?)",
         points.len()
     );
 

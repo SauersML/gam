@@ -16,7 +16,7 @@
 //! safe, and asserts:
 //!   * the fit converges (a minted fit is the sealed convergence proof, SPEC 20),
 //!   * the V+M log line `[smgs phase-4b compiled-map] applying CompiledMap T: ...`
-//!     fires with at least one drop reported (closed-form channel-aware path),
+//!     fires, and every column it drops comes from the slope block,
 //!   * fitted β block widths still match RAW design widths (T-lift ran),
 //!   * every β coefficient is finite,
 //!   * predictions on training rows are finite.
@@ -27,9 +27,12 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 
-use crate::fixtures::Splitmix64;
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use crate::survival::fixtures::Splitmix64;
+use gam::test_support::capture_logs;
+use log::LevelFilter;
 use std::time::Instant;
+
+const COMPILED_MAP: &str = "[smgs phase-4b compiled-map] applying CompiledMap T:";
 
 const N: usize = 400;
 // Duchon order=1 in 3D has a 4-dimensional polynomial null space
@@ -38,62 +41,6 @@ const N: usize = 400;
 // of the parametric nullspace. Picking 6 keeps p_total small for a
 // fast test while still letting V+M residualization see a real drop.
 const CENTERS: usize = 6;
-
-#[derive(Default)]
-struct CapturedLogs {
-    lines: Mutex<Vec<String>>,
-}
-
-impl CapturedLogs {
-    fn push(&self, line: String) {
-        if let Ok(mut guard) = self.lines.lock() {
-            guard.push(line);
-        }
-    }
-    fn snapshot(&self) -> Vec<String> {
-        self.lines
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
-    }
-}
-
-struct CapturingLogger {
-    sink: Arc<CapturedLogs>,
-}
-
-impl log::Log for CapturingLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Debug
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let line = format!("{}", record.args());
-        eprintln!("{line}");
-        self.sink.push(line);
-    }
-    fn flush(&self) {}
-}
-
-static INIT_LOGGER: Once = Once::new();
-static LOG_SINK: OnceLock<Arc<CapturedLogs>> = OnceLock::new();
-
-fn log_sink() -> &'static Arc<CapturedLogs> {
-    LOG_SINK.get_or_init(|| Arc::new(CapturedLogs::default()))
-}
-
-fn install_logger() {
-    INIT_LOGGER.call_once(|| {
-        let logger = Box::leak(Box::new(CapturingLogger {
-            sink: log_sink().clone(),
-        }));
-        if log::set_logger(logger).is_ok() {
-            log::set_max_level(log::LevelFilter::Debug);
-        }
-    });
-}
 
 fn build_dataset() -> gam::inference::data::EncodedDataset {
     let headers = vec![
@@ -140,7 +87,11 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
 
 #[test]
 fn survival_marginal_slope_large_scale_repro_vm_exact_engages_and_converges() {
-    install_logger();
+    let capture = capture_logs(LevelFilter::Debug, |line| {
+        line.contains(COMPILED_MAP)
+            || line.contains("canonical-gauge pipeline will attribute")
+            || line.contains("block 2 fully aliased")
+    });
     init_parallelism();
     #[cfg(target_os = "macos")]
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
@@ -225,40 +176,33 @@ fn survival_marginal_slope_large_scale_repro_vm_exact_engages_and_converges() {
         result.fit.inner_cycles,
     );
 
-    let logs = log_sink().snapshot();
-    // After T13's channel-aware Gram migration, the closed-form path
-    // handles the shared-column alias. Assert the compiled-map log fires.
-    let compiled_map_marker = "[smgs phase-4b compiled-map] applying CompiledMap T:";
-    let compiled_map_lines: Vec<&String> = logs
-        .iter()
-        .filter(|line| line.contains(compiled_map_marker))
-        .collect();
+    // The shared duchon aliases the marginal and slope blocks. The closed-form
+    // compiled map must resolve it, and it must take the columns from the slope
+    // block: gauge priority is time (200) > marginal (150) > slope (120).
+    let (compiled_map_lines, unresolved): (Vec<String>, Vec<String>) = capture
+        .lines()
+        .into_iter()
+        .partition(|line| line.contains(COMPILED_MAP));
     assert!(
         !compiled_map_lines.is_empty(),
-        "expected log line containing {:?}; this proves the closed-form compiled-map \
-         cutover engaged on the large-scale formula. Captured {} log lines.",
-        compiled_map_marker,
-        logs.len(),
+        "the closed-form compiled map did not run on the duplicated-duchon shape"
     );
-
-    // The compiled-map log reports per-channel drops; at least one block
-    // must report a non-zero drop on this duplicated-duchon shape.
-    let saw_drop = compiled_map_lines.iter().any(|line| {
-        // Log format: "drops time=N, marginal=M, slope=P"
-        if let Some(idx) = line.find("drops ") {
-            let tail = &line[idx..];
-            tail.chars().any(|c| matches!(c, '1'..='9'))
-        } else {
-            false
-        }
-    });
+    for line in &compiled_map_lines {
+        assert_eq!(dropped(line, "time"), Some(0), "time lost columns: {line}");
+        assert_eq!(
+            dropped(line, "marginal"),
+            Some(0),
+            "marginal lost columns: {line}"
+        );
+    }
     assert!(
-        saw_drop,
-        "no compiled-map log line reported a non-zero drop on the duplicated-duchon \
-         large-scale repro; captured {} compiled-map lines, e.g. {:?}",
-        compiled_map_lines.len(),
-        compiled_map_lines.first()
+        compiled_map_lines
+            .iter()
+            .any(|line| dropped(line, "slope").is_some_and(|count| count > 0)),
+        "no compiled map dropped a slope column: {compiled_map_lines:?}"
     );
+    // Both messages say that the alias reached the later diagnostics unresolved.
+    assert!(unresolved.is_empty(), "{unresolved:?}");
 
     // After lift, β block widths must match RAW design widths.
     let raw_marginal_width = result.marginal_design.design.ncols();
@@ -301,4 +245,20 @@ fn survival_marginal_slope_large_scale_repro_vm_exact_engages_and_converges() {
     for (i, &v) in pred_marginal.iter().enumerate() {
         assert!(v.is_finite(), "marginal η[{i}] non-finite: {v}");
     }
+}
+
+/// The count of `field` in a log line's `(drops time=T, marginal=M, slope=G)`
+/// clause, or `None` when the line has no such clause.
+fn dropped(line: &str, field: &str) -> Option<usize> {
+    // Only search inside the drops parenthesis to avoid false matches on the
+    // "time X→Y" section of the same line.
+    let drops_start = line.find("(drops ")?;
+    let drops_section = &line[drops_start..];
+    let needle = format!("{field}=");
+    let after_eq = drops_section.find(needle.as_str())? + needle.len();
+    let rest = &drops_section[after_eq..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse::<usize>().ok()
 }

@@ -1284,7 +1284,7 @@ jobs:
           tool: nextest
 
       - name: Run Rust↔Python FFI parity test (needs installed gamfit wheel)
-        # This `pyffi` integration test shells out to `python3 -c "import
+        # This integration test shells out to `python3 -c "import
         # gamfit"` and compares Rust-engine vs Python-binding fit output. It
         # requires the maturin-built `gamfit._rust` extension installed above,
         # so it is excluded from the Rust-only shards and run here (#1251).
@@ -1300,7 +1300,7 @@ jobs:
           mkdir -p python-logs
           status=0
           cargo nextest run --all-features \
-            --test pyffi \
+            --test suite \
             -E 'test(python_rust_ffi_parity_gaussian)' \
             2>&1 | tee python-logs/parity.log || status="${PIPESTATUS[0]}"
           exit "$status"

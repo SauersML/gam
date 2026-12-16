@@ -38,38 +38,15 @@
 
 use csv::StringRecord;
 use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
-use std::sync::Once;
 use std::time::Instant;
 
 const N: usize = 195_780;
 const N_PCS: usize = 3;
 
-struct StderrInfoLogger;
-
-impl log::Log for StderrInfoLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Debug
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            eprintln!("{}", record.args());
-        }
-    }
-    fn flush(&self) {}
-}
-
-static LOGGER: StderrInfoLogger = StderrInfoLogger;
-static INIT_LOGGER: Once = Once::new();
-
 fn init() {
     #[cfg(target_os = "macos")]
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
     init_parallelism();
-    INIT_LOGGER.call_once(|| {
-        if log::set_logger(&LOGGER).is_ok() {
-            log::set_max_level(log::LevelFilter::Debug);
-        }
-    });
 }
 
 // ── Inline RNG (splitmix64 + Box-Muller, no external state) ───────────────
