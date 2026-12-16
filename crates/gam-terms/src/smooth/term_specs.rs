@@ -1626,7 +1626,7 @@ impl TermCollectionSpec {
     /// The terms whose coefficients are restricted to less than the whole space:
     /// a linear term with a box or a [`LinearCoefficientGeometry::Bounded`]
     /// interval, and a smooth with a shape.
-    pub fn constrained_terms(&self) -> impl Iterator<Item = &str> {
+    fn constrained_terms(&self) -> impl Iterator<Item = &str> {
         let linear = self.linear_terms.iter().filter(|term| {
             term.coefficient_min.is_some()
                 || term.coefficient_max.is_some()
@@ -1639,6 +1639,24 @@ impl TermCollectionSpec {
         linear
             .map(|term| term.name.as_str())
             .chain(smooth.map(|term| term.name.as_str()))
+    }
+
+    /// Refuses constrained terms in a model whose solver does not read their
+    /// constraints and would fit the coefficients as if they were free.
+    pub fn refuse_constrained_terms<'a>(
+        model: &str,
+        specs: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<(), String> {
+        let terms: std::collections::BTreeSet<&str> =
+            specs.into_iter().flat_map(Self::constrained_terms).collect();
+        if terms.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "{model} does not support constrained terms, and these are constrained: {}. Remove \
+             shape=, min=/max=, bounded(), nonnegative() or nonpositive() from them",
+            terms.into_iter().collect::<Vec<_>>().join(", ")
+        ))
     }
 
     /// Global penalty-block index (and so smoothing-parameter index) of the

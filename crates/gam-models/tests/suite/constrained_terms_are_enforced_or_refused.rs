@@ -4,7 +4,9 @@
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_linalg::utils::splitmix64;
-use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
+use gam_models::fit_orchestration::{
+    FitConfig, FitRequest, FitResult, fit_from_formula, fit_model, materialize,
+};
 use gam_models::multinomial::MultinomialFitRequest;
 use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 
@@ -131,11 +133,29 @@ fn a_family_that_reads_no_constraint_refuses_the_term() {
         }
     }
     assert_refused(&data, "y ~ x", &with_noise(family("gaussian"), "1 + nonnegative(x)"));
-    assert_refused(
-        &data,
-        "binary ~ nonnegative(x) + z + linkwiggle(internal_knots=3)",
-        &family("binomial"),
-    );
+    for link in ["linkwiggle(internal_knots=3)", "link(type=flexible(logit))"] {
+        assert_refused(
+            &data,
+            &format!("binary ~ nonnegative(x) + z + {link}"),
+            &family("binomial"),
+        );
+    }
+}
+
+#[test]
+fn a_request_built_by_hand_is_refused_too() {
+    let data = table();
+    let model = materialize("y ~ x", &data, &with_noise(family("gaussian"), "1"))
+        .expect("a free slope beside a noise formula");
+    let FitRequest::GaussianLocationScale(mut request) = model.request else {
+        panic!("expected a location-scale request");
+    };
+    request.spec.meanspec.linear_terms[0].coefficient_min = Some(0.0);
+    let error = fit_model(FitRequest::GaussianLocationScale(request))
+        .err()
+        .expect("the slope was fitted without its bound")
+        .to_string();
+    assert!(error.contains("does not support constrained terms"), "{error}");
 }
 
 #[test]
