@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Fits of yes/no and count data no longer search twice for the same curve** (gam#784, gam#4595).
+  Where few rows make the posterior skewed, the smoothing search used to be repeated under a
+  corrected criterion. That second search now runs only if the correction moves the curve by more
+  than 2 % of its posterior variance. Otherwise the correction is added once to the reported
+  criterion.
+
 - **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
   wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
   threw away the lowest range it had visited when no search could certify it. On five test curves
