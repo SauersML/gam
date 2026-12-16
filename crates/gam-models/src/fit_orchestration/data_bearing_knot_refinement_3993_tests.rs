@@ -166,7 +166,7 @@ fn resolves_the_bulk(seed: u64) {
     let sigma = 0.2f64;
     let x = outlier_covariate(n, seed);
     let mut rng = StdRng::seed_from_u64(39930 + seed);
-    let noise = Normal::new(0.0, sigma).unwrap();
+    let noise = Normal::new(0.0, sigma).expect("a positive noise");
     let y: Vec<f64> = x
         .iter()
         .map(|&xi| (6.0 * xi).sin() + noise.sample(&mut rng))
