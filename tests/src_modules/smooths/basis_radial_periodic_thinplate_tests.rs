@@ -338,11 +338,12 @@ fn periodic_bspline_derivative_matches_normalized_basis_finite_difference() {
         spec.origin + spec.period - 2.0e-4,
     ];
     let t = u.clone().insert_axis(Axis(1));
-    let analytic = periodic_bspline_first_derivative_nd(
+    let analytic = periodic_bspline_derivative_nd(
         t.view(),
         (spec.origin, spec.origin + spec.period),
         spec.degree,
         spec.num_basis,
+        1,
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "periodic derivative", e))
     .index_axis(Axis(2), 0)

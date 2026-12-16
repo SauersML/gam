@@ -23,17 +23,6 @@ use super::*;
 /// while the slopes remain structurally (non-zero) penalized.
 pub(crate) const DUCHON_AFFINE_NATIVE_RIDGE_REL: f64 = 1.490_116_119_384_765_6e-8;
 
-/// N-D periodic-cyclic-B-spline first-derivative jet `∂Φ̃/∂t` per row: the
-/// `order = 1` case of [`periodic_bspline_derivative_nd`].
-pub fn periodic_bspline_first_derivative_nd(
-    t: ArrayView2<'_, f64>,
-    data_range: (f64, f64),
-    degree: usize,
-    num_basis: usize,
-) -> Result<Array3<f64>, BasisError> {
-    periodic_bspline_derivative_nd(t, data_range, degree, num_basis, 1)
-}
-
 /// N-D periodic-cyclic-B-spline input-location derivative jet `∂ʳΦ̃/∂tʳ` per
 /// row.
 ///
@@ -68,88 +57,6 @@ pub fn periodic_bspline_derivative_nd(
     }
     let rows = PeriodicBsplineRows::new(start, end - start, degree, num_basis, order)?;
     Ok(rows.dense(t.column(0)).insert_axis(Axis(2)))
-}
-
-/// Tensor-product 1-D-B-spline first-derivative jet `∂Φ/∂t` per row.
-///
-/// `t` is the `(n_rows, n_axes)` latent matrix and each axis carries its
-/// own `(knots, degree)` univariate B-spline. The tensor-product basis is
-///
-/// ```text
-///     Φ_{n, k}(t_n) = ∏_a B^{(a)}_{j_a(k)}(t_{n,a}),
-/// ```
-///
-/// where `k` enumerates the row-major tensor product
-/// `j_0 ∈ [0, K_0) × … × j_{n_axes−1} ∈ [0, K_{n_axes−1})`. The product
-/// rule then gives, for the partial w.r.t. axis `axis`:
-///
-/// ```text
-///     ∂Φ_{n,k} / ∂t_{n, axis}
-///         = (B^{(axis)}_{j_axis})'(t_{n, axis})
-///           · ∏_{a ≠ axis} B^{(a)}_{j_a}(t_{n,a}).
-/// ```
-///
-/// Returned tensor shape: `(n_rows, K_total, n_axes)` where
-/// `K_total = ∏_a K_a` and `K_a = knots[a].len() − degree[a] − 1`.
-pub fn bspline_tensor_first_derivative(
-    t: ArrayView2<'_, f64>,
-    knots_per_axis: &[ArrayView1<'_, f64>],
-    degrees: &[usize],
-) -> Result<Array3<f64>, BasisError> {
-    let n_axes = t.ncols();
-    if knots_per_axis.len() != n_axes || degrees.len() != n_axes {
-        crate::bail_invalid_basis!(
-            "bspline_tensor_first_derivative: t has {n_axes} axes but received \
-             {} knot vectors and {} degrees",
-            knots_per_axis.len(),
-            degrees.len(),
-        );
-    }
-    if n_axes == 0 {
-        crate::bail_invalid_basis!(
-            "bspline_tensor_first_derivative: t must have at least one axis".into(),
-        );
-    }
-    let axis_rows = |order: usize| -> Result<Vec<BsplineRows<'_>>, BasisError> {
-        knots_per_axis
-            .iter()
-            .zip(degrees)
-            .map(|(knots, &degree)| BsplineRows::new(*knots, degree, order))
-            .collect()
-    };
-    let (value_rows, slope_rows) = (axis_rows(0)?, axis_rows(1)?);
-    let ncols: Vec<usize> = value_rows.iter().map(BandedRows::ncols).collect();
-    let supports: Vec<usize> = value_rows.iter().map(BandedRows::support).collect();
-    let total = ncols
-        .iter()
-        .try_fold(1usize, |total, &width| total.checked_mul(width))
-        .ok_or_else(|| {
-            BasisError::InvalidInput(
-                "bspline_tensor_first_derivative: tensor-product basis size overflow".into(),
-            )
-        })?;
-    let mut out = Array3::<f64>::zeros((t.nrows(), total, n_axes));
-    let mut values: Vec<Vec<f64>> = supports.iter().map(|&width| vec![0.0; width]).collect();
-    let mut slopes = values.clone();
-    let mut firsts = vec![0usize; n_axes];
-    for (n, point) in t.rows().into_iter().enumerate() {
-        for a in 0..n_axes {
-            // Every order of a basis starts its row at the same column.
-            firsts[a] = value_rows[a].row(point[a], &mut values[a]);
-            slope_rows[a].row(point[a], &mut slopes[a]);
-        }
-        for_each_tensor_entry(&ncols, &firsts, &supports, |column, offsets| {
-            for axis in 0..n_axes {
-                out[[n, column, axis]] = (0..n_axes)
-                    .map(|a| {
-                        let factors = if a == axis { &slopes[a] } else { &values[a] };
-                        factors[offsets[a]]
-                    })
-                    .product();
-            }
-        });
-    }
-    Ok(out)
 }
 
 #[inline]
@@ -706,6 +613,10 @@ pub(crate) fn nonperiodic_sobolev_kernel_1d_triplet(
     // ∂²/∂x²: kₘ''(xs)·ky/span² + sign·B''_{2m}(|d|)/((2m)!)/span²
     // kₘ''(xs) = (d/dxs) k'ₘ(xs) = (d/dxs) kₘ₋₁(xs) = k'ₘ₋₁(xs) = d2kx_inner.
     let d2 = (d2kx_inner * ky / (span * span)) + sign * (b2 / fac2m) / (span * span);
+    // Beyond the centers the kernel keeps its value at the nearer end.
+    if x < lo || x > hi {
+        return Ok((value, 0.0, 0.0));
+    }
     Ok((value, d1, d2))
 }
 
@@ -1396,74 +1307,6 @@ pub(crate) fn build_duchon_basis_mixed_periodicity(
     })
 }
 
-/// Public driver for the mixed-periodicity Duchon basis: derives per-axis
-/// ``(left_j, period_j)`` from the supplied centers (mirroring how the 1D
-/// periodic path infers the period from min/max), then dispatches into
-/// `build_duchon_basis_mixed_periodicity`.
-///
-/// `periods` may be `None` (auto-derive from centers along every periodic
-/// axis) or `Some(vec![...])` (length == data.ncols(); entries for
-/// non-periodic axes are ignored).
-pub fn build_duchon_basis_mixed_periodicity_auto(
-    data: ArrayView2<'_, f64>,
-    spec: &DuchonBasisSpec,
-    periodic_per_axis: &[bool],
-    periods: Option<&[f64]>,
-) -> Result<BasisBuildResult, BasisError> {
-    let mut workspace = BasisWorkspace::default();
-    let centers = select_centers_by_strategy(data, &spec.center_strategy)?;
-    assert_spatial_centers_below_large_scale_cap(data.ncols(), centers.view())?;
-    let d = data.ncols();
-    if periodic_per_axis.len() != d {
-        crate::bail_invalid_basis!(
-            "periodic_per_axis must have length d={d}, got {}",
-            periodic_per_axis.len()
-        );
-    }
-    let resolved_periods: Vec<f64> = match periods {
-        Some(p) => {
-            if p.len() != d {
-                crate::bail_invalid_basis!("periods must have length d={d}, got {}", p.len());
-            }
-            p.to_vec()
-        }
-        None => {
-            // Auto-derive: along each periodic axis use (max - min) over centers.
-            // Non-periodic axes get a placeholder 1.0 (unused).
-            let mut out = vec![1.0_f64; d];
-            for j in 0..d {
-                if periodic_per_axis[j] {
-                    let col = centers.column(j);
-                    let left = col.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-                    let right = col.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-                    if !left.is_finite() || !right.is_finite() || left >= right {
-                        return Err(BasisError::InvalidRange(left, right));
-                    }
-                    out[j] = right - left;
-                }
-            }
-            out
-        }
-    };
-    // The 1D periodic circle is NOT a mixed-periodicity cylinder/torus: the
-    // chord-embedding polyharmonic kernel ``φ(r) = c·r^{2m−d}`` is only
-    // CONDITIONALLY positive-definite on ℝ and is genuinely indefinite under
-    // the chord metric on the circle (its periodised Gram carries large
-    // negative eigenvalues), so it cannot serve as a PSD penalty (gam#580).
-    // The actual Green's function of ``(d²/dx²)^m`` on the circle is the
-    // Bernoulli kernel built by ``build_periodic_duchon_basis_1d`` — full rank
-    // modulo constants, PSD by construction. Route the 1D periodic case there
-    // for EVERY caller (basis design and function-norm penalty alike) so the
-    // two stay consistent; reserve the chord builder for true ``d ≥ 2``
-    // cylinder/torus products where it is the right object.
-    if d == 1 && periodic_per_axis[0] {
-        let mut periodic_spec = spec.clone();
-        periodic_spec.periodic = Some(vec![Some(resolved_periods[0])]);
-        return build_periodic_duchon_basis_1d(data, &periodic_spec, centers, &mut workspace);
-    }
-    build_duchon_basis_mixed_periodicity(data, spec, centers, periodic_per_axis, &resolved_periods)
-}
-
 /// The magic *request-layer* default `(nullspace_order, power)` for a
 /// non-periodic Euclidean Duchon basis of dimension `d`: the cubic polyharmonic
 /// kernel in every dimension.
@@ -1482,77 +1325,6 @@ pub fn build_duchon_basis_mixed_periodicity_auto(
 /// upgraded to the cubic default.
 pub fn duchon_cubic_default(dim: usize) -> (DuchonNullspaceOrder, f64) {
     (DuchonNullspaceOrder::Linear, (dim as f64 - 1.0) / 2.0)
-}
-
-/// [`duchon_cubic_default`] for a basis that may have a periodic axis. The
-/// mixed-periodicity reproducing kernel is derived only for the pure
-/// polyharmonic spectrum (Sobolev tail `s = 0`): the periodic Bernoulli Green's
-/// function has no validated fractional-power generalization. A periodic
-/// request therefore keeps the cubic `Linear` null space and pins the power to
-/// 0.
-pub fn duchon_cubic_default_with_periodicity(
-    dim: usize,
-    any_periodic: bool,
-) -> (DuchonNullspaceOrder, f64) {
-    let (nullspace_order, power) = duchon_cubic_default(dim);
-    (nullspace_order, if any_periodic { 0.0 } else { power })
-}
-
-/// The single-λ function-norm penalty of the Duchon basis on `centers`: the
-/// native reproducing-norm Gram the basis builder emits as its
-/// `PenaltySource::Primary` block, from the mixed-periodicity (cylinder/torus
-/// chord-distance) builder when any axis is periodic and from the Euclidean
-/// builder otherwise.
-///
-/// `period_1d` is the explicit domain wrap of a 1-D periodic basis. It is
-/// honoured instead of being derived from the center span, which undershoots on
-/// a half-open grid and gave a non-PSD Gram (gam#580). A multi-D periodic basis
-/// derives its per-axis periods from the centers.
-pub fn duchon_function_norm_penalty(
-    centers: ArrayView2<'_, f64>,
-    length_scale: Option<f64>,
-    nullspace_order: DuchonNullspaceOrder,
-    power: f64,
-    periodic_per_axis: &[bool],
-    period_1d: Option<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let spec = DuchonBasisSpec {
-        radial_reparam: None,
-        center_strategy: CenterStrategy::UserProvided(centers.to_owned()),
-        length_scale: length_scale.map(MaternLengthScale::fixed),
-        power,
-        nullspace_order,
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: Default::default(),
-        periodic: None,
-        boundary: OneDimensionalBoundary::Open,
-    };
-    let built = if periodic_per_axis.iter().any(|&periodic| periodic) {
-        let periods_1d = if centers.ncols() == 1 {
-            period_1d.map(|period| [period])
-        } else {
-            None
-        };
-        build_duchon_basis_mixed_periodicity_auto(
-            centers,
-            &spec,
-            periodic_per_axis,
-            periods_1d.as_ref().map(|periods| periods.as_slice()),
-        )?
-    } else {
-        build_duchon_basis(centers, &spec)?
-    };
-    built
-        .active_penalties
-        .into_iter()
-        .find(|penalty| matches!(penalty.info.source, PenaltySource::Primary))
-        .map(|penalty| penalty.matrix)
-        .ok_or_else(|| {
-            BasisError::InvalidInput(
-                "the Duchon builder emitted no Primary function-norm Gram".to_string(),
-            )
-        })
 }
 
 /// Build the **analytic** Duchon penalty for a non-periodic Euclidean Duchon
@@ -2456,8 +2228,6 @@ mod mixed_periodicity_psd_tests {
     /// Build the cylinder (`θ` periodic on `[0, 2π]`, `y` free on `[0, 1]`)
     /// Primary penalty via the public mixed-periodicity driver and return it.
     fn cylinder_primary_penalty() -> (Array2<f64>, usize) {
-        // Anchor the periodic span to exactly [0, 2π] so the auto-derived period
-        // is the geometric period; this mirrors the Python cylinder fixture.
         let two_pi = std::f64::consts::TAU;
         let theta = [0.0, 0.6, 1.2, 1.9, 2.5, 3.1, 3.8, 4.4, 5.0, 5.6, two_pi];
         let y = [0.5, 0.1, 0.9, 0.3, 0.7, 0.2, 0.8, 0.4, 0.6, 0.15, 0.5];
@@ -2468,14 +2238,9 @@ mod mixed_periodicity_psd_tests {
         }
         let mut spec = cylinder_spec();
         spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-        let periodic_per_axis = [true, false];
-        let built = build_duchon_basis_mixed_periodicity_auto(
-            centers.view(),
-            &spec,
-            &periodic_per_axis,
-            None,
-        )
-        .expect("cylinder mixed-periodicity basis must build");
+        spec.periodic = Some(vec![Some(two_pi), None]);
+        let built = build_duchon_basis(centers.view(), &spec)
+            .expect("cylinder mixed-periodicity basis must build");
         let penalty = built
             .active_penalties
             .iter()
@@ -2667,14 +2432,9 @@ mod mixed_periodicity_psd_tests {
         }
         let mut spec = cylinder_spec();
         spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-        let periodic_per_axis = [true, true];
-        let built = build_duchon_basis_mixed_periodicity_auto(
-            centers.view(),
-            &spec,
-            &periodic_per_axis,
-            None,
-        )
-        .expect("torus mixed-periodicity basis must build");
+        spec.periodic = Some(vec![Some(two_pi); 2]);
+        let built = build_duchon_basis(centers.view(), &spec)
+            .expect("torus mixed-periodicity basis must build");
         let penalty = built
             .active_penalties
             .iter()

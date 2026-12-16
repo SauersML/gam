@@ -1,13 +1,12 @@
-use gam::terms::basis::periodic_bspline_first_derivative_nd;
+use gam::terms::basis::periodic_bspline_derivative_nd;
 use ndarray::array;
 
 /// The production cyclic/periodic B-spline first derivative
-/// (`periodic_bspline_first_derivative_nd`) must be exactly periodic: evaluating
+/// (`periodic_bspline_derivative_nd`) must be exactly periodic: evaluating
 /// at `x` and at `x + period` must yield the same derivative row.
 ///
-/// This is the real cyclic-derivative path used in production (the periodic
-/// closed form that `basis_with_jet` and the latent periodic-curve fits
-/// consume). It wraps its input into the base period itself; the open-knot
+/// This is the periodic closed form that a fixed basis and the fits on latent
+/// coordinates use. It wraps its input into the base period itself; the open-knot
 /// evaluator never wraps a point (gam#1348).
 #[test]
 fn cyclic_bspline_first_derivative_periodicity_breaks() {
@@ -22,9 +21,9 @@ fn cyclic_bspline_first_derivative_periodicity_breaks() {
     for &x in &[0.0, 0.05, 0.123_456_789, 0.311_111_111, 0.5, 0.77, 0.999] {
         let t0 = array![[x]];
         let t1 = array![[x + period]];
-        let d0 = periodic_bspline_first_derivative_nd(t0.view(), (start, end), degree, num_basis)
+        let d0 = periodic_bspline_derivative_nd(t0.view(), (start, end), degree, num_basis, 1)
             .expect("periodic derivative at x");
-        let d1 = periodic_bspline_first_derivative_nd(t1.view(), (start, end), degree, num_basis)
+        let d1 = periodic_bspline_derivative_nd(t1.view(), (start, end), degree, num_basis, 1)
             .expect("periodic derivative at x+period");
         for j in 0..num_basis {
             assert!(

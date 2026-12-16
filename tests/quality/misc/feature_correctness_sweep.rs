@@ -5,7 +5,7 @@
 //! These tests live in release mode and are individually short, so a single
 //! cargo test --test feature_correctness_sweep runs the whole sweep quickly.
 
-use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, BasisOptions, CenterStrategy, Dense, KnotSource, OneDimensionalBoundary, PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis, create_basis, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_first_derivative_nd};
+use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, BasisOptions, CenterStrategy, Dense, KnotSource, OneDimensionalBoundary, PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis, create_basis, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_derivative_nd};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use std::f64::consts::{PI, TAU};
 
@@ -43,7 +43,7 @@ fn periodic_derivative_dense(
 ) -> Result<Array2<f64>, gam::basis::BasisError> {
     let t = x.to_owned().insert_axis(Axis(1));
     Ok(
-        periodic_bspline_first_derivative_nd(t.view(), data_range, degree, num_basis)?
+        periodic_bspline_derivative_nd(t.view(), data_range, degree, num_basis, 1)?
             .index_axis(Axis(2), 0)
             .to_owned(),
     )

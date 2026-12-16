@@ -42,7 +42,7 @@ pub(crate) fn materialize_transformation_normal<'a>(
         col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
 
