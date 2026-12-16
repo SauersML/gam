@@ -397,7 +397,7 @@ Each item gives what to delete, what to build, and the certificate or tolerance.
    - Project the time smooth's range off span{1, log t}.
    - Do not install null-space shrinkage on {1, log t} (Prop. 5.2).
    - Certificate: the outer has no θ coordinate, so the remaining ρ are certified by §3.2.
-9. **Per-cause outer** (`fit.rs:2606` `fit_cause_specific_survival_transformation_custom`, routed from `:3574-3588`).
+9. **Per-cause outer** (`fit.rs:2606` `fit_cause_specific_hazards`, routed from `:3574-3588`).
    - Run C independent LAML problems, one per cause, on the shared design `x_exit` (read-only), each with its own certificate.
    - The fit is certified iff every cause is.
    - Remove the gauge-priority ordering across causes (2744–2760), which exists only because of the joint stacking.

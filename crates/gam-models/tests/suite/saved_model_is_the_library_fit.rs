@@ -27,10 +27,11 @@ fn next_gauss(state: &mut u64) -> f64 {
 }
 
 /// Covariates `x`, `w`, a standardized score `z`, prior weights `weight` with
-/// some exact zeros, and one response per family.
+/// some exact zeros, and one response per family. `cause` splits the events of
+/// `event` into two competing causes.
 fn table(n: usize) -> EncodedDataset {
     let headers = [
-        "x", "w", "z", "weight", "y", "count", "binary", "positive", "time", "event",
+        "x", "w", "z", "weight", "y", "count", "binary", "positive", "time", "event", "cause",
     ];
     let mut state = 0x5A7E_D0F1_7u64;
     let scores: Vec<f64> = (0..n).map(|_| next_gauss(&mut state)).collect();
@@ -57,6 +58,8 @@ fn table(n: usize) -> EncodedDataset {
             let event_time = 20.0 * (-next_unit(&mut state).ln() / (0.7 * x + 0.4 * z).exp()).powf(0.7);
             let censor_time = 5.0 + 60.0 * next_unit(&mut state);
             let weight = if row % 29 == 7 { 0.0 } else { 1.0 };
+            let event = u8::from(event_time <= censor_time);
+            let cause = event * (1 + u8::from(w > 0.5));
             StringRecord::from(
                 [
                     x,
@@ -68,7 +71,8 @@ fn table(n: usize) -> EncodedDataset {
                     f64::from(binary),
                     positive,
                     event_time.min(censor_time),
-                    f64::from(u8::from(event_time <= censor_time)),
+                    f64::from(event),
+                    f64::from(cause),
                 ]
                 .iter()
                 .map(|value| format!("{value:.17e}"))
@@ -290,6 +294,41 @@ fn survival_transformation() {
 #[test]
 fn survival_weibull() {
     check("survival-weibull", SURVIVAL, 200, survival("weibull"));
+}
+
+/// The baseline's rate and shape are searched, so many models of this fit are solved.
+#[test]
+fn survival_gompertz() {
+    let config = FitConfig {
+        baseline_target: "gompertz".to_string(),
+        ..survival("transformation")
+    };
+    check("survival-gompertz", SURVIVAL, 200, config);
+}
+
+/// A precision prior sends a single hazard through the cause-specific fit.
+#[test]
+fn survival_with_a_precision_prior() {
+    let label = "cause_specific_survival_cause_1_penalty_0".to_string();
+    let config = FitConfig {
+        penalty_block_gamma_priors: vec![(label, 2.0, 1.0)],
+        ..survival("transformation")
+    };
+    check("survival-prior", SURVIVAL, 200, config);
+}
+
+#[test]
+fn competing_risks() {
+    let config = FitConfig {
+        baseline_target: "gompertz".to_string(),
+        ..survival("transformation")
+    };
+    check("competing-risks", "Surv(time, cause) ~ s(x, k=5)", 240, config);
+}
+
+#[test]
+fn competing_risks_weibull() {
+    check("competing-risks-weibull", "Surv(time, cause) ~ x", 240, survival("weibull"));
 }
 
 #[test]

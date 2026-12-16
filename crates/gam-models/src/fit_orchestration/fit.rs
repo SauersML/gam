@@ -53,45 +53,42 @@ fn require_certified_survival_pirls(
     ))
 }
 
-/// Encode a nonlinear baseline candidate in the exact coordinates consumed by
-/// its outer optimizer, so non-convergence evidence can be passed back as a
-/// directly resumable checkpoint rather than as raw distribution parameters.
-fn survival_baseline_parameter_checkpoint(
-    config: &crate::survival::construction::SurvivalBaselineConfig,
-) -> Result<Vec<f64>, String> {
-    let required = |name: &str, value: Option<f64>| {
-        value
-            .filter(|candidate| candidate.is_finite())
-            .ok_or_else(|| format!("survival baseline checkpoint is missing finite {name}"))
-    };
-    let positive_log = |name: &str, value: Option<f64>| {
-        let value = required(name, value)?;
-        if value > 0.0 {
-            Ok(value.ln())
-        } else {
-            Err(format!(
-                "survival baseline checkpoint requires positive {name}, got {value}"
-            ))
-        }
-    };
-
-    use crate::survival::construction::SurvivalBaselineTarget;
-    match config.target {
-        SurvivalBaselineTarget::Linear => Ok(Vec::new()),
-        SurvivalBaselineTarget::Weibull => Ok(vec![
-            positive_log("Weibull scale", config.scale)?,
-            positive_log("Weibull shape", config.shape)?,
-        ]),
-        SurvivalBaselineTarget::Gompertz => Ok(vec![
-            positive_log("Gompertz rate", config.rate)?,
-            required("Gompertz shape", config.shape)?,
-        ]),
-        SurvivalBaselineTarget::GompertzMakeham => Ok(vec![
-            positive_log("Gompertz-Makeham rate", config.rate)?,
-            required("Gompertz-Makeham shape", config.shape)?,
-            positive_log("Gompertz-Makeham makeham", config.makeham)?,
-        ]),
+fn survival_pirls_options(
+    lower_bounds: Option<&Array1<f64>>,
+) -> gam_solve::pirls::WorkingModelPirlsOptions {
+    gam_solve::pirls::WorkingModelPirlsOptions {
+        max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
+        convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
+        max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
+        firth_bias_reduction: false,
+        coefficient_lower_bounds: lower_bounds.cloned(),
+        linear_constraints: None,
+        initial_lm_lambda: None,
     }
+}
+
+/// An inner solve from `start`. `stage` names it in the trace.
+fn run_survival_pirls(
+    model: &mut crate::survival::WorkingModelSurvival,
+    start: Array1<f64>,
+    options: &gam_solve::pirls::WorkingModelPirlsOptions,
+    stage: &str,
+) -> Result<gam_solve::pirls::WorkingModelPirlsResult, gam_solve::estimate::EstimationError> {
+    gam_solve::pirls::runworking_model_pirls(
+        model,
+        gam_problem::Coefficients::new(start),
+        options,
+        Some(&mut |info: &gam_solve::pirls::WorkingModelIterationInfo| {
+            log::trace!(
+                "[{stage}] iter={} deviance={:.6e} |grad|={:.6e} step={:.3e} halvings={}",
+                info.iteration,
+                info.deviance,
+                info.gradient_norm,
+                info.step_size,
+                info.step_halving
+            );
+        }),
+    )
 }
 
 impl SurvivalLocationScaleProfile {
@@ -285,10 +282,8 @@ fn compose_raw_unit_map_into_gauge(
 mod standard_convergence_gate_tests {
     use super::{
         compose_raw_unit_map_into_gauge, rescale_covariance_coordinates,
-        rescale_precision_coordinates, survival_baseline_parameter_checkpoint,
-        survival_pirls_status_is_certified,
+        rescale_precision_coordinates, survival_pirls_status_is_certified,
     };
-    use crate::survival::construction::{SurvivalBaselineConfig, SurvivalBaselineTarget};
     use gam_solve::pirls::PirlsStatus;
     use ndarray::array;
 
@@ -379,19 +374,6 @@ mod standard_convergence_gate_tests {
         ] {
             assert!(!survival_pirls_status_is_certified(status));
         }
-    }
-
-    #[test]
-    fn survival_baseline_checkpoint_matches_outer_coordinates() {
-        let checkpoint = survival_baseline_parameter_checkpoint(&SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::GompertzMakeham,
-            scale: None,
-            shape: Some(-0.25),
-            rate: Some(2.0),
-            makeham: Some(4.0),
-        })
-        .expect("valid baseline checkpoint");
-        assert_eq!(checkpoint, vec![2.0_f64.ln(), -0.25, 4.0_f64.ln()]);
     }
 }
 
@@ -1971,20 +1953,11 @@ fn survival_first_inner_start(
             let mut candidate = model.clone();
             let lambdas = gam_problem::checked_exp_log_strengths(seed_rho.iter().copied())?;
             candidate.set_penalty_lambdas(&lambdas)?;
-            let opts = gam_solve::pirls::WorkingModelPirlsOptions {
-                max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
-                convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
-                max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
-                firth_bias_reduction: false,
-                coefficient_lower_bounds: structural_lower_bounds.cloned(),
-                linear_constraints: None,
-                initial_lm_lambda: None,
-            };
-            let summary = gam_solve::pirls::runworking_model_pirls(
+            let summary = run_survival_pirls(
                 &mut candidate,
-                gam_problem::Coefficients::new(start.clone()),
-                &opts,
-                None,
+                start.clone(),
+                &survival_pirls_options(structural_lower_bounds),
+                "survival first inner start",
             )?;
             let end_point = summary.beta.as_ref().to_owned();
             let state = candidate.update_state(&end_point)?;
@@ -2194,30 +2167,11 @@ fn optimize_survival_transformation_smoothing(
         let beta = match cached_mode {
             Some(beta) => beta,
             None => {
-                let opts = gam_solve::pirls::WorkingModelPirlsOptions {
-                    max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
-                    convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
-                    max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
-                    firth_bias_reduction: false,
-                    coefficient_lower_bounds: structural_lower_bounds.cloned(),
-                    linear_constraints: None,
-                    initial_lm_lambda: None,
-                };
-                let summary = gam_solve::pirls::runworking_model_pirls(
+                let summary = run_survival_pirls(
                     &mut candidate,
-                    gam_problem::Coefficients::new(warm_beta.borrow().clone()),
-                    &opts,
-                    Some(&mut |info: &gam_solve::pirls::WorkingModelIterationInfo| {
-                        log::trace!(
-                            "[SURV-TRANS inner] iter={} deviance={:.6e} |grad|={:.6e} step={:.3e} \
-                             halvings={}",
-                            info.iteration,
-                            info.deviance,
-                            info.gradient_norm,
-                            info.step_size,
-                            info.step_halving
-                        );
-                    }),
+                    warm_beta.borrow().clone(),
+                    &survival_pirls_options(structural_lower_bounds),
+                    "survival smoothing selection",
                 )?;
                 // The envelope gradient exists only at a certified beta optimum. A
                 // finite exhausted state is a checkpoint, not a derivative-bearing
@@ -2259,7 +2213,7 @@ fn optimize_survival_transformation_smoothing(
                              gradient exists at this rho",
                             summary.status,
                             summary.iterations,
-                            opts.max_iterations,
+                            SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
                             summary.lastgradient_norm,
                             decrement.threshold,
                         ),
@@ -3053,76 +3007,77 @@ fn survival_unified_fit_result(
     .map_err(|err| err.to_string())
 }
 
-/// Replicate the single pooled-baseline coefficient seed (length `p`) across
-/// every competing-risks cause.
-///
-/// `build_working_model` fits one shared single-hazard Royston-Parmar baseline
-/// and returns a length-`p` coefficient seed (the Weibull scale/shape seed for
-/// the parametric path). The cause-specific assembly in
-/// `fit_cause_specific_survival_transformation_custom` stacks one coefficient
-/// block per cause and slices `cause * p..(cause + 1) * p` out of its
-/// `beta0_flat`, so it requires exactly `p * cause_count` initial coefficients.
-/// Passing the un-replicated length-`p` seed straight through (the original
-/// #378 fix did) aborts every `cause_count > 1` fit with a length-mismatch
-/// `SchemaMismatch`. Seeding every cause from the same pooled baseline is the
-/// correct start: each cause-specific block treats the competing causes as
-/// censored, so they share the pooled baseline hazard until PIRLS specializes.
-/// For `cause_count == 1` this is the identity.
-pub(crate) fn replicate_pooled_baseline_seed_per_cause(
-    pooled_seed: ArrayView1<'_, f64>,
-    cause_count: usize,
-) -> Array1<f64> {
-    let p = pooled_seed.len();
-    let mut beta0_flat = Array1::<f64>::zeros(p * cause_count);
-    for cause in 0..cause_count {
-        beta0_flat
-            .slice_mut(s![cause * p..(cause + 1) * p])
-            .assign(&pooled_seed);
-    }
-    beta0_flat
+/// The fixed part of the log cumulative hazard: the parametric baseline at one choice of
+/// its parameters plus the covariate offset, at entry and at exit, and the baseline's time
+/// derivative at exit.
+struct SurvivalFixedPredictor {
+    entry: Array1<f64>,
+    exit: Array1<f64>,
+    derivative: Array1<f64>,
 }
 
-fn fit_cause_specific_survival_transformation_custom(
+impl SurvivalFixedPredictor {
+    fn at(
+        spec: &SurvivalTransformationTermSpec,
+        baseline: &crate::survival::construction::SurvivalBaselineConfig,
+    ) -> Result<Self, FitFailure> {
+        let (mut entry, mut exit, mut derivative) = build_survival_time_offsets_for_likelihood(
+            &spec.age_entry,
+            &spec.age_exit,
+            baseline,
+            spec.likelihood_mode,
+            None,
+        )
+        .map_err(FitFailure::unclassified)?;
+        add_survival_time_derivative_guard_offset(
+            &spec.age_entry,
+            &spec.age_exit,
+            spec.time_anchor,
+            survival_derivative_guard_for_likelihood(spec.likelihood_mode),
+            &mut entry,
+            &mut exit,
+            &mut derivative,
+        )
+        .map_err(FitFailure::unclassified)?;
+        entry += &spec.covariate_offset;
+        exit += &spec.covariate_offset;
+        Ok(Self {
+            entry,
+            exit,
+            derivative,
+        })
+    }
+
+    fn view(&self) -> crate::survival::SurvivalBaselineOffsets<'_> {
+        crate::survival::SurvivalBaselineOffsets {
+            eta_entry: self.entry.view(),
+            eta_exit: self.exit.view(),
+            derivative_exit: self.derivative.view(),
+        }
+    }
+}
+
+/// One log cumulative hazard per cause, each with its own coefficients on the shared
+/// `[time | covariates]` design. For cause `k` an event of another cause is a censored row.
+/// Every cause starts at `beta0` and carries the same penalties at strengths of its own.
+fn fit_cause_specific_hazards(
     spec: &SurvivalTransformationTermSpec,
-    resolvedspec: TermCollectionSpec,
-    baseline_cfg: crate::survival::construction::SurvivalBaselineConfig,
-    prepared: PreparedSurvivalTimeStack,
+    cause_count: usize,
     dense_cov_design: &Array2<f64>,
-    penalty_blocks: Vec<PenaltyBlock>,
-    beta0_flat: Array1<f64>,
-    derivative_floor: f64,
-    penalty_block_gamma_priors: &[(String, f64, f64)],
+    fixed: &SurvivalFixedPredictor,
+    penalty_blocks: &[PenaltyBlock],
+    beta0: &Array1<f64>,
     persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-) -> Result<SurvivalTransformationFitResult, FitFailure> {
-    let cause_count = crate::survival::cause_count_from_event_codes(spec.event_target.view())
-        .map_err(|err| FitFailure::raised(err.failure_category(), err.to_string()))?;
-    if cause_count == 0 {
-        return Err(WorkflowError::MissingDependency {
-            reason: "cause-specific custom survival fit requires at least one cause".to_string(),
-        }
-        .into());
-    }
+) -> Result<UnifiedFitResult, FitFailure> {
     let n = spec.event_target.len();
-    let p_time_total = prepared.time_design_exit.ncols();
-    let p_cov = dense_cov_design.ncols();
-    let p = p_time_total + p_cov;
-    if beta0_flat.len() != p * cause_count {
-        return Err(WorkflowError::SchemaMismatch {
-            reason: format!(
-                "cause-specific survival initial beta length mismatch: got {}, expected {}",
-                beta0_flat.len(),
-                p * cause_count
-            ),
-        }
-        .into());
-    }
+    let p = beta0.len();
+    let time = &spec.time_build;
 
     // The joint designs are `[time | covariates]` at entry and exit, and `[time | 0]`
     // for the time derivative, where covariates do not enter. Each is written once,
     // straight from the time design's row chunks, and charged on the memory governor's
     // ledger for the life of the fit. Every cause's family block, block spec and channel
-    // Jacobian shares them. C causes used to hold 5C + 6 row-scaled copies outside the
-    // ledger (#2900).
+    // Jacobian shares them (#2900).
     let joint_design_charge = gam_runtime::resource::MemoryGovernor::global()
         .try_reserve_dense_f64_copies(n, p, 3, "cause-specific survival joint designs")
         .map_err(|error| {
@@ -3130,92 +3085,54 @@ fn fit_cause_specific_survival_transformation_custom(
                 "cause-specific survival: refusing three {n}x{p} joint designs: {error}"
             ))
         })?;
-    // The joint designs are assembled from the time and covariate designs above.
-    let x_entry = std::sync::Arc::new(
-        joint_time_covariate_design(&prepared.time_design_entry, Some(dense_cov_design), p)
-            .map_err(FitFailure::invariant)?,
-    );
-    let x_exit = std::sync::Arc::new(
-        joint_time_covariate_design(&prepared.time_design_exit, Some(dense_cov_design), p)
-            .map_err(FitFailure::invariant)?,
-    );
-    let x_derivative = std::sync::Arc::new(
-        joint_time_covariate_design(&prepared.time_design_derivative_exit, None, p)
-            .map_err(FitFailure::invariant)?,
-    );
+    let joint = |design, covariates| {
+        joint_time_covariate_design(design, covariates, p)
+            .map(std::sync::Arc::new)
+            .map_err(FitFailure::invariant)
+    };
+    let x_entry = joint(&time.x_entry_time, Some(dense_cov_design))?;
+    let x_exit = joint(&time.x_exit_time, Some(dense_cov_design))?;
+    let x_derivative = joint(&time.x_derivative_time, None)?;
 
+    let initial_log_lambdas = Array1::from_vec(survival_transformation_log_lambdas(penalty_blocks)?);
     let mut family_blocks = Vec::with_capacity(cause_count);
     let mut block_specs = Vec::with_capacity(cause_count);
     for cause in 0..cause_count {
         let cause_code = (cause + 1) as u8;
-        let event_target = spec
-            .event_target
-            .mapv(|observed| u8::from(observed == cause_code));
         family_blocks.push(crate::survival::CauseSpecificRoystonParmarBlock {
             age_entry: spec.age_entry.clone(),
             age_exit: spec.age_exit.clone(),
-            event_target,
+            event_target: spec
+                .event_target
+                .mapv(|observed| u8::from(observed == cause_code)),
             sampleweight: spec.weights.clone(),
             x_entry: std::sync::Arc::clone(&x_entry),
             x_exit: std::sync::Arc::clone(&x_exit),
             x_derivative: std::sync::Arc::clone(&x_derivative),
-            offset_eta_entry: prepared.eta_offset_entry.clone() + &spec.covariate_offset,
-            offset_eta_exit: prepared.eta_offset_exit.clone() + &spec.covariate_offset,
-            offset_derivative_exit: prepared.derivative_offset_exit.clone(),
-            derivative_floor,
-            // Non-Weibull survival uses the structural monotone I-spline time
-            // basis (`set_structural_monotonicity` above), so its leading
-            // `p_time_total` columns get the domain-wide coefficient cone
-            // `β_j ≥ 0`. The parametric Weibull `log t` baseline is not an
-            // I-spline monotone block, so it carries no structural cone here.
+            offset_eta_entry: fixed.entry.clone(),
+            offset_eta_exit: fixed.exit.clone(),
+            offset_derivative_exit: fixed.derivative.clone(),
+            derivative_floor: survival_derivative_guard_for_likelihood(spec.likelihood_mode),
+            // The I-spline baseline rises when its coefficients are nonnegative. A
+            // Weibull baseline is one `log t` column and has no such cone.
             structural_time_columns: if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
                 0
             } else {
-                p_time_total
+                time.x_exit_time.ncols()
             },
         });
-
-        let mut penalties = Vec::with_capacity(penalty_blocks.len());
-        let mut nullspace_dims = Vec::with_capacity(penalty_blocks.len());
-        let mut initial_log_lambdas = Array1::<f64>::zeros(penalty_blocks.len());
-        for (penalty_idx, block) in penalty_blocks.iter().enumerate() {
-            if block.range.end > p || block.range.start > block.range.end {
-                return Err(WorkflowError::SchemaMismatch {
-                    reason: "cause-specific survival penalty range is out of bounds".to_string(),
-                }
-                .into());
-            }
-            let block_dim = block.range.end - block.range.start;
-            if block.matrix.nrows() != block_dim || block.matrix.ncols() != block_dim {
-                return Err(WorkflowError::SchemaMismatch {
-                    reason: format!(
-                        "cause-specific survival penalty {penalty_idx} has shape {}x{} but range has width {block_dim}",
-                        block.matrix.nrows(),
-                        block.matrix.ncols()
-                    ),
-                }
-                .into());
-            }
-            penalties.push(
+        let penalties = penalty_blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, block)| {
                 PenaltyMatrix::Blockwise {
                     local: block.matrix.clone(),
                     col_range: block.range.clone(),
                     total_dim: p,
                 }
-                .with_precision_label(format!(
-                    "cause_specific_survival_cause_{}_penalty_{penalty_idx}",
-                    cause + 1
-                )),
-            );
-            nullspace_dims.push(block.nullspace_dim);
-            initial_log_lambdas[penalty_idx] = gam_problem::checked_log_strength(block.lambda)
-                .map_err(|error| {
-                    FitFailure::numerical(format!(
-                        "cause-specific survival penalty {penalty_idx} strength: {error}"
-                    ))
-                })?;
-        }
-        let beta_start = beta0_flat.slice(s![cause * p..(cause + 1) * p]).to_owned();
+                .with_precision_label(cause_specific_penalty_label(cause, idx))
+            })
+            .collect();
         // Cause-specific blocks share the same time-basis design `x_exit`
         // (the same I-spline evaluated at the same observed event times), so
         // the joint design carries K block-pairs of (near-)identical
@@ -3241,23 +3158,21 @@ fn fit_cause_specific_survival_transformation_custom(
         // into a degenerate near-zero column behind the family's back; the
         // penalty + line search at solve time still resolves any residual
         // near-collinearity.
-        let cause_priority =
-            100u8.saturating_add(u8::try_from(cause_count - cause).unwrap_or(u8::MAX));
-        let cause_jacobian = std::sync::Arc::new(AdditiveBlockJacobian {
-            design: std::sync::Arc::clone(&x_exit),
-            own_output: cause,
-            n_family_outputs: cause_count,
-        });
         block_specs.push(ParameterBlockSpec {
             name: format!("time_cause_{}", cause + 1),
             design: gam_linalg::matrix::DesignMatrix::from(std::sync::Arc::clone(&x_exit)),
-            offset: prepared.eta_offset_exit.clone() + &spec.covariate_offset,
+            offset: fixed.exit.clone(),
             penalties,
-            nullspace_dims,
-            initial_log_lambdas,
-            initial_beta: Some(beta_start),
-            gauge_priority: cause_priority,
-            jacobian_callback: Some(cause_jacobian),
+            nullspace_dims: penalty_blocks.iter().map(|block| block.nullspace_dim).collect(),
+            initial_log_lambdas: initial_log_lambdas.clone(),
+            initial_beta: Some(beta0.clone()),
+            gauge_priority: 100u8
+                .saturating_add(u8::try_from(cause_count - cause).unwrap_or(u8::MAX)),
+            jacobian_callback: Some(std::sync::Arc::new(AdditiveBlockJacobian {
+                design: std::sync::Arc::clone(&x_exit),
+                own_output: cause,
+                n_family_outputs: cause_count,
+            })),
             stacked_design: None,
             stacked_offset: None,
         });
@@ -3279,7 +3194,7 @@ fn fit_cause_specific_survival_transformation_custom(
     let rho_prior = cause_specific_survival_rho_prior(
         cause_count,
         penalty_blocks.len(),
-        penalty_block_gamma_priors,
+        &spec.penalty_block_gamma_priors,
     )
     // The Gamma precision hyperpriors are the caller's configuration.
     .map_err(FitFailure::input)?;
@@ -3289,56 +3204,17 @@ fn fit_cause_specific_survival_transformation_custom(
         &fit_options,
         rho_prior,
     )
-        .map_err(|err| {
-            FitFailure::from(err).context("cause-specific survival custom-family fit failed")
-        })?;
+    .map_err(|err| {
+        FitFailure::from(err).context("cause-specific survival custom-family fit failed")
+    })?;
     fit.likelihood_family = Some(LikelihoodSpec::royston_parmar());
-    let time_basis = crate::survival::construction::SavedSurvivalTimeBasis::from_build(
-        &spec.time_build,
-        spec.time_anchor,
-    );
-    // Recover the FITTED Weibull baseline from the converged linear-time
-    // coefficients, mirroring the single-cause path (issues #689/#690). The
-    // seed `baseline_cfg` carried only the pre-fit pooled scale/shape
-    // (`shape = 1`, `scale = time-seed`), so any caller reading
-    // `fit.baseline_cfg.scale/shape` to reconstruct `H = (t/scale)^shape`
-    // would build the CIF from the uninitialized baseline and collapse it to
-    // null. For Weibull the time basis is the single-column
-    // `log t` linear basis whose per-cause coefficient carries the
-    // log-cumulative-hazard slope. #2301 dropped the redundant `[1, ·]` constant
-    // column (it was exactly confounded with the covariate intercept, which
-    // absorbs the Weibull location, and left the penalized Hessian singular), so
-    // the fitted scale is the identified anchor (`scale = anchor`) and the shape
-    // is the sole slope coefficient `beta[0]` (issue #899). The shared
-    // `SurvivalBaselineConfig` holds a
-    // single (scale, shape), so we report the first cause's fitted baseline as
-    // the representative shared value — the same pooled-baseline convention the
-    // seed used, but post-fit rather than uninitialized.
-    let fitted_baseline_cfg = if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
-        let first_block = fit.blocks.first().ok_or_else(|| {
-            FitFailure::invariant("cause-specific survival fit produced no coefficient blocks")
-        })?;
-        let time_beta = first_block
-            .beta
-            .slice(s![..spec.time_build.x_exit_time.ncols()])
-            .to_owned();
-        fitted_weibull_baseline_from_linear_time_beta(&time_beta, spec.time_anchor).ok_or_else(|| {
-            FitFailure::numerical(
-                "failed to recover fitted Weibull scale/shape from the cause-specific linear time coefficients",
-            )
-        })?
-    } else {
-        baseline_cfg
-    };
     drop(joint_design_charge);
-    Ok(SurvivalTransformationFitResult {
-        fit,
-        resolvedspec,
-        baseline_cfg: fitted_baseline_cfg,
-        likelihood_mode: spec.likelihood_mode,
-        time_basis,
-        time_base_ncols: spec.time_build.x_exit_time.ncols(),
-    })
+    Ok(fit)
+}
+
+/// The name of one cause's penalty, which `penalty_block_gamma_priors` addresses.
+fn cause_specific_penalty_label(cause: usize, penalty_idx: usize) -> String {
+    format!("cause_specific_survival_cause_{}_penalty_{penalty_idx}", cause + 1)
 }
 
 /// `[time | covariates]`, or `[time | 0]` when `covariates` is `None`, written straight
@@ -3403,10 +3279,7 @@ fn cause_specific_survival_rho_prior(
     let mut priors = Vec::<gam_problem::RhoPrior>::with_capacity(cause_count * penalty_count);
     for cause in 0..cause_count {
         for penalty_idx in 0..penalty_count {
-            let label = format!(
-                "cause_specific_survival_cause_{}_penalty_{penalty_idx}",
-                cause + 1
-            );
+            let label = cause_specific_penalty_label(cause, penalty_idx);
             if let Some((shape, rate)) = keyed.get(&label) {
                 consumed.push(label);
                 priors.push(gam_problem::RhoPrior::GammaPrecision {
@@ -3426,9 +3299,7 @@ fn cause_specific_survival_rho_prior(
     if !unknown.is_empty() {
         let available = (0..cause_count)
             .flat_map(|cause| {
-                (0..penalty_count).map(move |idx| {
-                    format!("cause_specific_survival_cause_{}_penalty_{idx}", cause + 1)
-                })
+                (0..penalty_count).map(move |idx| cause_specific_penalty_label(cause, idx))
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -3524,7 +3395,7 @@ fn persistent_survival_transformation_key(
     spec: &SurvivalTransformationTermSpec,
     baseline_cfg: &crate::survival::construction::SurvivalBaselineConfig,
     dense_cov_design: ArrayView2<'_, f64>,
-    prepared: &PreparedSurvivalTimeStack,
+    fixed: &SurvivalFixedPredictor,
     penalty_blocks: &[crate::survival::PenaltyBlock],
     opts: &gam_solve::pirls::WorkingModelPirlsOptions,
     n_cols: usize,
@@ -3585,14 +3456,13 @@ fn persistent_survival_transformation_key(
     hash_workflow_array_view(&mut hasher, spec.age_exit.view());
     hash_workflow_u8_array(&mut hasher, spec.event_target.view());
     hash_workflow_array_view(&mut hasher, spec.weights.view());
-    hash_workflow_array_view(&mut hasher, spec.covariate_offset.view());
     hash_workflow_array2(&mut hasher, dense_cov_design);
-    hash_workflow_array_view(&mut hasher, prepared.eta_offset_entry.view());
-    hash_workflow_array_view(&mut hasher, prepared.eta_offset_exit.view());
-    hash_workflow_array_view(&mut hasher, prepared.derivative_offset_exit.view());
-    hash_workflow_design_matrix(&mut hasher, &prepared.time_design_entry)?;
-    hash_workflow_design_matrix(&mut hasher, &prepared.time_design_exit)?;
-    hash_workflow_design_matrix(&mut hasher, &prepared.time_design_derivative_exit)?;
+    hash_workflow_array_view(&mut hasher, fixed.entry.view());
+    hash_workflow_array_view(&mut hasher, fixed.exit.view());
+    hash_workflow_array_view(&mut hasher, fixed.derivative.view());
+    hash_workflow_design_matrix(&mut hasher, &spec.time_build.x_entry_time)?;
+    hash_workflow_design_matrix(&mut hasher, &spec.time_build.x_exit_time)?;
+    hash_workflow_design_matrix(&mut hasher, &spec.time_build.x_derivative_time)?;
     hasher.write_usize(penalty_blocks.len());
     for block in penalty_blocks {
         hasher.write_f64(block.lambda);
@@ -3674,17 +3544,19 @@ fn store_survival_transformation_persistent_warm_start(
     })
 }
 
+/// A log cumulative hazard that is a parametric baseline plus a monotone time spline (or
+/// for a Weibull fit `shape · log t`) plus the covariate terms, for one hazard or for one
+/// hazard per cause.
 pub(crate) fn fit_survival_transformation_model(
     request: SurvivalTransformationFitRequest<'_>,
 ) -> Result<SurvivalTransformationFitResult, FitFailure> {
-    use crate::survival::{PenaltyBlock, PenaltyBlocks, SurvivalMonotonicityPenalty, SurvivalSpec};
+    use crate::survival::{PenaltyBlocks, SurvivalTimeCovarInputs, WorkingModelSurvival};
 
     let SurvivalTransformationFitRequest {
         data,
         mut spec,
         persistent_warm_start_store,
     } = request;
-    let mut baseline_cfg = spec.baseline_cfg.clone();
     let covariate_design = build_term_collection_design(data, &spec.covariate_spec)
         .map_err(|err| {
             let reason = err.to_string();
@@ -3702,8 +3574,8 @@ pub(crate) fn fit_survival_transformation_model(
     // exit, as the offset does, and not the time derivative.
     spec.covariate_offset = covariate_design
         .compose_offset(spec.covariate_offset.view(), "survival covariate block")?;
-    // Densified once, on the governor's ledger, and shared by every working model
-    // the baseline search builds rather than copied into each one (#2900).
+    // Densified once, on the governor's ledger, and shared by every model that reads
+    // it (#2900).
     let dense_cov_design = std::sync::Arc::new(
         covariate_design
             .design
@@ -3711,490 +3583,366 @@ pub(crate) fn fit_survival_transformation_model(
             .try_to_dense_by_chunks("survival transformation covariate design")
             .map_err(FitFailure::input)?,
     );
-    let p_cov = dense_cov_design.ncols();
     let cause_count = crate::survival::cause_count_from_event_codes(spec.event_target.view())
         .map_err(|err| FitFailure::raised(err.failure_category(), err.to_string()))?;
-    let exact_derivative_guard = survival_derivative_guard_for_likelihood(spec.likelihood_mode);
+    let time = &spec.time_build;
+    let p_time = time.x_exit_time.ncols();
+    let p_cov = dense_cov_design.ncols();
+    let intercept_column = (!covariate_design.intercept_range.is_empty())
+        .then(|| p_time + covariate_design.intercept_range.start);
 
-    let build_working_model =
-        |candidate: &crate::survival::construction::SurvivalBaselineConfig| {
-            let prepared = prepare_survival_time_stack(
-                &spec.age_entry,
-                &spec.age_exit,
-                candidate,
-                spec.likelihood_mode,
-                None,
-                spec.time_anchor,
-                exact_derivative_guard,
-                &spec.time_build,
-                None,
-                None,
+    // The penalties are the time and covariate smoothing blocks, each at a strength the
+    // outer search selects (#563, #565). A block starts at its natural scale: the log
+    // ratio of its design's mean Gram diagonal to its own mean diagonal. No fixed ridge
+    // is added (#2670): a direction the likelihood does not identify is refused, not
+    // pinned by a prior nobody asked for.
+    let time_seeds = crate::survival::marginal_slope::time_block_log_lambda_seeds(
+        &time.x_exit_time,
+        &time.penalties,
+        0,
+    )
+    .map_err(FitFailure::unclassified)?;
+    let mut penalty_blocks = Vec::<PenaltyBlock>::new();
+    for (idx, (penalty, log_lambda)) in time.penalties.iter().zip(time_seeds).enumerate() {
+        penalty_blocks.push(PenaltyBlock {
+            matrix: penalty.clone(),
+            lambda: log_lambda.exp(),
+            range: 0..p_time,
+            nullspace_dim: time.nullspace_dims.get(idx).copied().unwrap_or(0),
+        });
+    }
+    for block in crate::survival::covariate_penalty_blocks(
+        &covariate_design.penalties,
+        &covariate_design.nullspace_dims,
+        p_cov,
+        p_time,
+    ) {
+        // A seed refuses a block with no usable Gram scale, a degenerate
+        // design the caller's data produced (#2937).
+        let log_lambda = crate::survival::marginal_slope::block_log_lambda_seeds(
+            &covariate_design.design,
+            [block.matrix],
+        )
+        .map_err(FitFailure::input)?[0];
+        penalty_blocks.push(PenaltyBlock {
+            matrix: block.matrix.clone(),
+            lambda: log_lambda.exp(),
+            range: block.range,
+            nullspace_dim: block.nullspace_dim,
+        });
+    }
+
+    let mut beta0 = Array1::<f64>::zeros(p_time + p_cov);
+    let lower_bounds = if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
+        let (scale, shape) = spec.weibull_seed.ok_or_else(|| {
+            FitFailure::invariant("weibull survival fit missing scale/shape seed")
+        })?;
+        // The one time column is `log t` and carries the shape. The location
+        // `−shape·log(scale)` lives in the model's intercept (#2301).
+        let intercept = intercept_column.ok_or_else(|| {
+            FitFailure::input(
+                "weibull survival fit requires a mean intercept to carry the baseline \
+                 location, but the covariate design has none (the formula removes the \
+                 intercept, e.g. `~ x - 1`, and no term spans the constant)",
             )
-            // Baseline offsets and the derivative guard each refuse for a
-            // different reason (#2937).
-            .map_err(FitFailure::unclassified)?;
-            let mut eta_offset_entry = prepared.eta_offset_entry.clone();
-            let mut eta_offset_exit = prepared.eta_offset_exit.clone();
-            eta_offset_entry += &spec.covariate_offset;
-            eta_offset_exit += &spec.covariate_offset;
-            let p_time_total = prepared.time_design_exit.ncols();
-            let p = p_time_total + p_cov;
-            let mut penalty_blocks = Vec::<PenaltyBlock>::new();
-            // Each block's REML starting strength is its natural scale: the log
-            // ratio of its design's mean Gram diagonal to the penalty's mean
-            // diagonal. It is a starting point for the outer search, never an
-            // estimate.
-            if let Some(time_log_lambdas) = prepared.time_initial_log_lambdas.as_ref() {
-                for (idx, penalty) in prepared.time_penalties.iter().enumerate() {
-                    if penalty.nrows() == p_time_total && penalty.ncols() == p_time_total {
-                        penalty_blocks.push(PenaltyBlock {
-                            matrix: penalty.clone(),
-                            lambda: time_log_lambdas[idx].exp(),
-                            range: 0..p_time_total,
-                            nullspace_dim: prepared
-                                .time_nullspace_dims
-                                .get(idx)
-                                .copied()
-                                .unwrap_or(0),
-                        });
-                    }
-                }
-            }
-            // Covariate-smooth penalties (e.g. `s(x)`, `s(group, bs="re")`
-            // frailty) live in the covariate term-collection design; the survival
-            // transformation fit stacks the covariate columns at
-            // `p_time_total..p`, so each covariate penalty's local block maps to
-            // the joint range `p_time_total + col_range`. Penalizing them here is
-            // what lets the frailty / covariate smooths shrink; like the time
-            // blocks they are REML-selected smoothing blocks (issues #563/#565).
-            // Only zero-prior-mean blocks are admissible as a plain quadratic
-            // `λ βᵀSβ`; a non-zero centering would need an offset the survival
-            // PenaltyBlock does not model, so such a block is not mis-applied
-            // and its columns stay unpenalized.
-            for block in crate::survival::covariate_penalty_blocks(
-                &covariate_design.penalties,
-                &covariate_design.nullspace_dims,
-                p_cov,
-                p_time_total,
-            ) {
-                // A seed refuses a block with no usable Gram scale, a degenerate
-                // design the caller's data produced (#2937).
-                let log_lambda = crate::survival::marginal_slope::block_log_lambda_seeds(
-                    &covariate_design.design,
-                    [block.matrix],
-                )
-                .map_err(FitFailure::input)?[0];
-                penalty_blocks.push(PenaltyBlock {
-                    matrix: block.matrix.clone(),
-                    lambda: log_lambda.exp(),
-                    range: block.range,
-                    nullspace_dim: block.nullspace_dim,
-                });
-            }
-            // The penalty set is exactly the time + covariate smoothing blocks
-            // above, every one of them REML-selected. No fixed-λ identity ridge is
-            // appended (#2670): such a ridge was a penalty on the coefficients, not
-            // on the fitted function, at a strength no criterion chose, and it
-            // entered the fit's objective, its LAML normalizer, its edf and its
-            // posterior covariance. `WorkingModelSurvival::update_state` states the
-            // invariant this relies on: indefinite or rank-deficient curvature
-            // along the Newton path is the solver's Levenberg–Marquardt damping's
-            // problem, so the converged estimator is a stationary point of the
-            // exact penalized likelihood. A design whose likelihood does not
-            // identify a coefficient direction is then refused (the LAML Hessian
-            // is not positive definite) instead of being silently pinned by a
-            // `1e-6` prior — a construction defect belongs to the identifiability
-            // audit, not to the objective.
-            // The time designs are densified on the governor's ledger and moved into
-            // the working model, and the covariate design is shared. The model used
-            // to copy each view again on every baseline-search evaluation (#2900).
-            let dense_time_entry = prepared
-                .time_design_entry
-                .try_to_dense_by_chunks("survival transformation entry time design")
-                .map_err(FitFailure::input)?;
-            let dense_time_exit = prepared
-                .time_design_exit
-                .try_to_dense_by_chunks("survival transformation exit time design")
-                .map_err(FitFailure::input)?;
-            let dense_time_derivative = prepared
-                .time_design_derivative_exit
-                .try_to_dense_by_chunks("survival transformation derivative time design")
-                .map_err(FitFailure::input)?;
-            let event_competing = Array1::<u8>::zeros(spec.event_target.len());
-            // `spec.event_target` carries *cause labels* (0 = censored, k = cause k).
-            // The shared baseline working model is a single-hazard Royston-Parmar
-            // model whose binary `event_target` contract is {0, 1}. For the pooled
-            // baseline that seeds scale/shape across all causes, every observed event
-            // (any cause) informs the shared baseline hazard, so collapse cause labels
-            // to a {0, 1} any-event indicator. The per-cause specialization (event for
-            // cause k vs. competing-cause-as-censored) happens later when the
-            // cause-specific blocks are built.
-            let baseline_event_indicator = spec.event_target.mapv(|label| u8::from(label > 0));
-            let mut model =
-                crate::survival::royston_parmar::working_model_from_time_covariateshared(
-                    PenaltyBlocks::new(penalty_blocks.clone()),
-                    SurvivalMonotonicityPenalty { tolerance: 0.0 },
-                    SurvivalSpec::Net,
-                    crate::survival::royston_parmar::RoystonParmarSharedTimeCovariateInputs {
-                        age_entry: spec.age_entry.view(),
-                        age_exit: spec.age_exit.view(),
-                        event_target: baseline_event_indicator.view(),
-                        event_competing: event_competing.view(),
-                        weights: spec.weights.view(),
-                        time_entry: dense_time_entry,
-                        time_exit: dense_time_exit,
-                        time_derivative: dense_time_derivative,
-                        covariates: std::sync::Arc::clone(&dense_cov_design),
-                        monotonicity_constraint_rows: None,
-                        monotonicity_constraint_offsets: None,
-                        eta_offset_entry: Some(eta_offset_entry.view()),
-                        eta_offset_exit: Some(eta_offset_exit.view()),
-                        derivative_offset_exit: Some(prepared.derivative_offset_exit.view()),
-                    },
-                )
-                .map_err(|err| {
-                    FitFailure::raised(
-                        err.failure_category(),
-                        format!("failed to construct survival model: {err}"),
-                    )
-                })?;
-            if spec.likelihood_mode != SurvivalLikelihoodMode::Weibull {
-                model
-                    .set_structural_monotonicity(true, p_time_total)
-                    .map_err(|err| {
-                        FitFailure::from(err).context("failed to enable structural monotonicity")
-                    })?;
-            }
-            let mut beta0 = Array1::<f64>::zeros(p);
-            if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
-                let (scale, shape) = spec
-                    .weibull_seed
-                    .ok_or_else(|| {
-                        FitFailure::raised(
-                            gam_problem::FailureCategory::Invariant,
-                            "weibull survival fit missing scale/shape seed",
-                        )
-                    })?;
-                // #2301: the built-in Weibull time basis is now a single `log t`
-                // column carrying the shape. The `−shape·log_scale` LOCATION that
-                // the dropped constant column used to seed is folded into the mean
-                // intercept instead. This REQUIRES the covariate block to carry an
-                // intercept to absorb the location. A formula whose terms leave no
-                // model constant (`~ x - 1` with nothing spanning 1, i.e.
-                // `ModelLevel::NoIntercept`) gives the location no home, so the fit
-                // refuses below rather than mis-seed a singular direction.
-                if p_time_total < 1 {
-                    return Err(FitFailure::raised(
-                        gam_problem::FailureCategory::Invariant,
-                        format!(
-                            "weibull built-in time basis has {p_time_total} columns but needs 1 for the shape"
-                        ),
-                    ));
-                }
-                if covariate_design.intercept_range.is_empty() {
-                    return Err(FitFailure::raised(
-                        gam_problem::FailureCategory::Input,
-                        "weibull survival fit requires a mean intercept to carry the baseline \
-                         location, but the covariate design has none (the formula removes the \
-                         intercept, e.g. `~ x - 1`, and no term spans the constant)",
-                    ));
-                }
-                beta0[0] = shape;
-                let intercept_col = p_time_total + covariate_design.intercept_range.start;
-                beta0[intercept_col] = -shape * scale.ln();
-            }
-            let structural_lower_bounds =
-                if spec.likelihood_mode != SurvivalLikelihoodMode::Weibull && p_time_total > 0 {
-                    let mut lb = Array1::from_elem(p, f64::NEG_INFINITY);
-                    for j in 0..p_time_total {
-                        lb[j] = 0.0;
-                        beta0[j] = 1e-4;
-                    }
-                    Some(lb)
-                } else {
-                    None
-                };
-            Ok::<_, FitFailure>((prepared, penalty_blocks, beta0, structural_lower_bounds, model))
-        };
+        })?;
+        beta0[0] = shape;
+        beta0[intercept] = -shape * scale.ln();
+        None
+    } else {
+        // The I-spline baseline rises when its coefficients are nonnegative. The start
+        // lies just inside that cone.
+        beta0.slice_mut(s![..p_time]).fill(1e-4);
+        let mut bounds = Array1::from_elem(beta0.len(), f64::NEG_INFINITY);
+        bounds.slice_mut(s![..p_time]).fill(0.0);
+        Some(bounds)
+    };
 
-    if let Some(direct_sum) = crate::survival::construction::weibull_scaffold_direct_sum(
-        &baseline_cfg,
-        &spec.time_build,
+    // A Weibull scaffold lies in the span of the location's constant and a flat,
+    // cone-interior direction of the I-spline block, so the model space is the Linear
+    // target's and there is nothing to search (`weibull_scaffold_direct_sum`).
+    let direct_sum = crate::survival::construction::weibull_scaffold_direct_sum(
+        &spec.baseline_cfg,
+        time,
         true,
         spec.covariate_spec.level,
-    ) {
-        // The Weibull scaffold lies in span{1, log t} = the location's constant
-        // plus a flat, cone-interior direction of the I-spline time block, so
-        // the fit's model space is exactly the Linear-target one and there is
-        // no θ to search (Thm 5.1; see `weibull_scaffold_direct_sum`).
-        baseline_cfg = direct_sum;
-    } else if baseline_cfg.target != SurvivalBaselineTarget::Linear {
-        // Exact-curvature search over the baseline shape params (weibull
-        // scale/shape; gompertz rate/shape; gompertz-makeham rate/shape/makeham).
-        //
-        // The cost optimized here is the *profile penalized NLL*
-        //   V(θ) = 0.5·deviance(β̂(θ); o(θ)) + 0.5·β̂ᵀSβ̂   (= survival_working_reml_score),
-        // where the baseline θ enters the transformation working model only
-        // through the three additive time-block offsets
-        //   o_E(θ) = η_target(age_entry), o_X(θ) = η_target(age_exit),
-        //   o_D(θ) = d/dt η_target |_{age_exit}.
-        // β̂(θ) is the (constrained) PIRLS optimum, so ∂V/∂β = 0 there and by the
-        // envelope theorem dV/dθ_k = ∂V/∂θ_k|_{β=β̂} — the explicit partial holding
-        // β̂ fixed. The active-set inequality constraints {β_j ≥ 0} carry no
-        // θ-dependence, so the constrained envelope identity is unchanged. That
-        // explicit partial is exactly the residual×offset-partial contraction
-        //   dV/dθ_k = Σ_i r^X_i ∂o_X_i/∂θ_k + r^E_i ∂o_E_i/∂θ_k + r^D_i ∂o_D_i/∂θ_k,
-        // with r^* = WorkingModelSurvival::offset_channel_residuals(β̂) and the
-        // η-channel offset partials supplied by baseline_offset_theta_partials
-        // (contracted by baseline_chain_rule_gradient). See the derivation header
-        // on baseline_chain_rule_gradient. Only scaffolds outside the Weibull
-        // direct sum reach this search (Gompertz / Gompertz-Makeham shapes, a
-        // non-I-spline time basis, or no model constant), where θ is not
-        // absorbed by the time block.
-        // The search takes text (survival construction), so a candidate's
-        // failure is kept typed here (#2937). The outer engine never retries a
-        // thrown objective error: it ends the search, so the kept failure is the
-        // one that stopped it.
-        let candidate_failure = std::cell::RefCell::new(None::<FitFailure>);
-        let stop_on = |failure: FitFailure| {
-            let reason = failure.to_string();
-            *candidate_failure.borrow_mut() = Some(failure);
-            reason
-        };
-        baseline_cfg = optimize_survival_baseline_config(
-            &baseline_cfg,
-            spec.age_exit.view(),
-            "workflow survival transformation baseline",
-            |candidate| {
-                let (_, _, beta0, structural_lower_bounds, mut model) =
-                    build_working_model(candidate).map_err(stop_on)?;
-                let opts = gam_solve::pirls::WorkingModelPirlsOptions {
-                    max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
-                    convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
-                    max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
-                    firth_bias_reduction: false,
-                    coefficient_lower_bounds: structural_lower_bounds.clone(),
-                    linear_constraints: None,
-                    initial_lm_lambda: None,
-                };
-                // The candidate is the search's own point on its domain.
-                let parameter_checkpoint = survival_baseline_parameter_checkpoint(candidate)
-                    .map_err(|reason| stop_on(FitFailure::invariant(reason)))?;
-                let summary = gam_solve::pirls::runworking_model_pirls(
-                    &mut model,
-                    gam_problem::Coefficients::new(beta0),
-                    &opts,
-                    Some(&mut |info: &gam_solve::pirls::WorkingModelIterationInfo| {
-                        log::trace!(
-                            "[SURV-BASELINE pirls] parameter_checkpoint={:?} iter={} \
-                                 deviance={:.6e} |grad|={:.6e} step={:.3e} halvings={}",
-                            parameter_checkpoint,
-                            info.iteration,
-                            info.deviance,
-                            info.gradient_norm,
-                            info.step_size,
-                            info.step_halving
-                        );
-                    }),
-                )
-                .map_err(|error| {
-                    stop_on(
-                        FitFailure::from(error)
-                            .context(format!(
-                                "survival baseline PIRLS failed at parameter_checkpoint=\
-                                 {parameter_checkpoint:?}"
-                            ))
-                            .annotated("no fit was minted"),
-                    )
-                })?;
-                require_certified_survival_pirls(
-                    &summary,
-                    "survival transformation baseline profile",
-                    &parameter_checkpoint,
-                    None,
-                )
-                .map_err(|reason| {
-                    stop_on(FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))
-                })?;
-                let beta = summary.beta.as_ref().to_owned();
-                let state = model.update_state(&beta).map_err(|err| {
-                    stop_on(FitFailure::from(err).context("failed to evaluate survival baseline candidate"))
-                })?;
-                let cost = state.penalized_objective();
-                let residuals = model.offset_channel_residuals(&beta).map_err(|err| {
-                    stop_on(
-                        FitFailure::from(err)
-                            .context("failed to form survival baseline offset residuals"),
-                    )
-                })?;
-                let gradient = baseline_chain_rule_gradient(
-                    spec.age_entry.view(),
-                    spec.age_exit.view(),
-                    // RP transformation has no interval upper-bound channel;
-                    // `residuals.right` is all-zero so `age_exit` is an unconsulted
-                    // placeholder for `age_right`.
-                    spec.age_exit.view(),
-                    candidate,
-                    &residuals,
-                )
-                .map_err(|reason| stop_on(FitFailure::unclassified(reason)))?
-                .ok_or_else(|| {
-                    stop_on(FitFailure::invariant(
-                        "workflow survival transformation baseline unexpectedly has no theta gradient",
-                    ))
-                })?;
-                // `β̂` moves with θ, so the curvature is the implicit-response
-                // profile Hessian, on the face PIRLS certified (#3201).
-                let hessian = model
-                    .baseline_profile_theta_hessian(&beta, structural_lower_bounds.as_ref(), |age| {
-                        baseline_offset_theta_jets(age, candidate)
-                    })
-                    .map_err(|err| {
-                        stop_on(
-                            FitFailure::from(err)
-                                .context("failed to form the survival baseline θ-Hessian"),
-                        )
-                    })?;
-                Ok((cost, gradient, hessian))
-            },
+    );
+    let searches_baseline =
+        direct_sum.is_none() && spec.baseline_cfg.target != SurvivalBaselineTarget::Linear;
+    let mut baseline_cfg = direct_sum.unwrap_or_else(|| spec.baseline_cfg.clone());
+    let mut fixed = SurvivalFixedPredictor::at(&spec, &baseline_cfg)?;
+
+    // One hazard for an event of any cause. It is the model of a single-hazard fit, and
+    // the pooled model in which competing causes find their shared baseline.
+    let dense = |design: &gam_linalg::matrix::DesignMatrix| {
+        design
+            .try_to_dense_by_chunks("survival transformation time design")
+            .map_err(FitFailure::input)
+    };
+    let any_event = spec.event_target.mapv(|label| u8::from(label > 0));
+    let mut model = WorkingModelSurvival::from_time_and_covariates(
+        SurvivalTimeCovarInputs {
+            age_entry: spec.age_entry.view(),
+            age_exit: spec.age_exit.view(),
+            event_target: any_event.view(),
+            sampleweight: spec.weights.view(),
+            time_entry: dense(&time.x_entry_time)?,
+            time_exit: dense(&time.x_exit_time)?,
+            time_derivative: dense(&time.x_derivative_time)?,
+            covariates: std::sync::Arc::clone(&dense_cov_design),
+        },
+        fixed.view(),
+        PenaltyBlocks::new(penalty_blocks.clone()),
+    )
+    .map_err(|err| {
+        FitFailure::raised(
+            err.failure_category(),
+            format!("failed to construct survival model: {err}"),
         )
-        // A candidate that stopped the search raises its own failure. Otherwise
-        // the search's typed verdict, or its configuration refusal, stands.
-        .map_err(|search| candidate_failure.take().unwrap_or_else(|| FitFailure::from(search)))?;
+    })?;
+    if lower_bounds.is_some() {
+        model
+            .set_structural_monotonicity(true, p_time)
+            .map_err(|err| {
+                FitFailure::from(err).context("failed to enable structural monotonicity")
+            })?;
     }
 
-    let (prepared, mut penalty_blocks, beta0, structural_lower_bounds, mut model) =
-        build_working_model(&baseline_cfg)?;
-    if cause_count > 1 || !spec.penalty_block_gamma_priors.is_empty() {
-        let beta0_flat = replicate_pooled_baseline_seed_per_cause(beta0.view(), cause_count);
-        return fit_cause_specific_survival_transformation_custom(
-            &spec,
-            resolvedspec,
-            baseline_cfg,
-            prepared,
-            &dense_cov_design,
-            penalty_blocks,
-            beta0_flat,
-            exact_derivative_guard,
-            &spec.penalty_block_gamma_priors,
-            persistent_warm_start_store.clone(),
-        );
+    if searches_baseline {
+        baseline_cfg = profile_survival_baseline(&spec, &mut model, &beta0, lower_bounds.as_ref())?;
+        fixed = SurvivalFixedPredictor::at(&spec, &baseline_cfg)?;
+        model
+            .set_baseline_offsets(fixed.view())
+            .map_err(FitFailure::from)?;
     }
-    // REML/LAML-select the time-smoothing λ (issue #563). With λ pinned at its
-    // seed the monotone I-spline baseline oversmooths toward an affine
-    // log-cumulative-hazard; selecting λ from the survival LAML lets it recover
-    // real curvature. The inner solve keeps the structural γ ≥ 0 box at every
-    // candidate, so the constrained optimum stays valid. The selected λ is written
-    // back into both the working model and `penalty_blocks` so the final fit,
-    // edf, and warm-start cache all use the data-adaptive value.
-    let (
-        survival_outer_iterations,
-        survival_outer_certificate,
-        survival_outer_hessian,
-        survival_outer_gradient,
-        selected_mode,
-    ) = if let Some(selection) = optimize_survival_transformation_smoothing(
+
+    let (fit, time_beta) = if cause_count > 1 || !spec.penalty_block_gamma_priors.is_empty() {
+        drop(model);
+        let fit = fit_cause_specific_hazards(
+            &spec,
+            cause_count,
+            &dense_cov_design,
+            &fixed,
+            &penalty_blocks,
+            &beta0,
+            persistent_warm_start_store,
+        )?;
+        // The saved baseline holds one scale and shape, so the first cause's stand for
+        // all; prediction reads each cause's own coefficients.
+        let first = fit.blocks.first().ok_or_else(|| {
+            FitFailure::invariant("cause-specific survival fit produced no coefficient blocks")
+        })?;
+        let time_beta = first.beta.slice(s![..p_time]).to_owned();
+        (fit, time_beta)
+    } else {
+        fit_single_hazard(
+            &spec,
+            &baseline_cfg,
+            &dense_cov_design,
+            &fixed,
+            model,
+            penalty_blocks,
+            beta0,
+            lower_bounds,
+            intercept_column,
+            persistent_warm_start_store,
+        )?
+    };
+    // A Weibull fit's scale and shape are its fitted time coefficient, not the start
+    // (#689, #690, #899).
+    if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
+        baseline_cfg = fitted_weibull_baseline_from_linear_time_beta(&time_beta, spec.time_anchor)
+            .ok_or_else(|| {
+                FitFailure::numerical(
+                    "failed to recover fitted Weibull scale/shape from the linear time coefficients",
+                )
+            })?;
+    }
+    Ok(SurvivalTransformationFitResult {
+        fit,
+        resolvedspec,
+        baseline_cfg,
+        likelihood_mode: spec.likelihood_mode,
+        time_basis: crate::survival::construction::SavedSurvivalTimeBasis::from_build(
+            &spec.time_build,
+            spec.time_anchor,
+        ),
+        time_base_ncols: p_time,
+    })
+}
+
+/// The baseline parameters `θ` (Gompertz rate and shape, with a Makeham term, or a Weibull
+/// scaffold outside the direct sum) that minimize the penalized deviance
+/// `V(θ) = ½·deviance(β̂(θ)) + ½·β̂ᵀSβ̂` at the penalties' starting strengths.
+///
+/// `θ` enters `model` only through its three offset columns. `β̂(θ)` is the constrained
+/// inner optimum and its bounds do not depend on `θ`, so by the envelope theorem the
+/// gradient is the explicit partial at fixed `β̂`: the offset-channel residuals contracted
+/// with the offsets' own derivatives ([`baseline_chain_rule_gradient`]). The curvature does
+/// follow `β̂`, on the face the inner solve certified (#3201).
+fn profile_survival_baseline(
+    spec: &SurvivalTransformationTermSpec,
+    model: &mut crate::survival::WorkingModelSurvival,
+    beta0: &Array1<f64>,
+    lower_bounds: Option<&Array1<f64>>,
+) -> Result<crate::survival::construction::SurvivalBaselineConfig, FitFailure> {
+    let options = survival_pirls_options(lower_bounds);
+    // The search takes text (survival construction), so a candidate's failure is kept
+    // typed here (#2937). The outer engine never retries a thrown objective error: it
+    // ends the search, so the kept failure is the one that stopped it.
+    let mut candidate_failure = None::<FitFailure>;
+    let mut evaluate = |candidate: &crate::survival::construction::SurvivalBaselineConfig| {
+        // The candidate is the search's own point on its domain.
+        let checkpoint =
+            crate::survival::construction::survival_baseline_theta_from_config(candidate)
+                .map_err(FitFailure::invariant)?
+                .map_or_else(Vec::new, |theta| theta.to_vec());
+        model
+            .set_baseline_offsets(SurvivalFixedPredictor::at(spec, candidate)?.view())
+            .map_err(FitFailure::from)?;
+        let summary =
+            run_survival_pirls(model, beta0.clone(), &options, "survival baseline profile")
+                .map_err(|error| {
+                    FitFailure::from(error)
+                        .context(format!(
+                            "survival baseline PIRLS failed at parameter_checkpoint={checkpoint:?}"
+                        ))
+                        .annotated("no fit was minted")
+                })?;
+        require_certified_survival_pirls(
+            &summary,
+            "survival transformation baseline profile",
+            &checkpoint,
+            None,
+        )
+        .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
+        let beta: &Array1<f64> = summary.beta.as_ref();
+        let state = model.update_state(beta).map_err(|err| {
+            FitFailure::from(err).context("failed to evaluate survival baseline candidate")
+        })?;
+        let residuals = model.offset_channel_residuals(beta).map_err(|err| {
+            FitFailure::from(err).context("failed to form survival baseline offset residuals")
+        })?;
+        let gradient = baseline_chain_rule_gradient(
+            spec.age_entry.view(),
+            spec.age_exit.view(),
+            // This likelihood has no interval upper bound: `residuals.right` is all
+            // zero, so the ages of that channel are not consulted.
+            spec.age_exit.view(),
+            candidate,
+            &residuals,
+        )
+        .map_err(FitFailure::unclassified)?
+        .ok_or_else(|| {
+            FitFailure::invariant("the searched survival baseline has no theta gradient")
+        })?;
+        let hessian = model
+            .baseline_profile_theta_hessian(beta, lower_bounds, |age| {
+                baseline_offset_theta_jets(age, candidate)
+            })
+            .map_err(|err| {
+                FitFailure::from(err).context("failed to form the survival baseline θ-Hessian")
+            })?;
+        Ok::<_, FitFailure>((state.penalized_objective(), gradient, hessian))
+    };
+    let searched = optimize_survival_baseline_config(
+        &spec.baseline_cfg,
+        spec.age_exit.view(),
+        "workflow survival transformation baseline",
+        |candidate| {
+            evaluate(candidate).map_err(|failure| {
+                let reason = failure.to_string();
+                candidate_failure = Some(failure);
+                reason
+            })
+        },
+    );
+    // A candidate that stopped the search raises its own failure. Otherwise the search's
+    // typed verdict, or its configuration refusal, stands.
+    searched.map_err(|search| candidate_failure.unwrap_or_else(|| FitFailure::from(search)))
+}
+
+/// Select the smoothing strengths of one hazard by REML/LAML, solve at the selected
+/// strengths and assemble the fit. Also returns the time block's fitted coefficients.
+fn fit_single_hazard(
+    spec: &SurvivalTransformationTermSpec,
+    baseline_cfg: &crate::survival::construction::SurvivalBaselineConfig,
+    dense_cov_design: &Array2<f64>,
+    fixed: &SurvivalFixedPredictor,
+    mut model: crate::survival::WorkingModelSurvival,
+    mut penalty_blocks: Vec<PenaltyBlock>,
+    beta0: Array1<f64>,
+    lower_bounds: Option<Array1<f64>>,
+    intercept_column: Option<usize>,
+    persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
+) -> Result<(UnifiedFitResult, Array1<f64>), FitFailure> {
+    // The selected strengths are written into the model and into `penalty_blocks`, so the
+    // final solve, the edf and the warm-start key all read them. Without a smoothing
+    // coordinate (a parametric Weibull fit) there is no outer search: 0 iterations and no
+    // certificate, which assembly reads as a fixed-strength fit (#2301).
+    let selection = optimize_survival_transformation_smoothing(
         &model,
         &penalty_blocks,
         &beta0,
-        (!covariate_design.intercept_range.is_empty())
-            .then(|| prepared.time_design_exit.ncols() + covariate_design.intercept_range.start),
-        structural_lower_bounds.as_ref(),
-    )? {
+        intercept_column,
+        lower_bounds.as_ref(),
+    )?;
+    if let Some(selection) = selection.as_ref() {
         model
             .set_penalty_lambdas(&selection.lambdas)
             .map_err(FitFailure::from)?;
-        for (block, &lam) in penalty_blocks.iter_mut().zip(selection.lambdas.iter()) {
-            block.lambda = lam;
+        for (block, &lambda) in penalty_blocks.iter_mut().zip(&selection.lambdas) {
+            block.lambda = lambda;
         }
-        (
-            selection.outer_iterations,
-            selection.criterion_certificate,
-            selection.outer_hessian,
-            selection.outer_gradient,
-            Some(selection.certified_mode),
-        )
-    } else {
-        // No smoothing coordinate was optimized (e.g. the fixed-λ parametric
-        // Weibull baseline path): the fit is fixed-outer, so it carries 0 outer
-        // iterations and no analytic certificate — assembly reads that as
-        // `Fixed` convergence evidence rather than demanding a certificate
-        // (#2301 defect D).
-        (0, None, None, None, None)
-    };
-    let opts = gam_solve::pirls::WorkingModelPirlsOptions {
-        max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
-        convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
-        max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
-        firth_bias_reduction: false,
-        coefficient_lower_bounds: structural_lower_bounds,
-        linear_constraints: None,
-        initial_lm_lambda: None,
-    };
-    let rho_for_cache = survival_transformation_log_lambdas(&penalty_blocks)?;
-    let expected_beta_len = beta0.len();
-    let persistent_warm_start_key = persistent_survival_transformation_key(
-        &spec,
-        &baseline_cfg,
+    }
+    let log_lambdas = survival_transformation_log_lambdas(&penalty_blocks)?;
+    let mut options = survival_pirls_options(lower_bounds.as_ref());
+    let p = beta0.len();
+    let key = persistent_survival_transformation_key(
+        spec,
+        baseline_cfg,
         dense_cov_design.view(),
-        &prepared,
+        fixed,
         &penalty_blocks,
-        &opts,
-        expected_beta_len,
+        &options,
+        p,
     )
     // The key hashes state this fit assembled.
     .map_err(FitFailure::invariant)?;
-    let mut opts = opts;
-    // The final fixed-λ solve is the inner problem at the selected ρ, which
-    // the selector has just solved and certified: start from that mode so the
-    // solve below is its re-certification (O(1) iterations), not a second cold
-    // derivation from the structural seed. The persistent store is consulted
-    // only when no selection ran (the fixed-outer paths), and the structural
-    // seed only when neither exists.
-    let beta_start = match selected_mode {
-        Some(mode) => mode,
-        None => match persistent_warm_start_store.as_ref().and_then(|store| {
-            load_survival_transformation_persistent_warm_start(
-                store,
-                &persistent_warm_start_key,
-                &spec,
-                expected_beta_len,
-                &rho_for_cache,
+    let (outer_iterations, outer_certificate, outer_hessian, outer_gradient, selected_mode) =
+        selection.map_or((0, None, None, None, None), |selection| {
+            (
+                selection.outer_iterations,
+                selection.criterion_certificate,
+                selection.outer_hessian,
+                selection.outer_gradient,
+                Some(selection.certified_mode),
             )
-        }) {
+        });
+    // The final solve is the inner problem at the selected strengths, which the selector
+    // has just certified. From that mode it is a re-certification, not a second cold
+    // solve. The persistent store is read only when no selection ran.
+    let start = selected_mode.unwrap_or_else(|| {
+        let stored = persistent_warm_start_store.as_ref().and_then(|store| {
+            load_survival_transformation_persistent_warm_start(store, &key, spec, p, &log_lambdas)
+        });
+        match stored {
             Some((beta, lm_lambda)) => {
-                opts.initial_lm_lambda = lm_lambda;
+                options.initial_lm_lambda = lm_lambda;
                 beta
             }
             None => beta0,
-        },
-    };
-    let summary = gam_solve::pirls::runworking_model_pirls(
-        &mut model,
-        gam_problem::Coefficients::new(beta_start),
-        &opts,
-        Some(&mut |info: &gam_solve::pirls::WorkingModelIterationInfo| {
-            log::trace!(
-                "[SURV-TRANS final] parameter_checkpoint={:?} iter={} deviance={:.6e} \
-                     |grad|={:.6e} step={:.3e} halvings={}",
-                rho_for_cache,
-                info.iteration,
-                info.deviance,
-                info.gradient_norm,
-                info.step_size,
-                info.step_halving
-            );
-        }),
-    )
-    .map_err(|error| {
-        FitFailure::from(error)
-            .context(format!(
-                "survival transformation final fixed-lambda PIRLS failed at \
-                 parameter_checkpoint={rho_for_cache:?} (warm_start_key=\
-                 {persistent_warm_start_key})"
-            ))
-            .annotated("no fit was minted")
-    })?;
+        }
+    });
+    let summary = run_survival_pirls(&mut model, start, &options, "survival transformation final")
+        .map_err(|error| {
+            FitFailure::from(error)
+                .context(format!(
+                    "survival transformation final fixed-lambda PIRLS failed at \
+                     parameter_checkpoint={log_lambdas:?} (warm_start_key={key})"
+                ))
+                .annotated("no fit was minted")
+        })?;
     let beta = summary.beta.as_ref().to_owned();
     // Persist every finite accepted iterate before enforcing the certificate:
     // an exhausted solve is resumable work, but it is never a fit. The record's
@@ -4202,10 +3950,10 @@ pub(crate) fn fit_survival_transformation_model(
     let checkpoint_persisted = persistent_warm_start_store.as_ref().is_some_and(|store| {
         store_survival_transformation_persistent_warm_start(
             store,
-            &persistent_warm_start_key,
-            &spec,
-            expected_beta_len,
-            rho_for_cache.clone(),
+            &key,
+            spec,
+            p,
+            log_lambdas.clone(),
             &beta,
             &summary,
         )
@@ -4213,30 +3961,13 @@ pub(crate) fn fit_survival_transformation_model(
     require_certified_survival_pirls(
         &summary,
         "survival transformation final fixed-lambda PIRLS",
-        &rho_for_cache,
-        checkpoint_persisted.then_some(persistent_warm_start_key.as_str()),
+        &log_lambdas,
+        checkpoint_persisted.then_some(key.as_str()),
     )
     .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
     let state = model
         .update_state(&beta)
         .map_err(|err| FitFailure::from(err).context("failed to evaluate survival optimum"))?;
-    let lambdas = Array1::from_iter(penalty_blocks.iter().map(|block| block.lambda));
-    let fitted_baseline_cfg =
-        if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
-            let time_beta = beta
-                .slice(s![..spec.time_build.x_exit_time.ncols()])
-                .to_owned();
-            fitted_weibull_baseline_from_linear_time_beta(&time_beta, spec.time_anchor).ok_or_else(
-                || {
-                    FitFailure::raised(
-                        gam_problem::FailureCategory::Numerical,
-                        "failed to recover fitted Weibull scale/shape from the linear time coefficients",
-                    )
-                },
-            )?
-        } else {
-            baseline_cfg
-        };
     // The columns this fit's likelihood reads as DATA: when each row was entered
     // and left, whether it was an event, and what it weighs. The covariate
     // offset is not among them — it is a declared model term, and two models of
@@ -4249,19 +3980,20 @@ pub(crate) fn fit_survival_transformation_model(
         event_codes.view(),
         spec.weights.view(),
     ]);
+    let time_beta = beta.slice(s![..spec.time_build.x_exit_time.ncols()]).to_owned();
     let fit = survival_unified_fit_result(
         beta,
-        lambdas,
+        Array1::from_iter(penalty_blocks.iter().map(|block| block.lambda)),
         &summary,
         &state,
         spec.age_exit.len(),
         survival_identity,
         &penalty_blocks,
-        survival_outer_iterations,
-        survival_outer_certificate,
-        survival_outer_hessian,
-        survival_outer_gradient,
-        opts.coefficient_lower_bounds.as_ref(),
+        outer_iterations,
+        outer_certificate,
+        outer_hessian,
+        outer_gradient,
+        lower_bounds.as_ref(),
         &|coefficients: &Array1<f64>| {
             model
                 .update_state(coefficients)
@@ -4270,20 +4002,7 @@ pub(crate) fn fit_survival_transformation_model(
     )
     // Result assembly from the fit's own state (#2937).
     .map_err(FitFailure::invariant)?;
-
-    let time_base_ncols = spec.time_build.x_exit_time.ncols();
-    let time_basis = crate::survival::construction::SavedSurvivalTimeBasis::from_build(
-        &spec.time_build,
-        spec.time_anchor,
-    );
-    Ok(SurvivalTransformationFitResult {
-        fit,
-        resolvedspec,
-        baseline_cfg: fitted_baseline_cfg,
-        likelihood_mode: spec.likelihood_mode,
-        time_basis,
-        time_base_ncols,
-    })
+    Ok((fit, time_beta))
 }
 
 pub(crate) fn fit_survival_location_scale_model(
