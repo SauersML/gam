@@ -4833,28 +4833,6 @@ impl<'a> RemlState<'a> {
         let Some(kkt) = pr.constraint_kkt.as_ref() else {
             return Ok(());
         };
-        // On a genuinely degenerate boundary face (linearly-dependent active
-        // rows), the active-row multipliers are non-unique and a strict 5e-6
-        // stationarity check is unreachable by construction. The inner
-        // active-set solver already certifies such iterates via its
-        // `degenerate_boundary_ok` clause at the relaxed
-        // `ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL` tolerance — without
-        // matching that here, the outer startup gate would refuse a
-        // legitimately converged constrained optimum. This relaxation is gated
-        // strictly on `working_set_rank_deficient`; it does NOT fire for
-        // `shape=concave`/`shape=convex`, whose active rows are independent
-        // coordinate lower bounds `γ_j ≥ 0` (full rank). Those converge from a
-        // strictly-interior cold seed (`project_point_strictly_into_feasible_cone`)
-        // and are held to the strict tolerance — their cold-vs-warm cache
-        // divergence (#873) was a seed problem, not a degeneracy. Primal / dual
-        // / complementarity stay on their strict tolerances; only the
-        // stationarity channel — the one mathematically unreachable on a
-        // rank-deficient face — gets the matching relaxation.
-        let stationarity_tol = if kkt.working_set_rank_deficient {
-            crate::active_set::ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL
-        } else {
-            KKT_TOL_STAT
-        };
         // Scale-invariant stationarity, matching the inner active-set solver's
         // own acceptance contract: the stationarity residual `‖grad − Aᵀλ‖∞` is
         // certified relative to the gradient's natural scale — the magnitude of
@@ -4885,7 +4863,7 @@ impl<'a> RemlState<'a> {
         if kkt.primal_feasibility > KKT_TOL_PRIMAL
             || exceeds(kkt.dual_feasibility, KKT_TOL_DUAL)
             || exceeds(kkt.complementarity, KKT_TOL_COMP)
-            || exceeds(kkt.stationarity, stationarity_tol)
+            || exceeds(kkt.stationarity, KKT_TOL_STAT)
         {
             let mut worstrow_msg = String::new();
             if let Some(lin) = pr.linear_constraints_transformed.as_ref() {
@@ -4932,18 +4910,13 @@ impl<'a> RemlState<'a> {
                 })
                 .unwrap_or_default();
             return Err(EstimationError::ParameterConstraintViolation(format!(
-                "KKT residuals exceed tolerance: primal={:.3e}, dual={:.3e}, comp={:.3e}, stat={:.3e} (stat_rel={:.3e} vs tol={:.3e}{}; gradient_scale={:.3e}); active={}/{}{}{}{}",
+                "KKT residuals exceed tolerance: primal={:.3e}, dual={:.3e}, comp={:.3e}, stat={:.3e} (stat_rel={:.3e} vs tol={:.3e}; gradient_scale={:.3e}); active={}/{}{}{}{}",
                 kkt.primal_feasibility,
                 kkt.dual_feasibility,
                 kkt.complementarity,
                 kkt.stationarity,
                 kkt.stationarity / gradient_scale,
-                stationarity_tol,
-                if kkt.working_set_rank_deficient {
-                    ", degenerate face"
-                } else {
-                    ""
-                },
+                KKT_TOL_STAT,
                 kkt.gradient_scale,
                 kkt.n_active,
                 kkt.n_constraints,

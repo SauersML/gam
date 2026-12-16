@@ -339,11 +339,8 @@ where
 /// inner verdict in lockstep with the outer gate, so the fit is cache-
 /// independent.
 ///
-/// The band mirrors the outer gate exactly: a genuinely rank-deficient active
-/// face (the underdetermined I-spline case the plateau branch was built for)
-/// gets the relaxed `ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL`; a
-/// non-degenerate face is held to a strict band (`10 · kkt_tolerance`, the same
-/// near-stationary band `near_stationary_kkt` uses). Stationarity is checked
+/// Stationarity is held to `10 · kkt_tolerance`, the same near-stationary band
+/// `near_stationary_kkt` uses, and checked
 /// relative to `gradient_scale`, the natural scale of the operands that formed
 /// `gradient` (`crate::active_set::exceeds_at_gradient_scale`), exactly as the
 /// outer gate and the inner active-set solver do: an O(n) gradient scale (issue
@@ -377,11 +374,6 @@ pub(crate) fn constraint_kkt_admits_soft_accept(
     match diag {
         None => true,
         Some(kkt) => {
-            let stationarity_band = if kkt.working_set_rank_deficient {
-                crate::active_set::ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL
-            } else {
-                kkt_tolerance * 10.0
-            };
             // Stationarity relative to the gradient's operand scale, through the
             // one predicate the outer gate (`enforce_constraint_kkt`) and the
             // inner active-set solver judge with. An O(n) gradient scale (issue
@@ -390,7 +382,7 @@ pub(crate) fn constraint_kkt_admits_soft_accept(
             kkt.primal_feasibility <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
                 && !crate::active_set::exceeds_at_gradient_scale(
                     kkt.stationarity,
-                    stationarity_band,
+                    kkt_tolerance * 10.0,
                     kkt.gradient_scale,
                 )
         }
