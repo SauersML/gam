@@ -18,7 +18,7 @@ use crate::inference::model_payload_builders::{
     payload_for_transformation_normal,
 };
 use crate::survival::construction::SavedSurvivalTimeBasis;
-use gam_model_api::WarmStartOutcome;
+use gam_problem::custom_family::WarmStartOutcome;
 use gam_problem::FailureCategory;
 
 /// A fitted formula, with what the fit reported on the way.

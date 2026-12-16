@@ -187,7 +187,7 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
     let FitRequest::GaussianLocationScale(mut request) = materialized.request else {
         panic!("expected a Gaussian location-scale request");
     };
-    let wiggle = gam_spec::WigglePenaltyConfig::cubic_triple_operator_default();
+    let wiggle = gam_problem::WigglePenaltyConfig::cubic_triple_operator_default();
     request.wiggle = Some(LinkWiggleFormulaSpec {
         degree: wiggle.degree,
         num_internal_knots: wiggle.num_internal_knots,
