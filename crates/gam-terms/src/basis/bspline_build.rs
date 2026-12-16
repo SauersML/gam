@@ -2867,76 +2867,31 @@ pub(crate) fn maybe_auto_shrink_bspline_spec(
     spec: &BSplineBasisSpec,
     n: usize,
 ) -> (BSplineBasisSpec, Option<String>) {
-    match &spec.knotspec {
+    let mut shrunk_spec = spec.clone();
+    let requested = match &mut shrunk_spec.knotspec {
         BSplineKnotSpec::Generate {
-            data_range,
-            num_internal_knots,
-        } => {
-            let Some((eff_interior, eff_degree, shrunk)) =
-                auto_shrink_bspline_config(n, *num_internal_knots, spec.degree)
-            else {
-                return (spec.clone(), None);
-            };
-            if !shrunk {
-                return (spec.clone(), None);
-            }
-            let note = format!(
-                "auto-shrink (#340): n={n} too small for requested degree={req_deg}, \
-                 interior_knots={req_ki}; using degree={eff_deg}, interior_knots={eff_ki}",
-                n = n,
-                req_deg = spec.degree,
-                req_ki = num_internal_knots,
-                eff_deg = eff_degree,
-                eff_ki = eff_interior,
-            );
-            log::debug!("B-spline {note} on Generate knotspec");
-            let mut shrunk_spec = spec.clone();
-            shrunk_spec.degree = eff_degree;
-            shrunk_spec.knotspec = BSplineKnotSpec::Generate {
-                data_range: *data_range,
-                num_internal_knots: eff_interior,
-            };
-            (shrunk_spec, Some(note))
+            num_internal_knots, ..
         }
-        BSplineKnotSpec::Automatic {
-            num_internal_knots,
-            placement,
-            adaptive,
-        } => {
-            let requested_interior = *num_internal_knots;
-            let Some((eff_interior, eff_degree, shrunk)) =
-                auto_shrink_bspline_config(n, requested_interior, spec.degree)
-            else {
-                return (spec.clone(), None);
-            };
-            if !shrunk {
-                return (spec.clone(), None);
-            }
-            let note = format!(
-                "auto-shrink (#340): n={n} too small for requested degree={req_deg}, \
-                 interior_knots={req_ki}; using degree={eff_deg}, interior_knots={eff_ki}",
-                n = n,
-                req_deg = spec.degree,
-                req_ki = requested_interior,
-                eff_deg = eff_degree,
-                eff_ki = eff_interior,
-            );
-            log::debug!("B-spline {note} on Automatic knotspec");
-            let mut shrunk_spec = spec.clone();
-            shrunk_spec.degree = eff_degree;
-            shrunk_spec.knotspec = BSplineKnotSpec::Automatic {
-                num_internal_knots: eff_interior,
-                placement: *placement,
-                adaptive: *adaptive,
-            };
-            (shrunk_spec, Some(note))
-        }
-        // cr/cs knots are frozen (value-at-knot), never auto-shrunk; the
-        // explicitly-provided and periodic specs are likewise respected verbatim.
+        | BSplineKnotSpec::Automatic {
+            num_internal_knots, ..
+        } => num_internal_knots,
         BSplineKnotSpec::Provided(_)
         | BSplineKnotSpec::PeriodicUniform { .. }
-        | BSplineKnotSpec::NaturalCubicRegression { .. } => (spec.clone(), None),
-    }
+        | BSplineKnotSpec::NaturalCubicRegression { .. } => return (shrunk_spec, None),
+    };
+    let Some((interior, degree, true)) = auto_shrink_bspline_config(n, *requested, spec.degree)
+    else {
+        return (shrunk_spec, None);
+    };
+    let note = format!(
+        "auto-shrink (#340): n={n} too small for requested degree={}, interior_knots={requested}; \
+         using degree={degree}, interior_knots={interior}",
+        spec.degree
+    );
+    log::debug!("B-spline {note}");
+    *requested = interior;
+    shrunk_spec.degree = degree;
+    (shrunk_spec, Some(note))
 }
 
 /// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on

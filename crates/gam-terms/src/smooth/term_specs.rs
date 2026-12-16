@@ -6407,7 +6407,7 @@ pub(crate) fn build_tensor_bspline_basis(
     let mut marginalnum_basis = Vec::<usize>::with_capacity(feature_cols.len());
     let mut marginal_penalties = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
     let mut marginal_function_grams = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
-    let mut marginal_designs = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
+    let mut marginal_designs = Vec::<DesignMatrix>::with_capacity(feature_cols.len());
     // Per-margin effective period: either user-set via `spec.periods` or
     // implied by a `PeriodicUniform` marginal knotspec (which the 1D B-spline
     // builder realizes as a cyclic B-spline basis).
@@ -6416,16 +6416,6 @@ pub(crate) fn build_tensor_bspline_basis(
     // margin specified without `spec.periods` would freeze as a plain
     // `Provided(knots)` open spline and lose its wrap-around at predict time.
     let mut marginal_effective_periods = Vec::<Option<f64>>::with_capacity(feature_cols.len());
-    // Per-marginal sparse representation, populated when the 1D builder returned
-    // a `DesignMatrix::Sparse`. Used to assemble the Khatri-Rao tensor product
-    // sparsely (only ∏(degree+1) nonzeros per row) instead of densifying to
-    // shape (n, ∏ q_j) up front. Periodic B-spline margins are local-support
-    // bases too; when the 1D builder returns them densely, we convert that
-    // marginal back to sparse form so cylinder/torus tensor products keep the
-    // same scale behavior as open tensor products.
-    let mut marginal_sparse =
-        Vec::<Option<SparseColMat<usize, f64>>>::with_capacity(feature_cols.len());
-
     // Reuse the robust 1D builder to ensure the same knot validation and
     // marginal derivative-penalty construction as standalone smooth terms.
     for (dim, (&col, marginalspec)) in feature_cols
@@ -6535,17 +6525,7 @@ pub(crate) fn build_tensor_bspline_basis(
         marginal_is_cr_flags.push(marginal_is_cr);
         marginal_degrees.push(effective_degree);
         marginalnum_basis.push(built.design.ncols());
-        // Capture the sparse representation of this marginal (when the
-        // 1D builder produced one) before densifying for the dense
-        // marginal cache used by `tensor_product_design_from_marginals`
-        // and `TensorProductDesignOperator`.
-        let dense_marginal = built.design.to_dense();
-        let sparse_view = built.design.as_sparse().map(|sparse| {
-            let inner: &SparseColMat<usize, f64> = sparse;
-            inner.clone()
-        });
-        marginal_sparse.push(sparse_view);
-        marginal_designs.push(dense_marginal);
+        marginal_designs.push(built.design);
         // A periodic margin carries the plain derivative roughness `∮(f^{(m)})²`,
         // not the harmonic roughness the 1-D builder ships for a cyclic smooth.
         // The harmonic seminorm's null space includes the fundamental harmonic
@@ -6600,9 +6580,25 @@ pub(crate) fn build_tensor_bspline_basis(
     }
 
     let total_cols: usize = marginalnum_basis.iter().product();
-    let mut dense_design = (!matches!(spec.identifiability, TensorBSplineIdentifiability::None))
-        .then(|| tensor_product_design_from_marginals(&marginal_designs))
-        .transpose()?;
+    let sparse_margins: Option<Vec<&SparseColMat<usize, f64>>> = marginal_designs
+        .iter()
+        .map(|margin| margin.as_sparse().map(|sparse| &**sparse))
+        .collect();
+    let raw_design = match sparse_margins {
+        Some(margins) => DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(
+            tensor_product_design_from_sparse_marginals(&margins)?,
+        )),
+        None => {
+            let margins = marginal_designs
+                .iter()
+                .map(|margin| Arc::new(margin.to_dense()))
+                .collect();
+            let operator = TensorProductDesignOperator::new(margins).map_err(|e| {
+                BasisError::InvalidInput(format!("TensorProductDesignOperator build failed: {e}"))
+            })?;
+            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(operator)))
+        }
+    };
     let mut candidates = Vec::<PenaltyCandidate>::with_capacity(
         match spec.penalty_decomposition {
             TensorBSplinePenaltyDecomposition::MarginalKroneckerSum => {
@@ -6793,14 +6789,7 @@ pub(crate) fn build_tensor_bspline_basis(
                     "TensorBSpline requires at least 2 basis coefficients to enforce sum-to-zero identifiability"
                 );
             }
-            let dense_design_ref = dense_design.as_ref().ok_or_else(|| {
-                BasisError::InvalidInput(
-                    "tensor sum-to-zero identifiability requires a realized basis".to_string(),
-                )
-            })?;
-            let (_, z) = apply_sum_to_zero_constraint(dense_design_ref.view(), None)?;
-            let gauge = gam_problem::Gauge::sum_to_zero(z);
-            Some(gauge.block_transform(0))
+            Some(sum_to_zero_transform(&column_sums(&raw_design))?)
         }
         TensorBSplineIdentifiability::MarginalSumToZero => {
             // `ti(...)`: drop the marginal main effects by centering every
@@ -6826,10 +6815,7 @@ pub(crate) fn build_tensor_bspline_basis(
                          cannot remove its marginal main effect"
                     );
                 }
-                let (_, z_dim) = apply_sum_to_zero_constraint(marginal.view(), None)?;
-                let gauge_dim = gam_problem::Gauge::sum_to_zero(z_dim);
-                let z_dim = gauge_dim.block_transform(0);
-                z = kronecker_product(&z, &z_dim);
+                z = kronecker_product(&z, &sum_to_zero_transform(&column_sums(marginal))?);
             }
             Some(z)
         }
@@ -6847,13 +6833,6 @@ pub(crate) fn build_tensor_bspline_basis(
 
     if let Some(z) = z_opt.as_ref() {
         let gauge = gam_problem::Gauge::from_block_transforms(&[z.clone()]);
-        let dense = dense_design.as_mut().ok_or_else(|| {
-            BasisError::InvalidInput(
-                "tensor identifiability transform requires a realized basis".to_string(),
-            )
-        })?;
-        let restricted_design = gauge.restrict_design(dense);
-        *dense = restricted_design;
         candidates = candidates
             .into_iter()
             .map(|candidate| -> Result<PenaltyCandidate, BasisError> {
@@ -6909,39 +6888,9 @@ pub(crate) fn build_tensor_bspline_basis(
     }
 
     let filtered = filter_penalty_candidates(candidates)?;
-    let identifiability_is_none =
-        matches!(spec.identifiability, TensorBSplineIdentifiability::None);
-    // All marginals expose a sparse representation iff each `marginal_sparse`
-    // slot is `Some(...)`. Currently this is true when every marginal is a
-    // free-boundary, non-periodic 1D B-spline returned as
-    // `DesignMatrix::Sparse` from `build_bspline_basis_1d`. Periodic B-splines
-    // and other dense-only marginals leave a `None` and trigger the fall-back
-    // path. Identifiability transforms (`SumToZero`, `FrozenTransform`) make
-    // the tensor design dense in general, so we also gate on that.
-    let all_marginals_sparse = marginal_sparse.iter().all(Option::is_some);
-    let design = if let Some(dense_design) = dense_design {
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(dense_design))
-    } else if identifiability_is_none && all_marginals_sparse {
-        // Sparse Khatri-Rao path: assemble the (n, ∏ q_j) tensor product
-        // directly as a SparseColMat, preserving the ∏(degree_j+1) nonzero
-        // structure per row instead of densifying to ∏ q_j columns. This is
-        // mathematically identical to `tensor_product_design_from_marginals`
-        // applied to the corresponding dense marginals.
-        let sparse_marginals: Vec<&SparseColMat<usize, f64>> = marginal_sparse
-            .iter()
-            .map(|m| m.as_ref().expect("all_marginals_sparse just verified"))
-            .collect();
-        let sparse_design = tensor_product_design_from_sparse_marginals(&sparse_marginals)?;
-        DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(sparse_design))
-    } else {
-        let marginals: Vec<Arc<Array2<f64>>> = marginal_designs
-            .iter()
-            .map(|m| Arc::new(m.clone()))
-            .collect();
-        let op = TensorProductDesignOperator::new(marginals).map_err(|e| {
-            BasisError::InvalidInput(format!("TensorProductDesignOperator build failed: {e}"))
-        })?;
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)))
+    let design = match &z_opt {
+        Some(z) => charted_design(raw_design, z)?,
+        None => raw_design,
     };
 
     Ok(BasisBuildResult {
@@ -6968,77 +6917,9 @@ pub(crate) fn build_tensor_bspline_basis(
 }
 
 
-pub(crate) fn tensor_product_design_from_marginals(
-    marginal_designs: &[Array2<f64>],
-) -> Result<Array2<f64>, BasisError> {
-    if marginal_designs.is_empty() {
-        crate::bail_invalid_basis!("TensorBSpline requires at least one marginal basis");
-    }
-    let n = marginal_designs[0].nrows();
-    for (i, b) in marginal_designs.iter().enumerate().skip(1) {
-        if b.nrows() != n {
-            crate::bail_dim_basis!(
-                "tensor marginal row mismatch at dim {i}: expected {n}, got {}",
-                b.nrows()
-            );
-        }
-    }
-    let total_cols = marginal_designs.iter().try_fold(1usize, |acc, b| {
-        acc.checked_mul(b.ncols())
-            .ok_or_else(|| BasisError::DimensionMismatch("tensor basis too large".to_string()))
-    })?;
-    // Tensor-product Khatri-Rao: design[i, j] = Π_d marginal_d[i, j_d]
-    // where j is the multi-index (j_1, ..., j_D) flattened. Independent
-    // across rows; parallelize row chunks and fill the pre-allocated
-    // contiguous Array2 in place (no Vec-flatten-collect intermediate,
-    // which doubled the peak memory at large-scale N).
-    use ndarray::parallel::prelude::*;
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-    let mut design = Array2::<f64>::zeros((n, total_cols));
-    design
-        .axis_chunks_iter_mut(ndarray::Axis(0), 1024)
-        .into_par_iter()
-        .enumerate()
-        .for_each(|(chunk_idx, mut block)| {
-            let row_offset = chunk_idx * 1024;
-            // Scratch buffers reused across rows in this chunk.
-            let mut cur = Vec::<f64>::with_capacity(total_cols);
-            let mut next = Vec::<f64>::with_capacity(total_cols);
-            for (local_i, mut out_row) in block.outer_iter_mut().enumerate() {
-                let i = row_offset + local_i;
-                cur.clear();
-                cur.push(1.0);
-                for b in marginal_designs {
-                    let q = b.ncols();
-                    next.clear();
-                    next.resize(cur.len() * q, 0.0);
-                    // Hoist the row view out of the inner `col` loop so the
-                    // q reads per `a_idx` reuse a single contiguous slice
-                    // instead of recomputing `b[[i, col]]` strides per cell.
-                    let b_row = b.row(i);
-                    let b_slice = b_row
-                        .as_slice()
-                        .expect("Array2 row from outer_iter is contiguous");
-                    for (a_idx, &aval) in cur.iter().enumerate() {
-                        let off = a_idx * q;
-                        let dst = &mut next[off..off + q];
-                        for col in 0..q {
-                            dst[col] = aval * b_slice[col];
-                        }
-                    }
-                    std::mem::swap(&mut cur, &mut next);
-                }
-                // `out_row` is a row of the contiguous C-major `design`
-                // Array2, so it is backed by a contiguous slice. Use a
-                // bulk slice copy instead of an element-by-element write
-                // loop.
-                let out_slice = out_row
-                    .as_slice_mut()
-                    .expect("design row is contiguous in C-major Array2");
-                out_slice.copy_from_slice(&cur);
-            }
-        });
-    Ok(design)
+/// `Xᵀ1`.
+fn column_sums(design: &DesignMatrix) -> Array1<f64> {
+    design.transpose_vector_multiply(&Array1::ones(design.nrows()))
 }
 
 /// Render a numeric factor level for an error message: an integer-valued code

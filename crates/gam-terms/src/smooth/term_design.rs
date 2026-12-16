@@ -22,7 +22,7 @@ use crate::basis::{
     MeasureJetIdentifiability, OneDimensionalBoundary, SphericalSplineIdentifiability,
     orthogonality_transform_for_design,
 };
-use gam_linalg::matrix::{CoefficientTransformOperator, RandomEffectOperator};
+use gam_linalg::matrix::RandomEffectOperator;
 use ndarray::ArrayView1;
 
 /// Empirical L² mass of a scalar basis function under the uniform measure on
@@ -2993,43 +2993,24 @@ fn row_sparse_product(
     ))
 }
 
+/// `X·T` for a term's design. It stays an operator over `X`, whose cross-product
+/// is `Tᵀ(XᵀWX)T`: no dense copy of a sparse `X` or of `X·T` is made.
 pub fn apply_smooth_transform_to_design(
     design_local: DesignMatrix,
     transform: &Array2<f64>,
     termname: &str,
 ) -> Result<DesignMatrix, BasisError> {
-    match design_local {
-        DesignMatrix::Dense(inner) => {
-            let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
-                BasisError::InvalidInput(format!(
-                    "smooth identifiability transform failed for term '{termname}': {e}"
-                ))
-            })?;
-            Ok(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)),
-            ))
-        }
-        DesignMatrix::Sparse(inner) => {
-            if let Some(product) = row_sparse_product(&inner, transform) {
-                return Ok(product);
-            }
-            // The same lazy `X · T` as the dense arm, over the sparse inner: `apply` is
-            // `X (T v)` through the sparse matvec and `diag_xtw_x` is `Tᵀ (XᵀWX) T` from
-            // the sparse cross-product, so no n×p dense copy exists. An operator-backed
-            // inner never populates the operator's `X · T` cache.
-            let inner = gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(DesignMatrix::Sparse(
-                inner,
-            )));
-            let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
-                BasisError::InvalidInput(format!(
-                    "smooth identifiability transform failed for term '{termname}': {e}"
-                ))
-            })?;
-            Ok(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)),
-            ))
-        }
+    if let Some(product) = design_local
+        .as_sparse()
+        .and_then(|sparse| row_sparse_product(sparse, transform))
+    {
+        return Ok(product);
     }
+    crate::basis::lazy_charted_design(design_local, transform).map_err(|e| {
+        BasisError::InvalidInput(format!(
+            "smooth identifiability transform failed for term '{termname}': {e}"
+        ))
+    })
 }
 
 fn design_constraint_cross(
@@ -3382,7 +3363,7 @@ fn maybe_smooth_identifiability_transform(
 /// rather than on a claim about the family (#2747).
 ///
 /// Tensor-product and B-spline bases instead apply a realized-design sum-to-zero
-/// at basis-build time (`apply_sum_to_zero_constraint`), so they already satisfy
+/// at basis-build time (`sum_to_zero_transform`), so they already satisfy
 /// the invariant and must NOT be double-constrained — they return `false`.
 ///
 /// The remaining bases are excluded, each for a concrete reason:

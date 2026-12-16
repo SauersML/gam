@@ -5,7 +5,7 @@ use crate::basis::{
     MaternBasisSpec, MaternLengthScale, MeasureJetBasisSpec, PenaltyCandidate, PenaltySource,
     SpatialIdentifiability,
     SphericalSplineBasisSpec, ThinPlateBasisSpec,
-    apply_sum_to_zero_constraint, build_bspline_basis_1d, build_bspline_basis_1d_realizing,
+    build_bspline_basis_1d, build_bspline_basis_1d_realizing, charted_design,
     build_constant_curvature_basis,
     build_duchon_basiswithworkspace, build_matern_basiswithworkspace,
     build_matern_collocation_operator_matrices, build_measure_jet_basis,
@@ -14,6 +14,7 @@ use crate::basis::{
     filter_penalty_candidates,
     pairwise_distance_bounds,
     pairwise_distance_bounds_sampled, points_in_aniso_y_space, select_centers_by_strategy,
+    sum_to_zero_transform,
 };
 
 use gam_problem::penalty_matrix::kronecker_product;
