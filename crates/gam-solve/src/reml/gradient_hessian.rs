@@ -6757,6 +6757,29 @@ impl<'a> RemlState<'a> {
             .map(Arc::clone)
     }
 
+    /// The least-squares fit, each coefficient held by `√u` of its own curvature so that it
+    /// exists at any rank. Its residual is formed over the rows, and need only be small.
+    fn gaussian_reference_fit(
+        &self,
+        xtwx: &Array2<f64>,
+        xtwy: &Array1<f64>,
+    ) -> Option<crate::pirls::GaussianReferenceFit> {
+        let scale = xtwx.diag().mapv(|v| if v > 0.0 { v.sqrt().recip() } else { 1.0 });
+        let mut curvature =
+            Array2::from_shape_fn(xtwx.dim(), |(i, j)| scale[i] * xtwx[[i, j]] * scale[j]);
+        curvature.diag_mut().mapv_inplace(|v| v + gam_linalg::roundoff::UNIT_ROUNDOFF.sqrt());
+        let beta = curvature.cholesky(Side::Lower).ok()?.solvevec(&(xtwy * &scale)) * &scale;
+        let mut residual = self.y.to_owned();
+        residual -= &self.offset;
+        residual -= &gam_linalg::matrix::LinearOperator::apply(&self.x, &beta);
+        let weighted = &residual * &self.weights;
+        Some(crate::pirls::GaussianReferenceFit {
+            score: self.x.transpose_vector_multiply(&weighted),
+            weighted_rss: weighted.dot(&residual),
+            beta,
+        })
+    }
+
     pub(crate) fn gaussian_fixed_cache_if_eligible(
         &self,
     ) -> Option<Arc<crate::pirls::GaussianFixedCache>> {
@@ -6816,6 +6839,7 @@ impl<'a> RemlState<'a> {
             }
         };
         let xtwy = self.x.transpose_vector_multiply(&wz);
+        let reference = self.gaussian_reference_fit(&xtwx, &xtwy)?;
         // Build the matching sparse-path XᵀWX as well, when the design
         // exposes a sparse form. The sparse REML path rebuilds
         // H = XᵀWX + Sλ + δI per outer eval, so caching the constant
@@ -6846,6 +6870,7 @@ impl<'a> RemlState<'a> {
             xtwx_orig: xtwx,
             xtwy_orig: xtwy,
             centered_weighted_y_sq,
+            reference: Some(reference),
             row_prediction_is_stale: false,
             xtwx_sparse_orig,
             // Exact (non-stale) path: rows are freshly realised from the design,
