@@ -357,15 +357,37 @@ pub(crate) fn trace_logdet_hessian_cross_dense_drift(
     }
 }
 
-/// Every logdet cross trace over the ρ drifts `rho_drifts` (in order) followed
-/// by the ext drifts, through [`DenseSpectralOperator::trace_logdet_hessian_crosses`].
+/// Every logdet cross trace over the ρ drifts `Ḣ_k = λ_kS_k + C_k` followed by the ext
+/// drifts, through [`DenseSpectralOperator::trace_logdet_hessian_crosses`].
+///
+/// The two parts of `Ḣ_k` are contracted apart: their sum gives `C_k` the rounding of
+/// `λ_kS_k`, which a soft mode divides by its curvature. The diagonal leaves out
+/// `λ_kS_k` against itself, which
+/// [`DenseSpectralOperator::fused_logdet_hessian_diagonal_block`] takes together with
+/// the trace it cancels against.
 pub(crate) fn trace_logdet_hessian_crosses_dense_spectral_drifts(
     dense_hop: &DenseSpectralOperator,
-    rho_drifts: Vec<EigenbasisDrift<'_>>,
+    penalties: Vec<BlockRootDrift<'_>>,
+    corrections: &[Option<Array2<f64>>],
     ext_drifts: &[DriftDerivResult],
 ) -> Array2<f64> {
-    let mut drifts = rho_drifts;
-    drifts.reserve(ext_drifts.len());
+    let k = penalties.len();
+    let mut owner: Vec<usize> = (0..k).collect();
+    let mut drifts: Vec<EigenbasisDrift<'_>> = penalties
+        .into_iter()
+        .enumerate()
+        .map(|(idx, root)| EigenbasisDrift::Root {
+            penalty: Some(idx),
+            root,
+        })
+        .collect();
+    for (idx, correction) in corrections.iter().enumerate() {
+        if let Some(correction) = correction {
+            owner.push(idx);
+            drifts.push(EigenbasisDrift::Rotated(dense_hop.rotate_to_eigenbasis(correction)));
+        }
+    }
+    owner.extend(k..k + ext_drifts.len());
 
     // Batch the projected_operator calls for implicit operator drifts so the
     // chunked design sweep (kernel scalars + GEMMs) is traversed once and
@@ -399,5 +421,12 @@ pub(crate) fn trace_logdet_hessian_crosses_dense_spectral_drifts(
         ));
     }
 
-    dense_hop.trace_logdet_hessian_crosses(drifts)
+    let parts = dense_hop.trace_logdet_hessian_crosses(drifts);
+    let mut out = Array2::<f64>::zeros((k + ext_drifts.len(), k + ext_drifts.len()));
+    for ((a, b), value) in parts.indexed_iter() {
+        if a != b || a >= k {
+            out[[owner[a], owner[b]]] += value;
+        }
+    }
+    out
 }

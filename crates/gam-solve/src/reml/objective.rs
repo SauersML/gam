@@ -1749,7 +1749,7 @@ impl<'a> RemlState<'a> {
         force_spectral_logdet: bool,
         populate_inner_kkt: bool,
     ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        use super::reml_outer_engine::{DenseSpectralOperator, PseudoLogdetMode};
+        use super::reml_outer_engine::DenseSpectralOperator;
 
         let pirls_result = bundle.pirls_result.as_ref();
 
@@ -1906,59 +1906,38 @@ impl<'a> RemlState<'a> {
                         penalty_rank,
                     )
                 };
-                let refused = |e: String| {
+                // `XᵀWX + S_λ` is PSD by construction. An assembled spectrum that leaves
+                // `log|H|` unresolved, leaves a mode out or is refused as indefinite may
+                // owe it to its own error alone; a root that reproduces this `H` and
+                // resolves every mode says so and prices it (gam#2644, gam#2735). A Firth
+                // term lies outside the sum, so it keeps the assembled verdict.
+                if structural_rank.is_none() {
+                    let whole = assembled
+                        .as_ref()
+                        .ok()
+                        .filter(|op| op.active_rank() == op.dim())
+                        .map(|op| (op.raw_spectrum(), op.logdet()));
+                    let resolved = whole.is_some_and(|(spectrum, logdet)| {
+                        super::laml_logdet::assembled_logdet_is_resolved(spectrum, logdet)
+                    });
+                    if !resolved
+                        && let Some(root) = bundle.root_scale_hessian_operator.get_or_init(|| {
+                            super::laml_logdet::root_scale_hessian_operator(
+                                &root_inputs,
+                                &h_total_original,
+                                whole,
+                            )
+                            .map(std::sync::Arc::new)
+                        })
+                    {
+                        return Ok(std::sync::Arc::clone(root));
+                    }
+                }
+                assembled.map(std::sync::Arc::new).map_err(|e| {
                     EstimationError::InvalidInput(format!(
                         "DenseSpectralOperator from original-basis PIRLS Hessian: {e}"
                     ))
-                };
-                let op = match assembled {
-                    Ok(op) => op,
-                    // `XᵀWX + S_λ` is PSD by construction. When the identified-subspace
-                    // route refuses it as materially indefinite, either a term outside
-                    // that sum is present or the assembled spectrum carries error beyond
-                    // the band it is judged at. A root that reproduces this `H` and
-                    // resolves every mode shows it is the second case (gam#2735). A
-                    // Firth term lies outside the sum, so a refusal with one present
-                    // stands.
-                    Err(e) if structural_rank.is_none() => {
-                        return bundle
-                            .root_scale_hessian_operator
-                            .get_or_init(|| {
-                                super::laml_logdet::root_scale_hessian_operator_for_refused_assembly(
-                                    &root_inputs,
-                                    &h_total_original,
-                                    PseudoLogdetMode::PositiveDefinite,
-                                )
-                                .map(std::sync::Arc::new)
-                            })
-                            .as_ref()
-                            .map(std::sync::Arc::clone)
-                            .ok_or_else(|| refused(e));
-                    }
-                    Err(e) => return Err(refused(e)),
-                };
-                if let Some(lift) = op.logdet_regularization_lift()
-                    && lift.abs() <= f64::EPSILON.sqrt() * (1.0 + op.logdet().abs())
-                    && let Some(exact) = bundle.root_scale_hessian_operator.get_or_init(|| {
-                        if super::laml_logdet::assembled_logdet_is_resolved(
-                            op.raw_spectrum(),
-                            op.logdet(),
-                        ) {
-                            return None;
-                        }
-                        super::laml_logdet::root_scale_hessian_operator(
-                            &root_inputs,
-                            &h_total_original,
-                            op.raw_spectrum(),
-                            op.logdet(),
-                            PseudoLogdetMode::PositiveDefinite,
-                        )
-                        .map(std::sync::Arc::new)
-                    })
-                {
-                    return Ok(std::sync::Arc::clone(exact));
-                }
-                Ok(std::sync::Arc::new(op))
+                })
             };
             // The scalar objective and its derivatives must be projections of
             // one numerical operator.  A former value-only shortcut priced
