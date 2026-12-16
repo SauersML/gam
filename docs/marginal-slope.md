@@ -103,10 +103,8 @@ Because `q` and `b` are affine in the coefficients, the integral is taken
 exactly over their bivariate Gaussian law with the anchor re-solved at every
 quadrature node — not by inserting posterior-mean coefficients into `Φ`, and
 not by the Gaussian shortcut `Φ(η̂/√(1 + v))`, which is exact only when `η`
-itself is Gaussian. The shortcuts remain reachable by name in Rust
-(`gam_predict::bernoulli_marginal_slope::AnchoredPosteriorIntegration`) for
-comparison; with a score-warp or link-deviation runtime the anchor depends on
-those coefficient vectors as well and the point is the first-order
+itself is Gaussian. With a score-warp or link-deviation runtime the anchor
+depends on those coefficient vectors as well and the point is the first-order
 (linearised-anchor) integration. Passing `return_type=` asks for a table.
 Passing `interval=0.95` asks for the interval table with `linear_predictor`,
 `mean`, `std_error`, `mean_lower`, and `mean_upper`; probability-scale

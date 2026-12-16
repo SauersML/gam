@@ -653,64 +653,9 @@ where
     Ok(moments.map(|moment| moment.variance().sqrt()))
 }
 
-/// How the coefficient posterior enters the posterior-mean surfaces of a
-/// marginal-slope survival prediction: `E_θ[S(t; θ)]`, and beside it the event
-/// density and the linear predictor's moments, under `θ ~ N(θ̂, V)`. The other
-/// families have one integration and no named alternative.
-///
-/// The variants exist so the rule that is not the default stays reachable by
-/// name for comparison, not as alternatives a caller should prefer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SurvivalPosteriorIntegration {
-    /// The `2·rank` symmetric sigma-point rule over the whole coefficient
-    /// posterior, every node replayed through the plug-in prediction (anchor,
-    /// timewiggle and flexible runtimes included). It is exact for cubic
-    /// functionals of `θ` only; on the #2765 survival marginal-slope fixture it
-    /// sat 4.1e-4 off a Monte Carlo reference at the fitted covariance and
-    /// 2.0e-3 at 9× it. Every model the exact rule does not cover uses it.
-    SigmaPoint,
-    /// Exact for a survival marginal-slope model on a single latent score
-    /// without a timewiggle, score warp or link deviation; a model anchored on
-    /// the joint law of several scores reads a slope per score, so it is not a
-    /// function of two primaries. `S(t) = Φ(−η(q(t), b(t)))` depends on `θ` only
-    /// through the two primaries, both affine in `θ` (the slope's follow-up
-    /// margin included), so their joint law is exactly bivariate Gaussian and
-    /// the posterior mean is adaptive Gauss–Hermite over it with the anchor
-    /// re-solved at every node. The event density `φ(η)·η′` also reads the
-    /// tangents `(q′(t), b′(t))`: given the primaries they are Gaussian and
-    /// `η′ = η_q·q′ + η_b·b′` is linear in them, so they enter through their
-    /// conditional mean alone (`exact_anchor_node_moments`), and the published
-    /// density is exactly `−dE_θ[S]/dt`.
-    ///
-    /// Survival and density are integrated separately under this one rule and
-    /// the published hazard is their ratio `E_θ[f]/E_θ[S]`, the hazard of the
-    /// posterior-predictive law, not the posterior mean `E_θ[f/S]` of the
-    /// per-coefficient hazard; the cumulative hazard is `−log E_θ[S]` and the
-    /// cumulative incidence `1 − E_θ[S]`.
-    ExactAnchor,
-}
-
-impl SurvivalPosteriorIntegration {
-    /// The integration [`predict_survival`] runs for a marginal-slope `model`:
-    /// exact wherever it is a function of `(q(t), b(t))`, sigma-point otherwise.
-    pub fn default_for(model: &SavedModel) -> Result<Self, SurvivalPredictError> {
-        let runtime = model.saved_prediction_runtime()?;
-        let affine_primaries = runtime.baseline_time_wiggle.is_none()
-            && runtime.score_warp.is_none()
-            && runtime.link_deviation.is_none()
-            && model.survival_marginal_slope_joint_latent_law.is_none();
-        Ok(if affine_primaries {
-            Self::ExactAnchor
-        } else {
-            Self::SigmaPoint
-        })
-    }
-}
-
 /// A saved marginal-slope survival model on one prediction frame.
 struct MarginalSlopeModel<'a> {
     req: SurvivalPredictRequest<'a>,
-    integration: SurvivalPosteriorIntegration,
 }
 
 impl SurvivalFamily for MarginalSlopeModel<'_> {
@@ -724,30 +669,33 @@ impl SurvivalFamily for MarginalSlopeModel<'_> {
         plugin: &SurvivalPredictResult,
         band_level: Option<f64>,
     ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
-        let (mean, covariance) = survival_prediction_posterior_factor(self.req.model, mode)?;
-        match self.integration {
-            SurvivalPosteriorIntegration::SigmaPoint => survival_sigma_point_posterior_moments(
+        let model = self.req.model;
+        let (mean, covariance) = survival_prediction_posterior_factor(model, mode)?;
+        let runtime = model.saved_prediction_runtime()?;
+        let affine_primaries = runtime.baseline_time_wiggle.is_none()
+            && runtime.score_warp.is_none()
+            && runtime.link_deviation.is_none()
+            && model.survival_marginal_slope_joint_latent_law.is_none();
+        if !affine_primaries {
+            return survival_sigma_point_posterior_moments(
                 self.req,
                 &mean,
                 &covariance,
                 plugin.survival.dim(),
                 band_level,
-            ),
-            SurvivalPosteriorIntegration::ExactAnchor => {
-                let posterior = ExactAnchorPosterior {
-                    covariance,
-                    band_level,
-                };
-                let (_, moments) = predict_marginal_slope_surfaces(self.req, Some(&posterior))?;
-                moments.ok_or_else(|| {
-                    SurvivalPredictError::from(
-                        "internal error: the exact anchored survival pass returned no posterior \
-                         moments"
-                            .to_string(),
-                    )
-                })
-            }
+            );
         }
+        let posterior = ExactAnchorPosterior {
+            covariance,
+            band_level,
+        };
+        let (_, moments) = predict_marginal_slope_surfaces(self.req, Some(&posterior))?;
+        moments.ok_or_else(|| {
+            SurvivalPredictError::from(
+                "internal error: the exact anchored survival pass returned no posterior moments"
+                    .to_string(),
+            )
+        })
     }
 }
 
@@ -760,10 +708,7 @@ fn survival_family<'a>(
             Box::new(LogHazardModel::new(req)?)
         }
         SurvivalLikelihoodMode::LocationScale => Box::new(LocationScaleModel::new(req)?),
-        SurvivalLikelihoodMode::MarginalSlope => Box::new(MarginalSlopeModel {
-            req: *req,
-            integration: SurvivalPosteriorIntegration::default_for(req.model)?,
-        }),
+        SurvivalLikelihoodMode::MarginalSlope => Box::new(MarginalSlopeModel { req: *req }),
         mode @ (SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary) => {
             return Err(SurvivalPredictError::UnsupportedConfiguration {
                 reason: format!(
@@ -774,32 +719,6 @@ fn survival_family<'a>(
             });
         }
     })
-}
-
-/// [`predict_survival`]'s posterior-mean prediction of a marginal-slope model
-/// with a named `integration` (`req.estimand` is not consulted).
-/// [`SurvivalPosteriorIntegration::ExactAnchor`] is refused for a model it does
-/// not cover.
-pub fn predict_survival_posterior_mean_with(
-    req: SurvivalPredictRequest<'_>,
-    covariance_mode: InferenceCovarianceMode,
-    integration: SurvivalPosteriorIntegration,
-) -> Result<SurvivalPredictResult, SurvivalPredictError> {
-    let mode = require_saved_survival_likelihood_mode(req.model)?;
-    if mode != SurvivalLikelihoodMode::MarginalSlope {
-        return Err(SurvivalPredictError::UnsupportedConfiguration {
-            reason: format!(
-                "the {} survival likelihood has no named posterior integration",
-                survival_likelihood_modename(mode)
-            ),
-        });
-    }
-    posterior_mean(
-        &MarginalSlopeModel { req, integration },
-        req.with_uncertainty,
-        covariance_mode,
-        None,
-    )
 }
 
 /// [`predict_survival`]'s posterior-mean prediction with, beside the posterior
@@ -1043,9 +962,21 @@ pub(crate) fn exact_anchor_node_moments(
     }
 }
 
-/// The coefficient posterior [`SurvivalPosteriorIntegration::ExactAnchor`]
-/// pushes onto every cell's primaries: the active covariance over the
-/// `[time | marginal | slope]` coefficients.
+/// The coefficient posterior pushed onto every cell's primaries: the active
+/// covariance over the `[time | marginal | slope]` coefficients.
+///
+/// Exact for a marginal-slope model on a single latent score without a
+/// timewiggle, score warp or link deviation. `S(t) = Φ(−η(q(t), b(t)))` depends
+/// on `θ` only through the two primaries, both affine in `θ` (the slope's
+/// follow-up margin included), so their joint law is exactly bivariate Gaussian
+/// and the posterior mean is adaptive Gauss–Hermite over it with the anchor
+/// re-solved at every node. The event density `φ(η)·η′` also reads the tangents
+/// `(q′(t), b′(t))`: given the primaries they are Gaussian and
+/// `η′ = η_q·q′ + η_b·b′` is linear in them, so they enter through their
+/// conditional mean alone (`exact_anchor_node_moments`), and the published
+/// density is exactly `−dE_θ[S]/dt`. The published hazard is the ratio
+/// `E_θ[f]/E_θ[S]`, the hazard of the posterior-predictive law, not the
+/// posterior mean `E_θ[f/S]` of the per-coefficient hazard.
 struct ExactAnchorPosterior {
     covariance: Array2<f64>,
     /// The level of the central survival band each cell also reports, or `None`
@@ -1054,36 +985,6 @@ struct ExactAnchorPosterior {
 }
 
 impl ExactAnchorPosterior {
-    /// The exact integration reads `q(t)`, `q′(t)`, `b(t)` and `b′(t)` as affine
-    /// functions of the `[time | marginal | slope]` coefficients, which the saved
-    /// model is exactly when it carries no timewiggle (whose basis is evaluated
-    /// at `q` itself) and no score-warp or link-deviation runtime (which anchor
-    /// the intercept on their own coefficients).
-    fn require_rigid_coordinates(
-        &self,
-        ctx: &MarginalSlopePredictContext,
-    ) -> Result<(), SurvivalPredictError> {
-        if ctx.saved_timewiggle.is_some() || ctx.predictor.has_flexible_runtime() {
-            return Err(SurvivalPredictError::UnsupportedConfiguration {
-                reason: "the exact anchored survival posterior integration needs q(t) and b(t) \
-                         affine in the coefficients and an anchor that depends on them alone; a \
-                         baseline timewiggle, score warp or link deviation breaks that, and such a \
-                         model integrates with the sigma-point rule"
-                    .to_string(),
-            });
-        }
-        let width = ctx.beta_time.len() + ctx.beta_marginal.len() + ctx.beta_slope.len();
-        if self.covariance.dim() != (width, width) {
-            return Err(SurvivalPredictError::PosteriorCovariance {
-                reason: format!(
-                    "survival marginal-slope active covariance is {:?}, expected {width}x{width} over [time | marginal | slope]",
-                    self.covariance.dim()
-                ),
-            });
-        }
-        Ok(())
-    }
-
     /// The exact posterior moments of one assembled cell.
     ///
     /// `(q, b, q′, b′)` are affine in the active coefficients through the rows
@@ -1241,8 +1142,11 @@ impl ExactAnchorPosterior {
     }
 }
 
-/// The posterior moments of a marginal-slope prediction under the sigma-point
-/// rule, each node the whole plug-in prediction at its coefficients.
+/// The posterior moments of a marginal-slope prediction under the `2·rank`
+/// symmetric sigma-point rule over the whole coefficient posterior, each node the
+/// whole plug-in prediction at its coefficients. The rule is exact for cubic
+/// functionals of `θ` only, so it serves the models [`ExactAnchorPosterior`] does
+/// not cover.
 fn survival_sigma_point_posterior_moments(
     req: SurvivalPredictRequest<'_>,
     posterior_mean: &Array1<f64>,
@@ -2392,16 +2296,17 @@ fn predict_marginal_slope_surfaces(
         posterior_bands: Vec<(f64, f64)>,
     }
 
-    if let Some(posterior) = exact_posterior {
-        let ctx = marginal_slope_ctx.as_ref().ok_or_else(|| {
-            SurvivalPredictError::UnsupportedConfiguration {
-                reason: "the exact anchored survival posterior integration is defined for a \
-                         single-score marginal-slope model only; this one is anchored on the \
-                         joint law of several scores"
-                    .to_string(),
-            }
-        })?;
-        posterior.require_rigid_coordinates(ctx)?;
+    if let Some((posterior, ctx)) = exact_posterior.zip(marginal_slope_ctx.as_ref()) {
+        let width = ctx.beta_time.len() + ctx.beta_marginal.len() + ctx.beta_slope.len();
+        if posterior.covariance.dim() != (width, width) {
+            return Err(SurvivalPredictError::PosteriorCovariance {
+                reason: format!(
+                    "survival marginal-slope active covariance is {:?}, expected {width}x{width} \
+                     over [time | marginal | slope]",
+                    posterior.covariance.dim()
+                ),
+            });
+        }
     }
 
     let row_results: Result<Vec<SurvivalPredictionRow>, SurvivalPredictError> = (0..n)

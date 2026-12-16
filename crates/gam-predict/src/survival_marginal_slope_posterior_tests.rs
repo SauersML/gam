@@ -38,9 +38,8 @@ use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::predict::{
-    SurvivalPosteriorIntegration, SurvivalPredictEstimand, SurvivalPredictRequest,
-    InferenceCovarianceMode, predict_survival, predict_survival_coefficient_law,
-    predict_survival_posterior_mean_with,
+    InferenceCovarianceMode, SurvivalPredictEstimand, SurvivalPredictRequest, predict_survival,
+    predict_survival_coefficient_law,
 };
 use ndarray::{Array1, Array2};
 use std::collections::HashMap;
@@ -173,8 +172,6 @@ enum Surface {
     CoefficientLaw,
     /// `predict_survival` under its default posterior-mean estimand.
     Published,
-    /// The posterior mean under a named integration.
-    Posterior(SurvivalPosteriorIntegration),
 }
 
 /// One prediction's survival `S(t)`, event density `f(t) = S(t)·h(t)` and
@@ -215,9 +212,6 @@ fn survival_surfaces(
             },
             mode,
         ),
-        Surface::Posterior(integration) => {
-            predict_survival_posterior_mean_with(request, mode, integration)
-        }
     }
     .unwrap_or_else(|e| panic!("survival {surface:?} prediction: {e}"));
     Surfaces {
@@ -363,6 +357,38 @@ fn survival_monte_carlo_reference(
     }
 }
 
+/// The posterior mean under the symmetric sigma-point rule: the per-coefficient
+/// law averaged over `θ̂ ± √p·Lⱼ` for the columns of `L Lᵀ = V`.
+fn sigma_point_surfaces(
+    model: &FittedModel,
+    data: &Array2<f64>,
+    col_map: &HashMap<String, usize>,
+    times: &[f64],
+) -> Surfaces {
+    let fit = model.fit_result.as_ref().expect("fit result");
+    let covariance = fit.covariance_conditional.as_ref().expect("conditional covariance");
+    let factor = psd_factor(covariance);
+    let reach = (factor.ncols() as f64).sqrt();
+    let nodes = 2.0 * factor.ncols() as f64;
+    let mut draw_model = model.clone();
+    let mut survival = Array2::<f64>::zeros((data.nrows(), times.len()));
+    let mut density = survival.clone();
+    for column in factor.columns() {
+        for step in [reach, -reach] {
+            assign_survival_coefficients(&mut draw_model, &(&fit.beta + &(&column * step)));
+            let draw =
+                survival_surfaces(&draw_model, data, col_map, times, Surface::CoefficientLaw);
+            survival.scaled_add(1.0 / nodes, &draw.survival);
+            density.scaled_add(1.0 / nodes, &draw.density);
+        }
+    }
+    Surfaces {
+        hazard: &density / &survival,
+        survival,
+        density,
+    }
+}
+
 /// max |Δ| against the Monte Carlo reference over every cell, and the
 /// sigma-point rule's worst survival gap in Monte Carlo standard errors.
 #[derive(Clone, Copy)]
@@ -379,9 +405,9 @@ struct Measured {
 
 /// Measures the plug-in, sigma-point and exact survival surfaces (and the two
 /// posterior densities and predictive hazards) of `model` against Monte Carlo,
-/// prints the per-cell table, and requires the exact integration to sit inside
-/// the Monte Carlo resolution at every cell and to be what the posterior-mean
-/// pass publishes.
+/// prints the per-cell table, and requires the exact integration, which the
+/// posterior-mean pass publishes, to sit inside the Monte Carlo resolution at
+/// every cell.
 fn measure(
     label: &str,
     model: &FittedModel,
@@ -392,34 +418,9 @@ fn measure(
     draws: usize,
     seed: u64,
 ) -> Measured {
-    assert_eq!(
-        SurvivalPosteriorIntegration::default_for(model).expect("default integration"),
-        SurvivalPosteriorIntegration::ExactAnchor,
-        "[{label}] a rigid survival marginal-slope model publishes the exact integration"
-    );
     let plugin = survival_surfaces(model, data, col_map, times, Surface::PlugIn);
-    let sigma_point = survival_surfaces(
-        model,
-        data,
-        col_map,
-        times,
-        Surface::Posterior(SurvivalPosteriorIntegration::SigmaPoint),
-    );
-    let exact = survival_surfaces(
-        model,
-        data,
-        col_map,
-        times,
-        Surface::Posterior(SurvivalPosteriorIntegration::ExactAnchor),
-    );
-    let published = survival_surfaces(model, data, col_map, times, Surface::Published);
-    for (cell, &value) in published.survival.indexed_iter() {
-        assert_eq!(
-            (value.to_bits(), published.hazard[cell].to_bits()),
-            (exact.survival[cell].to_bits(), exact.hazard[cell].to_bits()),
-            "[{label}] the posterior-mean pass publishes the exact integration at cell {cell:?}"
-        );
-    }
+    let sigma_point = sigma_point_surfaces(model, data, col_map, times);
+    let exact = survival_surfaces(model, data, col_map, times, Surface::Published);
     let reference = survival_monte_carlo_reference(model, data, col_map, times, draws, seed);
     eprintln!(
         "[{label}] {:>5} {:>5} | {:>9} {:>8} | {:>10} {:>10} {:>10} | {:>9} {:>8} | {:>10} {:>10} \
