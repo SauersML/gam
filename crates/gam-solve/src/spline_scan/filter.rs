@@ -422,8 +422,9 @@ pub(super) struct InnovationSums<const L: usize> {
 pub(super) struct Moments<const M: usize> {
     pub(super) mean: Vec<f64>,
     pub(super) factor: Vec<f64>,
-    /// The largest rounding error of a filtered mean component, estimated in
-    /// units of that component's filtered standard deviation at `σ² = 1`.
+    /// The largest rounding error that cancellation leaves in a filtered mean
+    /// component, estimated in units of that component's filtered standard
+    /// deviation at `σ² = 1`.
     pub(super) mean_rounding: f64,
 }
 
@@ -452,10 +453,13 @@ impl<const M: usize> Moments<M> {
             self.mean.push(mean[i].0[0]);
             let variance = covariance[i][i].0[0];
             if variance > 0.0 {
-                let size = mean[i].0[0].abs() + correction[i].0[0].abs();
+                // What a correction larger than the mean it leaves has cancelled.
+                // The last digit of the mean itself is no loss, however small
+                // the noise.
+                let cancelled = correction[i].0[0].abs() - mean[i].0[0].abs();
                 self.mean_rounding = self
                     .mean_rounding
-                    .max(0.5 * f64::EPSILON * size / variance.sqrt());
+                    .max(0.5 * f64::EPSILON * cancelled / variance.sqrt());
             }
             self.factor.push(factor.pivots[i].0[0]);
             for j in i + 1..M {

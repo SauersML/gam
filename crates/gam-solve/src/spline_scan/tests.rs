@@ -409,6 +409,37 @@ fn leading_abscissae_equal_to_rounding_fit_as_the_tie() {
     }
 }
 
+/// A leading cluster far tighter than the gap behind it fixes a slope so large
+/// that the level after the gap keeps no digits below its standard error. Noise
+/// far below the response is no such case: the curve passes through the data.
+#[test]
+fn only_lost_digits_are_refused() {
+    let (mut x, mut y, w) = noisy_curve(1_000, 6.0, 0.3, 0x0dd_ba11);
+    for (i, x) in x.iter_mut().enumerate() {
+        *x = if i < 4 { 1e-13 * i as f64 } else { 0.05 + 0.95 * *x };
+    }
+    for order in 2..=MAX_ORDER {
+        let error = fit_spline_scan(&x, &y, &w, order).expect_err("a cluster before a gap");
+        assert!(
+            matches!(error, SplineScanError::UnresolvedSpacing { .. }),
+            "order {order}: {error}"
+        );
+    }
+    let (x, _, _) = noisy_curve(1_000, 6.0, 0.3, 0x0dd_ba11);
+    for (x, y) in x.iter().zip(&mut y) {
+        *y = (6.0 * x).sin();
+    }
+    for order in 1..=MAX_ORDER {
+        let fit = fit_spline_scan(&x, &y, &w, order).expect("a curve without noise");
+        let worst = x
+            .iter()
+            .zip(&y)
+            .map(|(&x, y)| (fit.predict(x).expect("prediction").0 - y).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(worst < 1e-8, "order {order}: misses a data point by {worst:e}");
+    }
+}
+
 /// A response the null space reproduces has no noise to estimate.
 #[test]
 fn polynomial_response_reports_no_residual() {
