@@ -219,16 +219,14 @@ struct Face {
 impl Face {
     /// `None` where the mode binds no constraint.
     fn of(posterior: &ConstrainedPosteriorGeometry) -> Result<Option<Self>, PValueUnavailable> {
-        let active = active_face(&posterior.mode, &posterior.constraints)
-            .ok_or(UNAVAILABLE)?
-            .active_idx;
+        let face = active_face(&posterior.mode, &posterior.constraints).ok_or(UNAVAILABLE)?;
+        let active = face.active_idx;
         if active.is_empty() {
             return Ok(None);
         }
         let rows = posterior.constraints.a.select(Axis(0), &active);
         let bounds = posterior.constraints.b.select(Axis(0), &active);
-        let (directions, _) = rrqr_nullspace_basis(&rows.t())
-            .map_err(|_| UNAVAILABLE)?;
+        let (directions, _) = rrqr_nullspace_basis(&rows.t()).map_err(|_| UNAVAILABLE)?;
         let origin = bounds
             .iter()
             .any(|&bound| bound != 0.0)

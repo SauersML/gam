@@ -78,7 +78,8 @@ pub fn parametric_term_summary_rows(
     };
 
     let ridged = design.ridged_linear_ranges();
-    let score_fit = (!ridged.is_empty()).then(|| ScoreTestFit::of(fit, offset.random_effects(design)));
+    let score_fit =
+        (!ridged.is_empty()).then(|| ScoreTestFit::of(fit, offset.random_effects(design)));
     // The sign is the score's, not the shrunk estimate's: under the null REML
     // drives `β̂` toward zero, so its sign carries nothing about the effect.
     let ridged_row = |name: String, local: usize| {

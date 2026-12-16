@@ -483,7 +483,8 @@ fn canonical_model(
     rows: &[usize],
 ) -> Result<NullModel, BasisAdequacyProvenance> {
     let state = fit.artifacts.pirls.as_ref().ok_or(BasisAdequacyProvenance::NoIrlsRowState)?;
-    let on_rows = |values| on_report_rows(values, design.nrows(), rows);
+    let on_rows =
+        |values: ArrayView1<'_, f64>| on_report_rows(values, design.nrows(), rows);
     let eta = on_rows(state.final_eta.view())?;
     let y = on_rows(response.y)?;
     let prior_weights = on_rows(response.prior_weights)?;
@@ -500,7 +501,8 @@ fn model_at_fit(
     rows: &[usize],
 ) -> Result<NullModel, BasisAdequacyProvenance> {
     let state = fit.artifacts.pirls.as_ref().ok_or(BasisAdequacyProvenance::NoIrlsRowState)?;
-    let on_rows = |values| on_report_rows(values, design.nrows(), rows);
+    let on_rows =
+        |values: ArrayView1<'_, f64>| on_report_rows(values, design.nrows(), rows);
     let dispersion = if fit.likelihood_scale.wald_scale_is_estimated() {
         None
     } else {
