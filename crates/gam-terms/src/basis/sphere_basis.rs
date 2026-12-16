@@ -1698,17 +1698,12 @@ pub fn build_matern_operator_penalty_psi_derivatives(
         let mut s3_psi = Array2::<f64>::zeros((p, p));
         let mut s3_psi_psi = Array2::<f64>::zeros((p, p));
         let mut displacement = Array2::<f64>::zeros((p, d));
-        let mut distance = vec![0.0_f64; p];
-        let zero = ThirdOrderRadial { t: 0.0, t_r: 0.0 };
-        let mut value = vec![zero; p];
-        let mut first = vec![zero; p];
-        let mut second = vec![zero; p];
+        // The metric distance, held fixed under ψ like the D₀–D₂ rows', and the radial
+        // scalars with their two ψ-derivatives.
+        let mut distance = Array2::<f64>::zeros((p, p));
+        let mut radial = Array2::from_elem((p, p), [ThirdOrderRadial { t: 0.0, t_r: 0.0 }; 3]);
         for k in 0..p {
             for j in 0..p {
-                for c in 0..d {
-                    displacement[[j, c]] = centers[[k, c]] - centers[[j, c]];
-                }
-                // The metric distance, held fixed under ψ like the D₀–D₂ rows'.
                 let r = if let Some(eta) = aniso_log_scales {
                     aniso_distance_and_components(
                         centers
@@ -1723,7 +1718,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
                     )
                     .0
                 } else {
-                    stable_euclidean_norm(displacement.row(j).iter().copied())
+                    stable_euclidean_norm((0..d).map(|c| centers[[k, c]] - centers[[j, c]]))
                 };
                 let ((t, t_psi, t_psi_psi), (t_r, t_r_psi, t_r_psi_psi)) =
                     matern_third_order_psi_scalars(r, length_scale, nu).ok_or_else(|| {
@@ -1731,16 +1726,20 @@ pub fn build_matern_operator_penalty_psi_derivatives(
                             "Matérn nu={nu:?} admits no third-order operator"
                         ))
                     })?;
-                distance[j] = r;
-                value[j] = ThirdOrderRadial { t, t_r };
-                first[j] = ThirdOrderRadial {
-                    t: t_psi,
-                    t_r: t_r_psi,
-                };
-                second[j] = ThirdOrderRadial {
-                    t: t_psi_psi,
-                    t_r: t_r_psi_psi,
-                };
+                distance[[k, j]] = r;
+                radial[[k, j]] = [(t, t_r), (t_psi, t_r_psi), (t_psi_psi, t_r_psi_psi)]
+                    .map(|(t, t_r)| ThirdOrderRadial { t, t_r });
+            }
+        }
+        let chart = operator_chart_scale(
+            radial.iter().zip(&distance).flat_map(|(radial, &r)| radial[0].entry_sizes(r)),
+        );
+        radial.mapv_inplace(|radial| radial.map(|order| order.scaled(chart)));
+        for k in 0..p {
+            for j in 0..p {
+                for c in 0..d {
+                    displacement[[j, c]] = centers[[k, c]] - centers[[j, c]];
+                }
             }
             for j in 0..p {
                 for l in j..p {
@@ -1759,19 +1758,25 @@ pub fn build_matern_operator_penalty_psi_derivatives(
                     let pair = |a: ThirdOrderRadial, b: ThirdOrderRadial| match metric.as_ref() {
                         Some(metric) => third_order_gram_pair_in_metric(
                             a,
-                            distance[j],
+                            distance[[k, j]],
                             b,
-                            distance[l],
+                            distance[[k, l]],
                             metric,
                         ),
-                        None => third_order_gram_pair(a, distance[j], b, distance[l], u_dot_v, d),
+                        None => third_order_gram_pair(
+                            a,
+                            distance[[k, j]],
+                            b,
+                            distance[[k, l]],
+                            u_dot_v,
+                            d,
+                        ),
                     };
+                    let (u, v) = (radial[[k, j]], radial[[k, l]]);
                     let entries = [
-                        pair(value[j], value[l]),
-                        pair(first[j], value[l]) + pair(value[j], first[l]),
-                        pair(second[j], value[l])
-                            + 2.0 * pair(first[j], first[l])
-                            + pair(value[j], second[l]),
+                        pair(u[0], v[0]),
+                        pair(u[1], v[0]) + pair(u[0], v[1]),
+                        pair(u[2], v[0]) + 2.0 * pair(u[1], v[1]) + pair(u[0], v[2]),
                     ];
                     for (gram, entry) in [&mut s3, &mut s3_psi, &mut s3_psi_psi]
                         .into_iter()
@@ -1795,11 +1800,11 @@ pub fn build_matern_operator_penalty_psi_derivatives(
                 .assign(&kernel);
             out
         };
-        Some(normalize_penaltywith_psi_derivatives(
-            &conjugate(s3),
-            &conjugate(s3_psi),
-            &conjugate(s3_psi_psi),
-        ))
+        let third = ThirdOrderGram {
+            gram: conjugate(s3),
+            chart,
+        };
+        Some((third, conjugate(s3_psi), conjugate(s3_psi_psi)))
     } else {
         None
     };
@@ -1811,74 +1816,43 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     // construction exactly, so the S0 derivative also uses the un-centered Gram
     // — centering here desynced the derivative from the forward penalty
     // (FD-mismatch ~3e-2, #839).
-    let (s0, s0_psi, s0_psi_psi) =
-        gram_and_psi_derivatives_from_operator(&d0, &d0_psi, &d0_psi_psi);
-    let (s1, s1_psi, s1_psi_psi) =
-        gram_and_psi_derivatives_from_operator(&d1, &d1_psi, &d1_psi_psi);
-    let (s2, s2_psi, s2_psi_psi) =
-        gram_and_psi_derivatives_from_operator(&d2, &d2_psi, &d2_psi_psi);
-
-    let (_, s0_norm_psi, s0_norm_psi_psi, c0) =
-        normalize_penaltywith_psi_derivatives(&s0, &s0_psi, &s0_psi_psi);
-    let (_, s1_norm_psi, s1_norm_psi_psi, c1) =
-        normalize_penaltywith_psi_derivatives(&s1, &s1_psi, &s1_psi_psi);
-    let (_, s2_norm_psi, s2_norm_psi_psi, c2) =
-        normalize_penaltywith_psi_derivatives(&s2, &s2_psi, &s2_psi_psi);
-    // Gate the operator dials on the Matérn-ν RKHS smoothness EXACTLY as the
-    // forward builder `build_matern_operator_penalty_candidates` does (via
-    // `operator_penalty_candidates_from_collocation` /
-    // `matern_for_smoothness(nu, d)`): a rough kernel (e.g. ν=1/2, d=1) emits
-    // only the admitted operator penalties, so the candidate list — and hence
-    // its ψ-derivative list below — stays index-aligned with the forward penalty
-    // construction. Omitting the gate here let a rough-ν, non-double-penalty
-    // Matérn produce ψ-derivatives for tension/stiffness penalties the forward
-    // path never built, desyncing the κ-gradient against a mismatched penalty
-    // set (gam#902).
+    //
+    // The operator dials are gated on the Matérn-ν RKHS smoothness EXACTLY as in the
+    // forward builder `build_matern_operator_penalty_candidates`: a rough kernel (e.g.
+    // ν=1/2, d=1) emits only the admitted operator penalties, so the candidate list, and
+    // hence its ψ-derivative list below, stays index-aligned with the forward penalties
+    // (gam#902).
     let matern_spec = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, d);
     let mut candidates = Vec::with_capacity(4);
-    for (spec_gate, source, operator, normalization_scale) in [
-        (&matern_spec.mass, PenaltySource::OperatorMass, &d0, c0),
-        (
-            &matern_spec.tension,
-            PenaltySource::OperatorTension,
-            &d1,
-            c1,
-        ),
-        (
-            &matern_spec.stiffness,
-            PenaltySource::OperatorStiffness,
-            &d2,
-            c2,
-        ),
+    let mut first_blocks = Vec::with_capacity(4);
+    let mut second_blocks = Vec::with_capacity(4);
+    for (gate, source, operator) in [
+        (&matern_spec.mass, PenaltySource::OperatorMass, [&d0, &d0_psi, &d0_psi_psi]),
+        (&matern_spec.tension, PenaltySource::OperatorTension, [&d1, &d1_psi, &d1_psi_psi]),
+        (&matern_spec.stiffness, PenaltySource::OperatorStiffness, [&d2, &d2_psi, &d2_psi_psi]),
     ] {
-        if !matches!(spec_gate, OperatorPenaltySpec::Active { .. }) {
-            continue;
+        // One power of two for all three: the derivatives of `S/‖S‖_F` do not depend on it.
+        let chart = operator_chart_scale(operator[0].iter().copied());
+        let [value, first, second] = operator.map(|matrix| matrix * chart);
+        let (s, s_psi, s_psi_psi) = gram_and_psi_derivatives_from_operator(&value, &first, &second);
+        let (_, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_psi, &s_psi_psi);
+        first_blocks.push(first);
+        second_blocks.push(second);
+        if matches!(gate, OperatorPenaltySpec::Active { .. }) {
+            // The forward builder's own candidate, so this list's surviving blocks are its.
+            candidates.push(collocation_operator_penalty_candidate(
+                operator[0],
+                source,
+                "Matérn operator penalty",
+            )?);
         }
-        // The forward builder's energy-factor quadratic
-        // (`collocation_operator_penalty_candidate`), so this list's surviving
-        // blocks are the forward list's.
-        candidates.push(collocation_operator_penalty_candidate(
-            operator,
-            normalization_scale,
-            source,
-            "Matérn operator penalty",
-        )?);
     }
-    let mut first_blocks = vec![s0_norm_psi, s1_norm_psi, s2_norm_psi];
-    let mut second_blocks = vec![s0_norm_psi_psi, s1_norm_psi_psi, s2_norm_psi_psi];
-    if let Some((s3_norm, s3_norm_psi, s3_norm_psi_psi, c3)) = third_order_blocks {
-        candidates.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s3_norm,
-                "Matérn third-order operator penalty",
-            )?,
-            source: PenaltySource::OperatorThirdOrder,
-            normalization_scale: c3,
-            kronecker_factors: None,
-            op: None,
-        });
-        first_blocks.push(s3_norm_psi);
-        second_blocks.push(s3_norm_psi_psi);
+    if let Some((third, s_psi, s_psi_psi)) = third_order_blocks {
+        candidates.push(third_order_penalty_candidate(&third)?);
+        let (_, first, second, _) =
+            normalize_penaltywith_psi_derivatives(&third.gram, &s_psi, &s_psi_psi);
+        first_blocks.push(first);
+        second_blocks.push(second);
     }
     // `active_operator_penalty_derivatives` selects the κ-derivative for each
     // SURVIVING penalty by its `source` kind out of the canonical
