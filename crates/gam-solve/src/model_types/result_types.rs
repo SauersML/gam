@@ -2013,6 +2013,10 @@ pub struct FitOptions {
     /// `Some` carries one lazy/opened caller-configured store through every
     /// standard REML owner.
     pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
+    /// Fit for the evidence alone: the search ends at its certified Laplace
+    /// optimum and admits no block correction there. The basis-growth loop
+    /// compares sizes by that evidence and returns none of these fits.
+    pub evidence_only: bool,
 }
 
 impl Default for FitOptions {
@@ -2033,6 +2037,7 @@ impl Default for FitOptions {
             firth_bias_reduction: false,
             rho_prior: gam_problem::RhoPrior::default(),
             persistent_warm_start_store: None,
+            evidence_only: false,
         }
     }
 }
