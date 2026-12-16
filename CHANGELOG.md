@@ -18,7 +18,12 @@
   the penalized negative log-likelihood, which does not compare models with different smoothing.
   `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
   The marginal likelihood needs a positive definite Hessian, so a fit without smoothing is now
-  refused when two of its columns repeat each other.
+  refused when it ends at a point without one. A column that repeats another is no such case: the
+  marginal likelihood is then the one of the fit without that column.
+
+- **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept the
+  one start that has no criterion value in the cases above, and were refused there.
+
 - **Survival marginal-slope fits are refused as "not identified" on the fitted model only.** The check
   also refused smoothing parameters that the search only passed through, most often its first point,
   so fits whose optimum passes the check easily were never reached. Of 40 simulated fits with two
