@@ -6,7 +6,7 @@ use gam_problem::OuterEval;
 use gam_problem::SasLinkState;
 use gam_terms::basis::LocalDesignJacobianProvider;
 use ndarray::{Array1, Array2, s};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};

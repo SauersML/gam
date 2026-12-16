@@ -3674,10 +3674,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let mode = bind_certified_custom_family_terminal_mode(terminal, &certified_outer)?;
     let CustomFamilyOwnedMode {
         objective: penalized_objective,
-        rho: mode_rho,
         hyper_values: mode_hyper_values,
         mut inner,
-        psi_scores: _,
+        ..
     } = mode;
     if !mode_hyper_values.is_empty() {
         return Err(CustomFamilyError::Optimization {

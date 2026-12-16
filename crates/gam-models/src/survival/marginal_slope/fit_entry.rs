@@ -1865,13 +1865,7 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
         // runs, so we stash the flat β here and the eval closures promote it
         // into the deterministic coefficient-mode branch on the first invocation.
         let pending_beta_seed = RefCell::new(None::<Array1<f64>>);
-        if outer_cache_seed_available {
-            log::debug!(
-                "[survival-marginal-slope/pilot] skip reason=outer-cache-seed-present n={} rho_dim={}",
-                n,
-                setup.rho_dim(),
-            );
-        } else if hints_from_converged_solve.get() {
+        if hints_from_converged_solve.get() {
             log::debug!(
                 "[survival-marginal-slope/pilot] skip reason=unarmed-member-seeded n={n}: the \
                  coefficient hints hold the unarmed member's converged solve",

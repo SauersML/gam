@@ -105,6 +105,7 @@ gam-predict = { path = "crates/gam-predict", version = "=0.3.157" }
 gam-test-support = { path = "crates/gam-test-support", version = "=0.3.157" }
 
 [dev-dependencies]
+gam-math = { path = "crates/gam-math", version = "=0.3.157" }
 gam-workspace-hack = { path = "crates/gam-workspace-hack" }
 num-dual = "0.14.1"
 autodiff = "0.7.0"

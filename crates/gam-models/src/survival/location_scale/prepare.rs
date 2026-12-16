@@ -89,9 +89,7 @@ pub(crate) fn survival_constant_scale(spec: &SurvivalLocationScaleSpec) -> bool 
     }
 }
 
-pub(crate) fn survival_blockwise_fit_options(
-    spec: &SurvivalLocationScaleSpec,
-) -> BlockwiseFitOptions {
+pub(crate) fn survival_blockwise_fit_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         // The inner mode is where survival LAML is evaluated, so the solve must meet
         // the survival family's projected-KKT stationarity contract.

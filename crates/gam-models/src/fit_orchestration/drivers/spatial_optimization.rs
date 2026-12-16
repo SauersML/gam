@@ -7092,7 +7092,7 @@ fn try_exact_joint_latent_coord_optimization(
                 design_revision,
             )?;
             let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
-            if let Some(registry) = registry_for_key {
+            if let Some(registry) = self.cache.analytic_penalties() {
                 add_analytic_penalty_objective_to_eval(
                     theta,
                     self.rho_dim,
@@ -7186,7 +7186,7 @@ fn try_exact_joint_latent_coord_optimization(
                         Err(_) => return f64::INFINITY,
                     };
                     let cost = cost + contribution.cost;
-                    let cost = if let Some(registry) = registry_for_key {
+                    let cost = if let Some(registry) = self.cache.analytic_penalties() {
                         match analytic_penalty_objective_contribution(
                             theta,
                             self.rho_dim,

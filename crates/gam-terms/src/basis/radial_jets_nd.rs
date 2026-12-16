@@ -1,27 +1,5 @@
 use super::*;
 
-/// Shared N-D Duchon radial-jet matrices: the per-`(row, center)` scalar
-/// radial derivatives `φ'(r)`, `φ''(r)`, `φ'''(r)` of the Duchon kernel.
-///
-/// This is the single place that performs the expensive, error-prone work
-/// behind every N-D Duchon derivative consumer: distance evaluation, the
-/// effective-scale default, partial-fraction-coefficient derivation, and the
-/// per-pair [`duchon_radial_jets`] call. The first/second/third radial
-/// derivative helpers, and the analytic-penalty Cartesian-derivative tensors,
-/// are all thin adapters over the matrices produced here.
-///
-/// Only the radial orders `1..=max_order` are materialized; higher matrices
-/// are left empty. `max_order` must be in `1..=3` for the supported latent /
-/// isometry paths.
-pub(crate) struct DuchonRadialJetsNd {
-    /// `(n_rows, n_centers)` matrix of `φ'(r_{nk})`; always populated.
-    pub(crate) phi_r: Array2<f64>,
-    /// `(n_rows, n_centers)` matrix of `φ''(r_{nk})`; populated iff `max_order ≥ 2`.
-    pub(crate) phi_rr: Array2<f64>,
-    /// `(n_rows, n_centers)` matrix of `φ'''(r_{nk})`; populated iff `max_order ≥ 3`.
-    pub(crate) phi_rrr: Array2<f64>,
-}
-
 /// Effective length scale used by [`duchon_radial_jets`]'s near-origin guards
 /// (`r_floor`, collision-Taylor radius) when the caller selects the scale-free
 /// pure-Duchon spectrum via `length_scale = None`. This only sets the
@@ -55,121 +33,17 @@ pub(crate) fn duchon_effective_length_scale(
     })
 }
 
-/// Evaluate the shared N-D Duchon radial jets up to `max_order` (`1..=3`).
+/// First radial derivative `φ'(r)` of the Duchon kernel for every
+/// `(row, center)` pair, with `r_{nk} = ‖t_n − c_k‖_2`.
 ///
-/// `caller` is used only to give callers a precise validation message.
-pub(crate) fn duchon_radial_jets_nd(
-    max_order: usize,
-    t: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    length_scale: Option<f64>,
-    nullspace_order: DuchonNullspaceOrder,
-    power: usize,
-    caller: &str,
-) -> Result<DuchonRadialJetsNd, BasisError> {
-    let n_rows = t.nrows();
-    let n_centers = centers.nrows();
-    let dim = centers.ncols();
-    if dim == 0 {
-        crate::bail_invalid_basis!("{caller}: centers must have at least one column");
-    }
-    if t.ncols() != dim {
-        crate::bail_invalid_basis!(
-            "{caller}: t has {} cols but centers have {}",
-            t.ncols(),
-            dim
-        );
-    }
-    assert!(
-        (1..=3).contains(&max_order),
-        "duchon_radial_jets_nd supports radial orders 1..=3; got {max_order}"
-    );
-    let effective_order = duchon_effective_nullspace_order(centers, nullspace_order);
-    let p_order = duchon_p_from_nullspace_order(effective_order);
-    // Resolve the same hybrid `(p, s, κ)` triple the forward `build_duchon_basis`
-    // uses, so the radial jets differentiate the *exact* forward Green's
-    // function `φ_{p,s,κ}` rather than a hard-coded `s = 0` surrogate
-    // (issue #440). `power` is the forward spectral order `s = spec.power`.
-    //
-    //   * Hybrid (`length_scale = Some`): spectrum `‖w‖^{2p}(κ²+‖w‖²)^s`, built
-    //     from the integer partial-fraction blocks at the real κ = 1/length_scale.
-    //   * Pure scale-free (`length_scale = None`): the forward kernel collapses
-    //     to the polyharmonic of total order `p + s` (`pure_duchon_block_order`,
-    //     `duchon_matern_kernel_general_from_distance`'s `None` branch). Folding
-    //     `s` into the polyharmonic order (`s_jets = 0`, `a_{p+s} = 1`) makes the
-    //     operator core κ-independent and reproduces that exact kernel and all
-    //     of its radial derivatives.
-    let (jet_p_order, s_order) = match length_scale {
-        Some(_) => (p_order, power),
-        None => (p_order + power, 0usize),
-    };
-    let kappa = match length_scale {
-        Some(l) => duchon_inverse_length_scale(l, "Duchon N-D radial jets")?,
-        None => 0.0,
-    };
-    let coeffs = duchon_partial_fraction_coeffs(jet_p_order, s_order, kappa);
-    let effective_length_scale = duchon_effective_length_scale(length_scale, centers);
-
-    let mut phi_r = Array2::<f64>::zeros((n_rows, n_centers));
-    let mut phi_rr = if max_order >= 2 {
-        Array2::<f64>::zeros((n_rows, n_centers))
-    } else {
-        Array2::<f64>::zeros((0, 0))
-    };
-    let mut phi_rrr = if max_order >= 3 {
-        Array2::<f64>::zeros((n_rows, n_centers))
-    } else {
-        Array2::<f64>::zeros((0, 0))
-    };
-    for n in 0..n_rows {
-        for k in 0..n_centers {
-            let mut r2 = 0.0_f64;
-            for a in 0..dim {
-                let dv = t[[n, a]] - centers[[k, a]];
-                r2 += dv * dv;
-            }
-            let r = r2.sqrt();
-            let jets = duchon_radial_jets(
-                r,
-                effective_length_scale,
-                jet_p_order,
-                s_order,
-                dim,
-                &coeffs,
-            )?;
-            phi_r[[n, k]] = jets.phi_r;
-            if max_order >= 2 {
-                phi_rr[[n, k]] = jets.phi_rr;
-            }
-            if max_order >= 3 {
-                phi_rrr[[n, k]] = jets.phi_rrr;
-            }
-        }
-    }
-    Ok(DuchonRadialJetsNd {
-        phi_r,
-        phi_rr,
-        phi_rrr,
-    })
-}
-
-/// N-D Duchon radial first-derivative `φ'(r)` evaluated for every
-/// `(row, center)` pair.
+/// A design is differentiated with respect to its latent row coordinates by
+/// `∂Φ_{n,k}/∂t_n = φ'(r_{nk}) · (t_n − c_k) / r_{nk}`; see
+/// `crate::latent::LatentCoordValues::design_gradient_wrt_t`.
 ///
-/// Returns an `(n_rows, n_centers)` matrix whose `(n, k)` entry is the
-/// scalar radial derivative `φ'(r_{nk})` of the Duchon kernel,
-/// where `r_{nk} = ‖t_n − c_k‖_2`.
-///
-/// This is the load-bearing primitive for differentiating a Duchon design
-/// against its *first* kernel argument (i.e. per-row latent coordinates
-/// `t_n`); the full per-row gradient is reconstructed at the call site as
-/// `∂Φ_{n,k}/∂t_n = φ'(r_{n,k}) · (t_n − c_k) / r_{n,k}` (see
-/// `crate::latent::LatentCoordValues::design_gradient_wrt_t`).
-///
-/// `length_scale = None` selects the scale-free pure-Duchon spectrum
-/// (matches `gam_pyffi::position_basis_derivative` for the 1-D case).
-///
-/// Thin adapter over `duchon_radial_jets_nd`.
+/// The kernel is the one `build_duchon_basis` evaluates (issue #440). With a
+/// length scale its spectrum is `‖w‖^{2p}(κ²+‖w‖²)^s`, where `κ` is the inverse
+/// length scale and `s = power`. Without one it is the polyharmonic kernel of
+/// order `p + s`, so `s` is folded into the polyharmonic order.
 pub fn duchon_radial_first_derivative_nd(
     t: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
@@ -177,16 +51,37 @@ pub fn duchon_radial_first_derivative_nd(
     nullspace_order: DuchonNullspaceOrder,
     power: usize,
 ) -> Result<Array2<f64>, BasisError> {
-    Ok(duchon_radial_jets_nd(
-        1,
-        t,
-        centers,
-        length_scale,
-        nullspace_order,
-        power,
-        "duchon_radial_first_derivative_nd",
-    )?
-    .phi_r)
+    let dim = centers.ncols();
+    if dim == 0 {
+        crate::bail_invalid_basis!("Duchon derivative: centers must have at least one column");
+    }
+    if t.ncols() != dim {
+        crate::bail_invalid_basis!(
+            "Duchon derivative: t has {} columns but centers have {dim}",
+            t.ncols()
+        );
+    }
+    let p_order =
+        duchon_p_from_nullspace_order(duchon_effective_nullspace_order(centers, nullspace_order));
+    let (p_order, s_order, kappa) = match length_scale {
+        Some(scale) => (
+            p_order,
+            power,
+            duchon_inverse_length_scale(scale, "Duchon derivative")?,
+        ),
+        None => (p_order + power, 0, 0.0),
+    };
+    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
+    let guard_scale = duchon_effective_length_scale(length_scale, centers);
+
+    let mut phi_r = Array2::<f64>::zeros((t.nrows(), centers.nrows()));
+    for ((n, k), out) in phi_r.indexed_iter_mut() {
+        let r2: f64 = (0..dim)
+            .map(|axis| (t[[n, axis]] - centers[[k, axis]]).powi(2))
+            .sum();
+        *out = duchon_radial_jets(r2.sqrt(), guard_scale, p_order, s_order, dim, &coeffs)?.phi_r;
+    }
+    Ok(phi_r)
 }
 
 pub(crate) fn fill_duchon_1d_polynomial_derivative(

@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use std::sync::Mutex;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub mod asymptote_certificate;
 mod bridges;

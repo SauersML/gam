@@ -131,7 +131,7 @@ fn fit_survival_location_scale_spec_authority(
     authority: SurvivalLocationScaleFitAuthority<'_>,
 ) -> Result<UnifiedFitResult, FitFailure> {
     let prepared = prepare_survival_location_scale_model(&spec)?;
-    let options = survival_blockwise_fit_options(&spec);
+    let options = survival_blockwise_fit_options();
     // Fully reduced constant-scale PARAMETRIC AFT regime (issue #736/#735/#721):
     // every block is parametric and unpenalized, so REML/LAML smoothing
     // selection is vacuous and the coupled exact-joint REML optimizer is the
@@ -849,7 +849,7 @@ pub(crate) fn fit_survival_location_scale_terms(
         let prepared = prepare_survival_location_scale_model(&seed_spec)?;
         let (rho_lower, rho_upper) = crate::fit_orchestration::drivers::realized_blocks_rho_domain(
             &prepared.blockspecs,
-            &survival_blockwise_fit_options(&seed_spec),
+            &survival_blockwise_fit_options(),
             layout.total(),
         )?;
         (rho_lower, rho_upper, prepared.time_parameterization())
@@ -1027,7 +1027,7 @@ pub(crate) fn fit_survival_location_scale_terms(
                 other => other,
             };
             let eval_options = crate::outer_subsample::exact_outer_options(
-                &survival_blockwise_fit_options(&assembled),
+                &survival_blockwise_fit_options(),
             );
             let owned = evaluate_custom_family_joint_hyper_owned(
                 &prepared.family,
@@ -1115,7 +1115,7 @@ pub(crate) fn fit_survival_location_scale_terms(
                 theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
             )?;
             let eval_options = crate::outer_subsample::exact_outer_options(
-                &survival_blockwise_fit_options(&assembled),
+                &survival_blockwise_fit_options(),
             );
             let owned = evaluate_custom_family_joint_hyper_efs_owned(
                 &prepared.family,
