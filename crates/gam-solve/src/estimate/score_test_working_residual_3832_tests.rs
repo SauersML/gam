@@ -84,7 +84,6 @@ fn the_fit_persists_the_working_residual_of_its_unpenalized_scale() {
             InverseLink::Standard(StandardLink::Identity),
         ),
         &FitOptions {
-            compute_inference: true,
             max_iter: 200,
             tol: 1e-11,
             nullspace_dims: vec![0],

@@ -263,20 +263,13 @@ fn glm_reml_fit_latent_impl(
     let penalty_block = BlockwisePenalty::new(0..design.ncols(), penalty.to_owned());
     let opts = ExternalOptimOptions {
         family,
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: false,
-        skip_rho_posterior_inference: false,
-        max_iter: 100,
-        tol: 1e-7,
-        nullspace_dims: vec![0],
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: RhoPrior::Flat,
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            compute_inference: false,
+            max_iter: 100,
+            tol: 1e-7,
+            nullspace_dims: vec![0],
+            ..FitOptions::default()
+        },
     };
     // `init_lambda` is a smoothing strength at the Python boundary, as on every
     // sibling latent fit; the outer search reads its seed as a log strength.

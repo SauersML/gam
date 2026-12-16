@@ -114,7 +114,6 @@ fn gaussian_observation_interval_calibrated_high_edf_1765() {
     let offset = Array1::<f64>::zeros(N);
     let penalty = BlockwisePenalty::new(0..P, s.clone());
     let opts = FitOptions {
-        compute_inference: true,
         max_iter: 200,
         tol: 1e-11,
         nullspace_dims: vec![0],

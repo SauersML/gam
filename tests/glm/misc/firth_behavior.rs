@@ -1,5 +1,5 @@
 use gam::construction::CanonicalPenalty;
-use gam::estimate::{ExternalOptimOptions, PenaltySpec, evaluate_externalcost};
+use gam::estimate::{ExternalOptimOptions, FitOptions, PenaltySpec, evaluate_externalcost};
 use gam::pirls::{PenaltyConfig, PirlsConfig, PirlsProblem, fit_model_for_fixed_rho};
 use gam::smooth::BlockwisePenalty;
 use gam::types::{
@@ -120,21 +120,13 @@ fn firthfd_step_size_sensitivity() {
     let (x, y, w, s_dense, s_list) = make_problem(31);
     let offset = Array1::<f64>::zeros(y.len());
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: binomial_logit_likelihood(),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        tol: 1e-10,
-        max_iter: 500,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            tol: 1e-10,
+            max_iter: 500,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     };
     let base_rho = 12.0;
     let cost_at = |rho: f64| -> f64 {

@@ -1,7 +1,7 @@
 use ndarray::{Array1, Array2, array};
 
 use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
 };
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -27,35 +27,22 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 /// Build the standard Logit options the FD tests use. `firth` toggles the
 /// Firth bias-reduction path so we exercise the Jeffreys-prior addition to
 /// V_LAML.
-///
-/// Note that `firth_bias_reduction: Some(firth)` is set EXPLICITLY in both
-/// branches.  Passing `None` here would silently route through the
-/// `resolve_external_family` default — standard binomial logit supports
-/// Firth correction, so `logit_opts(false)` would otherwise still run the
-/// Firth path and the "non-Firth" test name would be a lie.
 fn logit_opts(firth: bool) -> ExternalOptimOptions {
     ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 200,
-        // Inner P-IRLS must converge tightly so cost(ρ ± δ) and grad(ρ) are
-        // both evaluated at converged β̂; otherwise the FD captures β̂'s
-        // residual change as well as the explicit ρ-dependence.
-        tol: 1e-12,
-        nullspace_dims: vec![0],
-        linear_constraints: None,
-        firth_bias_reduction: Some(firth),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 200,
+            // Inner P-IRLS must converge tightly so cost(ρ ± δ) and grad(ρ) are
+            // both evaluated at converged β̂; otherwise the FD captures β̂'s
+            // residual change as well as the explicit ρ-dependence.
+            tol: 1e-12,
+            nullspace_dims: vec![0],
+            firth_bias_reduction: firth,
+            ..FitOptions::default()
+        },
     }
 }
 

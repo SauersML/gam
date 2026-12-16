@@ -29,7 +29,7 @@
 
 use csv::StringRecord;
 use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
 };
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -192,20 +192,15 @@ fn outer_criterion_has_no_jump_across_the_block_correction_threshold_2748() {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: false,
-        skip_rho_posterior_inference: true,
-        max_iter: 300,
-        tol: 1.0e-12,
-        nullspace_dims: design.nullspace_dims.clone(),
-        linear_constraints: design.linear_constraints.clone(),
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            compute_inference: false,
+            skip_rho_posterior_inference: true,
+            max_iter: 300,
+            tol: 1.0e-12,
+            nullspace_dims: design.nullspace_dims.clone(),
+            linear_constraints: design.linear_constraints.clone(),
+            ..FitOptions::default()
+        },
     };
     let rho_dim = design.penalties.len();
     assert_eq!(

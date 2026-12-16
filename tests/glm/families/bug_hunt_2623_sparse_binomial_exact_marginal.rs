@@ -21,7 +21,7 @@
 //! higher-order correction to reduce that surface error materially.
 
 use gam::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
-use gam::estimate::{ExternalOptimOptions, evaluate_externalcost};
+use gam::estimate::{ExternalOptimOptions, FitOptions, evaluate_externalcost};
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, array};
@@ -65,24 +65,16 @@ fn exact_negative_log_marginal(rho: f64, observations: usize, successes: usize) 
 
 fn options() -> ExternalOptimOptions {
     ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 300,
-        tol: 1.0e-12,
-        nullspace_dims: vec![0],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1.0e-12,
+            nullspace_dims: vec![0],
+            ..FitOptions::default()
+        },
     }
 }
 

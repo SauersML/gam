@@ -106,21 +106,9 @@ fn assert_invalid_pure_duchon_simulated_10d(power: usize, nullspace_order: Ducho
         &spec,
         gaussian_identity_likelihood(),
         &FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
-            compute_inference: true,
-            skip_rho_posterior_inference: false,
             max_iter: 60,
             tol: 1e-6,
-            nullspace_dims: vec![],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
-            persistent_warm_start_store: None,
+            ..FitOptions::default()
         },
     ) {
         Ok(_) => panic!("invalid pure 10D Duchon configuration should be rejected"),
@@ -238,14 +226,7 @@ fn duchon_2d_aniso_binomial_fits_successfully() {
         &spec,
         binomial_logit_likelihood(),
         &FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
             compute_inference: false,
-            skip_rho_posterior_inference: false,
             // #2547: this is the OUTER smoothing-parameter budget as well as the
             // inner cycle cap (`options.max_iter` feeds both `outer_max_iter` and
             // `inner_max_cycles`), so capping it at 8 asked the outer search to
@@ -259,11 +240,7 @@ fn duchon_2d_aniso_binomial_fits_successfully() {
             // number.
             max_iter: 100,
             tol: 1e-4,
-            nullspace_dims: vec![],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
-            persistent_warm_start_store: None,
+            ..FitOptions::default()
         },
     )
     .expect("anisotropic hybrid Duchon binomial fit should succeed");
@@ -404,21 +381,10 @@ fn duchon_2d_scale_dimensions_does_not_abort_on_clean_data_issue_382() {
         &spec,
         gaussian_identity_likelihood(),
         &FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
             compute_inference: false,
-            skip_rho_posterior_inference: false,
             max_iter: 16,
             tol: 1e-4,
-            nullspace_dims: vec![],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
-            persistent_warm_start_store: None,
+            ..FitOptions::default()
         },
     )
     .expect(

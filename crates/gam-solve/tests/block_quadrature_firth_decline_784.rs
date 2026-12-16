@@ -22,7 +22,7 @@ use gam_problem::laplace_sampler_contract::{
     LaplaceMarginalCorrector, set_laplace_marginal_corrector,
 };
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam_solve::estimate::{ExternalOptimOptions, evaluate_externalgradient};
+use gam_solve::estimate::{ExternalOptimOptions, FitOptions, evaluate_externalgradient};
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
 
@@ -130,7 +130,7 @@ fn binomial_fixture(n: usize) -> (Array1<f64>, Array2<f64>, Vec<BlockwisePenalty
     (y, x, penalties)
 }
 
-fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
+fn diagnostic_calls_for(firth_bias_reduction: bool) -> usize {
     let (y, x, penalties) = binomial_fixture(120);
     let n = y.len();
     let opts = ExternalOptimOptions {
@@ -138,20 +138,13 @@ fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 300,
-        tol: 1.0e-12,
-        nullspace_dims: vec![0, 0],
-        linear_constraints: None,
-        firth_bias_reduction,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1.0e-12,
+            nullspace_dims: vec![0, 0],
+            firth_bias_reduction,
+            ..FitOptions::default()
+        },
     };
     let rho = Array1::from(vec![0.0_f64, 0.5]);
     let weights = Array1::<f64>::ones(n);
@@ -169,7 +162,7 @@ fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
     .expect("the binomial-logit outer gradient evaluates");
     assert!(
         gradient.iter().all(|value| value.is_finite()),
-        "outer gradient must be finite (firth={firth_bias_reduction:?}): {gradient}"
+        "outer gradient must be finite (firth={firth_bias_reduction}): {gradient}"
     );
     DIAGNOSTIC_CALLS.load(Ordering::SeqCst) - before
 }
@@ -177,13 +170,13 @@ fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
 #[test]
 fn block_quadrature_is_declined_under_firth_and_consulted_without_it_784() {
     drop(set_laplace_marginal_corrector(Box::new(DiagnosticCounter)));
-    let plain = diagnostic_calls_for(None);
+    let plain = diagnostic_calls_for(false);
     assert!(
         plain > 0,
         "#784 decline pin is unarmed: the plain binomial fit never consulted the block \
          correction, so a Firth decline could not be observed"
     );
-    let firth = diagnostic_calls_for(Some(true));
+    let firth = diagnostic_calls_for(true);
     assert_eq!(
         firth, 0,
         "the Firth fit consulted the block correction {firth} time(s); its integrand is the \

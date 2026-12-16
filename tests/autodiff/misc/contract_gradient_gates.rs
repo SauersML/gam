@@ -5,7 +5,9 @@ use gam::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec,
     ParameterBlockState, PenaltyMatrix,
 };
-use gam::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
+use gam::estimate::{
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
+};
 use gam::families::custom_family::{
     CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, EvalMode,
     evaluate_custom_family_joint_hyper,
@@ -182,24 +184,16 @@ fn glm_reml_outer_row() -> Vec<GradientChannel> {
         BlockwisePenalty::new((1 + k)..p, gam::test_support::coefficient_difference_penalty(k, 2)),
     ];
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Gaussian,
             InverseLink::Standard(StandardLink::Identity),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 1000,
-        tol: 1.0e-9,
-        nullspace_dims: vec![2, 2],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 1000,
+            tol: 1.0e-9,
+            nullspace_dims: vec![2, 2],
+            ..FitOptions::default()
+        },
     };
     let rho = array![0.15, 0.1501];
     let analytic = evaluate_externalgradient(
@@ -296,24 +290,16 @@ fn glm_reml_binomial_noncanonical_outer_row() -> Vec<GradientChannel> {
         BlockwisePenalty::new((1 + k)..p, gam::test_support::coefficient_difference_penalty(k, 2)),
     ];
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Probit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 300,
-        tol: 1.0e-12,
-        nullspace_dims: vec![2, 2],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1.0e-12,
+            nullspace_dims: vec![2, 2],
+            ..FitOptions::default()
+        },
     };
     // Moderate-smoothing ρ: keeps the fit away from both the λ→0 (interpolating,
     // ill-conditioned) and λ→∞ (degenerate null-space) corners.

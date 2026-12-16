@@ -80,13 +80,12 @@ pub fn canonical_standard_fit_options(
         // smoothing selection (gam#893). The CLI previously used the stale
         // `1e-6`, which over-smoothed relative to the formula path.
         tol: 1e-10,
-        nullspace_dims: vec![],
         linear_constraints: inputs.linear_constraints,
         firth_bias_reduction: inputs.firth_bias_reduction,
-        rho_prior: Default::default(),
         // Explicit opt-in only. Clones share the same lazy/opened store handle;
         // no formula fit consults ambient process state.
         persistent_warm_start_store: config.persistent_warm_start_store.clone(),
+        ..FitOptions::default()
     }
 }
 

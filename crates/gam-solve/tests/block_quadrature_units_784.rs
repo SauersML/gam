@@ -23,7 +23,7 @@ use gam_problem::laplace_sampler_contract::{
     LaplaceMarginalCorrector, set_laplace_marginal_corrector,
 };
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam_solve::estimate::{ExternalOptimOptions, evaluate_externalgradient};
+use gam_solve::estimate::{ExternalOptimOptions, FitOptions, evaluate_externalgradient};
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
 
@@ -244,20 +244,12 @@ fn block_quadrature_remainder_has_no_quadratic_term_at_the_mode_784() {
     let n = y.len();
     let opts = ExternalOptimOptions {
         family: LikelihoodSpec::new(ResponseFamily::Gamma, InverseLink::Standard(StandardLink::Log)),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 300,
-        tol: 1.0e-12,
-        nullspace_dims: vec![2, 2],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1.0e-12,
+            nullspace_dims: vec![2, 2],
+            ..FitOptions::default()
+        },
     };
     let rho = Array1::from(vec![-1.0_f64, -0.95]);
     let weights = Array1::<f64>::ones(n);
