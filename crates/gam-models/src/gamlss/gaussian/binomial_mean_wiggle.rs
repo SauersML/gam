@@ -644,8 +644,7 @@ mod exact_frozen_monotonicity_tests {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         (family, spec)
     }
@@ -939,8 +938,7 @@ mod exact_frozen_monotonicity_tests {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let shifted = &q0 + 0.75;
         let geometry_of = |fam: &BinomialMeanWiggleFamily, eta: Array1<f64>| {

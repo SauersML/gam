@@ -44,8 +44,7 @@ pub fn binomial_location_scale_base_fixture() -> BinomialLocationScaleBaseFixtur
         initial_beta: Some(array![0.2]),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let log_sigma_spec = ParameterBlockSpec {
         name: "log_sigma".to_string(),
@@ -57,8 +56,7 @@ pub fn binomial_location_scale_base_fixture() -> BinomialLocationScaleBaseFixtur
         initial_beta: Some(array![-0.1]),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     BinomialLocationScaleBaseFixture {
         n,
@@ -85,8 +83,7 @@ pub fn spec_from_dense(name: &str, design: Array2<f64>) -> ParameterBlockSpec {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

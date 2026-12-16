@@ -3151,8 +3151,7 @@ fn fit_bounded_term_collection_with_design(
                 design: fit_design.clone(),
                 bounded_terms: bounded_terms.clone(),
             })),
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
     let fit_options = BlockwiseFitOptions {
         inner_tol: options.tol,

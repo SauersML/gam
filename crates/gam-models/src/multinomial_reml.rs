@@ -1266,8 +1266,7 @@ impl MultinomialFamily {
                     initial_beta: None,
                     gauge_priority: priority,
                     jacobian_callback: None,
-                    stacked_design: None,
-                    stacked_offset: None,
+                    ..ParameterBlockSpec::defaults()
                 };
                 spec.jacobian_callback = Some(Arc::new(MultinomialClassChannelJacobian::new(
                     AdditiveBlockJacobian {

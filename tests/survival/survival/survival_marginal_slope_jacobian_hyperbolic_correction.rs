@@ -391,8 +391,7 @@ fn make_slope_spec(
         initial_beta: None,
         gauge_priority: 120,
         jacobian_callback: Some(cb),
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

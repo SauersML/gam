@@ -22,8 +22,7 @@ fn time_block_post_update_leaves_beta_unchanged() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
 
     let feasible = family
@@ -290,8 +289,7 @@ fn linkwiggle_block_post_update_leaves_beta_unchanged() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let returned = family
         .post_update_block_beta(

@@ -3553,6 +3553,8 @@ impl LocationScaleFamilyBuilder for DispersionGlmLocationScaleTermBuilder {
             LOCATION_SCALE_N_OUTPUTS,
             "DispersionLocationScale::build_blocks: log_precision",
         )?;
+        meanspec.linear_constraints = mean_design.linear_constraints.clone();
+        dispspec.linear_constraints = noise_design.linear_constraints.clone();
 
         if meanspec.initial_beta.is_none() || dispspec.initial_beta.is_none() {
             let (mean_beta0, disp_beta0) = dispersion_location_scale_warm_start(

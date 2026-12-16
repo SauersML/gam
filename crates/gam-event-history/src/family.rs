@@ -1806,8 +1806,7 @@ pub(crate) fn latent_block_spec(
         initial_beta: Some(initial_beta),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     })
 }
 
@@ -1823,8 +1822,7 @@ pub(crate) fn mark_block_spec(name: &str, design: &TermCollectionDesign) -> Para
         initial_beta: None,
         gauge_priority: 150,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Bounds and shapes hold in fits with a noise formula.** `linear(x, min=, max=)`, `nonnegative()`,
+  `nonpositive()` and `s(x, shape=)` now work in location-scale fits of Gaussian, negative-binomial,
+  gamma, beta and Tweedie responses, in the mean and in the noise formula. They used to be refused
+  there, and before that ignored. `bounded()` and binomial fits with a noise formula still refuse
+  them. In Rust, `ParameterBlockSpec` has a new field `linear_constraints`;
+  `..ParameterBlockSpec::defaults()` fills it.
+
 - **A smoothing search that starts over keeps the solution it had.** When such a search stalls
   because its evaluations depend on the ones before them, it starts every later evaluation from
   one fixed point. It then forgot the coefficients of the point it stood on, and where the fixed

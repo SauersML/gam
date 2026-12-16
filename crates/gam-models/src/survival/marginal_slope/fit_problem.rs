@@ -936,8 +936,7 @@ impl SurvivalFitProblem {
                     // the canonical gauge demotes the slope direction (gam#461).
                     gauge_priority: 130,
                     jacobian_callback: None,
-                    stacked_design: None,
-                    stacked_offset: None,
+                    ..ParameterBlockSpec::defaults()
                 });
             }
         }

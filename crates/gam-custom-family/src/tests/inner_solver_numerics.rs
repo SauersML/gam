@@ -3254,8 +3254,7 @@ fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![spec];
     let layout = crate::penalty_labels::PenaltyLabelLayout {

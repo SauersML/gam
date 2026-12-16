@@ -661,8 +661,8 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Optional inequality constraints for a block update: `A * beta_block
-    /// >= b`, carried either as explicit rows or as a factored cone
+    /// The inequality constraints `A * beta_block >= b` of a block, by default
+    /// the rows its terms ask for, carried either as explicit rows or as a factored cone
     /// ([`ConstraintSet`]). Small blocks return
     /// `ConstraintSet::Dense(...)`; a Khatri-Rao tensor block returns the
     /// factored monotonicity cone so the row set never materializes.
@@ -672,8 +672,6 @@ pub trait CustomFamily {
         block_index: usize,
         block_spec: &ParameterBlockSpec,
     ) -> Result<Option<ConstraintSet>, String> {
-        // "Unconstrained" is a statement about one specific block; the index
-        // and the spec must therefore agree on which block that is.
         assert!(!block_spec.name.is_empty());
         assert_block_index_matches_spec(
             block_states,
@@ -681,7 +679,7 @@ pub trait CustomFamily {
             block_spec,
             "block linear constraints",
         );
-        Ok(None)
+        Ok(block_spec.linear_constraints.clone().map(ConstraintSet::Dense))
     }
 
     /// The rate of the rows of [`Self::block_linear_constraints`] along design axis `psi_index`,

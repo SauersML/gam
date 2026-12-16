@@ -40,8 +40,7 @@ pub(crate) fn build_time_blockspec(
         initial_beta: beta_hint,
         gauge_priority: 200,
         jacobian_callback: Some(jac_cb),
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -69,8 +68,7 @@ pub(crate) fn build_slope_blockspec(
         initial_beta: beta_hint,
         gauge_priority: 120,
         jacobian_callback: jac_cb,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     })
 }
 
@@ -93,8 +91,7 @@ pub(crate) fn build_marginal_blockspec(
         initial_beta: beta_hint,
         gauge_priority: 150,
         jacobian_callback: Some(jac_cb),
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

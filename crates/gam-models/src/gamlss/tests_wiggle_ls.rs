@@ -624,8 +624,7 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "wiggle".to_string(),
@@ -637,8 +636,7 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     (family, states, specs, x_eta)
@@ -1347,8 +1345,7 @@ pub(crate) fn binomial_mean_wiggle_planner_keeps_second_order_at_large_n() {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "wiggle".to_string(),
@@ -1362,8 +1359,7 @@ pub(crate) fn binomial_mean_wiggle_planner_keeps_second_order_at_large_n() {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     assert!(family.inner_coefficient_hessian_hvp_available(&specs));
@@ -1641,8 +1637,7 @@ fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![
         mk_spec("mean", mean_x, mean_offset),

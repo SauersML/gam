@@ -2072,8 +2072,7 @@ fn survival_location_scale_advertises_outer_hvp_at_large_scale_dimensions() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![
         mk_spec("time", 200),
@@ -2097,8 +2096,7 @@ fn survival_location_scale_planner_keeps_analytic_hessian_at_large_scale_dimensi
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![
         mk_spec("time", 200),
@@ -2215,8 +2213,7 @@ fn survival_outergradient_testspecs() -> Vec<ParameterBlockSpec> {
             initial_beta: Some(array![0.2]),
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "threshold".to_string(),
@@ -2232,8 +2229,7 @@ fn survival_outergradient_testspecs() -> Vec<ParameterBlockSpec> {
             initial_beta: Some(array![0.35]),
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
@@ -2249,8 +2245,7 @@ fn survival_outergradient_testspecs() -> Vec<ParameterBlockSpec> {
             initial_beta: Some(array![-0.15]),
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ]
 }

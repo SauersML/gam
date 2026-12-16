@@ -108,8 +108,7 @@ impl ParameterBlockInput {
             initial_beta: self.initial_beta,
             gauge_priority,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
     }
 }

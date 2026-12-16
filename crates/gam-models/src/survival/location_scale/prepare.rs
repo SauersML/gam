@@ -340,6 +340,7 @@ pub(crate) fn prepare_survival_location_scale_model(
         jacobian_callback: None,
         stacked_design: Some(time_solver_design),
         stacked_offset: Some(time_stacked_offset),
+        ..ParameterBlockSpec::defaults()
     };
 
     let threshold_prep = prepare_cov_block_kind(&spec.threshold_block)?;
@@ -601,6 +602,7 @@ pub(crate) fn prepare_survival_location_scale_model(
         jacobian_callback: None,
         stacked_design: threshold_stacked_design,
         stacked_offset: threshold_stacked_offset,
+        ..ParameterBlockSpec::defaults()
     };
 
     // Same canonical-vs-stacked split as the threshold block: time-varying
@@ -641,6 +643,7 @@ pub(crate) fn prepare_survival_location_scale_model(
         jacobian_callback: None,
         stacked_design: log_sigma_stacked_design,
         stacked_offset: log_sigma_stacked_offset,
+        ..ParameterBlockSpec::defaults()
     };
     let wigglespec = if let Some(w) = spec.linkwiggle_block.as_ref() {
         Some(ParameterBlockSpec {
@@ -668,8 +671,7 @@ pub(crate) fn prepare_survival_location_scale_model(
             initial_beta: w.initial_beta.clone(),
             gauge_priority: 80,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
     } else {
         None

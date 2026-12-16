@@ -514,8 +514,7 @@ pub(crate) fn gaussian_psi_test_spec(name: &str, design: Array2<f64>) -> Paramet
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -718,8 +717,7 @@ pub(crate) fn large_n_gaussian_location_scale_keeps_exact_outer_hessian_plan() {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
@@ -733,8 +731,7 @@ pub(crate) fn large_n_gaussian_location_scale_keeps_exact_outer_hessian_plan() {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
 
@@ -827,8 +824,7 @@ pub(crate) fn gls_workspace_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
@@ -840,8 +836,7 @@ pub(crate) fn gls_workspace_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     (family, states, specs)
@@ -903,8 +898,7 @@ pub(crate) fn bls_workspace_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
@@ -916,8 +910,7 @@ pub(crate) fn bls_workspace_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     (family, states, specs)
@@ -1206,8 +1199,7 @@ pub(crate) fn binomial_location_scale_operator_workspace_never_densifies_specs()
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
@@ -1219,8 +1211,7 @@ pub(crate) fn binomial_location_scale_operator_workspace_never_densifies_specs()
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     assert!(family.inner_coefficient_hessian_hvp_available(&specs));
@@ -2254,8 +2245,7 @@ pub(crate) fn binomial_location_scale_many_smoothing_params_keeps_second_order_o
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         }
     }
 
@@ -4206,8 +4196,7 @@ pub(crate) fn gls_wiggle_workspace_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
@@ -4219,8 +4208,7 @@ pub(crate) fn gls_wiggle_workspace_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "wiggle".to_string(),
@@ -4232,8 +4220,7 @@ pub(crate) fn gls_wiggle_workspace_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     (family, states, specs, xmu, xls, xw_at_q0)
@@ -4282,8 +4269,7 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![dense_spec("threshold", &xt), dense_spec("log_sigma", &xls)];
     let step = 1.0e-3;

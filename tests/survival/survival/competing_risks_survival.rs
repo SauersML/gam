@@ -99,8 +99,7 @@ fn fit_constant_exposure_cause_specific(event_counts: &[usize], n: usize) -> Arr
             ])),
             gauge_priority: cause_priority,
             jacobian_callback: Some(cause_jacobian),
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         });
     }
     let family = CauseSpecificRoystonParmarFamily::new(blocks)

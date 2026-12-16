@@ -956,8 +956,7 @@ fn dummy_blockspec(cols: usize) -> ParameterBlockSpec {
         initial_beta: Some(Array1::zeros(cols)),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -2964,8 +2963,7 @@ fn time_constraints_use_exact_derivative_guard_rows() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     // `block_linear_constraints` expresses its rows in the coefficient basis of
     // block `block_idx`, so it needs that block's state to check the width.
@@ -3052,8 +3050,7 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
 
     // Same parallel-array precondition as above: block 0 must carry state.
@@ -3344,8 +3341,7 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let err = family
         .post_update_block_beta(
@@ -3426,8 +3422,7 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let current = array![0.4, 7.0];
     // qd1 at current = 1.0·0.4 + 0.0·7.0 + 1e-6 ≈ 0.4 (feasible)
@@ -3510,8 +3505,7 @@ fn time_block_post_update_errors_when_current_violates_qd1() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     // current qd1 = -1.0 + 1e-6 < guard → infeasible.
     let err = family
@@ -7646,8 +7640,7 @@ fn warm_start_fingerprint_moves_with_every_likelihood_field_3697() {
         initial_beta: Some(Array1::zeros(1)),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }];
     let options = BlockwiseFitOptions::default();
     let key = |family: &SurvivalMarginalSlopeFamily| {

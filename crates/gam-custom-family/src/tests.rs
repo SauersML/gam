@@ -234,6 +234,7 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
         jacobian_callback: None,
         stacked_design: Some(stacked_design),
         stacked_offset: Some(Array1::zeros(6)),
+        ..ParameterBlockSpec::defaults()
     };
     let state = ParameterBlockState {
         beta: array![0.25],
