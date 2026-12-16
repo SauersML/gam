@@ -8,6 +8,9 @@
   an error and now finish. The damping floor of a short range is set by the number of centers and
   can be about 20 times higher than before, so such a fit can change more; none of the five curves
   has a short range.
+  Some of these fits are refused now although they finished before. Of 75 fits of `s(x, bs=mjs)` on
+  25 data sets, 14 stop with an error because the search ends at a point that is not an optimum.
+  Before, 12 stopped, 8 of them with a rank error that no longer occurs.
 
 - **A Duchon smooth with a half-integer power works in an odd number of dimensions**, for example
   `duchon(x, y, z, power=0.5)`. Its kernel is `r² log r` there, and gam left out the logarithm:
