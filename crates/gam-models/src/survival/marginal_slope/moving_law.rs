@@ -256,9 +256,8 @@ impl JointMovingLawCandidates {
         }
 
         let folds = MovingLawFolds::from_data(scores.view(), weights, features)?;
-        let mut fold_location = vec![(0.0, 1.0); n * k];
-        let mut fold_laws = Vec::with_capacity(folds.count());
-        for held_out in 0..folds.count() {
+        // A fold's laws, and its own rows' locations on the calibrations made without them.
+        let without = |held_out: usize| -> Result<_, MovingLawError> {
             let refused = |arm: MovingLawArm| {
                 move |reason: String| {
                     MovingLawError::Refused(LatentLawRefusal::MovingLawFoldUnfittable {
@@ -271,6 +270,7 @@ impl JointMovingLawCandidates {
             };
             let training = folds.training_weights(held_out, weights);
             let mut calibrated = scores.clone();
+            let mut located = Vec::new();
             for (col, full) in maps.iter().enumerate() {
                 let Some(full) = full else { continue };
                 let raw = scores.column(col).to_owned();
@@ -283,9 +283,8 @@ impl JointMovingLawCandidates {
                     !full.log_var_coeffs.is_empty(),
                 )
                 .map_err(refused(MovingLawArm::LocationScaleGaussian))?;
-                for row in (0..n).filter(|&row| folds.fold_of(row) == held_out) {
-                    fold_location[row * k + col] = location_at(&map, conditioning, row);
-                }
+                let own = (0..n).filter(|&row| folds.fold_of(row) == held_out);
+                located.extend(own.map(|row| (row * k + col, location_at(&map, conditioning, row))));
                 let score = FittedLatentScoreMap::conditional_only(&map)
                     .calibrate(raw.view(), Some(conditioning))
                     .map_err(refused(MovingLawArm::LocationScaleGaussian))?;
@@ -313,7 +312,17 @@ impl JointMovingLawCandidates {
                 shape_moves,
             )
             .map_err(refused(finite_arm))?;
-            fold_laws.push(HeldOutJointLaws { given, calibrated: calibrated_covariance, finite });
+            Ok((located, HeldOutJointLaws { given, calibrated: calibrated_covariance, finite }))
+        };
+        let built =
+            (0..folds.count()).into_par_iter().map(without).collect::<Result<Vec<_>, MovingLawError>>()?;
+        let mut fold_location = vec![(0.0, 1.0); n * k];
+        let mut fold_laws = Vec::with_capacity(built.len());
+        for (located, laws) in built {
+            for (cell, location) in located {
+                fold_location[cell] = location;
+            }
+            fold_laws.push(laws);
         }
         Ok(Self {
             evidence,
