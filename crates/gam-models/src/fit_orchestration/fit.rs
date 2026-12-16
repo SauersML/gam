@@ -2586,26 +2586,19 @@ fn optimize_survival_transformation_smoothing(
 /// Conditional Bayesian covariance `Vb = H⁻¹` for a converged single-cause
 /// transformation/weibull survival fit (unit dispersion; #2373 defect C).
 ///
-/// Returns `None` when the penalized Hessian is not SPD (or the inverse is
-/// non-finite), matching the location-scale reduced-parametric path's
-/// typed-absence semantics (`survival/location_scale/fit.rs`): predict then
-/// errors honestly on a covariance-requiring mode instead of consuming a
-/// fabricated matrix. The Hessian is already in the raw block coordinates β
-/// lives in (identity coefficient gauge), so the inverse needs no gauge lift.
+/// The Hessian is already in the raw block coordinates β lives in (identity
+/// coefficient gauge), so the inverse needs no gauge lift.
 fn survival_conditional_covariance_from_penalized_hessian(
     penalized_hessian: &Array2<f64>,
-) -> Option<Array2<f64>> {
+) -> Result<Array2<f64>, String> {
     use gam_linalg::faer_ndarray::FaerCholesky;
 
     let p = penalized_hessian.nrows();
-    let identity = Array2::<f64>::eye(p);
-    let cov = match penalized_hessian.cholesky(faer::Side::Lower) {
-        Ok(chol) => chol.solve_mat(&identity),
-        Err(_) => return None,
-    };
-    if !cov.iter().all(|v| v.is_finite()) {
-        return None;
-    }
+    let cov = penalized_hessian
+        .cholesky(faer::Side::Lower)
+        .map_err(|error| format!("survival fit conditional covariance: {error}"))?
+        .solve_mat(&Array2::<f64>::eye(p));
+    gam_solve::estimate::validate_all_finite("survival fit covariance", cov.iter().copied())?;
     // Symmetrize away round-off so the persisted conditional covariance is
     // exactly symmetric, as a covariance must be.
     let mut symm = cov.clone();
@@ -2616,7 +2609,7 @@ fn survival_conditional_covariance_from_penalized_hessian(
             symm[[j, i]] = avg;
         }
     }
-    Some(symm)
+    Ok(symm)
 }
 
 /// The cone-truncated posterior of a bound-constrained survival transformation
@@ -2837,39 +2830,34 @@ fn survival_unified_fit_result(
     // (unlike the location-scale path's `lift_conditional_covariance`). The
     // caller's `reml_score` has already refused a mode whose Hessian is not SPD.
     let ambient_conditional =
-        survival_conditional_covariance_from_penalized_hessian(&penalized_hessian);
+        survival_conditional_covariance_from_penalized_hessian(&penalized_hessian)?;
     // gam#3575: the inner solve enforced the baseline cone `β_j ≥ lb_j`, so the
     // posterior is `N(β_unc, H⁻¹)` restricted to the cone, not the Gaussian
     // itself. Its mean — not the mode — is what the fit publishes, and its
     // covariance is the truncated one. With no cone row within reach of the
     // ambient law the truncation is invisible and nothing changes.
-    let mut constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
-        (Some(ambient), Some(lower_bounds)) => survival_bound_truncated_posterior(
-            ambient,
+    let mut constrained_posterior = match coefficient_lower_bounds {
+        Some(lower_bounds) => survival_bound_truncated_posterior(
+            &ambient_conditional,
             &beta,
             &state.gradient,
             lower_bounds,
             state.log_likelihood,
         )?,
-        _ => None,
+        None => None,
     };
-    let covariance_conditional = match (constrained_posterior.as_ref(), ambient_conditional.as_ref())
-    {
-        (Some(geometry), Some(ambient)) => Some(survival_truncated_covariance(geometry, ambient)?),
-        _ => ambient_conditional.clone(),
+    let covariance_conditional = match constrained_posterior.as_ref() {
+        Some(geometry) => survival_truncated_covariance(geometry, &ambient_conditional)?,
+        None => ambient_conditional.clone(),
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
     // owns the negative-diagonal judgement (`gam_problem::se_from_covariance`),
     // not a local `max(0, ·)`. A clamp reports a materially negative variance as
     // `SE = 0` — an infinitely precise coefficient — where the shared gate
     // refuses anything outside its dimension-scaled backward-error bound.
-    covariance_conditional
-        .as_ref()
-        .map(gam_problem::se_from_covariance)
-        .transpose()
-        .map_err(|reason| {
-            format!("survival transformation conditional standard errors are invalid: {reason}")
-        })?;
+    gam_problem::se_from_covariance(&covariance_conditional).map_err(|reason| {
+        format!("survival transformation conditional standard errors are invalid: {reason}")
+    })?;
     let penalized_hessian = gam_problem::dispersion_cov::UnscaledPrecision::wrap(penalized_hessian);
 
     // #2627: on the FIXED-lambda survival path, lambda is a CONSTANT of the model
@@ -2912,12 +2900,8 @@ fn survival_unified_fit_result(
         // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
         // correction is built from the ambient `Vb`, and the corrected law is
         // truncated afterwards at its own `Vp`.
-        match (
-            ambient_conditional.as_ref(),
-            outer_hessian.as_ref(),
-            criterion_certificate.as_ref(),
-        ) {
-            (Some(v_cond), Some(outer_hessian), Some(certificate)) => {
+        match (outer_hessian.as_ref(), criterion_certificate.as_ref()) {
+            (Some(outer_hessian), Some(certificate)) => {
                 let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
                 for rail in certificate.stationarity.rails() {
                     if !excluded.contains(&rail.index) {
@@ -2933,7 +2917,7 @@ fn survival_unified_fit_result(
                 }
                 let no_gradient = Array1::<f64>::zeros(0);
                 match gam_custom_family::first_order_smoothing_correction(
-                    v_cond,
+                    &ambient_conditional,
                     &u_mat,
                     outer_hessian,
                     outer_gradient.as_ref().unwrap_or(&no_gradient),
@@ -2959,7 +2943,7 @@ fn survival_unified_fit_result(
                     Err(absence) => (None, Some(absence)),
                 }
             }
-            (Some(_), None, _) => {
+            (None, _) => {
                 log::debug!(
                     "[smoothing-correction] branch=unavailable reason=outer-hessian-not-published \
                      rho_dimension={}",
@@ -3033,14 +3017,13 @@ fn survival_unified_fit_result(
         }
     }
     let covariance_corrected = if lambda_is_fixed {
-        covariance_conditional.clone()
+        Some(covariance_conditional.clone())
     } else if mixture_covariance.is_some() {
         mixture_covariance
     } else {
         let ambient_corrected = smoothing_corrected
             .as_ref()
-            .zip(ambient_conditional.as_ref())
-            .map(|((correction, _), v_cond)| v_cond + correction);
+            .map(|(correction, _)| &ambient_conditional + correction);
         match (ambient_corrected, constrained_posterior.as_ref()) {
             (Some(ambient), Some(geometry)) => {
                 Some(survival_truncated_covariance(geometry, &ambient)?)
@@ -3139,7 +3122,7 @@ fn survival_unified_fit_result(
             .map(|certificate| certificate.stationarity.projected_norm())
             .or(Some(summary.lastgradient_norm)),
         standard_deviation: 1.0,
-        covariance_conditional,
+        covariance_conditional: Some(covariance_conditional),
         covariance_corrected,
         inference: Some(inference),
         fitted_link: FittedLinkState::Standard(None),
