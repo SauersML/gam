@@ -4,7 +4,7 @@ use crate::common::{numbers, table, term_spec};
 use gam::basis::{BSplineKnotPlacement, BSplineKnotSpec};
 use gam::data::EncodedDataset;
 use gam::smooth::{
-    BySmoothKind, FactorSmoothFlavour, SmoothBasisSpec, TermCollectionSpec,
+    ByVariableSpec, FactorSmoothFlavour, SmoothBasisSpec, TermCollectionSpec,
     build_term_collection_design,
 };
 use std::f64::consts::TAU;
@@ -140,7 +140,7 @@ fn by_makes_one_smooth_per_level_or_one_for_a_number() {
         for term in &spec.smooth_terms {
             let kind = matches!(
                 term.basis,
-                SmoothBasisSpec::ByVariable { kind: BySmoothKind::Level { .. }, .. }
+                SmoothBasisSpec::ByVariable { by: ByVariableSpec::Level { .. }, .. }
             );
             assert!(kind, "`{formula}`: {:?}", term.basis);
         }
@@ -150,7 +150,7 @@ fn by_makes_one_smooth_per_level_or_one_for_a_number() {
     for formula in ["y ~ s(x, by=z)", "y ~ s(x, by=treated, k=5)"] {
         let basis = basis(formula);
         let numeric =
-            matches!(basis, SmoothBasisSpec::ByVariable { kind: BySmoothKind::Numeric, .. });
+            matches!(basis, SmoothBasisSpec::ByVariable { by: ByVariableSpec::Numeric, .. });
         assert!(numeric, "`{formula}`: {basis:?}");
     }
 }

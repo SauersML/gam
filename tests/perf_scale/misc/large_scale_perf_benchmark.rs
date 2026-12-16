@@ -13,7 +13,7 @@ use gam::test_support::rng::TestRng;
 use gam::{FitResult, fit_from_formula};
 use gam_math::special::logistic;
 use ndarray::{Array1, Array2};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 use std::time::Instant;
 
 const TUBE: &str = "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None])";
@@ -85,7 +85,7 @@ fn large_scale_perf_periodic_1d_n1m() {
 fn large_scale_perf_bc_1d_n1m() {
     let x = grid(1_000_000);
     let y: Vec<f64> =
-        x.iter().map(|x| x * (1.0 - x) * (1.0 + 0.5 * (PI * x).sin())).collect();
+        x.iter().map(|x| 16.0 * (x * (1.0 - x)).powi(2)).collect();
     time_fit("y ~ s(x, bc=anchored)", &dataset(&[("x", &x), ("y", &y)]), "gaussian");
 }
 

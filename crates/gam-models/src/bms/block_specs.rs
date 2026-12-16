@@ -4,7 +4,6 @@ use super::empirical_measure_sensitivity::{
 };
 use super::family::*;
 use super::gradient_paths::*;
-use super::hessian_paths::{new_cell_moment_cache_stats, new_cell_moment_lru_cache};
 use super::install_flex::validate_spec;
 use super::pilot_total_jacobian::{BmsCalibratedPilot, BmsPilotInputs};
 use super::*;
@@ -1109,113 +1108,7 @@ pub(crate) fn bernoulli_marginal_slope_runaway_error(
 #[cfg(test)]
 mod runaway_tests {
     use super::*;
-    use gam_linalg::faer_ndarray::{
-        FaerArrayView, factorize_symmetricwith_fallback, fast_xt_diag_x, fast_xt_diag_y,
-    };
     use gam_terms::smooth::{LinearCoefficientGeometry, LinearTermSpec};
-
-    // The marginal↔slope overlap penalty is no longer installed as a pinned
-    // ridge (subsumed by the now-unconditional exact slope orthogonalisation in
-    // `build_reduced_slope_reparam`). The geometry helper is retained here under
-    // the test module because the basis-independence/weight-orthogonality unit tests
-    // below exercise it directly as the canonical overlap-direction reference.
-    pub(crate) fn marginal_slope_overlap_penalty(
-        marginal_design: &DesignMatrix,
-        slope_design: &DesignMatrix,
-        z: &Array1<f64>,
-        row_metric: &Array1<f64>,
-        marginal_offset: &Array1<f64>,
-        slope_offset: &Array1<f64>,
-        marginal_baseline: f64,
-        baseline_slope: f64,
-        probit_scale: f64,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let marginal =
-            marginal_design.try_to_dense_arc("marginal_slope_overlap_penalty::marginal")?;
-        let slope =
-            slope_design.try_to_dense_arc("marginal_slope_overlap_penalty::slope")?;
-        let n = marginal.nrows();
-        if slope.nrows() != n
-            || z.len() != n
-            || row_metric.len() != n
-            || marginal_offset.len() != n
-            || slope_offset.len() != n
-        {
-            return Err(format!(
-                "marginal/slope overlap penalty row mismatch: marginal={}, slope={}, z={}, row_metric={}, marginal_offset={}, slope_offset={}",
-                marginal.nrows(),
-                slope.nrows(),
-                z.len(),
-                row_metric.len(),
-                marginal_offset.len(),
-                slope_offset.len(),
-            ));
-        }
-        let p_m = marginal.ncols();
-        let p_g = slope.ncols();
-        if p_m == 0 || p_g == 0 {
-            return Ok(None);
-        }
-        if !marginal_baseline.is_finite()
-            || !baseline_slope.is_finite()
-            || !probit_scale.is_finite()
-            || probit_scale <= 0.0
-            || z.iter().any(|v| !v.is_finite())
-            || row_metric.iter().any(|v| !v.is_finite() || *v < 0.0)
-            || marginal_offset.iter().any(|v| !v.is_finite())
-            || slope_offset.iter().any(|v| !v.is_finite())
-        {
-            return Err(
-                "marginal/slope overlap penalty requires finite pilot geometry and finite non-negative row metric"
-                    .to_string(),
-            );
-        }
-
-        let mut marginal_effective = Array2::<f64>::zeros((n, p_m));
-        let mut effective_slope = Array2::<f64>::zeros((n, p_g));
-        for i in 0..n {
-            let q_i = marginal_offset[i] + marginal_baseline;
-            let g_i = slope_offset[i] + baseline_slope;
-            let sg = probit_scale * g_i;
-            let c_i = (1.0 + sg * sg).sqrt();
-            let slope_factor =
-                q_i * probit_scale * probit_scale * g_i / c_i + probit_scale * z[i];
-            for j in 0..p_m {
-                marginal_effective[[i, j]] = c_i * marginal[[i, j]];
-            }
-            for j in 0..p_g {
-                effective_slope[[i, j]] = slope_factor * slope[[i, j]];
-            }
-        }
-        if effective_slope.iter().all(|v| v.abs() <= f64::EPSILON) {
-            return Ok(None);
-        }
-
-        let mut gram = fast_xt_diag_x(&effective_slope, row_metric);
-        let gram_scale = gram.diag().iter().copied().fold(0.0_f64, f64::max);
-        if !gram_scale.is_finite() || gram_scale <= 0.0 {
-            return Ok(None);
-        }
-        let projection_ridge = (gram_scale * 1.0e-10).max(f64::EPSILON);
-        for i in 0..p_g {
-            gram[[i, i]] += projection_ridge;
-        }
-        let cross = fast_xt_diag_y(&effective_slope, row_metric, &marginal_effective);
-        let gram_view = FaerArrayView::new(&gram);
-        let factor = factorize_symmetricwith_fallback(gram_view.as_ref(), Side::Lower)
-            .map_err(|e| format!("marginal/slope overlap Gram factorization failed: {e}"))?;
-        let rhsview = FaerArrayView::new(&cross);
-        let coeffs_mat = factor.solve(rhsview.as_ref());
-        let coeffs = Array2::from_shape_fn((p_g, p_m), |(i, j)| coeffs_mat[(i, j)]);
-        let projected_marginal = fast_ab(&effective_slope, &coeffs);
-        let mut penalty = fast_xt_diag_y(&marginal_effective, row_metric, &projected_marginal);
-        penalty = (&penalty + &penalty.t()) * 0.5;
-        let max_abs = penalty.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        if !max_abs.is_finite() || max_abs <= 1.0e-12 {
-            return Ok(None);
-        }
-        Ok(Some(penalty))
-    }
 
     // The raw-vs-effective counterexample. With q=g=0, s=1: c_i=1 (so M_eff=M)
     // and f_i=z_i (so G_eff=diag(z)·G). Pick M=[1,1,1]ᵀ and a two-column slope
@@ -1519,64 +1412,6 @@ mod runaway_tests {
             0.4,
             "the auxiliary penalty seeds the trailing rho coordinate"
         );
-    }
-
-    #[test]
-    pub(crate) fn overlap_penalty_targets_score_weighted_slope_span() {
-        let marginal = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::from_shape_vec((4, 1), vec![0.0, 1.0, 2.0, 3.0]).unwrap(),
-        ));
-        let slope = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::from_shape_vec((4, 1), vec![1.0, 1.0, 1.0, 1.0]).unwrap(),
-        ));
-        let z = Array1::from_vec(vec![0.0, 1.0, 2.0, 3.0]);
-        let row_metric = Array1::ones(4);
-        let offsets = Array1::zeros(4);
-
-        let penalty = marginal_slope_overlap_penalty(
-            &marginal,
-            &slope,
-            &z,
-            &row_metric,
-            &offsets,
-            &offsets,
-            0.0,
-            0.0,
-            1.0,
-        )
-        .expect("overlap penalty should build")
-        .expect("marginal signal lies in the pilot slope Jacobian span");
-
-        assert_eq!(penalty.dim(), (1, 1));
-        assert!((penalty[[0, 0]] - 14.0).abs() < 1.0e-6);
-    }
-
-    #[test]
-    pub(crate) fn overlap_penalty_skips_weight_orthogonal_channels() {
-        let marginal = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::from_shape_vec((4, 1), vec![-1.0, 1.0, -1.0, 1.0]).unwrap(),
-        ));
-        let slope = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::from_shape_vec((4, 1), vec![1.0, 1.0, 1.0, 1.0]).unwrap(),
-        ));
-        let z = Array1::ones(4);
-        let row_metric = Array1::ones(4);
-        let offsets = Array1::zeros(4);
-
-        let penalty = marginal_slope_overlap_penalty(
-            &marginal,
-            &slope,
-            &z,
-            &row_metric,
-            &offsets,
-            &offsets,
-            0.0,
-            0.0,
-            1.0,
-        )
-        .expect("overlap penalty should build");
-
-        assert!(penalty.is_none());
     }
 
     // ── Fitted-η separation guard fixtures ───────────────────────────────
@@ -2155,7 +1990,7 @@ pub(crate) fn finite_law_in_standard_units(
             grids,
             top_k,
             bandwidth,
-            mixture,
+            floor,
             train_row_mixtures,
         } => LatentMeasureKind::LocalEmpirical {
             feature_cols,
@@ -2164,7 +1999,7 @@ pub(crate) fn finite_law_in_standard_units(
             grids: grids.iter().map(standardize).collect::<Result<_, _>>()?,
             top_k,
             bandwidth,
-            mixture,
+            floor,
             train_row_mixtures,
         },
     };
@@ -3081,8 +2916,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
 
     let intercept_warm_starts = new_intercept_warm_start_cache_on_law(&latent_measure, y.len())
         .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-    let cell_moment_lru = new_cell_moment_lru_cache(policy);
-    let cell_moment_cache_stats = new_cell_moment_cache_stats();
     let make_family = |marginal_design: &TermCollectionDesign,
                        slope_design: &TermCollectionDesign,
                        sigma: Option<f64>|
@@ -3110,8 +2943,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             score_warp: score_warp_runtime.clone(),
             link_dev: link_dev_runtime.clone(),
             policy: policy.clone(),
-            cell_moment_lru: Arc::clone(&cell_moment_lru),
-            cell_moment_cache_stats: Arc::clone(&cell_moment_cache_stats),
             intercept_warm_starts: Some(Arc::clone(&intercept_warm_starts)),
             outer_start_levels: spec.outer_start_levels.clone(),
         }
@@ -3595,13 +3426,12 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     )?;
                     joint.anchor.anchoring_residual(joint.alpha, joint.mu, law)?
                 } else {
-                    let (intercept, _, _) = certificate_family.solve_row_intercept_base(
+                    let (intercept, _) = certificate_family.solve_row_intercept_base(
                         row,
                         marginal_eta,
                         slope,
                         beta_h,
                         beta_w,
-                        None,
                     )?;
                     certificate_family.evaluate_empirical_grid_anchoring_residual(
                         intercept,
@@ -3755,8 +3585,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     })?;
                     (arms, own)
                 } else {
-                    let (intercept, _, _) = certificate_family
-                        .solve_row_intercept_base(row, marginal_eta, slope, beta_h, beta_w, None)
+                    let (intercept, _) = certificate_family
+                        .solve_row_intercept_base(row, marginal_eta, slope, beta_h, beta_w)
                         .map_err(|reason| moving_law_rule::MovingLawError::AnchorProgram { reason })?;
                     let anchor = |law: &moving_law_rule::MovingLawRowLaw| {
                         certificate_family.moving_law_anchor_log_probabilities(
@@ -3864,24 +3694,10 @@ fn fit_bernoulli_marginal_slope_terms_under(
     // the same span-local cubic row calculus that produced their score and
     // Hessian, including every score_warp/link_dev coefficient. No active block
     // may be padded with zero sensitivity or skipped.
-    // gam#2718. This pair — a fired conditional location-scale calibration and a
-    // non-StandardNormal second-stage measure — is a legitimate POINT-ESTIMATION
-    // state, and the site that mints it (`build_latent_measure_decision`)
-    // says so in as many words. It used to be minted there and destroyed HERE by
-    // a `return Err` that took the point estimates down with the covariance.
     //
-    // gam#2484 kept the refusal at this site because the producing site "cannot
-    // know whether inference was requested". Measured at gam#2718: both
-    // production marginal-slope entry points set `compute_covariance = true`
-    // unconditionally, so no caller could decline inference and the state being
-    // protected was unreachable in practice — minted at measure selection and
-    // destroyed here, on every fit.
-    //
-    // gam#2484 CLOSES that gap rather than declaring it. On the one reachable
-    // non-StandardNormal pair — a fired conditional calibration whose residual
-    // sent the second-stage measure to `GlobalEmpirical` — the correction is now
-    // computed, because the thing that made it "not local in the row" is a
-    // cross-row channel with a closed form rather than an absent one. The
+    // A fired conditional location-scale calibration whose residual sent the
+    // second-stage measure to `GlobalEmpirical` (gam#2718, gam#2484) has a
+    // cross-row channel in closed form. The
     // measure is a deterministic function of ζ (equal-mass bins cut by
     // cumulative WEIGHT, so the allocation is exactly constant in ζ), and
     // Murphy–Topel conditions on the data, so under the same conditioning the
@@ -3894,9 +3710,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
     // build record; everything downstream (`G = S_effᵀ·J`, `Vb·G`, the `V₁`
     // congruence) is untouched and stays PSD.
     //
-    // Withholding survives for the shapes that genuinely have no channel, and
-    // says which one it was rather than restating the measure's name. Publishing
-    // the UNCORRECTED covariance is still inadmissible there — it omits the
+    // The covariance is withheld for the shapes that have no channel, with the
+    // reason. Publishing the UNCORRECTED one is inadmissible there — it omits the
     // first-stage uncertainty the correction exists to add, so the intervals come
     // out too narrow and are indistinguishable on the wire from corrected ones —
     // but a typed absence is not that, and every consumer already destructures an
@@ -3907,9 +3722,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
         latent_measure_build.as_ref(),
         flex_active,
     );
-    // The guard mirrors the refusal it replaces EXACTLY -- including
-    // `covariance_conditional.is_some()`. Without that clause a caller who
-    // declined inference (so there is no covariance to begin with) would be told
+    // Without `covariance_conditional.is_some()` a caller who declined inference (so there is no covariance to begin with) would be told
     // one was *withheld*, which is a different claim and a false one: `Some` on
     // this field must always mean "a covariance existed and was taken away".
     // gam#2943: the decision is logged from the classification itself, so the
@@ -3999,7 +3812,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
         // the outcome score (gam#3452); only an empirical measure has one.
         let (s, grid_influence) = if flex_active {
             let s = correction_family
-                .flex_score_zeta_sensitivity(&solved_fit.block_states, options, p_beta)
+                .flex_score_zeta_sensitivity(&solved_fit.block_states, p_beta)
                 .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?;
             (s, None)
         } else if residual_runtime.is_some() {

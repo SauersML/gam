@@ -200,7 +200,6 @@ pub(crate) fn core_saved_fit_result(
             // so the device-use flag is false. `SavedFitSummary` does not persist
             // this field; it is a property of the original fit run, not the saved
             // artifact.
-            used_device: false,
             outer_iterations: summary.iterations,
             // Saved reconstruction obeys the same strict inner convergence
             // authority as live assembly. A stalled/exhausted status remains a
@@ -413,7 +412,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 1,
             outer_converged: true,
             outer_gradient_norm: Some(1e-8),
@@ -526,7 +524,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 1,
             outer_converged: true,
             outer_gradient_norm: Some(1e-8),
@@ -2058,7 +2055,6 @@ fn covariance_of_hessian_only_model(
         reml_score: Some(0.0),
         stable_penalty_term: 0.0,
         penalized_objective: Some(1.0),
-        used_device: false,
         outer_iterations: 0,
         outer_converged: true,
         outer_gradient_norm: None,
@@ -2424,9 +2420,6 @@ fn mcwiggle_posterior_mean(
     }
     acc / draws.max(1) as f64
 }
-
-
-
 
 #[test]
 fn cli_error_carries_the_typed_advice_of_a_duchon_smoothness_refusal() {
@@ -4160,16 +4153,14 @@ fn parse_survival_time_basis_rejects_nonstructural_bases() {
     assert!(err.contains("survival semantics"));
 
     let err = parse_survival_time_basis_config("bspline", 2, 6)
-        .expect_err("bspline survival time basis should be rejected");
-    assert!(err.contains("structural"));
-    assert!(err.contains("ispline"));
-    assert!(err.contains("non-monotone"));
+        .expect_err("an unknown survival time basis should be rejected");
+    assert!(err.contains("accepted values: ispline, none"));
 }
 
 #[test]
-fn structural_survival_basis_error_explainswhy_bspline_is_rejected() {
-    let err = super::require_structural_survival_time_basis("bspline", "survival benchmark")
-        .expect_err("bspline should be rejected");
+fn structural_survival_basis_error_explains_why_linear_is_rejected() {
+    let err = super::require_structural_survival_time_basis("linear", "survival benchmark")
+        .expect_err("linear should be rejected");
     assert!(err.contains("survival benchmark"));
     assert!(err.contains("Only `ispline` is accepted"));
     assert!(err.contains("monotone cumulative time effect"));
@@ -5746,9 +5737,10 @@ fn survival_time_basis_inference_rejects_nonfinite_times_before_knot_retry() {
     let err = match build_survival_time_basis(
         &age_entry,
         &age_exit,
-        SurvivalTimeBasisConfig::BSpline {
+        SurvivalTimeBasisConfig::ISpline {
             degree: 3,
             knots: Array1::zeros(0),
+            keep_cols: Vec::new(),
         },
         Some(4),
     ) {
@@ -5800,9 +5792,10 @@ fn survival_time_basis_rejects_reversed_intervals_before_basis_construction() {
     let err = match build_survival_time_basis(
         &age_entry,
         &age_exit,
-        SurvivalTimeBasisConfig::BSpline {
+        SurvivalTimeBasisConfig::ISpline {
             degree: 3,
             knots: Array1::zeros(0),
+            keep_cols: Vec::new(),
         },
         Some(4),
     ) {
@@ -5820,9 +5813,10 @@ fn survival_time_basiszerowidth_data_surfaces_range_errorwithout_uniform_retry()
     let err = match build_survival_time_basis(
         &age_entry,
         &age_exit,
-        SurvivalTimeBasisConfig::BSpline {
+        SurvivalTimeBasisConfig::ISpline {
             degree: 3,
             knots: Array1::zeros(0),
+            keep_cols: Vec::new(),
         },
         Some(4),
     ) {

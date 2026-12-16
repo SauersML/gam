@@ -371,9 +371,6 @@ fn fit_standard(
     );
     notes
         .advisories
-        .extend(falling_link::falling_link_notes(&fit, prior_weights.view()));
-    notes
-        .advisories
         .extend(drivers::basis_adequacy_notes(&fit.basis_adequacy));
     Ok(FitResult::Standard(fit))
 }

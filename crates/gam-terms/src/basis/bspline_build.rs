@@ -178,19 +178,14 @@ pub(crate) fn build_bspline_basis_1d_realizing(
     };
 
     let filtered = if realize_penalties {
-        let (candidates, mean_slope) = match periodic {
-            Some((start, period, num_basis)) => (
-                cyclic_penalty_candidates(spec, start, period, num_basis)?,
-                None,
-            ),
-            None => (
-                bspline_penalty_candidates(spec, &knots)?,
-                uses_mean_slope_ridge(spec)
-                    .then(|| bspline_mean_slope_row(&knots, degree))
-                    .transpose()?,
-            ),
-        };
-        constrained_penalties(candidates, transform.as_ref(), mean_slope.as_ref())?
+        let (order, double_penalty) = (spec.penalty_order, spec.double_penalty);
+        match periodic {
+            Some((_, period, num_basis)) => {
+                CurvePenalties::cyclic(degree, order, period, num_basis, double_penalty)?
+            }
+            None => CurvePenalties::open(&knots, degree, order, double_penalty, None)?,
+        }
+        .in_chart(transform.as_ref())?
     } else {
         filter_penalty_candidates(Vec::new())?
     };
@@ -299,87 +294,10 @@ fn bspline_knot_vector(
     }
 }
 
-/// The raw penalties of a cyclic smooth.
-///
-/// A periodic function has no linear trend: the smoothest periodic functions
-/// are the constant and the fundamental harmonic. Roughness of order `m ≥ 2` is
-/// therefore the HARMONIC cyclic roughness `∮(f^{(m)} + ω²(f − f̄)^{(m−2)})²` (see
-/// `cyclic_bspline_harmonic_penalty_factor`), which leaves exactly
-/// `{1, sin ωθ, cos ωθ}` unpenalized, the way `∫(f'')²` leaves `{1, x}`
-/// unpenalized on an open interval. The plain derivative roughness `∮(f^{(m)})²`
-/// charges the fundamental, so a single λ cannot keep a strong low-frequency
-/// cycle without also admitting its higher harmonics. Order `m = 1` has no real
-/// harmonic analogue and keeps `∮(f')²`, whose only null direction is the
-/// constant.
-///
-/// The harmonic null space is DECLARED as a structural frame rather than
-/// measured: the fundamental's representer on the spline chart carries alias
-/// energy at frequencies `1 ± K, 1 ± 2K, …`, small but above any rank cutoff, and
-/// the double-penalty rebuild must not read that alias energy as curvature
-/// (#2445).
-///
-/// The ridge is needed even where centering leaves it nothing to charge: under
-/// `identifiability='none'` the constant survives, is aliased with the global
-/// intercept, and is unpenalized without it, which the rank audit refuses
-/// (#2783). Where nothing survives, the rebuilt ridge is zero and is dropped
-/// (#874).
-fn cyclic_penalty_candidates(
-    spec: &BSplineBasisSpec,
-    start: f64,
-    period: f64,
-    num_basis: usize,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let harmonic_null_frame = (spec.penalty_order >= 2)
-        .then(|| cyclic_harmonic_null_frame(num_basis))
-        .transpose()?;
-    let factor = match &harmonic_null_frame {
-        Some(_) => cyclic_bspline_harmonic_penalty_factor,
-        None => cyclic_bspline_derivative_penalty_factor,
-    };
-    let mut roughness = ConstructiveQuadratic::from_energy_factor(
-        factor(spec.degree, num_basis, period, spec.penalty_order)?,
-        "cyclic B-spline roughness",
-    )?;
-    if let Some(frame) = &harmonic_null_frame {
-        roughness = roughness.with_structural_null_frame(
-            frame.clone(),
-            "cyclic harmonic roughness structural null declaration",
-        )?;
-    }
-    let ridge = if spec.double_penalty {
-        let gram = periodic_bspline_function_gram(start, start + period, spec.degree, num_basis)?;
-        match &harmonic_null_frame {
-            Some(frame) => Some(function_space_subspace_trend_ridge(frame, &gram)?),
-            None => function_space_nullspace_shrinkage(roughness.dense(), &gram)?,
-        }
-    } else {
-        None
-    };
-    roughness_and_ridge_candidates(&roughness, ridge.as_ref())
-}
-
-/// Carry raw penalties into the constrained chart `β = T·θ`: restrict them,
-/// rebuild the null-space ridge on what is left of the null space, and bring
-/// every block back to unit Frobenius norm.
-fn constrained_penalties(
-    candidates: Vec<PenaltyCandidate>,
-    transform: Option<&Array2<f64>>,
-    raw_mean_slope: Option<&Array1<f64>>,
-) -> Result<FilteredPenalties, BasisError> {
-    let restricted =
-        restrict_penalty_candidates(candidates, transform, "B-spline coefficient chart")?;
-    let charged = charge_null_ridge_along_mean_slope(
-        rebuild_double_penalty_nullspace_in_constrained_chart(restricted)?,
-        transform,
-        raw_mean_slope,
-    )?;
-    filter_penalty_candidates(renormalize_constrained_penalty_candidates(charged)?)
-}
-
 /// Build a natural cubic regression spline (`bs="cr"`, #1074) from its knots.
 ///
 /// The smooth is a cubic B-spline smooth in the chart of
-/// [`CubicRegressionBasis`]: its coefficients are its values at the knots. The
+/// [`natural_cubic_chart`]: its coefficients are its values at the knots. The
 /// stored `identifiability_transform` maps from those values. `bs="cs"` differs
 /// only by `spec.double_penalty`.
 pub(crate) fn build_cubic_regression_basis_1d(
@@ -403,29 +321,13 @@ pub(crate) fn build_cubic_regression_basis_1d(
         );
     }
 
-    let cr = CubicRegressionBasis::new(knots.clone())?;
-    let rows = Arc::new(BsplineRows::new(cr.clamped.view(), 3, 0)?.into_owned());
-    let values = BandedRowsDesign::new(data, rows).in_chart(Some(&cr.chart))?;
+    let (spline_knots, chart) = natural_cubic_chart(knots)?;
+    let rows = Arc::new(BsplineRows::new(spline_knots.view(), 3, 0)?.into_owned());
+    let values = BandedRowsDesign::new(data, rows).in_chart(Some(&chart))?;
     let transform =
-        bspline_identifiability_transform(&values, &cr.clamped, 3, &spec.identifiability)?;
+        bspline_identifiability_transform(&values, &spline_knots, 3, &spec.identifiability)?;
     let filtered = if realize_penalties {
-        let roughness = ConstructiveQuadratic::from_energy_factor(
-            cr.penalty_factor()?,
-            "cubic-regression roughness",
-        )?;
-        let ridge = if spec.double_penalty {
-            function_space_nullspace_shrinkage(
-                roughness.dense(),
-                &cubic_regression_function_gram(knots)?,
-            )?
-        } else {
-            None
-        };
-        constrained_penalties(
-            roughness_and_ridge_candidates(&roughness, ridge.as_ref())?,
-            transform.as_ref(),
-            None,
-        )?
+        CurvePenalties::natural_cubic(knots, spec.double_penalty)?.in_chart(transform.as_ref())?
     } else {
         filter_penalty_candidates(Vec::new())?
     };
@@ -442,7 +344,7 @@ pub(crate) fn build_cubic_regression_basis_1d(
 }
 
 /// The row of the `order`-th derivative of the raw basis at an end of its domain.
-fn bspline_endpoint_row(
+pub(crate) fn bspline_endpoint_row(
     knots: &Array1<f64>,
     degree: usize,
     order: usize,
@@ -454,171 +356,6 @@ fn bspline_endpoint_row(
     Ok(rows
         .dense(ndarray::aview1(&[end]))
         .index_axis_move(Axis(0), 0))
-}
-
-/// The double-penalty ridge is charged along the mean slope for an open smooth
-/// whose order-2 roughness is centered by the weighted sum-to-zero constraint,
-/// and for its frozen replay: the constrained null space is the single centered
-/// linear function, on which the mean slope is nondegenerate.
-fn uses_mean_slope_ridge(spec: &BSplineBasisSpec) -> bool {
-    frozen_replay_uses_mean_slope_ridge(spec)
-        && matches!(
-            spec.identifiability,
-            BSplineIdentifiability::WeightedSumToZero { .. }
-                | BSplineIdentifiability::FrozenTransform { .. }
-        )
-}
-
-/// Whether the frozen replay of `spec` charges its ridge along the mean slope.
-/// A freeze turns every applied chart into `FrozenTransform`, so the replay's
-/// predicate is the smooth's own shape.
-fn frozen_replay_uses_mean_slope_ridge(spec: &BSplineBasisSpec) -> bool {
-    spec.double_penalty && spec.penalty_order == 2 && spec.boundary_conditions.is_free()
-}
-
-/// Charge the double-penalty ridge of a B-spline term along the mean slope in
-/// the chart a collection gauge placed it in.
-///
-/// A gauge (the level centering of a factor `by=` smooth, a residualization
-/// against owner terms) restricts the term's penalties and rebuilds the ridge on
-/// the null space of the restricted wiggliness penalty, as `m n̂n̂ᵀ`. The freeze
-/// stores the composed raw-to-collection chart as `FrozenTransform`, and the
-/// frozen replay charges that same null function along the mean slope
-/// (`charge_null_ridge_along_mean_slope`). Without the same charge here the fit
-/// and every rebuild of the saved model (prediction, summary) carry different
-/// penalties: on `s(x, by=g)` the replayed ridge direction makes cosine 0.11 to
-/// 0.40 with the fitted one. Charging here makes the fit use the ridge the
-/// replay rebuilds, which is the one `s(x)` already uses.
-///
-/// `metadata` is the placed metadata, whose transform maps the raw basis into
-/// the collection chart the candidates live in. The charged ridge is
-/// renormalized as the local build normalizes its own.
-pub(crate) fn charge_placed_bspline_null_ridge_along_mean_slope(
-    candidates: Vec<PenaltyCandidate>,
-    spec: &BSplineBasisSpec,
-    metadata: &BasisMetadata,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let BasisMetadata::BSpline1D {
-        knots,
-        identifiability_transform: Some(transform),
-        periodic: None,
-        degree,
-        ..
-    } = metadata
-    else {
-        return Ok(candidates);
-    };
-    if !frozen_replay_uses_mean_slope_ridge(spec) {
-        return Ok(candidates);
-    }
-    let raw_mean_slope = bspline_mean_slope_row(knots, degree.unwrap_or(spec.degree))?;
-    let mut charged = Vec::with_capacity(candidates.len());
-    for candidate in
-        charge_null_ridge_along_mean_slope(candidates, Some(transform), Some(&raw_mean_slope))?
-    {
-        if matches!(candidate.source, PenaltySource::DoublePenaltyNullspace) {
-            charged.extend(renormalize_constrained_penalty_candidates(vec![candidate])?);
-        } else {
-            charged.push(candidate);
-        }
-    }
-    Ok(charged)
-}
-
-/// Mean slope `(f(b) − f(a))/(b − a)`, the interval mean of `f'`, of
-/// `f = Σ βᵢ Bᵢ` as a row over the raw basis, with `[a, b]` the modeling
-/// interval.
-fn bspline_mean_slope_row(
-    knots: &Array1<f64>,
-    degree: usize,
-) -> Result<Array1<f64>, BasisError> {
-    let (left_end, right_end) = BsplineRows::new(knots.view(), degree, 0)?.domain();
-    let left = bspline_endpoint_row(knots, degree, 0, false)?;
-    let right = bspline_endpoint_row(knots, degree, 0, true)?;
-    Ok((right - left) / (right_end - left_end))
-}
-
-/// Charge the double-penalty ridge along the mean slope (#1561, #2668 row 23,
-/// #1266).
-///
-/// `rebuild_double_penalty_nullspace_in_constrained_chart` ships `R = m n̂n̂ᵀ`
-/// (#2372), with `n̂` the unit null vector of `S_c` and `m` the null function's
-/// `L²` energy. It penalizes `(n̂ᵀβ)²`, so what it leaves unpenalized is
-/// `{β : n̂ᵀβ = 0}`: the Euclidean complement of `n̂` in whatever coefficient
-/// chart the basis happens to use, not a property of `f` (SPEC rule 5). A rank-one
-/// ridge on a one-dimensional null space charges one functional `ℓ` of `f` and
-/// leaves `{f : ℓ(f) = 0}` unpenalized. With `φ` the row of `ℓ` over the
-/// constrained coefficients this ships `m vvᵀ` with `v = φ/(φᵀn̂)`. `vᵀn̂ = 1`, so
-/// the null function keeps its charge `m`.
-///
-/// `ℓ(f) = (f(b) − f(a))/(b − a)` leaves unpenalized every `f` whose ends agree,
-/// which includes every periodic function on `[a, b]` and the even quadratic, so
-/// the ridge charges only a trend that makes the ends differ. It is the order-2
-/// case of the averaged-derivative boundary functionals `∫ₐᵇ f^{(ν)}`, `ν < m`, of
-/// the Sobolev space the roughness penalizes. The alternatives charge the sine
-/// modes of `[a, b]`: the `L²` slope `⟨f, n⟩/⟨n, n⟩`, and the mean end slope
-/// `½(f'(a) + f'(b))` of `8bee1c631` and `c886bb1fb`, which charges the steep ends
-/// of any curve. On the #1266 `s(z)` basis the end-slope row makes cosine 0.031
-/// with `n̂`, so its `‖v‖ ≈ 32` against `vᵀn̂ = 1`.
-///
-/// Measured with mgcv REML on this basis rebuilt in R (clamped uniform knots,
-/// exact `∫f''²`, QR centering), which reproduces gam's per-seed `s(z)` EDF under
-/// the complementary and end-slope ridges to 1e-4 (MSI jobs 1101238, 1102073):
-/// - pyGAM logistic panel (truth `1.2 sin(πx/50)`, 25 draws, `s(x, k=10)`):
-///   err_to_truth 0.2006 against pyGAM 0.2078, 17 of 25 wins. End slope 0.2578,
-///   `L²` slope 0.2284, no ridge 0.2287.
-/// - #1266 null (`y ~ s(x) + s(z)`, seeds 200..240): `s(z)` EDF below 0.01 on 16 of
-///   41 seeds, mean EDF 0.514, z RMSE 0.00613. End slope 26, 0.312, 0.00343; `L²`
-///   slope 14, 0.592, 0.00698; complementary 14, 0.582, 0.00708.
-/// - 120 Gaussian and 120 binomial truths drawn from a squared-exponential GP
-///   (length scales 0.1, 0.2, 0.4): mean RMSE within 1.5% of the end slope and of
-///   no ridge.
-///
-/// `R` has rank one on a one-dimensional null space, so `log|λ₁S_c + λ₂R|` stays
-/// `(p − 1)ρ₁ + ρ₂ + const`. It is not spectrally complementary to `S_c`: a
-/// curvature mode whose ends differ is charged.
-fn charge_null_ridge_along_mean_slope(
-    mut candidates: Vec<PenaltyCandidate>,
-    transform: Option<&Array2<f64>>,
-    raw_mean_slope: Option<&Array1<f64>>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let (Some(transform), Some(raw_mean_slope)) = (transform, raw_mean_slope) else {
-        return Ok(candidates);
-    };
-    if transform.nrows() != raw_mean_slope.len() {
-        crate::bail_dim_basis!(
-            "mean-slope ridge: transform is {}x{} but the mean-slope row has length {}",
-            transform.nrows(),
-            transform.ncols(),
-            raw_mean_slope.len()
-        );
-    }
-    let slope = transform.t().dot(raw_mean_slope);
-    for candidate in &mut candidates {
-        // The rebuilt ridge's energy factor is the single row `±√m n̂ᵀ`. A frozen
-        // transform that removed the linear function leaves no row to charge.
-        if !matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
-            || candidate.matrix.factor().nrows() != 1
-        {
-            continue;
-        }
-        let null_row = candidate.matrix.factor().row(0).to_owned();
-        let null_energy = null_row.dot(&null_row);
-        let slope_on_null = slope.dot(&null_row);
-        let cosine = slope_on_null / (slope.dot(&slope) * null_energy).sqrt();
-        if !cosine.is_finite() || cosine.abs() <= slope.len() as f64 * f64::EPSILON {
-            return Err(BasisError::InvalidInput(format!(
-                "mean-slope ridge: the mean slope vanishes on the constrained null function (cosine {cosine:e})"
-            )));
-        }
-        // `√m vᵀ = (‖row‖² / φᵀrow) φᵀ`, whichever sign the row carries.
-        let scale = null_energy / slope_on_null;
-        candidate.matrix = ConstructiveQuadratic::from_energy_factor(
-            slope.mapv(|value| scale * value).insert_axis(Axis(0)),
-            "mean-slope null ridge",
-        )?;
-    }
-    Ok(candidates)
 }
 
 /// The endpoint conditions `C·β = c` on the raw coefficients, `None` when both
@@ -1553,368 +1290,33 @@ mod atomic_penalty_record_tests {
     }
 }
 
-/// Re-normalize already-constrained 1-D B-spline penalty candidates to unit
-/// Frobenius norm *in the constrained coordinate frame*.
-///
-/// The raw (pre-identifiability) wiggliness/ridge penalty is Frobenius-normalized
-/// at construction, but the sum-to-zero identifiability transform `Zᵀ S Z`
-/// perturbs `‖S‖_F` away from 1 (open `bs="ps"` order-2 drifts to ≈0.99967). The
-/// block the REML smoothing parameter `λ` actually multiplies is the *shipped*,
-/// constrained penalty, and the REML objective is evaluated entirely in
-/// constrained coordinates — so the shipped penalty must carry unit Frobenius
-/// norm *there*, matching `ConstructiveQuadratic::normalized` used by
-/// cr / duchon / tensor (the #1364/#1365/#1366/#1401 normalization class).
-/// Normalizing only the raw penalty (before the constraint) leaves `λ` on a
-/// slightly basis-dependent scale; this folds the residual constraint-transform
-/// factor out so `‖S‖_F = 1` in the frame that REML scores.
-///
-/// Fit-invariant at the REML optimum: rescaling `S → S/c` only rescales the
-/// recorded `λ̂` by `c`. Scaling a block never changes its rank, so this cannot
-/// alter which penalties `filter_penalty_candidates` keeps active.  The norm is
-/// accumulated with a scaled sum of squares so admission has no unit-dependent
-/// absolute floor and cannot overflow merely because individual entries are
-/// representable.
-fn stable_frobenius_norm(matrix: &ConstructiveQuadratic) -> f64 {
-    let mut scale = 0.0_f64;
-    let mut sum_squares = 1.0_f64;
-    for magnitude in matrix.iter().map(|value| value.abs()) {
-        if magnitude == 0.0 {
-            continue;
-        }
-        if scale < magnitude {
-            let ratio = scale / magnitude;
-            sum_squares = 1.0 + sum_squares * ratio * ratio;
-            scale = magnitude;
-        } else {
-            let ratio = magnitude / scale;
-            sum_squares += ratio * ratio;
-        }
-    }
-    if scale == 0.0 {
-        0.0
-    } else {
-        scale * sum_squares.sqrt()
-    }
-}
-
-fn renormalize_constrained_penalty_candidates(
-    mut candidates: Vec<PenaltyCandidate>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    for candidate in &mut candidates {
-        let frob = stable_frobenius_norm(&candidate.matrix);
-        if !frob.is_finite() {
-            crate::bail_invalid_basis!("constrained penalty Frobenius norm is not representable");
-        }
-        if frob > 0.0 {
-            let reciprocal = 1.0 / frob;
-            if !reciprocal.is_finite() {
-                crate::bail_invalid_basis!(
-                    "constrained penalty is too small to normalize representably"
-                );
-            }
-            let combined_scale = candidate.normalization_scale * frob;
-            if !combined_scale.is_finite()
-                || (candidate.normalization_scale > 0.0 && combined_scale == 0.0)
-            {
-                crate::bail_invalid_basis!(
-                    "constrained penalty normalization scale is not representable"
-                );
-            }
-            candidate.matrix = candidate
-                .matrix
-                .scaled(reciprocal, "constrained penalty normalization")?;
-            candidate.normalization_scale = combined_scale;
-        }
-    }
-    Ok(candidates)
-}
-
-/// Restrict a complete candidate set through one composed coefficient chart.
-///
-/// The transform is applied to each authoritative energy factor (`A → A M`),
-/// never to a rounded dense Gram. This makes PSD and the structural null space
-/// invariant under the fold-specific chart by construction (#2318).
-fn restrict_penalty_candidates(
-    candidates: Vec<PenaltyCandidate>,
-    transform: Option<&Array2<f64>>,
-    context: &str,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let Some(transform) = transform else {
-        return Ok(candidates);
-    };
-    let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
-    candidates
-        .into_iter()
-        .map(|candidate| {
-            let PenaltyCandidate {
-                matrix,
-                source,
-                normalization_scale,
-            } = candidate;
-            Ok(PenaltyCandidate {
-                matrix: matrix.restricted(&gauge, context)?,
-                source,
-                normalization_scale,
-            })
-        })
-        .collect()
-}
-
-/// Rebuild the double-penalty null-space shrinkage ridge in the FINAL
-/// (post-identifiability) coefficient chart.
-///
-/// `bspline_penalty_candidates` builds the function-space block
-/// `R = G N(NᵀGN)⁻¹NᵀG` in the raw chart. An identifiability map `M`
-/// restricts both physical penalties by congruence, `S_c=MᵀSM` and
-/// `R_c=MᵀRM`. If `M` removes part of `null(S)`, merely retaining `R_c`
-/// also retains metric coupling to the removed direction. Rebuilding from the
-/// surviving structural null space of the retained energy factor gives the L²
-/// norm of exactly the null component that remains representable in the final
-/// chart.
-///
-/// The rebuild is METRIC-CONSISTENT (`rebuild_metric_consistent_ridge`): the
-/// raw ridge `G Z (ZᵀGZ)⁻¹ ZᵀG` carries the function metric's action on the null
-/// space through the congruence (`R_c v = G_c v` for `v ∈ null(S_c)`), and the
-/// rebuilt block is the constrained-chart COMPLEMENTARY metric ridge
-/// `N (Nᵀ G_c N) Nᵀ` (`N = null(S_c)`): its range is exactly `null(S_c)`, so
-/// `S_c · R = 0` (a second REML coordinate that shrinks ONLY the null space,
-/// #2372), while it still charges each null direction its function `L²` energy
-/// (SPEC rule 5) — unlike a raw coefficient-space projector, which would change
-/// under basis rescaling, or the raw projector `G_c N (Nᵀ G_c N)⁻¹ Nᵀ G_c`, whose
-/// range `span(G_c N)` leaks into `range(S_c)` and re-penalizes curvature. The rebuilt ridge's
-/// `normalization_scale` is reset to `1.0`; the subsequent
-/// `renormalize_constrained_penalty_candidates` pass folds in its unit-Frobenius
-/// scale just as for every other constrained block.
-fn rebuild_double_penalty_nullspace_in_constrained_chart(
-    mut candidates: Vec<PenaltyCandidate>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let has_ridge = candidates
-        .iter()
-        .any(|c| matches!(c.source, PenaltySource::DoublePenaltyNullspace));
-    if !has_ridge {
-        return Ok(candidates);
-    }
-    // Select the wiggliness penalty by `PenaltySource::Primary` EXPLICITLY rather
-    // than "the first non-ridge block". `bspline_penalty_candidates` emits exactly
-    // one `Primary` (the bending penalty) plus the optional ridge, so the two are
-    // equivalent today. The explicit match is robust to a future per-axis
-    // boundary / anchor penalty being added to the 1-D candidate set: such a block
-    // would be a non-`Primary`, non-ridge candidate, and a `find(!ridge)` lookup
-    // could then mis-pick it and rebuild the projector from the wrong null space.
-    // Deriving the ridge from `null(S_c)` only makes sense for the genuine
-    // wiggliness penalty, so we pin that selection here.
-    let primary_candidate = candidates
-        .iter()
-        .find(|c| matches!(c.source, PenaltySource::Primary))
-        .ok_or_else(|| {
-            BasisError::InvalidInput(
-                "double-penalty B-spline has a null-space shrinkage ridge but no primary wiggliness penalty to derive its constrained null space from".to_string(),
-            )
-        })?;
-    let primary_constrained = primary_candidate.matrix.scaled(
-        primary_candidate.normalization_scale,
-        "physical constrained B-spline roughness",
-    )?;
-    let p = primary_constrained.nrows();
-    if p == 0 {
-        // A frozen chart with no columns: the collection's gauge found every
-        // coefficient direction of this design carried by other terms (a
-        // factor-by level with a single row). The coefficient space is empty,
-        // so every candidate is already the empty quadratic and there is no
-        // null space left to rebuild a ridge on.
-        return Ok(candidates);
-    }
-    for candidate in &mut candidates {
-        if matches!(candidate.source, PenaltySource::DoublePenaltyNullspace) {
-            // Undo the raw-chart Frobenius normalizations before rebuilding.
-            // The two physical congruence transforms are covariant under any
-            // basis change; their independently normalized working matrices
-            // are not.
-            let ridge_constrained = candidate.matrix.scaled(
-                candidate.normalization_scale,
-                "physical constrained B-spline null ridge",
-            )?;
-            candidate.matrix =
-                rebuild_metric_consistent_ridge(&primary_constrained, &ridge_constrained)?
-                    .unwrap_or_else(|| ConstructiveQuadratic::zero(p));
-            candidate.normalization_scale = 1.0;
-        }
-    }
-    Ok(candidates)
-}
-
-/// Assemble the raw (pre-identifiability) penalty candidates for a 1-D B-spline.
-///
-/// The wiggliness penalty `S_bend` is always present. When `double_penalty` is
-/// enabled on a free (non-boundary-conditioned) basis we additionally emit the
-/// null-space shrinkage block (Marra & Wood 2011, in the FUNCTION-SPACE form
-/// `G Z (ZᵀGZ)⁻¹ ZᵀG` with `G` the exact basis Gram) as a *separate* REML
-/// coordinate, so that REML can drive an unsupported term's constant/linear
-/// part to `EDF → 0` independently of its wiggliness (mgcv `select = TRUE`).
-///
-/// Both candidates are Frobenius-normalized to unit norm exactly the way the
-/// Duchon / constant-curvature / tensor-B-spline paths already normalize their
-/// own primary + `DoublePenaltyNullspace` blocks. This normalization is what
-/// makes the second smoothing parameter `λ_nullspace` *identifiable*: an
-/// an un-normalized null-function ridge can sit on a wildly different scale
-/// from the raw bending penalty, leaving the outer REML objective nearly flat
-/// along the `λ_nullspace` coordinate. Under that flat coordinate REML weakened
-/// the wiggliness penalty instead of shrinking the term out, which *inflated*
-/// the smooth's EDF rather than reducing it (#1266). With both blocks on a
-/// common (unit-Frobenius) scale the coordinate is identified and the double
-/// penalty shrinks — never inflates — null-space / unsupported terms.
-fn bspline_penalty_candidates(
-    spec: &BSplineBasisSpec,
-    knots: &Array1<f64>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let roughness = ConstructiveQuadratic::from_energy_factor(
-        bspline_derivative_penalty_factor(knots.view(), spec.degree, spec.penalty_order)?,
-        "B-spline roughness",
-    )?;
-    let ridge = if spec.double_penalty {
-        let gram = bspline_function_gram(knots, spec.degree)?;
-        function_space_nullspace_shrinkage(roughness.dense(), &gram)?
-    } else {
-        None
-    };
-    roughness_and_ridge_candidates(&roughness, ridge.as_ref())
-}
-
-/// The roughness of a one-dimensional smooth and, with a double penalty, the
-/// ridge `∫(null component of f)²` on what the roughness leaves free (SPEC rule
-/// 5). Each block has unit Frobenius norm, the scale the outer optimizer's
-/// λ-brackets and prior are set for (#1365); the fit at the REML optimum does not
-/// depend on it.
-fn roughness_and_ridge_candidates(
-    roughness: &ConstructiveQuadratic,
-    ridge: Option<&Array2<f64>>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let candidate = |matrix, source, normalization_scale| PenaltyCandidate {
-        matrix,
-        source,
-        normalization_scale,
-    };
-    let (_, scale) = normalize_penalty(roughness.dense());
-    let mut candidates = vec![candidate(
-        roughness.scaled(1.0 / scale, "normalized roughness")?,
-        PenaltySource::Primary,
-        scale,
-    )];
-    if let Some(ridge) = ridge {
-        let (normalized, scale) = normalize_penalty(ridge);
-        candidates.push(candidate(
-            ConstructiveQuadratic::try_from_dense_psd(normalized, "null-function ridge")?,
-            PenaltySource::DoublePenaltyNullspace,
-            scale,
-        ));
-    }
-    Ok(candidates)
-}
-
-/// Exact L² Gram `G = ∫ b(x) b(x)ᵀ dx` of a piecewise-polynomial 1-D basis,
-/// assembled span-by-span with a `points_per_span`-point Gauss–Legendre rule.
-/// An `m`-point rule is exact for polynomial integrands of degree `≤ 2m − 1`
-/// on every span, so choosing `points_per_span = degree + 1` makes the Gram of
-/// a degree-`degree` spline basis exact (the integrand `b_i b_j` has degree
-/// `2·degree` per span).
-pub(crate) fn piecewise_polynomial_function_gram(
-    breaks: &[f64],
-    points_per_span: usize,
-    eval: &mut dyn FnMut(ArrayView1<'_, f64>) -> Result<Array2<f64>, BasisError>,
-) -> Result<Array2<f64>, BasisError> {
-    if points_per_span == 0 {
-        crate::bail_invalid_basis!(
-            "function-space Gram requires at least one quadrature point per span"
-        );
-    }
-    if breaks.len() < 2 {
-        crate::bail_invalid_basis!("function-space Gram requires at least one knot span");
-    }
-    if breaks.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_basis!("function-space Gram breakpoints must all be finite");
-    }
-    if breaks.windows(2).any(|span| span[1] < span[0]) {
-        crate::bail_invalid_basis!("function-space Gram breakpoints must be nondecreasing");
-    }
-    let (nodes, weights) = gam_math::special::gauss_legendre(points_per_span);
-    let mut quad_x = Vec::with_capacity((breaks.len() - 1) * points_per_span);
-    let mut quad_w = Vec::with_capacity(quad_x.capacity());
-    for span in breaks.windows(2) {
-        let (a, b) = (span[0], span[1]);
-        if !(b > a) {
-            continue;
-        }
-        let half = 0.5 * (b - a);
-        let mid = 0.5 * (a + b);
-        for (&t, &w) in nodes.iter().zip(weights.iter()) {
-            quad_x.push(mid + half * t);
-            quad_w.push(half * w);
-        }
-    }
-    if quad_x.is_empty() {
-        crate::bail_invalid_basis!(
-            "function-space Gram: every knot span is degenerate (zero length)"
-        );
-    }
-    let x = Array1::from(quad_x);
-    let design = eval(x.view())?;
-    if design.nrows() != x.len() {
-        crate::bail_dim_basis!(
-            "function-space Gram evaluator returned {} rows for {} quadrature points",
-            design.nrows(),
-            x.len()
-        );
-    }
-    if design.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_basis!(
-            "function-space Gram evaluator returned a non-finite basis value"
-        );
-    }
-    let mut weighted = design.clone();
-    for (mut row, &w) in weighted.axis_iter_mut(Axis(0)).zip(quad_w.iter()) {
-        row *= w.sqrt();
-    }
-    Ok(fast_ata(&weighted))
-}
-
 /// Exact Gram of the raw (free-end) B-spline basis over its modeling interval
 /// `[t_d, t_{K−1−d}]` (the span where the partition of unity holds).
 pub fn bspline_function_gram(
     knots: &Array1<f64>,
     degree: usize,
 ) -> Result<Array2<f64>, BasisError> {
-    let k = knots.len();
-    if k < 2 * (degree + 1) {
-        crate::bail_invalid_basis!(
-            "B-spline function Gram requires at least {} knots for degree {degree}, got {k}",
-            2 * (degree + 1)
-        );
-    }
-    let mut breaks = Vec::<f64>::with_capacity(k - 2 * degree);
-    for i in degree..=(k - 1 - degree) {
-        let t = knots[i];
-        if breaks.last().is_none_or(|&prev| t > prev) {
-            breaks.push(t);
-        }
-    }
-    piecewise_polynomial_function_gram(&breaks, degree + 1, &mut |pts| {
-        let (basis, _) = create_basis::<Dense>(
-            pts,
-            KnotSource::Provided(knots.view()),
-            degree,
-            BasisOptions::value(),
-        )?;
-        Ok((*basis).clone())
-    })
+    Ok(fast_ata(&bspline_mass_factor(knots.view(), degree)?))
 }
 
 /// Exact L² Gram of the natural cubic regression basis indexed by `knots`.
 pub(crate) fn cubic_regression_function_gram(
     knots: &Array1<f64>,
 ) -> Result<Array2<f64>, BasisError> {
-    let cr = CubicRegressionBasis::new(knots.clone())?;
-    let gram = bspline_function_gram(&cr.clamped, 3)?;
-    Ok(fast_atb(&cr.chart, &fast_ab(&gram, &cr.chart)))
+    let (spline_knots, chart) = natural_cubic_chart(knots)?;
+    let gram = bspline_function_gram(&spline_knots, 3)?;
+    Ok(fast_atb(&chart, &fast_ab(&gram, &chart)))
+}
+
+/// Exact slope energy `D₁ = ∫ b'(x) b'(x)ᵀ dx` of the natural cubic regression
+/// basis over its knot range, the same range [`cubic_regression_function_gram`]
+/// integrates over.
+pub(crate) fn cubic_regression_slope_energy(
+    knots: &Array1<f64>,
+) -> Result<Array2<f64>, BasisError> {
+    let (spline_knots, chart) = natural_cubic_chart(knots)?;
+    let slopes = bspline_derivative_penalty_factor(spline_knots.view(), 3, 1)?;
+    Ok(fast_ata(&fast_ab(&slopes, &chart)))
 }
 
 /// Exact L² Gram of a periodic cardinal B-spline basis over one full period.
@@ -1927,9 +1329,7 @@ pub(crate) fn periodic_bspline_function_gram(
     if !(start.is_finite() && end.is_finite() && end > start) {
         return Err(BasisError::InvalidRange(start, end));
     }
-    let rows = PeriodicBsplineRows::new(start, end - start, degree, num_basis, 0)?;
-    let breaks = Array1::linspace(start, end, num_basis + 1).to_vec();
-    piecewise_polynomial_function_gram(&breaks, degree + 1, &mut |pts| Ok(rows.dense(pts)))
+    Ok(fast_ata(&cyclic_mass_factor(degree, num_basis, end - start)?))
 }
 
 /// Generalized-null frame for `S v = μ H v`, with `H` strictly positive
@@ -2415,6 +1815,23 @@ pub fn function_space_nullspace_shrinkage(
     Ok(Some(fast_abt(&gz, &gz)))
 }
 
+/// Orthonormal frame of the null space of `primary`, `None` where it is empty.
+///
+/// A declared frame overrides the rank test (#2445): the null space of a curvature
+/// seminorm is a theorem (Duchon's polynomial block), and the shipped primary
+/// contains a `√ε`-relative conditioning ridge on exactly those directions
+/// (gam#880/#1816), so a rank test would let the Gram's conditioning decide the
+/// topology, on a frame that rotates with ψ (#2444). `restricted` carries the
+/// declaration through every chart.
+pub(crate) fn free_functions(
+    primary: &ConstructiveQuadratic,
+) -> Result<Option<Array2<f64>>, BasisError> {
+    match primary.structural_null_frame() {
+        Some(frame) => Ok((frame.ncols() > 0).then(|| frame.clone())),
+        None => constructive_nullspace_basis(primary),
+    }
+}
+
 /// Rebuild a double-penalty ridge after a coefficient reparameterization while
 /// PRESERVING the function-space metric the original ridge encoded.
 ///
@@ -2459,28 +1876,8 @@ pub(crate) fn rebuild_metric_consistent_ridge(
     if primary_constrained.nrows() == 0 {
         return Ok(None);
     }
-    // A DECLARED structural null frame overrides the rank test (#2445): the
-    // null space of a curvature seminorm is a theorem (Duchon's polynomial
-    // block), and the shipped primary deliberately contains a `√ε`-relative
-    // conditioning ridge on exactly those directions (gam#880/#1816), so a
-    // rank test on the shipped matrix decides the double-penalty TOPOLOGY by
-    // the Gram's conditioning — and its frame rotates with ψ, which is the
-    // whole of the #2444 FD residue. The declaration is transported through
-    // every chart by `ConstructiveQuadratic::restricted`, so consuming it
-    // here keeps `P` ψ-invariant and the emitted topology structural.
-    let n = match primary_constrained.structural_null_frame() {
-        Some(frame) => {
-            if frame.ncols() == 0 {
-                return Ok(None);
-            }
-            frame.to_owned()
-        }
-        None => {
-            let Some(n) = constructive_nullspace_basis(primary_constrained)? else {
-                return Ok(None);
-            };
-            n
-        }
+    let Some(n) = free_functions(primary_constrained)? else {
+        return Ok(None);
     };
     // The metric enters through its AUTHORITATIVE energy factor, not through
     // its dense materialization: `Nᵀ R_c N = (A_R N)ᵀ (A_R N)` is the same
@@ -2491,6 +1888,42 @@ pub(crate) fn rebuild_metric_consistent_ridge(
         ridge_constrained.factor(),
         "metric-consistent ridge rebuild",
     )?))
+}
+
+/// Give each null-space ridge of a smooth the null space of all its curvature.
+///
+/// A restriction `Zᵀ R Z` of the ridge is not the ridge of the restricted smooth: the chart `Z`
+/// drops directions and does not preserve norms, so it would also charge directions that the
+/// curvature charges (#1266, #1476). The curvature is the sum in their own units of all penalties
+/// for which [`PenaltySource::is_curvature`] holds: `bs="sz"` has one for every level. A smooth
+/// without any, such as a Wahba sphere on two centers, is null everywhere, and its ridge is right
+/// as it stands. Where the curvature leaves nothing free the ridge becomes zero, which
+/// [`filter_penalty_candidates`] drops.
+pub(crate) fn rebuild_null_ridges(candidates: &mut [PenaltyCandidate]) -> Result<(), BasisError> {
+    let is_ridge = |candidate: &PenaltyCandidate| {
+        matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
+    };
+    if !candidates.iter().any(is_ridge) {
+        return Ok(());
+    }
+    let physical = |candidate: &PenaltyCandidate| {
+        candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
+    };
+    let curvature = candidates
+        .iter()
+        .filter(|candidate| candidate.source.is_curvature())
+        .map(physical)
+        .collect::<Result<Vec<_>, _>>()?;
+    if curvature.is_empty() {
+        return Ok(());
+    }
+    let curvature = ConstructiveQuadratic::sum(&curvature, "curvature of a smooth")?;
+    for candidate in candidates.iter_mut().filter(|candidate| is_ridge(candidate)) {
+        let ridge = rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?
+            .unwrap_or_else(|| ConstructiveQuadratic::zero(curvature.nrows()));
+        *candidate = normalize_constructive_penalty_candidate(ridge, candidate.source.clone())?;
+    }
+    Ok(())
 }
 
 /// Auto-shrink a requested B-spline configuration to the largest feasible
@@ -2556,76 +1989,31 @@ pub(crate) fn maybe_auto_shrink_bspline_spec(
     spec: &BSplineBasisSpec,
     n: usize,
 ) -> (BSplineBasisSpec, Option<String>) {
-    match &spec.knotspec {
+    let mut shrunk_spec = spec.clone();
+    let requested = match &mut shrunk_spec.knotspec {
         BSplineKnotSpec::Generate {
-            data_range,
-            num_internal_knots,
-        } => {
-            let Some((eff_interior, eff_degree, shrunk)) =
-                auto_shrink_bspline_config(n, *num_internal_knots, spec.degree)
-            else {
-                return (spec.clone(), None);
-            };
-            if !shrunk {
-                return (spec.clone(), None);
-            }
-            let note = format!(
-                "auto-shrink (#340): n={n} too small for requested degree={req_deg}, \
-                 interior_knots={req_ki}; using degree={eff_deg}, interior_knots={eff_ki}",
-                n = n,
-                req_deg = spec.degree,
-                req_ki = num_internal_knots,
-                eff_deg = eff_degree,
-                eff_ki = eff_interior,
-            );
-            log::debug!("B-spline {note} on Generate knotspec");
-            let mut shrunk_spec = spec.clone();
-            shrunk_spec.degree = eff_degree;
-            shrunk_spec.knotspec = BSplineKnotSpec::Generate {
-                data_range: *data_range,
-                num_internal_knots: eff_interior,
-            };
-            (shrunk_spec, Some(note))
+            num_internal_knots, ..
         }
-        BSplineKnotSpec::Automatic {
-            num_internal_knots,
-            placement,
-            adaptive,
-        } => {
-            let requested_interior = *num_internal_knots;
-            let Some((eff_interior, eff_degree, shrunk)) =
-                auto_shrink_bspline_config(n, requested_interior, spec.degree)
-            else {
-                return (spec.clone(), None);
-            };
-            if !shrunk {
-                return (spec.clone(), None);
-            }
-            let note = format!(
-                "auto-shrink (#340): n={n} too small for requested degree={req_deg}, \
-                 interior_knots={req_ki}; using degree={eff_deg}, interior_knots={eff_ki}",
-                n = n,
-                req_deg = spec.degree,
-                req_ki = requested_interior,
-                eff_deg = eff_degree,
-                eff_ki = eff_interior,
-            );
-            log::debug!("B-spline {note} on Automatic knotspec");
-            let mut shrunk_spec = spec.clone();
-            shrunk_spec.degree = eff_degree;
-            shrunk_spec.knotspec = BSplineKnotSpec::Automatic {
-                num_internal_knots: eff_interior,
-                placement: *placement,
-                adaptive: *adaptive,
-            };
-            (shrunk_spec, Some(note))
-        }
-        // cr/cs knots are frozen (value-at-knot), never auto-shrunk; the
-        // explicitly-provided and periodic specs are likewise respected verbatim.
+        | BSplineKnotSpec::Automatic {
+            num_internal_knots, ..
+        } => num_internal_knots,
         BSplineKnotSpec::Provided(_)
         | BSplineKnotSpec::PeriodicUniform { .. }
-        | BSplineKnotSpec::NaturalCubicRegression { .. } => (spec.clone(), None),
-    }
+        | BSplineKnotSpec::NaturalCubicRegression { .. } => return (shrunk_spec, None),
+    };
+    let Some((interior, degree, true)) = auto_shrink_bspline_config(n, *requested, spec.degree)
+    else {
+        return (shrunk_spec, None);
+    };
+    let note = format!(
+        "auto-shrink (#340): n={n} too small for requested degree={}, interior_knots={requested}; \
+         using degree={degree}, interior_knots={interior}",
+        spec.degree
+    );
+    log::debug!("B-spline {note}");
+    *requested = interior;
+    shrunk_spec.degree = degree;
+    (shrunk_spec, Some(note))
 }
 
 /// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on

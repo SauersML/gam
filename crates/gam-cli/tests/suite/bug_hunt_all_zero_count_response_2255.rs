@@ -45,8 +45,7 @@ fn cli_refuses_all_zero_poisson_and_negative_binomial_before_optimization() {
         );
         assert!(
             !stderr.contains("StalledAtValidMinimum")
-                && !stderr.contains("IntegrationError")
-                && !stderr.contains("NegativeBinomialAlternationDidNotConverge"),
+                && !stderr.contains("IntegrationError"),
             "{family} reached optimization instead of the validation boundary: {stderr}"
         );
     }

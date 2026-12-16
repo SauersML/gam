@@ -230,10 +230,6 @@ pub struct SurvivalLocationScaleFitResultParts {
     pub stable_penalty_term: f64,
     /// Absent exactly when [`Self::reml_score`] is absent.
     pub penalized_objective: Option<f64>,
-    /// Whether any GPU device executed part of this fit (GPU-flag propagation).
-    /// Survival location-scale runs on the CPU path, so this is `false`; it is
-    /// carried so the assembled `UnifiedFitResultParts` reports a real value.
-    pub used_device: bool,
     pub outer_iterations: usize,
     /// `None` = no gradient measured at termination; `Some(g)` = measured.
     /// `outer_converged` is the authoritative convergence signal.
@@ -261,13 +257,13 @@ pub struct SurvivalLocationScaleFitResultParts {
     /// could satisfy, because the correction was produced and then dropped
     /// rather than never computed (#2677).
     pub covariance_corrected: Option<Array2<f64>>,
-    /// The correction term `C` alone (raw frame) with the typed provenance that
-    /// produced it. `V_c = V_cond + C`, so this is the same lift as the two
-    /// covariances above. `None` is a typed absence, never an error.
-    pub smoothing_correction: Option<(
-        Array2<f64>,
-        gam_solve::model_types::SmoothingCorrectionMethod,
-    )>,
+    /// The correction term `C` alone (raw frame) with the typed provenance that produced it.
+    /// `V_c = V_cond + C`, so this is the same lift as the two covariances above. `None` is a
+    /// typed absence, never an error.
+    pub smoothing_correction:
+        Option<(Array2<f64>, gam_solve::model_types::SmoothingCorrectionMethod)>,
+    /// The first-order correction beside an averaged one, in the same frame.
+    pub smoothing_correction_first_order: Option<Array2<f64>>,
     /// Why the inner fit minted no correction although it selected ρ, carried through
     /// finalization with the correction it stands in for (#2677).
     pub smoothing_correction_absence: Option<gam_solve::model_types::SmoothingCorrectionAbsence>,
@@ -401,7 +397,6 @@ pub fn survival_fit_from_parts(
         reml_score,
         stable_penalty_term,
         penalized_objective,
-        used_device,
         outer_iterations,
         outer_gradient_norm,
         criterion_certificate,
@@ -409,6 +404,7 @@ pub fn survival_fit_from_parts(
         covariance_conditional,
         covariance_corrected,
         smoothing_correction,
+        smoothing_correction_first_order,
         smoothing_correction_absence,
         geometry,
         penalty_block_trace,
@@ -754,10 +750,7 @@ pub fn survival_fit_from_parts(
         .map_err(|reason| {
             format!("survival location-scale corrected standard errors are invalid: {reason}")
         })?;
-    let (smoothing_correction_matrix, smoothing_correction_method) = match smoothing_correction {
-        Some((correction, method)) => (Some(correction), Some(method)),
-        None => (None, None),
-    };
+    let (smoothing_correction, smoothing_correction_method) = smoothing_correction.unzip();
     let inference = geometry
         .as_ref()
         .map(|geom| gam_solve::estimate::FitInference {
@@ -767,14 +760,9 @@ pub fn survival_fit_from_parts(
             penalty_block_trace: penalty_block_trace.clone(),
             edf_rank_bound: edf_rank_bound.clone(),
             edf_total,
-            // This lane's correction is only ever the first-order IFT term
-            // (the custom-family fit never runs a cubature upgrade), so the
-            // retained "first-order" pair is exactly the primary pair and the
-            // #946 exact corrected-EDF/AIC channel reads a populated value.
-            smoothing_correction_first_order: smoothing_correction_matrix.clone(),
-            smoothing_correction_method_first_order: smoothing_correction_method,
-            smoothing_correction: smoothing_correction_matrix.clone(),
+            smoothing_correction,
             smoothing_correction_method,
+            smoothing_correction_first_order,
             smoothing_correction_absence: smoothing_correction_absence.clone(),
             penalized_hessian: geom.penalized_hessian.clone(),
             dispersion: gam_solve::estimate::Dispersion::UNIT,
@@ -801,7 +789,6 @@ pub fn survival_fit_from_parts(
         reml_score,
         stable_penalty_term,
         penalized_objective,
-        used_device,
         outer_iterations,
         outer_converged,
         outer_gradient_norm,

@@ -410,11 +410,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
         });
     }
 
-    // Stamp reml_score with joint_final_value so downstream consumers see a
-    // score consistent with the gate decision; the refit serves as a
-    // β/inference harvester at the certified (ρ*, ψ*).
-    let mut fit = optimized.fit;
-    fit.set_criterion(Some(joint_final_value));
+    let fit = optimized.fit;
     // The spec the fit ships is frozen from the design it was fitted on. Moving a
     // length scale marks each moved term's parametric residualization chart stale
     // (`set_spatial_length_scale`), and a stale chart re-derives its row-space
@@ -792,7 +788,6 @@ impl<'d> SpatialJointContext<'d> {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
@@ -1161,9 +1156,9 @@ fn run_exact_joint_spatial_optimization(
     Ok((theta_star, result.final_value, seed_value, timing))
 }
 
-/// The joint [ρ, ψ] route's owned inputs: the composed offset, the search
-/// response conditioned through the scalar-ρ route's gate (#2671), and the
-/// evaluator options.
+/// The joint [ρ, ψ] route's owned inputs, in the units of the scalar-ρ route's fit
+/// (#2671): the composed offset, the response where those units are not its own, and
+/// the evaluator options.
 struct ExactJointSpatialInputs {
     offset: Array1<f64>,
     conditioned_y: Option<Array1<f64>>,
@@ -1189,7 +1184,7 @@ fn exact_joint_spatial_inputs(
     family: &LikelihoodSpec,
     options: &FitOptions,
 ) -> Result<ExactJointSpatialInputs, EstimationError> {
-    let offset = baseline_design
+    let mut offset = baseline_design
         .compose_offset(offset, "spatial joint fit")
         .map_err(EstimationError::BasisError)?;
     let external_opts = external_opts_for_design(family, baseline_design, options);
@@ -1199,7 +1194,7 @@ fn exact_joint_spatial_inputs(
         &external_opts,
         y,
         weights,
-        offset.view(),
+        &mut offset,
     )?;
     if conditioned_y.is_some() {
         log::debug!(
@@ -4063,6 +4058,9 @@ fn spatial_kappa_incumbent(
         resolvedspec.basis_moved(term_idx);
     }
 
+    // The fits up to the joint route only choose where it starts. Each of them that is
+    // published after all is refitted with the caller's own options.
+    let preliminary = FitOptions { preliminary: true, ..options.clone() };
     let best = fit_term_collection_forspec(
         data,
         y.view(),
@@ -4070,7 +4068,7 @@ fn spatial_kappa_incumbent(
         offset.view(),
         &resolvedspec,
         family.clone(),
-        options,
+        &preliminary,
     )?;
     resolvedspec = freeze_term_collection_from_design(&resolvedspec, &best.design)?;
     // The freeze step can rewrite a term's basis variant — most notably when
@@ -4102,7 +4100,7 @@ fn spatial_kappa_incumbent(
         resolvedspec,
         best,
         &family,
-        options,
+        &preliminary,
         &spatial_terms,
     )?;
     resolvedspec = next_spec;

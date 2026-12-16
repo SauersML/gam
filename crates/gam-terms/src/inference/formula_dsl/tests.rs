@@ -144,6 +144,12 @@ fn removed_formula_spellings_error_and_name_the_canonical_one() {
     }
 }
 
+#[test]
+fn equal_bounds_are_an_offset_and_not_a_constraint() {
+    let err = term_error("linear(x, min=1, max=1)");
+    assert!(err.contains("min < max") && err.contains("offset"), "got `{err}`");
+}
+
 /// `bounded(prior=uniform)` is flat on the coefficient over the box: the
 /// same posterior as the unpenalised boxed `linear()` term, so it must be
 /// that term and publish its truncated posterior mean (#3479), not a

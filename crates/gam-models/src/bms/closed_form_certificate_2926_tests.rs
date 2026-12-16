@@ -211,9 +211,7 @@ fn a_planted_first_order_defect_fires_the_certificate_2926() {
     eprintln!("[2926 certificate] upper-tail stretch, n=1e5: {}", large.summary());
     assert!(
         !large.closed_form_chosen
-            && large
-                .null_p_value
-                .is_some_and(|p| p < CLOSED_FORM_CERTIFICATE_ALPHA),
+            && large.null_p_value < CLOSED_FORM_CERTIFICATE_ALPHA,
         "{}",
         large.summary()
     );
@@ -269,7 +267,7 @@ fn null_law_on(law: &EmpiricalZGrid, n: usize, values: impl Fn(usize, f64) -> f6
     }
     let certificate = ClosedFormAnchorResidual::from_rows(&rows, &noise, law.nodes.len(), n as f64)
         .expect("a measurable certificate");
-    let modes = certificate.null_modes.expect("a recorded null law");
+    let modes = certificate.null_modes;
     (
         certificate.noise_energy,
         (2.0 * certificate.noise_energy * certificate.noise_energy / modes).sqrt(),
@@ -326,30 +324,6 @@ fn the_compressed_law_keeps_the_null_law_of_a_linear_anchor_2926() {
         compressed_mean / raw_mean,
         compressed_sd / raw_sd
     );
-}
-
-/// A certificate saved before the null law was recorded loads with none of its
-/// fields and its decision as made, and a current one round-trips.
-#[test]
-fn a_certificate_saved_before_the_null_law_loads_without_it_2926() {
-    let current = certificate(2_000, 0x2926_CE57_4000, 1.0, |x| x);
-    let text = serde_json::to_string(&current).expect("serialize");
-    let reloaded: ClosedFormAnchorResidual = serde_json::from_str(&text).expect("round-trip");
-    assert_eq!(reloaded, current);
-    let mut older: serde_json::Value = serde_json::to_value(&current).expect("serialize");
-    let object = older.as_object_mut().expect("a certificate is an object");
-    object.remove("null_p_value").expect("the tail is written");
-    object
-        .remove("null_p_value_relative_error")
-        .expect("the tail's bound is written");
-    object.remove("null_modes").expect("the modes are written");
-    let loaded: ClosedFormAnchorResidual = serde_json::from_value(older).expect("an older record");
-    assert!(
-        loaded.null_p_value.is_none()
-            && loaded.null_p_value_relative_error.is_none()
-            && loaded.null_modes.is_none()
-    );
-    assert_eq!(loaded.closed_form_chosen, current.closed_form_chosen);
 }
 
 /// The certificate decides only where the null tail's bound does. On `Q = χ²_1`

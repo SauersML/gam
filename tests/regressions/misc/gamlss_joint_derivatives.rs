@@ -4,9 +4,7 @@
 
 use gam::ResourcePolicy;
 use gam::custom_family::{BlockWorkingSet, CustomFamily, ParameterBlockSpec, ParameterBlockState};
-use gam::families::gamlss::{
-    BinomialLocationScaleFamily, BinomialMeanWiggleFamily, GaussianLocationScaleFamily,
-};
+use gam::families::gamlss::{BinomialLocationScaleFamily, GaussianLocationScaleFamily};
 use gam::families::sigma_link::gaussian_resolution_sigma_floor;
 use gam::matrix::DesignMatrix;
 use gam::types::{InverseLink, StandardLink};
@@ -20,7 +18,6 @@ fn the_joint_derivatives_are_those_of_the_likelihood() {
     let (y, binary) = (array![0.5, -0.1, 0.8, 1.6, -0.4], array![1.0, 0.0, 1.0, 0.0, 1.0]);
     let weights = Array1::ones(5);
     let policy = ResourcePolicy::default_library;
-    let logit = InverseLink::Standard(StandardLink::Logit);
     let design = |x: &Array2<f64>| Some(DesignMatrix::from(x.clone()));
     let gaussian = GaussianLocationScaleFamily {
         sigma_floor: gaussian_resolution_sigma_floor(y.view(), weights.view()).expect("a floor"),
@@ -32,28 +29,17 @@ fn the_joint_derivatives_are_those_of_the_likelihood() {
         cached_row_scalars: std::sync::RwLock::new(None),
     };
     let binomial = BinomialLocationScaleFamily {
-        y: binary.clone(),
-        weights: weights.clone(),
-        link_kind: logit.clone(),
+        y: binary,
+        weights,
+        link_kind: InverseLink::Standard(StandardLink::Logit),
         threshold_design: design(&x),
         log_sigma_design: design(&z),
         policy: policy(),
         jeffreys_armed: false,
     };
-    // The fixed design gives the second predictor one coefficient, as in the other families.
-    let wiggle = BinomialMeanWiggleFamily {
-        y: binary,
-        weights,
-        link_kind: logit,
-        wiggle_knots: array![-1.0, -0.3, 0.4, 1.1],
-        wiggle_degree: 3,
-        policy: policy(),
-        frozen_warp_design: Some(std::sync::Arc::new(z.clone())),
-    };
-    let families: [(&str, &dyn CustomFamily, [f64; 2]); 3] = [
+    let families: [(&str, &dyn CustomFamily, [f64; 2]); 2] = [
         ("Gaussian location and scale", &gaussian, [0.3, -0.2]),
         ("binomial location and scale", &binomial, [0.1, 0.15]),
-        ("binomial with a warped link", &wiggle, [0.05, 0.02]),
     ];
 
     let specs = designs.map(|x| ParameterBlockSpec {

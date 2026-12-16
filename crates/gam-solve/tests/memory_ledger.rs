@@ -125,10 +125,11 @@ fn factorized_standard_errors_agree_with_the_dense_fit_on_a_conditioned_design_2
     drop(turn);
 }
 
-/// It keeps the correction as a factor with one row per coefficient. This branch once published
-/// neither the correction nor a reason.
+/// It keeps the correction as a factor with one row per coefficient. The dense fit keeps the same
+/// one beside its average over the strengths. This branch once published neither a correction nor
+/// a reason.
 #[test]
-fn factorized_fit_publishes_the_smoothing_correction_the_dense_fit_publishes_3283() {
+fn factorized_fit_publishes_the_first_order_correction_of_the_dense_fit_3283() {
     let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let [dense, factorized] = dense_and_factorized(96, 21, 1);
     let bits = |fit: &ExternalOptimResult| fit.log_lambdas.mapv(f64::to_bits);
@@ -144,18 +145,18 @@ fn factorized_fit_publishes_the_smoothing_correction_the_dense_fit_publishes_328
     assert_eq!((published.factor.nrows(), published.standard_errors.len()), (21, 21));
 
     let conditional = dense.covariance_conditional.expect("the covariance");
-    let corrected = dense.covariance_corrected.expect("the corrected covariance");
-    let correction = dense.inference.and_then(|inference| inference.smoothing_correction);
+    let correction =
+        dense.inference.and_then(|inference| inference.smoothing_correction_first_order);
     let correction = correction.expect("the correction of the dense fit");
     for i in 0..21 {
         let row = published.factor.row(i);
         assert_eq!(row.dot(&row).to_bits(), correction[[i, i]].to_bits(), "coefficient {i}");
         // Both variances of a fit hold the same solved diagonal, so the two fits differ by the
         // same amount in each. Reading them back rounds a root, a square and two sums.
+        let corrected = conditional[[i, i]] + correction[[i, i]];
         let [with, without] = [published.standard_errors[i], errors[i]].map(|error| error * error);
-        let gaps = [with - corrected[[i, i]], without - conditional[[i, i]]];
-        let rounding =
-            4.0 * with.max(corrected[[i, i]]) + gaps.iter().map(|gap| gap.abs()).sum::<f64>();
+        let gaps = [with - corrected, without - conditional[[i, i]]];
+        let rounding = 4.0 * with.max(corrected) + gaps.iter().map(|gap| gap.abs()).sum::<f64>();
         let difference = (gaps[0] - gaps[1]).abs();
         assert!(difference <= f64::EPSILON * rounding, "coefficient {i}: {gaps:?}");
     }

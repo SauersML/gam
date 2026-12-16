@@ -192,9 +192,8 @@ pub(crate) fn monotone_wiggle_internal_degree(degree: usize) -> Result<usize, St
 ///
 /// A monotone link warp is not an ordinary smooth. It is composed onto a free
 /// index — `q = q₀ + w(q₀)` with `q₀ = −η_t·e^{−η_ls}` (binomial location-scale)
-/// or `q = η + w(η)` (binomial mean) — and the index carries its own free
-/// scale. That makes the warp's LINEAR direction a gauge rather than a shape:
-/// for any `s > 0`,
+/// — and the index carries its own free scale. That makes the warp's LINEAR
+/// direction a gauge rather than a shape ([`CentredWarp`] has none): for any `s > 0`,
 ///
 /// ```text
 ///   (β_index, β_w)  ↦  (β_index / s,  β_w + (s−1)·ℓ),      B·ℓ = (u − left)
@@ -238,6 +237,25 @@ pub fn canonical_wiggle_function_penalties(
     derivative_orders: &[usize],
     double_penalty: bool,
 ) -> Result<CanonicalWigglePenaltySet, String> {
+    penalties_in_chart(knots, degree, derivative_orders, double_penalty, None)
+}
+
+/// [`canonical_wiggle_function_penalties`], in the coefficients of a [`CentredWarp`]'s chart if
+/// one is given.
+///
+/// Such a warp has no straight part. The null space of every roughness is then one smaller, and
+/// what the double penalty would shrink is gone, so only the closure below adds a block.
+fn penalties_in_chart(
+    knots: &Array1<f64>,
+    degree: usize,
+    derivative_orders: &[usize],
+    double_penalty: bool,
+    chart: Option<&Array2<f64>>,
+) -> Result<CanonicalWigglePenaltySet, String> {
+    let in_chart = |matrix: Array2<f64>| match chart {
+        Some(chart) => chart.t().dot(&matrix).dot(chart),
+        None => matrix,
+    };
     if derivative_orders.is_empty() {
         return Err("wiggle penalty metadata requires at least one derivative order".to_string());
     }
@@ -261,12 +279,13 @@ pub fn canonical_wiggle_function_penalties(
             knots.view(),
             internal_degree,
             derivative_order,
-            index == 0 && double_penalty,
+            index == 0 && double_penalty && chart.is_none(),
         )
         .map_err(|error| error.to_string())?;
         blocks.push(WigglePenaltyBlockKind::Roughness { derivative_order });
-        matrices.push(penalties.roughness);
-        nullspace_dims.push(penalties.roughness_nullspace_dim);
+        matrices.push(in_chart(penalties.roughness));
+        let straight = usize::from(chart.is_some());
+        nullspace_dims.push(penalties.roughness_nullspace_dim.saturating_sub(straight));
         if let Some(nullspace_shrinkage) = penalties.nullspace_shrinkage {
             blocks.push(WigglePenaltyBlockKind::NullspaceShrinkage { derivative_order });
             matrices.push(nullspace_shrinkage);
@@ -322,7 +341,7 @@ pub fn canonical_wiggle_function_penalties(
                 )
             })?;
         if let Some(gauge_shrinkage) =
-            gam_terms::basis::function_space_nullspace_shrinkage(&joint, &function_gram).map_err(
+            gam_terms::basis::function_space_nullspace_shrinkage(&joint, &in_chart(function_gram)).map_err(
                 |error| {
                     format!(
                         "wiggle gauge closure could not resolve the joint null space of the \
@@ -350,14 +369,11 @@ pub fn canonical_wiggle_function_penalties(
     })
 }
 
-fn buildwiggle_block_input_from_canonical_penalties(
-    seed: ArrayView1<'_, f64>,
-    knots: &Array1<f64>,
-    degree: usize,
+fn wiggle_block_from_canonical_penalties(
+    design: Array2<f64>,
     canonical: &CanonicalWigglePenaltySet,
 ) -> Result<ParameterBlockInput, String> {
-    let design = monotone_wiggle_basis_from_knots(seed, knots, degree)?;
-    let p = design.ncols();
+    let (n, p) = design.dim();
     if p == 0 {
         return Err("wiggle basis has no free monotone columns".to_string());
     }
@@ -379,7 +395,7 @@ fn buildwiggle_block_input_from_canonical_penalties(
     }
     Ok(ParameterBlockInput {
         design: DesignMatrix::Dense(DenseDesignMatrix::from(design)),
-        offset: Array1::zeros(seed.len()),
+        offset: Array1::zeros(n),
         penalties: canonical
             .matrices
             .iter()
@@ -414,7 +430,8 @@ pub fn buildwiggle_block_input_from_orders(
 ) -> Result<ParameterBlockInput, String> {
     let canonical =
         canonical_wiggle_function_penalties(knots, degree, derivative_orders, double_penalty)?;
-    buildwiggle_block_input_from_canonical_penalties(seed, knots, degree, &canonical)
+    let design = monotone_wiggle_basis_from_knots(seed, knots, degree)?;
+    wiggle_block_from_canonical_penalties(design, &canonical)
 }
 
 pub(crate) fn monotone_wiggle_basis_from_knots(
@@ -476,6 +493,94 @@ pub fn monotone_wiggle_basis_with_derivative_order(
         derivative_order,
     )
     .map_err(|error| error.to_string())
+}
+
+/// The warp of a learned link: `h(u) = (B(u) - centre) chart c`, with neither a constant nor a
+/// straight part.
+///
+/// Over the range the knots were laid on, `h` averages zero at the breaks and ends as high as it
+/// starts. The shift and the scale of the index are then only in its own coefficients. `B` is the
+/// basis of [`monotone_wiggle_basis_with_derivative_order`] and `chart c` its coefficients.
+#[derive(Clone, Debug)]
+pub struct CentredWarp {
+    knots: Array1<f64>,
+    degree: usize,
+    centre: Array1<f64>,
+    chart: Array2<f64>,
+}
+
+impl CentredWarp {
+    pub fn new(knots: &Array1<f64>, degree: usize) -> Result<Self, String> {
+        monotone_wiggle_internal_degree(degree)?;
+        if knots.len() < 2 * degree + 2 {
+            return Err(format!(
+                "a warp of degree {degree} needs at least {} knots, got {}",
+                2 * degree + 2,
+                knots.len()
+            ));
+        }
+        let breaks = knots.slice(ndarray::s![degree..knots.len() - degree]);
+        let at_breaks = monotone_wiggle_basis_with_derivative_order(breaks, knots, degree, 0)?;
+        let last = at_breaks.nrows() - 1;
+        let rise = &at_breaks.row(last) - &at_breaks.row(0);
+        // The reflection that maps `rise` onto its first axis: its other columns are orthonormal
+        // and orthogonal to `rise`.
+        let mut normal = rise.clone();
+        normal[0] += rise.dot(&rise).sqrt();
+        let scaled = &normal * (2.0 / normal.dot(&normal));
+        let width = rise.len();
+        let chart = Array2::from_shape_fn((width, width - 1), |(row, column)| {
+            f64::from(u8::from(row == column + 1)) - scaled[row] * normal[column + 1]
+        });
+        let centre = at_breaks.sum_axis(ndarray::Axis(0)) / at_breaks.nrows() as f64;
+        Ok(Self {
+            knots: knots.clone(),
+            degree,
+            centre,
+            chart,
+        })
+    }
+
+    pub(crate) fn knots(&self) -> &Array1<f64> {
+        &self.knots
+    }
+
+    pub(crate) fn degree(&self) -> usize {
+        self.degree
+    }
+
+    /// The derivative of the given order of every column at every point.
+    pub fn basis(&self, index: ArrayView1<'_, f64>, order: usize) -> Result<Array2<f64>, String> {
+        let mut raw =
+            monotone_wiggle_basis_with_derivative_order(index, &self.knots, self.degree, order)?;
+        if order == 0 {
+            raw -= &self.centre;
+        }
+        Ok(raw.dot(&self.chart))
+    }
+
+    /// The rows that keep the whole link from falling: `1 + h'(u) >= 0` for every `u`.
+    ///
+    /// The slope is `sum_j w_j d / (t_(j+1+d) - t_(j+1)) N_j(u)` for `w = chart c`, with
+    /// B-splines `N_j` that are nonnegative and sum to at most one.
+    pub(crate) fn never_falling(&self) -> LinearInequalityConstraints {
+        let spans = (0..self.chart.nrows())
+            .map(|j| (self.knots[j + 1] - self.knots[j + 1 + self.degree]) / self.degree as f64);
+        LinearInequalityConstraints {
+            a: self.chart.clone(),
+            b: spans.collect(),
+        }
+    }
+
+    /// The penalties of [`canonical_wiggle_function_penalties`] in the coefficients `c`.
+    pub fn penalties(
+        &self,
+        derivative_orders: &[usize],
+        double_penalty: bool,
+    ) -> Result<CanonicalWigglePenaltySet, String> {
+        let (knots, chart) = (&self.knots, Some(&self.chart));
+        penalties_in_chart(knots, self.degree, derivative_orders, double_penalty, chart)
+    }
 }
 
 /// The `β ≥ 0` system a monotone-wiggle block is subject to, as an explicit
@@ -619,6 +724,43 @@ pub(crate) fn select_wiggle_basis_from_seed_with_knots(
     penalty_orders: &[usize],
     ends: WarpKnotEnds,
 ) -> Result<SelectedWiggleBasis, String> {
+    let (derivative_orders, degree, knots) = lay_wiggle_knots(seed, cfg, penalty_orders, ends)?;
+    let canonical =
+        canonical_wiggle_function_penalties(&knots, degree, &derivative_orders, cfg.double_penalty)?;
+    let design = monotone_wiggle_basis_from_knots(seed, &knots, degree)?;
+    Ok(SelectedWiggleBasis {
+        block: wiggle_block_from_canonical_penalties(design, &canonical)?,
+        knots,
+        degree,
+        penalty_metadata: canonical.metadata,
+    })
+}
+
+/// The [`CentredWarp`] of a learned link, with knots over `seed`, the index of the pilot fit.
+pub(crate) fn select_centred_warp_from_seed(
+    seed: ArrayView1<'_, f64>,
+    cfg: &WiggleBlockConfig,
+    penalty_orders: &[usize],
+) -> Result<SelectedWiggleBasis, String> {
+    let (derivative_orders, degree, knots) =
+        lay_wiggle_knots(seed, cfg, penalty_orders, WarpKnotEnds::Simple)?;
+    let warp = CentredWarp::new(&knots, degree)?;
+    let canonical = warp.penalties(&derivative_orders, cfg.double_penalty)?;
+    Ok(SelectedWiggleBasis {
+        block: wiggle_block_from_canonical_penalties(warp.basis(seed, 0)?, &canonical)?,
+        knots,
+        degree,
+        penalty_metadata: canonical.metadata,
+    })
+}
+
+/// The penalty orders in fitting order, the degree a warp is built at, and its knots.
+fn lay_wiggle_knots(
+    seed: ArrayView1<'_, f64>,
+    cfg: &WiggleBlockConfig,
+    penalty_orders: &[usize],
+    ends: WarpKnotEnds,
+) -> Result<(Vec<usize>, usize, Array1<f64>), String> {
     let (primary_order, extra_orders) =
         split_wiggle_penalty_orders(cfg.penalty_order, penalty_orders)?;
     let mut derivative_orders = Vec::with_capacity(1 + extra_orders.len());
@@ -664,15 +806,7 @@ pub(crate) fn select_wiggle_basis_from_seed_with_knots(
             gam_terms::basis::initializewiggle_knots_from_seed(seed, degree, cfg.num_internal_knots)?
         }
     };
-    let canonical =
-        canonical_wiggle_function_penalties(&knots, degree, &derivative_orders, cfg.double_penalty)?;
-    let block = buildwiggle_block_input_from_canonical_penalties(seed, &knots, degree, &canonical)?;
-    Ok(SelectedWiggleBasis {
-        knots,
-        degree,
-        block,
-        penalty_metadata: canonical.metadata,
-    })
+    Ok((derivative_orders, degree, knots))
 }
 
 #[cfg(test)]
@@ -699,6 +833,67 @@ mod tests {
         assert_eq!(monotone_wiggle_internal_degree(2).unwrap(), 1);
         assert_eq!(monotone_wiggle_internal_degree(3).unwrap(), 2);
         assert_eq!(monotone_wiggle_internal_degree(10).unwrap(), 9);
+    }
+
+    /// A learned link's warp has no straight part, and at its bound the link is flat somewhere
+    /// but falls nowhere, neither between the knots nor beyond them.
+    #[test]
+    fn a_centred_warp_has_no_line_and_its_bound_keeps_the_link_from_falling_4630() {
+        for (degree, internal) in [(4, 3), (4, 7), (5, 2)] {
+            let knots = gam_terms::basis::monotone_warp_knots(-2.0, 1.0, degree, internal);
+            let warp = CentredWarp::new(&knots.expect("knots"), degree).expect("warp");
+            let breaks = Array1::linspace(-2.0, 1.0, internal + 2);
+            let at_breaks = warp.basis(breaks.view(), 0).expect("values");
+            let bound = warp.never_falling();
+            let grid = Array1::linspace(-9.0, 8.0, 4001);
+            let slopes = warp.basis(grid.view(), 1).expect("slopes");
+            for seed in 0..6 {
+                let shape = Array1::from_shape_fn(at_breaks.ncols(), |j| {
+                    (1.7 * (seed * 5 + j) as f64 + 0.3).sin()
+                });
+                let curve = at_breaks.dot(&shape);
+                assert!(curve.sum().abs() < 1e-12, "mean at the breaks {}", curve.sum());
+                let rise = curve[internal + 1] - curve[0];
+                assert!(rise.abs() < 1e-12, "rise over the range {rise}");
+
+                let reach = bound.a.dot(&shape);
+                let ratios = reach.iter().zip(&bound.b).map(|(reach, bound)| reach / bound);
+                let largest = ratios.fold(0.0_f64, f64::max);
+                let link = slopes.dot(&(&shape / largest)) + 1.0;
+                let least = link.iter().copied().fold(f64::INFINITY, f64::min);
+                assert!(least > -1e-10, "degree {degree}: the link falls with slope {least}");
+                assert!(least < 0.5, "degree {degree}: the bound is far from needed: {least}");
+            }
+        }
+    }
+
+    /// Every penalty set leaves no curve of a centred warp free, with and without the double
+    /// penalty, and declares the null space each block really has.
+    #[test]
+    fn the_penalties_of_a_centred_warp_leave_no_curve_free_4630() {
+        use faer::Side;
+        use gam_linalg::faer_ndarray::FaerEigh;
+        let knots = gam_terms::basis::monotone_warp_knots(-1.0, 2.0, 4, 6).expect("knots");
+        let warp = CentredWarp::new(&knots, 4).expect("warp");
+        for (orders, blocks) in [(vec![1, 2, 3], 3), (vec![2], 1), (vec![3], 2)] {
+            for double_penalty in [false, true] {
+                let set = warp.penalties(&orders, double_penalty).expect("penalties");
+                assert_eq!(set.matrices.len(), blocks, "orders {orders:?}");
+                let mut joint = Array2::<f64>::zeros(set.matrices[0].dim());
+                for (matrix, &nullity) in set.matrices.iter().zip(&set.nullspace_dims) {
+                    let (values, _) = matrix.eigh(Side::Lower).expect("eigenvalues");
+                    let top = values.iter().copied().fold(0.0_f64, f64::max);
+                    let free = values.iter().filter(|value| **value < 1e-10 * top).count();
+                    if matrix.nrows() - free > 1 {
+                        assert_eq!(free, nullity, "orders {orders:?}");
+                    }
+                    joint.scaled_add(1.0 / top, matrix);
+                }
+                let (values, _) = joint.eigh(Side::Lower).expect("eigenvalues");
+                let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+                assert!(least > 1e-9, "orders {orders:?}: a free curve, {least}");
+            }
+        }
     }
 
     // ---- buildwiggle_block_input_from_orders (driven via seed for valid knots) ----

@@ -577,5 +577,5 @@ fn ctn_prediction_publishes_the_posterior_mean_and_the_observation_band() {
     assert!(band.linear_predictor_standard_error.is_none());
 
     let refusal = publish(Some(0.95), false).err().expect("no band of the mean").to_string();
-    assert!(refusal.contains("no response-scale standard error"), "{refusal}");
+    assert!(refusal.contains("no interval for the mean"), "{refusal}");
 }

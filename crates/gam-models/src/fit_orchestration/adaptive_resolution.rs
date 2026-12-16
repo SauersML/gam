@@ -251,22 +251,24 @@ fn certified_refinement(
 
 /// Whether the converged `result` gives a reason to refit smooth `term` at `proposed`: for a
 /// tensor smooth its residuals have to follow the columns that `proposed` adds, or leave no
-/// test. No such question is asked for the other kinds.
+/// test. No such question is asked for the other kinds, nor of a basis that cannot be built: the
+/// refit then says why and `result` stands.
 fn residuals_want(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
     data: &Dataset,
     proposed: &AdaptiveResolution,
-) -> Result<bool, WorkflowError> {
+) -> bool {
     let AdaptiveResolution::TensorIntervals(_) = proposed else {
-        return Ok(true);
+        return true;
     };
-    let invariant = |reason: String| raised_fit_failure(FailureCategory::Invariant, reason);
     let values = data.values.view();
     let mut basis = basis.clone();
-    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed)
-        .map_err(invariant)?;
+    if gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed).is_err()
+    {
+        return true;
+    }
     let finer = TermCollectionSpec {
         linear_terms: Vec::new(),
         random_effect_terms: Vec::new(),
@@ -277,15 +279,16 @@ fn residuals_want(
         }],
         level: result.resolvedspec.level.clone(),
     };
-    let finer = gam_terms::smooth::build_term_collection_design(values, &finer)
-        .map_err(|error| invariant(error.to_string()))?;
+    let Ok(finer) = gam_terms::smooth::build_term_collection_design(values, &finer) else {
+        return true;
+    };
     let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
         &result.design.design,
         &finer.design,
         &result.fit,
     );
     let level = crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL;
-    Ok(p_value.is_none_or(|p_value| p_value < level))
+    p_value.is_none_or(|p_value| p_value < level)
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -294,37 +297,47 @@ fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
     }
 }
 
-/// The size smooth term `term` needs by the evidence of the working model at
-/// `result` ([`gam_terms::smooth::needed_internal_knots`]), the other terms held
-/// where the fit left them, or `None` for a term that score does not cover.
-fn needed_resolution(
-    result: &StandardFitResult,
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-    term: usize,
-    data: &Dataset,
-    limit: &AdaptiveResolution,
-) -> Result<Option<AdaptiveResolution>, WorkflowError> {
-    let (Some(mode), AdaptiveResolution::InternalKnots(limit)) =
-        (result.fit.artifacts.pirls.as_ref(), limit)
-    else {
-        return Ok(None);
-    };
+/// The working response of smooth `term` around the converged `result`, the other terms held
+/// where the fit left them, and the weighted sum of squares that the fit misses of it.
+fn partial_response(result: &StandardFitResult, term: usize) -> Option<(Array1<f64>, f64)> {
+    let mode = result.fit.artifacts.pirls.as_ref()?;
     let columns = result.design.column_layout().smooth_ranges[term].1.clone();
     let mut own = Array1::<f64>::zeros(result.fit.beta.len());
     own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
-    let response =
-        result.design.design.apply(&own) + &mode.solveworking_response - &mode.final_eta;
-    let working = gam_terms::smooth::WorkingData {
+    let missed = &mode.solveworking_response - &mode.final_eta;
+    let misfit = (&missed * &missed).dot(&mode.solveweights);
+    Some((result.design.design.apply(&own) + missed, misfit))
+}
+
+fn working_data<'a>(
+    result: &'a StandardFitResult,
+    response: &'a Array1<f64>,
+) -> Option<gam_terms::smooth::WorkingData<'a>> {
+    let mode = result.fit.artifacts.pirls.as_ref()?;
+    Some(gam_terms::smooth::WorkingData {
         response: response.view(),
         weights: mode.solveweights.view(),
         // An estimated scale still holds the signal that this basis is too small for, so
         // every size profiles its own. The weights' own estimate is a constant factor.
         scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
+    })
+}
+
+/// The size a smooth with this `basis` needs by the evidence of its working model
+/// ([`gam_terms::smooth::needed_internal_knots`]), or `None` for a basis that score does not
+/// cover or cannot build at a larger size: the refit then says why.
+fn needed_resolution(
+    basis: &gam_terms::smooth::SmoothBasisSpec,
+    data: &Dataset,
+    limit: &AdaptiveResolution,
+    working: &gam_terms::smooth::WorkingData<'_>,
+) -> Option<AdaptiveResolution> {
+    let AdaptiveResolution::InternalKnots(limit) = limit else {
+        return None;
     };
     let values = data.values.view();
-    gam_terms::smooth::needed_internal_knots(basis, values, *limit, &working)
-        .map(|needed| needed.map(AdaptiveResolution::InternalKnots))
-        .map_err(|error| raised_fit_failure(FailureCategory::Invariant, error.to_string()))
+    let needed = gam_terms::smooth::needed_internal_knots(basis, values, *limit, working);
+    needed.ok().flatten().map(AdaptiveResolution::InternalKnots)
 }
 
 /// Where the minimum of a fit's comparable REML/LAML criterion lies (lower is
@@ -675,6 +688,14 @@ fn adaptive_refinements(
                 format!("adaptive smooth term '{term_name}' {what}"),
             )
         };
+        let partial = partial_response(result, term_index);
+        let working = partial.as_ref().and_then(|(response, _)| working_data(result, response));
+        // Without noise a larger basis is better for ever, and nobody sees the difference.
+        if let (Some(working), Some((_, misfit))) = (&working, &partial)
+            && working.is_met_by(*misfit)
+        {
+            continue;
+        }
         let current = gam_terms::smooth::adaptive_resolution_of(basis)
             .ok_or_else(|| invariant("lost its adaptive provenance"))?;
         let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
@@ -705,7 +726,9 @@ fn adaptive_refinements(
             _ => support.clone(),
         };
         let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
-        if let Some(proposed) = needed_resolution(result, basis, term_index, data, &limit)? {
+        let needed =
+            working.as_ref().and_then(|working| needed_resolution(basis, data, &limit, working));
+        if let Some(proposed) = needed {
             // The term stays open where it needs no more: another term's
             // growth can uncover what this one is short of.
             let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
@@ -733,13 +756,7 @@ fn adaptive_refinements(
             if levels.is_empty() {
                 open[term_index] = 0;
             }
-            let mut wanted = Vec::with_capacity(levels.len());
-            for level in levels {
-                if residuals_want(result, basis, term_index, data, &level.0)? {
-                    wanted.push(level);
-                }
-            }
-            levels = wanted;
+            levels.retain(|(level, _)| residuals_want(result, basis, term_index, data, level));
         }
         let count = levels.len();
         let numbered = levels.into_iter().enumerate();
@@ -827,18 +844,18 @@ mod adaptive_spatial_resolution_tests {
         );
     }
 
-    /// The splits of `te(x, z)` that a fit of 1,500 rows of `surface` at the size `start` gives
-    /// a reason for, in the order they would be tried.
-    fn wanted_splits(
+    /// The sizes that a fit of 1,500 rows of `surface` with `noise` at the size `start` gives a
+    /// reason for, in the order they would be tried.
+    fn wanted(
+        formula: &str,
         start: Option<AdaptiveResolution>,
+        noise: fn(f64) -> f64,
         surface: fn(f64, f64) -> f64,
     ) -> Vec<AdaptiveResolution> {
         let rows = (0..1500).map(|i| {
             let i = f64::from(i);
             let (x, z) = ((i + 0.5) / 1500.0, (0.618_033_988_749_895 * i).fract());
-            let turns = (0.618_033_988_749_895 * i * i).fract();
-            let noise = 0.3 * (std::f64::consts::TAU * turns).sin();
-            StringRecord::from([surface(x, z) + noise, x, z].map(|v| v.to_string()).to_vec())
+            StringRecord::from([surface(x, z) + noise(i), x, z].map(|v| v.to_string()).to_vec())
         });
         let headers = ["y", "x", "z"].map(String::from).to_vec();
         let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
@@ -848,23 +865,46 @@ mod adaptive_spatial_resolution_tests {
             adaptive_resolution: Some(vec![start]),
             ..FitConfig::default()
         };
-        let outcome = fit_once("y ~ te(x, z)", &data, &config).expect("the surface fits");
+        let outcome = fit_once(formula, &data, &config).expect("the surface fits");
         let fit = standard_result(&outcome).expect("a standard fit");
         let levels = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new())
             .expect("a matching term list");
         levels.into_iter().map(|level| level.proposed).collect()
     }
 
-    /// A refit takes longer than the fit in hand, so a tensor whose basis already carries its
+    /// A refit takes longer than the fit in hand, so a curve that its basis follows must not ask
+    /// for one, and one that turns too often must.
+    #[test]
+    fn only_a_curve_the_basis_cannot_follow_asks_for_a_refit() {
+        // Faster than any basis compared here can follow.
+        let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
+        let wants = |formula: &str, noise: fn(f64) -> f64, curve: fn(f64, f64) -> f64| {
+            !wanted(formula, None, noise, curve).is_empty()
+        };
+        assert!(!wants("y ~ s(x)", noise, |x, _| 2.0 * x));
+        assert!(wants("y ~ s(x)", noise, |x, _| (60.0 * x).sin()));
+        // Without noise a larger basis is better for ever, but no reason to refit.
+        assert!(!wants("y ~ s(x)", |_| 0.0, |x, _| (6.0 * x).sin()));
+        // Both ends are flat.
+        assert!(!wants("y ~ s(x, bc=clamped)", noise, |_, _| 1.0));
+        let wave = |x: f64, _: f64| (std::f64::consts::TAU * 10.0 * x).cos();
+        assert!(wants("y ~ s(x, bc=clamped)", noise, wave));
+    }
+
+    /// The same for a tensor smooth: one whose basis already carries its
     /// surface must not ask for one, and a wave along `z` asks for a finer margin of `z` and not
     /// of `x`. The question has an answer for a wide basis too, where a refit takes longest.
     #[test]
     fn only_a_surface_the_tensor_cannot_follow_asks_for_a_refit() {
+        let noise = |i: f64| {
+            let turns = (0.618_033_988_749_895 * i * i).fract();
+            0.3 * (std::f64::consts::TAU * turns).sin()
+        };
         for start in [None, Some(AdaptiveResolution::TensorIntervals(vec![16, 16]))] {
-            let plane = wanted_splits(start, |x, z| x - 0.5 * z);
+            let plane = wanted("y ~ te(x, z)", start, noise, |x, z| x - 0.5 * z);
             assert!(plane.is_empty(), "{plane:?}");
         }
-        let along_z = wanted_splits(None, |x, z| x * (40.0 * z).sin());
+        let along_z = wanted("y ~ te(x, z)", None, noise, |x, z| x * (40.0 * z).sin());
         let AdaptiveResolution::TensorIntervals(first) = &along_z[0] else {
             panic!("a tensor proposes intervals, not {:?}", along_z[0]);
         };

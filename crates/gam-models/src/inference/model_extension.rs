@@ -669,8 +669,6 @@ fn insert_coefficient_into_saved_fit(
         if let Some(influence) = inference.coefficient_influence.as_mut() {
             *influence = insert_symmetric_array2(influence, index, 0.0)?;
         }
-        // Both the primary correction and the retained first-order one (which
-        // the corrected-EDF channel reads) gain the new level's zero row.
         for correction in [
             inference.smoothing_correction.as_mut(),
             inference.smoothing_correction_first_order.as_mut(),
@@ -786,7 +784,6 @@ mod unseen_level_prior_scale_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

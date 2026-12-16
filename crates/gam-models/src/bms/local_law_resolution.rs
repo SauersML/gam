@@ -736,10 +736,7 @@ mod tests {
                     law.neighbours(position).expect("neighbours"),
                     law.grids().len() - 1,
                     law.top_k(),
-                    resolution.bandwidth,
-                    LocalLawMixture::VanishingAtTruncation {
-                        floor: resolution.floor,
-                    },
+                    resolution,
                 )
                 .expect("mixture");
                 local_share += mixture

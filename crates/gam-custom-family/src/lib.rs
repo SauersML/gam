@@ -154,15 +154,9 @@ pub(crate) use blockwise_solve::*;
 pub use blockwise_solve::{BlockPenaltyRoots, PenaltyRootTerm, PenaltyValue};
 pub(crate) use branch_continuation::*;
 pub(crate) use covariance::*;
-// Covariance helpers that are part of the public flat-namespace API: one consumed
-// by the relocated families (`crate::projected_linear_constraint_stationarity_vector`),
-// the first-order smoothing correction the single-cause survival fit mints
-// through (#2912), and the constrained smoothing mixture it attaches (#3229). Surface them publicly (the `pub(crate) use covariance::*` glob
-// above keeps them crate-internal).
-pub use covariance::{
-    attach_smoothing_mixture, first_order_smoothing_correction,
-    projected_linear_constraint_stationarity_vector,
-};
+// Public beside the crate's own glob above: what the relocated families call, and the corrected
+// law a fit's parts carry.
+pub use covariance::{SmoothingCorrected, projected_linear_constraint_stationarity_vector};
 pub use fit::*;
 pub(crate) use inner_blockwise_fit::*;
 pub use jeffreys_arming::{

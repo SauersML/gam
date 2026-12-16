@@ -52,7 +52,8 @@ use crate::survival::predict::{
 };
 
 use crate::survival::time_constraints::{
-    GuardConstraintFailure, GuardPolicy, build_time_derivative_guard_constraints,
+    GuardConstraintFailure, GuardPolicy, TimeDerivativeGuardRows,
+    build_time_derivative_guard_constraints,
 };
 
 use crate::wiggle::{

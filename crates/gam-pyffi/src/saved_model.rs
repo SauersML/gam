@@ -5,12 +5,12 @@ use crate::errors::{
     DataError, category_error, detach_py_result, detach_typed_py_result, estimation_error_to_pyerr,
     frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr, saved_model_error_to_pyerr,
 };
-use crate::joint_event_ffi::PyJointEventModel;
+use crate::event_history_ffi::PyEventHistoryPredictor;
 use crate::multinomial::PyMultinomialModel;
 use crate::PyObject;
 use crate::response_geometry::PyResponseGeometryModel;
 use crate::table::PyEncodedTable;
-use gam::event_history::joint::JOINT_EVENT_MODEL_KIND;
+use gam::event_history::EVENT_HISTORY_MODEL_KIND;
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
     saved_model_summary,
@@ -147,11 +147,6 @@ impl PyFittedModel {
         &self.model.payload().formula
     }
 
-    #[getter]
-    fn used_device(&self) -> bool {
-        self.model.payload().used_device()
-    }
-
     /// The columns a prediction reads.
     #[getter]
     fn prediction_columns(&self) -> PyResult<Vec<String>> {
@@ -285,12 +280,12 @@ pub(crate) fn open_saved_model<'py>(saved: Bound<'py, PyBytes>) -> PyResult<Boun
         Some(SAVED_RESPONSE_GEOMETRY_KIND) => {
             Ok(Bound::new(py, PyResponseGeometryModel::open(saved)?)?.into_any())
         }
-        Some(JOINT_EVENT_MODEL_KIND) => {
-            Ok(Bound::new(py, PyJointEventModel::open(saved)?)?.into_any())
+        Some(EVENT_HISTORY_MODEL_KIND) => {
+            Ok(Bound::new(py, PyEventHistoryPredictor::open(saved)?)?.into_any())
         }
         Some(other) => Err(DataError::new_err(format!(
             "this is a saved model of kind {other:?}; gamfit.load reads saved GAM, multinomial, \
-             response-geometry and joint event models"
+             response-geometry and event-history models"
         ))),
     }
 }
