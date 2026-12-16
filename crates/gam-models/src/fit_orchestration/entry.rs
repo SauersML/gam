@@ -2459,10 +2459,10 @@ pub(crate) fn fit_materialized_standard_with_notes(
 /// evidence certifies that the larger basis is better (#1689, #3078, #3331).
 ///
 /// Every open adaptive term proposes the next level of its NESTED refinement
-/// chain ([`gam_terms::smooth::refined_adaptive_resolution`]). There is no
-/// trigger threshold: neither an EDF-saturation margin nor a lack-of-fit
-/// statistic decides whether to try. The refit's REML/LAML evidence decides
-/// whether to keep it, and only through a comparison that is valid:
+/// chain ([`gam_terms::smooth::refined_adaptive_resolution`]). A refit costs as
+/// much as the fit in hand or more, so one is made only when that fit gives a
+/// reason for it ([`wants_refinement`]). The refit's REML/LAML evidence decides
+/// whether to keep the level, and only through a comparison that is valid:
 ///
 /// * the two bases are nested with the same unpenalized null space and the
 ///   same penalty order (checked on the realized, frozen knots and centers,
@@ -2475,15 +2475,16 @@ pub(crate) fn fit_materialized_standard_with_notes(
 /// * a refit that does not CONVERGE certifies nothing either, so it closes the
 ///   attempt on that same rule and the certified incumbent stands (#4529). It
 ///   is the absence of evidence, not a verdict on the model the caller asked
-///   for: this loop proposes every level unconditionally, so a refusal there is
-///   the outcome of an experiment the engine chose to run.
+///   for: a refusal there is the outcome of an experiment the engine chose to
+///   run.
 ///
 /// The refinements are tried jointly for the terms that fit the residual rank
 /// together, then alone in formula order. A tensor smooth has several
-/// ([`growth_directions`]) and joins no other term. A term none of whose
-/// refinements is certified better or converges, or one of whose realized
-/// refinements is not nested, is closed and never proposed again, so the loop
-/// terminates.
+/// ([`growth_directions`]) and joins no other term. A joint refit is made when
+/// one of its terms has a reason to grow, for growth of one can show what
+/// another is short of. A term none of whose refinements is certified better or
+/// converges, or one of whose realized refinements is not nested, is closed and
+/// never proposed again, so the loop terminates.
 fn finish_adaptive_spatial_fit(
     formula: &str,
     data: &Dataset,
@@ -2544,12 +2545,8 @@ fn finish_adaptive_spatial_fit(
             {
                 continue;
             }
-            if let [single] = attempt.as_slice()
-                && single.splits_several_margins()
-                && !may_lack_fit(&current_standard.basis_adequacy, single.term_index)
-            {
-                log_refinements(&attempt, "not tried, the residuals show nothing");
-                open[single.term_index] = false;
+            if !attempt.iter().any(|refinement| refinement.wanted) {
+                log_refinements(&attempt, "not tried, this fit gives no reason to");
                 continue;
             }
             let candidate_config = config_with_refinements(&config, term_count, &attempt);
@@ -2558,9 +2555,8 @@ fn finish_adaptive_spatial_fit(
             // the absence of evidence that the larger basis is better. It used
             // to be the one outcome that discarded the incumbent — a converged,
             // certified fit was thrown away because a refinement this loop
-            // proposes UNCONDITIONALLY refused, and the refusal reported the
-            // caller's own model as under-resolved although nothing had
-            // measured it so (#4529). It now closes the attempt on the same
+            // proposes refused, and the refusal reported the caller's own model
+            // as under-resolved (#4529). It now closes the attempt on the same
             // rule as a non-improving refit, records why, and leaves the
             // incumbent standing. Only a refit that breaks the loop's own
             // invariant — a different estimator representation for the same
@@ -2622,6 +2618,50 @@ fn finish_adaptive_spatial_fit(
             None => return Ok(with_declined_refinements(current, &mut declined)),
         }
     }
+}
+
+/// Whether the converged `result` itself gives a reason to refit smooth `term`
+/// at `proposed`.
+///
+/// For a one-dimensional B-spline the evidence at both sizes is read from the
+/// working model, the other terms held where the fit left them
+/// ([`gam_terms::smooth::needed_internal_knots`]). For a tensor smooth the
+/// residuals have to show structure its basis cannot represent. A term that
+/// neither question covers is always worth a refit.
+fn wants_refinement(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
+    term: usize,
+    data: &Dataset,
+    proposed: &AdaptiveResolution,
+) -> Result<bool, WorkflowError> {
+    let next = match proposed {
+        AdaptiveResolution::InternalKnots(next) => *next,
+        AdaptiveResolution::TensorIntervals(_) => {
+            return Ok(may_lack_fit(&result.basis_adequacy, term));
+        }
+        AdaptiveResolution::Centers(_)
+        | AdaptiveResolution::PeriodicBasis(_)
+        | AdaptiveResolution::HarmonicDegree(_) => return Ok(true),
+    };
+    let Some(mode) = result.fit.artifacts.pirls.as_ref() else {
+        return Ok(true);
+    };
+    let columns = result.design.column_layout().smooth_ranges[term].1.clone();
+    let mut own = Array1::<f64>::zeros(result.fit.beta.len());
+    own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
+    let response =
+        result.design.design.apply(&own) + &mode.solveworking_response - &mode.final_eta;
+    let working = gam_terms::smooth::WorkingData {
+        response: response.view(),
+        weights: mode.solveweights.view(),
+        // An estimated scale still holds the signal that this basis is too small for, so
+        // every size profiles its own. The weights' own estimate is a constant factor.
+        scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
+    };
+    gam_terms::smooth::needed_internal_knots(basis, data.values.view(), next, &working)
+        .map(|needed| needed.is_none_or(|needed| needed == next))
+        .map_err(|error| raised_fit_failure(FailureCategory::Invariant, error.to_string()))
 }
 
 /// Whether the residuals of a fit show, or were not tested for, structure that
@@ -2850,18 +2890,9 @@ struct AdaptiveRefinement {
     only: bool,
     /// Whether the term's other refinements of `current` come before this one.
     last: bool,
-}
-
-impl AdaptiveRefinement {
-    fn splits_several_margins(&self) -> bool {
-        let resolutions = (&self.current, &self.proposed);
-        let (AdaptiveResolution::TensorIntervals(from), AdaptiveResolution::TensorIntervals(to)) =
-            resolutions
-        else {
-            return false;
-        };
-        from.iter().zip(to).filter(|(from, to)| to > from).count() > 1
-    }
+    /// Whether the fit at `current` gives a reason to try this one
+    /// ([`wants_refinement`]).
+    wanted: bool,
 }
 
 /// The supports the next level of a term is looked for in, in their order.
@@ -2871,8 +2902,7 @@ impl AdaptiveRefinement {
 /// So each margin is split alone first, the finest one before the others, since
 /// it is the one the data have asked for so far. All margins together come last,
 /// for a ridge across the covariates, which no margin shows alone. That is the
-/// largest refit of all and usually declined, so it is made only when the
-/// residuals show such structure ([`may_lack_fit`]).
+/// largest refit of all and usually declined.
 fn growth_directions(
     current: &AdaptiveResolution,
     support: AdaptiveResolution,
@@ -3006,16 +3036,18 @@ fn adaptive_refinements(
         }
         open[term_index] = !levels.is_empty();
         let count = levels.len();
-        let numbered = levels.into_iter().enumerate();
-        refinements.extend(numbered.map(|(i, (proposed, added_width))| AdaptiveRefinement {
-            term_index,
-            term_name: term_name.clone(),
-            current: current.clone(),
-            proposed,
-            added_width,
-            only: count == 1,
-            last: i + 1 == count,
-        }));
+        for (i, (proposed, added_width)) in levels.into_iter().enumerate() {
+            refinements.push(AdaptiveRefinement {
+                term_index,
+                term_name: term_name.clone(),
+                current: current.clone(),
+                wanted: wants_refinement(result, basis, term_index, data, &proposed)?,
+                proposed,
+                added_width,
+                only: count == 1,
+                last: i + 1 == count,
+            });
+        }
     }
     Ok(refinements)
 }
@@ -3023,10 +3055,12 @@ fn adaptive_refinements(
 #[cfg(test)]
 mod adaptive_spatial_resolution_tests {
     use super::{
-        AdaptiveRefinement, AdaptiveResolution, OuterCriterionCertificate,
-        OuterStationarityCertificate, chain_proposal, criterion_bounds, growth_directions,
-        joint_refinement_prefix,
+        AdaptiveRefinement, AdaptiveResolution, FitConfig, OuterCriterionCertificate,
+        OuterStationarityCertificate, adaptive_refinements, chain_proposal, criterion_bounds,
+        fit_from_formula_once_with_notes, growth_directions, joint_refinement_prefix,
+        standard_result,
     };
+    use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
 
     fn width(resolution: &AdaptiveResolution) -> usize {
@@ -3047,7 +3081,41 @@ mod adaptive_spatial_resolution_tests {
             added_width,
             only: true,
             last: true,
+            wanted: true,
         }
+    }
+
+    /// Whether the default `s(x)` of 1,500 rows wants its next level.
+    fn grows(curve: fn(f64) -> f64) -> bool {
+        let rows = (0..1500).map(|i| {
+            let x = (f64::from(i) + 0.5) / 1500.0;
+            // Faster than any basis compared here can follow.
+            let noise = if i % 2 == 0 { 0.3 } else { -0.3 };
+            StringRecord::from(vec![(curve(x) + noise).to_string(), x.to_string()])
+        });
+        let headers = vec!["y".to_string(), "x".to_string()];
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the curve");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            adaptive_resolution: Some(Vec::new()),
+            ..FitConfig::default()
+        };
+        let outcome = fit_from_formula_once_with_notes("y ~ s(x)", &data, &config);
+        let outcome = outcome.expect("the curve fits");
+        let fit = standard_result(&outcome).expect("a standard fit");
+        let levels = adaptive_refinements(fit, &data, &mut [true]).expect("a matching term list");
+        assert_eq!(levels.len(), 1, "one next level");
+        levels[0].wanted
+    }
+
+    /// A refit is several times the cost of the first fit, so a smooth whose
+    /// basis already carries its curve must not ask for one. A curve that turns
+    /// more often than the first basis can follow must.
+    #[test]
+    fn only_a_curve_the_basis_cannot_follow_asks_for_a_refit() {
+        assert!(!grows(|x| 2.0 * x));
+        assert!(grows(|x| (60.0 * x).sin()));
     }
 
     #[test]
