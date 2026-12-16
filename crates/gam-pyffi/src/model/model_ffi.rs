@@ -296,26 +296,6 @@ struct ValidationPayload {
     n_columns: usize,
 }
 
-// The gamfit exception hierarchy and the typed engine→Python error
-// adaptors now live in `crate::ffi_errors`; they are re-exported at the
-// crate root so the `#[pyfunction]`s below keep referring to them by their
-// bare names (`py_value_error`, `estimation_error_to_pyerr`, etc.).
-
-#[pyfunction]
-fn torch_from_fitted(
-    module_cls: &Bound<'_, PyAny>,
-    model: &Bound<'_, PyAny>,
-) -> PyResult<Py<PyAny>> {
-    if !model.hasattr("_model_bytes")? {
-        return Err(py_value_error(
-            "from_fitted requires a fitted gamfit.Model instance".to_string(),
-        ));
-    }
-    let module = module_cls.call0()?;
-    module.setattr("_model", model)?;
-    Ok(module.unbind())
-}
-
 #[pyfunction]
 fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     let info = PyDict::new(py);
@@ -349,14 +329,6 @@ fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
             "gaussian-location-scale",
             "binomial-location-scale",
         ],
-    )?;
-    // SAE row-block analytic penalty kinds this build supports, so the Python
-    // wrapper can refuse cleanly on a stale extension rather than forward a
-    // descriptor that fails with a cryptic Schur error (issue #338). Derived
-    // from the same source of truth as `sae_penalty_is_row_block_supported`.
-    info.set_item(
-        "sae_row_block_penalties",
-        gam::terms::sae::manifold::sae_row_block_penalty_kinds().to_vec(),
     )?;
     Ok(info.unbind())
 }
@@ -972,12 +944,10 @@ fn is_multinomial_family_name(family: &str) -> bool {
 /// The kind of a saved gamfit model, read from its header. A document in the
 /// shared saved-model envelope (gam#3350) is named by its `kind` (`"gam"`,
 /// `"joint"`, ...), read without decoding the model it holds. The containers
-/// that predate the envelope are named by their own tags: a
-/// `gamfit.ManifoldSAE` schema of any version is `"manifold_sae"`, so a stale
-/// version reaches its own refusal; the response-geometry container is
-/// `"response_geometry"`; the multinomial container is `"multinomial"`. Every
-/// other document, including bytes that are not JSON, is `"gam"`, whose loader
-/// refuses it by name.
+/// that predate the envelope are named by their own tags: the
+/// response-geometry container is `"response_geometry"`; the multinomial
+/// container is `"multinomial"`. Every other document, including bytes that
+/// are not JSON, is `"gam"`, whose loader refuses it by name.
 #[pyfunction]
 fn saved_model_kind(model_bytes: Vec<u8>) -> String {
     if let Ok(header) = gam_model_api::saved_model::saved_model_header(&model_bytes)
@@ -996,17 +966,6 @@ fn saved_model_kind(model_bytes: Vec<u8>) -> String {
     let Ok(tags) = serde_json::from_slice::<ContainerTags>(&model_bytes) else {
         return gam_kind;
     };
-    let schema_family = tags
-        .schema
-        .as_deref()
-        .and_then(|schema| schema.split_once('/'))
-        .map(|(family, _)| family);
-    let manifold_family = crate::manifold::manifold_sae_payload::SCHEMA_TAG
-        .split_once('/')
-        .map(|(family, _)| family);
-    if schema_family.is_some() && schema_family == manifold_family {
-        return "manifold_sae".to_string();
-    }
     if tags.schema.as_deref() == Some(RESPONSE_GEOMETRY_SCHEMA) {
         return "response_geometry".to_string();
     }
@@ -1531,65 +1490,6 @@ fn periodic_spline_curve_basis<'py>(
     ))
 }
 
-/// Return the terms-layer orthonormal coefficient chart for the weighted
-/// sum-to-zero constraint `1ᵀ W B Z = 0`.
-///
-/// Python performs the `B @ Z` and `Z.T @ S @ Z` products in torch so the fit
-/// remains connected to differentiable design/penalty inputs; Rust remains
-/// the sole owner of the rank convention and gauge construction.
-#[pyfunction(signature = (basis, weights = None))]
-fn weighted_sum_to_zero_transform<'py>(
-    py: Python<'py>,
-    basis: PyReadonlyArray2<'py, f64>,
-    weights: Option<PyReadonlyArray1<'py, f64>>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let basis_view = basis.as_array();
-    if basis_view.nrows() == 0 {
-        return Err(py_value_error(
-            "weighted_sum_to_zero_transform requires at least one basis row".to_string(),
-        ));
-    }
-    if let Some(((row, col), value)) = basis_view
-        .indexed_iter()
-        .find(|(_, value)| !value.is_finite())
-    {
-        return Err(py_value_error(format!(
-            "basis[{row},{col}] must be finite; got {value}"
-        )));
-    }
-    let weights_view = match weights.as_ref() {
-        Some(weights) => {
-            let view = weights.as_array();
-            if view.len() != basis_view.nrows() {
-                return Err(py_value_error(format!(
-                    "weights length {} does not match basis rows {}",
-                    view.len(),
-                    basis_view.nrows()
-                )));
-            }
-            if let Some((row, value)) = view
-                .iter()
-                .enumerate()
-                .find(|(_, value)| !value.is_finite() || **value < 0.0)
-            {
-                return Err(py_value_error(format!(
-                    "weights[{row}] must be finite and non-negative; got {value}"
-                )));
-            }
-            if view.iter().all(|value| *value == 0.0) {
-                return Err(py_value_error(
-                    "weighted_sum_to_zero_transform requires positive total weight".to_string(),
-                ));
-            }
-            Some(view)
-        }
-        None => None,
-    };
-    let (_, transform) = gam::terms::basis::apply_sum_to_zero_constraint(basis_view, weights_view)
-        .map_err(basis_error_to_pyerr)?;
-    Ok(transform.into_pyarray(py).unbind())
-}
-
 /// Exact periodic B-spline function roughness
 /// `S_ab = ∮ B_a^(order)(t) B_b^(order)(t) dt` over one period.
 #[pyfunction(signature = (num_basis, degree = 3, period = 1.0, order = 2))]
@@ -1603,32 +1503,6 @@ fn cyclic_bspline_roughness_penalty(
     let penalty = cyclic_bspline_derivative_penalty_matrix(degree, num_basis, period, order)
         .map_err(basis_error_to_pyerr)?;
     Ok(penalty.into_pyarray(py).unbind())
-}
-
-/// Exact continuum shape cone `A * beta >= b` for raw open-B-spline control
-/// coefficients. The Rust terms layer owns the knot geometry so Torch and the
-/// native fit path cannot drift into different monotonicity/curvature rules.
-#[pyfunction]
-fn bspline_shape_constraints(
-    py: Python<'_>,
-    knots: PyReadonlyArray1<'_, f64>,
-    degree: usize,
-    shape: &str,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<f64>>)> {
-    let shape = gam::terms::smooth::parse_shape_constraint(shape).map_err(py_value_error)?;
-    let constraints = gam::terms::smooth::shape_constraints::bspline_shape_linear_constraints(
-        knots.as_array(),
-        degree,
-        shape,
-    )
-    .map_err(basis_error_to_pyerr)?
-    .ok_or_else(|| {
-        py_value_error("bspline_shape_constraints requires a non-None shape".to_string())
-    })?;
-    Ok((
-        constraints.a.into_pyarray(py).unbind(),
-        constraints.b.into_pyarray(py).unbind(),
-    ))
 }
 
 fn build_wrapped_periodic_harmonic_basis_with_jet(
@@ -1966,253 +1840,6 @@ fn matern_basis<'py>(
             .map_err(py_value_error)
     })?;
     Ok(design.into_pyarray(py).unbind())
-}
-
-fn required_usize_param(params: &Bound<'_, PyDict>, key: &str) -> PyResult<usize> {
-    params
-        .get_item(key)?
-        .ok_or_else(|| py_value_error(format!("basis_with_jet params missing {key:?}")))?
-        .extract::<usize>()
-}
-
-#[pyfunction(signature = (kind, t, params))]
-fn basis_with_jet<'py>(
-    py: Python<'py>,
-    kind: &str,
-    t: PyReadonlyArray2<'py, f64>,
-    params: &Bound<'py, PyDict>,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray3<f64>>, Py<PyArray2<f64>>)> {
-    match kind.to_ascii_lowercase().replace('-', "_").as_str() {
-        "duchon" | "euclidean" | "euclidean_patch" => {
-            let centers = params
-                .get_item("centers")?
-                .ok_or_else(|| {
-                    py_value_error("basis_with_jet params missing \"centers\"".to_string())
-                })?
-                .extract::<PyReadonlyArray2<'py, f64>>()?;
-            let m = required_usize_param(params, "m")?;
-            duchon_basis_with_jet(py, t, centers, m)
-        }
-        "periodic" | "periodic_spline" | "circle" => {
-            let n_harmonics = required_usize_param(params, "n_harmonics")?;
-            let coords = t.as_array();
-            if coords.ncols() != 1 {
-                return Err(py_value_error(format!(
-                    "basis_with_jet periodic basis is intrinsically 1D and requires t with exactly one column, got shape ({}, {})",
-                    coords.nrows(),
-                    coords.ncols()
-                )));
-            }
-            let (phi, jet, penalty) = build_wrapped_periodic_harmonic_basis_with_jet(
-                coords.column(0),
-                n_harmonics,
-                "basis_with_jet periodic basis",
-            )
-            .map_err(py_value_error)?;
-
-            Ok((
-                phi.into_pyarray(py).unbind(),
-                jet.into_pyarray(py).unbind(),
-                penalty.into_pyarray(py).unbind(),
-            ))
-        }
-        "sphere" => ambient_sphere_basis_with_jet(py, t, 2),
-        "bspline" | "b_spline" | "b-spline" => {
-            let coords = t.as_array();
-            if coords.ncols() != 1 {
-                return Err(py_value_error(format!(
-                    "basis_with_jet bspline basis is intrinsically 1D and requires t with exactly one column, got shape ({}, {})",
-                    coords.nrows(),
-                    coords.ncols()
-                )));
-            }
-            if coords.iter().any(|value| !value.is_finite()) {
-                return Err(py_value_error(
-                    "basis_with_jet bspline basis requires finite t values".to_string(),
-                ));
-            }
-            let degree = params
-                .get_item("degree")?
-                .map(|v| v.extract::<usize>())
-                .transpose()?
-                .unwrap_or(3);
-            let order = params
-                .get_item("order")?
-                .map(|v| v.extract::<usize>())
-                .transpose()?
-                .unwrap_or(2);
-            let periodic = params
-                .get_item("periodic")?
-                .map(|v| v.extract::<bool>())
-                .transpose()?
-                .unwrap_or(false);
-            let knots_array: Array1<f64> = match params.get_item("knots")? {
-                Some(obj) => obj
-                    .extract::<PyReadonlyArray1<'py, f64>>()?
-                    .as_array()
-                    .to_owned(),
-                None => {
-                    let n_basis = params
-                        .get_item("n_basis")?
-                        .map(|v| v.extract::<usize>())
-                        .transpose()?
-                        .ok_or_else(|| {
-                            py_value_error(
-                                "basis_with_jet bspline params require either \"knots\" or \"n_basis\""
-                                    .to_string(),
-                            )
-                        })?;
-                    if n_basis < degree + 1 {
-                        return Err(py_value_error(format!(
-                            "basis_with_jet bspline: n_basis ({n_basis}) must be >= degree+1 ({})",
-                            degree + 1
-                        )));
-                    }
-                    // `n_basis` means the same thing in both branches: the
-                    // number of design columns on the unit parameter domain.
-                    // A periodic basis takes its knots as the uniform cyclic
-                    // grid over that domain (one cyclic control per interval,
-                    // see `periodic_knot_domain`); an open basis takes the
-                    // canonical clamped uniform vector with
-                    // `n_basis - (degree + 1)` internal knots. Both grids come
-                    // from the gam-terms owner that the formula front door
-                    // `resolve_basis_locations_1d` uses, so the same request
-                    // gives the same lattice through either door (#3179
-                    // item 6). `Array1::linspace(0.0, 1.0, n_basis + 1)` was
-                    // not that lattice: its last point is one unit in the last
-                    // place below 1.0 for 8 of the counts in `2..=200`, and
-                    // `periodic_knot_domain` reads the last point as the end of
-                    // the period, so the recovered period was short.
-                    if periodic {
-                        gam::terms::basis::position_basis::cyclic_uniform_grid(
-                            0.0, 1.0, n_basis,
-                        )
-                    } else {
-                        gam::terms::basis::generate_full_knot_vector(
-                            (0.0, 1.0),
-                            n_basis - (degree + 1),
-                            degree,
-                        )
-                        .map_err(basis_error_to_pyerr)?
-                    }
-                }
-            };
-            let t_1d = coords.column(0).to_owned();
-            let phi = bspline_basis_impl(t_1d.view(), knots_array.view(), degree, periodic)
-                .map_err(py_value_error)?;
-            let n_rows = phi.nrows();
-            let n_cols = phi.ncols();
-            // The forward periodic basis (`bspline_basis_impl(..., periodic=true)`)
-            // is the normalized cyclic B-spline on the closed parameter circle
-            // `[left, right]` with `num_basis = knots.len() - 1` cyclic control
-            // points (see `periodic_knot_domain`). Its exact input-location
-            // derivative is the periodic wrapped-spline jet — the SAME pair the
-            // PyTorch `_BsplineJetFn` uses — NOT the Fourier harmonic basis
-            // produced by `kind="periodic"`. So differentiate the actual design
-            // matrix here via `periodic_bspline_first_derivative_nd`, which is
-            // the closed form `phi'` that the latent periodic-curve fits
-            // also rely on. The non-periodic branch uses the open-uniform
-            // analytic first derivative.
-            let (jet, penalty) = if periodic {
-                let (left, right, num_basis) =
-                    periodic_knot_domain(knots_array.view()).map_err(py_value_error)?;
-                let jet =
-                    periodic_bspline_first_derivative_nd(coords, (left, right), degree, num_basis)
-                        .map_err(basis_error_to_pyerr)?;
-                if jet.shape() != [n_rows, n_cols, 1] {
-                    return Err(py_value_error(format!(
-                        "basis_with_jet bspline shape mismatch: phi=({n_rows},{n_cols}) jet={:?}",
-                        jet.shape()
-                    )));
-                }
-                let penalty = cyclic_bspline_derivative_penalty_matrix(
-                    degree,
-                    num_basis,
-                    right - left,
-                    order,
-                )
-                .map_err(basis_error_to_pyerr)?;
-                (jet, penalty)
-            } else {
-                let deriv = bspline_basis_derivative_impl(
-                    t_1d.view(),
-                    knots_array.view(),
-                    degree,
-                    1,
-                    false,
-                )
-                .map_err(py_value_error)?;
-                if deriv.nrows() != n_rows || deriv.ncols() != n_cols {
-                    return Err(py_value_error(format!(
-                        "basis_with_jet bspline shape mismatch: phi=({n_rows},{n_cols}) deriv=({},{})",
-                        deriv.nrows(),
-                        deriv.ncols()
-                    )));
-                }
-                let mut jet = Array3::<f64>::zeros((n_rows, n_cols, 1));
-                for row in 0..n_rows {
-                    for col in 0..n_cols {
-                        jet[[row, col, 0]] = deriv[[row, col]];
-                    }
-                }
-                let (penalty, null_basis) =
-                    smoothness_penalty_impl(knots_array.view(), degree, order)
-                        .map_err(py_value_error)?;
-                if null_basis.ncols() > penalty.ncols() {
-                    return Err(py_value_error(format!(
-                        "basis_with_jet bspline returned a nullspace with {} columns for a {}-coefficient penalty",
-                        null_basis.ncols(),
-                        penalty.ncols()
-                    )));
-                }
-                (jet, penalty)
-            };
-            Ok((
-                phi.into_pyarray(py).unbind(),
-                jet.into_pyarray(py).unbind(),
-                penalty.into_pyarray(py).unbind(),
-            ))
-        }
-        "linear" | "affine" | "linear_rank1" => {
-            // A genuinely linear (rank-1 affine) atom carries the curve γ(t)=t·b,
-            // so each coordinate axis IS its own basis function: φ(t)=t with a
-            // constant identity input-derivative and no curvature to penalize.
-            // For the scalar SAE projection (d=1) this is the single-column design
-            // φ=t, jet ∂φ/∂t=1, penalty=[0] — exactly the M_k=1 linear comparison
-            // arm the #1026 EV-vs-K ladder fits against the curved atom.
-            let coords = t.as_array();
-            if coords.iter().any(|value| !value.is_finite()) {
-                return Err(py_value_error(
-                    "basis_with_jet linear basis requires finite t values".to_string(),
-                ));
-            }
-            let n_rows = coords.nrows();
-            let d = coords.ncols();
-            if d == 0 {
-                return Err(py_value_error(
-                    "basis_with_jet linear basis requires t with at least one column".to_string(),
-                ));
-            }
-            let phi = coords.to_owned();
-            let mut jet = Array3::<f64>::zeros((n_rows, d, d));
-            for row in 0..n_rows {
-                for axis in 0..d {
-                    jet[[row, axis, axis]] = 1.0;
-                }
-            }
-            // Linear functions lie entirely in the smoothing nullspace: no
-            // second-derivative energy, hence a zero curvature penalty.
-            let penalty = Array2::<f64>::zeros((d, d));
-            Ok((
-                phi.into_pyarray(py).unbind(),
-                jet.into_pyarray(py).unbind(),
-                penalty.into_pyarray(py).unbind(),
-            ))
-        }
-        other => Err(py_value_error(format!(
-            "basis_with_jet unsupported basis kind {other:?}"
-        ))),
-    }
 }
 
 /// Evaluate the Duchon m-spline basis at `points` against K `centers`,
@@ -2879,51 +2506,6 @@ fn sphere_basis_hessian<'py>(
     Ok(hessian.into_pyarray(py).unbind())
 }
 
-/// Real spherical harmonics on `S²` in AMBIENT coordinates, with analytic jet.
-///
-/// `t` is an `(N, 3)` array of unit vectors `(x, y, z)`. The columns are the
-/// `(degree+1)²` real harmonics through `degree`, and the returned penalty is
-/// the exact Laplace-Beltrami spectrum `[l(l+1)]²` — derived, not tabulated.
-///
-/// This replaced a seven-column `(lat, lon)` chart helper. `S²` admits no
-/// global 2-D chart, and that one paid for it: the poles were an optimiser
-/// boundary, longitude was gauge there, the trust-region metric was wrong by
-/// `cos²(lat)`, and the span was not closed under `SO(3)`. The ambient form has
-/// none of those, and at degree 2 it spans all five `l = 2` harmonics where the
-/// chart carried three.
-#[pyfunction(signature = (t, degree = 2))]
-fn ambient_sphere_basis_with_jet<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray2<'py, f64>,
-    degree: usize,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray3<f64>>, Py<PyArray2<f64>>)> {
-    // The evaluator and its spectrum live in the core SAE path; this helper only
-    // routes the caller's coordinates through that single source of truth, which
-    // is what keeps the core and PyFFI derivatives from drifting.
-    let coords = t.as_array();
-    let evaluator = AmbientSphereHarmonicEvaluator::new(degree).map_err(py_value_error)?;
-    let (phi, jet) = evaluator.evaluate(coords).map_err(py_value_error)?;
-    let modes = evaluator.spectral_modes();
-    let mut penalty = Array2::<f64>::zeros((modes.len(), modes.len()));
-    for (column, mode) in modes.iter().enumerate() {
-        penalty[[column, column]] = mode.l2_gram_weight * mode.laplace_eigenvalue.powi(2);
-    }
-    Ok((
-        phi.into_pyarray(py).unbind(),
-        jet.into_pyarray(py).unbind(),
-        penalty.into_pyarray(py).unbind(),
-    ))
-}
-
-/// String dispatch for the torch fit entry — translate a Python `Smooth`
-/// subclass name into the matching torch entry kind string.
-#[pyfunction]
-fn torch_smooth_dispatch_key(spec_kind: &str) -> PyResult<String> {
-    gam::terms::torch_dispatch::dispatch_key(spec_kind)
-        .map(|entry| entry.as_str().to_string())
-        .map_err(PyValueError::new_err)
-}
-
 const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
     // Estimand-explicit schema (#2785): the plug-in pair, the posterior
     // estimand, then its uncertainty columns, in the order the docs list them.
@@ -3057,114 +2639,6 @@ fn select_topology_table(
     out.set_item("failures", failures)?;
     out.set_item("warnings", result.warnings)?;
     Ok(out.unbind())
-}
-
-/// Select a skip-transcoder style integer rank in `[0, max_rank]` with the
-/// continuous log-hyperparameters profiled at every visited rank (#3920).
-///
-/// `profile(evaluation_id, rank, log_hyperparameters, transition, warm_start)`
-/// is the inner fit: it fits rank `rank` at `log_hyperparameters` to
-/// convergence and returns `(value, gradient, gradient_scale)`, the negative
-/// log evidence, its analytic gradient in the log-hyperparameters and the
-/// positive magnitude of the terms that gradient is summed from.
-/// `transition` is `"seed"`, `"birth"`, `"death"` or `"continuous"`, and
-/// `warm_start` is the `evaluation_id` of an earlier fit to start from (or
-/// `None`). The BFGS profile, the stationarity certificate and the
-/// birth/death walk all run in
-/// `gam_solve::profiled_rank_selection`; an exception raised by `profile` is
-/// re-raised unchanged.
-///
-/// Returns JSON: `{"status": "selected", "selected": E, "death": E | null,
-/// "birth": E | null, "moves": [{"from_rank", "to_rank", "value_gap",
-/// "accepted"}], "evaluations": n}`, or `{"status": "non_converged",
-/// "evaluation": E, "reason": str}` when a rank's profile stopped without the
-/// certificate. Each `E` is `{"evaluation_id", "rank", "log_hyperparameters",
-/// "value", "gradient", "gradient_scale", "stationarity_defect",
-/// "stationarity_tolerance"}`.
-#[pyfunction]
-fn select_rank_with_profiled_hyperparameters(
-    initial_rank: usize,
-    max_rank: usize,
-    initial_log_hyperparameters: Vec<f64>,
-    profile: &Bound<'_, PyAny>,
-) -> PyResult<String> {
-    use gam::solver::profiled_rank_selection::{
-        ProfileEvaluation, ProfileQuery, ProfileSample, RankSelectionError,
-        select_rank_with_profiled_hyperparameters as select,
-    };
-
-    fn evaluation_json(evaluation: &ProfileEvaluation) -> serde_json::Value {
-        serde_json::json!({
-            "evaluation_id": evaluation.evaluation_id,
-            "rank": evaluation.rank,
-            "log_hyperparameters": evaluation.log_hyperparameters.to_vec(),
-            "value": evaluation.value,
-            "gradient": evaluation.gradient.to_vec(),
-            "gradient_scale": evaluation.gradient_scale,
-            "stationarity_defect": evaluation.stationarity_defect(),
-            "stationarity_tolerance": evaluation.stationarity_tolerance(),
-        })
-    }
-
-    let outcome = select(
-        initial_rank,
-        max_rank,
-        Array1::from_vec(initial_log_hyperparameters),
-        |query: &ProfileQuery| -> PyResult<ProfileSample> {
-            let (value, gradient, gradient_scale) = profile
-                .call1((
-                    query.evaluation_id,
-                    query.rank,
-                    query.log_hyperparameters.to_vec(),
-                    query.transition.as_str(),
-                    query.warm_start,
-                ))?
-                .extract::<(f64, Vec<f64>, f64)>()?;
-            Ok(ProfileSample {
-                value,
-                gradient: Array1::from_vec(gradient),
-                gradient_scale,
-            })
-        },
-    );
-    let out = match outcome {
-        Ok(selection) => serde_json::json!({
-            "status": "selected",
-            "selected": evaluation_json(&selection.selected),
-            "death": selection.death.as_ref().map(evaluation_json),
-            "birth": selection.birth.as_ref().map(evaluation_json),
-            "moves": selection
-                .moves
-                .iter()
-                .map(|step| {
-                    serde_json::json!({
-                        "from_rank": step.from_rank,
-                        "to_rank": step.to_rank,
-                        "value_gap": step.value_gap,
-                        "accepted": step.accepted,
-                    })
-                })
-                .collect::<Vec<_>>(),
-            "evaluations": selection.evaluations,
-        }),
-        Err(RankSelectionError::Oracle(error)) => return Err(error),
-        Err(RankSelectionError::NonConvergence { evaluation, reason }) => serde_json::json!({
-            "status": "non_converged",
-            "evaluation": evaluation_json(&evaluation),
-            "reason": reason,
-        }),
-        Err(error @ (RankSelectionError::InvalidRequest(_)
-        | RankSelectionError::InvalidSample { .. })) => {
-            return Err(py_value_error(format!(
-                "select_rank_with_profiled_hyperparameters: {error}"
-            )));
-        }
-    };
-    serde_json::to_string(&out).map_err(|err| {
-        py_value_error(format!(
-            "select_rank_with_profiled_hyperparameters: serialise: {err}"
-        ))
-    })
 }
 
 /// The stacking weight of each candidate and the mixture's held-out mean log score, from
@@ -5234,3 +4708,33 @@ mod prediction_payload_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// LatentCoord — N-D generalization of `gaussian_reml_fit_positions`
+// ---------------------------------------------------------------------------
+//
+// See `src/terms/latent_coord.rs`.
+//
+// The 1-D position path constructs Φ(t) on a Duchon/B-spline basis with
+// t ∈ ℝ^N, fits the Gaussian REML inner problem against Y, and (in the
+// backward call) contracts ∂L/∂Φ with the basis derivative ∂Φ/∂t to
+// produce grad_t. The latent path is the same construction lifted to
+// t ∈ ℝ^{N × d}:
+//
+//   * design Φ_{n,k} = K(t_n, c_k) is built by `build_duchon_basis`
+//     with N-D `data` and `centers` (an existing entry point);
+//   * radial first derivative `φ'(r_{nk})` is computed by the new
+//     `duchon_radial_first_derivative_nd` basis helper;
+//   * `∂Φ/∂t` is assembled at the call site via the
+//     per-basis `*_first_derivative_nd` helpers in `gam::terms::basis`;
+//   * `grad_t` is the contraction
+//     `gam::terms::input_loc_derivatives::contract_input_loc_gradient(grad_phi, jet)`.
+//
+// Identifiability modes (`LatentIdMode::AuxPrior`, `DimSelection`) are
+// folded into the inner Gaussian REML call via virtual-row augmentation:
+// adding `√μ` rows that pull `t` toward a target (or zero, for ARD)
+// turns the gauge-flat valley into a strict minimum without modifying
+// the inner solver. This is exactly the iVAE / ARD recasting from the
+// proposal §4(c), §4(d).
+
+#[cfg(test)]

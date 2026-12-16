@@ -1,6 +1,6 @@
 """Contract test for the shared JAX value/grad custom-VJP wrapper.
 
-Issue #417: ``gamfit._penalty_jax_vjp.jax_value_grad_from_rust`` is the
+Issue #417: ``gamfit._penalty_bridge.jax_value_grad_from_rust`` is the
 single marshalling contract behind the penalty-wrapper JAX path
 (``gamfit.penalties.Penalty.value_grad``).
 
@@ -26,7 +26,7 @@ from jax.test_util import check_grads  # noqa: E402
 
 jax.config.update("jax_enable_x64", True)
 
-from gamfit._penalty_jax_vjp import jax_value_grad_from_rust  # noqa: E402
+from gamfit._penalty_bridge import jax_value_grad_from_rust  # noqa: E402
 
 
 def test_shared_wrapper_check_grads_anisotropic_quadratic() -> None:

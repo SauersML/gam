@@ -18,7 +18,6 @@
 // crate root (textually flat), so they share one namespace and the
 // `#[pymodule] _rust` registration in `manifold/geometry_ffi.rs` lives at the
 // crate root.
-mod dense_linalg_ffi;
 /// The interpreter every bare `cargo test` of this crate attaches to. The
 /// extension runs inside a live interpreter; a test binary links libpython and
 /// must start one, which `Python::initialize` does once per process. pyo3's
@@ -46,8 +45,6 @@ mod sklearn;
 
 mod manifold;
 
-#[path = "latent/topology_persistence_ffi.rs"]
-mod topology_persistence_ffi;
 mod joint_event_ffi;
 
 // Re-export the foundation modules at the crate root. The concern modules
@@ -80,7 +77,5 @@ include!("model/model_ffi.rs");
 include!("latent/latent_basis_and_sae_ffi.rs");
 include!("latent/latent_basis_and_sae_ffi_tail.rs");
 include!("latent/reml_latent_fit_ffi.rs");
-include!("latent/sae_spectral_ffi.rs");
-include!("manifold/crosscoder_ffi.rs");
 include!("manifold/geometry_ffi.rs");
 include!("manifold/manifold_and_posterior_ffi.rs");

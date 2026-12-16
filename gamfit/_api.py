@@ -25,8 +25,6 @@ if TYPE_CHECKING:
     from ._fit_request import FitOptions, ScalarFitOptions
     from ._joint_events import JointEventModel
     from ._model import MultinomialModel
-    from ._rust import ManifoldSAESupport
-    from ._sae_manifold import ManifoldSAE
 
 # ``family`` spellings that route ``fit`` to the multinomial-logit solver; the
 # runtime check also folds case and ``_``/``-``, which a Literal cannot express.
@@ -41,7 +39,7 @@ MultinomialFamily: TypeAlias = Literal[
 ]
 # Every class ``load``/``loads`` can return; the payload header selects one.
 LoadedModel: TypeAlias = (
-    "Model | MultinomialModel | ResponseGeometryModel | ManifoldSAE | ManifoldSAESupport"
+    "Model | MultinomialModel | ResponseGeometryModel"
     " | JointEventModel"
 )
 
@@ -395,11 +393,6 @@ def fit(
     config: dict[str, Any] | None = None,
 ) -> Model | MultinomialModel | ResponseGeometryModel:
     """Fit a GAM model from a formula and tabular data.
-
-    Manifold sparse autoencoders have their own explicit
-    :func:`gamfit.sae.sae_manifold_fit` front door.  Keeping the two fit contracts
-    separate prevents a missing formula from silently selecting an unrelated
-    model family.
 
     Parameters
     ----------
@@ -792,40 +785,6 @@ def fit_array(
     return model
 
 
-SUPPORT_SAE_SCHEMA = "gamfit.ManifoldSAE/support-v2"
-
-
-def model_from_dict(payload: Any) -> ManifoldSAE | ManifoldSAESupport:
-    """Rebuild a manifold-SAE from an already-decoded ``to_dict()`` payload.
-
-    :func:`load` owns the on-disk case, where the schema tag is read out of the
-    file's bytes. Callers that hold the payload itself -- because they carried
-    it in a pickle, a npz, or over a wire -- need the same tag dispatch without
-    the sniff, and this is it. Reaching past this into a concrete class is what
-    #2567 filed: an overcomplete (``K > P``) fit serializes under the support
-    tag, so ``ManifoldSAE.from_dict``, which is pinned to ``/v9``, rejects it.
-
-    Parameters
-    ----------
-    payload : mapping
-        A dict as produced by ``ManifoldSAE.to_dict()`` or
-        ``ManifoldSAESupport.to_dict()``.
-
-    Returns
-    -------
-    ManifoldSAE or ManifoldSAESupport
-        Whichever class the payload's ``schema`` names.
-    """
-    schema = payload.get("schema") if isinstance(payload, dict) else None
-    if schema == SUPPORT_SAE_SCHEMA:
-        from ._binding import rust_module  # local import avoids cycle
-
-        return rust_module().ManifoldSAESupport.from_dict(payload)
-    from ._sae_manifold import ManifoldSAE  # local import avoids cycle
-
-    return ManifoldSAE.from_dict(payload)
-
-
 def load(path: str | Path) -> LoadedModel:
     """Load a fitted model previously written with its ``save(path)`` method.
 
@@ -838,7 +797,7 @@ def load(path: str | Path) -> LoadedModel:
 
     Returns
     -------
-    Model, MultinomialModel, ResponseGeometryModel, ManifoldSAE, ManifoldSAESupport or JointEventModel
+    Model, MultinomialModel, ResponseGeometryModel or JointEventModel
         Fitted model ready for prediction.
 
     Examples
@@ -853,8 +812,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
     """Load a fitted model from an in-memory bytes payload.
 
     The Rust ``saved_model_kind`` reads the saved model's header and selects
-    the loader: manifold SAE (the ``schema`` names the class, #2567), response
-    geometry, multinomial, a joint event model (kind ``"joint"``, #3053), or a
+    the loader: response geometry, multinomial, a joint event model (kind ``"joint"``, #3053), or a
     saved GAM (kind ``"gam"``) for :class:`Model`. A saved model of any other
     kind is refused by name.
 
@@ -866,7 +824,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
 
     Returns
     -------
-    Model, MultinomialModel, ResponseGeometryModel, ManifoldSAE, ManifoldSAESupport or JointEventModel
+    Model, MultinomialModel, ResponseGeometryModel or JointEventModel
         Fitted model ready for prediction.
 
     Raises
@@ -880,8 +838,6 @@ def loads(model_bytes: bytes) -> LoadedModel:
     ...     model = gamfit.loads(fh.read())
     """
     kind = rust_module().saved_model_kind(model_bytes)
-    if kind == "manifold_sae":
-        return model_from_dict(json.loads(model_bytes.decode("utf-8")))
     if kind == "response_geometry":
         return ResponseGeometryModel(bytes(model_bytes))
     if kind == "multinomial":
@@ -908,7 +864,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
 
         raise SchemaMismatchError(
             f"this is a saved model of kind {kind!r}; gamfit.loads reads saved "
-            "GAM, multinomial, response-geometry, joint event and manifold SAE models"
+            "GAM, multinomial, response-geometry and joint event models"
         )
     return Model(_model_bytes=model_bytes)
 
@@ -1418,38 +1374,6 @@ def smoothness_penalty(
     except Exception as exc:
         raise map_exception(exc) from exc
     return np.asarray(penalty, dtype=float), np.asarray(null_basis, dtype=float)
-
-
-def mechanism_sparsity_jacobian(weight: float, epsilon: float, w: Any) -> tuple[float, Any]:
-    """Evaluate the Rust mechanism-sparsity Jacobian penalty and gradient."""
-
-    try:
-        return rust_module().mechanism_sparsity_jacobian(float(weight), float(epsilon), w)
-    except Exception as exc:
-        raise map_exception(exc) from exc
-
-
-def conditional_prior_ivae(
-    weight: float,
-    t: Any,
-    mean: Any,
-    scale: Any,
-) -> tuple[float, Any]:
-    """Evaluate the Rust iVAE conditional-prior penalty and gradient."""
-
-    try:
-        return rust_module().conditional_prior_ivae(float(weight), t, mean, scale)
-    except Exception as exc:
-        raise map_exception(exc) from exc
-
-
-def derive_ivae_aux_scale(aux: Any) -> Any:
-    """Derive the Rust iVAE conditional-prior scale from the auxiliary table."""
-
-    try:
-        return rust_module().derive_ivae_aux_scale(aux)
-    except Exception as exc:
-        raise map_exception(exc) from exc
 
 
 def periodic_spline_curve_basis(
