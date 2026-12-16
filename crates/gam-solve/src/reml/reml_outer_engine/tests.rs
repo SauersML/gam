@@ -2196,6 +2196,23 @@ pub(crate) struct FamilyOperatorOnlyDerivatives {
     pub(crate) op: Arc<dyn gam_problem::HessianOperator>,
 }
 
+/// A provider that offers no kernel, so the operator route is closed.
+struct KernelFreeDerivatives;
+
+impl HessianDerivativeProvider for KernelFreeDerivatives {
+    fn hessian_derivative_correction(
+        &self,
+        arr: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert!(arr.iter().all(|v| !v.is_nan()));
+        Ok(None)
+    }
+
+    fn has_corrections(&self) -> bool {
+        false
+    }
+}
+
 impl HessianDerivativeProvider for FamilyOperatorOnlyDerivatives {
     fn hessian_derivative_correction(
         &self,
@@ -3701,6 +3718,20 @@ pub(crate) fn operator_hessian_with_contracted_psi_hook_matches_per_pair_dense()
     // measurable shift, so the equivalence test sits on a point where the
     // two distinct curvature terms both contribute.
     let psi_diag_full = dense[[1, 1]];
+
+    // The hook stands in for the pair callback on the operator route alone. Without a kernel
+    // the dense route runs, so a missing callback is refused instead of leaving ψψ at zero.
+    let mut kernel_free = build_solution(true);
+    kernel_free.deriv_provider = Box::new(KernelFreeDerivatives);
+    assert!(
+        reml_laml_evaluate(&kernel_free, &rho, EvalMode::ValueGradientHessian, None).is_ok()
+    );
+    kernel_free.ext_coord_pair_fn = None;
+    let refusal = reml_laml_evaluate(&kernel_free, &rho, EvalMode::ValueGradientHessian, None)
+        .err()
+        .expect("a ψψ block without a source must be refused");
+    assert!(refusal.to_string().contains("pair callbacks"), "{refusal}");
+
     // term2-only: zero the ψψ second drift (pair.b_mat) → removes base_h2 ψψ.
     let dense_no_base = {
         let mut sol = build_solution(false);

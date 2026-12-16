@@ -3740,10 +3740,14 @@ mod ift_warm_start_tests {
 #[cfg(test)]
 mod warm_start_key_stability_tests {
     use super::analytic_penalty_registry_fingerprint;
+    use crate::latent_cache::latent_id_mode_fingerprint;
     use gam_terms::analytic_penalties::{
-        AnalyticPenaltyKind, AnalyticPenaltyRegistry, IsometryPenalty, PsiSlice,
+        AnalyticPenaltyKind, AnalyticPenaltyRegistry, EdgeRestriction, IsometryPenalty, PsiSlice,
+        SheafConsistencyPenalty,
     };
-    use ndarray::{Array2, Array3};
+    use gam_terms::decoders::behavioral_head::{AuxOutcomeFamily, BehavioralHead};
+    use gam_terms::latent::LatentIdMode;
+    use ndarray::{Array2, Array3, array};
     use std::sync::Arc;
 
     pub(crate) fn duchon_like_registry() -> AnalyticPenaltyRegistry {
@@ -3809,5 +3813,35 @@ mod warm_start_key_stability_tests {
             "cold (empty-cache) and warm (full-cache) registries must produce the \
              same warm-start key so the second identical fit hits the warm skip (#1048)"
         );
+    }
+
+    /// A key names the whole model: sheaves that differ in an edge or a restriction map, and
+    /// auxiliary outcomes that differ in a label or a row weight, are different models.
+    #[test]
+    fn model_data_separates_warm_start_keys() {
+        let sheaf = |edge: (usize, usize), scale: f64| {
+            let restriction = EdgeRestriction::single(Array2::from_diag_elem(2, scale));
+            let mut registry = AnalyticPenaltyRegistry::new();
+            registry.push(AnalyticPenaltyKind::SheafConsistency(Arc::new(
+                SheafConsistencyPenalty::new(vec![edge], vec![restriction], 1.0, vec![2; 3])
+                    .expect("sheaf penalty"),
+            )));
+            analytic_penalty_registry_fingerprint(&registry)
+        };
+        assert_eq!(sheaf((0, 1), 1.0), sheaf((0, 1), 1.0));
+        assert_ne!(sheaf((0, 1), 1.0), sheaf((0, 2), 1.0));
+        assert_ne!(sheaf((0, 1), 1.0), sheaf((0, 1), 0.5));
+
+        let outcome = |labels, weights| {
+            latent_id_mode_fingerprint(&LatentIdMode::AuxOutcome {
+                head: BehavioralHead::new(AuxOutcomeFamily::Binomial, labels, weights)
+                    .expect("binomial head"),
+                init_log_precision: None,
+            })
+        };
+        let base = outcome(array![0.0, 1.0, 1.0], array![1.0, 1.0, 0.0]);
+        assert_eq!(base, outcome(array![0.0, 1.0, 1.0], array![1.0, 1.0, 0.0]));
+        assert_ne!(base, outcome(array![1.0, 0.0, 1.0], array![1.0, 1.0, 0.0]));
+        assert_ne!(base, outcome(array![0.0, 1.0, 1.0], array![1.0, 0.0, 1.0]));
     }
 }

@@ -384,6 +384,13 @@ pub fn latent_design_context_cache_digest(
     Ok(hasher.finalize())
 }
 
+/// The part of a persistent latent warm-start key that names the identifiability mode.
+pub(crate) fn latent_id_mode_fingerprint(id_mode: &LatentIdMode) -> u64 {
+    let mut hasher = cache_digest_builder("latent-id-mode-v2");
+    hash_latent_id_mode(id_mode, &mut hasher);
+    hasher.finish_u64()
+}
+
 fn hash_latent_id_mode(id_mode: &LatentIdMode, hasher: &mut Fingerprinter) {
     match id_mode {
         LatentIdMode::AuxPrior {
@@ -446,8 +453,8 @@ fn hash_behavioral_head(
             hasher.write_usize(n_classes);
         }
     }
-    hasher.write_usize(head.n_obs());
-    hasher.write_f64(head.effective_labeled_count());
+    hasher.write_f64_array1(head.labels());
+    hasher.write_f64_array1(head.row_weights());
 }
 
 fn hash_aux_prior_family(family: AuxPriorFamily, hasher: &mut Fingerprinter) {
