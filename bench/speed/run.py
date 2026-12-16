@@ -77,8 +77,9 @@ def measure(tool: str, name: str, folder: Path, threads: int, limit: float) -> d
     if killed:
         return result | {"failed": f"over {limit:g} s"}
     if process.returncode or not (folder / "out.json").exists():
-        tail = (folder / "log").read_text(errors="replace").strip().splitlines()[-3:]
-        return result | {"failed": f"exit {process.returncode}: " + " / ".join(tail)[-400:]}
+        text = (folder / "log").read_text(errors="replace").strip()
+        short = " / ".join(text.splitlines()[-3:])[-400:]
+        return result | {"failed": f"exit {process.returncode}: {short}", "log": text[-6000:]}
     scored = subprocess.run(
         [sys.executable, str(HERE / "simulate.py"), "score", str(folder)], capture_output=True, text=True, check=True
     )
