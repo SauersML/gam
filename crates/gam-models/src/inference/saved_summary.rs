@@ -864,6 +864,7 @@ fn summary_convergence(fit: &gam_solve::estimate::UnifiedFitResult) -> SummaryCo
         stationarity_bound: certificate.stationarity.bound(),
         hessian_psd: certificate.hessian_psd(),
         lambdas_railed: certificate.lambdas_railed.clone(),
+        lambdas_at_infinity: certificate.lambdas_at_infinity.clone(),
     });
     SummaryConvergence {
         // No outer coordinate was optimized in the `Fixed` arm, so there is no
@@ -1705,6 +1706,8 @@ pub struct SummaryOuterCertificate {
     pub hessian_psd: Option<bool>,
     /// Smoothing coordinates pinned at a box bound at the optimum.
     pub lambdas_railed: Vec<usize>,
+    /// Smoothing coordinates that are infinite in effect: a larger one is the same fit.
+    pub lambdas_at_infinity: Vec<usize>,
 }
 
 

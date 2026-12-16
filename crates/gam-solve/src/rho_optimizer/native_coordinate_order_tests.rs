@@ -34,6 +34,7 @@ fn railed_on_canonical_slot_three() -> OuterCriterionCertificate {
         },
         curvature: CurvatureEvidence::Measured { psd: true },
         lambdas_railed: vec![3],
+        lambdas_at_infinity: Vec::new(),
         railed_facts: vec![RailedCoordinateFact {
             index: 3,
             theta: BOX,

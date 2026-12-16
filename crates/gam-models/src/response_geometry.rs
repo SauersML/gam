@@ -228,6 +228,7 @@ pub fn fit_shared_tangent_reml(
                 // rung mistake the comment above already avoids (#2561).
                 curvature: gam_solve::rho_optimizer::CurvatureEvidence::NoEstimand,
                 lambdas_railed: Vec::new(),
+                lambdas_at_infinity: Vec::new(),
                 railed_facts: Vec::new(),
                 newton_polish: None,
                 curvature_floor: None,

@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **A fit is certified only if its criterion is lower nowhere along a smoothing parameter.** The
+  certificate looked one e-fold around the point the search stopped at. Far out towards
+  `λ → ∞` and `λ → 0` the REML criterion changes by less than that test resolves, so a search that
+  started there was certified there. `duchon(x, k=30)` and `duchon(x, centers=50)` lost the linear
+  trend that way in 13 of 16 simulated data sets, with twice the error of the optimum. The
+  certificate now reads the criterion along every smoothing parameter, out to both ends of its
+  range, and a lower value starts the search again from there. This costs about ten criterion
+  values per smoothing parameter. A smoothing parameter whose optimum is infinite stays certified,
+  and `summary()` names it.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

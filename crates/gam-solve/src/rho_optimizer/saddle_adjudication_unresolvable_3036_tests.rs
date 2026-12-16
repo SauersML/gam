@@ -235,6 +235,7 @@ fn an_unresolvable_certificate_is_admissible_and_publishes_null_3036() {
         },
         curvature: CurvatureEvidence::CriterionUnresolvable,
         lambdas_railed: Vec::new(),
+        lambdas_at_infinity: Vec::new(),
         railed_facts: Vec::new(),
         newton_polish: None,
         curvature_floor: None,

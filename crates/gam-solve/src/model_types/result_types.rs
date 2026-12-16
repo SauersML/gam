@@ -1358,6 +1358,12 @@ pub struct OuterCriterionCertificate {
     /// Leading smoothing coordinates (ρ block) pinned within
     /// `CERTIFICATE_RAIL_MARGIN` of either box bound at the optimum.
     pub lambdas_railed: Vec<usize>,
+    /// Smoothing coordinates that are infinite in effect: from the certified value out to
+    /// the heavy end of its interval, `λ_k` changes the criterion by less than it resolves,
+    /// so the fit is the one its penalty fully constrains. Empty for a certificate stored
+    /// before this field existed.
+    #[serde(default)]
+    pub lambdas_at_infinity: Vec<usize>,
     /// The interval and margin each railed coordinate was judged against
     /// (#2530). Empty when nothing is railed. `#[serde(default)]` so a
     /// certificate stored before this field existed still deserializes — those
@@ -2100,6 +2106,7 @@ mod tests_certification_refusal_2550 {
             },
             curvature: CurvatureEvidence::Measured { psd: true },
             lambdas_railed: vec![0, 1],
+            lambdas_at_infinity: Vec::new(),
             railed_facts: Vec::new(),
             newton_polish: None,
             curvature_floor: None,
@@ -2212,6 +2219,7 @@ mod tests_certification_refusal_2550 {
             },
             curvature: CurvatureEvidence::Measured { psd: true },
             lambdas_railed: vec![0],
+            lambdas_at_infinity: Vec::new(),
             railed_facts: Vec::new(),
             newton_polish: None,
             curvature_floor: None,
@@ -2315,6 +2323,7 @@ mod rail_tail_evidence_tests {
             },
             curvature: CurvatureEvidence::Measured { psd: true },
             lambdas_railed: vec![0, 1],
+            lambdas_at_infinity: Vec::new(),
             railed_facts: Vec::new(),
             newton_polish: None,
             curvature_floor: None,
@@ -4277,6 +4286,7 @@ mod assembly_inner_status_gate_tests {
             },
             curvature: CurvatureEvidence::Measured { psd: true },
             lambdas_railed: Vec::new(),
+            lambdas_at_infinity: Vec::new(),
             railed_facts: Vec::new(),
             newton_polish: None,
             curvature_floor: None,
@@ -4328,6 +4338,7 @@ mod assembly_inner_status_gate_tests {
             },
             curvature: CurvatureEvidence::Measured { psd: true },
             lambdas_railed: Vec::new(),
+            lambdas_at_infinity: Vec::new(),
             railed_facts: Vec::new(),
             newton_polish: None,
             curvature_floor: None,
@@ -4496,6 +4507,7 @@ mod assembly_inner_status_gate_tests {
             },
             curvature: CurvatureEvidence::Measured { psd: true },
             lambdas_railed: vec![0],
+            lambdas_at_infinity: Vec::new(),
             railed_facts: vec![RailedCoordinateFact {
                 index: 0,
                 theta: 20.0,
@@ -4566,6 +4578,7 @@ mod assembly_inner_status_gate_tests {
             },
             curvature: CurvatureEvidence::Measured { psd: true },
             lambdas_railed: vec![0],
+            lambdas_at_infinity: Vec::new(),
             railed_facts: vec![RailedCoordinateFact {
                 index: 0,
                 theta: -19.63,
@@ -4809,6 +4822,7 @@ mod assembly_inner_status_gate_tests {
             },
             curvature: CurvatureEvidence::NoEstimand,
             lambdas_railed: Vec::new(),
+            lambdas_at_infinity: Vec::new(),
             railed_facts: Vec::new(),
             newton_polish: None,
             curvature_floor: None,
@@ -7460,6 +7474,7 @@ mod curvature_evidence_serialized_contract_2561_tests {
                 },
                 curvature,
                 lambdas_railed: Vec::new(),
+                lambdas_at_infinity: Vec::new(),
                 railed_facts: Vec::new(),
                 newton_polish: None,
                 curvature_floor: None,
@@ -7559,6 +7574,7 @@ mod curvature_evidence_serialized_contract_2561_tests {
                 },
                 curvature,
                 lambdas_railed: Vec::new(),
+                lambdas_at_infinity: Vec::new(),
                 railed_facts: Vec::new(),
                 newton_polish: None,
                 curvature_floor: None,

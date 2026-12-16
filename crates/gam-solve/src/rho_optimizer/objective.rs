@@ -1915,10 +1915,12 @@ pub(crate) fn criterion_certificate_to_native(
     perm: &[usize],
 ) {
     let native = |canonical: usize| native_coordinate(Some(perm), canonical);
-    for index in certificate.lambdas_railed.iter_mut() {
-        *index = native(*index);
+    for indices in [&mut certificate.lambdas_railed, &mut certificate.lambdas_at_infinity] {
+        for index in indices.iter_mut() {
+            *index = native(*index);
+        }
+        indices.sort_unstable();
     }
-    certificate.lambdas_railed.sort_unstable();
     for fact in certificate.railed_facts.iter_mut() {
         fact.index = native(fact.index);
     }
@@ -2491,6 +2493,7 @@ mod native_certificate_index_tests {
             },
             curvature: CurvatureEvidence::NotSpent,
             lambdas_railed: vec![0, 3, 5],
+            lambdas_at_infinity: vec![1, 2],
             railed_facts: vec![fact(0), fact(3)],
             newton_polish: None,
             curvature_floor: None,
@@ -2499,6 +2502,7 @@ mod native_certificate_index_tests {
         };
         criterion_certificate_to_native(&mut certificate, &perm);
         assert_eq!(certificate.lambdas_railed, vec![1, 2, 5]);
+        assert_eq!(certificate.lambdas_at_infinity, vec![0, 3]);
         let facts: Vec<(usize, f64)> = certificate
             .railed_facts
             .iter()

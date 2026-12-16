@@ -6168,6 +6168,7 @@ fn strict_curvature_requirement_does_not_reinterpret_floor_clearance_as_psd() {
         stationarity: stationary.clone(),
         curvature: CurvatureEvidence::Measured { psd: false },
         lambdas_railed: Vec::new(),
+        lambdas_at_infinity: Vec::new(),
         railed_facts: Vec::new(),
         newton_polish: None,
         curvature_floor: Some(CurvatureFloorClearance {
@@ -6231,6 +6232,7 @@ fn strict_curvature_requirement_does_not_reinterpret_floor_clearance_as_psd() {
         stationarity: stationary,
         curvature: CurvatureEvidence::NotAvailable,
         lambdas_railed: Vec::new(),
+        lambdas_at_infinity: Vec::new(),
         railed_facts: Vec::new(),
         newton_polish: None,
         curvature_floor: None,

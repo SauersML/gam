@@ -349,15 +349,14 @@ fn convergence_text(convergence: &SummaryConvergence) -> String {
                     "; Hessian NOT positive semidefinite"
                 });
             }
-            if !outer.lambdas_railed.is_empty() {
-                let railed = outer
-                    .lambdas_railed
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(text, "; smoothing parameters at a bound: [{railed}]")
-                    .expect("writing to a String cannot fail");
+            for (what, indices) in [
+                ("at a bound", &outer.lambdas_railed),
+                ("infinite in effect", &outer.lambdas_at_infinity),
+            ] {
+                if !indices.is_empty() {
+                    write!(text, "; smoothing parameters {what}: {indices:?}")
+                        .expect("writing to a String cannot fail");
+                }
             }
         }
     }
@@ -467,6 +466,7 @@ mod tests {
                     stationarity_bound: 1e-6,
                     hessian_psd: Some(true),
                     lambdas_railed: Vec::new(),
+                    lambdas_at_infinity: Vec::new(),
                 }),
                 estimator: SummaryEstimator {
                     name: "penalized likelihood".to_string(),

@@ -1,5 +1,6 @@
 use super::decrement_bands::{decrement_stationarity_bound, outer_decrement_verdict};
 use super::newton_polish::resolvable_decrease_evidence;
+use super::smoothing_scan::SmoothingScan;
 use super::*;
 use gam_problem::{DominanceRefusalKind, StationarityRung, StationarityStandard};
 
@@ -1672,6 +1673,9 @@ pub struct OuterResult {
     /// and the optimizer descends to the true interior optimum. Gated strictly on
     /// the opposite-sign clean-tail proof, so a GENUINE rail (descent toward the
     /// bound) never mints it and no real λ→∞ optimum is pulled off its rail.
+    ///
+    /// A certified point publishes a lower state of the criterion here too
+    /// (`refuse_a_lower_state`), with the criterion's value as the proof.
     pub wrong_rail_reseed: Option<Array1<f64>>,
     /// Active-set reduction reseed minted by a refused certification whose
     /// INTERIOR is not stationary while a coordinate is railed at the ρ box with
@@ -3212,6 +3216,7 @@ fn certify_fixed_point_optimality(
         // a curvature question and nothing could answer it (#2561).
         curvature: CurvatureEvidence::NotAvailable,
         lambdas_railed: certificate_railed_lambdas(&result.rho, layout.rho_dim(), config),
+        lambdas_at_infinity: Vec::new(),
         railed_facts: railed_coordinate_facts(
             &result.rho,
             // #2624: the EVIDENCE field, unlike `lambdas_railed` above, is not
@@ -3317,11 +3322,93 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
     }
     let outcome = certify_outer_optimality_at_terminal_fidelity(
         obj, config, context, result, true, fidelity, None,
-    );
+    )
+    .and_then(|certificate| {
+        if matches!(fidelity, CertificationFidelity::Mint) {
+            refuse_a_lower_state(obj, config, context, result, certificate)
+        } else {
+            Ok(certificate)
+        }
+    });
     if outcome.is_err() {
         result.termination.refuse_certificate();
     }
     outcome
+}
+
+/// Refuse a certified point the criterion is lower than somewhere along a smoothing
+/// parameter ([`smoothing_scan`](super::smoothing_scan)), and publish the lower state as the
+/// reseed. A point that stands records which of its smoothing parameters are infinite in
+/// effect.
+fn refuse_a_lower_state(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    result: &mut OuterResult,
+    mut certificate: OuterCriterionCertificate,
+) -> Result<OuterCriterionCertificate, EstimationError> {
+    match super::smoothing_scan::scan_smoothing(obj, config, result)? {
+        SmoothingScan::Minimum { evaluations: 0, .. } => Ok(certificate),
+        SmoothingScan::Minimum { evaluations, at_infinity } => {
+            log::debug!(
+                "[CERTIFICATE] {context}: the criterion is nowhere lower along a smoothing \
+                 parameter ({evaluations} evaluations); infinite in effect: {at_infinity:?}"
+            );
+            // The scan left the objective elsewhere, and a certificate is measured from the
+            // terminal state's own baseline.
+            if terminal_state_is_reset(obj, config) {
+                obj.reset();
+            }
+            own_certified_point_again(obj, config, context, result)?;
+            certificate.lambdas_at_infinity = at_infinity;
+            result.criterion_certificate = Some(certificate.clone());
+            Ok(certificate)
+        }
+        SmoothingScan::Falls { rho, value } => {
+            let reason = format!(
+                "the point passes the local tests, but the criterion is {:.6e} lower at rho {:?}",
+                result.final_value - value,
+                rho.to_vec(),
+            );
+            result.wrong_rail_reseed = Some(rho);
+            Err(outer_nonconvergence_error(
+                context,
+                &reason,
+                result,
+                result.final_grad_norm,
+                StationarityStandard::NoComparison,
+            ))
+        }
+    }
+}
+
+/// Evaluate the certified point again after probes elsewhere, and record that evaluation as
+/// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
+/// and fit assembly compares it with the certified point bit by bit (#2155).
+fn own_certified_point_again(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    result: &mut OuterResult,
+) -> Result<(), EstimationError> {
+    let restored = obj
+        .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
+        .map_err(|err| {
+            EstimationError::RemlOptimizationFailed(format!(
+                "{context}: failed to evaluate the certified point again after probing \
+                 elsewhere: {err}"
+            ))
+        })?;
+    let bounds = outer_model_domain_bounds_template(config, result.rho.len());
+    let projected = project_gradient_vector(
+        &result.rho,
+        &restored.gradient,
+        Some(&rail_relaxed_bounds(&bounds)),
+    );
+    result.final_value = restored.cost;
+    result.final_grad_norm = Some(projected.dot(&projected).sqrt());
+    result.record_measurement_at_rho(restored.cost, restored.gradient);
+    Ok(())
 }
 
 pub(super) fn certify_outer_optimality_at_terminal_fidelity(
@@ -3397,6 +3484,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             // second-order twin of the EMPTY_ESTIMAND rung above (#2561).
             curvature: CurvatureEvidence::NoEstimand,
             lambdas_railed: Vec::new(),
+            lambdas_at_infinity: Vec::new(),
             railed_facts: Vec::new(),
             newton_polish: None,
             curvature_floor: None,
@@ -4203,28 +4291,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 // certificate and the owned mode are bitwise-identical by
                 // construction. The certified stationarity facts (interior
                 // norms, rails) remain the judged ones.
-                let restored = obj
-                    .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
-                    .map_err(|err| {
-                        EstimationError::RemlOptimizationFailed(format!(
-                            "{context}: failed to re-own the certified point after \
-                             asymptote-rail probing: {err}"
-                        ))
-                    })?;
-                result.final_value = restored.cost;
-                let restored_projected = project_gradient_vector(
-                    &result.rho,
-                    &restored.gradient,
-                    Some(&rail_projection_bounds),
-                );
-                result.final_grad_norm = Some(
-                    restored_projected
-                        .iter()
-                        .map(|v| v * v)
-                        .sum::<f64>()
-                        .sqrt(),
-                );
-                result.record_measurement_at_rho(restored.cost, restored.gradient);
+                own_certified_point_again(obj, config, context, result)?;
                 let certificate = OuterCriterionCertificate {
                     stationarity: OuterStationarityCertificate::AsymptoteRail {
                         interior_projected_grad_norm,
@@ -4238,6 +4305,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                     },
                     curvature: CurvatureEvidence::Measured { psd: true },
                     lambdas_railed: railed_lambda_block.clone(),
+                    lambdas_at_infinity: Vec::new(),
                     railed_facts: railed_coordinate_facts(
                         &result.rho,
                         // #2624: theta-wide, see `certificate_railed_coordinates`.
@@ -4459,6 +4527,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             None => CurvatureEvidence::NotAvailable,
         },
         lambdas_railed: railed_lambda_block.clone(),
+        lambdas_at_infinity: Vec::new(),
         // #2624: `lambdas_railed` above is the lambda-scoped REPORT and stays
         // that way; `railed_facts` is the EVIDENCE for a decision taken on the
         // theta-wide face (`certificate_railed`, used by the off-railed PSD
@@ -5050,27 +5119,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // themselves before their early returns, and the judged stationarity facts
     // above remain the measured pre-probe ones.
     if probes_ran {
-        let restored = obj
-            .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
-            .map_err(|err| {
-                EstimationError::RemlOptimizationFailed(format!(
-                    "{context}: failed to re-own the certified point after                      rail/tail probing: {err}"
-                ))
-            })?;
-        result.final_value = restored.cost;
-        let restored_projected = project_gradient_vector(
-            &result.rho,
-            &restored.gradient,
-            Some(&rail_projection_bounds),
-        );
-        result.final_grad_norm = Some(
-            restored_projected
-                .iter()
-                .map(|v| v * v)
-                .sum::<f64>()
-                .sqrt(),
-        );
-        result.record_measurement_at_rho(restored.cost, restored.gradient);
+        own_certified_point_again(obj, config, context, result)?;
     }
     // #2235/#2241 — record WHICH certificate concluded this run. A
     // Fellner–Schall model-state fixed point was pre-stamped by the runner and
@@ -6382,7 +6431,7 @@ pub(crate) fn run_outer(
                             "off the negative-curvature saddle ridge"
                         }
                         CertifyReseedKind::WrongRail => {
-                            "at the wrong-rail coordinate's clean-band interior scale"
+                            "at a lower state further along a smoothing parameter"
                         }
                         CertifyReseedKind::ActiveSet => {
                             "with the poisoned rail frozen so the interior polishes in the reduced box"
