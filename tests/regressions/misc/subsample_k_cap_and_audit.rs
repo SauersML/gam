@@ -6,10 +6,6 @@
 //! that emitted the failing log predates this gate — the literal
 //! phrase "family-specific reparameterisation required" does not
 //! appear in current source.
-//!
-//! The investigation's other fix, the K-cap bypass in
-//! `maybe_install_auto_outer_subsample`, is guarded beside that code in
-//! gam-models (`marginal_slope_shared::subsample_k_cap_tests`).
 
 use gam::identifiability::audit::audit_identifiability;
 use ndarray::{Array1, Array2};
