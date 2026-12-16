@@ -47,6 +47,22 @@ pub(crate) fn probe_refused_checkpoint(
         eval.cost,
         eval.cost - v0
     );
+    // The same point reached from the heaviest smoothing, in one jump and in ten steps. A lower
+    // value means that walk carries a coefficient mode the search did not find.
+    let limited = Array1::from_shape_fn(n, |k| if upper[k].is_finite() { upper[k] } else { x[k] });
+    for steps in [1usize, 10] {
+        let mut trail = Vec::new();
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let at = &limited * (1.0 - t) + &x * t;
+            trail.push(obj.eval_cost(&at).map_or_else(|_| "refused".to_string(), |v| format!("{v:.6e}")));
+        }
+        let arrived = obj.eval_cost(&x).map_or(f64::NAN, |v| v - v0);
+        eprintln!("[PROBE] from the heaviest smoothing in {steps} step(s): V minus V here {arrived:.6e}; trail {}", trail.join(" "));
+    }
+    if reset {
+        obj.reset();
+    }
     // The value's own noise: the same point again, and points too close to differ by the slope.
     let shifts = [0.0, 1.0e-10, -1.0e-10, 1.0e-9, -1.0e-9, 1.0e-8, -1.0e-8];
     let noise: Vec<String> = shifts
