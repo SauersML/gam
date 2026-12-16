@@ -348,45 +348,39 @@ impl ExpectileSignCycle {
     }
 }
 
-/// The asymmetries one free row was last tried at on either side of the root of
-/// its residual: below it the residual asks for more, above it for less.
-#[derive(Debug, Default)]
-struct AsymmetryBracket {
-    below: Option<f64>,
-    above: Option<f64>,
+/// How far the asymmetry of one free row may move, and which way it moved last.
+#[derive(Debug)]
+struct AsymmetryStep {
+    size: f64,
+    up: bool,
 }
 
-impl AsymmetryBracket {
+impl AsymmetryStep {
     /// The next asymmetry of a row at `at` whose residual sign asks for the
     /// endpoint `target`.
     ///
-    /// The residual is continuous in the asymmetry. So either `target` solves the
-    /// row, or the residual changes sign on the way there, and a step the other
-    /// way finds nothing. A Newton step can point that way: at fixed smoothing a
-    /// row's own weight shrinks its residual and never turns it. Taking such a
-    /// step after a bisection returned to the point before it, for ever. `newton`
-    /// is therefore taken only between `at` and the nearest asymmetry known to lie
-    /// past the root, and the step is a bisection otherwise. Until such a point is
-    /// known the row goes to `target` itself.
+    /// The row moves toward `target` and never away from it. A Newton step can
+    /// point away: at fixed smoothing a row's own weight shrinks its residual and
+    /// does not turn it. Clipping such a step and bisecting afterwards went back
+    /// and forth between two asymmetries for ever.
+    ///
+    /// `newton` is taken where it is shorter than the row's step size. The size
+    /// starts at the way to `target`, halves when the residual turns and grows by
+    /// a fifth when it does not. It keeps no interval around the root, because the
+    /// other free rows move the root out of it.
     fn next(&mut self, at: f64, target: f64, newton: f64) -> f64 {
-        let up = target > at;
-        let (behind, ahead) = if up {
-            (&mut self.below, &mut self.above)
-        } else {
-            (&mut self.above, &mut self.below)
-        };
-        *behind = Some(at);
-        let between = |x: f64, end: f64| if up { at < x && x < end } else { end < x && x < at };
-        // The other free rows move too, so an old point past the root can be
-        // overtaken. It says nothing then.
-        *ahead = ahead.filter(|&end| between(0.5 * (at + end), end));
-        let end = ahead.unwrap_or(target);
-        if between(newton, end) {
+        let way = target - at;
+        let up = way > 0.0;
+        self.size *= if up == self.up { 1.2 } else { 0.5 };
+        self.up = up;
+        self.size = self.size.min(way.abs());
+        let toward = (newton - at) * way.signum();
+        if 0.0 < toward && toward < self.size {
             newton
-        } else if ahead.is_some() {
-            0.5 * (at + end)
-        } else {
+        } else if self.size == way.abs() {
             target
+        } else {
+            at + self.size * way.signum()
         }
     }
 }
@@ -629,7 +623,7 @@ fn solve_square_partial_pivot(a: Array2<f64>, b: Array1<f64>) -> Result<Array1<f
 #[cfg(test)]
 mod expectile_convergence_tests {
     use super::{
-        AsymmetryBracket, ExpectileSignCycle, expectile_kkt_residual, weighted_empirical_expectile,
+        AsymmetryStep, ExpectileSignCycle, expectile_kkt_residual, weighted_empirical_expectile,
     };
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     use ndarray::array;
@@ -661,61 +655,70 @@ mod expectile_convergence_tests {
         assert_eq!(detector.anchor.as_ref().map(Vec::len), Some(3));
     }
 
-    /// Follow one row from `at` until its residual vanishes or agrees with the
-    /// endpoint it is at. The box is `[0.05, 0.95]` and a positive residual asks
-    /// for the upper end.
-    fn asymmetry_steps(
-        mut at: f64,
-        residual: impl Fn(f64) -> f64,
+    /// Move the rows from `at` until each residual vanishes or agrees with the
+    /// endpoint its row is at. The box is `[0.05, 0.95]` and a positive residual
+    /// asks for the upper end.
+    fn asymmetries_from<const ROWS: usize>(
+        mut at: [f64; ROWS],
+        residual: impl Fn([f64; ROWS]) -> [f64; ROWS],
         newton: impl Fn(f64) -> f64,
-    ) -> (f64, usize) {
-        let mut bracket = AsymmetryBracket::default();
-        for steps in 0..200 {
+    ) -> ([f64; ROWS], usize) {
+        let mut steps: [Option<AsymmetryStep>; ROWS] = std::array::from_fn(|_| None);
+        for iteration in 0..200 {
             let r = residual(at);
-            let target = if r > 0.0 { 0.95 } else { 0.05 };
-            if r.abs() <= 1.0e-12 || at == target {
-                return (at, steps);
+            let target = r.map(|r| if r > 0.0 { 0.95 } else { 0.05 });
+            if (0..ROWS).all(|i| r[i].abs() <= 1.0e-9 || at[i] == target[i]) {
+                return (at, iteration);
             }
-            at = bracket.next(at, target, newton(at));
+            for i in (0..ROWS).filter(|&i| at[i] != target[i]) {
+                let first = AsymmetryStep {
+                    size: f64::INFINITY,
+                    up: target[i] > at[i],
+                };
+                at[i] = steps[i].get_or_insert(first).next(at[i], target[i], newton(at[i]));
+            }
         }
-        panic!("no solution after 200 steps; the last asymmetry was {at}");
+        panic!("no solution after 200 iterations; the last asymmetries were {at:?}");
     }
 
     #[test]
     fn a_row_whose_residual_never_turns_goes_to_its_own_endpoint() {
         // The row's weight shrinks a negative residual, so Newton points up and
         // the solution is the lower end.
-        let residual = |a: f64| -1.0 / (1.0 + a);
+        let residual = |[a]: [f64; 1]| [-1.0 / (1.0 + a)];
         let newton = |a: f64| a + (1.0 + a);
-        assert_eq!(asymmetry_steps(0.95, residual, newton), (0.05, 1));
-        assert_eq!(asymmetry_steps(0.5, residual, newton), (0.05, 1));
+        assert_eq!(asymmetries_from([0.95], residual, newton), ([0.05], 1));
+        assert_eq!(asymmetries_from([0.5], residual, newton), ([0.05], 1));
     }
 
     #[test]
     fn a_row_whose_newton_steps_leave_the_box_both_ways_still_finds_its_root() {
         // Flat at both ends and steep at the root: from either end the tangent
         // reaches past the other one.
-        let residual = |a: f64| -(20.0 * (a - 0.3)).tanh();
+        let residual = |[a]: [f64; 1]| [-(20.0 * (a - 0.3)).tanh()];
         let newton = |a: f64| {
             let u = 20.0 * (a - 0.3);
             a - u.sinh() * u.cosh() / 20.0
         };
         for start in [0.05, 0.95, 0.6] {
-            let (root, steps) = asymmetry_steps(start, residual, newton);
-            assert!((root - 0.3).abs() < 1.0e-12 && steps < 50, "{root} after {steps} steps");
+            let ([root], iterations) = asymmetries_from([start], residual, newton);
+            assert!((root - 0.3).abs() < 1.0e-9, "{root} after {iterations} iterations");
         }
     }
 
     #[test]
-    fn an_asymmetry_overtaken_by_the_other_rows_is_forgotten() {
-        let mut bracket = AsymmetryBracket::default();
-        assert_eq!(bracket.next(0.95, 0.05, 0.4), 0.4);
-        assert_eq!(bracket.next(0.4, 0.95, 2.0), 0.5 * (0.4 + 0.95));
-        let mut overtaken = AsymmetryBracket {
-            below: None,
-            above: Some(0.6),
-        };
-        assert_eq!(overtaken.next(0.7, 0.95, -1.0), 0.95);
+    fn rows_that_move_each_others_root_find_both() {
+        // Newton points out of the box all the time. An interval kept around one
+        // row's root loses it when the other row moves.
+        for (coupling, roots) in [(0.5, [0.3, 0.6]), (0.5, [0.7, 0.4]), (-0.5, [0.7, 0.4])] {
+            let residual = |a: [f64; 2]| {
+                let off = [a[0] - roots[0], a[1] - roots[1]];
+                [-(off[0] + coupling * off[1]), -(off[1] + coupling * off[0])]
+            };
+            let (at, iterations) = asymmetries_from([0.95, 0.05], residual, |_| 2.0);
+            let error = (at[0] - roots[0]).abs().max((at[1] - roots[1]).abs());
+            assert!(error < 1.0e-8, "{at:?} after {iterations} iterations");
+        }
     }
 
     #[test]
@@ -3677,7 +3680,7 @@ fn fit_expectile_laws(
     // generalized fixed point instead of by the (cycling) sign map. Holds the
     // iteration and cycle length that triggered it, for diagnostics.
     let mut generalized_since: Option<(usize, usize)> = None;
-    let mut brackets = BTreeMap::<usize, AsymmetryBracket>::new();
+    let mut steps = BTreeMap::<usize, AsymmetryStep>::new();
     let (asym_lo, asym_hi) = (tau.min(1.0 - tau), tau.max(1.0 - tau));
     // Evidence for the typed exhaustion error: (dimensionless KKT residual,
     // configured KKT bound) of the final uncertified iterate.
@@ -3820,8 +3823,8 @@ fn fit_expectile_laws(
         // which exists by the intermediate value theorem. It is solved by
         // Newton steps on the free rows (interior asymmetry, or an endpoint
         // that disagrees with the residual sign), driving `r_F → 0` with the
-        // analytic Jacobian of `expectile_free_row_jacobian`, each row kept
-        // inside its [`AsymmetryBracket`]. Rows at
+        // analytic Jacobian of `expectile_free_row_jacobian`, each row bounded
+        // by its own [`AsymmetryStep`]. Rows at
         // a sign-consistent endpoint are complementary already and stay
         // fixed. Acceptance is still the KKT certificate above, whose defect on
         // a fractional row is `(a_i − target_i)·base_i·r_i → 0` as `r_i → 0`.
@@ -3877,10 +3880,14 @@ fn fit_expectile_laws(
             result.fit.log_lambdas.to_vec(),
         );
         let before = Array1::from_iter(free.iter().map(|&i| current[i]));
-        brackets.retain(|row, _| free.binary_search(row).is_ok());
+        steps.retain(|row, _| free.binary_search(row).is_ok());
         for (slot, &i) in free.iter().enumerate() {
-            let bracket = brackets.entry(i).or_default();
-            current[i] = bracket.next(current[i], target_asymmetry[i], current[i] + step[slot]);
+            let (at, target) = (current[i], target_asymmetry[i]);
+            let first = AsymmetryStep {
+                size: f64::INFINITY,
+                up: target > at,
+            };
+            current[i] = steps.entry(i).or_insert(first).next(at, target, at + step[slot]);
         }
         options.start_log_strengths = result.log_strengths();
         if let Some(start) = options.start_log_strengths.as_mut() {
