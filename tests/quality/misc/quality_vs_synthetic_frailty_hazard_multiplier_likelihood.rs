@@ -46,7 +46,8 @@
 //! loop's step-size stop cannot serve as that certificate, since a line search
 //! that exhausts its backtracks also takes a vanishing step.
 
-use gam::families::survival::lognormal_kernel::{LatentSurvivalRow, LatentSurvivalRowJet};
+use gam::families::survival::latent_survival_row_frailty_score;
+use gam::families::survival::lognormal_kernel::LatentSurvivalRow;
 use gam::quadrature::QuadratureContext;
 use gam::test_support::reference::{Column, run_r};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -133,8 +134,8 @@ impl SplitMix64 {
 
 /// Aggregate gam's marginal log-likelihood and its analytic `log sigma`
 /// derivatives across all rows at frailty scale `sigma` (mu fixed at 0). Returns
-/// `(loglik, score_log_sigma, neg_hessian_log_sigma)`, summing the per-row jets
-/// produced by gam's own `LatentSurvivalRowJet`.
+/// `(loglik, score_log_sigma, neg_hessian_log_sigma)`, summed over the rows the
+/// latent survival families fit.
 fn gam_logsigma_jet(
     quadctx: &QuadratureContext,
     cum_hazard: &[f64],
@@ -148,7 +149,7 @@ fn gam_logsigma_jet(
     // (log_lik, score, neg_hessian) triples back IN ROW ORDER so the accumulated
     // floats are bit-identical to the serial reduction — the Newton path and
     // every asserted recovery bar are unchanged, only wall-clock improves.
-    let per_row: Vec<(f64, f64, f64)> = (0..cum_hazard.len())
+    let per_row: Vec<[f64; 3]> = (0..cum_hazard.len())
         .into_par_iter()
         .map(|i| {
             let mass_exit = cum_hazard[i];
@@ -158,15 +159,14 @@ fn gam_logsigma_jet(
             } else {
                 LatentSurvivalRow::right_censored(0.0, mass_exit, 0.0, 0.0)
             };
-            let jet = LatentSurvivalRowJet::evaluate(quadctx, &row, 0.0, sigma)
-                .expect("gam kernel row likelihood");
-            (jet.log_lik, jet.score_log_sigma, jet.neg_hessian_log_sigma)
+            latent_survival_row_frailty_score(quadctx, &row, 0.0, sigma)
+                .expect("gam kernel row likelihood")
         })
         .collect();
     let mut loglik = 0.0;
     let mut score = 0.0;
     let mut neg_hess = 0.0;
-    for (ll, sc, nh) in &per_row {
+    for [ll, sc, nh] in &per_row {
         loglik += ll;
         score += sc;
         neg_hess += nh;
