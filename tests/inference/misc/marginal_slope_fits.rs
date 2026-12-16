@@ -1,0 +1,191 @@
+//! Marginal-slope fits with surfaces that share curves with each other, with the intercept or
+//! with the score.
+
+use crate::common::dataset;
+use crate::common::marginal_slope::{assert_covariance, fit, settings};
+use gam::FitConfig;
+use gam::data::EncodedDataset;
+use gam::families::bms::LatentMeasureKind;
+use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
+use gam::test_support::reference::rmse;
+use gam::test_support::rng::TestRng;
+use gam_math::probability::normal_cdf;
+use ndarray::Array2;
+use std::f64::consts::TAU;
+
+/// The risk and the slope of the score are smooth in the same covariate, and the score goes
+/// with it, so parts of the two surfaces are the same. Those columns are taken out of the
+/// slope. A penalty in place of that let the coefficients run away to 60.
+#[test]
+fn a_score_that_follows_the_covariate_leaves_bounded_coefficients() {
+    let mut rng = TestRng::new(0x0B11_5C0F);
+    let [mut x, mut z, mut y] = [(); 3].map(|()| Vec::new());
+    for i in 0..400 {
+        let at = (f64::from(i) + 0.5) / 400.0;
+        let wave = TAU * at;
+        // The variance is 2.4² / 12 + 0.15².
+        let score = (2.4 * (at - 0.5) + 0.15 * rng.normal()) / 0.709;
+        let risk = -0.1 + 0.9 * wave.sin() + 0.4 * (2.0 * wave).cos();
+        let slope = 0.25 + 0.5 * wave.cos();
+        let eta = risk * (1.0 + slope * slope).sqrt() + slope * score;
+        x.push(at);
+        z.push(score);
+        y.push(f64::from(rng.unit() < normal_cdf(eta)));
+    }
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+    let slope = settings("s(x, bs=ps, k=12, double_penalty=false)");
+    let fit = fit("y ~ s(x, bs=ps, k=14, double_penalty=false)", &data, &slope).fit;
+    assert!(fit.blocks[0].beta.iter().all(|b| b.abs() < 6.0), "{}", fit.blocks[0].beta);
+    assert!(fit.beta.iter().all(|b| b.is_finite()), "{}", fit.beta);
+    assert!(fit.outer_gradient_norm.is_none_or(|g| g < 1e-2), "{:?}", fit.outer_gradient_norm);
+}
+
+/// A constant is among the curves of a radial basis, which was refused as a copy of the
+/// intercept (#531). With a Duchon basis the search for the smoothing parameters did not end
+/// (#979).
+#[test]
+fn radial_surfaces_of_the_risk_and_the_slope_are_recovered() {
+    let mut rng = TestRng::new(979);
+    let mut columns = [(); 6].map(|()| Vec::new());
+    let mut truth = [(); 2].map(|()| Vec::new());
+    for _ in 0..1500 {
+        let [a, b, c] = [(); 3].map(|()| 2.0 * rng.unit() - 1.0);
+        let w = f64::from(rng.unit() < 0.5);
+        let z = rng.normal();
+        let risk = 0.3 * w - 0.4 + (1.6 * a).sin() + 0.5 * (1.2 * b).cos();
+        let slope = 0.5 + 0.8 * a;
+        let eta = risk * (1.0 + slope * slope).sqrt() + slope * z;
+        let row = [a, b, c, w, z, f64::from(rng.unit() < normal_cdf(eta))];
+        columns.iter_mut().zip(row).for_each(|(column, value)| column.push(value));
+        truth.iter_mut().zip([risk, slope]).for_each(|(column, value)| column.push(value));
+    }
+    let [a, b, c, w, z, y] = &columns;
+    let data = dataset(&[("a", a), ("b", b), ("c", c), ("w", w), ("z", z), ("y", y)]);
+    for surface in [
+        "matern(a, b, c, nu=1.5, centers=10, length_scale=1)",
+        "duchon(a, b, c, centers=10, power=0)",
+        "duchon(a, b, centers=10)",
+    ] {
+        let fit = fit(&format!("y ~ w + {surface}"), &data, &settings(surface));
+        let blocks = &fit.fit.blocks;
+        let risk = fit.marginal_design.design.dot(&blocks[0].beta) + fit.baseline_marginal;
+        let slope = fit.slope_design.design.dot(&blocks[1].beta) + fit.baseline_slope;
+        // The standard error of a surface of ten curves is about 0.1. The surfaces themselves
+        // vary by 0.75 and 0.46.
+        let errors = [rmse(&risk.to_vec(), &truth[0]), rmse(&slope.to_vec(), &truth[1])];
+        assert!(errors.iter().all(|error| *error < 0.25), "{surface}: {errors:?}");
+    }
+}
+
+const NAMES: [&str; 11] = ["y", "sex", "age", "t1", "t2", "t3", "t4", "z", "a", "b", "c"];
+
+/// Data with these columns, of which the first two have two values.
+fn rows(n: usize, row: impl Fn(usize) -> [f64; 11]) -> EncodedDataset {
+    let kind = |j| if j < 2 { ColumnKindTag::Binary } else { ColumnKindTag::Continuous };
+    let column = |(j, name): (usize, &str)| SchemaColumn {
+        name: name.to_string(),
+        kind: kind(j),
+        levels: Vec::new(),
+    };
+    let values = (0..n).flat_map(row).collect();
+    EncodedDataset {
+        headers: NAMES.map(str::to_string).to_vec(),
+        values: Array2::from_shape_vec((n, 11), values).expect("rows"),
+        schema: DataSchema { columns: NAMES.into_iter().enumerate().map(column).collect() },
+        column_kinds: (0..11).map(kind).collect(),
+    }
+}
+
+/// One curve of the age is constant, like the intercept.
+fn few_rows(score_of_components: bool) -> EncodedDataset {
+    rows(96, |i| {
+        let at = i as f64;
+        let [sex, age, t] = [(i % 2) as f64, (at - 47.5) / 18.0, ((i % 19) as f64 - 9.0) / 9.0];
+        let [a, b] = [(at * 0.17).sin(), (at * 0.23).cos()];
+        let c = (at * 0.31).sin() * (at * 0.07).cos();
+        let z = ((i * 37 % 101) as f64 - 50.0) / 22.0;
+        let risk = -0.15 + 0.25 * sex + 0.18 * age + 0.16 * t + 0.10 * z + 0.08 * a;
+        let y = f64::from(risk + ((i * 13 % 17) as f64 - 8.0) / 11.0 > 0.0);
+        let z = if score_of_components { a + 0.1 * b } else { z };
+        [y, sex, age, 1.0, t, t * t, t * t * t, z, a, b, c]
+    })
+}
+
+fn four_points() -> EncodedDataset {
+    let points =
+        [[-1.0, -0.5, 0.25], [-0.25, 0.75, -0.5], [0.5, -0.75, 0.75], [1.0, 0.5, -0.25]];
+    rows(160, |i| {
+        let [sex, age] = [(i % 2) as f64, (i as f64 - 79.5) / 30.0];
+        let t = ((i % 29) as f64 - 14.0) / 14.0;
+        let z = ((i * 17 % 131) as f64 - 65.0) / 31.0;
+        let [a, b, c] = points[i % 4];
+        let risk = -0.05 + 0.12 * sex + 0.08 * age + 0.06 * t + 0.05 * z + 0.04 * a;
+        let y = f64::from(risk + ((i * 11 % 23) as f64 - 11.0) / 10.0 > 0.0);
+        [y, sex, age, t, t * t, t * t * t, t * t * t * t, z, a, b, c]
+    })
+}
+
+/// The score is nearly a sum of the components.
+fn more_rows() -> EncodedDataset {
+    rows(384, |i| {
+        let at = i as f64;
+        let [sex, age] = [(i % 2) as f64, (at - 191.5) / 95.0];
+        let t = ((i % 73) as f64 - 36.0) / 36.0;
+        let a = (at * 0.071).sin() + 0.15 * (at * 0.017).cos();
+        let b = (at * 0.097).cos() + 0.10 * (at * 0.023).sin();
+        let c = (at * 0.043).sin() * (at * 0.031).cos() + 0.05 * t;
+        let z = 0.92 * a - 0.37 * b + 0.18 * c + 0.04 * ((i % 11) as f64 - 5.0);
+        let risk = -0.22 + 0.12 * sex + 0.24 * age + 0.18 * t - 0.07 * (t * t) + 0.11 * z
+            + 0.16 * a
+            - 0.08 * b;
+        let y = f64::from(risk + ((i * 29 % 41) as f64 - 20.0) / 12.0 > 0.0);
+        [y, sex, age, t, t * t, t * t * t, t * t * t * t, z, a, b, c]
+    })
+}
+
+/// The formula of the risk and the settings, with a surface of the components in both.
+fn model(options: &str) -> (String, FitConfig) {
+    let surface = format!("matern(a, b, c, {options})");
+    (format!("y ~ {surface} + sex + age + t1 + t2 + t3 + t4"), settings(&surface))
+}
+
+/// The constant curve was taken for a fault of the surface, and the fit was refused.
+#[test]
+fn binary_outcome_shape_bms_matern_fit_is_not_refused_by_identifiability_audit() {
+    let (formula, settings) = model("centers=4");
+    let fit = fit(&formula, &few_rows(false), &settings).fit;
+    assert!(fit.beta.iter().all(|b| b.is_finite()), "{}", fit.beta);
+}
+
+/// The search for the smoothing parameters did not start for a score made of the components
+/// (#754).
+#[test]
+fn a_score_made_of_the_components_does_not_stop_a_fit_754() {
+    for (data, options) in [
+        (few_rows(true), "centers=6, length_scale=1"),
+        (more_rows(), "centers=10, length_scale=1"),
+        (more_rows(), "centers=6"),
+    ] {
+        let (formula, settings) = model(options);
+        let fit = fit(&formula, &data, &settings).fit;
+        let mut values = fit.beta.iter().chain(&fit.log_lambdas);
+        assert!(values.all(|value| value.is_finite()), "{options}: {} {}", fit.beta, fit.lambdas);
+    }
+}
+
+/// The first score has nothing normal left without the mean that the components give it. Such
+/// a fit had no covariance (#2484), and before that it was lost (#2718). The second surface
+/// has 60 centers for four points.
+#[test]
+fn hard_fits_have_a_covariance_2718() {
+    let law = Some("conditional-location-scale".to_string());
+    let (formula, settings) = model("centers=6, length_scale=1");
+    let settings = FitConfig { latent_measure: law, ..settings };
+    let first = fit(&formula, &few_rows(true), &settings);
+    let measure = &first.latent_measure;
+    assert!(matches!(measure, LatentMeasureKind::GlobalEmpirical { .. }), "{measure:?}");
+    assert_covariance(&first);
+
+    let (formula, settings) = model("centers=60, length_scale=1");
+    assert_covariance(&fit(&formula, &four_points(), &settings));
+}

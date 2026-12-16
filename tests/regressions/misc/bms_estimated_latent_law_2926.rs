@@ -3,8 +3,7 @@
 //! law the data show. A normal law is a choice of the user, or of the fit when the data are
 //! close enough to it (#2926).
 
-use super::bms_conditional_latent_estimand_2768::standardized;
-use crate::common::dataset;
+use crate::common::{dataset, marginal_slope};
 use faer::Side;
 use gam::data::EncodedDataset;
 use gam::faer_ndarray::FaerEigh;
@@ -13,7 +12,7 @@ use gam::families::bms::{
 };
 use gam::solver::fit_orchestration::DeclaredLatentLaw;
 use gam::test_support::rng::TestRng;
-use gam::{FitConfig, FitResult, fit_from_formula};
+use gam::{FitConfig, fit_from_formula};
 use gam_math::probability::normal_cdf;
 use ndarray::Array2;
 
@@ -36,7 +35,7 @@ fn increasing_root(f: impl Fn(f64) -> f64, target: f64) -> f64 {
 pub(crate) struct Law(pub(crate) Vec<[f64; 3]>);
 
 impl Law {
-    fn normal() -> Self {
+    pub(crate) fn normal() -> Self {
         Self(vec![[1.0, 0.0, 1.0]])
     }
 
@@ -104,8 +103,12 @@ fn largest(gap: impl Fn(f64) -> f64) -> f64 {
     CONTEXTS.iter().map(|&x| gap(x).abs()).fold(0.0, f64::max)
 }
 
+/// Normal values, moved and scaled to a mean of 0 and a variance of 1.
 fn normals(rng: &mut TestRng, n: usize) -> Vec<f64> {
-    standardized((0..n).map(|_| rng.normal()).collect())
+    let raw: Vec<f64> = (0..n).map(|_| rng.normal()).collect();
+    let mean = raw.iter().sum::<f64>() / n as f64;
+    let sd = (raw.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+    raw.iter().map(|v| (v - mean) / sd).collect()
 }
 
 /// Outcomes of the model with this law of the score.
@@ -130,15 +133,10 @@ pub(crate) fn settings(
     latent_measure: Option<&str>,
     declared: Option<DeclaredLatentLaw>,
 ) -> FitConfig {
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
     FitConfig {
-        family: Some("bernoulli-marginal-slope".to_string()),
-        z_column: Some("z".to_string()),
-        slope_formula: Some("1".to_string()),
         latent_measure: latent_measure.map(str::to_string),
         declared_latent_law: declared,
-        ..FitConfig::default()
+        ..marginal_slope::settings("1")
     }
 }
 
@@ -157,11 +155,7 @@ struct Fitted {
 }
 
 fn fit(data: &EncodedDataset, x: &[f64], settings: &FitConfig) -> Fitted {
-    let fit = match fit_from_formula("y ~ x", data, settings) {
-        Ok(FitResult::BernoulliMarginalSlope(fit)) => fit,
-        Ok(_) => panic!("not a marginal-slope fit"),
-        Err(error) => panic!("{error}"),
-    };
+    let fit = marginal_slope::fit("y ~ x", data, settings);
     // Exactly linear, so two rows tell the line.
     let index = fit.marginal_design.design.dot(&fit.fit.blocks[0].beta) + fit.baseline_marginal;
     let away = |&i: &usize, &j: &usize| (x[i] - x[0]).abs().total_cmp(&(x[j] - x[0]).abs());
@@ -277,6 +271,39 @@ fn default_law_is_calibrated_on_a_skewed_score_and_the_gaussian_form_is_not_2926
     });
     let error = normal.errors(&law, RISK)[0];
     assert!(error > 0.5 * bias && error > 3.0 * errors[0], "{error}, {bias}, {errors:?}");
+}
+
+/// A score that is normal over all rows and has a mean that moves with `x`. A fit that takes it
+/// for normal in every row finds a slope of the risk of 0.107 in place of 0.5 (#2768).
+#[test]
+fn a_moving_mean_of_the_score_stays_out_of_the_risk_2768() {
+    let (n, risk, b, shift) = (6_000, [-0.2, 0.5], 0.6, 0.6_f64);
+    let mut rng = TestRng::new(2768);
+    let [x, rest] = [(); 2].map(|()| normals(&mut rng, n));
+    let sd = (1.0 - shift * shift).sqrt();
+    let moving: Vec<f64> = x.iter().zip(&rest).map(|(x, rest)| shift * x + sd * rest).collect();
+    let hit = |(x, rest): (&f64, &f64)| {
+        f64::from(rng.unit() < normal_cdf(closed_form(at(risk, *x), b) + b * rest))
+    };
+    let y: Vec<f64> = x.iter().zip(&rest).map(hit).collect();
+    let [moving, rest] = [&moving, &rest].map(|z| dataset(&[("y", &y), ("z", z), ("x", &x)]));
+    let declared = "conditional-location-scale";
+    let fits = [(&moving, None), (&moving, Some(declared)), (&rest, None)].map(|(data, law)| {
+        let fit = fit(data, &x, &settings(law, None));
+        assert!((fit.risk[1] - risk[1]).abs() < 0.07, "{}: the risk is {:?}", fit.law, fit.risk);
+        assert!((fit.b - b).abs() < 0.12, "{}: the slope is {}", fit.law, fit.b);
+        fit
+    });
+    assert_eq!([fits[0].law, fits[1].law], ["estimated-location-scale-gaussian", declared]);
+    // This score is normal in every row, and its fit has compared the closed form.
+    let kept = fits[2].keeps_closed_form();
+    assert!(fits[2].skewness.is_some_and(|skewness| skewness <= 1.0), "closed form {kept}");
+
+    let refused = fit_from_formula("y ~ x", &moving, &settings(Some("gaussian"), None)).err();
+    let refused = refused.expect("a refusal of the normal law").to_string();
+    for part in ["the Gaussian latent law was declared", "conditional mean or variance"] {
+        assert!(refused.contains(part), "{refused}");
+    }
 }
 
 /// At this slope 64 points are within 1.5e-4 of the closed form, and 128 within 4e-8.

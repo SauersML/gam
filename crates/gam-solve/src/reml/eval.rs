@@ -419,7 +419,7 @@ impl<'a> RemlState<'a> {
                 // REML/LAML criterion, but handing it to a sampler leaves no
                 // proper prior over ρ: measured on the
                 // n=600 anisotropic-Duchon fit in
-                // `margslope_duchon_slowdown`, the NUTS tier doubles to maximum
+                // `smoothing_priors`, the NUTS tier doubles to maximum
                 // depth and the fit does not return in 2136 s, against 1.28 s
                 // once ρ carries a proper prior.
                 //
