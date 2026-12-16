@@ -425,11 +425,405 @@ fn linear_term(
 // ParsedTerm[] + Dataset → TermCollectionSpec
 // ---------------------------------------------------------------------------
 
-/// A factor of a `:` interaction and the levels that get a column.
+/// The model that the terms of a formula describe on a data set.
+pub fn build_termspec(
+    terms: &[ParsedTerm],
+    ds: &Dataset,
+    col_map: &HashMap<String, usize>,
+    inference_notes: &mut impl FitNoteSink,
+) -> Result<TermCollectionSpec, TermBuilderError> {
+    refuse_missing_cells(terms, ds, col_map)?;
+    let mut reader = TermReader {
+        terms,
+        ds,
+        col_map,
+        notes: &mut *inference_notes,
+        linear_terms: vec![],
+        random_terms: vec![],
+        smooth_terms: vec![],
+        constant_in: None,
+    };
+    for term in terms {
+        reader.read(term)?;
+    }
+    let TermReader { linear_terms, random_terms, mut smooth_terms, constant_in, .. } = reader;
+    push_factor_level_slope_terms(ds, &linear_terms, &mut smooth_terms)?;
+
+    let removed = terms.iter().any(|term| matches!(term, ParsedTerm::NoIntercept));
+    let level = match constant_in {
+        None if removed => ModelLevel::NoIntercept,
+        Some(term) if removed => {
+            inference_notes.inform(format!(
+                "kept the intercept although the formula removes it: {term} spans the \
+                 constant, so the constant stays in the model as its one unpenalized \
+                 direction and every other direction keeps its penalty"
+            ));
+            ModelLevel::Intercept
+        }
+        _ => ModelLevel::Intercept,
+    };
+    let spec = TermCollectionSpec {
+        linear_terms,
+        random_effect_terms: random_terms,
+        smooth_terms,
+        level,
+    };
+    // A feature in both a smooth and a linear term, nested smooths, or several curves where one
+    // surface was meant change what a term means.
+    for warning in crate::smooth::collect_smooth_structure_warnings(&spec, &ds.headers, "model") {
+        inference_notes.advise(warning);
+    }
+    Ok(spec)
+}
+
+/// Refuse a missing or infinite value in a column of the formula. Reading the data keeps them,
+/// since a column that the model doesn't use may have them.
+fn refuse_missing_cells(
+    terms: &[ParsedTerm],
+    ds: &Dataset,
+    col_map: &HashMap<String, usize>,
+) -> Result<(), TermBuilderError> {
+    let mut names = BTreeSet::new();
+    parsed_term_column_names(terms, &mut names);
+    for name in names {
+        let column = ds.values.column(resolve_col(col_map, &name)?);
+        if let Some(row) = column.iter().position(|value| !value.is_finite()) {
+            return Err(TermBuilderError::degenerate_data(format!(
+                "model term column '{name}' contains a non-finite value at row {}",
+                row + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The terms of a formula, read one after the other.
+struct TermReader<'a, Notes> {
+    terms: &'a [ParsedTerm],
+    ds: &'a Dataset,
+    col_map: &'a HashMap<String, usize>,
+    notes: &'a mut Notes,
+    linear_terms: Vec<LinearTermSpec>,
+    random_terms: Vec<RandomEffectTermSpec>,
+    smooth_terms: Vec<SmoothTermSpec>,
+    /// The first term whose columns span the constant. With one, a formula that removes the
+    /// intercept describes the same model as without that ([`ModelLevel`]).
+    constant_in: Option<String>,
+}
+
+/// A factor of an interaction and those of its levels that get a column.
 struct InteractionFactor {
     col: usize,
     levels: Vec<(u64, String)>,
     coded_against_reference: bool,
+}
+
+/// One level of each factor of an interaction: the column, the level's bits and its label.
+type Cell = Vec<(usize, u64, String)>;
+
+impl<Notes: FitNoteSink> TermReader<'_, Notes> {
+    fn read(&mut self, term: &ParsedTerm) -> Result<(), TermBuilderError> {
+        match term {
+            ParsedTerm::Linear {
+                name,
+                explicit,
+                double_penalty,
+                coefficient_min,
+                coefficient_max,
+            } => {
+                let (col, kind) = self.column(name)?;
+                if kind != ColumnKindTag::Categorical {
+                    self.linear_terms.push(LinearTermSpec {
+                        coefficient_min: *coefficient_min,
+                        coefficient_max: *coefficient_max,
+                        ..linear_term(name.clone(), vec![col], *double_penalty)
+                    });
+                } else if *explicit {
+                    let term = format!("linear({name})");
+                    return Err(categorical_coordinate_error(term, name, col, self.ds));
+                } else if coefficient_min.is_some() || coefficient_max.is_some() {
+                    return Err(TermBuilderError::incompatible_config(format!(
+                        "coefficient constraints are not supported for categorical auto-random-effect term '{name}'; use group({name}) or an unconstrained numeric term"
+                    )));
+                } else {
+                    self.push_factor(name, col, false);
+                }
+            }
+            ParsedTerm::BoundedLinear { name, min, max, prior, double_penalty } => {
+                let (col, kind) = self.column(name)?;
+                if kind == ColumnKindTag::Categorical {
+                    return Err(TermBuilderError::incompatible_config(format!(
+                        "bounded() currently supports only numeric columns, got categorical '{name}'"
+                    )));
+                }
+                self.linear_terms.push(LinearTermSpec {
+                    coefficient_geometry: LinearCoefficientGeometry::Bounded {
+                        min: *min,
+                        max: *max,
+                        prior: prior.clone(),
+                    },
+                    ..linear_term(name.clone(), vec![col], *double_penalty)
+                });
+            }
+            ParsedTerm::RandomEffect { name, lenient_unseen } => {
+                let (col, _) = self.column(name)?;
+                self.push_factor(name, col, *lenient_unseen);
+            }
+            ParsedTerm::Smooth { label, vars, kind, options, center_cap } => {
+                self.read_smooth(label, vars, *kind, options, *center_cap)?;
+            }
+            ParsedTerm::Interaction { vars, double_penalty } => {
+                self.read_interaction(vars, *double_penalty)?;
+            }
+            ParsedTerm::NoIntercept => {}
+        }
+        Ok(())
+    }
+
+    fn column(&self, name: &str) -> Result<(usize, ColumnKindTag), TermBuilderError> {
+        let col = resolve_col(self.col_map, name)?;
+        Ok((col, column_kind(self.ds, col, name)?))
+    }
+
+    /// An effect for each level of a column. `group(g)` is a random effect: its levels are
+    /// deviations with mean zero, so it does not span the constant and gives a level that the fit
+    /// never saw the population mean. `factor(g)` or a bare `g` refuses such a level (#2102,
+    /// #2137).
+    fn push_factor(&mut self, name: &str, feature_col: usize, lenient_unseen: bool) {
+        if !lenient_unseen {
+            self.constant_in.get_or_insert_with(|| format!("factor `{name}`"));
+        }
+        self.random_terms.push(RandomEffectTermSpec {
+            name: name.to_string(),
+            feature_col,
+            frozen_levels: None,
+            lenient_unseen,
+        });
+    }
+
+    fn push_smooth(&mut self, name: String, basis: SmoothBasisSpec, shape: ShapeSpec) {
+        self.smooth_terms.push(SmoothTermSpec {
+            frozen_parametric_residualization: None,
+            name,
+            basis,
+            shape,
+        });
+    }
+
+    fn read_smooth(
+        &mut self,
+        label: &str,
+        vars: &[String],
+        kind: SmoothKind,
+        options: &BTreeMap<String, String>,
+        center_cap: Option<usize>,
+    ) -> Result<(), TermBuilderError> {
+        let by = match options.get("by") {
+            Some(name) => Some((name, self.column(name)?)),
+            None => None,
+        };
+        let cols = vars
+            .iter()
+            .map(|name| resolve_col(self.col_map, name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut options = options.clone();
+        options.remove("by");
+        // The shape belongs to the term and not to its basis, which decides only whether there
+        // is one shape or one per margin.
+        let shape = options.remove("shape");
+        if let Some(raw) = &shape {
+            default_shaped_tensor_margins(kind, vars.len(), raw, &mut options);
+        }
+        reject_categorical_smooth_coordinates(label, kind, vars, &cols, &options, self.ds)?;
+        let size = DefaultSize {
+            center_cap,
+            ..DefaultSize::of(self.ds, by.map(|(_, (col, _))| col))
+        };
+        // With several smooths in a formula, "penalty_order=3 exceeds ..." needs its term.
+        let mut basis =
+            build_smooth_basis(kind, vars, &cols, &options, self.ds, size, &mut *self.notes)
+                .map_err(|error| format!("in term {label}: {error}"))?;
+        let shape = match shape {
+            None => ShapeSpec::None,
+            Some(raw) => {
+                let margins = crate::smooth::shape_tensor_margin_count(&basis);
+                crate::smooth::parse_shape_spec(&raw, margins).map_err(|error| {
+                    TermBuilderError::invalid_option(format!("in term {label}: {error}"))
+                })?
+            }
+        };
+        let default_centring = !options.contains_key("identifiability");
+        match by {
+            None => {
+                // The default centring takes the constant out of a B-spline smooth that spans it.
+                let spans_constant = if default_centring {
+                    crate::smooth::bspline_smooth_is_default_centred(&basis)
+                } else {
+                    crate::smooth::bspline_smooth_spans_constant(&basis)
+                };
+                if spans_constant {
+                    self.constant_in.get_or_insert_with(|| format!("smooth `{label}`"));
+                }
+                self.push_smooth(label.to_string(), basis, shape);
+            }
+            Some((name, (by_col, ColumnKindTag::Categorical))) => {
+                self.push_curve_per_level(label, name, by_col, &basis, &shape);
+            }
+            Some((_, (by_col, kind))) => {
+                // In `f(x)·z` a constant `f` is a slope of `z` and not the intercept, so it stays
+                // in the smooth. A binary `z` is a factor, as in `s(x, by=g) + g`.
+                if kind == ColumnKindTag::Continuous && default_centring {
+                    crate::smooth::keep_constant_in_numeric_by_smooth(&mut basis);
+                }
+                let inner = Box::new(basis);
+                let by = ByVariableSpec::Numeric;
+                let basis = SmoothBasisSpec::ByVariable { inner, by_col, by };
+                self.push_smooth(label.to_string(), basis, shape);
+            }
+        }
+        Ok(())
+    }
+
+    /// `s(x, by=g)`: a curve for every level of `g`, and the levels' own effects unless the
+    /// formula has them (#1457) or an anchored end sets the level of every curve.
+    fn push_curve_per_level(
+        &mut self,
+        label: &str,
+        by_name: &str,
+        by_col: usize,
+        curve: &SmoothBasisSpec,
+        shape: &ShapeSpec,
+    ) {
+        let has_levels = self.random_terms.iter().any(|term| term.name == by_name)
+            || self.terms.iter().any(|term| match term {
+                ParsedTerm::RandomEffect { name, .. }
+                | ParsedTerm::Linear { name, explicit: false, .. } => name == by_name,
+                _ => false,
+            });
+        if !has_levels && !crate::smooth::anchored_end_sets_the_level(curve) {
+            self.constant_in.get_or_insert_with(|| {
+                format!("factor `{by_name}` (the main effect of `{label}`)")
+            });
+            self.push_factor(by_name, by_col, false);
+        }
+        for (value_bits, level) in encoded_levels_for_column(self.ds, by_col) {
+            let name = format!("{label}:by={by_name}[{level}]");
+            let inner = Box::new(curve.clone());
+            let by = ByVariableSpec::Level { value_bits, label: level };
+            let basis = SmoothBasisSpec::ByVariable { inner, by_col, by };
+            self.push_smooth(name, basis, shape.clone());
+        }
+    }
+
+    /// The product of numeric variables is one column. Factors split it into one per level, or
+    /// per combination of levels.
+    fn read_interaction(
+        &mut self,
+        vars: &[String],
+        double_penalty: bool,
+    ) -> Result<(), TermBuilderError> {
+        let label = vars.join(":");
+        let mut numeric_cols = Vec::<usize>::new();
+        let mut factors = Vec::<InteractionFactor>::new();
+        for var in vars {
+            let (col, kind) = self.column(var)?;
+            if kind != ColumnKindTag::Categorical {
+                numeric_cols.push(col);
+                continue;
+            }
+            let mut levels = encoded_levels_for_column(self.ds, col);
+            if levels.is_empty() {
+                return Err(TermBuilderError::incompatible_config(format!(
+                    "interaction `{label}` references categorical column `{var}` with no usable levels"
+                )));
+            }
+            // The term without `g` describes the first level of `g` when it is in the model
+            // (#1158, #1159). Without it all levels stay: `x:g` alone gives every group its own
+            // slope, and `g:h` alone every cell its own mean.
+            let coded_against_reference = levels.len() > 1 && self.has_term_without(vars, var);
+            if coded_against_reference {
+                levels.remove(0);
+            }
+            factors.push(InteractionFactor { col, levels, coded_against_reference });
+        }
+
+        let mut cells: Vec<Cell> = vec![vec![]];
+        for factor in &factors {
+            let mut longer = Vec::with_capacity(cells.len() * factor.levels.len());
+            for cell in &cells {
+                for (bits, level) in &factor.levels {
+                    let mut cell = cell.clone();
+                    cell.push((factor.col, *bits, level.clone()));
+                    longer.push(cell);
+                }
+            }
+            cells = longer;
+        }
+        let observed = observed_cells(self.ds, &factors, &numeric_cols);
+        let (mut cells, unseen): (Vec<Cell>, Vec<Cell>) = cells.into_iter().partition(|cell| {
+            observed.contains(&cell.iter().map(|(_, bits, _)| *bits).collect::<Vec<_>>())
+        });
+        if cells.is_empty() {
+            return Err(TermBuilderError::degenerate_data(format!(
+                "interaction `{label}` is zero in every row, so the data say nothing about its \
+                 effect; drop the term or check the data"
+            )));
+        }
+        self.advise_of_unseen_cells(&label, &unseen);
+        // The indicators of all cells sum to the constant, which stays in the intercept: the
+        // first cell then has no column.
+        if numeric_cols.is_empty() && factors.iter().all(|factor| !factor.coded_against_reference) {
+            self.constant_in.get_or_insert_with(|| format!("interaction `{label}`"));
+            cells.remove(0);
+        }
+        for cell in cells {
+            let mut name = label.clone();
+            for (_, _, level) in &cell {
+                name.push(':');
+                name.push_str(level);
+            }
+            self.linear_terms.push(LinearTermSpec {
+                categorical_levels: cell.iter().map(|(col, bits, _)| (*col, *bits)).collect(),
+                ..linear_term(name, numeric_cols.clone(), double_penalty)
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether the model has the interaction of `vars` without `left_out`. For `x:g:h` without
+    /// `g` that is `x:h` and not the effects of `x` and `h`: only `x:h` describes the first level
+    /// of `g` in every level of `h`.
+    fn has_term_without(&self, vars: &[String], left_out: &str) -> bool {
+        let parent: Vec<&String> = vars.iter().filter(|var| *var != left_out).collect();
+        parent.is_empty()
+            || self.terms.iter().any(|term| match term {
+                ParsedTerm::Linear { name, .. }
+                | ParsedTerm::BoundedLinear { name, .. }
+                | ParsedTerm::RandomEffect { name, .. } => parent == [name],
+                ParsedTerm::Interaction { vars, .. } => vars.iter().eq(parent.iter().copied()),
+                ParsedTerm::Smooth { .. } | ParsedTerm::NoIntercept => false,
+            })
+    }
+
+    fn advise_of_unseen_cells(&mut self, label: &str, unseen: &[Cell]) {
+        const NAMED: usize = 5;
+        if unseen.is_empty() {
+            return;
+        }
+        let name = |cell: &Cell| {
+            let levels: Vec<&str> = cell.iter().map(|(_, _, level)| level.as_str()).collect();
+            format!("`{}`", levels.join(":"))
+        };
+        let mut names: Vec<String> = unseen.iter().take(NAMED).map(name).collect();
+        if unseen.len() > NAMED {
+            names.push(format!("{} more", unseen.len() - NAMED));
+        }
+        self.notes.advise(format!(
+            "`{label}` has no effect at {}: no row of the data could tell it. A prediction there \
+             uses the other terms alone",
+            names.join(", ")
+        ));
+    }
 }
 
 /// The combinations of levels in whose rows the numeric columns are not all zero. No other
@@ -447,471 +841,6 @@ fn observed_cells(
             factors.iter().map(|factor| gam_data::canonical_level_bits(row[factor.col])).collect()
         })
         .collect()
-}
-
-pub fn build_termspec(
-    terms: &[ParsedTerm],
-    ds: &Dataset,
-    col_map: &HashMap<String, usize>,
-    inference_notes: &mut impl FitNoteSink,
-) -> Result<TermCollectionSpec, TermBuilderError> {
-    // Generic ingestion deliberately preserves missing cells because it runs
-    // before a formula exists. This is the first layer that knows the complete
-    // set of columns consumed by term construction (including `by=` and nested
-    // slope surfaces), so completeness is enforced here and nowhere wider.
-    let mut consumed_columns = BTreeSet::new();
-    parsed_term_column_names(terms, &mut consumed_columns);
-    for name in consumed_columns {
-        let column = resolve_col(col_map, &name)?;
-        if let Some(row) = ds
-            .values
-            .column(column)
-            .iter()
-            .position(|value| !value.is_finite())
-        {
-            return Err(TermBuilderError::degenerate_data(format!(
-                "model term column '{name}' contains a non-finite value at row {}",
-                row + 1
-            )));
-        }
-    }
-
-    let mut linear_terms = Vec::<LinearTermSpec>::new();
-    let mut random_terms = Vec::<RandomEffectTermSpec>::new();
-    let mut smooth_terms = Vec::<SmoothTermSpec>::new();
-    // Intercept removal (`0 + …`, `… - 1`) removes the constant only when no
-    // term spans it (see `ModelLevel` and docs/formulas.md "Removing the
-    // intercept"). A fixed factor block, a pure-indicator interaction over the
-    // full level cross, or a B-spline smooth whose own gauge would keep the
-    // constant all span it, and then the model keeps its intercept: the column
-    // space is the one the formula asked for, the constant is the one free
-    // direction, and every other direction keeps its default penalty. A
-    // genuine random effect (`group(g)`) never spans it: its levels
-    // are deviations with mean zero.
-    let no_intercept = terms.iter().any(|t| matches!(t, ParsedTerm::NoIntercept));
-    let is_categorical = |name: &str| {
-        col_map
-            .get(name)
-            .and_then(|c| ds.column_kinds.get(*c).copied())
-            .is_some_and(|kind| matches!(kind, ColumnKindTag::Categorical))
-    };
-    // Every term matched here lowers to a `RandomEffectTermSpec` with
-    // `lenient_unseen: false` (a fixed factor) coded over its full level set.
-    // The first term found to span the constant is named in the inference
-    // note that keeps the intercept.
-    let mut constant_spanning_term: Option<String> = terms.iter().find_map(|t| match t {
-        ParsedTerm::RandomEffect {
-            name,
-            lenient_unseen: false,
-        } => Some(format!("factor `{name}`")),
-        ParsedTerm::Linear {
-            name,
-            explicit: false,
-            ..
-        } if is_categorical(name) => Some(format!("factor `{name}`")),
-        _ => None,
-    });
-
-    for t in terms {
-        match t {
-            ParsedTerm::Linear {
-                name,
-                explicit,
-                double_penalty,
-                coefficient_min,
-                coefficient_max,
-            } => {
-                let col = resolve_col(col_map, name)?;
-                match column_kind(ds, col, name)? {
-                    ColumnKindTag::Continuous | ColumnKindTag::Binary => {
-                        linear_terms.push(LinearTermSpec {
-                            coefficient_min: *coefficient_min,
-                            coefficient_max: *coefficient_max,
-                            ..linear_term(name.clone(), vec![col], *double_penalty)
-                        });
-                    }
-                    ColumnKindTag::Categorical if *explicit => {
-                        return Err(categorical_coordinate_error(
-                            format!("linear({name})"),
-                            name,
-                            col,
-                            ds,
-                        ));
-                    }
-                    ColumnKindTag::Categorical => {
-                        if coefficient_min.is_some() || coefficient_max.is_some() {
-                            return Err(TermBuilderError::incompatible_config(format!(
-                                "coefficient constraints are not supported for categorical auto-random-effect term '{name}'; use group({name}) or an unconstrained numeric term"
-                            )));
-                        }
-                        random_terms.push(RandomEffectTermSpec {
-                            name: name.clone(),
-                            feature_col: col,
-                            frozen_levels: None,
-                            // A bare `+ g` is a fixed factor: a level the fit never saw
-                            // has no effect to predict with (#2102).
-                            lenient_unseen: false,
-                        });
-                    }
-                }
-            }
-            ParsedTerm::BoundedLinear {
-                name,
-                min,
-                max,
-                prior,
-                double_penalty,
-            } => {
-                let col = resolve_col(col_map, name)?;
-                if column_kind(ds, col, name)? == ColumnKindTag::Categorical {
-                    return Err(TermBuilderError::incompatible_config(format!(
-                        "bounded() currently supports only numeric columns, got categorical '{name}'"
-                    )));
-                }
-                linear_terms.push(LinearTermSpec {
-                    coefficient_geometry: LinearCoefficientGeometry::Bounded {
-                        min: *min,
-                        max: *max,
-                        prior: prior.clone(),
-                    },
-                    ..linear_term(name.clone(), vec![col], *double_penalty)
-                });
-            }
-            ParsedTerm::RandomEffect {
-                name,
-                lenient_unseen,
-            } => {
-                let col = resolve_col(col_map, name)?;
-                random_terms.push(RandomEffectTermSpec {
-                    name: name.clone(),
-                    feature_col: col,
-                    frozen_levels: None,
-                    // A random effect predicts the population mean for a level it never
-                    // saw; `factor(g)` refuses it (#2137).
-                    lenient_unseen: *lenient_unseen,
-                });
-            }
-            ParsedTerm::Smooth {
-                label,
-                vars,
-                kind,
-                options,
-                center_cap,
-            } => {
-                let by = match options.get("by") {
-                    Some(name) => {
-                        let col = resolve_col(col_map, name)?;
-                        Some((name, col, column_kind(ds, col, name)?))
-                    }
-                    None => None,
-                };
-                let cols = vars
-                    .iter()
-                    .map(|v| resolve_col(col_map, v))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut inner_options = options.clone();
-                inner_options.remove("by");
-                // The shape belongs to the term and not to its basis, which decides only
-                // whether there is one shape or one per margin.
-                let shape = inner_options.remove("shape");
-                if let Some(raw) = &shape {
-                    default_shaped_tensor_margins(*kind, vars.len(), raw, &mut inner_options);
-                }
-                reject_categorical_smooth_coordinates(
-                    label,
-                    *kind,
-                    vars,
-                    &cols,
-                    &inner_options,
-                    ds,
-                )?;
-                let inner_basis = build_smooth_basis(
-                    *kind,
-                    vars,
-                    &cols,
-                    &inner_options,
-                    ds,
-                    DefaultSize {
-                        center_cap: *center_cap,
-                        ..DefaultSize::of(ds, by.map(|(_, col, _)| col))
-                    },
-                    inference_notes,
-                )
-                // Name the term: an option error ("penalty_order=3 exceeds
-                // ...") is ambiguous in a formula with several smooths.
-                .map_err(|e| format!("in term {label}: {e}"))?;
-                let shape = match shape {
-                    None => ShapeSpec::None,
-                    Some(raw) => crate::smooth::parse_shape_spec(
-                        &raw,
-                        crate::smooth::shape_tensor_margin_count(&inner_basis),
-                    )
-                    .map_err(|error| {
-                        TermBuilderError::invalid_option(format!("in term {label}: {error}"))
-                    })?,
-                };
-                if let Some((by_name, by_col, by_kind)) = by {
-                    match by_kind {
-                        ColumnKindTag::Categorical => {
-                            // The factor's main effect, the penalized block of a bare
-                            // `+ g` that REML can shrink to nothing, unless the formula
-                            // has the factor already (#1457) or an anchored end sets the
-                            // level of every curve, which it would float off the pin.
-                            let has_main_effect = random_terms.iter().any(|t| &t.name == by_name)
-                                || terms.iter().any(|other| {
-                                    matches!(
-                                        other,
-                                        ParsedTerm::RandomEffect { name, .. }
-                                        | ParsedTerm::Linear { name, explicit: false, .. }
-                                            if name == by_name
-                                    )
-                                });
-                            if !has_main_effect
-                                && !crate::smooth::anchored_end_sets_the_level(&inner_basis)
-                            {
-                                constant_spanning_term.get_or_insert_with(|| {
-                                    format!("factor `{by_name}` (the main effect of `{label}`)")
-                                });
-                                random_terms.push(RandomEffectTermSpec {
-                                    name: by_name.clone(),
-                                    feature_col: by_col,
-                                    frozen_levels: None,
-                                    lenient_unseen: false,
-                                });
-                            }
-                            // One independent smooth per level.
-                            for (level_bits, level_label) in encoded_levels_for_column(ds, by_col) {
-                                smooth_terms.push(SmoothTermSpec {
-                                    frozen_parametric_residualization: None,
-                                    name: format!("{label}:by={by_name}[{level_label}]"),
-                                    basis: SmoothBasisSpec::ByVariable {
-                                        inner: Box::new(inner_basis.clone()),
-                                        by_col,
-                                        by: ByVariableSpec::Level {
-                                            value_bits: level_bits,
-                                            label: level_label,
-                                        },
-                                    },
-                                    shape: shape.clone(),
-                                });
-                            }
-                        }
-                        ColumnKindTag::Binary | ColumnKindTag::Continuous => {
-                            let mut inner_basis = inner_basis;
-                            // A continuous by-variable makes a varying
-                            // coefficient `f(x)·z` whose constant direction is
-                            // `z` itself, not the intercept, so the inner
-                            // smooth's default centring would delete the
-                            // coefficient's average and force it into a
-                            // separate unpenalised `z` term. Keep the constant
-                            // in the penalised block; an explicit
-                            // `identifiability=` still wins. A binary
-                            // by-variable is a factor in disguise and keeps
-                            // the factor convention (`s(x, by=g) + g`).
-                            if by_kind == ColumnKindTag::Continuous
-                                && !options.contains_key("identifiability")
-                            {
-                                crate::smooth::keep_constant_in_numeric_by_smooth(&mut inner_basis);
-                            }
-                            smooth_terms.push(SmoothTermSpec {
-                                frozen_parametric_residualization: None,
-                                name: label.clone(),
-                                basis: SmoothBasisSpec::ByVariable {
-                                    inner: Box::new(inner_basis),
-                                    by_col,
-                                    by: ByVariableSpec::Numeric,
-                                },
-                                shape,
-                            });
-                        }
-                    }
-                } else {
-                    // A B-spline smooth spans the constant before its default
-                    // centring removes it, and keeps it under an explicit
-                    // `identifiability=none`.
-                    let spans_constant = if options.contains_key("identifiability") {
-                        crate::smooth::bspline_smooth_spans_constant(&inner_basis)
-                    } else {
-                        crate::smooth::bspline_smooth_is_default_centred(&inner_basis)
-                    };
-                    if spans_constant && constant_spanning_term.is_none() {
-                        constant_spanning_term = Some(format!("smooth `{label}`"));
-                    }
-                    smooth_terms.push(SmoothTermSpec {
-                        frozen_parametric_residualization: None,
-                        name: label.clone(),
-                        basis: inner_basis,
-                        shape,
-                    });
-                }
-            }
-            ParsedTerm::NoIntercept => {
-                // Model-level switch, resolved into `spec.level` below once
-                // every term is known.
-            }
-            ParsedTerm::Interaction {
-                vars,
-                double_penalty,
-            } => {
-                // The product of numeric variables is one column. A factor splits it into
-                // one column per level, or per cell of several factors.
-                //
-                // A factor `g` loses its first level when the term without `g` is in the
-                // model, which then describes that level (#1158, #1159). Without it all
-                // levels stay: `x:g` alone gives every group its own slope, and `g:h`
-                // alone gives every cell its own mean, but for one that the intercept has.
-                let main_effect_present = |target: &str| -> bool {
-                    terms.iter().any(|other| match other {
-                        ParsedTerm::Linear { name, .. }
-                        | ParsedTerm::BoundedLinear { name, .. }
-                        | ParsedTerm::RandomEffect { name, .. } => name == target,
-                        _ => false,
-                    })
-                };
-                // The parent of `x:g:h` without `g` is the term `x:h`, not the main
-                // effects `x` and `h`: only `x:h` carries the reference level of
-                // `g` in every level of `h`.
-                let parent_present = |drop_var: &str| -> bool {
-                    let parent: BTreeSet<&str> =
-                        vars.iter().map(String::as_str).filter(|v| *v != drop_var).collect();
-                    match parent.first() {
-                        None => true,
-                        Some(var) if parent.len() == 1 => main_effect_present(var),
-                        Some(_) => terms.iter().any(|other| {
-                            matches!(other, ParsedTerm::Interaction { vars, .. }
-                                if vars.iter().map(String::as_str).collect::<BTreeSet<_>>() == parent)
-                        }),
-                    }
-                };
-
-                let mut numeric_cols = Vec::<usize>::new();
-                let mut factors = Vec::<InteractionFactor>::new();
-                for var in vars {
-                    let col = resolve_col(col_map, var)?;
-                    if column_kind(ds, col, var)? != ColumnKindTag::Categorical {
-                        numeric_cols.push(col);
-                        continue;
-                    }
-                    let mut levels = encoded_levels_for_column(ds, col);
-                    if levels.is_empty() {
-                        return Err(TermBuilderError::incompatible_config(format!(
-                            "interaction `{}` references categorical column `{var}` with no usable levels",
-                            vars.join(":")
-                        )));
-                    }
-                    let coded_against_reference = levels.len() > 1 && parent_present(var);
-                    if coded_against_reference {
-                        levels.remove(0);
-                    }
-                    factors.push(InteractionFactor {
-                        col,
-                        levels,
-                        coded_against_reference,
-                    });
-                }
-
-                let label = vars.join(":");
-                let mut cells = vec![Vec::<(usize, u64, String)>::new()];
-                for factor in &factors {
-                    cells = cells
-                        .iter()
-                        .flat_map(|cell| {
-                            factor.levels.iter().map(move |(bits, level)| {
-                                let mut cell = cell.clone();
-                                cell.push((factor.col, *bits, level.clone()));
-                                cell
-                            })
-                        })
-                        .collect();
-                }
-                let observed = observed_cells(ds, &factors, &numeric_cols);
-                let (mut cells, unseen): (Vec<_>, Vec<_>) = cells.into_iter().partition(|cell| {
-                    observed.contains(&cell.iter().map(|(_, bits, _)| *bits).collect::<Vec<_>>())
-                });
-                if cells.is_empty() {
-                    return Err(TermBuilderError::degenerate_data(format!(
-                        "interaction `{label}` is zero in every row, so the data say nothing \
-                         about its effect; drop the term or check the data"
-                    )));
-                }
-                if !unseen.is_empty() {
-                    const NAMED: usize = 5;
-                    let mut names: Vec<String> = unseen
-                        .iter()
-                        .take(NAMED)
-                        .map(|cell| {
-                            let levels: Vec<&str> =
-                                cell.iter().map(|(_, _, level)| level.as_str()).collect();
-                            format!("`{}`", levels.join(":"))
-                        })
-                        .collect();
-                    if unseen.len() > NAMED {
-                        names.push(format!("{} more", unseen.len() - NAMED));
-                    }
-                    inference_notes.advise(format!(
-                        "`{label}` has no effect at {}: no row of the data could tell it. A \
-                         prediction there uses the other terms alone",
-                        names.join(", ")
-                    ));
-                }
-                // Indicators of all cells sum to the constant, which stays in the
-                // intercept: the first cell then has no column.
-                if numeric_cols.is_empty()
-                    && factors.iter().all(|factor| !factor.coded_against_reference)
-                {
-                    constant_spanning_term
-                        .get_or_insert_with(|| format!("interaction `{label}`"));
-                    cells.remove(0);
-                }
-                for cell in cells {
-                    let mut name = label.clone();
-                    for (_, _, level) in &cell {
-                        name.push(':');
-                        name.push_str(level);
-                    }
-                    linear_terms.push(LinearTermSpec {
-                        categorical_levels: cell.iter().map(|(col, bits, _)| (*col, *bits)).collect(),
-                        ..linear_term(name, numeric_cols.clone(), *double_penalty)
-                    });
-                }
-            }
-        }
-    }
-
-    push_factor_level_slope_terms(ds, &linear_terms, &mut smooth_terms)?;
-
-    // Freeing the constant any other way would leave a penalty on it or strip
-    // one from a direction that is not the constant: the intercept is exactly
-    // the constant, unpenalized, and a full-level ridge beside it profiles to
-    // the ridge on the level contrasts alone.
-    let level = match (no_intercept, constant_spanning_term) {
-        (true, None) => ModelLevel::NoIntercept,
-        (true, Some(term)) => {
-            inference_notes.inform(format!(
-                "kept the intercept although the formula removes it: {term} spans the \
-                 constant, so the constant stays in the model as its one unpenalized \
-                 direction and every other direction keeps its penalty"
-            ));
-            ModelLevel::Intercept
-        }
-        (false, _) => ModelLevel::Intercept,
-    };
-    let spec = TermCollectionSpec {
-        linear_terms,
-        random_effect_terms: random_terms,
-        smooth_terms,
-        level,
-    };
-    // Structural advisories — several 1-D spatial smooths where one surface was
-    // meant, a feature carried by both a smooth and a linear term, nested
-    // smooths under hierarchical ownership — change what a term MEANS, so they
-    // are inference notes: recorded here, once, for every front end and every
-    // model class that lowers a formula (the CLI prints them, Python raises
-    // them as `GamInferenceWarning`s, and the saved model carries them).
-    for warning in crate::smooth::collect_smooth_structure_warnings(&spec, &ds.headers, "model") {
-        inference_notes.advise(warning);
-    }
-    Ok(spec)
 }
 
 /// Carry the per-level slope deviations of every factor-by smooth `s(x, by=g)`
