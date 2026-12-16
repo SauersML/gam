@@ -81,8 +81,8 @@ pub struct ResidualCascadeSignature {
 /// Every eligibility rule of [`residual_cascade_fast_path`] except its size gate:
 /// one Gaussian Duchon or Matérn smooth of two or three coordinates that asks for
 /// nothing the cascade would drop. The cascade fits in open coordinates under a
-/// unit metric at its own resolution, so a periodic axis, per-axis length scales
-/// and a chosen `centers=` all stay on the dense path.
+/// unit metric at its own resolution, so a periodic axis, per-axis length scales,
+/// a chosen `length_scale=` and a chosen `centers=` all stay on the dense path.
 ///
 /// Separate from the size gate so that each rule can be tested at small `n`
 /// (#3550).
@@ -90,7 +90,7 @@ pub fn residual_cascade_structural_signature(
     request: &StandardFitRequest<'_>,
 ) -> Option<ResidualCascadeSignature> {
     let term = lone_gaussian_smooth(request)?;
-    let (feature_cols, requested_s, centers, periodic, aniso) = match &term.basis {
+    let (feature_cols, requested_s, centers, length_scale, periodic, aniso) = match &term.basis {
         gam_terms::smooth::SmoothBasisSpec::Duchon {
             feature_cols, spec, ..
         } => {
@@ -105,6 +105,7 @@ pub fn residual_cascade_structural_signature(
                 feature_cols,
                 spec.power + p,
                 &spec.center_strategy,
+                spec.length_scale,
                 spec.periodic.as_deref(),
                 spec.aniso_log_scales.as_deref(),
             )
@@ -116,12 +117,14 @@ pub fn residual_cascade_structural_signature(
             feature_cols,
             spec.nu.half_integer_value() + feature_cols.len() as f64 / 2.0,
             &spec.center_strategy,
+            Some(spec.length_scale),
             spec.periodic.as_deref(),
             spec.aniso_log_scales.as_deref(),
         ),
         _ => return None,
     };
     if !gam_terms::basis::center_strategy_is_auto(centers)
+        || length_scale.is_some_and(|scale| scale.is_fixed())
         || periodic.is_some_and(|axes| axes.iter().any(Option::is_some))
         || aniso.is_some()
     {
@@ -245,6 +248,22 @@ mod residual_cascade_geometry_tests {
             residual_cascade_structural_signature(&per_term).is_none(),
             "duchon(scale_dims=true) must not take the unit-metric cascade"
         );
+    }
+
+    /// The cascade reads neither a kernel range nor centers, so choosing one keeps the radial fit.
+    #[test]
+    fn radial_smooth_with_a_chosen_length_scale_or_centers_is_not_a_cascade_candidate() {
+        let data = scattered_2d(600);
+        for basis in ["duchon", "matern"] {
+            let eligible = |option: &str| {
+                let formula = format!("y ~ {basis}(x1, x2{option})");
+                let request = standard_request(&formula, &data, &gaussian(false));
+                residual_cascade_structural_signature(&request).is_some()
+            };
+            assert!(eligible(""), "{basis} without either is the eligible control");
+            assert!(!eligible(", length_scale=0.3"), "{basis} dropped its length_scale");
+            assert!(!eligible(", centers=50"), "{basis} dropped its centers");
+        }
     }
 
     /// A wrapped axis has no representation in the cascade's open Euclidean

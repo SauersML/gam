@@ -1570,15 +1570,13 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
             setup.offset.view(), &setup.frozen_design.penalties, &options,
             "spatial value-only acceptance #2735",
         ).expect("joint evaluator"),
-        value_realization_failures: 0,
-        value_evaluation_failures: 0,
     };
     let mut theta = Array1::zeros(setup.rho_dim + setup.psi_dim);
     theta[setup.rho_dim] = 0.4;
     let value = context.eval_full(&theta, OuterEvalOrder::Value, false)
         .expect("value-only trial").0;
     assert!(value.is_finite());
-    assert!(context.cache.memoized_eval(&theta).is_none(),
+    assert!(context.cache.memo.eval(&theta, OuterEvalOrder::ValueAndGradient).is_none(),
         "a value trial must not populate the derivative cache");
     let full = context.eval_full(&theta, OuterEvalOrder::ValueAndGradient, false)
         .expect("accepted-point gradient");
@@ -1596,7 +1594,7 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
         .expect("positive value probe").0;
     let vm = context.eval_full(&minus, OuterEvalOrder::Value, false)
         .expect("negative value probe").0;
-    assert!(context.cache.memoized_eval(&minus).is_none());
+    assert!(context.cache.memo.eval(&minus, OuterEvalOrder::ValueAndGradient).is_none());
     let fd = (vp - vm) / (2.0 * h);
     let analytic = full.1[setup.rho_dim];
     assert!((fd - analytic).abs() < 1e-4 * (1.0 + analytic.abs()),

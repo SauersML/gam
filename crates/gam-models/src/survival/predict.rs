@@ -857,7 +857,7 @@ where
 /// the fit realizes structural monotonicity as a per-coordinate lower-bound box
 /// `lb[j] = 0` over the leading time-basis columns of every cause block
 /// (`fit_survival_transformation_model` /
-/// `fit_cause_specific_survival_transformation_custom`). Weibull carries a
+/// `fit_cause_specific_hazards`). Weibull carries a
 /// parametric `log t` baseline with no structural cone; marginal-slope enforces
 /// monotonicity with row-wise (not coordinate) constraints; location-scale and
 /// latent posteriors are not routed through this quadrature. In all those cases

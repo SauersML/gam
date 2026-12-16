@@ -516,7 +516,7 @@ class LargeScaleRunnerTests(unittest.TestCase):
             _RUNNER.load_or_build_rust_binary = orig_load_bin
             _RUNNER.run_cmd_stream = orig_run_cmd
 
-    def test_survival_formula_rhs_supports_linkwiggle_and_timewiggle(self) -> None:
+    def test_survival_formula_rhs_names_what_a_location_scale_fit_reads(self) -> None:
         spec = _RUNNER.MethodSpec(
             name="surv_variant",
             dataset="survival",
@@ -524,14 +524,13 @@ class LargeScaleRunnerTests(unittest.TestCase):
             family="survival",
             spatial_basis="duchon",
             centers=24,
-            survival_likelihood="transformation",
+            survival_likelihood="location-scale",
             survival_distribution="gaussian",
             mean_linkwiggle_knots=8,
-            timewiggle_knots=8,
         )
         rhs = _RUNNER.rust_survival_formula_rhs(spec)
         self.assertIn("linkwiggle(internal_knots=8)", rhs)
-        self.assertIn("timewiggle(internal_knots=8)", rhs)
+        self.assertIn("survmodel(spec=net, distribution=gaussian)", rhs)
 
     def test_generate_raw_cohort_populates_pc_columns_from_each_row(self) -> None:
         cfg = {
@@ -633,15 +632,15 @@ _MARKER_SAMPLES: dict[str, tuple[str, str]] = {
         "[STAGE] outer eval end order=ValueAndGradient elapsed=",
     ),
     "_KAPPA_PHASE_PATTERN": (
-        "[KAPPA-PHASE] phase=eval_outer call=5 order=ValueGradientHessian "
-        "design_revision=Some(3) theta_norm=3.4500e+00 log_kappa_norm=1.2000e+00 "
+        "[KAPPA-PHASE] phase=eval_outer call=5 order=Some(ValueGradientHessian) "
+        "design_revision=3 theta_norm=3.4500e+00 log_kappa_norm=1.2000e+00 "
         "elapsed_s=8.7654",
-        "[KAPPA-PHASE] phase=eval_outer call={} order={:?} design_revision={:?} ",
+        "[KAPPA-PHASE] phase={} call={} order={:?} design_revision={} ",
     ),
     "_KAPPA_PHASE_SUMMARY_PATTERN": (
-        "[KAPPA-PHASE-SUMMARY] log_kappa_dim=2 n_cost=12 cost_total_s=5.1840 n_eval=5 "
+        "[KAPPA-PHASE-SUMMARY] n_rows=400000 log_kappa_dim=2 n_cost=12 cost_total_s=5.1840 n_eval=5 "
         "eval_total_s=43.8270 n_efs=2 efs_total_s=4.2196 optim_total_s=53.2306",
-        "[KAPPA-PHASE-SUMMARY] log_kappa_dim={} n_cost={} cost_total_s=",
+        "[KAPPA-PHASE-SUMMARY] n_rows={} log_kappa_dim={} n_cost={} cost_total_s=",
     ),
     "_IFT_QUALITY_PATTERN": (
         "[IFT-QUALITY] quality=3.456e-04 ift=2.000e+00 pred_residual=1.234e-03 "
@@ -1033,54 +1032,30 @@ class MarkerPatternTests(unittest.TestCase):
         self.assertEqual(nan_matches[0][4], "NaN")
         self.assertEqual(nan_matches[0][5], "8")
 
-    def test_kappa_phase_patterns_parse_per_call_and_both_summary_variants(self) -> None:
-        per_call = [
-            (
-                "[KAPPA-PHASE] phase=cost call=12 design_revision=Some(3) "
-                "theta_norm=3.4500e+00 log_kappa_norm=1.2000e+00 elapsed_s=0.4321",
-                ("cost", "12", "0.4321"),
-            ),
-            (
-                "[KAPPA-PHASE] phase=eval_outer call=5 order=ValueGradientHessian "
-                "design_revision=Some(3) theta_norm=3.4500e+00 "
-                "log_kappa_norm=1.2000e+00 elapsed_s=8.7654",
-                ("eval_outer", "5", "8.7654"),
-            ),
-            (
-                "[KAPPA-PHASE] phase=efs call=2 design_revision=None "
-                "theta_norm=3.4500e+00 log_kappa_norm=1.2000e+00 elapsed_s=2.1098",
-                ("efs", "2", "2.1098"),
-            ),
-        ]
-        for line, expected in per_call:
-            matches = _RUNNER._KAPPA_PHASE_PATTERN.findall(line)
-            self.assertEqual(len(matches), 1, f"did not parse: {line}")
-            self.assertEqual(matches[0], expected)
+    def test_kappa_phase_patterns_parse_every_call_and_the_summary(self) -> None:
+        for phase, order in (("cost", "None"), ("eval_outer", "Some(ValueAndGradient)"), ("efs", "None")):
+            line = (
+                f"[KAPPA-PHASE] phase={phase} call=12 order={order} design_revision=3 "
+                "theta_norm=3.4500e+00 log_kappa_norm=1.2000e+00 elapsed_s=0.4321 "
+                "psi=[+1.2000e+00,-3.0000e-01]"
+            )
+            self.assertEqual(
+                _RUNNER._KAPPA_PHASE_PATTERN.findall(line), [(phase, "12", "0.4321")], line
+            )
 
-        # Both summary variants are emitted; fields are read by NAME so
-        # the longer one's leading `n_rows=` cannot shift them by one.
-        short = (
-            "[KAPPA-PHASE-SUMMARY] log_kappa_dim=2 n_cost=12 cost_total_s=5.1840 "
-            "n_eval=5 eval_total_s=43.8270 n_efs=2 efs_total_s=4.2196 "
-            "optim_total_s=53.2306"
-        )
-        long = (
+        match = _RUNNER._KAPPA_PHASE_SUMMARY_PATTERN.search(
             "[KAPPA-PHASE-SUMMARY] n_rows=400000 log_kappa_dim=2 n_cost=12 "
             "cost_total_s=5.1840 n_eval=5 eval_total_s=43.8270 n_efs=2 "
-            "efs_total_s=4.2196 value_realization_failures=0 "
-            "value_evaluation_failures=0 design_revision_delta=1 optim_total_s=53.2306"
+            "efs_total_s=4.2196 design_revision_delta=1 optim_total_s=53.2306"
         )
-        for text, expected_n_rows in ((short, None), (long, "400000")):
-            match = _RUNNER._KAPPA_PHASE_SUMMARY_PATTERN.search(text)
-            self.assertIsNotNone(match, f"summary variant did not parse: {text}")
-            assert match is not None
-            self.assertEqual(match.group("n_rows"), expected_n_rows)
-            self.assertEqual(match.group("log_kappa_dim"), "2")
-            self.assertEqual(match.group("n_cost"), "12")
-            self.assertAlmostEqual(float(match.group("cost_total_s")), 5.1840)
-            self.assertEqual(match.group("n_eval"), "5")
-            self.assertEqual(match.group("n_efs"), "2")
-            self.assertAlmostEqual(float(match.group("optim_total_s")), 53.2306)
+        assert match is not None
+        self.assertEqual(match.group("n_rows"), "400000")
+        self.assertEqual(match.group("log_kappa_dim"), "2")
+        self.assertEqual(match.group("n_cost"), "12")
+        self.assertAlmostEqual(float(match.group("cost_total_s")), 5.1840)
+        self.assertEqual(match.group("n_eval"), "5")
+        self.assertEqual(match.group("n_efs"), "2")
+        self.assertAlmostEqual(float(match.group("optim_total_s")), 53.2306)
 
     def test_bfgs_summary_pattern_covers_all_outcome_variants(self) -> None:
         cases = [
@@ -1365,17 +1340,17 @@ class PhaseSummaryAggregationTests(unittest.TestCase):
     def test_phase_summary_kappa_complete_surfaces_per_phase_max_and_p95(self) -> None:
         lines = [
             f"[KAPPA-PHASE] phase=eval_outer call={idx + 1} "
-            "order=ValueGradientHessian design_revision=Some(1) theta_norm=1.0000e+00 "
+            "order=Some(ValueGradientHessian) design_revision=1 theta_norm=1.0000e+00 "
             "log_kappa_norm=1.0000e+00 elapsed_s=0.3000"
             for idx in range(30)
         ]
         lines.append(
-            "[KAPPA-PHASE] phase=eval_outer call=31 order=ValueGradientHessian "
-            "design_revision=Some(1) theta_norm=1.0000e+00 log_kappa_norm=1.0000e+00 "
+            "[KAPPA-PHASE] phase=eval_outer call=31 order=Some(ValueGradientHessian) "
+            "design_revision=1 theta_norm=1.0000e+00 log_kappa_norm=1.0000e+00 "
             "elapsed_s=15.0000"
         )
         lines.append(
-            "[KAPPA-PHASE-SUMMARY] log_kappa_dim=2 n_cost=0 cost_total_s=0.0000 "
+            "[KAPPA-PHASE-SUMMARY] n_rows=400000 log_kappa_dim=2 n_cost=0 cost_total_s=0.0000 "
             "n_eval=31 eval_total_s=24.0000 n_efs=0 efs_total_s=0.0000 "
             "optim_total_s=24.0000"
         )
@@ -1389,17 +1364,17 @@ class PhaseSummaryAggregationTests(unittest.TestCase):
     def test_phase_summary_kappa_incomplete_surfaces_per_phase_max_and_p95(self) -> None:
         lines = [
             f"[KAPPA-PHASE] phase=eval_outer call={idx + 1} "
-            "order=ValueGradientHessian design_revision=Some(1) theta_norm=1.0000e+00 "
+            "order=Some(ValueGradientHessian) design_revision=1 theta_norm=1.0000e+00 "
             "log_kappa_norm=1.0000e+00 elapsed_s=0.5000"
             for idx in range(50)
         ]
         lines.append(
-            "[KAPPA-PHASE] phase=eval_outer call=51 order=ValueGradientHessian "
-            "design_revision=Some(1) theta_norm=1.0000e+00 log_kappa_norm=1.0000e+00 "
+            "[KAPPA-PHASE] phase=eval_outer call=51 order=Some(ValueGradientHessian) "
+            "design_revision=1 theta_norm=1.0000e+00 log_kappa_norm=1.0000e+00 "
             "elapsed_s=60.0000"
         )
         lines.extend(
-            f"[KAPPA-PHASE] phase=cost call={idx + 1} design_revision=Some(1) "
+            f"[KAPPA-PHASE] phase=cost call={idx + 1} order=None design_revision=1 "
             "theta_norm=1.0000e+00 log_kappa_norm=1.0000e+00 elapsed_s=0.1000"
             for idx in range(5)
         )

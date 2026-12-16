@@ -705,6 +705,26 @@ pub(crate) fn expectile_noise_formula(
     }
 }
 
+/// The Gaussian fit inside an expectile fit: the location alone for one level,
+/// the location and the scale for several.
+pub(crate) fn expectile_working_config(
+    formula: &str,
+    config: &FitConfig,
+    levels: &[f64],
+) -> Result<FitConfig, WorkflowError> {
+    let noise_formula = match levels {
+        [_] => None,
+        _ => Some(expectile_noise_formula(formula, config)?),
+    };
+    Ok(FitConfig {
+        family: Some("gaussian".to_string()),
+        link: Some("identity".to_string()),
+        expectile_tau: None,
+        noise_formula,
+        ..config.clone()
+    })
+}
+
 /// Joint non-crossing multi-level expectile fit.
 ///
 /// Fitting each level on its own lets the curves cross: nothing ties the

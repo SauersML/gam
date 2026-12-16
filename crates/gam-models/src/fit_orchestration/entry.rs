@@ -195,33 +195,34 @@ pub fn drop_zero_weight_rows<'a>(
 
 /// Parse a formula, resolve it against a dataset, and produce a ready-to-fit `FitRequest`.
 pub fn family_requests_transformation_normal(family: Option<&str>) -> bool {
-    family
-        .map(|name| name.trim().to_ascii_lowercase().replace('_', "-"))
-        .as_deref()
-        == Some("transformation-normal")
+    family.is_some_and(|name| name.trim().eq_ignore_ascii_case("transformation-normal"))
 }
 
-/// Refuse `firth=true` where the fit reads no Firth setting: only the standard route does.
-fn refuse_unread_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
-    if config.firth {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!("firth is not supported for {model}; that fit reads no Firth setting"),
-        });
-    }
-    Ok(())
+/// Refuse the settings only the standard route reads. A `noise_formula` models the
+/// negative-binomial size, so a fixed one is as unread there as in the other fits.
+fn refuse_unread_settings(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
+    let unread = if config.firth {
+        "firth"
+    } else if config.negative_binomial_theta.is_some() {
+        "negative_binomial_theta"
+    } else {
+        return Ok(());
+    };
+    Err(WorkflowError::InvalidConfig {
+        reason: format!("{unread} is not supported for {model}; that fit does not read it"),
+    })
 }
 
 /// Refuse a family that belongs to the other kind of response. A `Surv(...)`
 /// response selects the survival fit, which reads no family.
-fn refuse_family_of_the_other_response(
+pub(super) fn refuse_family_of_the_other_response(
     config: &FitConfig,
     survival: bool,
 ) -> Result<(), WorkflowError> {
     let Some(family) = config.family.as_deref() else {
         return Ok(());
     };
-    let name = family.trim().to_ascii_lowercase().replace('_', "-");
-    let names_survival = matches!(name.as_str(), "survival" | "royston-parmar");
+    let names_survival = family.trim().eq_ignore_ascii_case("royston-parmar");
     if names_survival == survival {
         return Ok(());
     }
@@ -304,7 +305,7 @@ pub(super) fn materialize_resolved<'a>(
             });
         }
         refuse_family_of_the_other_response(config, true)?;
-        refuse_unread_firth(config, "survival models")?;
+        refuse_unread_settings(config, "survival models")?;
         // Interval censoring `T ∈ (L, R]` is only defined for the latent
         // hazard-window survival likelihood, whose kernel carries the
         // `log[S(L) − S(R)]` interval contribution. Route the left boundary `L`
@@ -330,7 +331,7 @@ pub(super) fn materialize_resolved<'a>(
             });
         }
         refuse_family_of_the_other_response(config, true)?;
-        refuse_unread_firth(config, "survival models")?;
+        refuse_unread_settings(config, "survival models")?;
         if !config.residual_columns.is_empty() {
             return Err(WorkflowError::InvalidConfig {
                 reason: "residual_columns is a Bernoulli marginal-slope block (gam#2924); the \
@@ -361,13 +362,24 @@ pub(super) fn materialize_resolved<'a>(
                     conflict: TransformationNormalConflict::NoiseFormula,
                 });
             }
-            refuse_unread_firth(config, "the transformation-normal family")?;
+            refuse_unread_settings(config, "the transformation-normal family")?;
             materialize_transformation_normal(&parsed, data, &col_map, config)
         } else if requests_bernoulli_marginal_slope(config) {
-            refuse_unread_firth(config, "marginal-slope fits")?;
+            refuse_unread_settings(config, "marginal-slope fits")?;
+            if let Some(family) = config.family.as_deref()
+                && !names_bernoulli_marginal_slope(family)
+            {
+                return Err(WorkflowError::InvalidConfig {
+                    reason: format!(
+                        "family `{family}` conflicts with slope_formula, z_column or ctn_stage1: \
+                         they select the Bernoulli marginal-slope fit, which reads no other \
+                         family. Choose its link in the formula"
+                    ),
+                });
+            }
             materialize_bernoulli_marginal_slope(&parsed, data, &col_map, config)
         } else if config.noise_formula.is_some() {
-            refuse_unread_firth(config, "noise_formula location-scale fits")?;
+            refuse_unread_settings(config, "noise_formula location-scale fits")?;
             materialize_location_scale(&parsed, data, &col_map, config)
         } else {
             materialize_standard(&parsed, data, &col_map, config)
@@ -473,43 +485,115 @@ mod unread_firth_and_family_refusal_tests {
     }
 
     #[test]
-    fn firth_is_refused_where_the_fit_reads_no_firth_setting() {
+    fn settings_only_the_standard_fit_reads_are_refused_elsewhere() {
+        let named = |family: &str| FitConfig {
+            family: Some(family.to_string()),
+            ..FitConfig::default()
+        };
+        let noise = |family: &str| FitConfig {
+            noise_formula: Some("1".to_string()),
+            ..named(family)
+        };
+        let slope = FitConfig {
+            z_column: Some("y".to_string()),
+            slope_formula: Some("1".to_string()),
+            ..FitConfig::default()
+        };
         let cases = [
-            (
-                "y ~ x",
-                FitConfig {
-                    family: Some("transformation-normal".to_string()),
-                    firth: true,
-                    ..FitConfig::default()
-                },
-                "firth is not supported for the transformation-normal family",
-            ),
-            (
-                "y ~ x",
-                FitConfig {
-                    family: Some("gaussian".to_string()),
-                    noise_formula: Some("1".to_string()),
-                    firth: true,
-                    ..FitConfig::default()
-                },
-                "firth is not supported for noise_formula location-scale fits",
-            ),
-            (
-                "Surv(t, e) ~ x",
-                FitConfig {
-                    firth: true,
-                    ..FitConfig::default()
-                },
-                "firth is not supported for survival models",
-            ),
+            ("y ~ x", named("transformation-normal"), "the transformation-normal family"),
+            ("y ~ x", noise("gaussian"), "noise_formula location-scale fits"),
+            ("t ~ x", noise("negative-binomial"), "noise_formula location-scale fits"),
+            ("e ~ x", slope, "marginal-slope fits"),
+            ("Surv(t, e) ~ x", FitConfig::default(), "survival models"),
         ];
-        for (formula, config, expected) in cases {
-            let message = refusal(formula, config);
-            assert!(
-                message.contains(expected),
-                "`{formula}`: expected `{expected}`, got: {message}"
-            );
+        for (formula, config, model) in cases {
+            let firth = FitConfig {
+                firth: true,
+                ..config.clone()
+            };
+            let theta = FitConfig {
+                negative_binomial_theta: Some(2.0),
+                ..config
+            };
+            for (setting, config) in [("firth", firth), ("negative_binomial_theta", theta)] {
+                let message = refusal(formula, config);
+                let expected = format!("{setting} is not supported for {model}");
+                assert!(
+                    message.contains(&expected),
+                    "`{formula}`: expected `{expected}`, got: {message}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn another_family_beside_marginal_slope_settings_is_refused() {
+        let config = |family: Option<&str>| FitConfig {
+            family: family.map(str::to_string),
+            z_column: Some("y".to_string()),
+            slope_formula: Some("1".to_string()),
+            ..FitConfig::default()
+        };
+        let message = refusal("e ~ x", config(Some("gaussian")));
+        assert!(message.contains("family `gaussian` conflicts with slope_formula"), "{message}");
+        let data = dataset();
+        for family in [None, Some("auto"), Some("Bernoulli-Marginal-Slope")] {
+            let fitted = materialize("e ~ x", &data, &config(family))
+                .unwrap_or_else(|error| panic!("{family:?} names this fit: {error}"));
+            assert!(matches!(fitted.request, FitRequest::BernoulliMarginalSlope(_)));
+        }
+    }
+
+    #[test]
+    fn settings_a_multinomial_fit_does_not_read_are_refused() {
+        let refused = |formula: &str, config: FitConfig| {
+            let data = dataset();
+            let request = crate::multinomial::MultinomialFitRequest::new(&data, formula, &config);
+            match crate::multinomial::fit_penalized_multinomial_formula(&request) {
+                Ok(_) => panic!("`{formula}` with {config:?} must be refused"),
+                Err(error) => error.to_string(),
+            }
+        };
+        let weibull = FitConfig {
+            survival_likelihood: Some("weibull".to_string()),
+            ..FitConfig::default()
+        };
+        let message = refused("y ~ x", weibull);
+        assert!(message.contains("survival_likelihood"), "{message}");
+        let message = refused("y ~ x + timewiggle(internal_knots=4)", FitConfig::default());
+        assert!(message.contains("timewiggle(...)"), "{message}");
+        let theta = FitConfig {
+            negative_binomial_theta: Some(2.0),
+            ..FitConfig::default()
+        };
+        let message = refused("y ~ x", theta);
+        assert!(message.contains("negative_binomial_theta requires"), "{message}");
+        let prior = FitConfig {
+            penalty_block_gamma_priors: vec![("x".to_string(), 2.0, 1.0)],
+            ..FitConfig::default()
+        };
+        let message = refused("y ~ x", prior);
+        let expected = "precision_hyperpriors is not supported for the multinomial family";
+        assert!(message.contains(expected), "{message}");
+        let message = refused("y ~ nonnegative(x)", FitConfig::default());
+        assert!(message.contains("a multinomial fit does not support constrained"), "{message}");
+    }
+
+    #[test]
+    fn an_expectile_of_a_survival_response_is_refused_by_its_own_name() {
+        let config = FitConfig {
+            family: Some("expectile(0.2)".to_string()),
+            ..FitConfig::default()
+        };
+        let message = match crate::fit_orchestration::fit_from_formula(
+            "Surv(t, e) ~ x",
+            &dataset(),
+            &config,
+        ) {
+            Ok(_) => panic!("an expectile fit reads no Surv(...) response"),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains("family `expectile(0.2)` conflicts with a Surv"), "{message}");
     }
 
     #[test]
@@ -522,12 +606,10 @@ mod unread_firth_and_family_refusal_tests {
             let message = refusal("Surv(t, e) ~ x", config(family));
             assert!(message.contains("conflicts with a Surv(...) response"), "{message}");
         }
-        for family in ["royston-parmar", "survival"] {
-            let message = refusal("y ~ x", config(family));
-            assert!(message.contains("requires a Surv(entry, exit, event)"), "{message}");
-            materialize("Surv(t, e) ~ x", &dataset(), &config(family))
-                .unwrap_or_else(|error| panic!("{family} names the survival fit: {error}"));
-        }
+        let message = refusal("y ~ x", config("royston-parmar"));
+        assert!(message.contains("requires a Surv(entry, exit, event)"), "{message}");
+        materialize("Surv(t, e) ~ x", &dataset(), &config("royston-parmar"))
+            .unwrap_or_else(|error| panic!("the family names the survival fit: {error}"));
     }
 
     #[test]
@@ -537,7 +619,7 @@ mod unread_firth_and_family_refusal_tests {
             "y ~ x",
             &data,
             &FitConfig {
-                family: Some("transformation_normal".to_string()),
+                family: Some("transformation-normal".to_string()),
                 ..FitConfig::default()
             },
         )

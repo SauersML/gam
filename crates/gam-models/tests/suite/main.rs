@@ -67,6 +67,7 @@ mod offset_shift;
 mod poisson_chicago_like_refinement_3425;
 #[cfg(test)]
 mod production_row_program_policy;
+mod saved_model_is_the_library_fit;
 #[cfg(test)]
 mod survival_reml_score;
 #[cfg(test)]

@@ -36,12 +36,12 @@ fn penalty_block_label_tiers(info: &PenaltyBlockInfo) -> [Vec<String>; 3] {
     })
 }
 
-/// The Gamma(shape, rate) priors on the precisions of a design's penalties, in their order. A
-/// penalty that no label names has a flat prior.
-pub fn realize_keyed_penalty_block_gamma_priors(
-    design: &TermCollectionDesign,
-    priors: &[(String, f64, f64)],
-) -> Result<RhoPrior, BasisError> {
+/// The Gamma(shape, rate) priors by the label they name. Each must be valid, be named once and
+/// name one of the `available` penalties.
+pub fn keyed_gamma_precision_priors<'a>(
+    priors: &'a [(String, f64, f64)],
+    available: &BTreeSet<&str>,
+) -> Result<BTreeMap<&'a str, RhoPrior>, BasisError> {
     let mut keyed = BTreeMap::<&str, RhoPrior>::new();
     for (label, shape, rate) in priors {
         let (shape, rate) = (*shape, *rate);
@@ -61,20 +61,30 @@ pub fn realize_keyed_penalty_block_gamma_priors(
             );
         }
     }
-    let tiers: Vec<[Vec<String>; 3]> =
-        design.penaltyinfo.iter().map(penalty_block_label_tiers).collect();
-    // A label is unknown only when no block answers to it. One whose blocks all have a more
-    // specific label of their own is known and shadowed.
-    let available: BTreeSet<&str> = tiers.iter().flatten().flatten().map(String::as_str).collect();
     let unknown: Vec<&str> =
         keyed.keys().filter(|label| !available.contains(*label)).copied().collect();
     if !unknown.is_empty() {
         crate::bail_invalid_basis!(
             "unknown Gamma precision hyperprior penalty block label(s): {}; available labels: {}",
             unknown.join(", "),
-            available.into_iter().collect::<Vec<_>>().join(", ")
+            available.iter().copied().collect::<Vec<_>>().join(", ")
         );
     }
+    Ok(keyed)
+}
+
+/// The Gamma(shape, rate) priors on the precisions of a design's penalties, in their order. A
+/// penalty that no label names has a flat prior.
+pub fn realize_keyed_penalty_block_gamma_priors(
+    design: &TermCollectionDesign,
+    priors: &[(String, f64, f64)],
+) -> Result<RhoPrior, BasisError> {
+    let tiers: Vec<[Vec<String>; 3]> =
+        design.penaltyinfo.iter().map(penalty_block_label_tiers).collect();
+    // A label is unknown only when no block answers to it. One whose blocks all have a more
+    // specific label of their own is known and shadowed.
+    let available: BTreeSet<&str> = tiers.iter().flatten().flatten().map(String::as_str).collect();
+    let keyed = keyed_gamma_precision_priors(priors, &available)?;
     // Each block takes its prior from the most specific tier that has a key. Two keys in that
     // tier name the block equally specifically, so neither can win over the other.
     let of_block = |(index, tiers): (usize, &[Vec<String>; 3])| {

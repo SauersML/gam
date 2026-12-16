@@ -1,12 +1,13 @@
 use super::*;
 use gam_terms::inference::formula_dsl::LinkMode;
 
+/// Whether `family` names the Bernoulli marginal-slope family.
+pub(crate) fn names_bernoulli_marginal_slope(family: &str) -> bool {
+    family.trim().eq_ignore_ascii_case("bernoulli-marginal-slope")
+}
+
 pub(crate) fn requests_bernoulli_marginal_slope(config: &FitConfig) -> bool {
-    let family_requests_marginal_slope = config.family.as_deref().is_some_and(|family| {
-        let canonical = family.to_ascii_lowercase().replace('_', "-");
-        canonical == "bernoulli-marginal-slope" || canonical == "binary-marginal-slope"
-    });
-    family_requests_marginal_slope
+    config.family.as_deref().is_some_and(names_bernoulli_marginal_slope)
         || config.slope_formula.is_some()
         || config.z_column.is_some()
         || config.ctn_stage1.is_some()
@@ -49,8 +50,27 @@ pub(crate) fn reject_survival_only_terms_for_nonsurvival(
     Ok(())
 }
 
+/// The time-basis settings that differ from their defaults.
+pub(super) fn changed_time_basis_settings(config: &FitConfig) -> Vec<&'static str> {
+    let defaults = FitConfig::default();
+    [
+        (
+            "time_basis",
+            !config.time_basis.trim().eq_ignore_ascii_case(&defaults.time_basis),
+        ),
+        ("time_degree", config.time_degree != defaults.time_degree),
+        (
+            "time_num_internal_knots",
+            config.time_num_internal_knots != defaults.time_num_internal_knots,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, changed)| changed.then_some(name))
+    .collect()
+}
+
 /// Reject a survival-only setting when the response is not `Surv(...)`: only
-/// `materialize_survival` reads it, so an ordinary GAM would be fitted (#1767).
+/// `materialize_survival` reads it, so an ordinary GAM would be fitted (#1767, #2631).
 pub(crate) fn reject_survival_only_config_for_nonsurvival(
     config: &FitConfig,
 ) -> Result<(), WorkflowError> {
@@ -68,15 +88,6 @@ pub(crate) fn reject_survival_only_config_for_nonsurvival(
                 .eq_ignore_ascii_case(&defaults.baseline_target),
         ),
         (
-            "time_basis",
-            !config.time_basis.trim().eq_ignore_ascii_case(&defaults.time_basis),
-        ),
-        ("time_degree", config.time_degree != defaults.time_degree),
-        (
-            "time_num_internal_knots",
-            config.time_num_internal_knots != defaults.time_num_internal_knots,
-        ),
-        (
             "survival_distribution",
             !config
                 .survival_distribution
@@ -89,6 +100,7 @@ pub(crate) fn reject_survival_only_config_for_nonsurvival(
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
+    .chain(changed_time_basis_settings(config))
     .collect();
     if !survival_only_settings.is_empty() {
         return Err(WorkflowError::InvalidConfig {
@@ -310,7 +322,7 @@ pub(super) fn reject_too_few_rows_for_formula(
 
 /// Refuse precision hyperpriors on a model class whose fit does not read them: only
 /// the standard fit and the survival transformation and Weibull fits do.
-pub(super) fn reject_unrealized_precision_priors(
+pub(crate) fn reject_unrealized_precision_priors(
     config: &FitConfig,
     model: &str,
 ) -> Result<(), WorkflowError> {

@@ -82,7 +82,7 @@ fn double_penalties_with_a_block_correction_certify_2748() {
     let smooth = |name: &str| format!("s({name}, bs=ps, knots=8, double_penalty=true)");
     for names in [&["age", "nodes"][..], &["age", "year", "nodes"][..]] {
         let smooths: Vec<String> = names.iter().map(|name| smooth(name)).collect();
-        certifies(&format!("y ~ {}", smooths.join(" + ")), &data, "binomial-logit");
+        certifies(&format!("y ~ {}", smooths.join(" + ")), &data, "binomial");
     }
 }
 
@@ -153,7 +153,7 @@ fn rare_events_certify_with_a_corrected_covariance() {
     {
         for &seed in seeds {
             eprintln!("seed {seed}");
-            assert_corrected(&certifies(formula, &defaults(seed), "binomial-logit").fit);
+            assert_corrected(&certifies(formula, &defaults(seed), "binomial").fit);
         }
     }
 }

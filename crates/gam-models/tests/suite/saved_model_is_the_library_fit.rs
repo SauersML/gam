@@ -26,10 +26,11 @@ fn next_gauss(state: &mut u64) -> f64 {
 }
 
 /// Covariates `x`, `w`, a standardized score `z`, prior weights `weight` with
-/// some exact zeros, and one response per family.
+/// some exact zeros, and one response per family. `cause` splits the events of
+/// `event` into two competing causes.
 fn table(n: usize) -> EncodedDataset {
     let headers = [
-        "x", "w", "z", "weight", "y", "count", "binary", "positive", "time", "event",
+        "x", "w", "z", "weight", "y", "count", "binary", "positive", "time", "event", "cause",
     ];
     let mut state = 0x5A7E_D0F1_7u64;
     let scores: Vec<f64> = (0..n).map(|_| next_gauss(&mut state)).collect();
@@ -56,6 +57,8 @@ fn table(n: usize) -> EncodedDataset {
             let event_time = 20.0 * (-next_unit(&mut state).ln() / (0.7 * x + 0.4 * z).exp()).powf(0.7);
             let censor_time = 5.0 + 60.0 * next_unit(&mut state);
             let weight = if row % 29 == 7 { 0.0 } else { 1.0 };
+            let event = u8::from(event_time <= censor_time);
+            let cause = event * (1 + u8::from(w > 0.5));
             StringRecord::from(
                 [
                     x,
@@ -67,7 +70,8 @@ fn table(n: usize) -> EncodedDataset {
                     f64::from(binary),
                     positive,
                     event_time.min(censor_time),
-                    f64::from(u8::from(event_time <= censor_time)),
+                    f64::from(event),
+                    f64::from(cause),
                 ]
                 .iter()
                 .map(|value| format!("{value:.17e}"))
@@ -95,7 +99,7 @@ fn unified(result: &FitResult) -> Option<&UnifiedFitResult> {
         FitResult::LatentSurvival(fit) => Some(&fit.fit),
         FitResult::LatentBinary(fit) => Some(&fit.fit),
         FitResult::TransformationNormal(fit) => Some(&fit.fit),
-        FitResult::Ctn(_) | FitResult::SplineScan(_) | FitResult::ResidualCascade(_) => None,
+        FitResult::Ctn(_) | FitResult::ResidualCascade(_) => None,
     }
 }
 
@@ -117,10 +121,27 @@ fn push_digests(path: &str, value: &serde_json::Value, depth: usize, digests: &m
 
 fn check(case: &str, formula: &str, n: usize, config: FitConfig) {
     let data = table(n);
-    let payload = fit_formula_to_payload(formula.to_string(), &data, &config)
-        .unwrap_or_else(|error| panic!("{case}: the saved fit failed: {error}"));
-    let library = fit_from_formula_with_notes(formula, &data, &config)
-        .unwrap_or_else(|error| panic!("{case}: the library fit failed: {error}"));
+    // The Bernoulli marginal-slope search starts its candidates as threads come
+    // free, so another start can win from run to run. On one thread the order is
+    // fixed. Survival marginal-slope fits do not repeat either; why is not known.
+    let one_thread = case.ends_with("marginal-slope");
+    let fits = || {
+        let saved = fit_formula_to_payload(formula.to_string(), &data, &config)
+            .unwrap_or_else(|error| panic!("{case}: the saved fit failed: {error}"));
+        let library = fit_from_formula_with_notes(formula, &data, &config)
+            .unwrap_or_else(|error| panic!("{case}: the library fit failed: {error}"));
+        (saved, library)
+    };
+    let (payload, library) = if one_thread {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(64 << 20)
+            .build()
+            .expect("a one-thread pool")
+            .install(fits)
+    } else {
+        fits()
+    };
 
     let saved = serde_json::to_value(&payload).expect("a payload serializes");
     let mut digests = Vec::new();
@@ -141,15 +162,13 @@ fn check(case: &str, formula: &str, n: usize, config: FitConfig) {
             let largest = |values: &ndarray::Array1<f64>| {
                 values.iter().fold(0.0_f64, |top, value| top.max(value.abs()))
             };
-            // The two fits run separately. They agree to rounding, except that
-            // marginal-slope fits repeat only to about 1% of the largest coefficient.
-            let relative = if case.ends_with("marginal-slope") { 0.05 } else { 1e-6 };
-            let tolerance = relative * largest(&fit.beta);
+            // The two fits run separately and agree to rounding.
+            let tolerance = if one_thread { 0.0 } else { 1e-6 * largest(&fit.beta) };
             let gap = largest(&(&saved_fit.beta - &fit.beta));
             assert!(gap <= tolerance, "{case}: coefficients differ by {gap:e}");
         }
         None => assert!(
-            payload.spline_scan.is_some() || payload.residual_cascade.is_some(),
+            payload.residual_cascade.is_some(),
             "{case}: an exact fast path saves its own state"
         ),
     }
@@ -204,11 +223,6 @@ fn gaussian_smooths() {
 #[test]
 fn one_dense_smooth() {
     check("one-smooth", "y ~ s(x)", 160, weighted(family("gaussian")));
-}
-
-#[test]
-fn spline_scan() {
-    check("spline-scan", "y ~ s(x, double_penalty=false)", 160, weighted(family("gaussian")));
 }
 
 #[test]
@@ -276,6 +290,41 @@ fn survival_weibull() {
     check("survival-weibull", SURVIVAL, 200, survival("weibull"));
 }
 
+/// The baseline's rate and shape are searched, so many models of this fit are solved.
+#[test]
+fn survival_gompertz() {
+    let config = FitConfig {
+        baseline_target: "gompertz".to_string(),
+        ..survival("transformation")
+    };
+    check("survival-gompertz", SURVIVAL, 200, config);
+}
+
+/// A precision prior sends a single hazard through the cause-specific fit.
+#[test]
+fn survival_with_a_precision_prior() {
+    let label = "cause_specific_survival_cause_1_penalty_0".to_string();
+    let config = FitConfig {
+        penalty_block_gamma_priors: vec![(label, 2.0, 1.0)],
+        ..survival("transformation")
+    };
+    check("survival-prior", SURVIVAL, 200, config);
+}
+
+#[test]
+fn competing_risks() {
+    let config = FitConfig {
+        baseline_target: "gompertz".to_string(),
+        ..survival("transformation")
+    };
+    check("competing-risks", "Surv(time, cause) ~ s(x, k=5)", 240, config);
+}
+
+#[test]
+fn competing_risks_weibull() {
+    check("competing-risks-weibull", "Surv(time, cause) ~ x", 240, survival("weibull"));
+}
+
 #[test]
 fn survival_location_scale() {
     check("survival-ls", SURVIVAL, 200, survival("location-scale"));
@@ -322,4 +371,25 @@ fn automatic_term() {
     let library = fit_from_formula_with_notes("y ~ .", &data, &config).expect("library fit");
     assert_ne!(payload.formula, "y ~ .", "the saved model names the fitted formula");
     assert_eq!(payload.inference_notes, library.inference_notes.advisories);
+}
+
+/// The bounded solver and the link-wiggle stage do not read precision priors. Both used
+/// to fit without them.
+#[test]
+fn priors_are_refused_where_the_fit_would_drop_them() {
+    let data = table(120);
+    for (formula, model) in [
+        ("y ~ bounded(x, min=0, max=1) + z", "gaussian"),
+        ("binary ~ x + z + linkwiggle(internal_knots=3)", "binomial"),
+    ] {
+        let config = FitConfig {
+            penalty_block_gamma_priors: vec![("z".to_string(), 2.0, 1.0)],
+            ..family(model)
+        };
+        let error = fit_from_formula_with_notes(formula, &data, &config)
+            .err()
+            .unwrap_or_else(|| panic!("{formula} was fitted without the prior"))
+            .to_string();
+        assert!(error.contains("precision_hyperpriors"), "{formula}: {error}");
+    }
 }
