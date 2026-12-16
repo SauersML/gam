@@ -4110,9 +4110,18 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // the first-order ladder below, which certifies it on `|Pg|` against the
     // coordinate band or refuses it on the same, rather than on a number the
     // criterion has contradicted.
+    //
+    // A certified point takes the Newton steps it still has (`settle_the_mint`).
+    let certified = decrement_decided.as_ref().and_then(|(decision, _)| match &decision.verdict {
+        opt::DecrementVerdict::Certified(evidence) => {
+            (evidence.lambda_sq > evidence.band_f).then_some(evidence)
+        }
+        _ => None,
+    });
+    let mut probes_ran = false;
     if matches!(fidelity, CertificationFidelity::Mint)
         && let Some((decision, _)) = decrement_decided.as_ref()
-        && let Some(evidence) = resolvable_decrease_evidence(&decision.verdict)
+        && let Some(evidence) = resolvable_decrease_evidence(&decision.verdict).or(certified)
     {
         let inputs = super::newton_polish::MintPolish {
             allow_certify_reseed,
@@ -4130,9 +4139,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             stationarity_bound,
             bound_source,
         };
-        if let Some(certificate) =
+        let polished = if certified.is_some() {
+            let probed = &mut probes_ran;
+            super::newton_polish::settle_the_mint(obj, config, context, result, inputs, probed)?
+        } else {
             super::newton_polish::polish_the_mint(obj, config, context, result, inputs)?
-        {
+        };
+        if let Some(certificate) = polished {
             return Ok(certificate);
         }
     }
@@ -4248,7 +4261,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // refusal summary, so a railed non-mint names the gate that refused
     // instead of failing silently.
     let mut asymptote_rail_note: Option<String> = None;
-    let mut probes_ran = rail_outcome.is_some();
+    probes_ran |= rail_outcome.is_some();
     if let Some(outcome) = rail_outcome {
         match outcome {
             Err(reason) => asymptote_rail_note = Some(reason),

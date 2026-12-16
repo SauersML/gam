@@ -159,6 +159,32 @@ fn a_resolvable_decrement_is_not_published_at_any_size_the_scaled_band_admitted_
     }
 }
 
+/// `ρ = ±3e-4` at 2,000 rows leaves `λ̂² = n·ρ² = 1.8e-4`, inside `τ_stat = 2.5e-4`, so both
+/// points certify where the search stopped. One Newton step reaches the minimum they share,
+/// and both publish it: a fit does not depend on the side its search came from.
+#[test]
+fn a_certified_point_takes_the_newton_step_it_still_has() {
+    for theta in [3.0e-4, -3.0e-4] {
+        let (outcome, published) = certify_row_summed_quadratic_2954(2_000, theta, true, true);
+        let certificate = outcome.expect("the point certifies where it was handed over");
+        assert_eq!(published[0].abs(), 0.0, "from {theta:e}: published {:e}", published[0]);
+        let polish = certificate.newton_polish.expect("the certificate records the step");
+        assert_eq!(polish.decreases.len(), 1, "{polish:?}");
+    }
+}
+
+/// The same certified point with a criterion that rises along its Newton step. The point is
+/// certified already, so the step is not taken and the point is not refused.
+#[test]
+fn a_certified_point_stays_when_its_newton_step_raises_the_criterion() {
+    const RISING: fn(f64) -> [f64; 3] = |rho| [0.6 + 0.5 * (rho - 3.0e-4).powi(2), rho, 1.0];
+    let (outcome, published) =
+        certify_scripted_2954(2_000, 3.0e-4, (-20.0, 20.0), None, RISING, None);
+    let certificate = outcome.expect("the certified point stays certified");
+    assert_eq!(published[0].to_bits(), 3.0e-4_f64.to_bits());
+    assert!(certificate.newton_polish.is_none(), "{:?}", certificate.newton_polish);
+}
+
 /// At 2,000,000 rows the same `ρ = 5e-4` is still admitted by the removed n-anchored band
 /// (`|Pg| = 1000 ≤ 1e-3·(1 + |V|) ≈ 1200`), and `λ = √n·5e-4 ≈ 0.71` is outside
 /// the quadratic region `λ ≤ 1/4`. The polish no longer predicts a step budget from
