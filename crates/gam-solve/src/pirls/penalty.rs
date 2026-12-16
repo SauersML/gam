@@ -79,29 +79,17 @@ impl PirlsPenalty {
     /// Reparameterized dense penalties store mutually orthogonal spectral-root
     /// rows, so their squared row norms are exactly the represented positive
     /// eigenvalues.
-    pub(super) fn requires_root_solve(&self, stabilizing_floor: f64) -> bool {
-        let Self::Dense { e_transformed, .. } = self;
-        let mut min_positive = if stabilizing_floor.is_finite() && stabilizing_floor > 0.0 {
-            stabilizing_floor
-        } else {
-            f64::INFINITY
-        };
-        let mut max_energy = if stabilizing_floor.is_finite() && stabilizing_floor > 0.0 {
-            stabilizing_floor
-        } else {
-            0.0
-        };
-        for row in e_transformed.rows() {
-            let energy = row.dot(&row);
-            if energy.is_infinite() {
-                return true;
-            }
-            if energy > 0.0 && energy.is_finite() {
-                min_positive = min_positive.min(energy);
-                max_energy = max_energy.max(energy);
-            }
-        }
-        min_positive.is_finite() && max_energy / min_positive > f64::EPSILON.sqrt().recip()
+    pub(super) fn requires_root_solve(&self) -> bool {
+        let (least, most) = self
+            .root()
+            .rows()
+            .into_iter()
+            .map(|row| row.dot(&row))
+            .filter(|&energy| energy > 0.0)
+            .fold((f64::INFINITY, 0.0_f64), |(least, most), energy| {
+                (least.min(energy), most.max(energy))
+            });
+        most.is_infinite() || most / least > f64::EPSILON.sqrt().recip()
     }
 
     pub(super) fn root(&self) -> &Array2<f64> {
@@ -192,15 +180,15 @@ mod tests {
             e_transformed: array![[1.0e3, 0.0], [0.0, 1.0]],
         };
 
-        assert!(stiff.requires_root_solve(0.0));
-        assert!(!ordinary.requires_root_solve(0.0));
+        assert!(stiff.requires_root_solve());
+        assert!(!ordinary.requires_root_solve());
 
+        // One stiff direction assembles without loss, however large it is.
         let rank_one = PirlsPenalty::Dense {
             s_transformed: array![[1.0e10, 1.0e10], [1.0e10, 1.0e10]],
             e_transformed: array![[1.0e5, 1.0e5]],
         };
-        assert!(rank_one.requires_root_solve(1.0));
-        assert!(!rank_one.requires_root_solve(1.0e4));
+        assert!(!rank_one.requires_root_solve());
     }
 
     #[test]

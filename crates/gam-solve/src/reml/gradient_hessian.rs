@@ -7033,7 +7033,7 @@ impl<'a> RemlState<'a> {
                 cp.accumulate_weighted(&mut s_lambda, lambdas[k]);
             }
         }
-        let mut workspace = PirlsWorkspace::new(self.y.len(), self.p);
+        let mut workspace = PirlsWorkspace::default();
         // Gaussian-Identity fast path: reuse the per-RemlState `XᵀWX` cache
         // built once from constant weights. The outer REML loop never
         // mutates W for Gaussian, so the inner sparse assemble can scatter

@@ -83,7 +83,7 @@ impl<'a> RemlState<'a> {
                 cp.accumulate_weighted(&mut s_lambda, lambdas[k]);
             }
         }
-        let mut workspace = PirlsWorkspace::new(self.y.len(), self.p);
+        let mut workspace = PirlsWorkspace::default();
         let stats = workspace.sparse_penalized_system_stats(x_sparse, &s_lambda)?;
         Ok(if stats.density_upper < Self::SPARSE_HESSIAN_MAX_DENSITY && block_count > 0 {
             SparseRemlDecision {

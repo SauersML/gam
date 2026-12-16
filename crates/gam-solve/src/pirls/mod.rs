@@ -93,8 +93,7 @@ use damping::{
 pub(crate) use edf::StablePLSResult;
 
 use edf::{
-    calculate_edf_from_sparse_factor, calculate_edf_with_penalty,
-    calculate_edfwithworkspace_from_factor, calculate_edfwithworkspace_with_penalty,
+    calculate_edf, calculate_edf_from_factor, calculate_edf_from_sparse_factor,
 };
 
 pub(crate) use penalty::PirlsPenalty;

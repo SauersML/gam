@@ -1037,19 +1037,21 @@ mod square_root_solve_tests {
     #[test]
     fn root_solve_crosses_blocks_that_miss_a_coefficient() {
         // Sorted factor levels and zero weights leave whole columns, and whole
-        // blocks, at zero.
-        let root = Array2::from_shape_fn((24, 3), |(i, j)| match i / 6 {
-            level if level < 3 && (j == level || j == 0) => 1.0 + ((i * 7 + j) % 5) as f64,
-            _ => 0.0,
-        });
-        let expected = array![0.5, -2.0, 1.25];
-        let residual = -root.dot(&expected);
-        for block_rows in [6, 12, 24] {
-            let mut direction = Array1::<f64>::zeros(3);
-            solve_root_rows(&root, &residual, block_rows, None, &mut direction)
-                .expect("square-root solve");
-            for (&actual, &target) in direction.iter().zip(expected.iter()) {
-                assert!((actual - target).abs() < 1.0e-12);
+        // blocks, at zero. The wide root is reduced a panel of columns at a time.
+        for p in [3, 40] {
+            let root = Array2::from_shape_fn((8 * p, p), |(i, j)| match i / 6 {
+                level if level < p && (j == level || j == 0) => 1.0 + ((i * 7 + j) % 5) as f64,
+                _ => 0.0,
+            });
+            let expected = Array1::from_shape_fn(p, |j| (1.7 * j as f64).cos());
+            let residual = -root.dot(&expected);
+            for block_rows in [2 * p, 4 * p, 8 * p] {
+                let mut direction = Array1::<f64>::zeros(p);
+                solve_root_rows(&root, &residual, block_rows, None, &mut direction)
+                    .expect("square-root solve");
+                for (&actual, &target) in direction.iter().zip(expected.iter()) {
+                    assert!((actual - target).abs() < 1.0e-11, "p={p}: {actual} against {target}");
+                }
             }
         }
     }

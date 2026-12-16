@@ -1167,7 +1167,7 @@ mod tests {
             [0.0, 1.0]
         ]));
         let s = array![[1.0, 0.0], [0.0, 1.0]];
-        let mut workspace = PirlsWorkspace::new(2, 2);
+        let mut workspace = PirlsWorkspace::default();
         let decision = should_use_sparse_native_pirls(&mut workspace, &x, &s, None, None);
         assert_eq!(decision.path, PirlsLinearSolvePath::DenseTransformed);
         assert_eq!(decision.reason, "design_not_sparse");
@@ -1193,7 +1193,7 @@ mod tests {
             .expect("sparse identity should build");
         let x = DesignMatrix::from(x);
         let s = Array2::from_diag(&Array1::ones(300));
-        let mut workspace = PirlsWorkspace::new(300, 300);
+        let mut workspace = PirlsWorkspace::default();
         let decision = should_use_sparse_native_pirls(&mut workspace, &x, &s, None, None);
         assert_eq!(decision.path, PirlsLinearSolvePath::SparseNative);
         assert_eq!(decision.reason, "sparse_native_eligible");
@@ -1210,7 +1210,7 @@ mod tests {
             .expect("sparse identity should build");
         let x = DesignMatrix::from(x);
         let s = Array2::from_diag(&Array1::ones(64));
-        let mut workspace = PirlsWorkspace::new(64, 64);
+        let mut workspace = PirlsWorkspace::default();
         let decision = should_use_sparse_native_pirls(&mut workspace, &x, &s, None, None);
         assert_eq!(decision.path, PirlsLinearSolvePath::SparseNative);
         assert_eq!(decision.reason, "sparse_native_eligible");
@@ -1229,7 +1229,7 @@ mod tests {
         let s = Array2::from_diag(&Array1::ones(64));
         let mut lower_bounds = Array1::from_elem(64, f64::NEG_INFINITY);
         lower_bounds[0] = 0.0;
-        let mut workspace = PirlsWorkspace::new(64, 64);
+        let mut workspace = PirlsWorkspace::default();
         let decision =
             should_use_sparse_native_pirls(&mut workspace, &x, &s, Some(&lower_bounds), None);
         assert_eq!(decision.path, PirlsLinearSolvePath::DenseTransformed);
@@ -1290,18 +1290,30 @@ mod tests {
         canonical: &[gam_terms::construction::CanonicalPenalty],
         rho: &Array1<f64>,
     ) -> Result<super::PirlsResult, EstimationError> {
-        let design: DesignMatrix = x.clone().into();
-        let n = design.nrows();
+        let y = Array1::from_shape_fn(3 * canonical[0].total_dim, |row| {
+            if row % 3 == 2 { 1.0 } else { 0.0 }
+        });
+        fit_at_rho(x, &y, ResponseFamily::Binomial, StandardLink::Logit, canonical, rho)
+    }
+
+    fn fit_at_rho<X: Into<DesignMatrix> + Clone>(
+        x: X,
+        y: &Array1<f64>,
+        family: ResponseFamily,
+        link: StandardLink,
+        canonical: &[gam_terms::construction::CanonicalPenalty],
+        rho: &Array1<f64>,
+    ) -> Result<super::PirlsResult, EstimationError> {
+        let n = y.len();
         let p = canonical[0].total_dim;
-        let y = Array1::from_shape_fn(n, |row| if row % 3 == 2 { 1.0 } else { 0.0 });
         let weights = Array1::ones(n);
         let offset = Array1::zeros(n);
         let config = PirlsConfig {
             likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
+                family,
+                InverseLink::Standard(link),
             )),
-            link_kind: InverseLink::Standard(StandardLink::Logit),
+            link_kind: InverseLink::Standard(link),
             max_iterations: 100,
             convergence_tolerance: 1e-8,
             firth_bias_reduction: false,
@@ -1332,6 +1344,45 @@ mod tests {
         .map(|(fit, _)| fit)
     }
 
+    /// Observed weights `μ(2μ − y)` of a log-link Gaussian fit are negative where the
+    /// start lies far below the response, so the first factorization fails. A sparse
+    /// solve then raises its damping, like a dense one, and reaches the same fit.
+    #[test]
+    fn an_indefinite_start_raises_the_damping_of_a_sparse_solve() {
+        let (groups, rows_per_group) = (40usize, 5usize);
+        let (n, p) = (groups * rows_per_group, groups + 1);
+        let triplets: Vec<_> = (0..n)
+            .flat_map(|row| [(row, 0), (row, 1 + row / rows_per_group)])
+            .map(|(row, column)| Triplet::new(row, column, 1.0))
+            .collect();
+        let x = SparseColMat::try_new_from_triplets(n, p, &triplets).expect("sparse design");
+        let y = Array1::from_shape_fn(n, |row| {
+            let mean = if row / rows_per_group == groups - 1 { 10.0 } else { 1.0 };
+            mean * (1.0 + 0.1 * ((row % rows_per_group % 3) as f64 - 1.0))
+        });
+        let root = Array2::from_shape_fn((groups, p), |(i, j)| if j == i + 1 { 1.0 } else { 0.0 });
+        let ridge = [gam_terms::construction::CanonicalPenalty {
+            local: root.t().dot(&root).into_shared(),
+            root: root.into_shared(),
+            col_range: 0..p,
+            total_dim: p,
+            nullity: 1,
+            positive_eigenvalues: vec![1.0; groups],
+            op: None,
+        }];
+        let fit = |x: DesignMatrix| {
+            fit_at_rho(x, &y, ResponseFamily::Gaussian, StandardLink::Log, &ridge, &array![0.0])
+        };
+        let dense_x = DesignMatrix::from(DesignMatrix::from(x.clone()).to_dense());
+        let sparse = fit(DesignMatrix::from(x)).expect("sparse fit");
+        let dense = fit(dense_x).expect("dense fit");
+        assert!(sparse.penalized_hessian_transformed.as_sparse().is_some(), "not a sparse solve");
+        assert_eq!(sparse.status, dense.status);
+        for (sparse, dense) in sparse.finalmu.iter().zip(&dense.finalmu) {
+            assert!((sparse - dense).abs() <= 1e-6 * dense.abs(), "{sparse} against {dense}");
+        }
+    }
+
     /// Regression for #2401: the cancellation-safe PSD-root solve introduced
     /// for stiff P-IRLS systems must accept the sparse-native coordinate frame.
     /// Before the fix, the routing oracle correctly chose `SparseNative`, the
@@ -1346,7 +1397,7 @@ mod tests {
         let x_design = DesignMatrix::from(x.clone());
         let lambdas = rho.mapv(f64::exp);
         let weighted_penalty = &canonical[0].local * lambdas[0] + &canonical[1].local * lambdas[1];
-        let mut routing_workspace = PirlsWorkspace::new(n, p);
+        let mut routing_workspace = PirlsWorkspace::default();
         let decision = should_use_sparse_native_pirls(
             &mut routing_workspace,
             &x_design,
@@ -1381,7 +1432,7 @@ mod tests {
         let x_dense = DesignMatrix::from(x.clone()).to_dense();
         let lambdas = rho.mapv(f64::exp);
         let weighted_penalty = &canonical[0].local * lambdas[0] + &canonical[1].local * lambdas[1];
-        let mut routing_workspace = PirlsWorkspace::new(x_dense.nrows(), x_dense.ncols());
+        let mut routing_workspace = PirlsWorkspace::default();
         let decision = should_use_sparse_native_pirls(
             &mut routing_workspace,
             &DesignMatrix::from(x_dense.clone()),
@@ -1450,7 +1501,7 @@ mod tests {
             .expect("diagonal sparse matrix should build");
         let weights = array![2.0, 3.0, 5.0];
         let s_lambda = array![[4.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 8.0]];
-        let mut workspace = PirlsWorkspace::new(3, 3);
+        let mut workspace = PirlsWorkspace::default();
         let assembled = super::sparse_reml_penalized_hessian(
             &mut workspace,
             &x,

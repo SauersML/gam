@@ -12,6 +12,15 @@ use super::*;
 // for dense-matrix indexing (see also newton_solve.rs). Imported directly at
 // the call site rather than via the pirls prelude re-export (#2306/build).
 use faer::Unbind;
+use gam_linalg::pairwise_reduce::{
+    deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
+};
+
+fn size_buffer(buffer: &mut Array1<f64>, n: usize) {
+    if buffer.len() != n {
+        *buffer = Array1::zeros(n);
+    }
+}
 
 fn augmented_root_represents_working_system(
     curvature: HessianCurvatureKind,
@@ -490,15 +499,17 @@ impl<'a> GamWorkingModel<'a> {
         let total_rows = penalty_end + p;
         let block_rows = ReducedRoot::block_rows(total_rows, p);
         let blocks = total_rows.div_ceil(block_rows);
-        // A block and the design rows it is filled from, for every worker.
-        let reservation = gam_runtime::resource::MemoryGovernor::global()
-            .try_reserve_dense_f64_copies(
+        // A block and the design rows it is filled from for every worker, and a
+        // triangle, half a block at most, for every open level of the tree.
+        let reserve = |workers: usize| {
+            gam_runtime::resource::MemoryGovernor::global().try_reserve_dense_f64_copies(
                 block_rows,
                 p + 1,
-                2 * blocks.min(rayon::current_num_threads()),
+                2 * workers + blocks.max(1).ilog2() as usize,
                 "PIRLS square-root solve",
             )
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        };
+        let every_worker = reserve(blocks.min(rayon::current_num_threads()));
         let reduce_block = |range: std::ops::Range<usize>| -> Result<ReducedRoot, EstimationError> {
             let start = range.start * block_rows;
             let end = (range.end * block_rows).min(total_rows);
@@ -530,13 +541,18 @@ impl<'a> GamWorkingModel<'a> {
             }
             ReducedRoot::from_block(block)
         };
-        let root = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
-            blocks,
-            block_rows,
-            reduce_block,
-            |above, below| Ok(above.stack(below)),
-        )?;
-        drop(reservation);
+        let stack = |above: ReducedRoot, below| Ok(above.stack(below));
+        let root = if every_worker.is_ok() {
+            par_deterministic_try_block_fold_by_work(blocks, block_rows, reduce_block, stack)?
+        } else {
+            let one_worker =
+                reserve(1).map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+            let root =
+                deterministic_try_block_fold_by_work(blocks, block_rows, reduce_block, stack)?;
+            drop(one_worker);
+            root
+        };
+        drop(every_worker);
         root.ok_or_else(|| {
             EstimationError::InvalidInput("PIRLS square-root solve has no rows".to_string())
         })?
@@ -893,12 +909,8 @@ impl<'a> GamWorkingModel<'a> {
         // not eligible for export.
         self.working_array_beta_bits.clear();
         let n = self.offset.len();
-        if self.workspace.eta_buf.len() != n {
-            self.workspace.eta_buf = Array1::zeros(n);
-        }
-        if self.workspace.delta_eta.len() != n {
-            self.workspace.delta_eta = Array1::zeros(n);
-        }
+        size_buffer(&mut self.workspace.eta_buf, n);
+        size_buffer(&mut self.workspace.delta_eta, n);
 
         // Compute δη = X·direction once into the workspace, then assemble
         // η_cand = η_current + δη in parallel.
@@ -999,12 +1011,9 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         self.working_array_beta_bits.clear();
         self.last_firth_hessian = None;
         let n = self.offset.len();
-        if self.workspace.eta_buf.len() != n {
-            self.workspace.eta_buf = Array1::zeros(n);
-        }
-        if self.workspace.matvec_buf.len() != n {
-            self.workspace.matvec_buf = Array1::zeros(n);
-        }
+        size_buffer(&mut self.workspace.eta_buf, n);
+        size_buffer(&mut self.workspace.matvec_buf, n);
+        size_buffer(&mut self.workspace.weighted_residual, n);
         let mut matvec_tmp = std::mem::take(&mut self.workspace.matvec_buf);
         self.transformed_matvec_into(beta, &mut matvec_tmp);
         self.workspace.eta_buf.assign(&self.offset);
@@ -1283,9 +1292,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // stabilization is applied only after X'WX + S has been assembled,
         // through the explicit matrix ridge below; changing individual row
         // weights would define a different likelihood surface.
-        if self.workspace.matvec_buf.len() != n {
-            self.workspace.matvec_buf = Array1::zeros(n);
-        }
+        size_buffer(&mut self.workspace.matvec_buf, n);
         self.workspace.matvec_buf.assign(&self.lasthessian_weights);
         let solver_weights = std::mem::take(&mut self.workspace.matvec_buf);
 
@@ -1464,10 +1471,6 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // and beta/state(current), so it was not a Newton or Fisher-scoring step
         // for any objective.
         self.refresh_working_arrays_for_state(beta, state, "square-root operand")?;
-        let stabilizing_floor = lm_d2
-            .iter()
-            .map(|&scale| loop_lambda * scale)
-            .fold(f64::INFINITY, f64::min);
         // Firth scoring is itself defined by the adjusted working residual.
         // Forming X'W(eta-z*) before solving discards digits whenever the
         // Jeffreys score cancels the ordinary score, even when the penalty is
@@ -1480,7 +1483,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         if augmented_root_represents_working_system(
             state.hessian_curvature,
             self.firth_bias_reduction,
-            self.penalty.requires_root_solve(stabilizing_floor),
+            self.penalty.requires_root_solve(),
             &self.lasthessian_weights,
         ) {
             let firth_hessian = if self.firth_bias_reduction {
@@ -1563,7 +1566,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         if !augmented_root_represents_working_system(
             state.hessian_curvature,
             self.firth_bias_reduction,
-            self.penalty.requires_root_solve(0.0),
+            self.penalty.requires_root_solve(),
             &self.lasthessian_weights,
         ) {
             return Ok(None);

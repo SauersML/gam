@@ -28,6 +28,7 @@ use crate::loop_guard::{
     RejectEscalator,
 };
 use faer::sparse::SparseColMat;
+use gam_linalg::LinalgError;
 use gam_linalg::sparse_exact::{
     factorize_sparse_spd, solve_sparse_spd_into, sparse_symmetric_upper_matvec_public,
 };
@@ -1119,10 +1120,18 @@ where
                                 .to_string(),
                         )
                     })?;
-                    let factor = factorize_sparse_spd(sparse_reg_ref)?;
-                    solve_sparse_spd_into(&factor, &state.gradient, &mut newton_direction)?;
-                    newton_direction.mapv_inplace(|g| -g);
-                    Ok(())
+                    match factorize_sparse_spd(sparse_reg_ref) {
+                        // More damping makes an indefinite curvature factor. Every
+                        // other refusal is about the pattern or the input.
+                        Err(error @ LinalgError::HessianNotPositiveDefinite { .. }) => {
+                            Err(error.into())
+                        }
+                        factor => {
+                            solve_sparse_spd_into(&factor?, &state.gradient, &mut newton_direction)?;
+                            newton_direction.mapv_inplace(|g| -g);
+                            Ok(())
+                        }
+                    }
                 }
             } else {
                 // Dense path: extract the concrete Array2 once — the compiler
