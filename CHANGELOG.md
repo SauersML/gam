@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Predictions near the boundary of a link's domain are means again.** A binomial fit with the log
+  link predicted probabilities above 1 (`eta = -0.1` with standard error 1 gave 1.49, now 0.34). With
+  the `inverse` link a mean fell to 0 as `eta` approached 0, below its own interval, and its standard
+  error dropped below the delta method's just before it became infinite. These means and those of
+  `inverse-squared` now average over a posterior that stays inside the domain. Rows more than about
+  six standard errors from the boundary keep their values to eight digits.
+
 - **The published standard error of a mean is its posterior standard deviation in every model.**
   Bernoulli marginal-slope, binomial location-scale and dispersion location-scale models (gamma,
   negative binomial, beta and Tweedie) published the slope `|dμ/dη|·SE(η)`, which vanishes where the

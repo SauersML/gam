@@ -9,6 +9,7 @@ use crate::quadrature::{
     probit_posterior_meanvariance, reciprocal_link_posterior_meanvariance, survival_posterior_mean, survival_posterior_meanvariance,
 };
 use crate::survival::lognormal_kernel::latent_cloglog_inverse_link_jet;
+use gam_math::half_line_normal::{ExponentialMoments, exponential_moments};
 use gam_problem::{
     InverseLink, LikelihoodSpec, LinkFunction, ResponseFamily,
     StandardLink,
@@ -284,8 +285,7 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
                 _,
             ) => {
                 // Identity is the plug-in, sqrt is `eta² + se²`, and the
-                // reciprocal links are the principal-value / positive-part
-                // means of the shared dispatcher.
+                // reciprocal links average over a law that stays on `η > 0`.
                 integrated_inverse_link_mean_and_derivative(
                     quadctx,
                     self.link_function(),
@@ -293,6 +293,9 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
                     se_eta,
                 )
                 .map(|v| v.mean)
+            }
+            (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Log)) => {
+                log_probability_moments(eta, se_eta).map(|moments| moments.mean)
             }
             (ResponseFamily::Binomial, InverseLink::Standard(_)) => {
                 integrated_inverse_link_mean_and_derivative(
@@ -396,6 +399,10 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::CLogLog)) => {
                 Ok(cloglog_posterior_meanvariance(quadctx, eta, se_eta))
             }
+            (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Log)) => {
+                log_probability_moments(eta, se_eta)
+                    .map(|moments| (moments.mean, moments.variance))
+            }
             (ResponseFamily::Binomial, InverseLink::Standard(_)) => {
                 // Remaining standard binomial links (LogLog, Cauchit, ...):
                 // integrate the family's ACTUAL inverse link through the shared
@@ -489,6 +496,9 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
                 Ok(gam_math::probability::normal_cdf(
                     -eta / (1.0 + se_eta * se_eta).sqrt(),
                 ))
+            }
+            (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Log)) => {
+                log_probability_moments(eta, se_eta).map(|moments| moments.complement)
             }
             // cloglog: 1 − μ = exp(−exp η), the survival term the survival path owns.
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::CLogLog)) => {
@@ -742,6 +752,31 @@ mod log_link_public_jet_tests {
         }
     }
 
+    /// A log-link probability stays a probability at every spread, and its complement is
+    /// the rest of one. `exp(eta + se²/2)` is 1.49 at the first row and 90 at the last.
+    #[test]
+    fn log_link_binomial_mean_is_a_probability() {
+        let quadctx = QuadratureContext::new();
+        let strategy = standard_strategy(ResponseFamily::Binomial, StandardLink::Log);
+        for (eta, se) in [(-0.1_f64, 1.0_f64), (-0.01, 0.5), (-2.0, 1.0), (-0.3, 0.1), (-1e-3, 3.0)] {
+            let mean = strategy.posterior_mean(&quadctx, eta, se).unwrap();
+            let (same_mean, variance) = strategy.posterior_meanvariance(&quadctx, eta, se).unwrap();
+            let complement = strategy.posterior_complement_mean(&quadctx, eta, se).unwrap();
+            let (lower, upper) = ((eta - 1.96 * se).exp(), (eta + 1.96 * se).exp().min(1.0));
+            assert!(lower < mean && mean < upper, "eta={eta} se={se}: mean {mean}");
+            assert!((mean + complement - 1.0).abs() <= 1e-14, "eta={eta} se={se}: {complement}");
+            assert_eq!(mean, same_mean);
+            assert!(variance > 0.0 && variance < mean * complement, "eta={eta} se={se}: {variance}");
+        }
+        // Far from the boundary the law is the normal, and the moments are log-normal.
+        let (eta, se) = (-4.0, 0.3);
+        let (mean, variance) = strategy.posterior_meanvariance(&quadctx, eta, se).unwrap();
+        let (exact_mean, exact_variance) = lognormal_meanvariance(eta, se);
+        assert!((mean / exact_mean - 1.0).abs() <= 1e-13);
+        assert!((variance / exact_variance - 1.0).abs() <= 1e-11);
+        assert!(strategy.posterior_mean(&quadctx, 0.0, se).is_err());
+    }
+
     /// Sqrt-link Gaussian/Gamma/inverse-Gaussian fits have a posterior mean,
     /// so they have the posterior variance `2se²(2eta² + se²)` of `η²` too.
     #[test]
@@ -763,6 +798,19 @@ mod log_link_public_jet_tests {
         }
     }
 
+}
+
+/// The moments of a log-link probability `exp(η)`, `η < 0`, on the law of a normal
+/// kept on that half-line. Averaged over the whole normal, `exp(eta + se²/2)` can
+/// exceed one.
+fn log_probability_moments(eta: f64, se_eta: f64) -> Result<ExponentialMoments, EstimationError> {
+    if !(eta.is_finite() && eta < 0.0 && se_eta.is_finite() && se_eta >= 0.0) {
+        return Err(EstimationError::InvalidInput(format!(
+            "a log-link probability requires a finite linear predictor eta < 0 and a finite \
+             nonnegative standard error; got eta = {eta}, se = {se_eta}"
+        )));
+    }
+    Ok(exponential_moments(-eta, se_eta))
 }
 
 /// Log-normal moments: `E[exp(η)] = exp(μ + σ²/2)`,
