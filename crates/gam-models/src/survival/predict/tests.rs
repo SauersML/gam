@@ -2182,6 +2182,29 @@ fn royston_parmar_cells_match_their_own_one_row_basis() {
     }
 }
 
+/// A single-hazard fit reports the criterion its smoothing selection minimizes. The parametric
+/// Weibull fit of `~ x` has no penalty and its shape is far from the bound, so there the criterion
+/// is the negative log-likelihood plus half the log-determinant of the Hessian.
+#[test]
+fn a_single_hazard_fit_reports_its_marginal_likelihood() {
+    use gam_linalg::faer_ndarray::FaerCholesky;
+    let data = royston_parmar_fixture(0x4613, false, false);
+    let config = crate::fit_orchestration::FitConfig {
+        survival_likelihood: Some("weibull".to_string()),
+        ..crate::fit_orchestration::FitConfig::default()
+    };
+    let model = royston_parmar_model(&data, &config);
+    let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+    assert!(fit.lambdas.is_empty(), "the parametric fit selects no smoothing");
+    let hessian = fit.geometry.as_ref().expect("geometry").penalized_hessian.as_array();
+    let factor = hessian.cholesky(faer::Side::Lower).expect("positive-definite Hessian");
+    let half_log_det: f64 = factor.diag().iter().map(|pivot| pivot.ln()).sum();
+    let score = fit.reml_score().expect("criterion");
+    let objective = fit.penalized_objective().expect("penalized objective");
+    assert_close(score, objective + half_log_det, "criterion");
+    assert_close(objective, -fit.log_likelihood_at_mode(), "penalized objective");
+}
+
 /// A joint cause-specific prediction: each cause's cell is the one its own one-row basis gives,
 /// the incidences and the overall survival sum to one, a time's incidence does not depend on the
 /// grid it is asked for on, and the posterior mean is the weighted sum of whole predictions at the

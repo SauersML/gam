@@ -2700,6 +2700,8 @@ fn survival_unified_fit_result(
     // gradient norm are inner quantities and must NOT be used for the outer.
     outer_iterations: usize,
     criterion_certificate: Option<gam_solve::estimate::OuterCriterionCertificate>,
+    // The smoothing criterion at the published ρ and mode.
+    reml_score: f64,
     // The analytic LAML ρ-Hessian at the selected ρ: the curvature the
     // smoothing correction inverts (#2912). `None` on the fixed-outer path.
     outer_hessian: Option<Array2<f64>>,
@@ -2759,12 +2761,16 @@ fn survival_unified_fit_result(
         log_lambdas.as_slice().unwrap_or(&[]),
         None,
     )?;
-    let reml_score = state.penalized_objective();
+    let penalized_objective = state.penalized_objective();
     gam_solve::estimate::validate_all_finite("survival fit beta", beta.iter().copied())?;
     gam_solve::estimate::validate_all_finite("survival fit lambdas", lambdas.iter().copied())?;
     gam_solve::estimate::ensure_finite_scalar("survival fit log_likelihood", state.log_likelihood)?;
     gam_solve::estimate::ensure_finite_scalar("survival fit deviance", state.deviance)?;
     gam_solve::estimate::ensure_finite_scalar("survival fit penalty", state.penalty_term)?;
+    gam_solve::estimate::ensure_finite_scalar(
+        "survival fit penalized objective",
+        penalized_objective,
+    )?;
     gam_solve::estimate::ensure_finite_scalar("survival fit reml_score", reml_score)?;
     gam_solve::estimate::ensure_finite_scalar(
         "survival fit gradient_norm",
@@ -3099,7 +3105,7 @@ fn survival_unified_fit_result(
         deviance,
         reml_score: Some(reml_score),
         stable_penalty_term: state.penalty_term,
-        penalized_objective: Some(reml_score),
+        penalized_objective: Some(penalized_objective),
         used_device: false,
         // The OUTER counts come from the smoothing selection, NOT the inner PIRLS
         // `summary` (#2301 defect D). When a certificate is present its projected
@@ -4314,6 +4320,21 @@ pub(crate) fn fit_survival_transformation_model(
         .update_state(&beta)
         .map_err(|err| FitFailure::from(err).context("failed to evaluate survival optimum"))?;
     let lambdas = Array1::from_iter(penalty_blocks.iter().map(|block| block.lambda));
+    // The fit reports the criterion the smoothing selection minimizes, read at the
+    // published mode, so fits of the same rows can be compared by their marginal
+    // likelihood. A fit with no smoothing coordinate has the same criterion. A
+    // stationary point where it has no value is a saddle, or leaves a coefficient
+    // direction unidentified, and is not a fit.
+    let (reml_score, _, _) = model
+        .unified_lamlobjective_and_rhogradient(
+            &beta,
+            &state,
+            &Array1::from_vec(rho_for_cache.clone()),
+            gam_problem::EvalMode::ValueOnly,
+        )
+        .map_err(|error| {
+            FitFailure::from(error).context("survival criterion at the fitted mode")
+        })?;
     let fitted_baseline_cfg =
         if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull && spec.timewiggle.is_none() {
             let time_beta = beta
@@ -4352,6 +4373,7 @@ pub(crate) fn fit_survival_transformation_model(
         &penalty_blocks,
         survival_outer_iterations,
         survival_outer_certificate,
+        reml_score,
         survival_outer_hessian,
         survival_outer_gradient,
         opts.coefficient_lower_bounds.as_ref(),
