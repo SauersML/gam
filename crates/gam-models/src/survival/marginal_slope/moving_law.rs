@@ -14,6 +14,11 @@
 //!    ([`JointLatentLawRuntime`]);
 //! 4. where the shape of some calibrated score moves on the span, the same nodes at
 //!    weights that move with it ([`JointLawShape`]).
+//!
+//! The arms share one calibration, linear in the marginal formula's terms, so their
+//! comparison is silent about a mean or variance those terms do not follow. Such a fit
+//! is recorded uncertified, with the scores that still move
+//! ([`movement_beyond_the_terms`]).
 
 use super::*;
 use super::joint_law_shape::dot;
@@ -21,7 +26,9 @@ use crate::bms::moving_law_rule::{
     MovingLawAnchor, MovingLawArm, MovingLawCandidates, MovingLawCertificate, MovingLawError,
     MovingLawFolds, MovingLawRowLaw, location_at, moving_law_row_losses,
 };
-use crate::bms::estimated_latent_law::{build_empirical_law_on_own_axis, conditional_law_evidence};
+use crate::bms::estimated_latent_law::{
+    build_empirical_law_on_own_axis, conditional_law_evidence, context_indicators,
+};
 use crate::bms::{
     ConditionalLawEvidence, ConditionalScoreCovariance, EmpiricalZGrid, LatentLawConsumed, LatentLawRefusal,
     LatentMeasureCalibration, LatentMeasureKind, LatentNormalAdequacy,
@@ -140,6 +147,42 @@ fn one_point(at: f64) -> MovingLawRowLaw {
     MovingLawRowLaw::Finite(EmpiricalZGrid { nodes: vec![at], weights: vec![1.0] })
 }
 
+/// The calibrated scores whose mean or variance still differs between groups of rows
+/// with like covariates, in words; `None` where none does. The groups are the contexts
+/// of one score's local law, and the level is shared by the two moments of every score.
+fn movement_beyond_the_terms(
+    calibrated: &Array2<f64>,
+    weights: &Array1<f64>,
+    features: ArrayView2<'_, f64>,
+    grid_size: usize,
+) -> Result<Option<String>, String> {
+    let contexts = match context_indicators(weights, features, grid_size) {
+        Ok(contexts) => contexts,
+        Err(reason) => {
+            return Ok(Some(format!(
+                "whether the calibrated scores still move with the covariates was not tested: {reason}"
+            )));
+        }
+    };
+    let mut moving = Vec::new();
+    for (index, score) in calibrated.columns().into_iter().enumerate() {
+        let evidence = conditional_law_evidence(&score.to_owned(), weights, Some(contexts.view()))?;
+        let level = evidence.alpha / (2 * calibrated.ncols()) as f64;
+        for (moment, p_value) in [("mean", evidence.mean_p_value), ("variance", evidence.variance_p_value)] {
+            if let Some(p_value) = p_value.filter(|&p_value| p_value < level) {
+                moving.push(format!("the {moment} of score {} (p = {p_value:.1e})", index + 1));
+            }
+        }
+    }
+    Ok((!moving.is_empty()).then(|| {
+        format!(
+            "calibrated linearly in the marginal formula's terms, the scores still move with the \
+             covariates: {}; give the marginal formula the terms they follow, such as a smooth",
+            moving.join(", ")
+        )
+    }))
+}
+
 /// `Σ̄` of a score vector, and the model of `Σ(a)` where it moves.
 type ScoreCovarianceFit = (MarginalSlopeCovariance, Option<ConditionalScoreCovariance>);
 
@@ -165,6 +208,8 @@ pub(crate) struct JointMovingLawCandidates {
     /// residual: the first score that fails it, or the first score.
     arms: Vec<(MovingLawArm, Option<LatentNormalAdequacy>)>,
     fitted: MovingLawArm,
+    /// What every arm leaves unfollowed ([`movement_beyond_the_terms`]).
+    unfollowed: Option<String>,
     calibrations: Vec<LatentMeasureCalibration>,
     /// Each calibrated score's own finite law, which the finite arm's fit records.
     grids: Vec<EmpiricalZGrid>,
@@ -250,6 +295,8 @@ impl JointMovingLawCandidates {
         if shape_moves {
             arms.push((MovingLawArm::Local, None));
         }
+        let unfollowed = movement_beyond_the_terms(calibrated, weights, features, grid_size)
+            .map_err(law("calibrated scores' test against the covariates"))?;
         let mut location = vec![(0.0, 1.0); n * k];
         for (col, map) in maps.iter().enumerate() {
             if let Some(map) = map {
@@ -332,6 +379,7 @@ impl JointMovingLawCandidates {
             evidence,
             arms,
             fitted,
+            unfollowed,
             calibrations: calibrations.to_vec(),
             grids,
             standard_units: vec![(0.0, 1.0); k],
@@ -397,8 +445,8 @@ impl JointMovingLawCandidates {
                 evidence: self.evidence.clone(),
                 arm,
                 contexts: 0,
+                uncertified: certificate.is_some().then(|| self.unfollowed.clone()).flatten(),
                 certificate,
-                uncertified: None,
             },
         }
     }
@@ -598,8 +646,8 @@ mod tests {
         }
     }
 
-    /// The arm the certificate chooses.
-    fn certified(residual: impl Fn(f64, f64) -> f64, finite: bool) -> Result<MovingLawArm, MovingLawError> {
+    /// The record of the arm the certificate chooses.
+    fn recorded(residual: impl Fn(f64, f64) -> f64, finite: bool) -> Result<LatentLawConsumed, MovingLawError> {
         let n = 6000;
         let (candidates, fitted, x) = two_scores(n, residual, finite);
         let losses = (0..n)
@@ -611,11 +659,28 @@ mod tests {
         let arms = MovingLawArms::Joint(Box::new(candidates));
         let record = arms.choice(arms.certify(&Array1::ones(n), &losses)?)?.consumed;
         record.require_recorded("save").expect("a certified fit is saved");
+        Ok(record)
+    }
+
+    /// The certified arm.
+    fn certified(residual: impl Fn(f64, f64) -> f64, finite: bool) -> Result<MovingLawArm, MovingLawError> {
+        let record = recorded(residual, finite)?;
         record.require_certified("use").expect("every joint arm has its certificate");
         match record {
             LatentLawConsumed::EstimatedMovingLaw { arm, .. } => Ok(arm),
             other => panic!("a joint arm is recorded as a moving law; got {other:?}"),
         }
+    }
+
+    /// Means that jump at `x = 0` beside a term linear in `x`: every arm misses them, so
+    /// the arms' comparison is quiet and the record says which score still moves.
+    #[test]
+    fn a_mean_the_terms_do_not_follow_is_not_certified_2949() {
+        let record = recorded(|g, x| g + 0.5 * x.signum(), false).expect("certificate");
+        let reason = record.uncertified_reason().expect("the scores' means still move");
+        assert!(reason.contains("the mean of score 1 (") && !reason.contains("variance"), "{reason}");
+        let refusal = record.require_certified("use").expect_err("not certified");
+        assert!(refusal.contains(reason), "{refusal}");
     }
 
     /// An exponential residual in standard units.

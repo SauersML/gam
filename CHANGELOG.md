@@ -4,8 +4,9 @@
   Where the third moment of a score still changes with the covariates after its mean and variance
   are taken out, the default used to name the score and anchor on one pooled shape. The joint law
   of the scores now has node weights that move with the covariates, and the cross-fitted
-  certificate chooses between it and the simpler laws. Saved models are version 46; a model
-  saved before has to be fitted again.
+  certificate chooses between it and the simpler laws. A score whose mean or variance moves in a
+  way the marginal formula's terms do not follow is named in a warning, and the fit is recorded
+  uncertified. Saved models are version 46; a model saved before has to be fitted again.
 - **An event-history fit no longer diverges at a high Gauss-Hermite order** (gam#4594). The filter
   carries the latent density between nodes as a polynomial in its logarithm, whose error grows like
   `exp(x²/2)` towards the edge of the grid and is then exponentiated. At order 33 ordinary cohorts

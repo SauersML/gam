@@ -304,12 +304,17 @@ pub(super) fn certify_moving_law(
         certificate.chosen.label(),
         certificate.summary()
     );
-    if certificate.chosen == certificate.fitted {
-        *consumed = arms.choice(certificate)?.consumed;
+    let (fitted, chosen) = (certificate.fitted, certificate.chosen);
+    let law = arms.choice(certificate)?;
+    if let Some(reason) = law.consumed.uncertified_reason() {
+        log::warn!("survival marginal-slope: the scores' law is not certified: {reason}");
+    }
+    if chosen == fitted {
+        *consumed = law.consumed;
         return Ok(None);
     }
-    let fitted_axes = arms.score_axes(certificate.fitted);
-    let chosen_axes = arms.score_axes(certificate.chosen);
+    let fitted_axes = arms.score_axes(fitted);
+    let chosen_axes = arms.score_axes(chosen);
     let mut hints = problem.extra.converged_hints(block_states);
     hints.slope_beta = slope_hint_across_score_axes(
         &problem.slope_topology,
@@ -323,7 +328,7 @@ pub(super) fn certify_moving_law(
         hints.score_warp_beta = None;
         hints.link_dev_beta = None;
     }
-    Ok(Some(SurvivalReSolve { law: arms.choice(certificate)?, hints }))
+    Ok(Some(SurvivalReSolve { law, hints }))
 }
 
 /// Whether prediction, which rebuilds the conditioning span `a(C)` from the resolved

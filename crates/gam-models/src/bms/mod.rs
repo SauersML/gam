@@ -991,8 +991,9 @@ pub enum LatentLawConsumed {
         /// certificate can be taken, which `uncertified` then names; a model is
         /// never persisted with neither.
         certificate: Option<MovingLawCertificate>,
-        /// Why there is no certificate: the anchor is one the certificate does not
-        /// evaluate, and `arm` is the arm the default fits first.
+        /// Why the law is not certified: the anchor is one the certificate does not
+        /// evaluate, and `arm` is the arm the default fits first; or every arm shares a
+        /// calibration that leaves some score's mean or variance moving.
         #[serde(default)]
         uncertified: Option<String>,
     },
