@@ -14,7 +14,10 @@ use crate::{
 use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::{resolve_offset_column, resolve_weight_column};
 use gam_models::inference::model::{FittedModel, PredictModelClass};
-use gam_models::inference::predict_input::build_predict_input_for_model;
+use gam_models::inference::predict_input::{
+    TransformationNormalQuantileGrid, build_predict_input_for_model,
+    build_transformation_normal_quantile_grid,
+};
 use gam_models::survival::construction::SurvivalLikelihoodMode;
 use gam_models::survival::predict::{
     require_saved_survival_likelihood_mode, saved_fit_result,
@@ -101,7 +104,7 @@ impl Prediction {
     }
 
     /// Appends the rows of `next`, which publishes the same columns.
-    fn extend(&mut self, next: Prediction) -> Result<(), String> {
+    pub(crate) fn extend(&mut self, next: Prediction) -> Result<(), String> {
         let names = |part: &Prediction| -> Vec<String> {
             part.columns.iter().map(|(name, _)| name.clone()).collect()
         };
@@ -299,6 +302,22 @@ impl<'a> RowInputs<'a> {
             &self.offset.slice(s![rows.clone()]).to_owned(),
             &self.noise_offset.slice(s![rows]).to_owned(),
             self.noise_offset_supplied,
+        )
+    }
+
+    /// The response law of a transformation-normal model at `rows`, under the coefficients of
+    /// `model`: this one, or a posterior draw of it.
+    pub(crate) fn transformation_normal_law(
+        &self,
+        model: &FittedModel,
+        rows: Range<usize>,
+    ) -> Result<TransformationNormalQuantileGrid, String> {
+        build_transformation_normal_quantile_grid(
+            model,
+            self.table.values.slice(s![rows.clone(), ..]),
+            self.col_map,
+            self.model.training_headers.as_ref(),
+            &self.offset.slice(s![rows]).to_owned(),
         )
     }
 }

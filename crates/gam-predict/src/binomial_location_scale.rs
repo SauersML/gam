@@ -656,7 +656,7 @@ mod tests {
             covariance: Some(covariance.clone()),
             inverse_link: InverseLink::Standard(StandardLink::Probit),
             link_wiggle: Some(SavedLinkWiggleRuntime {
-                knots: knots.to_vec(), degree: 3, penalty_metadata: None,
+                knots: knots.to_vec(), degree: 3,
                 beta: beta.iter().skip(2).copied().collect(), index_shift: None,
             }),
         };

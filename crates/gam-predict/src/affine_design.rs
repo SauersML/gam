@@ -452,7 +452,6 @@ mod tests {
         let runtime = SavedLinkWiggleRuntime {
             knots: knots.to_vec(),
             degree: 3,
-            penalty_metadata: None,
             beta: wiggle_beta,
             // A nonzero #2141 frozen-index shift, so the index is not the base.
             index_shift: Some(vec![0.12, -0.07]),

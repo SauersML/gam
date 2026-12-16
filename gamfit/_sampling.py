@@ -80,27 +80,9 @@ class PosteriorPredictive:
         """
         import numpy as np
 
-        from ._binding import rust_module
-        from ._exceptions import map_exception
-
         eta = np.ascontiguousarray(np.asarray(self.eta, dtype=np.float64))
-        try:
-            mean = np.ascontiguousarray(np.asarray(self.mean, dtype=np.float64))
-            parsed = rust_module().posterior_draw_bands(
-                eta,
-                mean,
-                float(level),
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        return {
-            "linear_predictor": np.asarray(parsed["linear_predictor"], dtype=float),
-            "linear_predictor_lower": np.asarray(parsed["linear_predictor_lower"], dtype=float),
-            "linear_predictor_upper": np.asarray(parsed["linear_predictor_upper"], dtype=float),
-            "posterior_mean": np.asarray(parsed["posterior_mean"], dtype=float),
-            "posterior_mean_lower": np.asarray(parsed["posterior_mean_lower"], dtype=float),
-            "posterior_mean_upper": np.asarray(parsed["posterior_mean_upper"], dtype=float),
-        }
+        mean = np.ascontiguousarray(np.asarray(self.mean, dtype=np.float64))
+        return _call("posterior_draw_bands", eta, mean, float(level))
 
     def __repr__(self) -> str:
         return (
@@ -307,22 +289,9 @@ class PosteriorSamples:
         self._need_model()
         h, r = self._normalize(new_data)
         samples = np.ascontiguousarray(np.asarray(self.samples, dtype=np.float64))
-        parsed = _call(
-            "posterior_predict_bands_table",
-            self._model,
-            h,
-            r,
-            samples,
-            float(level),
+        return _call(
+            "posterior_predict_bands_table", self._model, h, r, samples, float(level)
         )
-        return {
-            "linear_predictor": np.asarray(parsed["linear_predictor"], dtype=float),
-            "linear_predictor_lower": np.asarray(parsed["linear_predictor_lower"], dtype=float),
-            "linear_predictor_upper": np.asarray(parsed["linear_predictor_upper"], dtype=float),
-            "posterior_mean": np.asarray(parsed["posterior_mean"], dtype=float),
-            "posterior_mean_lower": np.asarray(parsed["posterior_mean_lower"], dtype=float),
-            "posterior_mean_upper": np.asarray(parsed["posterior_mean_upper"], dtype=float),
-        }
 
     def predict_draws(self, new_data: Any) -> PosteriorPredictive:
         import numpy as np

@@ -2768,51 +2768,11 @@ fn owned_row_major_f64(values: ArrayView2<'_, f64>) -> Array2<f64> {
     Array2::from_shape_fn(values.dim(), |index| values[index])
 }
 
-fn posterior_bands_payload_to_py(
-    py: Python<'_>,
-    payload: PosteriorPredictBandsPayload,
-) -> PyResult<Py<PyDict>> {
+fn draw_bands_to_py(py: Python<'_>, bands: gam_predict::Prediction) -> PyResult<Py<PyDict>> {
     let out = PyDict::new(py);
-    out.set_item(
-        "linear_predictor",
-        payload.linear_predictor.into_pyarray(py),
-    )?;
-    out.set_item(
-        "linear_predictor_lower",
-        payload.linear_predictor_lower.into_pyarray(py),
-    )?;
-    out.set_item(
-        "linear_predictor_upper",
-        payload.linear_predictor_upper.into_pyarray(py),
-    )?;
-    // The draw-averaged response is the posterior mean of the response and its
-    // quantiles are that estimand's credible band, so the band table carries
-    // the same names as `Model.predict`'s estimand-explicit schema (#2785):
-    // one estimand, one name, on both surfaces.
-    out.set_item("posterior_mean", payload.mean.into_pyarray(py))?;
-    out.set_item(
-        "posterior_mean_lower",
-        payload.mean_lower.into_pyarray(py),
-    )?;
-    out.set_item(
-        "posterior_mean_upper",
-        payload.mean_upper.into_pyarray(py),
-    )?;
-    out.set_item("model_class", payload.model_class)?;
-    out.set_item("family_kind", payload.family_kind)?;
-    Ok(out.unbind())
-}
-
-fn posterior_predict_result_to_py(
-    py: Python<'_>,
-    result: PosteriorPredictResult,
-) -> PyResult<Py<PyDict>> {
-    let out = PyDict::new(py);
-    out.set_item("eta", result.eta.into_pyarray(py))?;
-    out.set_item("mean", result.mean.into_pyarray(py))?;
-    out.set_item("model_class", result.model_class)?;
-    out.set_item("family_kind", result.family_kind)?;
-    out.set_item("link_spec", result.link_spec)?;
+    for (name, values) in bands.columns {
+        out.set_item(name, values.into_pyarray(py))?;
+    }
     Ok(out.unbind())
 }
 
@@ -2826,12 +2786,19 @@ fn posterior_predict_table(
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let source = rows.dataset.clone();
     let samples = owned_row_major_f64(samples.as_array());
-    let result = detach_py_result(py, "posterior_predict_table", move || {
-        posterior_predict_encoded_table_impl(&model, dataset, samples)
+    let out = PyDict::new(py);
+    out.set_item("model_class", prediction_model_class_label(&model))?;
+    out.set_item("family_kind", family_link_kind(&model_likelihood_spec(&model)))?;
+    out.set_item("link_spec", model_link_spec_json(&model).map_err(py_value_error)?)?;
+    let draws = detach_py_result(py, "posterior_predict_table", move || {
+        let table = dataset_with_model_schema_from_encoded(&model, &source)?;
+        gam_predict::predict_posterior_draws(&model, &table, samples.view())
     })?;
-    posterior_predict_result_to_py(py, result)
+    out.set_item("eta", draws.eta.into_pyarray(py))?;
+    out.set_item("mean", draws.mean.into_pyarray(py))?;
+    Ok(out.unbind())
 }
 
 #[pyfunction]
@@ -2845,12 +2812,13 @@ fn posterior_predict_bands_table(
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let source = rows.dataset.clone();
     let samples = owned_row_major_f64(samples.as_array());
-    let payload = detach_py_result(py, "posterior_predict_bands_table", move || {
-        posterior_predict_bands_encoded_table_impl(&model, dataset, samples, level)
+    let bands = detach_py_result(py, "posterior_predict_bands_table", move || {
+        let table = dataset_with_model_schema_from_encoded(&model, &source)?;
+        gam_predict::predict_posterior_draw_bands(&model, &table, samples.view(), level)
     })?;
-    posterior_bands_payload_to_py(py, payload)
+    draw_bands_to_py(py, bands)
 }
 
 #[pyfunction]
@@ -2862,10 +2830,10 @@ fn posterior_draw_bands(
 ) -> PyResult<Py<PyDict>> {
     let eta = owned_row_major_f64(eta.as_array());
     let mean = owned_row_major_f64(mean.as_array());
-    let payload = detach_py_result(py, "posterior_draw_bands", move || {
-        posterior_draw_bands_impl(eta, mean, level)
+    let bands = detach_py_result(py, "posterior_draw_bands", move || {
+        gam_predict::draw_bands(eta.view(), mean.view(), level)
     })?;
-    posterior_bands_payload_to_py(py, payload)
+    draw_bands_to_py(py, bands)
 }
 
 #[pyfunction]

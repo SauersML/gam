@@ -1356,7 +1356,6 @@ pub struct SavedLinkWiggleRuntime {
     /// Canonical penalty metadata is mandatory for standard fitted
     /// link-wiggles, whose posterior sampler consumes it. Other model classes
     /// do not expose the standard joint-wiggle sampling target.
-    pub penalty_metadata: Option<WigglePenaltyMetadata>,
     pub beta: Vec<f64>,
     /// Frozen-index mean-coordinate shift `s` (#2141). When present the predict
     /// layer evaluates the warp basis at the frozen index
@@ -4050,8 +4049,7 @@ impl FittedModel {
             }
         }
         let beta = block.beta.to_vec();
-        let penalty_metadata = payload.linkwiggle_penalty_metadata.clone();
-        if let Some(metadata) = penalty_metadata.as_ref() {
+        if let Some(metadata) = payload.linkwiggle_penalty_metadata.as_ref() {
             let canonical = canonical_wiggle_function_penalties(
                 &Array1::from_vec(knots.clone()),
                 degree,
@@ -4094,7 +4092,6 @@ impl FittedModel {
         Ok(Some(SavedLinkWiggleRuntime {
             knots,
             degree,
-            penalty_metadata,
             beta,
             index_shift,
         }))
@@ -7766,7 +7763,6 @@ mod tests {
         let runtime = SavedLinkWiggleRuntime {
             knots: vec![],
             degree: 0,
-            penalty_metadata: None,
             beta: vec![],
             index_shift: Some(vec![0.25, -0.5]),
         };
@@ -7783,7 +7779,6 @@ mod tests {
         let runtime = SavedLinkWiggleRuntime {
             knots: vec![],
             degree: 0,
-            penalty_metadata: None,
             beta: vec![],
             index_shift: Some(vec![0.25]),
         };

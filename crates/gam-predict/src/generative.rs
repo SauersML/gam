@@ -11,7 +11,6 @@ use gam_models::inference::generative::{
     GenerativeSpec, NoiseModel, family_noise_parameter, generativespec_from_predict,
 };
 use gam_models::inference::model::{FittedEstimator, FittedModel, PredictModelClass};
-use gam_models::inference::predict_input::build_transformation_normal_quantile_grid;
 use gam_models::inference::predict_io::PredictResult;
 use gam_models::survival::construction::SurvivalLikelihoodMode;
 use gam_models::survival::predict::{
@@ -44,14 +43,8 @@ pub fn generative_spec_for_saved_model(
     match class {
         PredictModelClass::Survival => window_law(model, table, col_map),
         PredictModelClass::TransformationNormal => {
-            let (offset, _) = PredictOptions::default().offsets(model, table, col_map)?;
-            let grid = build_transformation_normal_quantile_grid(
-                model,
-                table.values.view(),
-                col_map,
-                model.training_headers.as_ref(),
-                &offset,
-            )?;
+            let grid = RowInputs::new(model, table, col_map, &PredictOptions::default())?
+                .transformation_normal_law(model, 0..table.values.nrows())?;
             Ok(GenerativeSpec {
                 mean: grid.conditional_mean,
                 noise: NoiseModel::TransformationNormalQuantile { table: grid.table },

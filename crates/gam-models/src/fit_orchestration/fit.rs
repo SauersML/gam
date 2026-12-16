@@ -1489,7 +1489,6 @@ fn publish_raw_gaussian_location_scale_predictors(
             let runtime = SavedLinkWiggleRuntime {
                 knots: knots.to_vec(),
                 degree,
-                penalty_metadata: None,
                 beta: beta.clone(),
                 index_shift: None,
             };
