@@ -68,13 +68,18 @@
 //! with every level would never let it: at each fixed strength the test score
 //! rises with the candidate, but nothing orders the scores of two levels fitted
 //! at different strengths. The strengths of a count family are therefore selected
-//! on the augmented responses capped at the second largest of them. The cap is a
-//! function of the multiset of augmented responses, so the fitting map stays
-//! symmetric and the rank argument is untouched; the fit and the scores use the
-//! responses as they are. Once the candidate reaches the largest labeled count
-//! the capped responses no longer contain it, every larger level is fitted at one
-//! strength, and the frozen-penalty walk below decides them all and closes on its
-//! own tail.
+//! on the augmented responses rounded and then capped. Each count `y` is rounded
+//! down to a multiple of `⌊√y⌋`, by less than the spread of a Poisson count at
+//! that mean and not at all below 4, and the cap is the second largest rounded
+//! response. The rounding is one fixed function and the cap a function of the
+//! multiset of augmented responses, so the fitting map stays symmetric and the
+//! rank argument is untouched; the fit and the scores use the responses as they
+//! are. All candidates that round alike share one strength, so the levels up to
+//! `m` take about `3√m` searches and not `m`. Once the candidate reaches the
+//! step of the largest labeled count the capped responses no longer contain it
+//! and every larger level is fitted at one strength. Within a step, and from
+//! there on, the frozen-penalty walk below decides the levels together, and the
+//! last walk closes on its own tail.
 //!
 //! Re-selection applies to the families whose likelihood carries no nuisance
 //! parameter beside the strength — Bernoulli-logit and Poisson-log. The Gamma
@@ -82,8 +87,8 @@
 //! responses, so re-selecting the strength alone would move the asymmetry
 //! rather than remove it, and those rows keep their frozen-penalty refusal.
 //!
-//! Below the largest labeled count each level has its own strengths, so those
-//! levels share no score map and are decided one by one. Scaling the penalty
+//! Two steps of counts have different strengths and share no score map, so each
+//! is decided by its own walk. Scaling the penalty
 //! leaves its zero rows and columns zero, so the unpenalised intercept that the
 //! tail argument needs is the same column at every strength.
 //!
@@ -110,9 +115,9 @@
 //!
 //! * Bernoulli: both levels `{0, 1}` are tested, each at its own `ρ̂(z)` when
 //!   the map re-selects.
-//! * Poisson under the honest map: the levels below the largest labeled count
-//!   are decided one by one, each at its own `ρ̂(z)`; the levels from it on share
-//!   one `ρ̂` and are walked as the frozen counts are.
+//! * Poisson under the honest map: the levels are walked as the frozen counts
+//!   are, one step of counts with its own `ρ̂` at a time, and the levels from the
+//!   step of the largest labeled count on in one walk.
 //! * Poisson (frozen) and NB: the counts are walked in the test-score coordinate, from
 //!   the score of the count `0` up to a tail score derived from the data,
 //!   beyond which no count can be in the set:
@@ -547,6 +552,14 @@ struct LamlJet {
     gradient: Array1<f64>,
     hessian: Array2<f64>,
     beta: Array1<f64>,
+}
+
+/// The first and the last of the counts that share the strengths of the count `y`. The first is `y`
+/// rounded down to a multiple of `⌊√y⌋`, which is less than a Poisson standard deviation away.
+fn strength_step(y: f64) -> (f64, f64) {
+    let width = y.sqrt().floor().max(1.0);
+    let first = width * (y / width).floor();
+    (first, (first + width).min((width + 1.0).powi(2)) - 1.0)
 }
 
 /// The maximal runs of consecutive integers that `runs` of integers cover, sorted.
@@ -1181,7 +1194,7 @@ impl GlmFullConformalSubstrate {
         let k_max = (tau - u_tie).floor() as usize;
         let twin = self.twin_rows(row);
         if self.family != ConformalGlmFamily::BernoulliLogit {
-            return self.count_set(row, tau, u_tie, k_max, &twin, 0.0);
+            return self.count_set(row, tau, u_tie, k_max, &twin, (0.0, f64::INFINITY));
         }
         merged_runs(
             [0.0, 1.0]
@@ -1207,10 +1220,11 @@ impl GlmFullConformalSubstrate {
     /// the certified solve at that penalty. Returns the reason when a selection
     /// does not complete; there is no frozen-fit substitution.
     ///
-    /// Both Bernoulli levels, and every count below the largest labeled one, are
-    /// decided one by one. The counts from the largest labeled one on share the
-    /// strengths selected at it ([`Self::selection_cap`]), so
-    /// [`Self::count_set`] decides them at that one penalty.
+    /// The counts of one [`strength_step`] share their strengths, and so do all
+    /// counts from the step of the largest labeled one on
+    /// ([`Self::selection_cap`]), so [`Self::count_set`] decides each such range at
+    /// one penalty. A level alone in its step, as both Bernoulli levels are, is
+    /// decided by its own solve.
     fn honest_discrete_set(
         &self,
         reselection: &Reselection,
@@ -1222,41 +1236,50 @@ impl GlmFullConformalSubstrate {
             return Ok(self.family.whole_support());
         }
         let twin = self.twin_rows(row);
-        let shared_from = match self.family {
-            ConformalGlmFamily::BernoulliLogit => None,
-            _ => Some(self.y.iter().fold(0.0_f64, |largest, &y| largest.max(y))),
+        let k_max = (tau - u_tie).floor() as usize;
+        let counts = self.family != ConformalGlmFamily::BernoulliLogit;
+        let shared_from = if counts {
+            let largest = self.y.iter().fold(0.0_f64, |largest, &y| largest.max(y));
+            strength_step(largest).0
+        } else {
+            2.0
         };
         let mut runs = Vec::new();
         let mut z = 0.0;
-        while z < shared_from.unwrap_or(2.0) {
+        while z < shared_from {
+            let (_, last) = strength_step(z);
             let refit = self.reselected(reselection, row, z)?;
-            if refit.count_member(row, z, u_tie, &twin, tau) {
+            if last > z {
+                runs.extend(refit.count_set(row, tau, u_tie, k_max, &twin, (z, last)));
+            } else if refit.count_member(row, z, u_tie, &twin, tau) {
                 runs.push(ConformalInterval::closed(z, z));
             }
-            z += 1.0;
+            z = last + 1.0;
         }
-        if let Some(from) = shared_from {
-            let k_max = (tau - u_tie).floor() as usize;
-            let refit = self.reselected(reselection, row, from)?;
-            runs.extend(refit.count_set(row, tau, u_tie, k_max, &twin, from));
+        if counts {
+            let refit = self.reselected(reselection, row, shared_from)?;
+            let range = (shared_from, f64::INFINITY);
+            runs.extend(refit.count_set(row, tau, u_tie, k_max, &twin, range));
         }
         Ok(merged_runs(runs))
     }
 
-    /// The cap on the augmented responses the strengths of level `z` are selected
-    /// on: for a count family their second largest, or their largest when only one
-    /// is positive, so that a positive count remains; none for Bernoulli.
+    /// The cap on the rounded augmented responses the strengths of level `z` are
+    /// selected on: for a count family their second largest, or their largest when
+    /// only one is positive, so that a positive count remains; none for Bernoulli.
     ///
     /// It is a function of the multiset of the `n + 1` responses, so selecting on
-    /// the capped responses treats the test row as every other row. For every
-    /// `z ≥ max_i y_i > 0` it is `max_i y_i`, the capped responses are the labeled
-    /// ones and that cap, and the selection no longer depends on `z`.
+    /// the capped responses treats the test row as every other row. For every `z`
+    /// from the step of `max_i y_i > 0` on it is the first count of that step, the
+    /// capped responses are the labeled ones and that cap, and the selection no
+    /// longer depends on `z`.
     fn selection_cap(&self, z: f64) -> f64 {
         if self.family == ConformalGlmFamily::BernoulliLogit {
             return f64::INFINITY;
         }
-        let (mut largest, mut second) = (z, 0.0);
+        let (mut largest, mut second) = (strength_step(z).0, 0.0);
         for &y in &self.y {
+            let y = strength_step(y).0;
             if y > largest {
                 (largest, second) = (y, largest);
             } else if y > second {
@@ -1316,9 +1339,10 @@ impl GlmFullConformalSubstrate {
     }
 
     /// `ρ̂(z) ∈ R^K`: a certified local Laplace-REML solution for the augmented
-    /// rows of level `z` over `Σ_k e^{ρ_k} S_k`, their responses capped at
-    /// [`Self::selection_cap`], with the fitted coefficients at it (gam#4103). It
-    /// comes from the outer engine's own start, and a failure propagates.
+    /// rows of level `z` over `Σ_k e^{ρ_k} S_k`, their responses rounded to the
+    /// start of their [`strength_step`] and capped at [`Self::selection_cap`], with
+    /// the fitted coefficients at it (gam#4103). It comes from the outer engine's
+    /// own start, and a failure propagates.
     ///
     /// Each coordinate is bounded to its #2812 resolvability interval against
     /// the augmented Gram, the workspace's per-coordinate reading of a component
@@ -1373,9 +1397,10 @@ impl GlmFullConformalSubstrate {
         );
         let context = format!("{family} honest full conformal at z={z}");
         let cap = self.selection_cap(z);
-        let level = z.min(cap);
+        let selected_on = |y: f64| strength_step(y).0.min(cap);
+        let level = selected_on(z);
         let capped = Self {
-            y: self.y.mapv(|y| y.min(cap)),
+            y: self.y.mapv(selected_on),
             ..self.clone()
         };
         let evaluate = |warm: &mut Array1<f64>,
@@ -1626,10 +1651,10 @@ impl GlmFullConformalSubstrate {
     }
 
     /// Certified walk over the test-score coordinate for the count families, for
-    /// the counts from `from` on.
+    /// the counts `from..=to`, where `to` may be infinite.
     ///
     /// The candidate counts map increasingly onto test scores `s ∈ [s(from),
-    /// s_tail]`, and the response fit at `z` is the tilt fit at `s = u_*(z)`,
+    /// min(s(to), s_tail)]`, and the response fit at `z` is the tilt fit at `s = u_*(z)`,
     /// so the score interval is bisected as in [`Self::continuous_set`], one
     /// solve deciding a whole sub-interval. A run of member pieces covers the
     /// counts strictly inside the images of its end scores, each mapped by its
@@ -1644,19 +1669,25 @@ impl GlmFullConformalSubstrate {
         u_tie: f64,
         k_max: usize,
         twin: &[bool],
-        from: f64,
+        (from, to): (f64, f64),
     ) -> Vec<ConformalInterval> {
-        let whole = vec![ConformalInterval::closed(from, f64::INFINITY)];
-        let Some(s_top) = self.count_score_tail(row, k_max) else {
+        let whole = vec![ConformalInterval::closed(from, to)];
+        // The test score of one count between its certified ends, with the fit.
+        let score_of = |z: f64| {
+            let node = self.solve(row, Augmentation::Response(z), &self.warm_start).ok()?;
+            let error = 2.0 * node.weight_star * node.lever_star * node.error;
+            let ends = (node.score_star - error, node.score_star + error);
+            node.certifies(node.error).then_some((ends, node.beta))
+        };
+        let tail = self.count_score_tail(row, k_max);
+        let end = if to.is_finite() {
+            score_of(to).map(|((_, highest), _)| tail.map_or(highest, |tail| tail.min(highest)))
+        } else {
+            tail
+        };
+        let (Some(s_top), Some(((mut s_bot, _), start))) = (end, score_of(from)) else {
             return whole;
         };
-        let Ok(base) = self.solve(row, Augmentation::Response(from), &self.warm_start) else {
-            return whole;
-        };
-        if !base.certifies(base.error) {
-            return whole;
-        }
-        let mut s_bot = base.score_star - 2.0 * base.weight_star * base.lever_star * base.error;
         // NB scores exceed `−θ`, where `z(s)` stops increasing in `η_*`.
         if let ConformalGlmFamily::NegativeBinomialLog { theta } = self.family {
             s_bot = s_bot.max(-theta);
@@ -1681,7 +1712,7 @@ impl GlmFullConformalSubstrate {
             warm: Array1<f64>,
         }
         let mut leaves = Vec::<Leaf>::new();
-        let mut stack = vec![(s_bot, s_top, base.beta)];
+        let mut stack = vec![(s_bot, s_top, start)];
         while let Some((a, b, warm)) = stack.pop() {
             let m = 0.5 * (a + b);
             let half = 0.5 * (b - a);
@@ -1691,7 +1722,7 @@ impl GlmFullConformalSubstrate {
                 s_lo: a,
                 s_hi: b,
                 z_lo: from,
-                z_hi: f64::INFINITY,
+                z_hi: to,
                 warm,
             };
             let node = match self.solve(row, Augmentation::Tilt(m), &warm) {
@@ -1756,8 +1787,8 @@ impl GlmFullConformalSubstrate {
                     .response_enclosure(node.eta_star - slack, node.eta_star + slack, s, s),
             )
         };
-        // Counts `lo..=hi` of a real range, from `from` on.
-        let counts = |lo: f64, hi: f64| (lo.max(from).ceil(), hi.floor());
+        // The counts `lo..=hi` of a real range that lie in `from..=to`.
+        let counts = |lo: f64, hi: f64| (lo.max(from).ceil(), hi.min(to).floor());
         let mut ranges = Vec::<ConformalInterval>::new();
         let mut exact = Vec::<f64>::new();
         let push_exact = |lo: f64, hi: f64, exact: &mut Vec<f64>| {
@@ -1803,13 +1834,13 @@ impl GlmFullConformalSubstrate {
                         }
                         None => last.z_hi.floor(),
                     };
-                    ranges.push(ConformalInterval::closed(lo.max(from), hi));
+                    ranges.push(ConformalInterval::closed(lo.max(from), hi.min(to)));
                 }
             }
             i = j + 1;
         }
         for (i, &is_twin) in twin.iter().enumerate() {
-            if is_twin && self.y[i] >= from {
+            if is_twin && (from..=to).contains(&self.y[i]) {
                 exact.push(self.y[i]);
             }
         }
@@ -3420,8 +3451,26 @@ mod reselection_tests {
         }
     }
 
-    /// Levels below the largest labeled count select strengths of their own;
-    /// from it on they all select one, which is what lets the walk end.
+    /// The steps partition the counts, a count and its step's first one are less than a Poisson
+    /// standard deviation apart, and the counts up to `m` have about `3√m` steps.
+    #[test]
+    fn strength_steps_partition_the_counts_within_their_own_spread() {
+        let (mut first, mut steps) = (0.0, 0);
+        while first <= 50_000.0 {
+            let (_, last) = strength_step(first);
+            assert!(last >= first && last - first < first.sqrt().max(1.0), "{first}..={last}");
+            for y in [first, last] {
+                assert_eq!(strength_step(y), (first, last));
+            }
+            assert!(first >= 4.0 || first == last, "{first}..={last}");
+            first = last + 1.0;
+            steps += 1;
+        }
+        assert!(steps <= 3 * 224, "{steps} steps");
+    }
+
+    /// Levels below the step of the largest labeled count select strengths of their
+    /// own; from it on they all select one, which is what lets the walk end.
     #[test]
     fn poisson_strengths_stop_moving_at_the_largest_labeled_count() {
         let sub = poisson_fixture(1., Array1::zeros(2));
@@ -3438,7 +3487,9 @@ mod reselection_tests {
         for z in [7., 40., 1e6] {
             assert_eq!(rho(z), shared, "z={z}");
         }
-        assert_eq!([0., 5., 6., 7.].map(|z| sub.selection_cap(z)), [5., 5., 6., 6.]);
+        // Five rounds to four.
+        assert_eq!([0., 5., 6., 7.].map(|z| sub.selection_cap(z)), [4., 4., 6., 6.]);
+        assert_eq!(rho(4.), rho(5.));
         let mut lone = sub.clone();
         lone.y.fill(0.);
         lone.y[4] = 3.;
@@ -3480,6 +3531,42 @@ mod reselection_tests {
                 assert!(end < 60., "x={x} U={u_tie}: the set runs to {end}");
             }
         }
+    }
+
+    /// Counts in the hundreds, whose steps are up to 24 counts wide: the walk over each step
+    /// decides every count as that count's own solve does.
+    #[test]
+    fn a_step_of_counts_is_decided_as_each_of_its_counts() {
+        let mut sub = poisson_fixture(1., Array1::zeros(2));
+        sub.y.mapv_inplace(|y| (60. * y + 7. * y * y).round());
+        let selected = sub.reselection.as_ref().unwrap();
+        let (alpha, u_tie) = (0.3, 0.6);
+        let tau = conformal_rank_threshold(alpha, sub.n() + 1);
+        let star = array![1., 0.35];
+        let row = TestRow { x: &star, offset: 0. };
+        let twin = sub.twin_rows(&row);
+        let set = sub.prediction_set_with_uniform(&star, 0., alpha, u_tie).unwrap();
+        let end = set.intervals.last().map_or(0., |run| run.hi);
+        assert!(end > 20. && end < 600., "{:?}", set.intervals);
+        let (mut first, mut members) = (0., 0);
+        while first <= 620. {
+            let (_, last) = strength_step(first);
+            let refit = sub.reselected(selected, &row, first).unwrap();
+            let mut z = first;
+            while z <= last {
+                let member = refit.count_member(&row, z, u_tie, &twin, tau);
+                members += usize::from(member);
+                assert_eq!(
+                    set.intervals.iter().any(|run| run.contains(z)),
+                    member,
+                    "z={z}: {:?}",
+                    set.intervals
+                );
+                z += 1.;
+            }
+            first = last + 1.;
+        }
+        assert!(members > 20, "{:?}", set.intervals);
     }
 
     /// [`two_penalty_honest_set_covers_at_its_rank_4103`] for counts: every split
