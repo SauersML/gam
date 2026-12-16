@@ -66,18 +66,24 @@ pub(crate) fn joint_rho_resolvability_domain(
     (lower, upper)
 }
 
-/// [`joint_rho_resolvability_domain`] with room below the strengths `incumbent` was fitted at. A
-/// Gaussian fit can leave the ridge of a steep linear term far below the data's curvature, and a
-/// search that started by raising it would flatten the smooths beside it.
+/// [`joint_rho_resolvability_domain`] for a search that starts from `incumbent`. The ridge of a
+/// very steep linear term keeps the room it had there
+/// ([`lower_past_energy`](gam_solve::estimate::rho_domain::lower_past_energy)).
 fn joint_rho_domain_around(
-    incumbent: &Array1<f64>,
+    incumbent: &UnifiedFitResult,
     design: &DesignMatrix,
     penalties: &[gam_terms::smooth::BlockwisePenalty],
+    rho_dim: usize,
 ) -> (Array1<f64>, Array1<f64>) {
-    let (mut lower, upper) = joint_rho_resolvability_domain(design, penalties, incumbent.len());
-    lower.zip_mut_with(incumbent, |edge, &rho| {
-        *edge = edge.min(rho + gam_problem::log_gradient_resolution()).max(gam_problem::LOG_STRENGTH_MIN);
-    });
+    let (mut lower, upper) = joint_rho_resolvability_domain(design, penalties, rho_dim);
+    // A family without one dispersion has no variance that an energy could be added to.
+    if let Ok(variance) = incumbent.dispersion_phi() {
+        for (edge, penalty) in lower.iter_mut().zip(penalties) {
+            let beta = incumbent.beta.slice(s![penalty.col_range.clone()]);
+            let energy = beta.dot(&penalty.local.dot(&beta));
+            *edge = gam_solve::estimate::rho_domain::lower_past_energy(*edge, variance, energy);
+        }
+    }
     (lower, upper)
 }
 
@@ -590,7 +596,7 @@ fn exact_joint_spatial_seed(
     // where its search stopped (#2954).
     let rho_seed = best.fit.search_seed_log_lambdas();
     let (rho_lower, rho_upper) =
-        joint_rho_domain_around(&rho_seed, &best.design.design, &best.design.penalties);
+        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim);
     let setup = ExactJointHyperSetup::new(
         rho_seed,
         rho_lower,
@@ -5148,7 +5154,7 @@ fn try_exact_joint_latent_coord_optimization(
     // (#4265).
     let rho_seed = theta0.slice(s![..rho_dim]).to_owned();
     let (rho_lower, rho_upper) =
-        joint_rho_domain_around(&rho_seed, &best.design.design, &best.design.penalties);
+        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim);
     let rho_seed = ExactJointHyperSetup::project_rho_seed(rho_seed, &rho_lower, &rho_upper);
     theta0.slice_mut(s![..rho_dim]).assign(&rho_seed);
     lower.slice_mut(s![..rho_dim]).assign(&rho_lower);
