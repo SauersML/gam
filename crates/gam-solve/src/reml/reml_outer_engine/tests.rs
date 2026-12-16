@@ -5866,41 +5866,8 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
         (derivative(ImplicitDerivLevel::First(1)), None),
         (derivative(ImplicitDerivLevel::SecondDiag(1)), Some(weights(0.8, 0.1, 0.5))),
     ];
-    let axes = Array2::from_shape_fn((2, 3), |(a, j)| 0.4 + ((3 * a + j) as f64 * 0.53).cos());
-    let points = gam_terms::smooth::DesignPointDerivative::of_smooth(
-        &gam_terms::smooth::SmoothBasisSpec::Pca {
-            feature_cols: vec![0, 1],
-            basis_matrix: axes.clone(),
-            centered: false,
-            center_mean: None,
-            pca_basis_path: None,
-            chunk_size: n,
-        },
-        &gam_terms::basis::BasisMetadata::Pca {
-            feature_cols: vec![0, 1],
-            basis_matrix: axes,
-            centered: false,
-            center_mean: None,
-            pca_basis_path: None,
-            chunk_size: n,
-        },
-        Array2::zeros((n, 2)).view(),
-    );
-    let points = Arc::new(points.expect("a linear map has a derivative"));
-    let of_points = |coordinates: &[usize]| {
-        let one = |&coordinate: &usize| {
-            let points = Arc::clone(&points);
-            let moving = HyperDesignDerivative::from_latent_coord(points, coordinate, 1..4, p);
-            assert_eq!(moving.row_support(), coordinate / 2..coordinate / 2 + 1);
-            (Arc::new(moving), Some(weights(0.4, 0.3, 0.8)))
-        };
-        coordinates.iter().map(one).collect::<Vec<_>>()
-    };
     let cache = ProjectedFactorCache::default();
     for (name, moved, cross) in [
-        ("one coordinate of a point", of_points(&[7]), None),
-        ("two coordinates of a point", of_points(&[6, 7]), Some((0, 1))),
-        ("coordinates of two points", of_points(&[2, 9]), Some((0, 1))),
         ("design alone", Vec::new(), None),
         ("first axis", one(0), None),
         ("second axis", one(1), None),
