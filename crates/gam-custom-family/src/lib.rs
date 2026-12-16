@@ -57,7 +57,6 @@ pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     active_constraint_tangent_geometry,
     compute_block_penalty_logdet_derivs,
     compute_efs_update,
-    compute_hybrid_efs_update,
     hessian_factorization_geometric_scale,
     positive_eigenvalue_threshold,
 };
