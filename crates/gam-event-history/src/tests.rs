@@ -15,7 +15,7 @@ use super::family::{
     RankStart, fit_event_history, fit_event_history_formulas,
 };
 use super::forecast::{ForecastRequest, FutureSegment, PopulationForecastRequest, SpellPit, pit_uniform_distance};
-use super::posterior::PosteriorDraws;
+use super::posterior::CoefficientPosterior;
 use super::predictor::EventHistoryPredictor;
 use super::marginal::{Coefficients, Evaluation, SubjectInputs, SubjectOutput, subject_marginal};
 use super::scalar::{Jet, OneSeed, Rows, TwoSeed};
@@ -1023,6 +1023,81 @@ fn linear_spec() -> TermCollectionSpec {
         smooth_terms: Vec::new(),
         level: Default::default(),
     }
+}
+
+/// The information behind Jeffreys' prior and every derivative of it the engine
+/// reads, each against central differences of the one before.
+#[test]
+fn the_information_behind_jeffreys_prior_matches_its_derivatives() {
+    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
+    use gam_problem::ParameterBlockSpec;
+    use gam_problem::custom_family::CustomFamily;
+    let mut cohort = simulate_cohort(6, 3.0, -0.5, 0.4, 0.8, 0.5, 11);
+    cohort.validate().expect("valid");
+    let nodes = Arc::new(expand_nodes(&cohort, 3, 0).expect("nodes"));
+    let design = Array2::from_shape_fn((nodes.total_nodes, 2), |(row, j)| {
+        if j == 0 { 1.0 } else { nodes.node_data[[row, 0]] }
+    });
+    let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
+    let family = EventHistoryFamily::new(
+        nodes, vec![Arc::new(design.clone())], 0, 3, cohort.time_scale(), Vec::new(), tolerance,
+    )
+    .expect("family");
+    let specs = [ParameterBlockSpec {
+        name: "mark".to_string(),
+        design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(design.clone()))),
+        offset: Array1::zeros(design.nrows()),
+        penalties: Vec::new(),
+        nullspace_dims: Vec::new(),
+        initial_log_lambdas: Array1::zeros(0),
+        initial_beta: None,
+        gauge_priority: 150,
+        jacobian_callback: None,
+        stacked_design: None,
+        stacked_offset: None,
+    }];
+    let states = |beta: &Array1<f64>| vec![ParameterBlockState { beta: beta.clone(), eta: design.dot(beta) }];
+    let read = |matrix: Result<Option<Array2<f64>>, String>| matrix.expect("evaluated").expect("supplied");
+    let beta = array![-0.4, 0.3];
+    let (u, v) = (array![0.7, -0.2], array![-0.1, 0.9]);
+    let weight = array![[1.0, 0.3], [0.3, -2.0]];
+    let axes = [array![1.0, 0.0], array![0.0, 1.0]];
+    let check = |what: &str, exact: &Array2<f64>, of: &dyn Fn(&Array1<f64>) -> Array2<f64>, along: &Array1<f64>| {
+        let h = 1e-4;
+        let difference = (of(&(&beta + &(along * h))) - of(&(&beta - &(along * h)))) / (2.0 * h);
+        let largest = |matrix: &Array2<f64>| matrix.iter().fold(0.0_f64, |most, x| most.max(x.abs()));
+        let gap = largest(&(exact - &difference));
+        assert!(gap < 1e-6 * largest(exact), "{what}: {exact} against {difference}");
+    };
+
+    let information = |at: &Array1<f64>| read(family.joint_jeffreys_information_with_specs(&states(at), &specs));
+    let first = |at: &Array1<f64>| {
+        read(family.joint_jeffreys_information_directional_derivative_with_specs(&states(at), &specs, &u))
+    };
+    let second = |at: &Array1<f64>, a: &Array1<f64>, b: &Array1<f64>| {
+        read(family.joint_jeffreys_information_second_directional_derivative_with_specs(&states(at), &specs, a, b))
+    };
+    check("first", &first(&beta), &information, &u);
+    check("second", &second(&beta, &u, &v), &first, &v);
+    let third = family.jeffreys_third_information_derivative().expect("supplied");
+    let third = third.third_directional_all_axes(&states(&beta), &specs, &u, &v).expect("evaluated").expect("supplied");
+    for (matrix, axis) in third.iter().zip(&axes) {
+        check("third", matrix, &|at| second(at, &u, &v), axis);
+    }
+
+    let trace = |at: &Array1<f64>| {
+        read(family.joint_jeffreys_information_contracted_trace_hessian_with_specs(&states(at), &specs, &weight))
+    };
+    let contracted = Array2::from_shape_fn((2, 2), |(a, b)| (&weight * &second(&beta, &axes[a], &axes[b])).sum());
+    let largest_gap = (&trace(&beta) - &contracted).iter().fold(0.0_f64, |most, x| most.max(x.abs()));
+    assert!(largest_gap < 1e-12 * trace(&beta).sum().abs(), "{} against {contracted}", trace(&beta));
+    let completion = family.jeffreys_completion_outer_derivatives().expect("supplied");
+    let along = |at: &Array1<f64>| {
+        read(completion.contracted_trace_hessian_directional(&states(at), &specs, &weight, &u))
+    };
+    check("trace, first", &along(&beta), &trace, &u);
+    let twice = read(completion.contracted_trace_hessian_second_directional(&states(&beta), &specs, &weight, &u, &v));
+    check("trace, second", &twice, &along, &v);
 }
 
 #[test]
@@ -2447,7 +2522,9 @@ fn the_weighted_interpolation_norm_stays_small_as_the_order_grows() {
 
 /// A start that carries the given atoms, no mark coefficients and no new atom.
 fn atoms_start(loadings: Vec<f64>, log_rates: Vec<f64>, log_lambdas: Vec<f64>, rate_held: Vec<bool>) -> RankStart {
-    RankStart { mark_betas: Vec::new(), log_noise: None, loadings, log_rates, log_lambdas, rate_held, atom: None }
+    RankStart {
+        mark_betas: Vec::new(), log_noise: None, loadings, log_rates, log_lambdas, rate_held, jeffreys: None, atom: None,
+    }
 }
 
 /// At zero loading the curvature in the loading is a quadratic form in the
@@ -3103,13 +3180,20 @@ fn predictor_of(fit: &EventHistoryFit, cohort: &EventHistoryCohort) -> EventHist
     EventHistoryPredictor::of(fit, cohort).expect("a predictor of the fit")
 }
 
+/// A Gaussian posterior of the coefficients.
+fn gaussian(covariance: &Array2<f64>) -> CoefficientPosterior {
+    let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
+    let symmetric = |direction: &Array1<f64>| Ok(Array2::zeros((direction.len(), direction.len())));
+    CoefficientPosterior::of(covariance, tolerance, symmetric).expect("a posterior")
+}
+
 /// The predictor of a fit with a posterior that spreads nowhere: it forecasts
 /// at the fitted coefficients, where the fixtures have closed forms, and
 /// resolves them to `√ε`.
 fn at_the_fit(fit: &EventHistoryFit, cohort: &EventHistoryCohort) -> EventHistoryPredictor {
     let mut predictor = predictor_of(fit, cohort);
     let width = predictor.coefficients().len();
-    predictor.draws = PosteriorDraws::of(&Array2::zeros((width, width))).expect("no directions");
+    predictor.document.posterior = gaussian(&Array2::zeros((width, width)));
     predictor
 }
 
@@ -3301,7 +3385,7 @@ fn a_forecast_under_a_very_wide_posterior_accounts_for_everyone() {
     for d in 0..2 {
         covariance[[d, d]] = 25.0;
     }
-    predictor.draws = PosteriorDraws::of(&covariance).expect("two directions");
+    predictor.document.posterior = gaussian(&covariance);
     let f = constant_hazard_population(&predictor, &[1.0 / (rates[0] + rates[1])]);
     let mass = f.survival[0] + f.expected_counts[[0, 0]] + f.expected_counts[[0, 1]];
     assert!((mass - 1.0).abs() < 1e-12, "survival and terminal incidences average to {mass}");
@@ -3315,7 +3399,7 @@ fn a_forecast_under_a_very_wide_posterior_accounts_for_everyone() {
 fn a_coefficient_in_small_units_keeps_its_posterior_direction() {
     let draws = |unit: f64| {
         let covariance = array![[1.0, 0.5 * unit], [0.5 * unit, unit * unit]];
-        PosteriorDraws::of(&covariance).expect("two directions").steps
+        gaussian(&covariance).steps
     };
     let (small, one) = (draws(1e-9), draws(1.0));
     assert_eq!(small.ncols(), 2);
@@ -3346,8 +3430,7 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
     for (d, sd) in sds.iter().enumerate() {
         covariance[[d, d]] = sd * sd;
     }
-    predictor.draws = PosteriorDraws::of(&covariance).expect("two directions");
-    predictor.document.posterior_covariance = covariance;
+    predictor.document.posterior = gaussian(&covariance);
     // A log-rate with posterior sd s has mean rate `r exp(s²/2)`.
     let baseline = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates");
     for d in 0..2 {
@@ -3395,6 +3478,80 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
         assert!((mass - 1.0).abs() < 1e-12, "survival and terminal incidences average to {mass}");
     }
     assert!(survival_mean(65, elapsed[0]) < (-1.0_f64).exp() && survival_mean(65, elapsed[1]) > (-4.0_f64).exp());
+}
+
+/// Constant rates against their exact posterior, with one mark nobody had.
+///
+/// The exact model gives every rate the prior `Exponential(c)` at the strength
+/// `c` that maximises the evidence. All marks share the exposure `E` here, so
+/// `c = DE/Y` for `D` marks with `Y` events between them, and a rate with `y`
+/// events is Gamma(`y + 1`, `E + c`) afterwards. The mark without events has no
+/// finite likelihood estimate: Jeffreys' prior fits it at half an event. The two
+/// priors differ by half an event, so the means have to agree within half a
+/// posterior standard deviation.
+#[test]
+fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
+    install_diagnostic_logger();
+    let mut cohort = competing_risks_cohort(66);
+    for subject in &mut cohort.subjects {
+        subject.events.retain(|event| event.mark != 2);
+    }
+    let exposure: f64 = cohort.subjects.iter().map(|subject| subject.exit - subject.entry).sum();
+    let events = |mark: usize| {
+        cohort.subjects.iter().flat_map(|subject| &subject.events).filter(|event| event.mark == mark).count() as f64
+    };
+    let counts = [events(0), events(1), events(2)];
+    let strength = 3.0 * exposure / counts.iter().sum::<f64>();
+    let fit = fit_event_history(&mut cohort, &EventHistorySpec::new(vec![intercept_only_spec()])).expect("fit");
+    assert_eq!(fit.rank(), 0, "the constant-hazard fixture must be rank zero: {:?}", fit.rank_path);
+    let expected = [counts[0], counts[1], 0.5];
+    for d in 0..3 {
+        let fitted = fit.mark_coefficients(d)[0].exp() * exposure;
+        assert!((fitted / expected[d] - 1.0).abs() < 1e-3, "mark {d}: fitted at {fitted} events for {}", expected[d]);
+    }
+    let predictor = predictor_of(&fit, &cohort);
+    let rates = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates");
+    for d in 0..3 {
+        let (shape, rate) = (counts[d] + 1.0, exposure + strength);
+        let (mean, sd) = (shape / rate, shape.sqrt() / rate);
+        emit(&format!("[exact rates] mark {d}, {} events: {:.4}/E, exact {:.4} ± {:.4}", counts[d], rates[[0, d]] * exposure, mean * exposure, sd * exposure));
+        assert!((rates[[0, d]] - mean).abs() < 0.5 * sd, "mark {d}: mean rate {} for {mean} ± {sd}", rates[[0, d]]);
+    }
+    let f = constant_hazard_population(&predictor, &[1.0]);
+    let (count, sd) = (f.expected_counts[[0, 2]], f.expected_count_sds[[0, 2]]);
+    assert!(count > 0.0 && count < rates[[0, 2]], "the unseen mark is expected {count} times");
+    assert!(sd > 0.5 * count && sd < 3.0 * count, "the unseen mark's count is {count} ± {sd}");
+}
+
+/// A rare mark's forecast has the mean of the rate's own posterior, which is
+/// not Gaussian on the log scale.
+///
+/// With three events over an exposure `E` and a flat prior on the log-rate, the
+/// rate is Gamma(3, E): a recurrent mark is expected `3t/E` times by `t`, with
+/// standard deviation `√3 t/E`. The Gaussian at the mode expects `e^{1/6}`, 18 %,
+/// more. Weighting the two ends of every pair of draws has to take away two
+/// thirds of that.
+#[test]
+fn a_rare_marks_forecast_has_the_mean_of_its_rates_posterior() {
+    install_diagnostic_logger();
+    let mut cohort = competing_risks_cohort(66);
+    let mut seen = 0;
+    for subject in &mut cohort.subjects {
+        subject.events.retain(|event| {
+            seen += usize::from(event.mark == 2);
+            event.mark != 2 || seen <= 3
+        });
+    }
+    assert!(seen > 3, "the fixture must have had more than three events");
+    let exposure: f64 = cohort.subjects.iter().map(|subject| subject.exit - subject.entry).sum();
+    let fit = fit_event_history(&mut cohort, &EventHistorySpec::new(vec![intercept_only_spec()])).expect("fit");
+    assert_eq!(fit.rank(), 0, "the constant-hazard fixture must be rank zero: {:?}", fit.rank_path);
+    assert!((fit.mark_coefficients(2)[0].exp() * exposure / 3.0 - 1.0).abs() < 1e-4);
+    let predictor = predictor_of(&fit, &cohort);
+    let mean = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates")[[0, 2]] * exposure;
+    emit(&format!("[rare mark] {seen} events cut to 3: mean rate {mean:.4}/E, 3 exact, {:.4} log-normal", 3.0 * (1.0_f64 / 6.0).exp()));
+    let excess = 3.0 * ((1.0_f64 / 6.0).exp() - 1.0);
+    assert!((mean - 3.0).abs() < excess / 3.0, "mean rate {mean}/E for 3/E");
 }
 
 /// A saved predictor forecasts what the fit it came from forecasts, bit for

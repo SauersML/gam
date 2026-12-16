@@ -75,9 +75,8 @@ impl IntensityRows {
         eta0
     }
 
-    /// The posterior mean of `exp(η⁰)`, `rows × marks`: `η⁰` is linear in the
-    /// coefficients, so the rate is log-normal under their posterior. For a measured
-    /// mark it is that of the mean reading, in the mark's own unit.
+    /// The posterior mean of `exp(η⁰)`, `rows × marks`. For a measured mark it is
+    /// that of the mean reading, in the mark's own unit.
     pub(crate) fn mean_rates(&self, model: &EventHistoryPredictor) -> Array2<f64> {
         let marks = self.designs.len();
         let eta0 = self.eta0(&model.fitted);
@@ -88,10 +87,10 @@ impl IntensityRows {
                 continue;
             }
             let block = model.block_offsets[d]..model.block_offsets[d + 1];
-            let covariance = model.document.posterior_covariance.slice(s![block.clone(), block]);
-            let spread = design.dot(&covariance);
-            for (row, rate) in rates.column_mut(d).iter_mut().enumerate() {
-                *rate = (*rate + 0.5 * spread.row(row).dot(&design.row(row))).exp();
+            let posterior = &model.document.posterior;
+            let moves = design.dot(&posterior.steps.slice(s![block, ..]));
+            for (rate, moves) in rates.column_mut(d).iter_mut().zip(moves.rows()) {
+                *rate = rate.exp() * posterior.mean_exponential(&moves.to_owned());
             }
         }
         rates
