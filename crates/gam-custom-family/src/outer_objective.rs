@@ -18,15 +18,7 @@ impl LabeledHessianOperator {
         base: Arc<dyn gam_problem::HessianOperator>,
         layout: &PenaltyLabelLayout,
     ) -> Self {
-        // gam#1587: the base operator spans the per-block physical coords followed
-        // by the appended joint coords; both map into the outer ρ space (joint
-        // coords always to a concrete outer slot).
-        let physical_to_outer: Vec<Option<usize>> = layout
-            .physical_to_outer
-            .iter()
-            .copied()
-            .chain(layout.joint_to_outer.iter().map(|&o| Some(o)))
-            .collect();
+        let physical_to_outer = layout.all_to_outer();
         let n_physical = physical_to_outer.len();
         Self {
             base,

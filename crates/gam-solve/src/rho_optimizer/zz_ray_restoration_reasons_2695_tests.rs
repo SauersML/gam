@@ -12,8 +12,7 @@ use super::*;
 fn ray() -> gam_problem::RayRestoration {
     gam_problem::RayRestoration {
         block: 2,
-        rho_first: 3,
-        rho_count: 1,
+        rho_indices: vec![3],
         log_strength_ratio: 5.75,
         likelihood_slope: -4.473e-3,
         penalty_slope: 1.317e-5,

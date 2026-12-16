@@ -1790,7 +1790,6 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     use crate::custom_family::{CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout};
     use gam_custom_family::PsiCalculus;
     use gam_problem::{DriftDerivResult, EvalMode};
-    use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
 
     let n = 40usize;
     let y: Array1<f64> =
@@ -1830,8 +1829,8 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
         },
     ];
 
-    // Marginal block carries one SPD penalty so `s_logdet_blocks` (the
-    // PenaltyPseudologdet) is non-trivial and the τ-Hessian / ld_s path fires.
+    // Marginal block carries one SPD penalty so its log-determinant moves and the
+    // τ-Hessian / ld_s path fires.
     let s_pen = array![[1.4_f64, 0.2], [0.2, 1.1]];
     let mut marginal_spec = dummy_blockspec(2, n);
     marginal_spec.penalties = vec![crate::custom_family::PenaltyMatrix::Dense(s_pen.clone())];
@@ -1891,10 +1890,9 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
 
     let opts = BlockwiseFitOptions::default();
     let lambda0 = per_block[0][0].exp();
+    let s_lambdas = [s_pen.mapv(|v| lambda0 * v), Array2::zeros((1, 1))];
     let beta_flat = array![0.3_f64, -0.2, 0.25];
     let coordinates = |layout: &std::sync::Arc<CustomFamilyHyperLayout>| {
-        let pld = PenaltyPseudologdet::from_assembled(s_pen.mapv(|v| lambda0 * v), None)
-            .expect("pseudologdet");
         PsiCalculus::coordinates(
             &family,
             &states,
@@ -1902,7 +1900,7 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
             &opts,
             layout,
             &per_block,
-            Some(vec![pld]),
+            &s_lambdas,
             None,
             false,
             EvalMode::ValueGradientHessian,
@@ -2172,6 +2170,7 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
     let mut manual_objective_theta = Array1::<f64>::zeros(theta_dim);
     let mut manual_trace_s_pinv_sdot = Array1::<f64>::zeros(theta_dim);
     let mut penalties_dense: Vec<Vec<Array2<f64>>> = Vec::with_capacity(specs.len());
+    let mut s_lambdas = Vec::with_capacity(specs.len());
     let mut penalty_cursor = 0usize;
     for (block_idx, spec) in specs.iter().enumerate() {
         let count = spec.penalties.len();
@@ -2193,11 +2192,11 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
         }
         h.slice_mut(ndarray::s![start..end, start..end])
             .scaled_add(1.0, &s_lambda);
+        s_lambdas.push(s_lambda);
         penalties_dense.push(block_penalties);
         penalty_cursor += count;
     }
 
-    let mut penalty_logdet_blocks = Vec::with_capacity(specs.len());
     penalty_cursor = 0;
     for (block_idx, spec) in specs.iter().enumerate() {
         let count = spec.penalties.len();
@@ -2216,7 +2215,6 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
             manual_trace_s_pinv_sdot[penalty_cursor + local_idx] = *value;
         }
         penalty_cursor += spec.penalties.len();
-        penalty_logdet_blocks.push(pld);
     }
 
     let spectral = DenseSpectralOperator::from_symmetric_with_mode(&h, family.pseudo_logdet_mode())
@@ -2253,7 +2251,7 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
         &opts,
         &hyper_layout,
         &[rho.clone(), Array1::zeros(0)],
-        Some(penalty_logdet_blocks),
+        &s_lambdas,
         jeffreys.as_ref(),
         false,
         EvalMode::ValueAndGradient,

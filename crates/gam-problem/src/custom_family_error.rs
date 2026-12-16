@@ -102,12 +102,13 @@ pub enum JointNewtonTerminalReason {
 /// read off slopes the solve already had; nothing here is a step size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RayRestoration {
-    /// Index of the parameter block carrying the ray.
+    /// Index of the parameter block carrying the ray. For a penalty that spans the
+    /// blocks, the one it rises in most.
     pub block: usize,
-    /// The outer ρ coordinates of that block's penalties: `rho_count` of
-    /// them, contiguous from `rho_first` (ρ is laid out block by block).
-    pub rho_first: usize,
-    pub rho_count: usize,
+    /// The log strengths that rise, each once. The solve counts them block by block,
+    /// then the penalties across blocks. A search with tied or fixed strengths counts
+    /// its own coordinates, and there the list can be empty.
+    pub rho_indices: Vec<usize>,
     /// `ln r`, the amount every one of `rho_indices` has to rise.
     pub log_strength_ratio: f64,
     /// `∇(−ℓ)·δ` along the accepted step (negative: the likelihood descends).
@@ -124,27 +125,19 @@ pub struct RayRestoration {
     pub direction: std::sync::Arc<[f64]>,
 }
 
-impl RayRestoration {
-    /// The outer ρ coordinates this restoration raises.
-    pub fn rho_indices(&self) -> std::ops::Range<usize> {
-        self.rho_first..self.rho_first + self.rho_count
-    }
-}
-
 impl std::fmt::Display for RayRestoration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "block {} is under-penalized along the accepted step (likelihood slope \
              {:.3e}, penalty slope {:.3e}, block step {:.3e}): the ray closes at \
-             {:.4}x its penalty strength, i.e. rho[{}..{}] += {:.4}",
+             {:.4}x its penalty strength, i.e. rho{:?} += {:.4}",
             self.block,
             self.likelihood_slope,
             self.penalty_slope,
             self.block_step_inf,
             self.log_strength_ratio.exp(),
-            self.rho_first,
-            self.rho_first + self.rho_count,
+            self.rho_indices,
             self.log_strength_ratio,
         )
     }
@@ -1335,8 +1328,7 @@ mod tests {
     fn descending_ray_exit_reads_every_ray_carrying_terminal_reason_979() {
         let ray = RayRestoration {
             block: 1,
-            rho_first: 2,
-            rho_count: 1,
+            rho_indices: vec![2],
             log_strength_ratio: 0.75,
             likelihood_slope: -3.0,
             penalty_slope: 1.4,

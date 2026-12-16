@@ -51,12 +51,7 @@ pub(crate) fn aggregate_labeled_hessian(
             ),
         });
     }
-    let to_outer: Vec<Option<usize>> = layout
-        .physical_to_outer
-        .iter()
-        .copied()
-        .chain(layout.joint_to_outer.iter().map(|&o| Some(o)))
-        .collect();
+    let to_outer = layout.all_to_outer();
     let mut out = Array2::<f64>::zeros((layout.initial_rho.len(), layout.initial_rho.len()));
     for (i, oi) in to_outer.iter().enumerate() {
         let Some(oi) = *oi else { continue };
@@ -197,12 +192,12 @@ pub(crate) fn correct_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         warm_start,
     )?;
     if !inner.converged {
-        return Err(inner_solve_not_converged_error(
-            &inner,
-            labeled_options.as_ref(),
-            physical_rho.len(),
-            0,
-        ));
+        let mut refusal =
+            inner_solve_not_converged_error(&inner, labeled_options.as_ref(), physical_rho.len(), 0);
+        refusal.restate_descending_ray(&|ray| {
+            ray.rho_indices = layout.outer_coordinates(&ray.rho_indices);
+        });
+        return Err(refusal);
     }
     checked_penalizedobjective(
         inner.log_likelihood,
