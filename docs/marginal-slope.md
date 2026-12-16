@@ -109,8 +109,7 @@ comparison; with a score-warp or link-deviation runtime the anchor depends on
 those coefficient vectors as well and the point is the first-order
 (linearised-anchor) integration. Passing `return_type=` asks for a table.
 Passing `interval=0.95` asks for the interval table with `linear_predictor`,
-`mean`, `std_error`, `mean_lower`, and `mean_upper`; probability-scale
-values are clipped to `[0, 1]`. `std_error` is the probability-scale
+`mean`, `std_error`, `mean_lower`, and `mean_upper`. `std_error` is the probability-scale
 posterior standard error (the same response-scale quantity every class's
 `std_error` / `posterior_mean_standard_error` column carries); the bounds
 are the inverse probit of the η-scale endpoints `η ± z·se_η`, so they are

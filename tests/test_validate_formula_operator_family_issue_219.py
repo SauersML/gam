@@ -49,9 +49,7 @@ def _accept(formula: str) -> None:
             f"validate_formula({formula!r}) raised {type(exc).__name__}: {exc}\n"
             "This formula uses documented Wilkinson-Rogers operators and must parse."
         )
-    assert getattr(info, "supported_by_python", True) is True, (
-        f"validate_formula({formula!r}) returned supported_by_python=False"
-    )
+    assert info.model_class == "standard"
 
 
 def test_colon_interaction_alone() -> None:

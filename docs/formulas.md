@@ -246,8 +246,8 @@ They differ in two ways only:
 
 | Spelling | Numeric column | Level unseen in training |
 | --- | --- | --- |
-| `+ site` | used as a numeric slope | `predict` raises `gamfit.errors.PredictionError` (a `DataError`); `check()` reports it |
-| `factor(site)` | forced to categorical levels | `predict` raises `gamfit.errors.PredictionError` (a `DataError`); `check()` reports it |
+| `+ site` | used as a numeric slope | `predict` raises `gamfit.errors.DataError`; `check()` reports it |
+| `factor(site)` | forced to categorical levels | `predict` raises `gamfit.errors.DataError`; `check()` reports it |
 | `group(site)` | forced to categorical levels | predicted at the population level (the level effect is 0) |
 
 So `factor(year)` treats `year` as levels rather than as a slope, and a
@@ -412,8 +412,7 @@ is needed.
 The basis dimension is `k = internal_knots + degree + 1`. Setting `k=` or
 `knots=` fixes the size: an explicit `k` is honoured exactly, down to
 `k = degree + 1` (zero interior knots), and never grows. Passing both `k`
-and `knots` is an error. A declared `domain=` also fixes the size, and a
-Python smooth override (`smooths=`) keeps its size. The cyclic default
+and `knots` is an error. A declared `domain=` also fixes the size. The cyclic default
 (`b` functions become `2b` on the same period), the factor-smooth marginal
 (`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, each
 knot interval split once, unless a `domain=` or `knot_placement=` is given)
@@ -491,10 +490,7 @@ y ~ s(x, by=g, shape=monotone_increasing)           # every level of factor g
 Accepted spellings (case and hyphens are ignored): `none`;
 `monotone_increasing` (`monotonic_increasing`, `increasing`, `mono_inc`,
 `mpi`); `monotone_decreasing` (`monotonic_decreasing`, `decreasing`,
-`mono_dec`, `mpd`); `convex` (`cvx`); `concave` (`ccv`). From Python,
-`gamfit.fit(..., constraints={"s(x)": "monotone_increasing"})` rewrites the
-formula into the same `shape=` option; a Python list or tuple value becomes a
-bracketed list.
+`mono_dec`, `mpd`); `convex` (`cvx`); `concave` (`ccv`).
 
 The constraint is exact, not a penalty and not a check on a grid of points.
 The B-spline coefficients are written as `β = C·δ`, where `δ` holds

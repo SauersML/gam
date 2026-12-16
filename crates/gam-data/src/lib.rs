@@ -327,7 +327,7 @@ pub enum DataError {
     /// non-finite numeric value, a missing categorical label, or a label the
     /// training data never had. Structured so every front end routes it by
     /// variant rather than by message: at predict time Python raises
-    /// `PredictInputError` and the CLI prints the same text and advice.
+    /// `DataError` and the CLI prints the same text and advice.
     InvalidCell {
         /// The column holding the cell.
         column: String,
@@ -354,7 +354,7 @@ pub enum DataError {
         /// supplied at the resolution site to disambiguate which slot in the
         /// formula referenced the bad name. `None` for bare term references.
         role: Option<String>,
-        /// All headers present in the input table at resolution time, sorted.
+        /// The headers of the input table, in its order.
         available: Vec<String>,
         /// Cheap similarity suggestions (case-insensitive substring or
         /// shared-prefix length ≥ 3), sorted; empty when no header is close.
@@ -549,7 +549,7 @@ impl DataError {
             .collect();
         similar.sort_unstable();
         let mut available: Vec<String> = col_map.keys().cloned().collect();
-        available.sort_unstable();
+        available.sort_unstable_by_key(|header| col_map[header]);
         let tsv_hint = available.len() == 1 && available[0].contains('\t');
         Self::ColumnNotFound {
             name: name.to_string(),
@@ -1019,13 +1019,9 @@ pub fn load_dataset_projected(
 /// [`ColumnKindTag::Categorical`] regardless of whether their labels parse as
 /// numbers.
 ///
-/// An untyped CSV/TSV/parquet-numeric frame cannot carry the dtype the typed
-/// Python frame stamps via [`CATEGORICAL_CELL_SENTINEL`], so the value-based
-/// inferer would otherwise demote an integer/numeric-coded factor (e.g. a
-/// `group(region)` grouping coded `0,1,2,3`) to `Continuous` and fit a single
-/// numeric ramp instead of one centred factor level per code. That makes the
-/// CLI's design strictly lower-capacity than the Python `gamfit.fit` design for
-/// the same data, which generalizes worse on every seed.
+/// A CSV or TSV file has no column types, so the values alone would make a factor coded in
+/// numbers (`group(region)` with `0,1,2,3`) one numeric ramp instead of one level per code,
+/// and `gam` would fit another model than `gamfit.fit` does from a typed data frame.
 ///
 /// `categorical_roles` is keyed on the *formula role*, not on a value
 /// heuristic: a column is forced categorical only when the formula uses it in a
@@ -1033,9 +1029,7 @@ pub fn load_dataset_projected(
 /// random-effect terms, or a categorical/multinomial response). A bare `+ x`
 /// linear term and a smooth argument `s(x)` are deliberately NOT included — they
 /// stay value-inferred, so a genuinely continuous integer covariate like
-/// `s(age)` or `+ age` remains `Continuous`. This mirrors the Python sentinel
-/// outcome (`force_categorical`, the column-major inferer) while keying it on
-/// the role the user actually declared.
+/// `s(age)` or `+ age` remains `Continuous`.
 pub fn load_dataset_projected_with_categorical_roles(
     path: &Path,
     requested_columns: &[String],
@@ -1233,27 +1227,6 @@ pub fn load_csvwith_inferred_schema(path: &Path) -> Result<EncodedDataset, DataE
 // ---------------------------------------------------------------------------
 // Delimited (CSV / TSV) — streaming, columnar, single-pass
 // ---------------------------------------------------------------------------
-
-/// Maximum number of rows used for schema inference when no schema is provided.
-/// Prefix a typed Python frame stamps onto a cell that originates from a
-/// genuinely-categorical source column (string / object / categorical dtype).
-/// Schema inference and the schema-guided predict ingest
-/// (`gam-pyffi::string_records_from_rows`) both strip this prefix before
-/// recording or matching a level; its presence forces
-/// the column to `Categorical` even when every label parses as a number, so a
-/// string column labeled "0","1","2" is one centred factor level per label
-/// rather than a numeric ramp (#1317 / #1318). A leading NUL never appears in a
-/// numeric literal, so an untyped CSV/array frame (no prefix) is unaffected.
-pub const CATEGORICAL_CELL_SENTINEL: char = '\u{0}';
-
-/// Strip the leading [`CATEGORICAL_CELL_SENTINEL`] from a cell if present,
-/// returning the clean text and whether the marker was found.
-pub fn strip_categorical_sentinel(cell: &str) -> (&str, bool) {
-    match cell.strip_prefix(CATEGORICAL_CELL_SENTINEL) {
-        Some(rest) => (rest, true),
-        None => (cell, false),
-    }
-}
 
 fn resolve_requested_columns(
     all_headers: &[String],
@@ -3617,7 +3590,7 @@ mod tests {
         match &error {
             DataError::ColumnNotFound { name, available, .. } => {
                 assert_eq!(name, "absent");
-                assert_eq!(available, &["x".to_string(), "y".to_string()]);
+                assert_eq!(available, &headers);
             }
             other => panic!("expected ColumnNotFound, got {other:?}"),
         }
@@ -4556,40 +4529,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // strip_categorical_sentinel
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn sentinel_strip_present_returns_rest_and_true() {
-        let marked = format!("{}{}", CATEGORICAL_CELL_SENTINEL, "hello");
-        let (rest, found) = strip_categorical_sentinel(&marked);
-        assert_eq!(rest, "hello");
-        assert!(found);
-    }
-
-    #[test]
-    fn sentinel_strip_absent_returns_original_and_false() {
-        let (rest, found) = strip_categorical_sentinel("hello");
-        assert_eq!(rest, "hello");
-        assert!(!found);
-    }
-
-    #[test]
-    fn sentinel_strip_empty_string_returns_empty_and_false() {
-        let (rest, found) = strip_categorical_sentinel("");
-        assert_eq!(rest, "");
-        assert!(!found);
-    }
-
-    #[test]
-    fn sentinel_strip_only_sentinel_returns_empty_and_true() {
-        let marked = CATEGORICAL_CELL_SENTINEL.to_string();
-        let (rest, found) = strip_categorical_sentinel(&marked);
-        assert_eq!(rest, "");
-        assert!(found);
-    }
-
-    // -----------------------------------------------------------------------
     // EncodedDataset::feature_ranges
     // -----------------------------------------------------------------------
 
@@ -4743,39 +4682,6 @@ mod tests {
             msg.contains("json") || msg.contains("unsupported"),
             "error should mention extension, got: {msg}"
         );
-    }
-
-    // ── strip_categorical_sentinel ────────────────────────────────────────────
-
-    #[test]
-    fn strip_categorical_sentinel_marked_cell() {
-        // Sentinel is a single NUL character prefix
-        let marked = "\u{0}hello";
-        let (text, found) = strip_categorical_sentinel(marked);
-        assert!(found);
-        assert_eq!(text, "hello");
-    }
-
-    #[test]
-    fn strip_categorical_sentinel_unmarked_cell() {
-        let (text, found) = strip_categorical_sentinel("plain");
-        assert!(!found);
-        assert_eq!(text, "plain");
-    }
-
-    #[test]
-    fn strip_categorical_sentinel_empty_string() {
-        let (text, found) = strip_categorical_sentinel("");
-        assert!(!found);
-        assert_eq!(text, "");
-    }
-
-    #[test]
-    fn strip_categorical_sentinel_only_sentinel() {
-        let s = "\u{0}";
-        let (text, found) = strip_categorical_sentinel(s);
-        assert!(found);
-        assert_eq!(text, "");
     }
 
     // ── projected_headers ─────────────────────────────────────────────────────
