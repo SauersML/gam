@@ -81,8 +81,6 @@ impl GamlssLambdaLayout {
     }
 }
 
-pub(crate) const DEFAULT_GAUGE_PRIORITY: u8 = 100;
-
 pub(crate) const LINK_WIGGLE_GAUGE_PRIORITY: u8 = 80;
 
 pub(crate) fn initial_log_lambdas_orzeros(
