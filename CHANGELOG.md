@@ -621,6 +621,21 @@
   Other survival and location-scale models, and fits too large for a dense covariance, keep the
   first-order correction. The corrected AIC counts the first-order one everywhere.
 
+  What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
+  each 1.4 times the one before:
+
+  | Truth | before | now |
+  |---|---|---|
+  | a weak wave | 93, 82, 67 % | 94, 86, 79 % |
+  | the same wave, fitted as a straight line (two noisier levels) | 26, 33 % | 55, 67 % |
+  | a straight line | 96, 94, 92 % | 98, 97, 97 % |
+  | no effect | 96, 96, 96 % | 99, 99, 99 % |
+  | thirty weak groups of five rows (one level) | 89 % | 95 % |
+
+  So for a weak wave in strong noise the 95 % band still covers about 80 %, and gam#4631 stays open.
+  Where there is nothing to find, the band is wider than it need be. Averaged over curves as rough as
+  the average itself expects them, it covers 95 %.
+
 - **One smoothing-corrected covariance for constrained and free fits, truncated once to the
   constraints** (gam#3229). A constrained fit published the average of its truncated laws at two
   smoothing strengths per direction, one standard deviation of `log λ` to each side, and an
