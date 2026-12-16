@@ -2,7 +2,7 @@
 //!
 //! One continuous-time latent state with positive signature contributions,
 //! genetics-dependent trajectories, learned disease-associated transitions and
-//! marginally anchored posterior-predictive risks (`docs/latent-signatures.md`).
+//! marginally anchored posterior-predictive risks.
 //! Its components land only as parts of one Rust-owned production path: fit a
 //! cohort, condition on a new history, forecast, save and reload. gam-cli,
 //! gam-pyffi and gamfit call that path.
