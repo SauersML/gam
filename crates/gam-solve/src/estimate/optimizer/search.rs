@@ -4,7 +4,7 @@
 use super::*;
 use crate::estimate::evaluation::materialize_link_outer_hessian;
 use crate::estimate::external_options::resolved_external_inverse_link;
-use crate::estimate::reml::reml_outer_engine::{BarrierConfig, EvalMode};
+use crate::estimate::reml::reml_outer_engine::EvalMode;
 use crate::estimate::rho_domain::{PenaltyRangeGrams, ResolvabilityDomain, precision_box};
 use crate::model_types::FaceProbe;
 use crate::rho_optimizer::{
@@ -19,7 +19,6 @@ pub(super) struct SearchProblem<'a> {
     pub(super) cfg: Arc<RemlConfig>,
     pub(super) weights: ArrayView1<'a, f64>,
     pub(super) columns: usize,
-    pub(super) constraints: Option<&'a pirls::LinearInequalityConstraints>,
     pub(super) scale: gam_problem::ResolvedLikelihoodScale,
     /// The caller's ρ, when it has one coordinate per penalty.
     pub(super) heuristic: Option<ArrayView1<'a, f64>>,
@@ -59,7 +58,6 @@ impl SearchProblem<'_> {
             // constrained Laplace term adds a part that is no penalty trace, so
             // its fixed point belongs to another criterion (gam#2765).
             .with_disable_fixed_point(state.fit_prices_constrained_laplace())
-            .with_barrier(BarrierConfig::from_constraints(self.constraints))
             .with_tolerance(self.cfg.reml_convergence_tolerance)
             .with_inner_progress_feedback(InnerProgressFeedback {
                 accepted_iter: Arc::new(AtomicUsize::new(0)),
@@ -363,8 +361,9 @@ impl ShapeSearch {
         })
     }
 
-    /// Whether the #784 correction is derived for this likelihood, so that its
-    /// admission is decided at the joint optimum.
+    /// Whether the #784 correction is derived for this likelihood. It is admitted at
+    /// the joint optimum, and the search under it moves `ρ` alone: `θ` stays where the
+    /// uncorrected criterion put it.
     pub(super) fn takes_block_correction(&self) -> bool {
         matches!(self, Self::NegativeBinomial(_))
     }

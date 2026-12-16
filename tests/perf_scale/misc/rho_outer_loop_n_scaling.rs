@@ -200,7 +200,6 @@ fn run_rho_trials(n: usize) -> Result<RhoTrialTiming, String> {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 rho,
                 rho_dim,
                 None,

@@ -781,12 +781,6 @@ pub fn survival_fit_from_parts(
             penalty_block_trace: penalty_block_trace.clone(),
             edf_rank_bound: edf_rank_bound.clone(),
             edf_total,
-            // This lane's correction is only ever the first-order IFT term
-            // (the custom-family fit never runs a cubature upgrade), so the
-            // retained "first-order" pair is exactly the primary pair and the
-            // #946 exact corrected-EDF/AIC channel reads a populated value.
-            smoothing_correction_first_order: smoothing_correction_matrix.clone(),
-            smoothing_correction_method_first_order: smoothing_correction_method,
             smoothing_correction: smoothing_correction_matrix.clone(),
             smoothing_correction_method,
             smoothing_correction_absence: smoothing_correction_absence.clone(),

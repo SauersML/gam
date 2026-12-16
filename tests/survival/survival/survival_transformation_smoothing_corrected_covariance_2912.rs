@@ -163,7 +163,6 @@ fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
                  a zero rank means every smoothing coordinate railed and the fixture is vacuous",
             );
         }
-        other => panic!("#2912: expected FirstOrderIdentifiedSubspace provenance, got {other:?}"),
     }
 
     // (2) Shape.

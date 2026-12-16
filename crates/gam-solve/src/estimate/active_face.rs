@@ -1,6 +1,6 @@
 //! Degrees of freedom of a mode that inequality constraints hold on a face.
 //!
-//! While its active rows stay active, such a mode answers the right-hand side of its
+//! While its active rows stay active, such a mode answers the right-hand side of the
 //! normal equations through `Z(ZᵀHZ)⁻¹Zᵀ`, where `Z` spans the directions those rows
 //! leave free, and not through `H⁻¹`. Its influence matrix and its effective degrees
 //! of freedom are those of the fit on the face. The unconstrained trace also counts
@@ -24,28 +24,25 @@ pub(crate) struct ActiveFace {
 }
 
 impl ActiveFace {
-    /// `None` where no row binds at the mode.
+    /// The face of `rows` that a feasible `mode` lies on, for the penalized Hessian
+    /// `hessian` with a penalty of rank `penalty_rank`, all in the transformed basis.
+    /// `None` where no row binds.
     pub(crate) fn at_mode(
-        mode: &pirls::PirlsResult,
+        mode: &Array1<f64>,
+        rows: &pirls::LinearInequalityConstraints,
+        hessian: &SymmetricMatrix,
+        penalty_rank: usize,
         observations: usize,
     ) -> Result<Option<Self>, EstimationError> {
-        let Some(rows) = mode.linear_constraints_transformed.as_ref() else {
+        let Some(free) = crate::active_set::free_basis_of_active_rows(mode, rows)? else {
             return Ok(None);
         };
-        let Some(free) =
-            crate::active_set::free_basis_of_active_rows(mode.beta_transformed.as_ref(), rows)?
-        else {
-            return Ok(None);
-        };
-        let mut hessian = free
-            .t()
-            .dot(&mode.stabilizedhessian_transformed.dot_matrix(&free));
+        let mut hessian = free.t().dot(&hessian.dot_matrix(&free));
         gam_linalg::matrix::symmetrize_in_place(&mut hessian);
         let hessian = SymmetricMatrix::Dense(hessian);
         let factor = if free.ncols() == 0 {
             None
         } else {
-            let penalty_rank = mode.reparam_result.e_transformed.nrows();
             Some(InferenceHessianFactor::new(&hessian, observations, penalty_rank)?)
         };
         Ok(Some(Self {
@@ -143,12 +140,101 @@ impl ActiveFace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_linalg::triangular::{
+        CholeskyGuard, cholesky_factor_in_place, cholesky_solve_matrix,
+    };
     use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
     use gam_terms::smooth::BlockwisePenalty;
     use ndarray::array;
 
-    /// `β₂ ≥ 0` binds, so the mode is the ridge fit on the other two columns, and the
-    /// degrees of freedom and `σ̂²` are that fit's.
+    /// The fit of `y` on the columns of `x`, the second under a ridge and the third
+    /// under `sign·β₂ ≥ 0`.
+    fn bounded_fit(
+        x: &Array2<f64>,
+        y: &Array1<f64>,
+        family: LikelihoodSpec,
+        sign: f64,
+    ) -> UnifiedFitResult {
+        let bound = gam_problem::LinearInequalityConstraints::new(
+            array![[0.0, 0.0, sign]],
+            array![0.0],
+        )
+        .expect("one bound on one coefficient");
+        let options = FitOptions {
+            compute_inference: true,
+            max_iter: 200,
+            tol: 1e-10,
+            nullspace_dims: vec![0],
+            linear_constraints: Some(bound),
+            ..FitOptions::default()
+        };
+        fit_gamwith_heuristic_log_lambdas(
+            x.clone(),
+            y.view(),
+            Array1::ones(y.len()).view(),
+            Array1::zeros(y.len()).view(),
+            &[BlockwisePenalty::new(1..2, array![[1.0]])],
+            None,
+            family,
+            &options,
+        )
+        .expect("a bounded fit")
+    }
+
+    /// A slope that may not rise under counts that do is zero, and what is left of the model
+    /// has an intercept, so it fits the total of the counts. The curvature at the fit without
+    /// the bound, thousands of standard deviations away, would miss it.
+    #[test]
+    fn a_bound_far_from_the_free_fit_keeps_the_total_of_the_counts() {
+        let n = 400;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+            0 => 1.0,
+            1 => (3.0 * i as f64).sin(),
+            _ => 2.0 * i as f64 / (n - 1) as f64 - 1.0,
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            (1.5 + 0.3 * x[[i, 1]] + 1.5 * x[[i, 2]]).exp().round()
+        });
+        let family =
+            LikelihoodSpec::new(ResponseFamily::Poisson, InverseLink::Standard(StandardLink::Log));
+        let fit = bounded_fit(&x, &y, family, -1.0);
+        let beta = fit.beta_flat();
+        assert_eq!(beta[2], 0.0, "the slope sits on its bound");
+        let total = x.dot(&beta).mapv(f64::exp).sum();
+        assert!((total / y.sum() - 1.0).abs() < 1e-6, "{total} against {}", y.sum());
+    }
+
+    /// A slope that may not rise leaves the rise of a Gamma response in the residuals. It is
+    /// no noise, so the shape is that of the fit without the bound.
+    #[test]
+    fn a_binding_bound_leaves_the_gamma_shape_alone() {
+        let n = 400;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+            0 => 1.0,
+            1 => (3.0 * i as f64).sin(),
+            _ => 2.0 * i as f64 / (n - 1) as f64 - 1.0,
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            let noise = 0.2 * (1.7 * (i * i) as f64).sin();
+            (1.5 + 0.3 * x[[i, 1]] + 1.5 * x[[i, 2]] + noise).exp()
+        });
+        let family =
+            LikelihoodSpec::new(ResponseFamily::Gamma, InverseLink::Standard(StandardLink::Log));
+        let slack = bounded_fit(&x, &y, family.clone(), 1.0);
+        let binding = bounded_fit(&x, &y, family, -1.0);
+        assert!(slack.beta_flat()[2] > 1.0, "the bound is far from the fit");
+        assert_eq!(binding.beta_flat()[2], 0.0, "the slope sits on its bound");
+        assert_eq!(binding.likelihood_scale, slack.likelihood_scale);
+        let gam_problem::LikelihoodScaleMetadata::EstimatedGammaShape { shape } =
+            binding.likelihood_scale
+        else {
+            panic!("an estimated shape, not {:?}", binding.likelihood_scale);
+        };
+        assert!((25.0..100.0).contains(&shape), "the noise has shape 50, not {shape}");
+    }
+
+    /// `β₂ ≥ 0` binds, so the degrees of freedom are those of the ridge fit on the other
+    /// two columns, while `σ̂²` is that of the fit without the bound.
     #[test]
     fn a_binding_bound_spends_no_degree_of_freedom() {
         let n = 40;
@@ -160,39 +246,26 @@ mod tests {
         let y = Array1::from_shape_fn(n, |i| {
             1.0 + 1.5 * x[[i, 1]] - 0.6 * x[[i, 2]] + 0.3 * (1.7 * (i * i) as f64).sin()
         });
-        let options = FitOptions {
-            compute_inference: true,
-            max_iter: 200,
-            tol: 1e-10,
-            nullspace_dims: vec![0],
-            linear_constraints: Some(
-                gam_problem::LinearInequalityConstraints::new(array![[0.0, 0.0, 1.0]], array![0.0])
-                    .expect("one bound on one coefficient"),
-            ),
-            ..FitOptions::default()
-        };
-        let fit = fit_gamwith_heuristic_log_lambdas(
-            x.clone(),
-            y.view(),
-            Array1::ones(n).view(),
-            Array1::zeros(n).view(),
-            &[BlockwisePenalty::new(1..2, array![[1.0]])],
-            None,
-            LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            &options,
-        )
-        .expect("a bounded Gaussian fit");
+        let family = LikelihoodSpec::new(
+            ResponseFamily::Gaussian,
+            InverseLink::Standard(StandardLink::Identity),
+        );
+        let fit = bounded_fit(&x, &y, family, 1.0);
 
         let free = x.slice(s![.., 0..2]);
         let gram = free.t().dot(&free);
         let (a, b, d) = (gram[[0, 0]], gram[[0, 1]], gram[[1, 1]] + fit.lambdas[0]);
         let inverse = array![[d, -b], [-b, a]] / (a * d - b * b);
         let expected_edf = inverse.dot(&gram).diag().sum();
-        let residual = &y - &free.dot(&inverse.dot(&free.t().dot(&y)));
-        let expected_variance = residual.dot(&residual) / (n as f64 - expected_edf);
+        let gram = x.t().dot(&x);
+        let mut precision = gram.clone();
+        precision[[1, 1]] += fit.lambdas[0];
+        let root = cholesky_factor_in_place(precision.view(), CholeskyGuard::FiniteStrict)
+            .expect("a definite precision");
+        let unbounded = cholesky_solve_matrix(&root, &Array2::eye(3));
+        let residual = &y - &x.dot(&unbounded.dot(&x.t().dot(&y)));
+        let unbounded_edf = unbounded.dot(&gram).diag().sum();
+        let expected_variance = residual.dot(&residual) / (n as f64 - unbounded_edf);
 
         let close = |got: f64, want: f64, what: &str| {
             assert!((got - want).abs() <= 1e-8 * want.abs(), "{what}: {got} against {want}");

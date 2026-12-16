@@ -90,14 +90,15 @@ impl ResponseUnits {
         self.center / self.scale
     }
 
-    /// The finished fit of the response as given, from the one in these units. `rows`
-    /// is the number of rows of positive weight.
+    /// The finished fit of the response as given, from the one in these units, where its
+    /// linear predictor is `eta`. `rows` is the number of rows of positive weight.
     ///
     /// Precisions, degrees of freedom and `λ̂` have no response units. The inner
     /// solve's gradients and KKT residuals stay in the units their tolerances hold in.
     pub(super) fn restore(
         &self,
         fit: &mut ExternalOptimResult,
+        eta: ArrayView1<'_, f64>,
         rows: usize,
     ) -> Result<(), EstimationError> {
         let &Self {
@@ -114,6 +115,7 @@ impl ResponseUnits {
             }
         };
         locate(&mut fit.beta);
+        fit.max_abs_eta = inf_norm(eta.iter().map(|&eta| respond(eta)));
         fit.standard_deviation *= scale;
         fit.deviance *= variance;
         fit.stable_penalty_term *= variance;
@@ -134,7 +136,6 @@ impl ResponseUnits {
                 .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
             let covariances = [
                 &mut inference.smoothing_correction,
-                &mut inference.smoothing_correction_first_order,
                 &mut inference.beta_covariance_frequentist,
             ];
             for covariance in covariances.into_iter().flatten() {
@@ -169,11 +170,7 @@ impl ResponseUnits {
             pirls.final_offset *= scale;
             pirls.deviance *= variance;
             pirls.stable_penalty_term *= variance;
-            pirls.max_abs_eta = pirls
-                .final_eta
-                .iter()
-                .fold(0.0_f64, |most, eta| most.max(eta.abs()));
-            fit.max_abs_eta = pirls.max_abs_eta;
+            pirls.max_abs_eta = inf_norm(pirls.final_eta.iter().copied());
             // Both are densities of the response, or neither exists (#2595). The profiled
             // criterion reads the response only through `½ν·ln D_p`, `ν = n − M_p`.
             if let Some(score) = fit.reml_score.as_mut() {
@@ -309,6 +306,12 @@ mod tests {
                 let edf = |fit: &ExternalOptimResult| fit.inference.as_ref().map(|i| i.edf_total);
                 close(edf(&fit).expect("an EDF"), edf(reference).expect("an EDF"), "EDF");
                 close(fit.deviance / (scale * scale), reference.deviance, "deviance");
+                let criterion = |fit: &ExternalOptimResult| fit.reml_score.expect("a criterion");
+                close(
+                    criterion(&fit) - (n - 1) as f64 * scale.ln(),
+                    criterion(reference),
+                    "criterion",
+                );
                 close(
                     fit.log_likelihood + n as f64 * scale.ln(),
                     reference.log_likelihood,

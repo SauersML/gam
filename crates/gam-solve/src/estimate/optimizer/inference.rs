@@ -4,7 +4,7 @@
 
 use super::inference_factor::{OriginalBasisHessianFactor, penalty_block_traces};
 use super::*;
-use crate::constrained_posterior::ConstrainedPosteriorGeometry;
+use crate::constrained_posterior::{ConstrainedPosteriorGeometry, constrained_posterior_correction};
 use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
@@ -66,17 +66,54 @@ pub(super) fn reserve_inference_memory(p: usize) -> (bool, Option<MemoryReservat
 }
 
 /// The accepted fit at `ρ̂`, as every inference stage reads it.
+#[derive(Clone, Copy)]
 pub(super) struct AcceptedFit<'a, 'data> {
     pub(super) state: &'a RemlState<'data>,
     pub(super) conditioning: &'a ParametricColumnConditioning,
     pub(super) outer: &'a OuterResult,
     pub(super) rho: &'a Array1<f64>,
     pub(super) lambdas: &'a Array1<f64>,
+    /// The fit whose score and Hessian give the reported Gaussian.
     pub(super) pirls: &'a PirlsResult,
+    /// The fit without inequality constraints, whose criterion `ρ̂` minimizes.
+    pub(super) free: &'a PirlsResult,
+    /// Where the constraints move the centre of that Gaussian, if there are any.
+    pub(super) nearest: Option<&'a NearestFeasible>,
     /// `H` in the conditioned original basis.
     pub(super) hessian: &'a Array2<f64>,
     /// The ρ coordinates the outer certificate holds at a rail.
     pub(super) railed: &'a [usize],
+}
+
+/// The feasible point nearest to `β − H⁻¹g`, with `g` the penalized score of a fit at its
+/// `β` and `H` its penalized Hessian the metric, and the constraints, in the transformed
+/// basis. It is the mode of a fit that solved under them.
+pub(super) struct NearestFeasible {
+    mode: Array1<f64>,
+    constraints: pirls::LinearInequalityConstraints,
+}
+
+impl NearestFeasible {
+    pub(super) fn to(
+        fit: &PirlsResult,
+        constraints: &pirls::LinearInequalityConstraints,
+    ) -> Result<Self, EstimationError> {
+        let constraints = pirls::LinearInequalityConstraints::new(
+            constraints.a.dot(&fit.reparam_result.qs),
+            constraints.b.clone(),
+        )
+        .map_err(EstimationError::InvalidInput)?;
+        let hessian = fit.stabilizedhessian_transformed.to_dense();
+        let start: &Array1<f64> = fit.beta_transformed.as_ref();
+        let (mode, _) = crate::active_set::solve_quadratic_with_linear_constraints(
+            &hessian,
+            &(hessian.dot(start) - &fit.penalized_gradient_transformed),
+            start,
+            &constraints,
+            None,
+        )?;
+        Ok(Self { mode, constraints })
+    }
 }
 
 /// The factors of the accepted Hessian and the degrees of freedom read off them.
@@ -124,7 +161,16 @@ impl<'h> ModeFactors<'h> {
         } else {
             None
         };
-        let face = ActiveFace::at_mode(pirls, observations)?;
+        let face = match fit.nearest {
+            Some(nearest) => ActiveFace::at_mode(
+                &nearest.mode,
+                &nearest.constraints,
+                h,
+                joint_root.nrows(),
+                observations,
+            )?,
+            None => None,
+        };
         let edf = if let Some(face) = &face {
             face.edf_bundle(&penalties, joint_root, fit.lambdas, structural)?
         } else {
@@ -286,58 +332,58 @@ impl FittedDispersion {
     }
 }
 
-/// The truncated Laplace posterior of a fit under inequality constraints.
+/// The posterior of a fit under inequality constraints: the Gaussian its score and its
+/// Hessian give, conditioned on them.
 ///
-/// Its moments are taken in the transformed PIRLS frame, where the factor, the
-/// rows, the score and the mode are aligned, and lifted through `Qs` together.
-/// They take one solve a row, not a dense inverse.
+/// Its moments are taken in the original basis, from one solve a row and no dense
+/// inverse. Where the dispersion is zero, the constrained mode is the whole law.
 pub(super) fn constrained_posterior(
     pirls: &PirlsResult,
+    nearest: &NearestFeasible,
     factor: &InferenceHessianFactor,
-    covariance_scale: f64,
+    dispersion: &FittedDispersion,
     constraints: &pirls::LinearInequalityConstraints,
 ) -> Result<ConstrainedPosteriorGeometry, EstimationError> {
-    let transformed = pirls.linear_constraints_transformed.as_ref().ok_or_else(|| {
-        failed(
-            "fit accepted linear inequalities but PIRLS did not export their transformed geometry"
-                .to_string(),
-        )
-    })?;
-    let h = &pirls.stabilizedhessian_transformed;
-    let sigma_at = factor.certified_solve(
-        h,
-        &transformed.a.t().to_owned(),
-        "constrained posterior normal geometry",
-    )? * covariance_scale;
-    // The score and `H` share the solver's scale, so `H⁻¹g` carries no `φ`.
-    let center = pirls.beta_transformed.as_ref()
-        - &factor.certified_vector_solve(
-            h,
-            &pirls.penalized_gradient_transformed,
+    let qs = &pirls.reparam_result.qs;
+    let mode = qs.dot(&nearest.mode);
+    let normals = constraint_normals(pirls, factor, dispersion, constraints)?;
+    let center = if dispersion.is_zero {
+        mode.clone()
+    } else {
+        // The score and `H` share the solver's scale, so `H⁻¹g` carries no `φ`.
+        let gradient = pirls.penalized_gradient_transformed.view().insert_axis(Axis(1));
+        let step = factor.certified_solve(
+            &pirls.stabilizedhessian_transformed,
+            &gradient.to_owned(),
             "constrained posterior unconstrained centre",
         )?;
-    let mut correction = crate::constrained_posterior::constrained_posterior_correction(
-        sigma_at.view(),
-        &center,
-        transformed,
-    )
-    .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))?;
+        qs.dot(&(pirls.beta_transformed.as_ref() - &step.column(0)))
+    };
+    let correction = constrained_posterior_correction(normals.view(), &center, constraints)
+        .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))?;
+    Ok(ConstrainedPosteriorGeometry::with_moments(constraints.clone(), mode, center, correction))
+}
+
+/// `Vb·Aᵀ` in the original basis.
+fn constraint_normals(
+    pirls: &PirlsResult,
+    factor: &InferenceHessianFactor,
+    dispersion: &FittedDispersion,
+    constraints: &pirls::LinearInequalityConstraints,
+) -> Result<Array2<f64>, EstimationError> {
     let qs = &pirls.reparam_result.qs;
-    if let Some(correction) = correction.as_mut() {
-        correction.lift = qs.dot(&correction.lift);
-    }
-    Ok(ConstrainedPosteriorGeometry::with_moments(
-        constraints.clone(),
-        qs.dot(pirls.beta_transformed.as_ref()),
-        qs.dot(&center),
-        correction,
-    ))
+    let solved = factor.certified_solve(
+        &pirls.stabilizedhessian_transformed,
+        &qs.t().dot(&constraints.a.t()),
+        "constrained posterior normal geometry",
+    )?;
+    Ok(qs.dot(&solved) * dispersion.covariance_scale)
 }
 
 /// The coefficient covariances and the smoothing correction of one fit.
 #[derive(Default)]
 pub(super) struct CoefficientCovariance {
-    /// `Vb = s·H⁻¹`, truncated to the feasible set under constraints.
+    /// `Vb = s·H⁻¹`, or that of the law the constraints leave of it.
     pub(super) conditional: Option<Array2<f64>>,
     /// `Vp = Vb + J·V_ρ·Jᵀ`, truncated to the feasible set under constraints.
     pub(super) corrected: Option<Array2<f64>>,
@@ -502,7 +548,7 @@ impl CoefficientCovariance {
         let outcome = fit.state.compute_smoothing_correction_outcome(
             fit.rho,
             fit.lambdas,
-            fit.pirls,
+            fit.free,
             outer.final_gradient().unwrap_or(&no_gradient),
             outer.final_hessian.as_ref(),
             &measured_error,

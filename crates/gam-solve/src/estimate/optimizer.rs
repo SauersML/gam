@@ -7,8 +7,15 @@
 //! 2. the outer search over ρ and any parameter of the link or the likelihood
 //!    ([`search`]);
 //! 3. the accept fit at the certified point;
-//! 4. its inference ([`inference`], [`identified_rank`]),
-//!    from the certified factors in [`inference_factor`].
+//! 4. its inference ([`inference`], [`identified_rank`]), from the certified factors
+//!    in [`inference_factor`].
+//!
+//! Inequality constraints on the coefficients enter at the third stage. The search and
+//! the dispersion are those of the fit without them, and the reported posterior is a
+//! Gaussian conditioned on them ([`crate::constrained_posterior`]). For a Gaussian
+//! response it is the one of that fit. The curvature of any other likelihood moves with
+//! the coefficients, so there it is the one the score and the Hessian give at the
+//! constrained mode. The coefficients are the mean, and the likelihood is read there.
 
 use super::*;
 use crate::estimate::prefit::{
@@ -17,6 +24,7 @@ use crate::estimate::prefit::{
 };
 use crate::model_types::PosteriorCenter;
 use crate::rho_optimizer::{OuterFirstOrderMeasurement, certified_optimum};
+use gam_linalg::utils::inf_norm;
 use gam_problem::rho_posterior::{RhoPosteriorNotComputed, RhoPosteriorOutcome};
 use gam_terms::inference::smooth_score_test::WorkingResidual;
 use std::sync::atomic::Ordering;
@@ -33,7 +41,8 @@ pub(crate) use response_units::ResponseUnits;
 pub(crate) use search::freeze_lambda_search_nuisance_at_canonical_anchor;
 
 use inference::{
-    AcceptedFit, CoefficientCovariance, FittedDispersion, ModeFactors, reserve_inference_memory,
+    AcceptedFit, CoefficientCovariance, FittedDispersion, ModeFactors, NearestFeasible,
+    reserve_inference_memory,
 };
 use search::{Restart, SearchProblem, ShapeSearch, install_shape};
 
@@ -118,7 +127,7 @@ pub(crate) fn optimize_external_design_with_specs(
         Arc::clone(&cfg),
         Some(nullspace_dims),
         None,
-        constraints.clone(),
+        None,
     )?;
     install_shape(&mut state, &cfg);
     reject_prefit_unpenalized_rank_deficiency(
@@ -161,7 +170,6 @@ pub(crate) fn optimize_external_design_with_specs(
         cfg: Arc::clone(&cfg),
         weights: w,
         columns: p,
-        constraints: constraints.as_ref(),
         scale,
         heuristic: heuristic_log_lambdas
             .filter(|given| given.len() == k)
@@ -257,23 +265,38 @@ pub(crate) fn optimize_external_design_with_specs(
         outer.final_grad_norm = Some(finalgrad_norm);
     }
 
-    let accepted = accept_fit(&state, &cfg, constraints.as_ref(), y, w, offset, &rho)?;
-    // A row of zero weight is an absent row, so it is not counted (#584).
-    let rows = w.iter().filter(|&&weight| weight > 0.0).count();
     let gaussian = cfg.likelihood.spec.is_gaussian_identity();
+    let free = accept_fit(&state, &cfg, None, y, w, offset, &rho)?;
+    let constrained = constraints
+        .as_ref()
+        .filter(|_| !gaussian)
+        .map(|constraints| {
+            let constrained = Some((constraints, &free.likelihood));
+            accept_fit(&state, &cfg, constrained, y, w, offset, &rho)
+        })
+        .transpose()?;
+    let accepted = constrained.as_ref().unwrap_or(&free);
+    let nearest = constraints
+        .as_ref()
+        .map(|constraints| NearestFeasible::to(accepted, constraints))
+        .transpose()?;
+    let rows = crate::model_types::weighted_row_count(w);
     // The Gaussian deviance is the weighted residual sum of squares, so both are
     // exactly zero together.
-    let deviance = if gaussian {
+    let residual_sum_of_squares = |eta: ArrayView1<'_, f64>| {
         let shift = units.map_or(0.0, |units| units.shift());
-        identity_residual_sum_of_squares(y, w, accepted.final_eta.view(), shift, p + 1)
+        identity_residual_sum_of_squares(y, w, eta, shift, p + 1)
+    };
+    let accepted_deviance = if gaussian {
+        residual_sum_of_squares(accepted.final_eta.view())
     } else {
         accepted.deviance
     };
 
     let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
-    let needs_factors = opts.compute_inference || constraints.is_some();
-    let penalized_hessian = if needs_factors {
-        map_hessian_to_original_basis(&accepted)?
+    let keeps_geometry = opts.compute_inference || constraints.is_some();
+    let penalized_hessian = if keeps_geometry {
+        map_hessian_to_original_basis(accepted)?
     } else {
         Array2::zeros((0, 0))
     };
@@ -301,39 +324,70 @@ pub(crate) fn optimize_external_design_with_specs(
         outer: &outer,
         rho: &rho,
         lambdas: &lambdas,
-        pirls: &accepted,
+        pirls: accepted,
+        free: &free,
+        nearest: nearest.as_ref(),
         hessian: &penalized_hessian,
         railed: &railed,
     };
-    let factors = needs_factors
-        .then(|| ModeFactors::at(&fit, y.len(), dense))
-        .transpose()?;
-    // Without inference or constraints no EDF is formed, and `σ̂²` is the
-    // maximum-likelihood `RSS/n`.
-    let edf = factors.as_ref().map_or(0.0, |factors| factors.edf.edf_total);
-    let dispersion = FittedDispersion::of(&accepted.likelihood, deviance, rows as f64 - edf)?;
-    // A fit under inequality constraints reports the mean of its truncated
-    // Laplace posterior, not the boundary mode, whether or not inference is
-    // asked for.
-    let constrained_posterior = match (&constraints, &factors) {
-        (Some(constraints), Some(factors)) => Some(inference::constrained_posterior(
-            &accepted,
-            &factors.transformed,
-            dispersion.covariance_scale,
-            constraints,
-        )?),
+    let factors = ModeFactors::at(&fit, y.len(), dense)?;
+    let edf = factors.edf.edf_total;
+    // What the constraints take out of the fit is not noise, so a profiled `σ̂²` is
+    // that of the fit without them.
+    let free_edf = if gaussian && nearest.is_some() {
+        let free = AcceptedFit { nearest: None, ..fit };
+        ModeFactors::at(&free, y.len(), false)?.edf.edf_total
+    } else {
+        edf
+    };
+    let dispersion = FittedDispersion::of(
+        &accepted.likelihood,
+        accepted_deviance,
+        rows as f64 - free_edf,
+    )?;
+    let constrained_posterior = match (&constraints, &nearest) {
+        (Some(constraints), Some(nearest)) => {
+            Some(inference::constrained_posterior(
+                accepted,
+                nearest,
+                &factors.transformed,
+                &dispersion,
+                constraints,
+            )?)
+        }
         _ => None,
     };
-    let beta = match &constrained_posterior {
-        Some(posterior) => posterior.posterior_mean().map_err(|reason| {
-            EstimationError::RemlOptimizationFailed(format!(
-                "constrained posterior mean is unavailable: {reason}"
-            ))
-        })?,
-        None => accepted
-            .reparam_result
-            .qs
-            .dot(accepted.beta_transformed.as_ref()),
+    let qs = &accepted.reparam_result.qs;
+    let (beta, eta, deviance, penalty) = match &constrained_posterior {
+        Some(posterior) => {
+            let beta = posterior.posterior_mean().map_err(|reason| {
+                EstimationError::RemlOptimizationFailed(format!(
+                    "constrained posterior mean is unavailable: {reason}"
+                ))
+            })?;
+            let eta = state.x().dot(&beta) + &offset;
+            let deviance = if gaussian {
+                residual_sum_of_squares(eta.view())
+            } else {
+                pirls::calculate_deviance_from_eta(
+                    y,
+                    &eta,
+                    &accepted.likelihood,
+                    &cfg.link_kind,
+                    w,
+                )?
+            };
+            let transformed = qs.t().dot(&beta);
+            let penalty =
+                transformed.dot(&accepted.reparam_result.s_transformed.dot(&transformed));
+            (beta, eta, deviance, penalty)
+        }
+        None => (
+            qs.dot(accepted.beta_transformed.as_ref()),
+            accepted.final_eta.to_owned(),
+            accepted_deviance,
+            accepted.stable_penalty_term,
+        ),
     };
     let identified_subspace = identified_rank::identified_subspace(&fit, &search.domain)?;
 
@@ -343,7 +397,7 @@ pub(crate) fn optimize_external_design_with_specs(
         RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::InferenceNotRequested);
     let mut rho_posterior_escalation = None;
     let mut inference = None;
-    if let Some(factors) = factors.filter(|_| opts.compute_inference) {
+    if opts.compute_inference {
         covariance =
             CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
         if constrained_posterior.is_none()
@@ -373,7 +427,7 @@ pub(crate) fn optimize_external_design_with_specs(
         // (gam#3832).
         let working_residual = if gaussian {
             Some(WorkingResidual {
-                weighted_norm: deviance,
+                weighted_norm: accepted_deviance,
                 rows,
             })
         } else {
@@ -381,19 +435,11 @@ pub(crate) fn optimize_external_design_with_specs(
                 * &(&accepted.solveworking_response - &accepted.final_eta);
             WorkingResidual::of(accepted.solveweights.view(), scores.view())
         };
-        // The primary correction is the first-order one, which the corrected EDF
-        // and AIC read under its own name (#946).
-        let smoothing_correction_method_first_order = covariance
-            .correction
-            .as_ref()
-            .and(covariance.correction_method.clone());
         inference = Some(FitInference {
             edf_by_block: factors.edf.edf_by_block,
             penalty_block_trace: factors.edf.penalty_block_trace,
             edf_rank_bound: factors.edf.rank_bound,
             edf_total: edf,
-            smoothing_correction_first_order: covariance.correction.clone(),
-            smoothing_correction_method_first_order,
             smoothing_correction: covariance.correction,
             smoothing_correction_method: covariance.correction_method,
             smoothing_correction_absence: covariance.correction_absence,
@@ -429,7 +475,7 @@ pub(crate) fn optimize_external_design_with_specs(
         }
         let value = pirls::evaluate_full_log_likelihood_from_eta(
             y,
-            accepted.final_eta.view(),
+            eta.view(),
             &reporting,
             w,
         )?;
@@ -468,11 +514,10 @@ pub(crate) fn optimize_external_design_with_specs(
         outer_converged: true,
         pirls_status: accepted.status,
         deviance,
-        stable_penalty_term: accepted.stable_penalty_term,
+        stable_penalty_term: penalty,
         used_device: accepted.used_device,
-        max_abs_eta: accepted.max_abs_eta,
-        constraint_kkt: accepted.constraint_kkt.clone(),
-        geometry: needs_factors.then(|| FitGeometry {
+        max_abs_eta: inf_norm(eta.iter().copied()),
+        geometry: keeps_geometry.then(|| FitGeometry {
             coefficient_gauge: gam_problem::Gauge::identity(&[beta.len()]),
             penalized_hessian: penalized_hessian.into(),
             constrained_posterior,
@@ -488,7 +533,7 @@ pub(crate) fn optimize_external_design_with_specs(
         reml_score: (!dispersion.is_zero)
             .then(|| outer.final_value + conditioning.criterion_shift()),
         artifacts: FitArtifacts {
-            pirls: Some(accepted),
+            pirls: Some(constrained.unwrap_or(free)),
             criterion_certificate: outer.criterion_certificate,
             lower_face_probe,
             rho_posterior,
@@ -515,7 +560,7 @@ pub(crate) fn optimize_external_design_with_specs(
         fitted_link,
     };
     if let Some(units) = units {
-        units.restore(&mut result, rows)?;
+        units.restore(&mut result, eta.view(), rows)?;
     }
     conditioning.backtransform_external_result(result)
 }
@@ -523,27 +568,27 @@ pub(crate) fn optimize_external_design_with_specs(
 /// The reported fit: the solve at the certified ρ, with the family's own dispersion
 /// refined at the converged predictor (#678, #769). λ is fixed, so the two cannot
 /// chase each other. A Gaussian fit solves from the search's own sufficient statistics.
+///
+/// Constraints come with the likelihood of the fit without them, whose dispersion the
+/// solve holds: what they take out of the fit is not noise.
 fn accept_fit(
     state: &RemlState<'_>,
     cfg: &RemlConfig,
-    constraints: Option<&pirls::LinearInequalityConstraints>,
+    constrained: Option<(&pirls::LinearInequalityConstraints, &GlmLikelihoodSpec)>,
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
     offset: ArrayView1<'_, f64>,
     rho: &Array1<f64>,
 ) -> Result<PirlsResult, EstimationError> {
     let statistics = state.gaussian_fixed_cache_if_eligible();
+    let (constraints, estimated) = constrained.unzip();
+    let likelihood = estimated.unwrap_or(&cfg.likelihood);
+    // The outer search estimated `θ`, so every solve holds it.
+    let held = constrained.is_some()
+        || matches!(likelihood.scale, LikelihoodScaleMetadata::EstimatedNegBinTheta { .. });
     let mut config = cfg.as_pirls_config();
-    // The outer search estimated `θ`; the solve holds it there.
-    let searched_theta = match config.likelihood.spec.response {
-        ResponseFamily::NegativeBinomial {
-            theta,
-            theta_fixed: false,
-        } => Some(theta),
-        _ => None,
-    };
-    if let Some(theta) = searched_theta {
-        config.likelihood = config.likelihood.with_negbin_theta_frozen_for_search(theta);
+    if held {
+        config.likelihood = with_given_dispersion(likelihood);
     }
     let rho = LogSmoothingParamsView::new(rho.view())?;
     let solve = |start: Option<&Coefficients>| {
@@ -566,12 +611,12 @@ fn accept_fit(
             },
             &config,
             start,
-            true,
+            !held,
             None,
         )
         .map(|(mut fit, _)| {
-            if searched_theta.is_some() {
-                fit.likelihood = cfg.likelihood.clone();
+            if held {
+                fit.likelihood = likelihood.clone();
             }
             fit
         })
@@ -589,6 +634,20 @@ fn accept_fit(
         return Ok(fit);
     }
     solve(None)
+}
+
+/// `likelihood` with the dispersion it carries given instead of estimated.
+fn with_given_dispersion(likelihood: &GlmLikelihoodSpec) -> GlmLikelihoodSpec {
+    use LikelihoodScaleMetadata as Scale;
+    let given = likelihood.clone();
+    match likelihood.scale {
+        Scale::EstimatedGammaShape { shape } => given.with_gamma_shape_frozen_for_search(shape),
+        Scale::EstimatedBetaPhi { phi } => given.with_beta_phi_frozen_for_search(phi),
+        Scale::EstimatedTweediePhi { phi } => given.with_tweedie_phi_frozen_for_search(phi),
+        Scale::EstimatedDispersion { phi } => given.with_dispersion_phi_frozen_for_search(phi),
+        Scale::EstimatedNegBinTheta { theta } => given.with_negbin_theta_frozen_for_search(theta),
+        _ => given,
+    }
 }
 
 /// `Σ w(y − η)²`, exactly zero where every residual is the rounding of the `terms`

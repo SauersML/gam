@@ -3,8 +3,8 @@
 //! models leave a different number of directions unpenalized.
 
 use csv::StringRecord;
-use gam_data::encode_recordswith_inferred_schema;
-use gam_models::fit_orchestration::FitConfig;
+use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam_models::fit_orchestration::{FitConfig, FitResult, fit_model, materialize};
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_solve::estimate::UnifiedFitResult;
 
@@ -36,26 +36,31 @@ fn fit_family(
     x_unit: f64,
     response: impl Fn(f64) -> f64,
 ) -> UnifiedFitResult {
-    let headers = ["x", "z", "y"].map(str::to_string).to_vec();
-    let records = (0..ROWS)
-        .map(|i| {
-            let [x, t, y] = row(i);
-            StringRecord::from(
-                [x * x_unit, t, response(y)]
-                    .map(|value| format!("{value:.17e}"))
-                    .to_vec(),
-            )
-        })
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, records).expect("encode the fixture");
-    let config = FitConfig {
-        family: Some(family.to_string()),
-        ..FitConfig::default()
-    };
-    fit_formula_to_payload(formula.to_string(), &data, &config)
+    let rows = (0..ROWS).map(|i| {
+        let [x, t, y] = row(i);
+        [x * x_unit, t, response(y), 1.0]
+    });
+    fit_formula_to_payload(formula.to_string(), &encode(rows), &config(family))
         .expect("the fit certifies")
         .fit_result
         .expect("a standard payload carries its fit")
+}
+
+/// Rows of `[x, z, y, weight]`.
+fn encode(rows: impl Iterator<Item = [f64; 4]>) -> EncodedDataset {
+    let headers = ["x", "z", "y", "w"].map(str::to_string).to_vec();
+    let records = rows
+        .map(|row| StringRecord::from(row.map(|value| format!("{value:.17e}")).to_vec()))
+        .collect();
+    encode_recordswith_inferred_schema(headers, records).expect("encode the fixture")
+}
+
+fn config(family: &str) -> FitConfig {
+    FitConfig {
+        family: Some(family.to_string()),
+        weight_column: Some("w".to_string()),
+        ..FitConfig::default()
+    }
 }
 
 fn score(fit: &UnifiedFitResult) -> f64 {
@@ -83,6 +88,19 @@ fn a_difference_of_comparable_scores_does_not_depend_on_units() {
     }
 }
 
+/// A smooth that estimates its length scale is searched and scored on another route.
+#[test]
+fn an_estimated_length_scale_keeps_the_score_in_the_units_of_the_response() {
+    let gap = |unit: f64| {
+        score(&fit("y ~ matern(z)", 1.0, unit)) - score(&fit(SMALL, 1.0, unit))
+    };
+    let (one, thousand) = (gap(1.0), gap(1e3));
+    assert!(
+        (thousand - one).abs() <= 1e-4 * one.abs().max(1.0),
+        "the gap is {thousand} in units of a thousandth, and {one} in units of one"
+    );
+}
+
 /// Only the intercept is unpenalized, and its curvature `H₀` is `n` for a
 /// Gaussian fit and `Σμ = Σy` for a Poisson one. A criterion at a fixed
 /// dispersion leaves out the `½·log 2π` that the profiled one holds.
@@ -101,6 +119,39 @@ fn the_normalizer_of_an_unpenalized_intercept_has_its_closed_form() {
         assert!(
             (normalizer - expected).abs() <= 1e-5,
             "{name}: the normalizer is {normalizer}, its closed form {expected}"
+        );
+    }
+}
+
+/// A row of weight zero is an absent row, whatever its response, also for a caller that
+/// builds its own request and so keeps such rows.
+#[test]
+fn weightless_rows_change_no_statistic_of_the_fit() {
+    let fit_rows = |rows: &mut dyn Iterator<Item = [f64; 4]>| {
+        let (data, config) = (encode(rows), config("gaussian"));
+        let formula = "y ~ linear(x) + linear(z, double_penalty=false)";
+        let request = materialize(formula, &data, &config).expect("a request").request;
+        let FitResult::Standard(result) = fit_model(request).expect("the fit certifies") else {
+            panic!("a standard formula gave another kind of fit");
+        };
+        result.fit
+    };
+    let weighted = || (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, y, 1.0]);
+    let weightless = (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, 9.0 - y, 0.0]);
+    let alone = fit_rows(&mut weighted());
+    let padded = fit_rows(&mut weighted().chain(weightless));
+    assert_eq!(padded.training_sample_size(), ROWS);
+    let statistics = |fit: &UnifiedFitResult| {
+        [
+            score(fit),
+            fit.wald_residual_degrees_of_freedom().expect("residual degrees of freedom"),
+            fit.standard_deviation,
+        ]
+    };
+    for (expected, found) in statistics(&alone).into_iter().zip(statistics(&padded)) {
+        assert!(
+            (found - expected).abs() <= 1e-6 * expected.abs(),
+            "{found} with the weightless rows, {expected} without"
         );
     }
 }

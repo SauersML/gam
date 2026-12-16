@@ -315,9 +315,19 @@ pub fn fit_nested_at_fitted_log_lambdas(
         && matches!(reporting.scale, LikelihoodScaleMetadata::ProfiledGaussian)
     {
         let observations = inputs.weights.iter().filter(|weight| **weight > 0.0).count() as f64;
-        let edf = match super::active_face::ActiveFace::at_mode(&result, inputs.y.len())? {
+        let reparam = &result.reparam_result;
+        let face = match &result.linear_constraints_transformed {
+            Some(rows) => super::active_face::ActiveFace::at_mode(
+                result.beta_transformed.as_ref(),
+                rows,
+                &result.stabilizedhessian_transformed,
+                reparam.e_transformed.nrows(),
+                inputs.y.len(),
+            )?,
+            None => None,
+        };
+        let edf = match face {
             Some(face) => {
-                let reparam = &result.reparam_result;
                 let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
                 face.edf_bundle(
                     &reparam.applied_penalties()?,

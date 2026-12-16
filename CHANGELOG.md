@@ -121,26 +121,55 @@
   `predict` and `gam predict` returned the mean at the fitted coefficients, without the correction
   for their uncertainty. `predict(..., interval=0.95, observation_interval=True)`, which the
   documentation describes, was refused for every such model.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+
+- **A constrained fit is no longer refused because its likelihood curves the wrong way across a
+  binding constraint** (gam#3173). A monotone warp or a marginal-slope fit can sit on a constraint
+  that only its multiplier holds: the curvature along the constraint's normal is negative. Below
+  about -0.16 of the squared multiplier the criterion had no value there ("continued tilted variance
+  is negative"), and below -1 its precision was not even positive definite, so such a fit was
+  refused, often at its only starting point. Five refused points of real link-warp fits, with that
+  ratio between -0.22 and -46, all have a value, a gradient and a Hessian now. The curvature is
+  used as it is down to -1/72 of the squared multiplier, where the integral is still determined to
+  rounding. Far below that its size is used, which stays finite where the fit leaves the constraint.
+  Fits whose curvature lies above -1/72 keep their numbers.
+
 - **The standard fit was reviewed for wrong answers.** These results change:
   - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
-    constraints bind. Smoothing-corrected predictions beside a parametric covariate used the
-    solver's internal columns, and an improper posterior could be certified as proper when the
-    curvature was above about 1e6. A Gaussian response of size 1e-7 lost its shape, and one of
-    size 1e9 was refused: the fit now runs in the response's own units.
+    constraints bind. Its smoothing parameters, its dispersion and its `reml_score` are those of
+    the fit without the constraints, so that score cannot compare the two. A Gamma, Beta or
+    Tweedie fit counted what a bound took out of it as noise. Smoothing-corrected predictions
+    beside a parametric covariate used the solver's internal columns, and an improper posterior
+    could be certified as proper when the curvature was above about 1e6. A Gaussian response of
+    size 1e-7 lost its shape, and one of size 1e9 was refused: the fit now runs in the response's
+    own units.
+    The posterior takes up the constraints that its own draws can reach. It chose them by their
+    distance from the unconstrained estimate, which kept rows no draw comes near and could keep
+    one of these in place of a binding one, with a posterior mean far outside the constraints.
+    Constraints that meet in a corner all count. A surface that rises in both directions has more
+    of them than coefficients, and those left over were ignored, so a fit against the trend of
+    the data could report a mean outside them.
+    A coefficient with a bound of its own never rounds past it, which refused predictions.
   - *Corrected standard errors* no longer fade with the number of smooths. With 10 independent
     smooths each was 25% too small, with 20 smooths 38%.
+  - *The residual standard deviation* of a Gaussian fit without standard errors is that of the
+    same fit with them. It divided by the number of rows instead of the residual degrees of
+    freedom.
   - *Posterior means* of wide linear predictors come from one error-controlled rule. A Cauchit
     slope was off by 8% to 68%. A link mixture with a logit part keeps its upper tail, and the
     beta-logistic mean is right when the link is close to probit.
   - *`reml_score`* is in the units of the response for every Gaussian fit, and the score that
     compares models charges the unpenalized directions once, so a difference between two models
-    no longer changes with the units of the response or of a covariate.
+    no longer changes with the units of the response or of a covariate. A fit with latent
+    coordinates follows the same rule.
+  - *The corrected AIC* is there for a fit that pins a coefficient, such as a survival
+    location-scale fit with a fixed log-scale constant. It was reported as unavailable.
   - *Stacking weights* no longer end in `NumericalFailure` next to their optimum.
 
 - **Sparse autoencoders and the torch bridge moved to
@@ -769,11 +798,7 @@
   band no producer carries yet; a declaration above the block's own dimension is refused with both
   numbers named. `SmoothTerm::declared_unpenalized_dim` reads the same intersection through each
   penalty's declared frame where one exists, as a sum of orthogonal projectors whose spectrum is
-  `0` on the intersection and at least `1` off it rather than one carrying the builder's `√ε`, and
-  `gam_solve::estimate::term_edf_below_declared_null` is the acceptance those two feed: a term's
-  EDF is `p_local − tr(H⁻¹ S_term(λ))` and `rank(S_term(λ)) = p_local − m`, so under the `H ⪰ λ_k
-  S̃_k` certificate each block already publishes, `edf_term ≥ m` with no tolerance on either side.
-  It is the per-term form of the `[mp, p]` floor the bundle already applies to `edf_total`.
+  `0` on the intersection and at least `1` off it rather than one carrying the builder's `√ε`.
 
 - **A penalty's structural rank was read off its SQUARED Gram, which resolves half the digits its
   energy factor does, so a rank frozen at one κ could not be realized at another and every trial

@@ -251,8 +251,6 @@ mod tests {
         fit.covariance_corrected = None;
         let inference = fit.inference.as_mut().expect("fit inference");
         inference.smoothing_correction = None;
-        inference.smoothing_correction_first_order = None;
-        inference.smoothing_correction_method_first_order = None;
         inference.factorized_standard_errors = Some(conditional);
         inference.smoothing_correction_factorized = Some(FactorizedSmoothingCorrection {
             factor: array![[0.75]],

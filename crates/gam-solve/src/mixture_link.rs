@@ -777,89 +777,86 @@ fn probit_fisher_weight_jet5(eta: f64) -> (f64, f64, f64, f64, f64) {
     )
 }
 
-/// η-derivatives of the two Bernoulli log-probabilities (#3317):
-/// `log_mu[k] = ∂^{k+1} log μ(η)/∂η^{k+1}` and `log_complement[k]` the same for
-/// `log(1 − μ(η))`, for `k = 0..5`.
-///
-/// A Bernoulli row's log-likelihood is `y·log μ + (1−y)·log(1−μ)`, so its
-/// observed information and every η-derivative of it are linear in these two
-/// jets. Nothing here divides by the variance `μ(1−μ)`, which the ratio tower
-/// `μ'/(φμ(1−μ))` must: each side is normalized by its OWN probability. The
-/// series `μ(η+t)/μ(η)` has coefficients `(μ'/μ)·(μ^(m)/μ')/m!` and
-/// `(1−μ)(η+t)/(1−μ)(η)` has `−(μ'/(1−μ))·(μ^(m)/μ')/m!`, the reverse hazard
-/// and the hazard times the density ratios; the jet is the Taylor logarithm of
-/// each. Both stay representable where `μ'` and `1−μ` underflow together and
-/// the tower is `0/0` — cloglog at `η = 6.65`, whose `y = 1` row has the exact,
-/// representable observed information `≈ 0` that the tower reported as NaN.
-///
-/// Accuracy is relative wherever a side's probability is not small, and on
-/// the closed forms (logit, and the cloglog/loglog side `−e^{±η}`). Where a
-/// side's own probability is small and it has no closed form, its higher
-/// derivatives are small differences of terms of size `ρ^m`, `ρ` the side's
-/// first derivative (`|η|` for probit, `1` for the cloglog probability at
-/// `η ≪ 0`), so the error there is absolute, `~ε·ρ^m`: `5e-8` on the fifth
-/// derivative of `log Φ(−30)`, whose second is `−0.9989`.
+/// The outcome of a Bernoulli row: its probability is `μ(η)` or `1 − μ(η)`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct BernoulliLogJet {
-    pub(crate) log_mu: [f64; 6],
-    pub(crate) log_complement: [f64; 6],
+pub(crate) enum BernoulliSide {
+    Success,
+    Failure,
 }
 
+/// The first six η-derivatives of the log-probability of one side of a Bernoulli row
+/// (#3317).
+///
+/// The row's log-likelihood is `y·log μ + (1−y)·log(1−μ)`, so its observed information and
+/// every η-derivative of it are linear in the two jets. Nothing here divides by the
+/// variance `μ(1−μ)`: each side is normalized by its OWN probability. The series
+/// `μ(η+t)/μ(η)` has coefficients `(μ'/μ)·(μ^(m)/μ')/m!` and `(1−μ)(η+t)/(1−μ)(η)` has
+/// `−(μ'/(1−μ))·(μ^(m)/μ')/m!`, the reverse hazard and the hazard times the density ratios,
+/// and the jet is the Taylor logarithm of each. Both stay representable where `μ'` and
+/// `1−μ` underflow together, as in a `y = 1` cloglog row at `η = 6.65`.
+///
+/// Accuracy is relative wherever a side's probability is not small, and everywhere for
+/// logit, probit and the cloglog/loglog side `−e^{±η}`. Elsewhere the higher derivatives
+/// are small differences of terms of size `ρ^m`, `ρ` the side's first derivative (`1` for
+/// the cloglog probability at `η ≪ 0`), so the error there is absolute, `~ε·ρ^m`.
 pub(crate) fn bernoulli_log_jet6_for_inverse_link(
     link: &InverseLink,
     eta: f64,
-) -> Result<BernoulliLogJet, EstimationError> {
+    side: BernoulliSide,
+) -> Result<[f64; 6], EstimationError> {
     if eta.is_nan() {
-        return Ok(BernoulliLogJet {
-            log_mu: [f64::NAN; 6],
-            log_complement: [f64::NAN; 6],
-        });
+        return Ok([f64::NAN; 6]);
     }
-    match link {
-        InverseLink::Standard(StandardLink::Logit) => {
-            Ok(symmetric_bernoulli_log_jet6(SymmetricBernoulliCdf::Logistic, eta))
+    let symmetric = |cdf| symmetric_log_jet6(cdf, eta, side);
+    Ok(match (link, side) {
+        (InverseLink::Standard(StandardLink::Logit), _) => {
+            symmetric(SymmetricBernoulliCdf::Logistic)
         }
-        InverseLink::Standard(StandardLink::Probit) => {
-            Ok(symmetric_bernoulli_log_jet6(SymmetricBernoulliCdf::Normal, eta))
+        (InverseLink::Standard(StandardLink::Probit), _) => {
+            symmetric(SymmetricBernoulliCdf::Normal)
         }
-        InverseLink::Standard(StandardLink::Cauchit) => {
-            Ok(symmetric_bernoulli_log_jet6(SymmetricBernoulliCdf::Cauchy, eta))
+        (InverseLink::Standard(StandardLink::Cauchit), _) => {
+            symmetric(SymmetricBernoulliCdf::Cauchy)
         }
-        InverseLink::Standard(StandardLink::CLogLog) => Ok(BernoulliLogJet {
-            log_mu: cloglog_log_mean_jet6(eta),
-            // log(1 − μ) = −e^η: every derivative is −e^η.
-            log_complement: [-eta.exp(); 6],
-        }),
+        (InverseLink::Standard(StandardLink::CLogLog), BernoulliSide::Success) => {
+            cloglog_log_mean_jet6(eta)
+        }
+        // log(1 − μ) = −e^η: every derivative is −e^η.
+        (InverseLink::Standard(StandardLink::CLogLog), BernoulliSide::Failure) => [-eta.exp(); 6],
         // loglog μ(η) = 1 − cloglog μ(−η): the two sides trade places.
-        InverseLink::Standard(StandardLink::LogLog) => Ok(BernoulliLogJet {
-            log_mu: reflect_log_jet6([-(-eta).exp(); 6]),
-            log_complement: reflect_log_jet6(cloglog_log_mean_jet6(-eta)),
-        }),
-        _ => bernoulli_log_jet6_from_inverse_link_jet(link, eta),
-    }
+        (InverseLink::Standard(StandardLink::LogLog), BernoulliSide::Success) => {
+            reflect_log_jet6([-(-eta).exp(); 6])
+        }
+        (InverseLink::Standard(StandardLink::LogLog), BernoulliSide::Failure) => {
+            reflect_log_jet6(cloglog_log_mean_jet6(-eta))
+        }
+        (InverseLink::Sas(state), _) => {
+            sas_log_jet6(eta, state.epsilon, state.log_delta, side)?
+        }
+        (InverseLink::BetaLogistic(state), _) => {
+            beta_logistic_log_jet6(eta, state.log_delta, state.epsilon, side)
+        }
+        _ => bernoulli_log_jet6_from_inverse_link_jet(link, eta, side)?,
+    })
 }
 
-/// The link-generic construction behind [`bernoulli_log_jet6_for_inverse_link`],
-/// from the inverse link and its first six derivatives, normalizing each side by
-/// its own probability.
+/// The link-generic construction behind [`bernoulli_log_jet6_for_inverse_link`], from the
+/// inverse link and its first six derivatives.
 pub(crate) fn bernoulli_log_jet6_from_inverse_link_jet(
     link: &InverseLink,
     eta: f64,
-) -> Result<BernoulliLogJet, EstimationError> {
+    side: BernoulliSide,
+) -> Result<[f64; 6], EstimationError> {
     let mu = link.jet(eta)?.mu;
-    let derivatives: [f64; 6] = inverse_link_derivatives(link, eta)?;
-    let complement = inverse_link_complement_for_inverse_link(link, eta, mu);
-    let factorial = SERIES_FACTORIALS6;
-    let mut mean_series = [0.0; 6];
-    let mut complement_series = [0.0; 6];
-    for m in 0..6 {
-        mean_series[m] = derivatives[m] / (factorial[m] * mu);
-        complement_series[m] = -derivatives[m] / (factorial[m] * complement);
+    let probability = match side {
+        BernoulliSide::Success => mu,
+        BernoulliSide::Failure => -inverse_link_complement_for_inverse_link(link, eta, mu),
+    };
+    let mut series: [f64; 6] = inverse_link_derivatives(link, eta)?;
+    for (coefficient, factorial) in series.iter_mut().zip(SERIES_FACTORIALS6) {
+        *coefficient /= factorial * probability;
     }
-    Ok(BernoulliLogJet {
-        log_mu: log_of_normalized_series6(mean_series),
-        log_complement: log_of_normalized_series6(complement_series),
-    })
+    Ok(log_of_normalized_series6(series))
 }
 
 /// `f(−η)`'s derivative jet from `f`'s jet evaluated at `−η`:
@@ -918,12 +915,12 @@ enum SymmetricBernoulliCdf {
     Cauchy,
 }
 
-/// Both sides of a symmetric link: `1 − F(η) = F(−η)`, so the complement's
-/// jet is the mean's evaluated at `−η` and reflected.
-fn symmetric_bernoulli_log_jet6(cdf: SymmetricBernoulliCdf, eta: f64) -> BernoulliLogJet {
-    BernoulliLogJet {
-        log_mu: symmetric_log_cdf_jet6(cdf, eta),
-        log_complement: reflect_log_jet6(symmetric_log_cdf_jet6(cdf, -eta)),
+/// One side of a symmetric link: `1 − F(η) = F(−η)`, so a failure's jet is a success's at
+/// `−η`, reflected.
+fn symmetric_log_jet6(cdf: SymmetricBernoulliCdf, eta: f64, side: BernoulliSide) -> [f64; 6] {
+    match side {
+        BernoulliSide::Success => symmetric_log_cdf_jet6(cdf, eta),
+        BernoulliSide::Failure => reflect_log_jet6(symmetric_log_cdf_jet6(cdf, -eta)),
     }
 }
 
@@ -936,29 +933,8 @@ fn symmetric_log_cdf_jet6(cdf: SymmetricBernoulliCdf, x: f64) -> [f64; 6] {
             [component_complement(LinkComponent::Logit, x), -d1, -d2, -d3, -d4, -d5]
         }
         SymmetricBernoulliCdf::Normal => {
-            let density_ratios = normal_density_ratios(x);
-            let (log_p, ratio) = gam_math::probability::signed_probit_logcdf_and_mills_ratio(x);
-            if ratio >= f64::MIN_POSITIVE {
-                return log_of_normalized_series6(density_ratio_series6(ratio, density_ratios));
-            }
-            // φ(x) is subnormal or zero, which happens only at x ≫ 0 where
-            // log Φ(x) is an exact −Φ(−x): form each coefficient φ·dr/(Φ·m!)
-            // in log scale so it survives the underflow of φ alone. A Hermite
-            // polynomial overflows only where e^{−x²/2} times it is zero.
-            let log_ratio = -0.5 * x * x - 0.5 * (2.0 * std::f64::consts::PI).ln() - log_p;
-            if log_ratio == f64::NEG_INFINITY || density_ratios.iter().any(|v| !v.is_finite()) {
-                return [0.0; 6];
-            }
-            let factorial = SERIES_FACTORIALS6;
-            let mut series = [0.0; 6];
-            for m in 0..6 {
-                let ratio_poly = density_ratios[m];
-                if ratio_poly != 0.0 {
-                    series[m] =
-                        ratio_poly.signum() * (log_ratio + ratio_poly.abs().ln()).exp() / factorial[m];
-                }
-            }
-            log_of_normalized_series6(series)
+            let [_, jet @ ..] = gam_math::probability::normal_logcdf_derivatives_through_sixth(x);
+            jet
         }
         SymmetricBernoulliCdf::Cauchy => {
             let (q, r) = cauchit_rational_factors(x);
@@ -1586,19 +1562,6 @@ pub fn inverse_link_pdffourth_derivative_for_inverse_link(
     inverse_link_derivatives::<5>(link, eta).map(|derivatives| derivatives[4])
 }
 
-/// Sixth derivative of the inverse-link CDF (= fifth derivative of the PDF).
-///
-/// Extends [`inverse_link_pdffourth_derivative_for_inverse_link`] by one order.
-/// It is the top order of the Bernoulli log-probability jet the Firth
-/// observed-information tower differentiates, so the TK outer ρ-Hessian's
-/// `d⁴W/dη⁴` term is analytic for every Firth link.
-pub fn inverse_link_pdffifth_derivative_for_inverse_link(
-    link: &InverseLink,
-    eta: f64,
-) -> Result<f64, EstimationError> {
-    inverse_link_derivatives::<6>(link, eta).map(|derivatives| derivatives[5])
-}
-
 /// θ-partials of the inverse-link density's third derivative `f‴ = ∂⁴μ/∂η⁴`,
 /// the quantity [`inverse_link_pdfthird_derivative_for_inverse_link`] returns,
 /// one per free shape parameter in [`LinkParamPartials`] order: `(ε, log δ)` for
@@ -1980,15 +1943,14 @@ fn beta_logistic_latent_argument(eta: f64, a: f64, b: f64) -> (f64, f64) {
     (digamma(a) - digamma(b) + scale * eta, scale)
 }
 
-/// `K⁽¹⁾..K⁽⁶⁾` of the latent kernel `K(x) = I_{logistic(x)}(a, b)`, the CDF of
+/// `K⁽ᵏ⁾/K′`, `k = 1..=6`, of the latent kernel `K(x) = I_{logistic(x)}(a, b)`, the CDF of
 /// `Z = logit(U)`, `U ~ Beta(a, b)`.
 ///
 /// `log K′ = a·log u + b·log(1−u) + const` has x-derivatives `L₁ = a(1−u) − b·u`
 /// and `L_{k+1} = −(a+b)·u⁽ᵏ⁾`, so `K⁽ⁿ⁺¹⁾ = K′·Y_n(L₁..L_n)` with the complete
 /// Bell polynomials `Y_n`.
-fn beta_logistic_latent_derivatives(x: f64, a: f64, b: f64) -> [f64; 6] {
+fn beta_logistic_density_ratios(x: f64, a: f64, b: f64) -> [f64; 6] {
     let logistic = logistic_uwith_derivatives(x);
-    let d1 = beta_logistic_log_d1(a, b, x).exp();
     let c = a + b;
     let one_minus_2u = logistic.one_minus_u - logistic.u;
     let u1 = logistic.du;
@@ -1999,19 +1961,42 @@ fn beta_logistic_latent_derivatives(x: f64, a: f64, b: f64) -> [f64; 6] {
     let (l2, l3, l4, l5) = (-c * u1, -c * u2, -c * u3, -c * u4);
     let l1_2 = l1 * l1;
     [
-        d1,
-        d1 * l1,
-        d1 * (l1_2 + l2),
-        d1 * (l1_2 * l1 + 3.0 * l1 * l2 + l3),
-        d1 * (l1_2 * l1_2 + 6.0 * l1_2 * l2 + 4.0 * l1 * l3 + 3.0 * l2 * l2 + l4),
-        d1 * (l1_2 * l1_2 * l1
+        1.0,
+        l1,
+        l1_2 + l2,
+        l1_2 * l1 + 3.0 * l1 * l2 + l3,
+        l1_2 * l1_2 + 6.0 * l1_2 * l2 + 4.0 * l1 * l3 + 3.0 * l2 * l2 + l4,
+        l1_2 * l1_2 * l1
             + 10.0 * l1_2 * l1 * l2
             + 15.0 * l1 * l2 * l2
             + 10.0 * l1_2 * l3
             + 10.0 * l2 * l3
             + 5.0 * l1 * l4
-            + l5),
+            + l5,
     ]
+}
+
+/// The log-probability jet of the beta-logistic link. In a far tail `K′` and the tail
+/// underflow together; their ratio, formed from the logarithms, does not.
+fn beta_logistic_log_jet6(
+    eta: f64,
+    log_shape_center: f64,
+    epsilon: f64,
+    side: BernoulliSide,
+) -> [f64; 6] {
+    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
+    let (x, scale) = beta_logistic_latent_argument(eta, a, b);
+    let (log_mu, log_complement, log_d1) = beta_logistic_latent_log_probabilities(x, a, b);
+    let ratio = match side {
+        BernoulliSide::Success => (log_d1 - log_mu).exp(),
+        BernoulliSide::Failure => -(log_d1 - log_complement).exp(),
+    };
+    let series = density_ratio_series6(ratio, beta_logistic_density_ratios(x, a, b));
+    let mut power = 1.0;
+    log_of_normalized_series6(series).map(|derivative| {
+        power *= scale;
+        power * derivative
+    })
 }
 
 /// `dᵏμ/dηᵏ = sᵏ·K⁽ᵏ⁾(x)`, `k = 1..=6`, with `x = E Z + s·η` (see
@@ -2023,13 +2008,12 @@ fn beta_logistic_inverse_link_derivatives(
 ) -> [f64; 6] {
     let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
     let (x, scale) = beta_logistic_latent_argument(eta, a, b);
-    let mut derivatives = beta_logistic_latent_derivatives(x, a, b);
+    let d1 = beta_logistic_log_d1(a, b, x).exp();
     let mut power = 1.0;
-    for derivative in &mut derivatives {
+    beta_logistic_density_ratios(x, a, b).map(|ratio| {
         power *= scale;
-        *derivative *= power;
-    }
-    derivatives
+        d1 * ratio * power
+    })
 }
 
 /// Beta-logistic inverse-link jet, `μ = K(x)`.
@@ -2055,7 +2039,7 @@ pub fn beta_logistic_inverse_link_jet(
 /// `μ = K(x; a, b)` with `x = E Z + s·η` (see [`beta_logistic_latent_argument`]), so
 /// `dᵏμ/dηᵏ = sᵏ·K⁽ᵏ⁾(x)`, and `K⁽ᵏ⁾` is `K′` times a polynomial in
 /// `a(1 − u) − b·u` and the derivatives of `u` (see
-/// [`beta_logistic_latent_derivatives`]).
+/// [`beta_logistic_density_ratios`]).
 fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> [Tower2<2>; 5] {
     let negated = |tower: Tower2<2>| tower.scale(-1.0);
     let epsilon = Tower2::variable(epsilon, 0);
@@ -2213,6 +2197,10 @@ struct SasChain<const N: usize> {
     mu: f64,
     /// `F', …, F⁽ᴺ⁾` at `r`.
     outer: [f64; N],
+    /// The probit argument `z = sinh(g(r))`.
+    z: f64,
+    /// `z', …, z⁽ᴺ⁾` at `r`.
+    latent: [f64; N],
     /// `r', …, r⁽ᴺ⁾` at `η`.
     inner: [f64; N],
     /// `A = δ·asinh(η)`.
@@ -2239,6 +2227,8 @@ impl<const N: usize> SasChain<N> {
         Ok(Self {
             mu: component_mean(LinkComponent::Probit, sinh),
             outer: compose_derivatives(component_derivatives(LinkComponent::Probit, sinh), latent),
+            z: sinh,
+            latent,
             inner: std::array::from_fn(|k| delta * slopes[k]),
             core,
             log_delta,
@@ -2304,6 +2294,19 @@ fn sas_inverse_link_derivatives<const N: usize>(
     }
     let chain = SasChain::<N>::at(eta, epsilon, log_delta)?;
     Ok(chain.along_eta(|k| chain.f(k)))
+}
+
+/// The log-probability jet of the SAS link: probit's at `z`, taken along `η`.
+fn sas_log_jet6(
+    eta: f64,
+    epsilon: f64,
+    log_delta: f64,
+    side: BernoulliSide,
+) -> Result<[f64; 6], EstimationError> {
+    let chain = SasChain::<6>::at(eta, epsilon, log_delta)?;
+    let probit = symmetric_log_jet6(SymmetricBernoulliCdf::Normal, chain.z, side);
+    let outer = compose_derivatives(probit, chain.latent);
+    Ok(chain.along_eta(|k| outer[k - 1]))
 }
 
 /// `(∂f‴/∂ε, ∂f‴/∂log δ)` of the SAS density's third derivative `f‴ = μ⁗`
@@ -3588,10 +3591,11 @@ mod tests {
         for eta in [-40.0_f64, -5.0, -0.3, 0.42, 5.0, 40.0] {
             let link = beta_logistic_inverse_link_jet(eta, 0.0, 0.0);
             let [kernel, _] = beta_logistic_latent_probabilities(eta, 1.0, 1.0);
+            let density = beta_logistic_log_d1(1.0, 1.0, eta).exp();
             assert_eq!(link.mu.to_bits(), kernel.to_bits(), "eta={eta}");
             assert_eq!(
                 beta_logistic_inverse_link_derivatives(eta, 0.0, 0.0).map(f64::to_bits),
-                beta_logistic_latent_derivatives(eta, 1.0, 1.0).map(f64::to_bits),
+                beta_logistic_density_ratios(eta, 1.0, 1.0).map(|ratio| (density * ratio).to_bits()),
                 "eta={eta}"
             );
         }
@@ -4019,8 +4023,7 @@ mod tests {
                     inverse_link_pdffourth_derivative_for_inverse_link(link, x).expect("mu^(5)")
                 };
                 let fd = (fifth(eta + h) - fifth(eta - h)) / (2.0 * h);
-                let sixth = inverse_link_pdffifth_derivative_for_inverse_link(link, eta)
-                    .expect("mu^(6)");
+                let sixth = inverse_link_derivatives::<6>(link, eta).expect("mu^(6)")[5];
                 if !((sixth - fd).abs() <= 1e-6 * (1.0 + sixth.abs())) {
                     failures.push(format!("{link:?} eta={eta}: analytic {sixth:e}, fd {fd:e}"));
                 }

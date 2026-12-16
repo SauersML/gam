@@ -142,16 +142,6 @@ impl InferenceHessianFactor {
         }
     }
 
-    pub(super) fn certified_vector_solve(
-        &self,
-        hessian: &gam_linalg::matrix::SymmetricMatrix,
-        rhs: &Array1<f64>,
-        label: &str,
-    ) -> Result<Array1<f64>, EstimationError> {
-        let rhs = rhs.view().insert_axis(Axis(1)).to_owned();
-        Ok(self.certified_solve(hessian, &rhs, label)?.column(0).to_owned())
-    }
-
     /// `(coefficients, penalty nullity)` for the EDF bundle. An identified
     /// inverse counts only its identified directions, and every unidentified
     /// direction lies in the penalty's null space, so it leaves that nullity too.

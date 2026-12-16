@@ -37,7 +37,7 @@ pub fn reduced_factor(gauge: &Gauge, raw: &Array2<f64>) -> Result<Array2<f64>, E
 
 /// A covariance of saved coefficients in the active coordinates `gauge` lifts them from, whose lift
 /// it is.
-fn reduced_covariance(gauge: &Gauge, raw: &Array2<f64>) -> Result<Array2<f64>, EstimationError> {
+pub(crate) fn reduced_covariance(gauge: &Gauge, raw: &Array2<f64>) -> Result<Array2<f64>, EstimationError> {
     let half = reduced_factor(gauge, raw)?.reversed_axes();
     reduced_factor(gauge, &half)
 }

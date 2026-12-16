@@ -22,6 +22,7 @@ use gam_solve::constrained_posterior::{
     ConstrainedPosteriorJointRule, ConstrainedPosteriorMomentStatus,
 };
 use gam_solve::model_types::{EstimationError, InferenceCovarianceMode, UnifiedFitResult};
+use gam_solve::pirls::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView2};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
@@ -84,7 +85,9 @@ enum Shape {
 
 /// A rule of `dimension` independent standard normals.
 fn gaussian_rule(dimension: usize) -> Result<ConstrainedPosteriorJointRule, String> {
-    ConstrainedPosteriorJointRule::new(&Array1::zeros(0), &Array2::zeros((0, 0)), &[], dimension)
+    let (none, open) = (Array1::zeros(0), Array2::zeros((0, 0)));
+    let walls = LinearInequalityConstraints { a: open.clone(), b: none.clone() };
+    ConstrainedPosteriorJointRule::new(&none, &open, &walls, dimension)
 }
 
 impl Shape {

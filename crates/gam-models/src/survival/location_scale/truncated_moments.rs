@@ -20,7 +20,8 @@
 
 use super::*;
 use gam_solve::constrained_posterior::{
-    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstrainedPosteriorJointRule,
+    CoefficientBounds, ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry,
+    ConstrainedPosteriorJointRule,
 };
 
 /// Slack allowed when checking the stored removed variance against the
@@ -48,9 +49,9 @@ pub(crate) struct TruncatedCoefficientDraws {
     /// `L_res` with `L_res L_resᵀ = Σ_res`, raw × rank.
     residual_factor: Array2<f64>,
     /// The fit's WHOLE cone in raw coordinates, `rows·β ≥ bounds`: every
-    /// constraint row, retained or not (gam#3575).
-    cone_rows: Array2<f64>,
-    cone_bounds: Array1<f64>,
+    /// constraint row, in the rule or not (gam#3575).
+    cone: LinearInequalityConstraints,
+    bounds: CoefficientBounds,
 }
 
 impl TruncatedCoefficientDraws {
@@ -62,13 +63,12 @@ impl TruncatedCoefficientDraws {
     /// Whether a raw coefficient vector lies in the fit's cone, on every
     /// constraint row (gam#3575).
     ///
-    /// The rule's nodes are feasible on the RETAINED rows by construction, and
-    /// its tangent block is Gaussian with `AΣ_resAᵀ = 0` on those rows only. A
-    /// row the retention walk left out — beyond the mass horizon, or dropped as
-    /// nearly dependent on the retained ones — constrains nothing in the rule,
-    /// so a node can cross it. The law is `N(β_unc, Σ)` restricted to the whole
+    /// The rule's nodes are feasible on the retained rows and their walls by
+    /// construction. A row out of the law's reach constrains nothing in the rule,
+    /// and neither does the spread that a nearly dependent row keeps beside the
+    /// retained ones, so a node can cross them. The law is `N(β_unc, Σ)` restricted to the whole
     /// cone: its density at such a node is zero. The rule's nodes are a rule
-    /// for the law restricted to the retained rows, a superset of the cone, so
+    /// for the law restricted to the rows it has, a superset of the cone, so
     /// weighting each node by this indicator and normalizing by the kept weight
     /// is exactly the restriction to the whole cone.
     ///
@@ -78,9 +78,10 @@ impl TruncatedCoefficientDraws {
     /// node on the wall, which the cone contains.
     pub(crate) fn inside_cone(&self, coefficients: &Array1<f64>) -> bool {
         let growth = gam_linalg::roundoff::accumulation_growth(coefficients.len() + 1);
-        self.cone_rows
+        self.cone
+            .a
             .outer_iter()
-            .zip(self.cone_bounds.iter())
+            .zip(self.cone.b.iter())
             .all(|(row, &bound)| {
                 let magnitude = row
                     .iter()
@@ -111,11 +112,16 @@ impl TruncatedCoefficientDraws {
             ));
         }
         let displacement = normal_coordinates - &self.normal_center;
-        Ok(&self.center
+        let mut coefficients = &self.center
             + &self.lift.dot(&displacement)
             + &self
                 .residual_factor
-                .dot(&ArrayView1::from(tangent)))
+                .dot(&ArrayView1::from(tangent));
+        // A wall that this node may be across stays with [`Self::inside_cone`].
+        if self.inside_cone(&coefficients) {
+            self.bounds.hold(&mut coefficients);
+        }
+        Ok(coefficients)
     }
 }
 
@@ -158,7 +164,7 @@ pub(crate) fn leading_first(factor: Array2<f64>) -> Array2<f64> {
 /// `(AT⁺)β ≥ b + AT⁺s`. A raw vector off the gauge's range has no active
 /// preimage, but every draw is `Tβ_a + s` by construction, on which `T⁺` is
 /// exact.
-fn raw_cone(fit: &UnifiedFitResult) -> Result<(Array2<f64>, Array1<f64>), String> {
+fn raw_cone(fit: &UnifiedFitResult) -> Result<LinearInequalityConstraints, String> {
     let geometry = fit
         .geometry
         .as_ref()
@@ -169,9 +175,9 @@ fn raw_cone(fit: &UnifiedFitResult) -> Result<(Array2<f64>, Array1<f64>), String
     let gauge = &geometry.coefficient_gauge;
     let frame = ConeFrame::new(geometry, constrained, gauge.t_full.nrows())?;
     let pseudo_inverse = frame.gram_inverse.dot(&gauge.t_full.t());
-    let rows = constrained.constraints.a.dot(&pseudo_inverse);
-    let bounds = &constrained.constraints.b + &rows.dot(&gauge.affine_shift);
-    Ok((rows, bounds))
+    let a = constrained.constraints.a.dot(&pseudo_inverse);
+    let b = &constrained.constraints.b + &a.dot(&gauge.affine_shift);
+    Ok(LinearInequalityConstraints { a, b })
 }
 
 /// The truncated law before its residual covariance is factored.
@@ -181,7 +187,7 @@ struct TruncatedLawPieces {
     normal_center: Array1<f64>,
     normal_covariance: Array2<f64>,
     residual_covariance: Array2<f64>,
-    upper_limits: Vec<f64>,
+    walls: LinearInequalityConstraints,
 }
 
 impl TruncatedLawPieces {
@@ -194,18 +200,18 @@ impl TruncatedLawPieces {
         let rule = ConstrainedPosteriorJointRule::new(
             &self.normal_center,
             &self.normal_covariance,
-            &self.upper_limits,
+            &self.walls,
             residual_factor.ncols(),
         )?;
-        let (cone_rows, cone_bounds) = raw_cone(fit)?;
+        let cone = raw_cone(fit)?;
         Ok(TruncatedCoefficientDraws {
             center: self.center,
             lift: self.lift,
             normal_center: self.normal_center,
             rule,
             residual_factor,
-            cone_rows,
-            cone_bounds,
+            bounds: CoefficientBounds::of(&cone),
+            cone,
         })
     }
 }
@@ -368,7 +374,7 @@ impl<'a> ConeFrame<'a> {
             normal_center,
             normal_covariance,
             residual_covariance,
-            upper_limits: correction.upper_limits(),
+            walls: correction.walls.clone(),
         })
     }
 }

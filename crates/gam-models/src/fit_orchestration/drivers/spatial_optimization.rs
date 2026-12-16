@@ -1432,7 +1432,6 @@ impl<'d> SpatialJointContext<'d> {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 self.rho_dim,
                 warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
@@ -2147,11 +2146,11 @@ fn exact_joint_spatial_inputs(
     let mut offset = baseline_design
         .compose_offset(offset, "spatial joint fit")
         .map_err(EstimationError::BasisError)?;
-    let mut external_opts = external_opts_for_design(family, baseline_design, options);
+    let external_opts = external_opts_for_design(family, baseline_design, options);
     let conditioned_y = gam_solve::estimate::gaussian_identity_outer_response_conditioning(
         &baseline_design.design,
         &baseline_design.penalties,
-        &mut external_opts,
+        &external_opts,
         y,
         weights,
         &mut offset,
@@ -7167,7 +7166,6 @@ fn try_exact_joint_latent_coord_optimization(
                     &design.design,
                     &design.penalties,
                     &design.nullspace_dims,
-                    design.linear_constraints.clone(),
                     theta,
                     self.rho_dim,
                     None,
@@ -7175,40 +7173,36 @@ fn try_exact_joint_latent_coord_optimization(
                     design_revision,
                 )
             };
-            match result {
+            match result.and_then(|cost| Ok(cost + self.latent_terms(theta)?)) {
                 Ok(cost) => {
-                    let latent = match self.cache.latent() {
-                        Ok(latent) => latent,
-                        Err(_) => return f64::INFINITY,
-                    };
-                    let contribution = match latent_id_objective_contribution(
-                        theta,
-                        self.rho_dim,
-                        self.cache.analytic_penalty_rho_count(),
-                        latent.as_ref(),
-                    ) {
-                        Ok(contribution) => contribution,
-                        Err(_) => return f64::INFINITY,
-                    };
-                    let cost = cost + contribution.cost;
-                    let cost = if let Some(registry) = registry_for_key {
-                        match analytic_penalty_objective_contribution(
-                            theta,
-                            self.rho_dim,
-                            latent.as_ref(),
-                            registry.as_ref(),
-                        ) {
-                            Ok(contribution) => cost + contribution.cost,
-                            Err(_) => return f64::INFINITY,
-                        }
-                    } else {
-                        cost
-                    };
                     self.cache.store_cost(cost);
                     cost
                 }
                 Err(_) => f64::INFINITY,
             }
+        }
+
+        /// What the latent coordinates' prior and analytic penalties add to the criterion of
+        /// the fit at `theta`, where the cache stands.
+        fn latent_terms(&self, theta: &Array1<f64>) -> Result<f64, EstimationError> {
+            let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
+            let mut cost = latent_id_objective_contribution(
+                theta,
+                self.rho_dim,
+                self.cache.analytic_penalty_rho_count(),
+                &latent,
+            )?
+            .cost;
+            if let Some(registry) = self.cache.analytic_penalties() {
+                cost += analytic_penalty_objective_contribution(
+                    theta,
+                    self.rho_dim,
+                    &latent,
+                    &registry,
+                )?
+                .cost;
+            }
+            Ok(cost)
         }
     }
 
@@ -7380,8 +7374,12 @@ fn try_exact_joint_latent_coord_optimization(
     )?;
     ctx.evaluator
         .store_persistent_latent_values(&fitted_latent_values);
+    // The search's own value is in the units the evaluator fits the response in.
+    ctx.cache
+        .ensure_theta(&theta_star)
+        .map_err(EstimationError::InvalidInput)?;
     let mut fit = optimized.fit;
-    fit.set_criterion(Some(result.final_value));
+    fit.shift_criterion(ctx.latent_terms(&theta_star)?);
     Ok(FittedTermCollectionWithSpec {
         fit,
         design: optimized.design,

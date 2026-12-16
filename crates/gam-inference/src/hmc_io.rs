@@ -1360,8 +1360,6 @@ mod tests {
                 edf_total: 2.0,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
-                smoothing_correction_first_order: None,
-                smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: hessian.clone().into(),
                 reparam_qs: None,

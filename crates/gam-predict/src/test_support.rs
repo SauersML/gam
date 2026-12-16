@@ -143,8 +143,6 @@ fn inference(coefficients: usize) -> FitInference {
         edf_total: coefficients as f64,
         smoothing_correction: None,
         smoothing_correction_method: None,
-        smoothing_correction_first_order: None,
-        smoothing_correction_method_first_order: None,
         smoothing_correction_absence: None,
         penalized_hessian: Array2::<f64>::eye(coefficients).into(),
         reparam_qs: None,
@@ -220,10 +218,8 @@ pub(crate) fn corrected_half_normal_fit(correction: f64) -> UnifiedFitResult {
         edf_by_block: vec![0.0],
         penalty_block_trace: vec![0.0],
         edf_total: 0.0,
-        smoothing_correction: Some(correction.clone()),
-        smoothing_correction_method: Some(method.clone()),
-        smoothing_correction_first_order: Some(correction),
-        smoothing_correction_method_first_order: Some(method),
+        smoothing_correction: Some(correction),
+        smoothing_correction_method: Some(method),
         ..inference(1)
     });
     fit

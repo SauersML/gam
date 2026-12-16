@@ -595,10 +595,6 @@ impl OuterProblem {
         self.psi_dim = dim;
         self
     }
-    pub(crate) fn with_barrier(mut self, cfg: Option<BarrierConfig>) -> Self {
-        self.barrier_config = cfg;
-        self
-    }
     pub fn with_tolerance(mut self, tol: f64) -> Self {
         self.tolerance = tol;
         self

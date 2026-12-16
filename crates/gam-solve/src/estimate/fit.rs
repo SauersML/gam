@@ -124,7 +124,7 @@ fn fit_penalized_design(
             edf: result.inference.as_ref().map_or(0.0, |inf| inf.edf_total),
             lambdas: result.lambdas.clone(),
         }],
-        training_sample_size: y.len(),
+        training_sample_size: crate::model_types::weighted_row_count(weights),
         training_response_fingerprint: Some(crate::model_types::training_response_fingerprint(&[
             y, weights,
         ])),
@@ -151,7 +151,7 @@ fn fit_penalized_design(
         block_states: Vec::new(),
         pirls_status: result.pirls_status,
         max_abs_eta: result.max_abs_eta,
-        constraint_kkt: result.constraint_kkt,
+        constraint_kkt: None,
         // The accept fit is the inner solve the result reports.
         inner_cycles: result
             .artifacts
