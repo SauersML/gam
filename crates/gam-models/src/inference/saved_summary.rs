@@ -1117,7 +1117,9 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
             (Some(_), None) => Some(gam_solve::estimate::NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE),
             (Some(_), Some(_)) => None,
         },
-        null_space_logdet: fit.artifacts.null_space_logdet,
+        null_space_logdet: fit
+            .null_space_unit_information_logdet()
+            .map_err(EstimationError::FitResultInvariantViolated)?,
         null_dim: fit.artifacts.null_space_dim.map(|dim| dim as f64),
         edf_total: fit.edf_total(),
         edf_rank_bound: fit.edf_rank_bound().to_vec(),

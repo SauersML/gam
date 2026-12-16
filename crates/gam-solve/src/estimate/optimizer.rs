@@ -490,9 +490,10 @@ pub(crate) fn optimize_external_design_with_specs(
         covariance_conditional: covariance.conditional,
         covariance_corrected: covariance.corrected,
         reml_score: (!dispersion.is_zero).then(|| {
+            let criterion = outer.final_value + conditioning.criterion_shift();
             let unpenalized = p - accepted.reparam_result.e_transformed.nrows();
-            units.map_or(outer.final_value, |units| {
-                units.criterion(outer.final_value, (rows - unpenalized) as f64)
+            units.map_or(criterion, |units| {
+                units.criterion(criterion, (rows - unpenalized) as f64)
             })
         }),
         artifacts: FitArtifacts {

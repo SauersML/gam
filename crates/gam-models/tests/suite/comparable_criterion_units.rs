@@ -1,0 +1,76 @@
+//! The comparable REML score ranks models by a difference, so the difference
+//! must not depend on the units the data are written in, also when the two
+//! models leave a different number of directions unpenalized.
+
+use csv::StringRecord;
+use gam_data::encode_recordswith_inferred_schema;
+use gam_models::fit_orchestration::FitConfig;
+use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+use gam_solve::estimate::UnifiedFitResult;
+
+const ROWS: usize = 120;
+/// One unpenalized direction, the intercept.
+const SMALL: &str = "y ~ s(z)";
+/// Three: the intercept, the smooth's straight line, and `x`.
+const LARGE: &str = "y ~ s(z, double_penalty=false) + linear(x, double_penalty=false)";
+
+fn fit(formula: &str, x_unit: f64, y_unit: f64) -> UnifiedFitResult {
+    let headers = ["x", "z", "y"].map(str::to_string).to_vec();
+    let records = (0..ROWS)
+        .map(|i| {
+            let t = (i as f64 + 0.5) / ROWS as f64;
+            let x = (0.618_033_988_75 * i as f64).fract();
+            let noise = (12.9898 * i as f64 + 1.0).sin();
+            let y = 0.5 + 0.8 * x + (5.0 * t).sin() + 0.4 * noise;
+            StringRecord::from(
+                [x * x_unit, t, y * y_unit]
+                    .map(|value| format!("{value:.17e}"))
+                    .to_vec(),
+            )
+        })
+        .collect();
+    let data = encode_recordswith_inferred_schema(headers, records).expect("encode the fixture");
+    let config = FitConfig {
+        family: Some("gaussian".to_string()),
+        ..FitConfig::default()
+    };
+    fit_formula_to_payload(formula.to_string(), &data, &config)
+        .expect("the fit certifies")
+        .fit_result
+        .expect("a standard payload carries its fit")
+}
+
+fn score(fit: &UnifiedFitResult) -> f64 {
+    fit.comparable_reml_score()
+        .expect("the normalizer evaluates")
+        .expect("a formula fit publishes its penalty null space")
+}
+
+#[test]
+fn a_difference_of_comparable_scores_does_not_depend_on_units() {
+    let gap = |x_unit: f64, y_unit: f64| {
+        let small = fit(SMALL, x_unit, y_unit);
+        let large = fit(LARGE, x_unit, y_unit);
+        assert_eq!(small.artifacts.null_space_dim, Some(1));
+        assert_eq!(large.artifacts.null_space_dim, Some(3));
+        score(&large) - score(&small)
+    };
+    let reference = gap(1.0, 1.0);
+    for (x_unit, y_unit) in [(1e3, 1.0), (1.0, 1e3), (1e-3, 1e-3)] {
+        let other = gap(x_unit, y_unit);
+        assert!(
+            (other - reference).abs() <= 1e-5 * reference.abs().max(1.0),
+            "units ({x_unit}, {y_unit}): the gap is {other}, and {reference} in units of one"
+        );
+    }
+}
+
+/// #2627: without null-space metadata there is no comparable score, and the raw
+/// criterion does not stand in for one.
+#[test]
+fn a_fit_without_null_space_metadata_has_no_comparable_score() {
+    let mut fit = fit(SMALL, 1.0, 1.0);
+    fit.artifacts.null_space_logdet = None;
+    assert!(fit.reml_score().is_some());
+    assert_eq!(fit.comparable_reml_score(), Ok(None));
+}

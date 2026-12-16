@@ -1019,34 +1019,6 @@ pub fn tk_normalized_score(
     .map(|(score, _)| score)
 }
 
-/// One fit's cross-model comparable REML/LAML criterion: its raw criterion plus
-/// the rank-aware Tierney-Kadane normalizer over the penalty null space,
-/// unscaled.
-///
-/// Every surface that publishes a `reml_score` beside the raw criterion reads it
-/// here: the saved-model summary, `compare_models`, and the HTML report. A fit
-/// with no null-space metadata has no comparable criterion, and `Ok(None)` says
-/// so. Publishing its raw criterion under the comparable name would label a
-/// number without the normalizer as one with it (#2627); the raw criterion stays
-/// published as `raw_reml_score`.
-pub fn comparable_reml_score(
-    raw_reml_score: f64,
-    null_dim: Option<f64>,
-    null_space_logdet: Option<f64>,
-) -> Result<Option<f64>, String> {
-    let Some(null_dim) = null_dim else {
-        return Ok(None);
-    };
-    tk_normalized_score(
-        raw_reml_score,
-        null_dim,
-        null_space_logdet,
-        1,
-        TopologyScoreScale::PerObservation,
-    )
-    .map(Some)
-}
-
 /// [`tk_normalized_score`] carrying the score's own numerical RESOLUTION
 /// through the same normalization (#2729).
 ///
@@ -1085,7 +1057,22 @@ pub(crate) fn tk_normalized_score_with_resolution(
     Ok((score, resolution))
 }
 
-fn topology_tk_normalizer(
+/// What turns a raw criterion into one that compares across models: a
+/// unit-information prior on the penalty null space in place of a flat one.
+///
+/// A raw criterion integrates the null space against `dβ`, so it carries
+/// `½ log|H₀/φ|` and the units of those coefficients, and two models with null
+/// spaces of different dimension differ by an amount that depends on the units
+/// of the data. The prior `N(β̂₀, (H₀/(nφ))⁻¹)` holds the information of one row.
+/// Minus its log density at the mode is
+///
+/// ```text
+///   ½·q·log 2π − ½·log|H₀/(nφ)|,
+/// ```
+///
+/// which cancels those units and leaves the `½·q·log n` of BIC.
+/// `null_space_logdet` is `log|H₀/(nφ)|`.
+pub(crate) fn topology_tk_normalizer(
     null_dim: Option<f64>,
     null_space_logdet: Option<f64>,
 ) -> Result<f64, String> {
@@ -1106,7 +1093,7 @@ fn topology_tk_normalizer(
     if !logdet.is_finite() {
         return Err("topology evidence null-space Hessian logdet must be finite".to_string());
     }
-    Ok(-0.5 * null_dim.max(0.0) * TK_LOG_2PI + 0.5 * logdet)
+    Ok(0.5 * null_dim * TK_LOG_2PI - 0.5 * logdet)
 }
 
 fn topology_candidate_raw_score(
@@ -2756,23 +2743,4 @@ mod tests {
             "bracketing seven requires the certified eighth order"
         );
     }
-
-    #[test]
-    fn comparable_reml_score_without_null_space_metadata_is_absent_2627() {
-        // #2627: without the penalty null space there is no Tierney-Kadane
-        // normalizer, so the comparable criterion is absent, not the raw one.
-        assert_eq!(comparable_reml_score(51.973668, None, None), Ok(None));
-        // With metadata it is the raw criterion plus the normalizer (the CLI
-        // before/after fixture: null_dim 1, null-space logdet log 200).
-        let logdet = 200.0_f64.ln();
-        let comparable = comparable_reml_score(51.973668, Some(1.0), Some(logdet))
-            .expect("the normalizer evaluates with metadata")
-            .expect("a fit with metadata has a comparable criterion");
-        let expected = 51.973668 - 0.5 * (2.0 * std::f64::consts::PI).ln() + 0.5 * logdet;
-        assert!(
-            (comparable - expected).abs() < 1e-12,
-            "comparable criterion {comparable} should be {expected}"
-        );
-    }
 }
-

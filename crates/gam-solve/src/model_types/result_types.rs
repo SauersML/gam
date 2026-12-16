@@ -5850,23 +5850,59 @@ impl UnifiedFitResult {
             .filter(|_| !self.at_zero_dispersion_boundary())
     }
 
-    /// [`Self::reml_score`] made comparable across models by the Tierney-Kadane
-    /// normalizer over this fit's penalty null space
-    /// ([`crate::topology_selector::comparable_reml_score`]).
+    /// [`Self::reml_score`] made comparable across models by the normalizer
+    /// over this fit's penalty null space
+    /// ([`crate::topology_selector::topology_tk_normalizer`]).
     ///
     /// `Ok(None)` when [`Self::reml_score`] is `None`, since the normalizer is a
     /// correction to a criterion and a fit without one has no comparable score,
     /// and when the fit carries no null-space metadata
     /// ([`NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE`]).
     pub fn comparable_reml_score(&self) -> Result<Option<f64>, String> {
+        match (self.artifacts.null_space_dim, self.artifacts.null_space_logdet) {
+            (Some(null_dim), Some(hessian_logdet)) => {
+                self.comparable_reml_score_over(null_dim, hessian_logdet)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::comparable_reml_score`] for a null space of dimension `null_dim`
+    /// on which the penalized Hessian has log-determinant `hessian_logdet`.
+    pub fn comparable_reml_score_over(
+        &self,
+        null_dim: usize,
+        hessian_logdet: f64,
+    ) -> Result<Option<f64>, String> {
         let Some(raw) = self.reml_score() else {
             return Ok(None);
         };
-        crate::topology_selector::comparable_reml_score(
-            raw,
-            self.artifacts.null_space_dim.map(|dim| dim as f64),
-            self.artifacts.null_space_logdet,
-        )
+        let logdet = self.unit_information_logdet(null_dim, hessian_logdet)?;
+        crate::topology_selector::topology_tk_normalizer(Some(null_dim as f64), Some(logdet))
+            .map(|normalizer| Some(raw + normalizer))
+    }
+
+    /// `log|H₀/(nφ)|`, the log-determinant of the information one row carries on
+    /// the penalty null space. `None` without null-space metadata, and at the
+    /// exact-fit boundary, where `φ̂ = 0`.
+    pub fn null_space_unit_information_logdet(&self) -> Result<Option<f64>, String> {
+        match (self.artifacts.null_space_dim, self.artifacts.null_space_logdet) {
+            (Some(null_dim), Some(hessian_logdet)) if !self.at_zero_dispersion_boundary() => {
+                self.unit_information_logdet(null_dim, hessian_logdet).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn unit_information_logdet(
+        &self,
+        null_dim: usize,
+        hessian_logdet: f64,
+    ) -> Result<f64, String> {
+        let scale = self
+            .coefficient_covariance_scale()
+            .map_err(|error| error.to_string())?;
+        Ok(hessian_logdet - null_dim as f64 * (self.training_sample_size as f64 * scale).ln())
     }
 
     /// `true` at the exact-fit Gaussian boundary: a profiled Gaussian scale

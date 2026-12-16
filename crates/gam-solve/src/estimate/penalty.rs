@@ -115,6 +115,13 @@ impl ParametricColumnConditioning {
         Self::from_column_indices(x, &unpenalized)
     }
 
+    /// What the criterion of the design as given has over the one on
+    /// [`Self::apply_to_design`]'s. A criterion is minus the log of an integral
+    /// over the coefficients, and `β_orig = M·β_int` with `|M| = Π 1/scale_j`.
+    pub(crate) fn criterion_shift(&self) -> f64 {
+        self.columns.iter().map(|&(_, _, scale)| scale.ln()).sum()
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         !self.columns.is_empty()
     }

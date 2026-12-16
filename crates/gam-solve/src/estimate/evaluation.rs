@@ -48,7 +48,7 @@ where
         opts,
         rho,
         "evaluate_externalgradient",
-        |state| state.compute_gradient(rho),
+        |state, _| state.compute_gradient(rho),
     )
 }
 
@@ -74,7 +74,7 @@ where
         opts,
         rho,
         "evaluate_externalcost",
-        |state| state.compute_cost(rho),
+        |state, conditioning| Ok(state.compute_cost(rho)? + conditioning.criterion_shift()),
     )
 }
 
@@ -103,7 +103,7 @@ where
         opts,
         rho,
         "evaluate_externalhessian",
-        |state| state.compute_lamlhessian_consistent(rho),
+        |state, _| state.compute_lamlhessian_consistent(rho),
     )
 }
 
@@ -118,7 +118,10 @@ fn with_external_reml_state<X, R>(
     opts: &ExternalOptimOptions,
     rho: &Array1<f64>,
     context: &str,
-    evaluate: impl FnOnce(&RemlState<'_>) -> Result<R, EstimationError>,
+    evaluate: impl FnOnce(
+        &RemlState<'_>,
+        &ParametricColumnConditioning,
+    ) -> Result<R, EstimationError>,
 ) -> Result<R, EstimationError>
 where
     X: Into<DesignMatrix>,
@@ -180,5 +183,5 @@ where
         cfg.link_kind.sas_state().copied(),
     );
 
-    evaluate(&reml_state)
+    evaluate(&reml_state, &conditioning)
 }

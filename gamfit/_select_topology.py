@@ -194,8 +194,8 @@ def select_topology(
         Euclidean patch, circle, sphere, torus, and cylinder constructors whose
         required dimension matches the predictor count.
     score:
-        ``"reml"``, ``"laml"``, or ``"tk"``. ``"tk"`` adds the
-        Tierney-Kadane null-space normalizer to the raw REML/evidence score.
+        ``"reml"``, ``"laml"``, or ``"tk"``. ``"tk"`` adds the null-space
+        normalizer of ``Summary.reml_score`` to the raw REML/evidence score.
     score_scale:
         ``"per_observation"`` or ``"raw"``.
     return_fits:
