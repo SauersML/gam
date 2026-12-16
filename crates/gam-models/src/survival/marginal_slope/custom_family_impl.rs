@@ -472,30 +472,10 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 ))
             });
         }
-        // Flex / timewiggle path. This workspace is constructed by the INNER
-        // joint Newton solver. Inner-coefficient evaluation must use the same
-        // row measure across (objective, gradient, Hessian, HVP); otherwise
-        // the inner Newton step is wrong. The operator builder
-        // `exact_newton_joint_hessian_operator` and the directional-derivative
-        // HVP helpers both read row iteration + HT weights from `options` via
-        // `outer_row_indices` / `outer_row_weights_by_index`, so any
-        // `outer_score_subsample` mask propagates consistently across all
-        // three computations.
-        //
-        // We must NOT auto-install an outer-score subsample mask at this
-        // call site. The historical bug was: the install fired here under
-        // an outer-derivative scope (because the inner Newton runs nested
-        // inside an outer derivative eval), the workspace cached a mask the
-        // HVPs honoured, while an older version of the operator builder
-        // unconditionally iterated `0..self.n` and therefore disagreed with
-        // the HVPs. The failing large-scale log emitted
-        //   `phase=1 eval=N/12 ... K=19661`
-        // immediately before a ~430 s full-data Hessian build for exactly
-        // this reason. The principled fix is to make outer subsampling an
-        // explicit upstream decision: outer code that wants HT subsampling
-        // on the workspace's HVPs sets `options.outer_score_subsample` itself,
-        // never via a side-effect installed inside an inner-coefficient
-        // workspace constructor.
+        // The objective, gradient, Hessian and its products must read one row
+        // measure, or the inner Newton step is wrong. They all take it from
+        // `options`, so a row subsample is the caller's decision and is never
+        // installed here.
         Ok(Some(Arc::new(
             SurvivalMarginalSlopeExactNewtonJointHessianWorkspace::new(
                 self.clone(),
@@ -656,18 +636,9 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             return Ok(None);
         }
 
-        // Rigid (non-flex, non-timewiggle, non-per-z) path: route the all-axes
-        // sweep through the shared batched row-kernel API. The bespoke per-axis
-        // loop below calls `exact_newton_joint_hessian_directional_derivative`
-        // once per coefficient axis, and that rigid branch rebuilds a
-        // `SurvivalMarginalSlopeRowKernel` (cloning the whole family + designs)
-        // and its per-row cache on EVERY axis — the `p`-fold cache rebuild the
-        // #979 Jeffreys hot path pays per arms-the-gate cycle. The batched API
-        // builds the kernel once and dispatches to the kernel's BLAS-3 all-axes
-        // override when present, falling back to the bit-identical per-axis sweep
-        // otherwise. Flex directional derivatives, with or without a time wiggle,
-        // build their dynamic-q row geometry once below; a time wiggle alone and a
-        // per-z slope keep the per-axis path.
+        // The rigid path reads the kernel's batched all-axes sweep. Flex
+        // derivatives build their row geometry once below; a time wiggle alone
+        // and a per-score slope keep the per-axis path.
         if !self.per_z_slope_active()
             && !self.effective_flex_active(block_states)?
             && !self.flex_timewiggle_active()

@@ -1635,9 +1635,9 @@ fn anchor_taylor_coefficients<const SLOTS: usize, const SLICES: usize>(
     observed_slope: f64,
     grid: AnchorGrid<'_>,
 ) -> Result<[[f64; SLOTS]; SLOTS], String> {
-    let expansion = DensityExpansion::at(alpha, q, observed_slope, grid)?;
-    let required = 2.0_f64.powi(-ANCHOR_TABLE_BITS) * (1.0 + alpha.abs());
-    if 2.0 * expansion.tail_error() <= required {
+    if let Some(expansion) = DensityExpansion::at(alpha, q, observed_slope, grid)
+        && expansion.keeps_table_bits()
+    {
         let coefficients = expansion.coefficients::<SLOTS>();
         if coefficients.iter().flatten().all(|c| c.is_finite()) {
             return Ok(coefficients);
@@ -1680,6 +1680,11 @@ const DENSITY_MOMENTS: usize = 2 * (ANCHOR_SIXTH_SLOTS - 1);
 /// degree `d + 1`. One pass over the nodes, of one exponential each, serves
 /// every order; the implicit derivatives of the undifferentiated equation need
 /// a Hermite or `log Φ` stack at every node instead.
+///
+/// With `T` the smaller tail `Σ_k w_k Φ(∓η_k)`, the equation is `T = Φ(∓q)`, so
+/// the rate is the ratio of hazards `α_q = (φ(q)/Φ(∓q))·(T/D)`. A tail and its
+/// density move together with `α`, so in a tail that ratio keeps the digits
+/// which `φ(q)/D` loses to the root's own error.
 struct DensityExpansion {
     alpha: f64,
     q: f64,
@@ -1687,19 +1692,37 @@ struct DensityExpansion {
     mean_node: f64,
     /// `η̄ = α + b·ū`.
     mean_index: f64,
-    /// `α_q = φ(q)/D`.
+    /// `α_q`.
     rate: f64,
+    /// `(log T)′ = ∓D/T`.
+    log_tail_slope: f64,
+    /// The log-residual the root is held to ([`anchor_residual_resolution`]).
+    residual: f64,
     /// `Σ_k ω_k v_k^n`.
     moments: [f64; DENSITY_MOMENTS],
 }
 
 impl DensityExpansion {
-    fn at(alpha: f64, q: f64, observed_slope: f64, grid: AnchorGrid<'_>) -> Result<Self, String> {
+    /// `None` where the smaller tail is below [`LINEAR_RESIDUAL_FLOOR`].
+    fn at(alpha: f64, q: f64, observed_slope: f64, grid: AnchorGrid<'_>) -> Option<Self> {
         const LANES: usize = 4;
-        let density = AnchorDensity::at(alpha, observed_slope, grid)?;
-        let mean_node = density.mean_node(grid);
+        let side = if q >= 0.0 { -1.0 } else { 1.0 };
+        let mut weights: SmallVec<[f64; 128]> = SmallVec::with_capacity(grid.len());
+        let (mut tail, mut density, mut density_node) = (0.0, 0.0, 0.0);
+        for (&node, &weight) in grid.nodes.iter().zip(grid.weights) {
+            let (cdf, pdf) = normal_cdf_and_pdf(side * (alpha + observed_slope * node));
+            let weighted = weight * pdf;
+            tail += weight * cdf;
+            density += weighted;
+            density_node += weighted * node;
+            weights.push(weighted);
+        }
+        if !(tail.is_finite() && tail >= LINEAR_RESIDUAL_FLOOR) {
+            return None;
+        }
+        let mean_node = density_node / density;
         let mut lanes = [[0.0_f64; LANES]; DENSITY_MOMENTS];
-        for (nodes, weights) in grid.nodes.chunks(LANES).zip(density.weights().chunks(LANES)) {
+        for (nodes, weights) in grid.nodes.chunks(LANES).zip(weights.chunks(LANES)) {
             let mut offset = [0.0_f64; LANES];
             let mut term = [0.0_f64; LANES];
             for (lane, (&node, &weight)) in nodes.iter().zip(weights).enumerate() {
@@ -1713,41 +1736,50 @@ impl DensityExpansion {
                 }
             }
         }
-        let mut moments = lanes.map(|lane| lane.iter().sum::<f64>());
+        let mut moments = lanes.map(|lane| lane.iter().sum::<f64>() / density);
         // Exact by the definitions of `ω` and `ū`.
         moments[0] = 1.0;
         moments[1] = 0.0;
-        Ok(Self {
+        let (target, target_density) = normal_cdf_and_pdf(side * q);
+        let log_tail_slope = side * density / tail;
+        let rounding = anchor_residual_rounding(target.ln(), grid.len());
+        Some(Self {
             alpha,
             q,
             observed_slope,
             mean_node,
             mean_index: alpha + observed_slope * mean_node,
-            rate: density.log_density_ratio(q).exp(),
+            rate: (target_density / target) * (tail / density),
+            log_tail_slope,
+            residual: anchor_residual_resolution(alpha, log_tail_slope, rounding),
             moments,
         })
     }
 
-    /// The order-five coefficients' error in a tail, to within a factor of two.
+    /// Whether the order-five coefficients keep [`ANCHOR_TABLE_BITS`].
     ///
-    /// The system is unstable there: `∂y_q/∂y = α_q·η̄`, so an error in the
-    /// root grows by `α_q·|η̄|/d` at degree `d`. The root's log-residual is at
-    /// most [`ANCHOR_LOG_RESIDUAL_TOL`], an error `tol/μ` in `α` with `μ` the
-    /// log-tail's slope, and `|η̄| ≤ μ` up to the law's spread, which gives the
-    /// first term. The second is the rounding of the cumulants, whose factors
-    /// `(η̄·v)^n/n!` cancel to the coefficient they form.
-    fn tail_error(&self) -> f64 {
+    /// The system is unstable in a tail: `∂y_q/∂y = α_q·η̄`, so an error in the
+    /// rate grows by `α_q·|η̄|/d` at degree `d`. The rate inherits the root's
+    /// error `residual/|(log T)′|` times `(log T/D)′ = (log T)′ + η̄`, the gap
+    /// between the tail's hazard and its mean index, plus one for the indices
+    /// the exponents read. The other error is the rounding of the cumulants,
+    /// whose factors `(η̄·v)^n/n!` cancel to the coefficient they form. The two
+    /// are estimates, held to half the requirement.
+    fn keeps_table_bits(&self) -> bool {
         const TOP: i32 = ANCHOR_TAYLOR_ORDER as i32;
         let growth = self.rate * self.mean_index.abs();
         let spread = self.moments[2].sqrt();
-        let root = ANCHOR_LOG_RESIDUAL_TOL * self.rate * growth.powi(TOP - 1)
+        let root = self.residual / self.log_tail_slope.abs()
+            * (1.0 + (self.log_tail_slope + self.mean_index).abs())
+            * self.rate
+            * growth.powi(TOP - 1)
             / FACTORIAL[ANCHOR_TAYLOR_ORDER];
         let rounding = DENSITY_MOMENTS as f64
             * f64::EPSILON
             * (1.0 + self.mean_index.abs() * spread + growth).powi(TOP - 1)
             * (1.0 + spread)
             / FACTORIAL[ANCHOR_TAYLOR_ORDER - 1];
-        root + rounding
+        2.0 * (root + rounding) <= 2.0_f64.powi(-ANCHOR_TABLE_BITS) * (1.0 + self.alpha.abs())
     }
 
     fn coefficients<const SLOTS: usize>(&self) -> [[f64; SLOTS]; SLOTS] {
@@ -1760,6 +1792,7 @@ impl DensityExpansion {
             mean_index,
             rate: density_ratio,
             moments,
+            ..
         } = *self;
         let top = SLOTS - 1;
         // `E_ω[exp(−s·v − t·v²)]` and its logarithm: `[r][j]` multiplies `s^r·t^j`.
@@ -1899,7 +1932,7 @@ impl DensityExpansion {
 
 /// The anchor's Taylor table by implicit differentiation of the logarithm of the
 /// anchoring equation, for an index too deep in a tail for the density expansion
-/// ([`DensityExpansion::tail_error`]).
+/// ([`DensityExpansion::keeps_table_bits`]).
 ///
 /// `Ψ(α, b) = log Σ_k w_k F(α + b u_k) = log F(q)`, `F(x) = Φ(−x)`, solved degree by
 /// degree. With `A_d` the degree-`d` part of `δα` and `T_n` the Taylor coefficients of
@@ -2290,9 +2323,8 @@ mod anchor_tests {
         ];
         for (q, observed_slope, expected) in references {
             let alpha = solve_anchor(q, observed_slope, grid.view()).unwrap();
-            let expansion = DensityExpansion::at(alpha, q, observed_slope, grid.view()).unwrap();
-            let required = 2.0_f64.powi(-ANCHOR_TABLE_BITS) * (1.0 + alpha.abs());
-            assert_eq!(2.0 * expansion.tail_error() <= required, q.abs() < 10.0, "q={q}: route");
+            let expansion = DensityExpansion::at(alpha, q, observed_slope, grid.view());
+            assert_eq!(expansion.is_some_and(|e| e.keeps_table_bits()), q.abs() < 30.0, "q={q}: route");
             let table = AnchorTaylor::at(alpha, q, observed_slope, grid.view()).unwrap();
             let entries = (0..TAYLOR_SLOTS).flat_map(|d| (0..=d).map(move |i| (i, d - i)));
             for ((i, j), want) in entries.zip(expected) {

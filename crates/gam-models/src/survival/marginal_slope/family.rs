@@ -236,20 +236,10 @@ pub(crate) struct SurvivalMarginalSlopeFamily {
     pub(crate) time_wiggle_knots: Option<Array1<f64>>,
     pub(crate) time_wiggle_degree: Option<usize>,
     pub(crate) time_wiggle_ncols: usize,
-    /// Per-row cache of the previous PIRLS iter's converged intercepts. Two
-    /// slots per row: `[entry_q0, exit_q1]`. Across consecutive PIRLS
-    /// iterations β changes only a little, so the previously-converged `a` is
-    /// an excellent initial guess for the calibration root and typically lets
-    /// the solver finish in ~1–2 iterations versus the rigid closed-form seed
-    /// which can be many bracket-expansion steps away. Slots are initialised
-    /// to `NaN` (sentinel for "not yet solved") and overwritten with the
-    /// converged intercept on every successful call.
-    ///
-    /// Set to `None` for unit-test fixtures that build a
-    /// `SurvivalMarginalSlopeFamily` directly without running the full fit
-    /// pipeline; production paths go through `make_family` which initialises
-    /// the cache to length-`n`. When `None`, the solver behaves exactly as it
-    /// did before the warm-start machinery was added (closed-form rigid seed).
+    /// Per-row intercepts of the previous evaluation, `[entry, exit]`, as the
+    /// first guess of the calibration root; `NaN` until solved. `None` in
+    /// fixtures that build a family directly, which seeds from the rigid
+    /// closed form.
     pub(crate) intercept_warm_starts: Option<Arc<SurvivalInterceptWarmStartCache>>,
     /// The fit's pool of runtime-sized FLEX jet arenas, drawn on by the
     /// third-order directional contractions and the order-≤2 timepoint builder.
@@ -484,20 +474,13 @@ impl SurvivalMarginalSlopeFamily {
         self.timewiggle_zeta_fifth_available() && self.family_hyper.log_sigma_axis.is_none()
     }
 
-    /// Memoize the dense form of each operator-backed covariate design the
-    /// rigid row kernel reads one row at a time (gnomon#2337).
+    /// Keep one dense copy of each operator-backed covariate design that the
+    /// rigid row kernel reads row by row, shared by every clone of the design.
     ///
-    /// Every gradient, Hessian-vector product and Hessian diagonal pass reads
-    /// the marginal and time-constant slope designs row by row
-    /// (`jacobian_action`, `jacobian_transpose_action`,
-    /// `add_diagonal_quadratic`). A gauged Duchon design is a coefficient
-    /// transform over a stacked block operator, so each of those reads streams
-    /// one row through the operator stack — allocations and a one-row GEMM per
-    /// row, per design, per pass — and the allocator serializes the row-parallel
-    /// passes. The governed memo keeps one ledger-charged dense copy shared by
-    /// every clone of the design, so this family and every workspace built from
-    /// it read rows from that copy. A refusal (construction policy, byte cap or
-    /// joint-ledger pressure) keeps the streamed storage the design already had.
+    /// Streaming single rows through an operator stack allocates per row, and
+    /// the allocator then serializes the row-parallel passes. The copy is
+    /// charged to the memory ledger; where the ledger refuses it, the design
+    /// keeps its streamed storage.
     pub(crate) fn memoize_operator_backed_designs(&self) {
         let designs = std::iter::once(("marginal", &self.marginal_design)).chain(
             self.slope_layout

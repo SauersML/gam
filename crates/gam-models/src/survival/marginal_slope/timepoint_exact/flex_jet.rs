@@ -1,42 +1,24 @@
-//! Single-source flex survival row NLL over a runtime-`K` jet algebra (#932,
-//! doc §C/§D/Unifying).
+//! The flex survival row NLL over a jet algebra with a runtime primary count (gam#932).
 //!
-//! The flex marginal-slope row negative log-likelihood is
 //! ```text
 //! ℓ = w·[ logΦ(−η₀) − (1−d)·logΦ(−η₁)
 //!         + d·½η₁² − d·logχ₁ + d·½q₁² + d·logD₁ − d·logqd₁ + d·ln2π ]
 //! ```
-//! (`flex_sensitivity.rs:105`). [`flex_row_nll`] writes this **once** over a
-//! generic [`FlexJet`] scalar; instantiating it at [`Jet2`] yields value /
-//! gradient / Hessian, at [`Jet3`] yields the contracted third `D_dir H[u,v]`,
-//! and at [`Jet4`] the contracted fourth. The directional / bidirectional
-//! contraction "directions" fall out of the nilpotent ε / δ seeds of the timepoint
-//! jets, exactly as the packed `Order2`/`OneSeed`/`TwoSeed` scalars do for
-//! location-scale — but here over a **runtime** primary count `p` (the flex
-//! primary count `4 + |h| + |w| + 1` is large and variable, so a `Vec`-backed
-//! jet avoids the const-generic monomorphization blow-up the packed scalars would
-//! incur).
 //!
-//! The timepoint quantities `η₀, η₁, χ₁, D₁` are produced **by the jet path
-//! itself** in production: [`flex_timepoint_inputs_generic`] builds them from the
-//! per-cell coefficient θ-jets and the moving-edge / moment recurrence, seeded at
-//! `Jet2` (value/grad/Hess), `Jet3` (+directional) or `Jet4` (+bidirectional).
-//! `q₁`/`qd₁` are seeded as plain primaries. The single-source probit derivative
-//! stack `surv_stack` and the `ln` stack carry the only special functions (humans
-//! own primitive stability, the algebra owns combinatorics).
+//! [`flex_row_nll`] writes this once over a generic [`FlexJet`]: [`Jet2`] gives value,
+//! gradient and Hessian, [`Jet3`] the contracted third derivative and [`Jet4`] the
+//! contracted fourth, with the directions in the nilpotent seeds. The flex primary count
+//! `4 + |h| + |w| + 1` varies, so the jets are sized at run time.
 //!
-//! Verification is deliberately independent of the production composition:
+//! [`flex_timepoint_inputs_generic`] builds the timepoint quantities `η₀, η₁, χ₁, D₁` over
+//! the same algebra, from the cell coefficient jets, the moving edges and the moment
+//! recurrence. The Euler projector in [`MomentTerm::moment_term`] supplies the
+//! distinguished-derivative weight `j/(j+m)`, and [`lift_intercept_flex`] iterates once per
+//! represented jet order.
 //!
-//! - scalar finite differences re-solve the real moving-boundary intercept;
-//! - `Dual22` checks fourth order through a distinct 2+2 nesting;
-//! - the compiled order-two lowering is pinned to the generic plan;
-//! - rigid zero-deviation rows are pinned to the independent `Tower4` program.
-//!
-//! The Euler projector in [`MomentTerm::moment_term`] supplies the universal
-//! `j/(j+m)` distinguished-derivative weight, and [`lift_intercept_flex`] runs
-//! enough frozen-inverse iterations for the represented jet order. Those two
-//! rules are shared by every timepoint channel.
-//!
+//! The tests do not use the production composition: scalar finite differences re-solve the
+//! moving-boundary intercept, `Dual22` nests differently for the fourth order, the compiled
+//! order-two lowering is compared with the generic plan, and rigid rows with `Tower4`.
 
 use super::*;
 use crate::survival::marginal_slope::timewiggle_geometry::{
@@ -2447,51 +2429,21 @@ fn add_const<J: FlexJet>(x: &J, c: f64) -> J {
     x.compose_unary_order5([x.value() + c, 1.0, 0.0, 0.0, 0.0, 0.0])
 }
 
-/// The calibration residual term `C·M` as a **distinguished-derivative
-/// projector**, NOT an ordinary product. (`C = self` the coefficient jet,
-/// `M = m` the moment jet.)
+/// The calibration residual term `C·M` as a distinguished-derivative projector (gam#932):
+/// `C = self` is the coefficient jet and `M = m` the moment jet.
 ///
-/// ## Why a projector and not `mul`
-///
-/// The calibration residual is `R = ∫ η e^{−q} dz = Σ_k C_k M_k`, and its
-/// derivatives must equal the calibration constraint tensors `∂_θ R = ∫ η_θ
-/// e^{−q}` whose FIRST (lead) index is forced onto the coefficient η. The
-/// moment carries the `e^{−q}` motion (`M_a = −∫ z^k η η_a e^{−q}`), so when
-/// both `C` and `M` move with the same θ, an ordinary jet product
-/// `tangent(C)·M` double-counts the shared η-motion: at order n it gives
-/// every `(j,m)` split the binomial weight, which is too large by `(j+m)/j`.
-///
-/// ## The exact law (distinguished-derivative averaging)
-///
-/// Average over which of the `r = |I|` derivative slots is the distinguished
-/// (lead) one; a term `C_A M_B` (A on the coefficient, B on the moment)
-/// survives iff the lead slot lies in A, which happens with probability
-/// `|A|/|I|`:
+/// It is not the ordinary product. The residual is `R = ∫ η e^{−q} dz = Σ_k C_k M_k`, and the
+/// calibration tensors `∂_θ R = ∫ η_θ e^{−q}` force the first index onto the coefficient.
+/// `M` carries the motion of `e^{−q}`, so where `C` and `M` move with the same θ a product
+/// counts the shared motion of `η` twice. A term `C_A M_B` survives only where the
+/// distinguished slot lies in `A`:
 ///
 /// ```text
-///   P_I(C,M) = Σ_{A⊔B=I, A≠∅}  (|A| / |I|)  C_A M_B ,   weight j/(j+m), j=|A|.
+///   P_I(C,M) = Σ_{A⊔B=I, A≠∅}  (|A| / |I|)  C_A M_B .
 /// ```
 ///
-/// Orders 1–4 (the `Jet2`/`Jet3`/`Jet4` impls below realise exactly these):
-///
-/// ```text
-///   P_i    = C_i M
-///   P_ij   = C_ij M + ½(C_i M_j + C_j M_i)
-///   P_ijk  = C_ijk M + ⅔ Σ C_ij M_k + ⅓ Σ C_i M_jk
-///   P_ijkl = C_ijkl M + ¾ Σ C_ijk M_l + ½ Σ C_ij M_kl + ¼ Σ C_i M_jkl
-/// ```
-///
-/// Along a scalar path the law collapses to the closed form
-/// `P_n = Σ_j C(n,j)·(j/n)·C^(j)M^(n−j) = Σ_j C(n−1,j−1) C^(j)M^(n−j)
-///      = d^(n−1)/dt^(n−1) (C′M)` — i.e. `½/⅔,⅓/¾,½,¼` are not empirical
-/// fudge factors but `binom(n−1,j−1)/binom(n,j)`. The implementation below
-/// generates them for every channel as `E⁻¹((E C)M)`; no order-specific table
-/// remains. It is verified channel-for-channel against the true `R_ij…`
-/// integrals (gam#932).
-///
-/// `moment_term` was formerly a `FlexJet` trait method, but the production
-/// single-source NLL assembles its residual directly. The private extension
-/// trait expresses the projector once for every production and oracle algebra.
+/// Along a scalar path this is `d^(n−1)/dt^(n−1) (C′M)`. The implementation generates it for
+/// every channel as `E⁻¹((E C)M)` with the Euler operator `E`.
 trait MomentTerm: FlexJet {
     fn moment_term(&self, moment: &Self) -> Self {
         // Let E be the Euler operator that multiplies every homogeneous
@@ -2514,37 +2466,14 @@ trait MomentTerm: FlexJet {
 
 impl<J: FlexJet> MomentTerm for J {}
 
-/// #932 item-2 Phase B-base: the normalization base moments `M_0..M_4` as jets,
-/// carrying their exact θ-derivatives (incl. the moving-edge flux), built from
-/// the cell's already-computed NUMERIC moment vector (`numeric_moments`) plus the
-/// cell-coefficient jets `c` and the moving edge jets `(z_left, z_right)`.
+/// The normalization base moments `M_n = ∫_{z_L(θ)}^{z_R(θ)} zⁿ e^{−q(z,θ)} dz`, `n = 0..4`, as
+/// jets that carry their exact θ-derivatives, with `q = ½(z² + η²)`, `η = c0 + c1z + c2z² +
+/// c3z³` and all of `(c, z_L, z_R)` moving. The value channel is `numeric_moments[n]` itself.
 ///
-/// `M_n = ∫_{z_L(θ)}^{z_R(θ)} zⁿ e^{−q(z,θ)} dz`, `q = ½(z² + η(z)²)`, `η = c0+c1z
-/// +c2z²+c3z³` with `(c, z_L, z_R)` all θ-dependent.
-///
-/// This single-sources the hand `survival_flex_base_d_u`/`_d_uv`/`f_au`/`f_aa`
-/// base normalization derivatives over a generic `FlexJet` order — exact to ALL
-/// jet orders (Jet2/Jet3/Jet4), not just first. The value channel is
-/// bit-identical to `numeric_moments[n]`; the derivative channels of orders one
-/// through five are pinned against an independent exact θ-Taylor quadrature of
-/// the moving-limit integral
-/// (`base_moment_jets_match_exact_theta_derivatives_through_order_five_932`).
-///
-/// EXACTNESS to all orders (the self-consistent closure): write
-/// `M_n(θ) = ∫ zⁿ e^{−q(z,θ)} dz = ∫ zⁿ e^{−q(z,θ₀)}·e^{−Δq(z)} dz`,
-/// `Δq(z) = q(z,θ) − q(z,θ₀) = ½(η(z,θ)² − η(z,θ₀)²)` (the `z²` term cancels).
-/// The factor `e^{−Δq}` has VALUE channel 1 (Δq=0 at θ₀) and its derivative
-/// channels carry the full `(−∂q)` / `(−∂²q + (∂q)²)` / … expansion. Expanding
-/// `e^{−Δq}` as a jet-coefficient polynomial in `z` (`S(z)=Σ_m S_m zᵐ`, `S_m`
-/// jets) and dotting against the NUMERIC moments gives the interior
-/// `Σ_m S_m·M_{n+m}^{numeric}` — exact to every order because the `e^{−Δq}`
-/// expansion already contains the `(∂q)²` cross-term and higher. The truncation
-/// `e^{−Δq} ≈ Σ_{k≤J::ORDER} (−Δq)^k/k!` is exact in each instantiated
-/// nilpotent algebra (`Δq` has value 0, so the next power only feeds derivative
-/// orders that `J` does not represent). The boundary is the Leibniz flux
-/// `+ f(z_R)·z_R' − f(z_L)·z_L'`,
-/// integrand VALUE at the moving endpoint times the edge θ-velocity jet (exact to
-/// all orders via the edge-jet algebra).
+/// The interior is `Σ_m S_m·M_{n+m}` over the numeric moments, with `S(z) = e^{−Δq(z)}` and
+/// `Δq = ½(η(z,θ)² − η(z,θ₀)²)` expanded in powers of `z`. `Δq` has value zero, so the
+/// exponential series is exact once it reaches the order the jet carries. The moving edges add
+/// [`edge_sliver_jet`].
 fn base_moment_jets<J: FlexJet>(
     c: &[J; 4],
     z_left: &J,
@@ -2648,30 +2577,17 @@ fn base_moment_jets<J: FlexJet>(
     })
 }
 
-/// The moving-edge sliver `∫_{z_E0}^{z_E(θ)} zⁿ e^{−q(z,θ)} dz` as a jet (value
-/// 0, derivative channels = the §D moving-boundary flux to all orders). With
-/// `δ = z_E − z_E0` (jet, value 0) and `g(z) = zⁿ e^{−q}`,
-/// `∫_{z_E0}^{z_E} g dz = g·δ + ½ g_z δ² + ⅙ g_zz δ³ + (1/24) g_zzz δ⁴ + (1/120) g_zzzz δ⁵` (Taylor
-/// in δ; the instantiated [`FlexJet::ORDER`] selects the exact prefix because
-/// the next δ power vanishes in that nilpotent quotient). `g`, `g_z`, … are
-/// evaluated at the FIXED edge `z_E0` but with the θ-dependent coefficient jets
-/// `c`, so the sliver carries the full coefficient × edge cross-motion.
-/// `q = ½(z² + η²)`,
-/// `q_z = z + η η_z`, `η_z = c1 + 2c2 z + 3c3 z²`; the `g`-stack follows from
-/// `g_z = (n/z − q_z) g` by the product/chain rule.
+/// The moving-edge sliver `∫_{z_E0}^{z_E(θ)} zⁿ e^{−q(z,θ)} dz` as a jet with value zero: Taylor
+/// in `δ = z_E − z_E0` about the fixed edge,
 ///
-/// The four `gδ`/`½g_z δ²`/`⅙g_zz δ³`/`(1/24)g_zzz δ⁴` terms are JET products, so
-/// the θ-jet of the sliver automatically contains every coefficient×edge cross
-/// channel of the full Faà di Bruno expansion. Concretely, writing `d_k = δ^(k)`
-/// and `G_r^[s] = ∂_t^s ∂_z^r g`, the 4th θ-derivative is
-/// `S'''' = G_0 d_4 + 4G_0^[1] d_3 + 6G_0^[2] d_2 + 4G_0^[3] d_1 + 4G_1 d_1 d_3
-///        + 3G_1 d_2² + 12G_1^[1] d_1 d_2 + 6G_1^[2] d_1² + 6G_2 d_1² d_2
-///        + 4G_2^[1] d_1³ + G_3 d_1⁴`. So a 4th-ORDER-only crossing-edge mismatch
-/// is NOT uniquely the `g_zzz δ⁴` term — it can equally be a wrong `z_4` (edge
-/// 4th deriv) or a coefficient-edge CROSS channel (`G_1^[2] d_1²`, `G_2^[1] d_1³`,
-/// `G_1 d_2²`). Differentiate the polynomial without dividing by the edge:
-/// `g_z = e^{−q}(n z^{n−1} − q_z z^n)`, `g_zz = e^{−q}(n(n−1)z^{n−2} − 2n q_z z^{n−1}
-/// + (q_z²−q_zz)z^n)`, … remain regular at and near `z_E0=0`.
+/// ```text
+///   g·δ + ½ g_z δ² + ⅙ g_zz δ³ + (1/24) g_zzz δ⁴ + (1/120) g_zzzz δ⁵,   g = zⁿ e^{−q},
+/// ```
+///
+/// exact at the order the jet carries because the next power of `δ` vanishes. `g` and its
+/// z-derivatives read the moving coefficients, so the products hold every coefficient-by-edge
+/// cross term. They are differentiated without a division by the edge,
+/// `g_z = e^{−q}(n z^{n−1} − q_z z^n)` and so on, so they stay regular at `z_E0 = 0`.
 fn edge_sliver_jet<J: FlexJet>(n: usize, c: &[J; 4], z_e: &J, finite: bool) -> Option<J> {
     if !finite {
         return None;
@@ -2786,26 +2702,14 @@ fn edge_sliver_jet<J: FlexJet>(n: usize, c: &[J; 4], z_e: &J, finite: bool) -> O
     Some(sliver.add(&g_zzzz.mul(&d5).scale(1.0 / 120.0)))
 }
 
-/// #932 item-2 STEP 3c: the GENERIC-order timepoint `(eta, chi, d)` builder over
-/// ANY `FlexJet` order (`Jet2`/`Jet3`/`Jet4`). It consumes only jet algebra, so
-/// instantiating it at `Jet3` (one directional seed) yields the directional
-/// extension `D_dir(eta,chi,d)` in the `eps` channel, and at `Jet4` (two seeds)
-/// the mixed second-directional `D_d1 D_d2` in the `eps_del` channel.
+/// The timepoint quantities `(eta, chi, d)` over any [`FlexJet`] order.
 ///
-/// The caller pre-seeds `b_jet` (the slope `g` primary), `du[u]` (the unit
-/// per-primary jets), `template` (a zero jet shaped at the right order/`p`), and
-/// `q_jet` (the complete time-quantile jet, including both coefficient and
-/// family-owned directions), plus `scale_ratio_jet` (the current probit scale
-/// divided by the f64 scale already baked into the cached coefficient packs),
-/// and
-/// supplies the OBSERVED-channel jets `rho_jet`/`tau_jet` (the `h`/`w`/`infl`
-/// linear channels added to `eta`/`chi`; pass zero jets for a pure `g` model,
-/// where the full `(a,b)` observed-coeff pack already carries every `g` order).
-/// The full `(a,b)` Taylor runs against the REAL `b_jet` here (no `db=0`), so the
-/// `g`-axis is single-sourced through the pack at every order.
-///
-/// Returns the three output jets `(eta, chi, d)`; the caller extracts the value /
-/// gradient / Hessian / directional channels it needs.
+/// The caller seeds `b_jet` (the slope primary), `du[u]` (the per-primary jets), `template` (a
+/// zero jet of the right shape), `q_jet` (the time-quantile jet with its coefficient and
+/// family-owned directions) and `scale_ratio_jet` (the probit scale over the scale already in
+/// the cached coefficient packs). `rho_jet` and `tau_jet` are the observed channels added to
+/// `eta` and `chi`; they are zero for a pure slope model, whose `(a, b)` pack already carries
+/// every order of the slope.
 fn flex_timepoint_inputs_generic<J: FlexJet + MomentTerm>(
     template: &J,
     b_jet: &J,
@@ -2927,67 +2831,18 @@ fn const_jet_like<J: FlexJet>(template: &J, v: f64) -> J {
     add_const(&template.scale(0.0), v)
 }
 
-/// #932 item-2 Phase C STEP 2: the generic-order intercept Newton lift over a
-/// runtime `FlexJet` — the linchpin that produces the 3rd/4th intercept
-/// θ-derivatives the base Hessian lacks. Mirrors `lift_intercept_order2` /
-/// `filtered_implicit_solve_scalar` but over a runtime `Jet2`/`Jet3`/`Jet4`.
+/// The intercept `a(θ)` of the calibration constraint `F(a(θ), θ) = 0` as a jet, by the chord
+/// iteration `A ← A − R(A)·inv_fa` with the scalar inverse `inv_fa = 1/F_a(a0)`.
 ///
-/// The calibration constraint `F(a(θ), θ) = 0` is solved by the filtered Newton
-/// step `A ← A − R(A)·inv_fa` (`inv_fa = 1/D`, `D = |F_a|`), iterated `iters`
-/// times (the jet nilpotency order). `R(A)` is the calibration RESIDUAL JET built
-/// by the caller-supplied `residual` closure from the per-cell coefficient jets
-/// and moment jets:
+/// `residual` returns the calibration residual as a jet, `Σ_cells (1/2π)·Σ_k C_k(A)·M_k(A)` plus
+/// the marginal term, exact in every channel. `a0` is the scalar solve's root.
 ///
-///   R(A) = Σ_cells INV_TWO_PI · Σ_k tangent(c_posₖ(A)) · Mₖ(A)   (+ q self-term)
+/// An order-`p` jet needs exactly `p` iterations. Let `m` be the nilpotent ideal, `m^{p+1} = 0`,
+/// and `e_r` the error after `r` steps. Then `e_{r+1} = (1 − inv_fa·F_a)·e_r + O(e_r²)` with
+/// `1 − inv_fa·F_a ∈ m`, so `e_r ∈ m^{r+1}`: each step recovers one more Taylor degree, and
+/// further steps change nothing (gam#932).
 ///
-/// where `c_posₖ(A)` are the POSITIVE cell coefficients as jets in `A` (and the
-/// primaries) and `Mₖ(A)` the cell's normalization moment jets. This is the EXACT
-/// calibration θ-jet to all orders: `∂_θ R = INV_TWO_PI ∫ η_θ e^{−q} = −f_u`,
-/// `∂²_θ R = INV_TWO_PI ∫ (η_θθ − η η_θ²) e^{−q}` (the `−η η_θ²` falling out of
-/// `Mₖ`'s own `e^{−Δq}` motion `M_θ = −∫ η η_θ e^{−q}`), reproducing the hand
-/// `f_u`/`f_uv`/`f_aa` moment dots and their 3rd/4th extensions automatically. The
-/// value channel is the scalar calibration `f` (driven to ~0 by seeding
-/// `A.value = a0` from the scalar solve), so only the derivative channels solve.
-///
-/// ## What the iteration converges to: the implicit-function tower
-///
-/// The fixed point is the exact `a(θ)` of `F(a(θ),θ) = 0`. Differentiating
-/// `F` repeatedly (with `F_{pq} = ∂^{p+q}F/∂a^p∂t^q` along a path, `A=a_1`,
-/// `B=a_2`, `C=a_3`, `D=a_4`) gives the standard IFT recursion the jet recovers
-/// channel-for-channel — only `F_a·a_n` carries `a_n` linearly, all else is the
-/// already-known lower orders:
-/// ```text
-///   a_i   = −F_i / F_a
-///   a_ij  = −(F_ij + F_ai a_j + F_aj a_i + F_aa a_i a_j) / F_a
-///   A = −F_01/F_10;  B = −(F_02 + 2F_11 A + F_20 A²)/F_10
-///   C = −(F_03 + 3F_12 A + 3F_21 A² + F_30 A³ + 3(F_11+F_20 A)B)/F_10
-///   D = −(F_04 + 4F_13 A + 6F_22 A² + 4F_31 A³ + F_40 A⁴
-///         + 6F_12 B + 12F_21 A B + 6F_30 A² B + 3F_20 B²
-///         + 4(F_11+F_20 A)C) / F_10
-/// ```
-///
-/// ## Why an order-`p` jet needs exactly `p` iterations (NOT quadratic Newton)
-///
-/// `inv_fa` is the FROZEN scalar inverse `1/F_a(a0,0)` — its derivative
-/// channels are dropped — so this is a chord/modified-Newton step, not true
-/// Newton. Let `m` be the nilpotent ideal of the order-`p` jet algebra
-/// (`m^{p+1} = 0`), and `e_r = A_r − a*` the jet error against the exact root.
-/// Taylor-expanding `F(a*+e_r) = F_a·e_r + O(e_r²)`,
-///
-/// ```text
-///   e_{r+1} = (1 − inv_fa·F_a(a*,θ))·e_r + O(e_r²).
-/// ```
-///
-/// The constant part of `1 − inv_fa·F_a` vanishes (`inv_fa·F_a(a0,0) = 1`), so
-/// `1 − inv_fa·F_a ∈ m`; and `e_r² ∈ m^{2k} ⊆ m^{k+1}`. Hence
-/// `e_r ∈ m^k ⟹ e_{r+1} ∈ m^{k+1}`. The seed `A_0 = const(a0)` has no nilpotent
-/// channels (`e_0 ∈ m`), so by induction `e_r ∈ m^{r+1}` and `e_p = 0`:
-/// **each iteration recovers exactly one additional homogeneous Taylor degree.**
-/// So `Jet2 → 2`, `Jet3 → 3`, `Jet4 → 4` (and any extra passes are exact no-ops,
-/// since `R(a*) = 0` once converged). A hardcoded `2` left the Jet3/Jet4 mixed
-/// intercept derivatives one+ iterations short (gam#932). Callers pass `iters = 4`.
-///
-/// `template` carries the runtime primary count; `a0` the solved intercept value.
+/// `template` carries the runtime primary count.
 fn lift_intercept_flex<J: FlexJet>(
     template: &J,
     a0: f64,
@@ -3227,15 +3082,9 @@ fn cell_edge_jet<J: FlexJet>(
     }
 }
 
-/// The per-cell de-nested coefficient `c_k` (k = 0..4) as a jet, built from the
-/// cell's `DenestedCellPrimaryFixedPartials` pack composed with the intercept
-/// perturbation `da = tangent(a_jet)` and the per-primary perturbations
-/// `du[u] = tangent(primary_u)`. This is the cell analogue of
-/// `observed_coeff_component_jet`, carrying ALL primaries (not just a,b): it is
-/// the multivariate Taylor of `c_k(a, {θ_u})` whose cross-partials are the pack
-/// fields. Matches the hand `eta_u_poly`/`eta_uv_poly`/`chi_*` assembly in
-/// `first_full`/`directional`/`bidirectional` term for term — the FlexJet algebra
-/// raises it to the contracted third/fourth automatically.
+/// The de-nested cell coefficients `c_k`, `k = 0..4`, as jets: the multivariate Taylor of
+/// `c_k(a, θ)` whose partials are the cell's `DenestedCellPrimaryFixedPartials`, composed with
+/// the perturbations `da` of the intercept and `du[u]` of every primary.
 ///
 /// Taylor structure (per k, `g_axis` = the slope `b` primary):
 ///   c = c0

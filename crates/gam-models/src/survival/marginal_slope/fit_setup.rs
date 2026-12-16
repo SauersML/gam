@@ -406,35 +406,22 @@ pub(crate) fn time_block_log_lambda_seeds(
         .collect()
 }
 
-/// Enable the Marra & Wood double penalty — a null-space shrinkage ridge with
-/// its own REML-selected smoothing parameter — on every smooth in `spec` whose
-/// basis carries an unpenalized polynomial null space, so that "trend"
-/// direction is identified rather than left flat.
+/// Give every smooth of `spec` whose basis has an unpenalized polynomial null
+/// space a shrinkage ridge on it with its own smoothing parameter (the Marra &
+/// Wood double penalty).
 ///
-/// gam#979: the survival marginal-slope marginal/slope smooth surfaces are
-/// built with `double_penalty=false` (the default), so the general basis
-/// builder leaves their penalty null space (the polynomial trend the
-/// wiggliness penalty does not touch) unpenalized. At the REML optimum that
-/// trend direction is then a large-signal / tiny-curvature mode, and the inner
-/// joint-Newton deadlocks on it: the spectral trust-region step DROPS it as a
-/// near-null gauge direction (gam#1082) while the convergence certificate
-/// REQUIRES it be resolved (gam#1449) — so the solve can neither progress nor
-/// certify and grinds to the cycle cap on every outer ρ-evaluation (the
-/// measured n=3000 ~1976 s hang). This brings the marginal/slope surfaces to
-/// that footing through the ordinary basis builder (which keeps the layered
-/// penalty representation self-consistent across every probe/frozen/kappa
-/// rebuild).
+/// Without it that trend is a direction of large signal and tiny curvature: the
+/// trust-region step drops it as a near-null direction (gam#1082), the
+/// convergence certificate requires it resolved (gam#1449), and the inner solve
+/// runs to its cycle cap (gam#979).
 ///
-/// The survival TIME block is deliberately NOT treated this way (gam#3003). Its
-/// penalty null space is the baseline's level and its log-time slope, and the
-/// likelihood carries `O(n_events)` curvature there (gam#1076), so it is not a
-/// tiny-curvature mode. Shrinking it is also shrinking toward an improper
-/// model: zero log-time slope means a constant baseline, which the
-/// monotone survival likelihood reaches only as the level runs to infinity.
-/// That direction is intercept-like, and the intercept is not shrunk. Duchon bases are skipped because
-/// their function-norm penalty already spans the polynomial null space (and
-/// they carry no `double_penalty` field); factor/measure/tensor/PCA bases have
-/// no simple trend null space to shrink here and are left untouched.
+/// The survival time block is not treated this way (gam#3003). Its null space
+/// is the baseline's level and log-time slope, on which the likelihood has
+/// curvature of the order of the event count (gam#1076), and shrinking the
+/// log-time slope to zero leads to a constant baseline, which the monotone
+/// likelihood reaches only as the level runs to infinity. Duchon penalties
+/// already span the null space; factor, measure, tensor and PCA bases have no
+/// simple trend to shrink.
 pub(crate) fn enable_surface_identifiability_double_penalty(spec: &mut TermCollectionSpec) {
     for term in spec.smooth_terms.iter_mut() {
         enable_double_penalty_on_basis(&mut term.basis);

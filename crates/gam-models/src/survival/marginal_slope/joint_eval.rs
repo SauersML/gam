@@ -1625,21 +1625,9 @@ impl SurvivalMarginalSlopeFamily {
         Ok(result)
     }
 
-    /// Build-once all-axes variant of
-    /// [`Self::exact_newton_joint_hessian_directional_derivative_flex_no_wiggle`].
-    ///
-    /// The Jeffreys all-axes sweep needs the directional joint-Hessian for each
-    /// of the `p` coordinate axes. Calling the single-direction routine `p`
-    /// times rebuilds, per row and per axis, the direction-independent flex
-    /// geometry (`q`-geometry, primary Hessian, intercept solves, cached
-    /// partitions, exact base timepoints) — a `p`-fold redundant cost that is
-    /// the #979 flex marginal-slope hot path. This variant builds that geometry
-    /// once per row (`FlexThirdRowBase` + the primary Hessian) and contracts it
-    /// against each axis, so only the per-axis directional pieces are repeated.
-    /// Each output matrix routes through the same per-row assemblers as the
-    /// corresponding single-axis call (`row_flex_third_contract_from_base` +
-    /// `accumulate_directional_joint_hessian_row`), so it equals that call up to
-    /// the cross-row rayon reduction order.
+    /// [`Self::exact_newton_joint_hessian_directional_derivative_flex_no_wiggle`] along every
+    /// coefficient axis. The flex geometry of a row does not depend on the direction, so it is
+    /// built once per row and contracted with each axis (gam#979).
     pub(crate) fn exact_newton_joint_hessian_directional_derivative_flex_no_wiggle_all_axes(
         &self,
         block_states: &[ParameterBlockState],
