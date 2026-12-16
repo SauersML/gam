@@ -2,11 +2,11 @@
 //! auto-route (#1032).
 //!
 //! The cascade is the compute-first primitive for scattered low-d Gaussian
-//! Duchon/Matérn smooths at huge `n`, where the dense radial kernel saturates
+//! Matérn smooths at huge `n`, where the dense radial kernel saturates
 //! its center cap and can no longer densify with `n`. Its detection seam
 //! (`residual_cascade_fast_path`) and its dispatch inside `fit_from_formula`
 //! are already covered structurally by `residual_cascade_workflow_detection.rs`
-//! (the NEGATIVES: every ineligible shape and the below-cliff duchon fall
+//! (the NEGATIVES: every ineligible shape and the below-cliff matern fall
 //! through), and the cascade ESTIMATOR itself is certified bit-for-bit against
 //! an in-test dense penalized oracle in `residual_cascade_certification.rs`.
 //!
