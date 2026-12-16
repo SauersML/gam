@@ -2370,7 +2370,7 @@ fn optimize_survival_transformation_smoothing(
             OuterEvalOrder::ValueAndGradient => gam_problem::EvalMode::ValueAndGradient,
             OuterEvalOrder::ValueGradientHessian => gam_problem::EvalMode::ValueGradientHessian,
         };
-        let (cost, grad_full, hessian, _resolution) = candidate
+        let (cost, grad_full, hessian) = candidate
             .unified_lamlobjective_and_rhogradient(&beta, &state, rho_smooth, mode)
             // Adding context must not change the verdict. Re-rendering the
             // source into `InvalidInput` overwrote the producer's "this trial
