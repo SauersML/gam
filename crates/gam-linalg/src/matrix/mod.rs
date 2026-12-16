@@ -427,14 +427,6 @@ impl<'a> DenseRightProductView<'a> {
         self
     }
 
-    #[must_use]
-    pub fn with_optional_factor(self, factor: Option<&'a Array2<f64>>) -> Self {
-        match factor {
-            Some(factor) => self.with_factor(factor),
-            None => self,
-        }
-    }
-
     pub fn materialize(&self) -> Array2<f64> {
         let mut out = self.base.clone();
         if let Some(factor) = self.first {
@@ -5591,36 +5583,6 @@ impl DesignMatrix {
         let mut output = Array1::<f64>::zeros(self.nrows());
         self.apply_view_into(vector, output.view_mut());
         output
-    }
-
-    /// Apply the transposed design to a borrowed vector into caller storage.
-    pub fn transpose_apply_view_into(
-        &self,
-        vector: ArrayView1<'_, f64>,
-        mut output: ArrayViewMut1<'_, f64>,
-    ) {
-        assert_eq!(self.nrows(), vector.len());
-        assert_eq!(self.ncols(), output.len());
-        match self {
-            Self::Dense(DenseDesignMatrix::Materialized(matrix)) => {
-                crate::dense::transpose_matvec_into(matrix.as_ref(), vector, output);
-            }
-            Self::Dense(DenseDesignMatrix::Lazy(operator)) => {
-                output.assign(&operator.apply_transpose(&vector.to_owned()));
-            }
-            Self::Sparse(matrix) => {
-                let (symbolic, values) = matrix.parts();
-                let col_ptr = symbolic.col_ptr();
-                let row_idx = symbolic.row_idx();
-                for col in 0..matrix.ncols() {
-                    let mut value = 0.0;
-                    for idx in col_ptr[col]..col_ptr[col + 1] {
-                        value += values[idx] * vector[row_idx[idx]];
-                    }
-                    output[col] = value;
-                }
-            }
-        }
     }
 
     /// Extract one column into caller-owned storage without densification.

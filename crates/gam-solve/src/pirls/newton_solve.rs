@@ -430,7 +430,7 @@ pub(super) fn build_firth_design_factor_dense(
 /// Hadamard-Gram contraction between the Jeffreys score and `HΦ`; the expensive
 /// design Gram/eigenspace remains cached in `factor` (#1575).
 ///
-/// The third output is the per-row linear-predictor score of the Jeffreys term,
+/// The second output is the per-row linear-predictor score of the Jeffreys term,
 /// `∂Φ/∂η_i = ½ w'_i m_i`, so `∂Φ/∂β = Xᵀ(∂Φ/∂η)`. With fixed prior weights
 /// `a_i` the operator's `m_i = a_i x_iᵀ I⁻¹ x_i` already carries `a_i`, so this
 /// score carries each prior weight exactly once. It is returned as a score rather than as a
@@ -440,16 +440,13 @@ pub(super) fn jeffreys_pirls_diagnostics_and_hessian_from_factor(
     factor: &Arc<FirthDesignFactor>,
     link: &InverseLink,
     eta: ArrayView1<f64>,
-) -> Result<(Array1<f64>, f64, Array1<f64>, Array2<f64>), EstimationError> {
+) -> Result<(f64, Array1<f64>, Array2<f64>), EstimationError> {
     let op = FirthDenseOperator::build_from_design_factor(factor, link, &eta.to_owned())?;
     Ok((
-        op.pirls_hat_diag(),
         op.jeffreys_logdet(),
         op.pirls_jeffreys_eta_score(),
         op.hphi_at_mode()?,
     ))
-}
-    Ok((hat_diag, op.jeffreys_logdet(), eta_score, hphi))
 }
 
 pub(crate) fn certify_positive_semidefinite_hessian(

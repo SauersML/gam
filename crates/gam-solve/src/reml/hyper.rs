@@ -694,8 +694,7 @@ impl<'a> RemlState<'a> {
         }
         let geometry = Arc::new(TauGeometry {
             x: Arc::new(self.x().clone()),
-            score: &pirls_result.solveweights
-                * &(&pirls_result.solveworking_response - &pirls_result.final_eta),
+            score: pirls_result.likelihood_score(),
             weights: gam_linalg::matrix::SignedWeightsArc::from_array(
                 pirls_result.finalweights.to_owned(),
             ),

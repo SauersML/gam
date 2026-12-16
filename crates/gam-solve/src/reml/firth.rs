@@ -477,11 +477,6 @@ impl FirthDenseOperator {
         self.half_log_det
     }
 
-    /// `w∘m`, the diagonal of the Jeffreys hat matrix.
-    pub(crate) fn pirls_hat_diag(&self) -> Array1<f64> {
-        &self.fisher.weight[0] * &self.leverage
-    }
-
     /// `∂Φ/∂η = ½w'∘m`.
     pub(crate) fn pirls_jeffreys_eta_score(&self) -> Array1<f64> {
         &self.fisher.weight[1] * &self.leverage * 0.5
@@ -596,6 +591,13 @@ mod tests {
     use crate::mixture_link::logit_inverse_link_jet5;
     use gam_problem::StandardLink;
     use ndarray::array;
+
+    impl FirthDenseOperator {
+        /// `w∘m`, the diagonal of the Jeffreys hat matrix.
+        pub(crate) fn pirls_hat_diag(&self) -> Array1<f64> {
+            &self.fisher.weight[0] * &self.leverage
+        }
+    }
 
     fn build_logit_firth_dense_operator(
         x_dense: &Array2<f64>,

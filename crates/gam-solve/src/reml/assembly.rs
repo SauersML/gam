@@ -15,149 +15,20 @@ use super::reml_outer_engine::{
     RemlLamlResult, reml_laml_evaluate,
 };
 use crate::model_types::ProjectedKktResidual;
-use gam_linalg::faer_ndarray::{fast_xt_diag_x, fast_xt_diag_y};
+use gam_linalg::faer_ndarray::fast_xt_diag_x;
 use ndarray::{Array1, Array2};
-use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
-use rayon::slice::ParallelSliceMut;
 use std::sync::Arc;
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  Streaming weighted dense-design products
+//  Weighted dense-design products
 // ═══════════════════════════════════════════════════════════════════════════
-
-pub(crate) const DENSE_ROW_SCALE_PAR_CELLS: usize = 64 * 1024;
-
-#[derive(Clone, Copy)]
-pub(crate) enum DenseRowScaleMode {
-    Direct,
-    InversePositiveOrZero,
-}
-
-/// Write `diag(scale) · x` into `out`, preserving `out`'s allocation when its
-/// shape already matches `x`.
-///
-/// This replaces the former clone-and-row-scale pattern used by REML assembly
-/// tests and Firth kernels. It is intentionally simple and deterministic for a
-/// fixed row order.
-pub(crate) fn row_scale_dense_into(x: &Array2<f64>, scale: &Array1<f64>, out: &mut Array2<f64>) {
-    assert_eq!(x.nrows(), scale.len(), "scale length must match row count");
-    if out.raw_dim() != x.raw_dim() {
-        *out = Array2::<f64>::zeros(x.raw_dim());
-    }
-    out.assign(x);
-    row_scale_dense_in_place(out, scale, DenseRowScaleMode::Direct);
-}
-
-/// Scale each row of `out` by `1 / scale[row]`, writing zero rows where
-/// `scale[row] <= 0`.
-pub(crate) fn row_scale_dense_in_place_by_inverse_positive_or_zero(
-    out: &mut Array2<f64>,
-    scale: &Array1<f64>,
-) {
-    row_scale_dense_in_place(out, scale, DenseRowScaleMode::InversePositiveOrZero);
-}
-
-pub(crate) fn row_scale_dense_in_place(
-    out: &mut Array2<f64>,
-    scale: &Array1<f64>,
-    mode: DenseRowScaleMode,
-) {
-    assert_eq!(
-        out.nrows(),
-        scale.len(),
-        "scale length must match row count"
-    );
-    let ncols = out.ncols();
-    if ncols == 0 {
-        return;
-    }
-
-    let cells = out.nrows().saturating_mul(ncols);
-    if cells >= DENSE_ROW_SCALE_PAR_CELLS
-        && rayon::current_num_threads() > 1
-        && out.is_standard_layout()
-        && let Some(slice) = out.as_slice_memory_order_mut()
-    {
-        slice
-            .par_chunks_mut(ncols)
-            .zip(
-                scale
-                    .as_slice()
-                    .expect("Array1 must be contiguous")
-                    .par_iter(),
-            )
-            .for_each(|(row_values, &w)| scale_dense_row_values(row_values, w, mode));
-        return;
-    }
-
-    ndarray::Zip::from(out.rows_mut())
-        .and(scale.view())
-        .for_each(|mut row, &w| {
-            if let Some(row_values) = row.as_slice_mut() {
-                scale_dense_row_values(row_values, w, mode);
-            } else {
-                match mode {
-                    DenseRowScaleMode::Direct => row *= w,
-                    DenseRowScaleMode::InversePositiveOrZero => {
-                        if w > 0.0 {
-                            row *= w.recip();
-                        } else {
-                            row.fill(0.0);
-                        }
-                    }
-                }
-            }
-        });
-}
-
-#[inline]
-pub(crate) fn scale_dense_row_values(row_values: &mut [f64], scale: f64, mode: DenseRowScaleMode) {
-    match mode {
-        DenseRowScaleMode::Direct => {
-            for value in row_values {
-                *value *= scale;
-            }
-        }
-        DenseRowScaleMode::InversePositiveOrZero => {
-            if scale > 0.0 {
-                let inv = scale.recip();
-                for value in row_values {
-                    *value *= inv;
-                }
-            } else {
-                for value in row_values {
-                    *value = 0.0;
-                }
-            }
-        }
-    }
-}
-
-/// Compute `leftᵀ diag(weights) right` through the shared streamed kernel
-/// ([`fast_xt_diag_y`]), which never materializes a weighted n×q copy.
-///
-/// There is one path at every size and every pool width. The kernel picks its
-/// row split from the shape alone, so the product's bits do not follow
-/// `RAYON_NUM_THREADS`; a separate "parallel" branch here, taken only when the
-/// pool had more than one worker, summed the rows in a different order than the
-/// one-worker GEMM and made every large fit's bits a function of the pool width.
-pub(crate) fn weighted_cross_dense(
-    left: &Array2<f64>,
-    right: &Array2<f64>,
-    weights: &Array1<f64>,
-) -> Array2<f64> {
-    assert_eq!(left.nrows(), right.nrows());
-    assert_eq!(left.nrows(), weights.len());
-    fast_xt_diag_y(left, weights, right)
-}
 
 /// Compute `xᵀ diag(diag) x` through the shared streamed symmetric kernel
 /// ([`fast_xt_diag_x`]), which accumulates the lower triangle and mirrors it, so
 /// the Gram is exactly symmetric: a full GEMM of `xᵀ·(diag·x)` rounds `[a, b]`
 /// and `[b, a]` along different accumulation orders. Signed `diag` is kept
-/// exactly (`Xᵀ·(D·X)`, never a square root). As with [`weighted_cross_dense`],
-/// one path serves every size and pool width, so the bits never depend on
-/// `RAYON_NUM_THREADS`.
+/// exactly (`Xᵀ·(D·X)`, never a square root). One path serves every size and pool
+/// width, so the bits never depend on `RAYON_NUM_THREADS`.
 pub(crate) fn xt_diag_x_dense(x: &Array2<f64>, diag: &Array1<f64>) -> Array2<f64> {
     assert_eq!(diag.len(), x.nrows(), "diag length must match row count");
     fast_xt_diag_x(x, diag)
@@ -505,31 +376,6 @@ mod tests {
         out
     }
 
-    #[test]
-    pub(crate) fn row_scale_dense_into_reuses_buffer_and_matches_reference() {
-        let x = deterministic_matrix(37, 11, 0.3);
-        let weights = deterministic_weights(x.nrows());
-        let mut out = Array2::<f64>::zeros(x.raw_dim());
-        let ptr = out.as_ptr();
-        row_scale_dense_into(&x, &weights, &mut out);
-        assert_eq!(out.as_ptr(), ptr);
-        for i in 0..x.nrows() {
-            for j in 0..x.ncols() {
-                assert_relative_eq!(out[[i, j]], x[[i, j]] * weights[i], epsilon = 0.0);
-            }
-        }
-    }
-
-    #[test]
-    pub(crate) fn weighted_cross_dense_matches_rowwise_reference_at_large_scale_block_size() {
-        let left = deterministic_matrix(2048, 96, 0.1);
-        let right = deterministic_matrix(2048, 64, 0.7);
-        let weights = deterministic_weights(left.nrows());
-        let got = weighted_cross_dense(&left, &right, &weights);
-        let expected = weighted_cross_reference(&left, &right, &weights);
-        assert_matrix_close(&got, &expected, 5e-10, 5e-12);
-    }
-
     fn assert_bitwise_symmetric(got: &Array2<f64>) {
         for i in 0..got.nrows() {
             for j in 0..i {
@@ -568,35 +414,24 @@ mod tests {
         assert_matrix_close(&got, &expected, 1e-9, 5e-12);
     }
 
-    /// The dense weighted products every large fit forms carry the same bits at
-    /// every pool width. A branch that went parallel only when the pool had
-    /// more than one worker summed the rows in a different order from the
-    /// one-worker GEMM, so a fit's bits followed `RAYON_NUM_THREADS`.
+    /// The Gram every large fit forms carries the same bits at every pool width. A branch that
+    /// went parallel only when the pool had more than one worker summed the rows in a different
+    /// order from the one-worker GEMM, so a fit's bits followed `RAYON_NUM_THREADS`.
     #[test]
-    pub(crate) fn dense_weighted_products_are_bitwise_identical_across_pool_widths() {
+    pub(crate) fn the_dense_gram_is_bitwise_identical_across_pool_widths() {
         let x = deterministic_matrix(60_000, 20, 0.9);
-        let right = deterministic_matrix(60_000, 7, 0.2);
         let weights = deterministic_weights(x.nrows());
         let run = |threads: usize| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .expect("test pool")
-                .install(|| {
-                    (
-                        xt_diag_x_dense(&x, &weights),
-                        weighted_cross_dense(&x, &right, &weights),
-                    )
-                })
+                .install(|| xt_diag_x_dense(&x, &weights))
         };
-        let (gram_1, cross_1) = run(1);
+        let one = run(1);
         for threads in [2, 3, 8] {
-            let (gram_t, cross_t) = run(threads);
-            for (a, b) in gram_1.iter().zip(gram_t.iter()) {
+            for (a, b) in one.iter().zip(run(threads).iter()) {
                 assert_eq!(a.to_bits(), b.to_bits(), "Gram differs at {threads} threads");
-            }
-            for (a, b) in cross_1.iter().zip(cross_t.iter()) {
-                assert_eq!(a.to_bits(), b.to_bits(), "cross differs at {threads} threads");
             }
         }
     }

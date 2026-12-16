@@ -5495,7 +5495,7 @@ pub(crate) fn pirls_cache_byte_budget(x: &DesignMatrix) -> usize {
 /// * the `ReparamResult` payload, the dominant term beyond n: besides
 ///   `s_transformed`, `qs` and `e_transformed` it carries one rotated penalty
 ///   per smoothing coordinate, each with a dense p×p Gram, so it grows as K·p²;
-/// * the p-length penalized gradient, the Firth hat diagonal and any
+/// * the p-length penalized gradient, the Jeffreys row score and any
 ///   transformed inequality constraints.
 /// A small constant overhead absorbs scalar fields, enum discriminants, and
 /// the HashMap entry. Every array the entry owns is counted: an entry that
@@ -5515,7 +5515,7 @@ pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
     let stab_h = symmetric_matrix_cache_bytes(&result.stabilizedhessian_transformed);
     let firth = match &result.firth {
         crate::pirls::FirthDiagnostics::Inactive => 0,
-        crate::pirls::FirthDiagnostics::Active { hat_diag, .. } => hat_diag.len(),
+        crate::pirls::FirthDiagnostics::Active { eta_score, .. } => eta_score.len(),
     };
     let constraints = result
         .linear_constraints_transformed
