@@ -1027,6 +1027,82 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
     );
 }
 
+/// The published mode is the lower one. The search hears of the incumbent's where that holds more
+/// mass, and of nothing where the published one does. The likelier incumbent is made by adding to
+/// the deep mode's price, since the tilt alone gives the deep well both. At ρ = 0.5 the shallow
+/// mode is near its fold (its correction's share is 1.46, against 0.40 at ρ = −1), and there its
+/// Laplace value is no measure of its mass.
+#[test]
+fn a_likelier_incumbent_is_named_beside_the_published_mode() {
+    use gam_solve::estimate::outer_eval_capture::{
+        begin_certificate_parts_capture, take_certificate_evidence,
+    };
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let specs = [double_well_spec(2.0)];
+    let options = double_well_options();
+    let layout = label_layout(&specs);
+    let deep = deep_well_seed_3173();
+    type Starts<'a> = [Option<&'a crate::assembly::ConstrainedWarmStart>; 2];
+    let evaluate = |rho: f64, starts: Starts<'_>, added: f64| {
+        let rho = array![rho];
+        begin_certificate_parts_capture();
+        let published = evaluate_lowest_mode(
+            &family,
+            &specs,
+            &rho,
+            &starts,
+            0,
+            EvalMode::ValueAndGradient,
+            |start| {
+                correct_labeled_mode(&family, &specs, &options, &layout, &rho, start)
+                    .map(|(inner, _)| inner)
+            },
+            |inner, eval_mode| {
+                let mut priced = outerobjective_from_coefficient_mode_labeled(
+                    &family,
+                    &specs,
+                    &options,
+                    &layout,
+                    &rho,
+                    &gam_problem::RhoPrior::Flat,
+                    inner,
+                    eval_mode,
+                )?;
+                if priced.warm_start.block_beta[0][0] < 0.0 {
+                    priced.objective += added;
+                }
+                Ok(priced)
+            },
+        )
+        .expect("a mode");
+        (published.evaluation, take_certificate_evidence())
+    };
+    let (published, evidence) = evaluate(-1.0, [None, Some(&deep)], 5.0);
+    let beta = published.warm_start.block_beta[0][0];
+    assert!(is_deep_mode_2973(-1.0, beta), "the lower mode is published; got {beta}");
+    let named = evidence.likelier_optimum.expect("the shallow incumbent holds more mass");
+    assert_eq!(named.priced.criterion.to_bits(), published.objective.to_bits());
+    assert_eq!(named.priced.penalized_objective, published.inner.objective.value);
+    assert!(named.priced.penalized_objective < named.likelier.penalized_objective);
+    assert!(named.likelier.criterion < named.priced.criterion);
+    assert!(named.likelier.predictors[0][0] > 0.0 && named.priced.predictors[0][1] < 0.0);
+    let text = named.to_string();
+    assert!(text.contains("two solutions at the same smoothing strengths"), "{text}");
+
+    let (alone, alone_evidence) = evaluate(-1.0, [Some(&deep), None], 5.0);
+    assert_eq!(alone.objective.to_bits(), published.objective.to_bits());
+    assert_eq!(alone_evidence.likelier_optimum, None, "the published mode is the incumbent's own");
+    assert!(!evidence.parts.is_empty());
+    assert_eq!(
+        format!("{:?}", evidence.parts),
+        format!("{:?}", alone_evidence.parts),
+        "the published mode's evidence stays"
+    );
+    let named_at = |rho, added| evaluate(rho, [None, Some(&deep)], added).1.likelier_optimum;
+    assert_eq!(named_at(-1.0, 0.0), None, "the deep well has both");
+    assert_eq!(named_at(0.5, 5.0), None, "the shallow mode is near its fold");
+}
+
 /// Where every start certifies one mode, the search follows it from the accepted iterate alone and
 /// solves the other start again after 1, 2, 4, … steps, and at a followed mode's own θ. The
 /// double well has one minimum while `e^ρ > 4`, and two at ρ = 0.5.
@@ -1043,9 +1119,11 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
         let rho = array![rho];
         *mode = evaluate_lowest_mode(
             &family,
+            &specs,
             &rho,
             &[Some(&*mode), None],
             0,
+            EvalMode::ValueAndGradient,
             |start| {
                 solves.set(solves.get() + 1);
                 if start.is_some() && incumbent_refuses.get() {
@@ -1054,7 +1132,7 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
                 correct_labeled_mode(&family, &specs, &options, &layout, &rho, start)
                     .map(|(inner, _)| inner)
             },
-            |inner| {
+            |inner, eval_mode| {
                 outerobjective_from_coefficient_mode_labeled(
                     &family,
                     &specs,
@@ -1063,7 +1141,7 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
                     &rho,
                     &gam_problem::RhoPrior::Flat,
                     inner,
-                    EvalMode::ValueAndGradient,
+                    eval_mode,
                 )
             },
         )

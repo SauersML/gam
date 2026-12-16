@@ -25,6 +25,10 @@
 //! change nothing. A search then follows that mode for a while and solves the others only at
 //! checks ([`StartAgreement`]).
 use super::*;
+use gam_solve::estimate::outer_eval_capture::{
+    LikelierOptimum, OptimumSummary, certificate_parts_capture_enabled, peek_certificate_evidence,
+    record_likelier_optimum, republish_certificate_evidence,
+};
 
 /// What a published mode knows about the evaluation's other starts: at the last check all of them
 /// certified the mode the search carries.
@@ -129,25 +133,31 @@ pub(crate) struct PublishedMode {
 /// `incumbent` is the place of the walk's own mode in `starts`, and `None` there is the blocks' own
 /// coefficients. Where it leads, the others are left out while its agreement with them lasts
 /// ([`StartAgreement`]). A tie within rounding keeps the earlier start. `certify` solves and
-/// certifies a mode from one start; `price` evaluates the criterion at a mode. A published mode
-/// that cannot be priced refuses the evaluation, since a higher mode in its place would change the
-/// criterion.
+/// certifies a mode from one start; `price` evaluates the criterion at a mode, in `eval_mode` for
+/// the published one. A published mode that cannot be priced refuses the evaluation, since a
+/// higher mode in its place would change the criterion.
 ///
 /// The crossing repeats until the start past the published mode's saddle leads nowhere lower. An
 /// evaluation that begins at the published mode therefore publishes it again, and the criterion
 /// does not change when a search returns to a θ it has seen.
-pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
+pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized, P>(
     family: &F,
+    specs: &[ParameterBlockSpec],
     rho: &Array1<f64>,
     starts: &[Option<&ConstrainedWarmStart>],
     incumbent: usize,
+    eval_mode: EvalMode,
     certify: impl Fn(Option<&ConstrainedWarmStart>) -> Result<BlockwiseInnerResult, CustomFamilyError>,
-    price: impl Fn(BlockwiseInnerResult) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
-) -> Result<PublishedMode, CustomFamilyError> {
+    price: P,
+) -> Result<PublishedMode, CustomFamilyError>
+where
+    P: Fn(BlockwiseInnerResult, EvalMode) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
+{
     let mut identities = Vec::with_capacity(starts.len());
     let mut objectives: Vec<Option<PenalizedObjective>> = Vec::with_capacity(starts.len());
     let mut refusals = Vec::with_capacity(starts.len());
     let mut lowest: Option<(usize, BlockwiseInnerResult)> = None;
+    let mut higher: Vec<(usize, BlockwiseInnerResult)> = Vec::new();
     let walk = starts.get(incumbent).copied().flatten();
     let followed = walk
         .filter(|_| incumbent == 0)
@@ -169,11 +179,14 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
         match certify(start) {
             Ok(inner) => {
                 let objective = inner.objective;
+                let solved = (objectives.len(), inner);
                 if lowest
                     .as_ref()
                     .is_none_or(|(_, held)| objective.resolvably_below(&held.objective))
                 {
-                    lowest = Some((objectives.len(), inner));
+                    higher.extend(lowest.replace(solved));
+                } else {
+                    higher.push(solved);
                 }
                 objectives.push(Some(objective));
                 refusals.push(None);
@@ -195,7 +208,7 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
             .all(|other| other.is_some_and(|other| !inner.objective.resolvably_below(&other)))
             .then(|| StartAgreement::renewed(walk.and_then(|walk| walk.agreement)))
     };
-    let mut evaluation = price(inner)?;
+    let mut evaluation = price(inner, eval_mode)?;
     while inner_objective_may_have_several_modes(family)
         && let Some(seed) = fold_crossing_seed(rho, &evaluation)
     {
@@ -213,15 +226,22 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
         if !lower {
             break;
         }
+        let left = std::mem::replace(&mut evaluation, price(inner, eval_mode)?);
+        higher.push((start, left.inner));
         start = objectives.len() - 1;
         agreement = None;
-        evaluation = price(inner)?;
     }
     evaluation.warm_start.agreement = agreement;
     let published = evaluation.inner.objective;
     evaluation.incumbent_mode_excess = objectives[carried]
         .filter(|incumbent| start != carried && published.resolvably_below(incumbent))
         .map(|incumbent| incumbent.value - published.value);
+    if evaluation.incumbent_mode_excess.is_some()
+        && certificate_parts_capture_enabled()
+        && let Some((_, mode)) = higher.into_iter().find(|(place, _)| *place == carried)
+    {
+        name_a_likelier_incumbent(specs, &evaluation, mode, &price);
+    }
     if objectives.len() > 1 {
         log::debug!(
             "[mode selection] rho={rho:.6e}: published start {start}; f per start: {:?}",
@@ -236,6 +256,53 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
         start,
         refusals,
     })
+}
+
+/// Price the incumbent's own `mode` beside the `published` one, and name it to the search where it
+/// has the lower Laplace value. Near its fold a mode's Laplace value falls without bound and says
+/// nothing about its mass, so such a mode is not named. The published mode's evidence stays.
+fn name_a_likelier_incumbent<P>(
+    specs: &[ParameterBlockSpec],
+    published: &OuterObjectiveEvalResult,
+    mode: BlockwiseInnerResult,
+    price: &P,
+) where
+    P: Fn(BlockwiseInnerResult, EvalMode) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
+{
+    let evidence = peek_certificate_evidence();
+    let priced = price(mode, EvalMode::ValueOnly);
+    if let Some(evidence) = evidence.as_ref() {
+        republish_certificate_evidence(evidence);
+    }
+    let Ok(incumbent) = priced else {
+        return;
+    };
+    let near_its_fold = incumbent
+        .inner_mode_fold
+        .as_ref()
+        .is_some_and(InnerModeFold::barrier_is_below_its_own_correction);
+    if near_its_fold || !(incumbent.objective < published.objective) {
+        return;
+    }
+    let summary = |evaluation: &OuterObjectiveEvalResult| OptimumSummary {
+        penalized_objective: evaluation.inner.objective.value,
+        criterion: evaluation.objective,
+        predictors: evaluation
+            .inner
+            .block_states
+            .iter()
+            .map(|state| {
+                state.eta.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], &eta| {
+                    [low.min(eta), high.max(eta)]
+                })
+            })
+            .collect(),
+    };
+    record_likelier_optimum(LikelierOptimum {
+        blocks: specs.iter().map(|spec| spec.name.clone()).collect(),
+        priced: summary(published),
+        likelier: summary(&incumbent),
+    });
 }
 
 /// Why an evaluation has no mode. A refusal that no step in θ repairs outranks the others, so that

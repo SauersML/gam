@@ -631,6 +631,56 @@ pub struct CertificateEvidence {
     /// The terms the outer Hessian lacks because the model does not publish them. The evaluation's
     /// pair callbacks fill it, on any thread and as late as the Hessian's materialization.
     pub missing_curvature: Arc<OnceLock<&'static str>>,
+    /// Another optimum of the coefficients at this point that holds more mass than the priced one.
+    pub likelier_optimum: Option<Arc<LikelierOptimum>>,
+}
+
+/// One optimum of the coefficients at given smoothing strengths.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptimumSummary {
+    pub penalized_objective: f64,
+    /// Its Laplace value.
+    pub criterion: f64,
+    /// The smallest and the largest value of each block's predictor.
+    pub predictors: Vec<[f64; 2]>,
+}
+
+/// Two optima at one point, where the one with the lower penalized objective is priced and the
+/// other has the lower Laplace value. A search that came along the likelier one finds every such
+/// point worse than where it stands, and ends without a certificate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LikelierOptimum {
+    pub blocks: Vec<String>,
+    pub priced: OptimumSummary,
+    pub likelier: OptimumSummary,
+}
+
+impl std::fmt::Display for LikelierOptimum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let place = |optimum: &OptimumSummary| {
+            let predictors: Vec<String> = self
+                .blocks
+                .iter()
+                .zip(&optimum.predictors)
+                .map(|(block, [low, high])| format!("{block} in [{low:.4}, {high:.4}]"))
+                .collect();
+            format!(
+                "criterion {:.6}, penalized objective {:.6}, predictors {}",
+                optimum.criterion,
+                optimum.penalized_objective,
+                predictors.join(", "),
+            )
+        };
+        write!(
+            f,
+            "two solutions at the same smoothing strengths: the likelier one is at {}; the one \
+             with the lower penalized objective is at {}, and has exp({:.2}) times the mass of the \
+             likelier one by the Laplace approximation",
+            place(&self.likelier),
+            place(&self.priced),
+            self.likelier.criterion - self.priced.criterion,
+        )
+    }
 }
 
 /// The #784 block-local quadrature's error in an evaluation's value (#3004).
@@ -729,6 +779,15 @@ pub fn missing_curvature_record() -> Arc<OnceLock<&'static str>> {
     CERTIFICATE_EVIDENCE.with(|slot| {
         slot.borrow().as_ref().map_or_else(Arc::default, |state| Arc::clone(&state.missing_curvature))
     })
+}
+
+/// Name an optimum that holds more mass than the one the evaluation priced (no-op when disarmed).
+pub fn record_likelier_optimum(optimum: LikelierOptimum) {
+    CERTIFICATE_EVIDENCE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.likelier_optimum = Some(Arc::new(optimum));
+        }
+    });
 }
 
 /// Whether an outer certificate is listening for the next evaluation's evidence (#2954).

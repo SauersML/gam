@@ -113,16 +113,18 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
     let rho_dim = layout.penalty_counts.iter().sum::<usize>();
     evaluate_lowest_mode(
         family,
+        specs,
         rho,
         starts,
         incumbent,
+        eval_mode,
         |start| {
             let (inner, _) =
                 correct_labeled_mode(family, specs, solve_options, layout, rho, start)?;
             certify_inner_mode(&labeled_options, &inner, rho_dim, layout.family_parameters)?;
             Ok(inner)
         },
-        |inner| {
+        |inner, eval_mode| {
             outerobjective_from_coefficient_mode_labeled(
                 family, specs, options, layout, rho, rho_prior, inner, eval_mode,
             )
