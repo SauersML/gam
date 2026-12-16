@@ -34,6 +34,15 @@
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
   moved after it was frozen, so a saved model re-centred the term on the rows being predicted.
 
+- **A large spatial fit keeps the `centers=` and `length_scale=` it was given.** Past the memory
+  budget of its default basis, a Gaussian fit of one `duchon(...)` or `matern(...)` smooth goes to
+  a multilevel approximation that reads neither, and both were dropped without a word. Such a
+  smooth now stays on the basis it names, and a fit that uses the approximation says so.
+
+- **Coefficient bounds hold when the response is constant.** A constant Gaussian response was
+  fitted by its intercept with every slope at zero, also where the formula excludes zero, as in
+  `linear(x, min=1, max=2)`.
+
 - **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
   `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
   fit with precision priors, left the anchor's fixed function out of the likelihood while
