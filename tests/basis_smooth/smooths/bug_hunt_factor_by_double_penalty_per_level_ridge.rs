@@ -174,7 +174,7 @@ fn factor_by_double_penalty_ridge_is_per_level_in_constrained_chart() {
             );
             // The ridge is NOT required to annihilate the bending block: a
             // gauge-placed B-spline ridge is charged along the mean slope
-            // (`charge_placed_bspline_null_ridge_along_mean_slope`), `c·ℓℓᵀ`,
+            // (`with_placed_curve_ridge`), `c·ℓℓᵀ`,
             // so that the fit and every frozen replay carry one penalty, and
             // `ℓ` is not orthogonal to the bending range. What #1476 breaks is
             // WHICH null space the ridge charges: a ridge rebuilt in another
