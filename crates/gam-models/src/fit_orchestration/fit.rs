@@ -2660,12 +2660,8 @@ fn survival_bound_truncated_posterior(
     Ok(Some(geometry))
 }
 
-/// `N(β_unc, Σ)` restricted to the fit's cone, for the ambient covariance `Σ`
-/// of one covariance definition (conditional `Vb` or corrected `Vp`). The
-/// truncation is rebuilt AT `Σ` — its own lift `ΣAᵀW⁻¹` and orthant moments at
-/// `W = AΣAᵀ` — because a lift derived from another covariance is not a
-/// projector for this one; it is assembled in the sum-of-Grams form whose
-/// diagonal cannot cancel below zero (#2705).
+/// The covariance of `N(β_unc, Σ)` restricted to the fit's cone, assembled in the sum-of-Grams form
+/// whose diagonal cannot cancel below zero (#2705).
 fn survival_truncated_covariance(
     geometry: &gam_solve::constrained_posterior::ConstrainedPosteriorGeometry,
     ambient: &Array2<f64>,
@@ -2879,7 +2875,7 @@ fn survival_unified_fit_result(
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
-    let (smoothing_corrected, smoothing_correction_absence) = if lambda_is_fixed {
+    let (mut smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
         (None, None)
     } else {
         // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
@@ -2953,17 +2949,15 @@ fn survival_unified_fit_result(
     // through `attach_smoothing_mixture`: its covariance is the corrected
     // covariance and a predictor reads its law, so the interval and the standard
     // error describe one posterior. The drift of `H` along `ρ_k` is `λ_k S_k`
-    // over block k's range, in the identity gauge `H` lives in. A mixture the
-    // nodes cannot form leaves the first-order truncation below in place.
+    // over block k's range, in the identity gauge `H` lives in. Without
+    // a mixture there is no corrected law, so no corrected covariance either.
     let mut mixture_covariance = None;
-    if let (false, Some(geometry), Some(_), Some(outer_hessian), Some(certificate)) = (
-        lambda_is_fixed,
+    if let (true, Some(geometry), Some(outer_hessian), Some(certificate)) = (
+        smoothing_corrected.is_some(),
         constrained_posterior.as_mut(),
-        smoothing_corrected.as_ref(),
         outer_hessian.as_ref(),
         criterion_certificate.as_ref(),
-    ) && outer_hessian.nrows() == penalty_blocks.len()
-    {
+    ) {
         let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
         for rail in certificate.stationarity.rails() {
             if !excluded.contains(&rail.index) {
@@ -2999,10 +2993,10 @@ fn survival_unified_fit_result(
                     .smoothing_mixture()
                     .and_then(|mixture| mixture.covariance().cloned());
             }
-            Some(absence) => log::debug!(
-                "[smoothing-correction] survival transformation publishes the first-order \
-                 truncation: {absence}"
-            ),
+            Some(absence) => {
+                smoothing_corrected = None;
+                smoothing_correction_absence = Some(absence);
+            }
         }
     }
     let covariance_corrected = if lambda_is_fixed {
@@ -3010,16 +3004,10 @@ fn survival_unified_fit_result(
     } else if mixture_covariance.is_some() {
         mixture_covariance
     } else {
-        let ambient_corrected = smoothing_corrected
+        smoothing_corrected
             .as_ref()
             .zip(ambient_conditional.as_ref())
-            .map(|((correction, _), v_cond)| v_cond + correction);
-        match (ambient_corrected, constrained_posterior.as_ref()) {
-            (Some(ambient), Some(geometry)) => {
-                Some(survival_truncated_covariance(geometry, &ambient)?)
-            }
-            (ambient, _) => ambient,
-        }
+            .map(|((correction, _), v_cond)| v_cond + correction)
     };
     covariance_corrected
         .as_ref()
