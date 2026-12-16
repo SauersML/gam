@@ -1483,10 +1483,7 @@ pub(crate) fn run_outer_with_plan(
                             // FEASIBLE iterate the trajectory actually evaluated
                             // and published it to `cost_stall_exit`; never return
                             // an iterate whose REML objective is worse than one the
-                            // optimizer already passed through. Mirrors the
-                            // separation-corner regression guard in
-                            // `CostStallGuard::observe_constrained_stationary`
-                            // (#1355); here it covers the budget-exhaustion exit.
+                            // optimizer already passed through (#1355).
                             let best_exit =
                                 cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
                             // The best-feasible-iterate substitution produces this

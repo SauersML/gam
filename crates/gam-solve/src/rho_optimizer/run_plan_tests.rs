@@ -576,6 +576,63 @@ fn certificate_certifies_kkt_stationary_railed_optimum() {
     );
 }
 
+/// A certificate at an edge states the rounding of its criterion value, as one
+/// inside does. Whoever compares two fits needs it at both.
+#[test]
+fn a_certificate_at_an_edge_states_its_values_rounding() {
+    let edge = 6.0_f64;
+    let config = OuterConfig {
+        model_domain_bounds: Some((array![-30.0, -30.0], array![edge, 30.0])),
+        problem_size: crate::rho_optimizer::OuterProblemSize {
+            n_obs: Some(100),
+            p_coefficients: Some(5),
+            information_count: None,
+        },
+        ..OuterConfig::default()
+    };
+    // Coordinate 0 follows the tail e^{-rho} up to its edge: what is left there,
+    // 2.5e-3, is below the resolution 1/(2n) = 5e-3. Coordinate 1 is at its minimum.
+    let cost = |rho: &Array1<f64>| 1.0 + (-rho[0]).exp() + 0.5 * rho[1] * rho[1];
+    let mut obj = OuterProblem::new(2)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .build_objective(
+            (),
+            move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
+            move |_: &mut (), rho: &Array1<f64>| {
+                let tail = (-rho[0]).exp();
+                Ok(OuterEval {
+                    cost: cost(rho),
+                    gradient: array![-tail, rho[1]],
+                    hessian: HessianValue::Dense(array![[tail, 0.0], [0.0, 1.0]]),
+                    inner_beta_hint: Some(array![tail, 0.0]),
+                })
+            },
+            None::<fn(&mut ())>,
+            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+        );
+    let mut result = OuterResult::new(
+        array![edge, 0.0],
+        0.0,
+        1,
+        true,
+        OuterPlan {
+            solver: Solver::Bfgs,
+            hessian_source: HessianSource::BfgsApprox,
+        },
+    );
+    let certificate = certify_outer_optimality(&mut obj, &config, "edge-band", &mut result)
+        .expect("a settled tail at its edge certifies");
+    assert_eq!(
+        certificate.stationarity.rails().len(),
+        1,
+        "the tail itself must be certified: {}",
+        certificate.summary(),
+    );
+    let band = certificate.value_band.expect("the value's rounding is stated");
+    assert!(band > 0.0 && band < 1.0e-12, "rounding of a value near 1: {band:e}");
+}
+
 /// #2392 active-set reduction: when a coordinate is railed at the ρ box with a
 /// genuine (KKT-pinned) tail but the INTERIOR is not stationary, the refused
 /// certificate publishes an `active_set_reseed` that FREEZES the railed
@@ -928,6 +985,30 @@ fn curvature_widening_still_rejects_genuine_nonstationarity() {
     assert!(
         outcome.is_err(),
         "a genuinely non-stationary point must not be certified by the curvature bound",
+    );
+}
+
+/// One settled trial of a scripted search asks for cold inner solves exactly where a
+/// stuck stall lets the search go on (gam#3005). The terminal certificate reads the same
+/// switch, so one raised by the stall that ends the search has the accepted point judged
+/// from another inner start than it was found from. Clears the switch, as an evaluation does.
+///
+/// The guard counts an escape from a saddle as it counts one from a stuck stall, and only the
+/// latter asks for cold solves. A script with a saddle therefore passes `saddle`, and is held
+/// to the half that says when the switch may not be on.
+fn assert_cold_solves_follow_the_search_3005(
+    feedback: &InnerProgressFeedback,
+    guard: Option<&CostStallGuard>,
+    escapes_before: usize,
+    went_on: bool,
+    saddle: bool,
+) {
+    let stuck = guard.map_or(0, CostStallGuard::stuck_escapes) > escapes_before;
+    let cold = feedback.force_cold.swap(false, Ordering::Relaxed);
+    let due = stuck && went_on;
+    assert!(
+        cold == due || (saddle && !cold),
+        "cold solves: {cold}, stuck stall: {stuck}, the search went on: {went_on}"
     );
 }
 
@@ -3480,6 +3561,53 @@ fn arc_bridge_finite_cost_stall_defers_at_bound_separation() {
     assert_eq!(published.value, 1.0);
 }
 
+/// Two smoothing parameters held at their lower bound while a third still descends: every
+/// accepted step lowers the criterion, so the checkpoint a later stop falls back to is the
+/// last one, not the point the search started from.
+#[test]
+fn the_checkpoint_follows_accepted_steps_beside_bound_pinned_coordinates() {
+    let cost = |rho: &Array1<f64>| 0.5 * rho[2] * rho[2];
+    let problem = OuterProblem::new(3)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Either);
+    let mut obj = problem.build_objective(
+        (),
+        move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
+        move |_: &mut (), rho: &Array1<f64>| {
+            Ok(OuterEval {
+                cost: cost(rho),
+                gradient: array![1.0, 1.0, rho[2]],
+                hessian: HessianValue::Dense(Array2::eye(3)),
+                inner_beta_hint: None,
+            })
+        },
+        None::<fn(&mut ())>,
+        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+    );
+    let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
+    let ledger: Arc<AcceptedStepLedger> = Arc::default();
+    let mut bridge = OuterSecondOrderBridge {
+        obj: &mut obj,
+        layout: OuterThetaLayout::new(3, 0),
+        hessian_source: HessianSource::Analytic,
+        eval_count: 0,
+        inner_progress: None,
+        last_value_grad_rho: None,
+        cost_stall: Some(CostStallGuard::new(&claim_band_config(1.0e-3), exit.clone())),
+        cost_stall_bounds: Some((Array1::from_elem(3, -10.0), Array1::from_elem(3, 10.0))),
+        curvature_stationary_resolution: None,
+        accepted_trials: AcceptedTrialGate::new(Arc::clone(&ledger)),
+        decrement_verdict_config: None,
+    };
+    for (iter, last) in [4.0, 2.0, 1.0].into_iter().enumerate() {
+        let point = array![-10.0, -10.0, last];
+        eval_accepted_hessian_3017(&mut bridge, &ledger, &point, iter)
+            .expect("an accepted step reaches the solver");
+        let published = exit.lock().unwrap().clone().expect("a published checkpoint");
+        assert_eq!((published.rho, published.value), (point.clone(), cost(&point)));
+    }
+}
+
 /// #979: a finite cost/gradient stall at an interior strict saddle must never
 /// intercept the analytic Hessian. ARC needs the negative eigenvalue to take its
 /// cubic hard-case step; a first-order bridge sentinel would strand the search at
@@ -4083,7 +4211,7 @@ fn constrained_stationary_probe_replaces_stale_nonstationary_best() {
     // a converged verdict — superseding the (non-stationary, higher raw-cost)
     // seed.
     let boundary_probe = array![-10.0, -10.0];
-    let verdict = guard.observe_constrained_stationary(guard_sample(&boundary_probe, 0.5, 0.0, None), NO_MODEL_DECREASE);
+    let verdict = guard.observe(guard_sample(&boundary_probe, 0.5, 0.0, None), NO_MODEL_DECREASE);
     assert!(
         matches!(verdict, CostStallVerdict::Converged),
         "a finite constrained-stationary separation probe should halt immediately"
@@ -4108,8 +4236,8 @@ fn constrained_stationary_probe_replaces_stale_nonstationary_best() {
 ///
 /// For a multi-penalty RKHS smooth (duchon/matern) an over-smoothing collapse
 /// corner — some operator penalties railed at the λ→0 lower bound, OTHERS railed
-/// at the λ→∞ upper bound shrinking the fit to a bare constant — passes the
-/// `lower_bound_outward_active_count` separation test yet has a REML cost far
+/// at the λ→∞ upper bound shrinking the fit to a bare constant — has no
+/// feasible descent left yet has a REML cost far
 /// worse than the interior optimum the optimizer already found (typically the
 /// grid-prepass seed). Adopting it published a degenerate EDF≈1 constant fit.
 /// The guard must keep the strictly-better incumbent instead.
@@ -4129,7 +4257,7 @@ fn constrained_stationary_probe_keeps_better_incumbent() {
     // units WORSE than the incumbent.
     let collapse_corner = array![30.0, 29.95, -30.0, -30.0];
     let verdict =
-        guard.observe_constrained_stationary(guard_sample(&collapse_corner, 587.84, 0.0, None), NO_MODEL_DECREASE);
+        guard.observe(guard_sample(&collapse_corner, 587.84, 0.0, None), NO_MODEL_DECREASE);
 
     // The probe regresses, so the guard must NOT halt-and-publish it as the
     // optimum; it folds in as an ordinary stalled step, judged at the GOOD
@@ -4154,7 +4282,7 @@ fn constrained_stationary_probe_keeps_better_incumbent() {
     // The same corner again is a replay of that escape, which halts, on the GOOD
     // incumbent, never on the collapse corner.
     let final_verdict =
-        guard.observe_constrained_stationary(guard_sample(&collapse_corner, 587.84, 0.0, None), NO_MODEL_DECREASE);
+        guard.observe(guard_sample(&collapse_corner, 587.84, 0.0, None), NO_MODEL_DECREASE);
     assert!(
         matches!(final_verdict, CostStallVerdict::FlatValleyStall { .. }),
         "a replayed stall at a non-stationary incumbent halts"
@@ -4656,27 +4784,6 @@ fn probe_noise_floor_capped_never_certifies_steep_point_2241() {
         !matches!(verdict, CostStallVerdict::Converged),
         "collapsed probe steps must never manufacture a convergence claim at a \
          genuinely steep point (#2241)"
-    );
-}
-
-#[test]
-fn lower_bound_outward_axes_mark_separation_stationarity() {
-    let lower = array![-10.0, -10.0, -10.0, -10.0];
-    let upper = array![10.0, 10.0, 10.0, 10.0];
-    let rho = array![-10.0, -10.0, 0.25, 1.0];
-    // #1074/#1082 sign fix (mirrors a14b712): "outward" at an active LOWER bound
-    // means the minimization descent step -g_i exits BELOW the box, i.e. g_i > 0.
-    // Idx 0,1 are pinned at the lower bound with strong POSITIVE gradients (the
-    // genuine outward/separation pull) and must be counted; idx 2,3 are interior
-    // and must not. (The earlier fixture used negative gradients here, which is
-    // feasible interior descent under the corrected convention, not outward.)
-    let gradient = array![2.0e-2, 4.0e-2, 3.0, -1.0];
-
-    assert_eq!(
-        lower_bound_outward_active_count(&rho, &gradient, Some(&(lower, upper)), 1.0e-3),
-        LOWER_BOUND_SEPARATION_ACTIVE_MIN,
-        "two lower-bound axes with outward (positive) gradients are enough to \
-         identify a separation-bound stationary probe"
     );
 }
 

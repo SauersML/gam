@@ -13,6 +13,7 @@ mod uncertainty_integration;
 mod sbc_family_predictive_interval_coverage;
 mod sbc_gaussian_mean_band_covariance_modes;
 mod sbc_gaussian_predictive_interval_coverage;
+mod standard_error_beside_random_curves;
 mod sbc_gaussian_smooth_band_coverage;
 mod sbc_glm_binomial_band_coverage;
 mod sbc_glm_poisson_band_coverage;
