@@ -152,7 +152,7 @@ pub use error::*;
 pub(crate) use family::*;
 pub(crate) use fit::*;
 pub(crate) use moments::*;
-pub use predict::*;
+pub(crate) use predict::*;
 pub(crate) use prepare::*;
 pub use residual_dist::*;
 pub use row_kernel::*;

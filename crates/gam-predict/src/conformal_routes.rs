@@ -376,11 +376,12 @@ pub fn split_conformal_prediction(
         )
         .map_err(|error| error.to_string())?;
     for (name, values) in &mut prediction.columns {
-        match name.as_str() {
-            "posterior_mean_lower" => *values = lower.to_vec(),
-            "posterior_mean_upper" => *values = upper.to_vec(),
-            _ => {}
-        }
+        let end = match name.as_str() {
+            "posterior_mean_lower" => &lower,
+            "posterior_mean_upper" => &upper,
+            _ => continue,
+        };
+        *values = end.to_vec();
     }
     prediction.interval_method = Some(
         "split-conformal (distribution-free, finite-sample marginal coverage)".to_string(),
