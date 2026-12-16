@@ -2,7 +2,7 @@
 //! that have parameters.
 
 use super::estimated_dispersion::{information, inverse_gaussian, line};
-use crate::common::config;
+use crate::common::{config, dataset, eta_at, fit_standard, grid};
 use faer::Side;
 use gam::FitConfig;
 use gam::faer_ndarray::FaerCholesky;
@@ -16,6 +16,7 @@ use gam::mixture_link::{
     state_from_beta_logisticspec, state_from_sasspec, state_fromspec,
 };
 use gam::pirls::update_glmvectors_by_family;
+use gam::test_support::reference::rmse;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::types::{
     GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodSpec, LinkComponent,
@@ -123,6 +124,27 @@ fn a_line_with_a_reciprocal_link_has_the_largest_likelihood() {
         for (step, beta) in step.iter().zip(&fit.fit.beta) {
             assert!(step.abs() <= 1e-6 * beta.abs(), "{family}: {beta} is off by {step:e}");
         }
+    }
+}
+
+/// The noise is 0.17 to 0.41, and the curve about 0.18 around its mean.
+#[test]
+fn a_wave_with_an_inverse_gaussian_response_is_recovered() {
+    let mut rng = TestRng::new(3);
+    let x = grid(600);
+    let truth: Vec<f64> =
+        x.iter().map(|x| (1.5 + 0.8 * (TAU * x).sin()).powf(-0.5)).collect();
+    let y: Vec<f64> = truth.iter().map(|&mean| inverse_gaussian(&mut rng, mean, 0.1)).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let links: [(&str, fn(f64) -> f64); 2] =
+        [("inverse-squared", |eta| eta.powf(-0.5)), ("log", f64::exp)];
+    for (link, mean) in links {
+        let given = FitConfig { link: Some(link.to_string()), ..config("inverse-gaussian") };
+        let fit = fit_standard("y ~ s(x)", &data, &given);
+        let fitted: Vec<f64> = eta_at(&fit, 2, &[(0, &x)]).into_iter().map(mean).collect();
+        let error = rmse(&fitted, &truth);
+        eprintln!("{link}: the error is {error}");
+        assert!(error < 0.06, "{link}: the error is {error}");
     }
 }
 

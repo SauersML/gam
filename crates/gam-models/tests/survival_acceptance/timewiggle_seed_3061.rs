@@ -1,6 +1,6 @@
-//! The columns of a `timewiggle` are zero in the design, because the warp is evaluated while the model
-//! is fitted. Its penalties were once scaled by these columns, and every such fit was refused before the
-//! first step (#3061).
+//! The columns of a `timewiggle` are zero in the design, because the warp is evaluated while the
+//! model is fitted. Its penalties were once scaled by these columns, and every such fit was refused
+//! before the first step (#3061).
 
 use super::follow_up_varying_slope_2765::cohort;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};

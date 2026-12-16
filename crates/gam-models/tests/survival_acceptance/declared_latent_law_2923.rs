@@ -1,7 +1,7 @@
 //! Survival marginal-slope models whose score `z` follows a finite law with the nodes `u` and the
 //! weights `w`. The index `q` is that of the marginal survival, so a row has the anchor `a` with
-//! `Σ w Φ(−(a + b u)) = Φ(−q)`, and the survival `Φ(−(a + b z))` (#2923). For a Gaussian score this is
-//! the closed form `a = q √(1 + b²)`. On the skewed law below it is wrong by about 0.3.
+//! `Σ w Φ(−(a + b u)) = Φ(−q)`, and the survival `Φ(−(a + b z))` (#2923). For a Gaussian score
+//! this is the closed form `a = q √(1 + b²)`. On the skewed law below it is wrong by about 0.3.
 
 use super::{install, predict_at_training_rows};
 use csv::StringRecord;

@@ -1,7 +1,7 @@
-//! A landmarked cohort: every row enters at time 0, most are followed for more than a year, events are
-//! rare and the score has a weak effect. The marginal-slope model once predicted a risk of 1.5 % in one
-//! year where 3.3 % was observed. Its baseline kept the shape of its start, and each row was
-//! conditioned on a survival below 1 at its entry, which put 3 % of the risk at time 0.
+//! A landmarked cohort: every row enters at time 0, most are followed for more than a year, events
+//! are rare and the score has a weak effect. The marginal-slope model once predicted a risk of
+//! 1.5 % in one year where 3.3 % was observed. Its baseline kept the shape of its start, and each
+//! row was conditioned on a survival below 1 at its entry, which put 3 % of the risk at time 0.
 //!
 //! The hazards are proportional, so none of the models holds the truth exactly.
 

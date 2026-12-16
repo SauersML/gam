@@ -3,6 +3,7 @@ mod coefficient_groups;
 mod margslope_flex_large_scale_repro;
 mod margslope_smallcondition_smoke;
 mod riesz_functionals_contract;
+mod row_metric;
 mod saved_posterior_draws;
 mod smoothing_priors;
 mod interval_coverage;

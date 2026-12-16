@@ -7,7 +7,7 @@ use crate::common::{
 };
 use gam::data::EncodedDataset;
 use gam::pirls::PirlsStatus;
-use gam::predict::FittedModelPredictExt;
+use gam::predict::{FittedModelPredictExt, PosteriorMeanOptions};
 use gam::test_support::reference::{pearson, rmse};
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, StandardFitResult, load_csvwith_inferred_schema};
@@ -112,6 +112,33 @@ fn defaults(seed: u64) -> EncodedDataset {
         ("income", numbers(&income)),
         ("y", numbers(&default)),
     ])
+}
+
+/// The two classes meet at 0.5. This was once searched without an end.
+#[test]
+fn a_step_has_a_mean_and_a_band() {
+    let x = grid(200);
+    let y: Vec<f64> = x.iter().map(|&x| f64::from(x > 0.5)).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let places = dataset(&[("x", &grid(41)), ("y", &[0.0; 41])]);
+    let options = PosteriorMeanOptions {
+        confidence_level: Some(0.95),
+        ..PosteriorMeanOptions::point_only()
+    };
+    for firth in [false, true] {
+        let model = saved("y ~ s(x)", &data, &FitConfig { firth, ..config("binomial") });
+        let fit = model.unified().expect("a saved fit");
+        let input = prediction_input(&model, &places);
+        let predictor = model.predictor().expect("a predictor");
+        let band = predictor.predict_posterior_mean(&input, fit, &options).expect("a band");
+        let mean = band.mean;
+        let [lower, upper] = [band.mean_lower, band.mean_upper].map(|end| end.expect("an end"));
+        for ((mean, lower), upper) in mean.iter().zip(&lower).zip(&upper) {
+            let ordered = 0.0 <= *lower && lower <= mean && mean <= upper && *upper <= 1.0;
+            assert!(ordered && 0.0 < *mean && *mean < 1.0, "firth {firth}: {lower} {mean} {upper}");
+        }
+        assert!(mean[4] < 0.5 && 0.5 < mean[36], "firth {firth}: {} and {}", mean[4], mean[36]);
+    }
 }
 
 /// One penalty is about 1e13 here. The directions of the block correction came from the

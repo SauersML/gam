@@ -22,9 +22,13 @@ def test_a_prediction_and_the_draws_carry_the_same_band() -> None:
     assert np.all((0.0 <= lower) & (lower < mean) & (mean < upper) & (upper <= 1.0))
     assert np.all(table["std_error"] > 0.0)
 
+    width = upper - lower
+    half = model.predict(data, interval=0.5, return_type="dict")
+    # 0.674 over 1.96, and more where the wide band is near 0 or 1.
+    assert np.all(np.abs((half["mean_upper"] - half["mean_lower"]) / width - 0.37) < 0.07)
+
     posterior = model.sample(data, samples=2000, seed=7)
     drawn = posterior.predict(data, level=0.95)
-    width = upper - lower
     for name, bound in (("lower", lower), ("upper", upper)):
         assert np.all(np.abs(drawn[f"posterior_mean_{name}"] - bound) < 0.15 * width)
     draws = posterior.predict_draws(data)

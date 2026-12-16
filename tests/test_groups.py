@@ -50,6 +50,7 @@ def test_a_large_balanced_panel_has_its_closed_form_fit(unit):
     names = [f"g{i}" for i in range(groups)]
     data = {"site": np.repeat(names, rows), "y": y.ravel()}
     panel = gamfit.fit(data, "y ~ group(site)", family="gaussian")
+    assert np.isfinite(panel.summary().aic_corrected)
 
     means = y.mean(axis=1)
     within = np.sum((y - means[:, None]) ** 2) / (groups * (rows - 1))

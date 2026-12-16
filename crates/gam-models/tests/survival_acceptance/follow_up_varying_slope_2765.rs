@@ -1,6 +1,6 @@
-//! The slope of a marginal-slope model can vary over follow-up (#2765, #2767). The rows are drawn from
-//! the model itself: with `q(t) = −1.15 + 0.95 ln t` and the slope `b(t) = 0.85 − 0.32 ln t` a row has the
-//! survival `Φ(−(q(t) √(1 + b(t)²) + b(t) z))`.
+//! The slope of a marginal-slope model can vary over follow-up (#2765, #2767). The rows are drawn
+//! from the model itself: with `q(t) = −1.15 + 0.95 ln t` and the slope `b(t) = 0.85 − 0.32 ln t` a
+//! row has the survival `Φ(−(q(t) √(1 + b(t)²) + b(t) z))`.
 
 use super::install;
 use csv::StringRecord;

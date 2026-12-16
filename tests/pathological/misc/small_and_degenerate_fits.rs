@@ -266,6 +266,9 @@ fn a_level_at_a_single_place_has_no_curve() {
         let level = places.iter().map(|(level, _)| format!("level{level}")).collect();
         let data = table(&[("x", numbers(&x)), ("g", level), ("y", numbers(&y))]);
         let fit = fit_standard("y ~ g + s(x, by=g)", &data, &config("gaussian"));
+        let errors = fit.fit.beta_standard_errors_corrected().expect("standard errors");
+        assert!(errors.iter().all(|error| error.is_finite()), "{rows} rows: {errors}");
+        assert!(fit.fit.edf_total().is_some_and(f64::is_finite), "{rows} rows");
         let points = grid(19);
         // The curve of the level that `row` has.
         let curve = |row: usize| {

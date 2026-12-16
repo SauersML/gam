@@ -1,11 +1,11 @@
-//! Survival marginal-slope models whose score `z` has a law that moves with `x`. The default fit takes a
-//! law of location and scale with a Gaussian residual. It compares that one with a fitted residual and
-//! with local laws, by the loss of their anchors on rows that were left out (#2926). The anchors of a
-//! row are read at the times of another row: its own exit time is an outcome of its score, and there
-//! the wrong law won (#2949).
+//! Survival marginal-slope models whose score `z` has a law that moves with `x`. The default fit
+//! takes a law of location and scale with a Gaussian residual. It compares that one with a fitted
+//! residual and with local laws, by the loss of their anchors on rows that were left out (#2926).
+//! The anchors of a row are read at the times of another row: its own exit time is an outcome of
+//! its score, and there the wrong law won (#2949).
 //!
-//! A row with the anchor `a` has the survival `Φ(−(a + b z))`, and the mean of that over the law of its
-//! score is `Φ(−q)`. Over a normal part of the law the mean is `Φ(−(a + b m)/√(1 + b² s²))`.
+//! A row with the anchor `a` has the survival `Φ(−(a + b z))`, and the mean of that over the law of
+//! its score is `Φ(−q)`. Over a normal part of the law it is `Φ(−(a + b m)/√(1 + b² s²))`.
 
 use super::{install, predict_at_training_rows};
 use csv::StringRecord;
@@ -91,8 +91,8 @@ fn fit(sample: &Sample, measure: Option<&str>) -> (LatentLawConsumed, Vec<f64>) 
         .unwrap_or_else(|error| panic!("{measure:?}: {error}"));
     let law = payload.latent_law_consumed.clone().expect("a law");
     let predicted = predict_at_training_rows(&FittedModel::from_payload(payload), &sample.data);
-    let survival = predicted.survival.column(0);
-    (law, survival.iter().zip(&sample.truth).map(|(fitted, truth)| (fitted - truth).abs()).collect())
+    let rows = predicted.survival.column(0).into_iter().zip(&sample.truth);
+    (law, rows.map(|(fitted, truth)| (fitted - truth).abs()).collect())
 }
 
 fn certificate(law: &LatentLawConsumed) -> &MovingLawCertificate {
