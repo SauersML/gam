@@ -751,6 +751,24 @@ mod tests {
         }
     }
 
+    /// The nearly equal columns' own weights are uncertain by about a half, and the exact alias's
+    /// by nothing. So its lowest priority yields, however small its weight is.
+    #[test]
+    fn a_small_weight_in_an_exact_alias_counts_beside_a_near_copy() {
+        let x = legendre(500, &[1, 2, 3, 4]);
+        let near = &x.column(1) + &(6e-8_f64 * &x.column(2));
+        let sum = &x.column(0) + &(0.02_f64 * &x.column(3));
+        let audit = audit_identifiability(&[
+            spec_from_dense_with_priority("owner", x.slice(s![.., ..1]).to_owned(), 200),
+            spec_from_dense_with_priority("sum", sum.insert_axis(Axis(1)), 150),
+            spec_from_dense_with_priority("third", x.slice(s![.., 3..]).to_owned(), 100),
+            spec_from_dense_with_priority("pair", ndarray::stack![Axis(1), x.column(1), near], 60),
+        ])
+        .expect("audit");
+        assert_eq!(drops(&audit), vec![("third", 0)], "{}", audit.summary);
+        assert!(!audit.fatal, "{}", audit.summary);
+    }
+
     #[test]
     fn an_alias_between_blocks_of_equal_priority_refuses() {
         let x = legendre(64, &[0, 1, 2, 3]);

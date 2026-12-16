@@ -15,20 +15,23 @@ pub(crate) fn joint_observation_count(states: &[ParameterBlockState]) -> usize {
         .unwrap_or(0)
 }
 
-/// `(⊕ S_b + joint)·vector`: at `vector = β` the gradient of the quadratic penalty.
-pub(crate) fn apply_joint_block_penalty(
+/// The gradient of the whole penalty at the coefficients `beta`.
+pub(crate) fn joint_penalty_gradient(
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
-    vector: &Array1<f64>,
+    beta: &Array1<f64>,
     joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
 ) -> Array1<f64> {
-    let mut out = Array1::<f64>::zeros(vector.len());
-    apply_joint_block_penalty_into(ranges, s_lambdas, vector, &mut out, joint_full_width);
+    let mut out = Array1::<f64>::zeros(beta.len());
+    apply_joint_penalty_curvature_into(ranges, s_lambdas, beta, &mut out, joint_full_width);
+    if let Some(bundle) = joint_full_width {
+        bundle.add_pull_into(&mut out);
+    }
     out
 }
 
-/// [`apply_joint_block_penalty`] into the caller's buffer.
-pub(crate) fn apply_joint_block_penalty_into(
+/// The Hessian of the whole penalty times `vector`, into the caller's buffer.
+pub(crate) fn apply_joint_penalty_curvature_into(
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
     vector: &Array1<f64>,
@@ -48,7 +51,7 @@ pub(crate) fn apply_joint_block_penalty_into(
     if let Some(bundle) = joint_full_width
         && !bundle.is_empty()
     {
-        bundle.add_apply_into(vector.view(), out);
+        bundle.add_curvature_into(vector.view(), out);
     }
 }
 

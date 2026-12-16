@@ -2469,9 +2469,9 @@ pub(crate) fn the_penalty_gradient_sums_block_and_joint_penalties() {
     let blocks = [array![[2.0]], array![[3.0, 1.0], [1.0, 4.0]]];
     let beta = array![10.0, -4.0, 1.0];
     let ranges = [(0, 1), (1, 3)];
-    let block = apply_joint_block_penalty(&ranges, &blocks, &beta, None);
+    let block = joint_penalty_gradient(&ranges, &blocks, &beta, None);
     assert_eq!(block, array![20.0, -11.0, 0.0]);
-    let both = apply_joint_block_penalty(&ranges, &blocks, &beta, Some(&bundle));
+    let both = joint_penalty_gradient(&ranges, &blocks, &beta, Some(&bundle));
     for (&value, expected) in both.iter().zip([38.0, -11.0, -18.0]) {
         assert_relative_eq!(value, expected, epsilon = 1e-12);
     }

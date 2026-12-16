@@ -3,17 +3,9 @@
 //! at corresponding covariate points) is unchanged and the smoothing parameter
 //! co-transforms equivariantly. Two bases were not:
 //!
-//! * `s(x, bs="cr")` — the single-penalty (`double_penalty=false`) cubic
-//!   regression spline routes to the exact O(n) state-space spline scan. The
-//!   scan's `log λ` search bracket was a fixed *absolute* interval, so it did
-//!   not track the covariate's own length scale. The order-`m` integrated-Wiener
-//!   process noise is `Q(δ) ∝ q·δ^{2m−1}` in the abscissa gap `δ`, so under
-//!   `x → a·x` (all gaps `δ → a·δ`) the posterior `f(x)` is *exactly* invariant
-//!   iff `q → q / a^{2m−1}`, i.e. `log λ → log λ + (2m−1)·log a`. With a fixed
-//!   bracket the equivariant optimum railed out of range at small/large
-//!   covariate scale, drifting `λ̂` ~4 orders of magnitude and under-smoothing
-//!   the curve (#1214). Fix: anchor the `log λ` bracket to the abscissa span so
-//!   the search runs in scale-free units (`src/solver/spline_scan.rs`).
+//! * `s(x, bs="cr")` and `s(x, double_penalty=false)`: the `log λ` search ran
+//!   in the covariate's own units, so the optimum left its range at a small or
+//!   large covariate scale and the curve was under-smoothed (#1214).
 //!
 //! * `s(x, bs="tps")` — the thin-plate kernel's length-scale `ℓ` was seeded from
 //!   the *raw* covariate magnitude and the `ψ = log κ = −log ℓ` REML optimizer
@@ -82,33 +74,7 @@ fn fit_grid_predictions(formula: &str, a: f64, n: usize) -> Vec<f64> {
                 build_term_collection_design(grid.view(), &fit.resolvedspec).expect("design");
             design.design.apply(&fit.fit.beta).to_vec()
         }
-        FitResult::SplineScan(scan) => probes
-            .iter()
-            .map(|&v| scan.predict(a * v).expect("predict").0)
-            .collect(),
         _ => panic!("unexpected fit result variant for {formula}"),
-    }
-}
-
-/// Selected `log λ` for the exact spline-scan path. `bs="cr"`
-/// (`NaturalCubicRegression`) is DELIBERATELY routed off the scan onto the dense
-/// path (#1844 `cb11c502f` / #1957 `d99528cd1`): cr is a finite regression-spline
-/// basis, not the scan's full smoothing-spline state-space posterior, so the scan
-/// would solve a different model and return a non-`Standard` result predict cannot
-/// replay. The scan's covariate-rescaling equivariance (the `spline_scan.rs`
-/// log-λ-bracket anchoring fix this loop guards) is therefore exercised through
-/// the single-penalty free B-spline `s(x, double_penalty=false)`, which is exactly
-/// what auto-routes to the exact O(n) scan (see `spline_scan_fast_path` /
-/// `spline_scan_workflow_equivalence`).
-fn fit_scan_log_lambda(a: f64, n: usize) -> f64 {
-    let data = dataset_with_covariate_scale(a, n);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    match fit_from_formula("y ~ s(x, double_penalty=false)", &data, &cfg).expect("fit ok") {
-        FitResult::SplineScan(scan) => scan.log_lambda(),
-        _ => panic!("expected the single-penalty free B-spline to route to the exact spline scan"),
     }
 }
 
@@ -153,10 +119,6 @@ fn fit_grid_predictions_offset(formula: &str, b: f64, n: usize) -> Vec<f64> {
                 build_term_collection_design(grid.view(), &fit.resolvedspec).expect("design");
             design.design.apply(&fit.fit.beta).to_vec()
         }
-        FitResult::SplineScan(scan) => probes
-            .iter()
-            .map(|&v| scan.predict(v + b).expect("predict").0)
-            .collect(),
         _ => panic!("unexpected fit result variant for {formula}"),
     }
 }
@@ -175,38 +137,21 @@ fn max_shape_drift(base: &[f64], other: &[f64]) -> f64 {
 }
 
 #[test]
-fn cr_smooth_is_invariant_to_covariate_rescaling() {
+fn regression_splines_are_invariant_to_covariate_rescaling() {
     init_parallelism();
-    let formula = "y ~ s(x, bs=\"cr\")";
     let n = 400;
-    let base = fit_grid_predictions(formula, 1.0, n);
-
-    // The fitted function (matched at corresponding covariate points) must be
-    // identical across covariate scales spanning many orders of magnitude.
-    for &a in &[1.0e3, 1.0e-3, 1.0e6, 1.0e-6] {
-        let drift = max_shape_drift(&base, &fit_grid_predictions(formula, a, n));
-        assert!(
-            drift < 1.0e-6,
-            "s(x, bs=\"cr\") fitted function changed under covariate rescale a={a:.0e}: \
-             max |shape(1) − shape(a)| = {drift:.3e} over a signal of range ~2 \
-             (must be ~1e-12 — the design + difference penalty are scale-free)."
-        );
-    }
-
-    // λ̂ must co-transform on the exact spline-scan path (the `spline_scan.rs`
-    // log-λ-bracket anchoring fix). cr is now routed off the scan (#1844/#1957),
-    // so this equivariance is exercised through the single-penalty free B-spline
-    // `s(x, double_penalty=false)`, which auto-routes to the order-m = 2 (cubic)
-    // scan: log λ(a·x) = log λ(x) + (2m−1)·log a = log λ(x) + 3·log a.
-    let base_ll = fit_scan_log_lambda(1.0, n);
-    for &a in &[1.0e3, 1.0e-3] {
-        let got = fit_scan_log_lambda(a, n);
-        let expected = base_ll + 3.0 * a.ln();
-        assert!(
-            (got - expected).abs() < 1.0e-3,
-            "spline-scan log λ̂ not equivariant under covariate rescale a={a:.0e}: \
-             got {got:.6}, expected {expected:.6} (= log λ̂(1) + 3·ln a)."
-        );
+    for formula in ["y ~ s(x, bs=\"cr\")", "y ~ s(x, double_penalty=false)"] {
+        let base = fit_grid_predictions(formula, 1.0, n);
+        // The fitted function (matched at corresponding covariate points) must be
+        // identical across covariate scales spanning many orders of magnitude.
+        for &a in &[1.0e3, 1.0e-3, 1.0e6, 1.0e-6] {
+            let drift = max_shape_drift(&base, &fit_grid_predictions(formula, a, n));
+            assert!(
+                drift < 1.0e-6,
+                "{formula}: fitted function changed under covariate rescale a={a:.0e}: \
+                 max |shape(1) − shape(a)| = {drift:.3e} over a signal of range ~2"
+            );
+        }
     }
 }
 

@@ -54,9 +54,3 @@ diagnostic-probes = { max-threads = 2 }
 [[profile.default.overrides]]
 filter = 'test(/(^|::)zz/)'
 test-group = 'diagnostic-probes'
-
-# Compares a parallel with a serial solve. Load from other tests slows the
-# parallel one more, so it runs alone.
-[[profile.default.overrides]]
-filter = 'test(=inner_fit_core_scaling::inner_fit_core_scaling)'
-threads-required = 'num-test-threads'

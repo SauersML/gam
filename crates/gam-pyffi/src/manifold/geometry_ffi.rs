@@ -315,94 +315,6 @@ fn predict_columns(
     String,
 > {
     let col_map = dataset.column_map();
-    // Spline-scan saved model (#1030/#1034): replay the exact Gaussian bridge
-    // per row (identity link, η == mean). No design reconstruction, no
-    // predictor. SE/intervals come from the exact posterior variance.
-    if let Some((feature_column, fit)) = model.saved_spline_scan().map_err(String::from)? {
-        // #2296: the scan bridge's exact posterior variance is conditional on
-        // the profiled smoothing parameter — the COMPLETE uncertainty story
-        // for this model class (lambda is profiled; no corrected object
-        // exists to misrepresent). An EXPLICIT smoothing-corrected request
-        // therefore refuses rather than silently delivering conditional
-        // bands under a corrected policy, while the DEFAULT (no mode named)
-        // resolves to the class's best-available definition and is labeled
-        // `conditional` in the result-owned provenance below — never an ad
-        // hoc scan label, never an unlabeled substitution.
-        if options.interval.is_some()
-            && options.covariance_mode
-                == Some(gam_predict::InferenceCovarianceMode::SmoothingCorrected)
-        {
-            return Err(
-                "exact spline-scan uncertainty carries only the conditional-on-\u{3bb}\u{302} \
-                 posterior variance; a smoothing-corrected (Vp) band is not persisted for \
-                 scan fits (#2296). Pass covariance_mode=\"conditional\" (or omit the mode) to accept \
-                 labeled conditional intervals."
-                    .to_string(),
-            );
-        }
-        let col = *col_map.get(feature_column).ok_or_else(|| {
-            format!("prediction data is missing the model's feature column '{feature_column}'")
-        })?;
-        let n = dataset.values.nrows();
-        let mut eta = Vec::with_capacity(n);
-        let mut se = Vec::with_capacity(n);
-        for (i, &x) in dataset.values.column(col).iter().enumerate() {
-            let (m, v) = fit
-                .predict(x)
-                .map_err(|e| format!("spline-scan predict failed at row {i}: {e}"))?;
-            eta.push(m);
-            se.push(v.max(0.0).sqrt());
-        }
-        let mut columns = BTreeMap::<String, Vec<f64>>::new();
-        columns.insert("linear_predictor_plugin".to_string(), eta.clone());
-        columns.insert("mean_plugin".to_string(), eta.clone());
-        columns.insert("posterior_mean".to_string(), eta.clone());
-        if let Some(confidence_level) = options.interval {
-            // `σ̂²` is profiled from the training data, so both bands' pivot is
-            // Student-t on the scan's restricted degrees of freedom, not normal.
-            let z = gam_predict::IntervalReference::StudentT {
-                degrees_of_freedom: fit.residual_degrees_of_freedom(),
-            }
-            .central_multiplier(confidence_level)
-            .map_err(|error| error.to_string())?;
-            let lower: Vec<f64> = eta.iter().zip(&se).map(|(m, s)| m - z * s).collect();
-            let upper: Vec<f64> = eta.iter().zip(&se).map(|(m, s)| m + z * s).collect();
-            // Observation (predictive) interval (#1047): the scan IS the exact
-            // Gaussian smoothing-spline posterior, so the response-scale
-            // predictive variance is `Var(f(x*)) + σ²` where `Var(f(x*)) = se²`
-            // is the off-knot posterior variance from the bridge and
-            // `fit.sigma2` is the profiled Gaussian observation variance. The
-            // confidence band uses `se` alone; the observation band inflates by
-            // σ². Both scale with σ², so both read the same Student-t `z`.
-            // Identity link means no response-scale transform is needed.
-            if options.observation_interval {
-                let obs_se: Vec<f64> = se
-                    .iter()
-                    .map(|s| (s * s + fit.sigma2).max(0.0).sqrt())
-                    .collect();
-                let obs_lower: Vec<f64> = eta.iter().zip(&obs_se).map(|(m, s)| m - z * s).collect();
-                let obs_upper: Vec<f64> = eta.iter().zip(&obs_se).map(|(m, s)| m + z * s).collect();
-                columns.insert("observation_lower".to_string(), obs_lower);
-                columns.insert("observation_upper".to_string(), obs_upper);
-            }
-            // Identity link: the response IS the linear predictor, so both
-            // scales share one posterior SD.
-            columns.insert("linear_predictor_standard_error".to_string(), se.clone());
-            columns.insert("posterior_mean_standard_error".to_string(), se);
-            columns.insert("posterior_mean_lower".to_string(), lower);
-            columns.insert("posterior_mean_upper".to_string(), upper);
-        }
-        return Ok((
-            columns,
-            PredictColumnsCovarianceProvenance {
-                point: None,
-                uncertainty: options
-                    .interval
-                    .map(|_| gam_predict::InferenceCovarianceMode::Conditional),
-                point_note: None,
-            },
-        ));
-    }
     let offset = resolve_offset_column(&dataset, &col_map, model.offset_column.as_deref())?;
     let offset_noise =
         resolve_offset_column(&dataset, &col_map, model.noise_offset_column.as_deref())?;
@@ -483,13 +395,9 @@ fn predict_columns(
     // a requirement and refuses when the fit cannot supply it.
     let covariance_mode = options.covariance_mode
         .unwrap_or_else(|| fit.published_covariance_mode());
-    // V∞ §5: price the measure-jet terms' off-support ignorance over the RAW rows;
-    // the predict input above clips the design input to the training ranges.
-    // Only an interval consumes it.
-    let extrapolation_variance = if options.interval.is_some() {
-        model
-            .measure_jet_extrapolation_variance(dataset.values.view(), &col_map)
-            .map_err(String::from)?
+    // Over the raw rows: the predict input above clips its design to the training ranges.
+    let extrapolation_variance = if options.interval.is_some() || uses_posterior_mean {
+        model.extrapolation_variance(dataset.values.view(), &col_map)?
     } else {
         None
     };
@@ -788,7 +696,7 @@ fn predict_encoded_table_full_conformal_impl(
 /// and that column.
 ///
 /// Raises `FormulaError` for ineligible models (prior weights — pointing to split
-/// conformal with `calibration=` — unsupported family, scan-routed, …) and
+/// conformal with `calibration=` — unsupported family, …) and
 /// `DataError` for a numerical failure.
 #[pyfunction(signature = (model, rows, training_rows, conformal_level=0.9))]
 fn predict_table_full_conformal(
@@ -951,23 +859,11 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
     Ok(out.into_any().unbind())
 }
 
-fn resolve_nuts_config(
-    model: &FittedModel,
-    samples: Option<usize>,
-    seed: Option<u64>,
-) -> NutsConfig {
-    // Mirror the CLI's adaptive sizing: NUTS draws needed grow with the
-    // coefficient count, so we anchor on the saved beta length.
-    let n_base_params = model
-        .fit_result
-        .as_ref()
-        .map(|fr| fr.beta.len())
-        .unwrap_or(0);
-    let adaptive = NutsConfig::for_dimension(n_base_params);
+fn resolve_nuts_config(samples: Option<usize>, seed: Option<u64>) -> NutsConfig {
+    let default = NutsConfig::default();
     NutsConfig {
-        n_samples: samples.unwrap_or(adaptive.n_samples),
-        seed: seed.unwrap_or(adaptive.seed),
-        ..adaptive
+        n_samples: samples.unwrap_or(default.n_samples),
+        seed: seed.unwrap_or(default.seed),
     }
 }
 

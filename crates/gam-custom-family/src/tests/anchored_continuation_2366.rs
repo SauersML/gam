@@ -874,6 +874,85 @@ fn a_mode_at_its_root_to_rounding_certifies_2973() {
     }
 }
 
+/// A direction held at a place moves the mode as its quadratic `½τ(dᵀβ − c)²` says. The criterion
+/// gets no strength for it, with a penalty across the blocks beside it and without.
+#[test]
+fn a_held_direction_moves_the_mode_and_adds_no_strength() {
+    let family = RoundedQuadraticFamily { center: array![1.3, -0.4], curvature: 1.0 };
+    let specs = [rounded_quadratic_spec()];
+    let direction = array![0.6, 0.8];
+    let (strength, place) = (50.0, 2.0);
+    let held = gam_problem::HeldDirection { direction: direction.clone(), strength, place };
+    let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), 2)
+        .and_then(|bundle| bundle.holding(held))
+        .expect("a held direction");
+    let options =
+        BlockwiseFitOptions { joint_penalties: Some(Arc::new(bundle)), ..double_well_options() };
+    let across = gam_problem::JointPenaltySpec {
+        label: None,
+        matrix: array![[1.0, 0.0], [0.0, 0.0]],
+        initial_log_lambda: 0.0,
+        nullspace_dim: 1,
+        group: None,
+    };
+    for joint in [Vec::new(), vec![across]] {
+        let layout = crate::penalty_labels::penalty_label_layout_with_joint(
+            &specs,
+            vec![1],
+            joint.clone(),
+        )
+        .expect("a valid layout");
+        let evaluate = |rho: &Array1<f64>| {
+            outerobjectivegradienthessian_labeled(
+                &family,
+                &specs,
+                &options,
+                &layout,
+                rho,
+                None,
+                &gam_problem::RhoPrior::Flat,
+                EvalMode::ValueAndGradient,
+            )
+            .expect("an evaluation with a held direction")
+        };
+        let rho = Array1::from_iter([0.3, -0.5].into_iter().take(1 + joint.len()));
+        let evaluation = evaluate(&rho);
+
+        let mut curvature =
+            Array2::<f64>::eye(2) + array![[1.0, -3.0], [-3.0, 9.0]] * rho[0].exp();
+        for (spec, rho) in joint.iter().zip(rho.iter().skip(1)) {
+            curvature.scaled_add(rho.exp(), &spec.matrix);
+        }
+        for ((row, column), value) in curvature.indexed_iter_mut() {
+            *value += strength * direction[row] * direction[column];
+        }
+        let pull = &family.center + &(&direction * (strength * place));
+        let determinant =
+            curvature[[0, 0]] * curvature[[1, 1]] - curvature[[0, 1]] * curvature[[1, 0]];
+        let mode = [
+            (curvature[[1, 1]] * pull[0] - curvature[[0, 1]] * pull[1]) / determinant,
+            (curvature[[0, 0]] * pull[1] - curvature[[1, 0]] * pull[0]) / determinant,
+        ];
+        for (found, exact) in evaluation.warm_start.block_beta[0].iter().zip(mode) {
+            assert!((found - exact).abs() < 1e-8, "coefficient {found}, exactly {exact}");
+        }
+
+        assert_eq!(evaluation.gradient.len(), rho.len());
+        for (index, &slope) in evaluation.gradient.iter().enumerate() {
+            let value = |step: f64| {
+                let mut moved = rho.clone();
+                moved[index] += step;
+                evaluate(&moved).objective
+            };
+            let difference = (value(1e-4) - value(-1e-4)) / 2e-4;
+            assert!(
+                (slope - difference).abs() < 1e-6,
+                "slope {slope} against the difference {difference} along strength {index}"
+            );
+        }
+    }
+}
+
 /// #2973, #3173: every θ of a walk has one published mode, whatever the walk did before.
 ///
 /// From a shallow incumbent the walk goes past the shallow well's fold at

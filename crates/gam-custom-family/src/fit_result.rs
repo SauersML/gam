@@ -169,7 +169,8 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
     if let Some(CoefficientModeRefusal::NotIdentified { reason }) = not_identified {
         return Err(CustomFamilyError::ModeNotIdentified { reason });
     }
-    let joint_penalties = options.joint_penalties.as_deref().filter(|joint| !joint.is_empty());
+    let joint_penalties =
+        options.joint_penalties.as_deref().filter(|joint| !joint.specs().is_empty());
     audit_converged_identifiability(family, raw_specs, canonical, &inner.block_states)?;
     let likelihood_curvature = inner.certified_curvature()?.likelihood.clone();
     let JointPosteriorAssembly {

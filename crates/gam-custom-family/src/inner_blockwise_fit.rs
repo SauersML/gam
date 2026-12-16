@@ -134,6 +134,12 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
                 )));
             }
         }
+        if let Some(held) = bundle.held().filter(|held| held.direction.len() != total_joint_p) {
+            return Err(CustomFamilyError::trial_point(format!(
+                "held direction: length {} != total compiled p {total_joint_p}",
+                held.direction.len(),
+            )));
+        }
         assert_eq!(bundle.specs().len(), bundle.log_lambdas().len());
     }
     // The penalty as one function (#2954): every value, increment and curvature

@@ -304,12 +304,6 @@ fn adaptive_fit_options_base(options: &FitOptions, design: &TermCollectionDesign
     }
 }
 
-fn superseded_fit_options(options: &FitOptions) -> FitOptions {
-    let mut fit_options = options.clone();
-    fit_options.skip_rho_posterior_inference = true;
-    fit_options
-}
-
 #[derive(Clone)]
 struct BoundedLinearTermMeta {
     col_idx: usize,
@@ -4119,7 +4113,6 @@ fn external_opts_for_design(
         sas_link: options.sas_link,
         optimize_sas: options.optimize_sas,
         compute_inference: options.compute_inference,
-        skip_rho_posterior_inference: options.skip_rho_posterior_inference,
         max_iter: options.max_iter,
         tol: options.tol,
         nullspace_dims: design.nullspace_dims.clone(),

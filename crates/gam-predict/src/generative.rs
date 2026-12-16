@@ -12,7 +12,6 @@ use gam_models::inference::generative::{
     GenerativeSpec, NoiseModel, family_noise_parameter, generativespec_from_predict,
 };
 use gam_models::inference::model::{FittedEstimator, FittedFamily, FittedModel, PredictModelClass};
-use gam_models::inference::predict_io::PredictResult;
 use gam_models::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_competing_risks_survival, predict_latent_window_survival, predict_survival,
@@ -115,63 +114,6 @@ fn validated_prior_weights<'a>(
         }),
         (_, weights) => Ok(weights),
     }
-}
-
-fn spline_scan_generative_spec(
-    model: &FittedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    prior_weights: Option<&Array1<f64>>,
-) -> Result<Option<GenerativeSpec>, SavedGenerativeError> {
-    let Some((feature_column, fit)) =
-        model
-            .saved_spline_scan()
-            .map_err(|error| SavedGenerativeError::InvalidState {
-                reason: error.to_string(),
-            })?
-    else {
-        return Ok(None);
-    };
-    let feature_index =
-        *col_map
-            .get(feature_column)
-            .ok_or_else(|| SavedGenerativeError::MissingRequiredInput {
-                reason: format!("spline-scan feature column {feature_column:?}"),
-            })?;
-    if feature_index >= data.ncols() {
-        return Err(SavedGenerativeError::InvalidState {
-            reason: format!(
-                "spline-scan feature column {feature_column:?} resolves to {feature_index}, \
-                 outside the {}-column prediction table",
-                data.ncols(),
-            ),
-        });
-    }
-    let weights = validated_prior_weights(model, data.nrows(), prior_weights)?;
-    let mut mean = Array1::<f64>::zeros(data.nrows());
-    for (row, &x) in data.column(feature_index).iter().enumerate() {
-        mean[row] = fit
-            .predict(x)
-            .map_err(|reason| SavedGenerativeError::Evaluation {
-                reason: format!("spline-scan predictor row {row}: {reason}"),
-            })?
-            .0;
-    }
-    let prediction = PredictResult {
-        eta: mean.clone(),
-        mean,
-    };
-    generativespec_from_predict(
-        prediction,
-        model.likelihood(),
-        Some(fit.sigma2.sqrt()),
-        weights,
-        false,
-    )
-    .map(Some)
-    .map_err(|error| SavedGenerativeError::InvalidState {
-        reason: format!("spline-scan observation law: {error}"),
-    })
 }
 
 fn plugin_survival_request<'a>(
@@ -505,9 +447,9 @@ fn survival_window_generative_spec(
 /// Reconstruct the fitted observation distribution at new rows.
 ///
 /// This is the sole saved-model capability dispatch for both the CLI generate
-/// command and Python `Model.sample_replicates`.  It never refits, materializes
-/// a scan model as a dense spline, substitutes unit weights, or keeps a second
-/// response-family allowlist at an API boundary.
+/// command and Python `Model.sample_replicates`.  It never refits,
+/// substitutes unit weights, or keeps a second response-family allowlist at an
+/// API boundary.
 pub fn generative_spec_for_saved_model(
     model: &FittedModel,
     request: SavedGenerativeInput<'_>,
@@ -528,9 +470,6 @@ pub fn generative_spec_for_saved_model(
             model_class: model.predict_model_class(),
             family: model.payload().family.clone(),
         });
-    }
-    if let Some(spec) = spline_scan_generative_spec(model, data.view(), col_map, prior_weights)? {
-        return Ok(spec);
     }
 
     let model_class = model.predict_model_class();
@@ -685,12 +624,10 @@ pub fn generative_spec_for_saved_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
     use gam_models::inference::model::{
-        FittedModel, FittedModelPayload, ModelKind,
+        FittedModel, FittedModelPayload,
     };
-    use gam_models::inference::model_payload_builders::assemble_spline_scan_payload;
-    use ndarray::{Array2, array};
+    use ndarray::Array2;
 
     #[test]
     fn event_window_probability_is_the_conditional_survival_ratio() {
@@ -721,7 +658,6 @@ mod tests {
     fn expectile_surface_refuses_to_invent_a_gaussian_observation_law() {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: gam_problem::types::LikelihoodSpec::gaussian_identity(),
                 link: Some(gam_problem::types::StandardLink::Identity),
@@ -756,96 +692,6 @@ mod tests {
                 model_class: PredictModelClass::Standard,
             } if family == "expectile(0.9)"
         ));
-    }
-
-    fn weighted_scan_model() -> (FittedModel, gam_solve::spline_scan::SplineScanFit) {
-        let x: Vec<f64> = (0..80).map(|i| -2.0 + 4.0 * i as f64 / 79.0).collect();
-        let weights: Vec<f64> = x
-            .iter()
-            .map(|&value| if value < 0.0 { 1.0 } else { 9.0 })
-            .collect();
-        let y: Vec<f64> = x
-            .iter()
-            .enumerate()
-            .map(|(i, &value)| {
-                0.4 + (1.3 * value).sin() + (i as f64 * 0.71).sin() / weights[i].sqrt()
-            })
-            .collect();
-        // Diagnostic only: these two weighted-scan tests can ONLY go red via a
-        // panic (one round-trips a payload against itself, the other compares
-        // against exactly the quantities production computes), so the refusal
-        // text is the entire signal and `expect` was discarding it.
-        let fit = gam_solve::spline_scan::fit_spline_scan(&x, &y, &weights, 2)
-            .unwrap_or_else(|error| panic!("weighted scan fit refused: {error:?}"));
-        let mut payload = assemble_spline_scan_payload(
-            "y ~ s(x)".to_string(),
-            "x".to_string(),
-            &fit,
-            DataSchema {
-                columns: vec![
-                    SchemaColumn {
-                        name: "y".to_string(),
-                        kind: ColumnKindTag::Continuous,
-                        levels: vec![],
-                    },
-                    SchemaColumn {
-                        name: "x".to_string(),
-                        kind: ColumnKindTag::Continuous,
-                        levels: vec![],
-                    },
-                    SchemaColumn {
-                        name: "w".to_string(),
-                        kind: ColumnKindTag::Continuous,
-                        levels: vec![],
-                    },
-                ],
-            },
-            vec!["y".to_string(), "x".to_string(), "w".to_string()],
-            vec![(0.0, 0.0), (-2.0, 2.0), (1.0, 9.0)],
-        );
-        payload.weight_column = Some("w".to_string());
-        (FittedModel::from_payload(payload), fit)
-    }
-
-    fn spec_for_probe(
-        model: &FittedModel,
-        rows: ArrayView2<'_, f64>,
-        weights: Option<&Array1<f64>>,
-    ) -> Result<GenerativeSpec, SavedGenerativeError> {
-        let columns = HashMap::from([
-            ("y".to_string(), 0usize),
-            ("x".to_string(), 1usize),
-            ("w".to_string(), 2usize),
-        ]);
-        let offset = Array1::zeros(rows.nrows());
-        generative_spec_for_saved_model(
-            model,
-            SavedGenerativeInput {
-                data: rows,
-                col_map: &columns,
-                training_headers: model.payload().training_headers.as_ref(),
-                offset: &offset,
-                offset_noise: &offset,
-                noise_offset_supplied: false,
-                prior_weights: weights,
-            },
-        )
-    }
-
-    #[test]
-    fn weighted_scan_spec_is_saved_bridge_mean_and_exact_sigma_over_sqrt_weight() {
-        let (model, fit) = weighted_scan_model();
-        let rows = array![[0.0, 0.15, 1.0], [0.0, 0.15, 9.0]];
-        let weights = array![1.0, 9.0];
-        let spec = spec_for_probe(&model, rows.view(), Some(&weights)).expect("scan spec");
-        let expected_mean = fit.predict(0.15).expect("bridge prediction").0;
-        assert_eq!(spec.mean[0].to_bits(), expected_mean.to_bits());
-        assert_eq!(spec.mean[1].to_bits(), expected_mean.to_bits());
-        let NoiseModel::Gaussian { sigma } = spec.noise else {
-            panic!("weighted Gaussian scan must expose Gaussian observation noise");
-        };
-        assert_eq!(sigma[0].to_bits(), fit.sigma2.sqrt().to_bits());
-        assert_eq!(sigma[1].to_bits(), (fit.sigma2.sqrt() / 3.0).to_bits());
     }
 
 }

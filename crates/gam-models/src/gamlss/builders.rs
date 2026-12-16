@@ -953,14 +953,6 @@ pub struct BlockwiseTermFitResult {
     pub noise_design: TermCollectionDesign,
 }
 
-pub(crate) struct BlockwiseTermFitResultParts {
-    pub fit: UnifiedFitResult,
-    pub meanspec_resolved: TermCollectionSpec,
-    pub noisespec_resolved: TermCollectionSpec,
-    pub mean_design: TermCollectionDesign,
-    pub noise_design: TermCollectionDesign,
-}
-
 pub(crate) struct BlockwiseTermWiggleFitResult {
     pub fit: BlockwiseTermFitResult,
     pub wiggle_knots: Array1<f64>,
@@ -980,13 +972,7 @@ pub(crate) struct BinomialMeanWiggleTermFitResult {
     pub saved_index_shift: Option<Vec<f64>>,
 }
 
-pub(crate) struct BlockwiseTermWiggleFitResultParts {
-    pub fit: BlockwiseTermFitResult,
-    pub wiggle_knots: Array1<f64>,
-    pub wiggle_degree: usize,
-}
-
-pub(crate) fn validate_term_collection_design(
+fn validate_term_collection_design(
     label: &str,
     design: &TermCollectionDesign,
 ) -> Result<(), String> {
@@ -1098,136 +1084,41 @@ pub(crate) fn validate_term_collection_design(
 }
 
 impl BlockwiseTermFitResult {
-    pub(crate) fn try_from_parts(parts: BlockwiseTermFitResultParts) -> Result<Self, String> {
-        let BlockwiseTermFitResultParts {
-            fit,
-            meanspec_resolved,
-            noisespec_resolved,
-            mean_design,
-            noise_design,
-        } = parts;
-
-        fit.validate_numeric_finiteness()
-            .map_err(|e| format!("{e}"))?;
-        if fit.block_states.len() < 2 {
+    /// Refuses a fit whose numbers are not finite or whose first two blocks do
+    /// not have the shape of their designs.
+    pub(crate) fn validated(self) -> Result<Self, String> {
+        self.fit
+            .validate_numeric_finiteness()
+            .map_err(|e| e.to_string())?;
+        let [mean, noise, ..] = self.fit.block_states.as_slice() else {
             return Err(GamlssError::DimensionMismatch {
                 reason: format!(
                     "BlockwiseTermFitResult requires at least 2 block states, got {}",
-                    fit.block_states.len()
+                    self.fit.block_states.len()
                 ),
             }
             .into());
-        }
-        validate_term_collection_design("blockwise_term.mean_design", &mean_design)?;
-        validate_term_collection_design("blockwise_term.noise_design", &noise_design)?;
-        if mean_design.design.nrows() != noise_design.design.nrows() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult row mismatch: mean_design={}, noise_design={}",
-                    mean_design.design.nrows(),
-                    noise_design.design.nrows()
-                ),
+        };
+        let n = self.mean_design.design.nrows();
+        for (label, state, design) in [
+            ("mean", mean, &self.mean_design),
+            ("noise", noise, &self.noise_design),
+        ] {
+            validate_term_collection_design(&format!("blockwise_term.{label}_design"), design)?;
+            let (rows, columns) = (design.design.nrows(), design.design.ncols());
+            if rows != n || state.eta.len() != n || state.beta.len() != columns {
+                return Err(GamlssError::DimensionMismatch {
+                    reason: format!(
+                        "BlockwiseTermFitResult {label} block has {} rows and {} coefficients for a \
+                         {rows}x{columns} design on {n} mean rows",
+                        state.eta.len(),
+                        state.beta.len()
+                    ),
+                }
+                .into());
             }
-            .into());
         }
-        if fit.block_states[0].beta.len() != mean_design.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult mean beta length mismatch: got {}, expected {}",
-                    fit.block_states[0].beta.len(),
-                    mean_design.design.ncols()
-                ),
-            }
-            .into());
-        }
-        if fit.block_states[1].beta.len() != noise_design.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult noise beta length mismatch: got {}, expected {}",
-                    fit.block_states[1].beta.len(),
-                    noise_design.design.ncols()
-                ),
-            }
-            .into());
-        }
-        if fit.block_states[0].eta.len() != mean_design.design.nrows() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult mean eta length mismatch: got {}, expected {}",
-                    fit.block_states[0].eta.len(),
-                    mean_design.design.nrows()
-                ),
-            }
-            .into());
-        }
-        if fit.block_states[1].eta.len() != noise_design.design.nrows() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult noise eta length mismatch: got {}, expected {}",
-                    fit.block_states[1].eta.len(),
-                    noise_design.design.nrows()
-                ),
-            }
-            .into());
-        }
-
-        Ok(Self {
-            fit,
-            meanspec_resolved,
-            noisespec_resolved,
-            mean_design,
-            noise_design,
-        })
-    }
-
-    pub(crate) fn validate_numeric_finiteness(&self) -> Result<(), String> {
-        Self::try_from_parts(BlockwiseTermFitResultParts {
-            fit: self.fit.clone(),
-            meanspec_resolved: self.meanspec_resolved.clone(),
-            noisespec_resolved: self.noisespec_resolved.clone(),
-            mean_design: self.mean_design.clone(),
-            noise_design: self.noise_design.clone(),
-        })?;
-        Ok(())
-    }
-}
-
-impl BlockwiseTermWiggleFitResult {
-    pub(crate) fn try_from_parts(parts: BlockwiseTermWiggleFitResultParts) -> Result<Self, String> {
-        let BlockwiseTermWiggleFitResultParts {
-            fit,
-            wiggle_knots,
-            wiggle_degree,
-        } = parts;
-
-        fit.validate_numeric_finiteness()
-            .map_err(|e| e.to_string())?;
-        if fit.fit.block_states.len() < 3 {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermWiggleFitResult requires at least 3 block states, got {}",
-                    fit.fit.block_states.len()
-                ),
-            }
-            .into());
-        }
-        if wiggle_knots.is_empty() {
-            return Err(GamlssError::UnsupportedConfiguration {
-                reason: "BlockwiseTermWiggleFitResult requires non-empty wiggle_knots".to_string(),
-            }
-            .into());
-        }
-        validate_all_finite_estimation(
-            "blockwise_term_wiggle.wiggle_knots",
-            wiggle_knots.iter().copied(),
-        )
-        .map_err(|e| e.to_string())?;
-
-        Ok(Self {
-            fit,
-            wiggle_knots,
-            wiggle_degree,
-        })
+        Ok(self)
     }
 }
 
@@ -2570,20 +2461,23 @@ pub(crate) fn fit_binomial_mean_wiggle(
     // interpretable (the pass after an accelerated step).
     let mut last_measured_multiplier = f64::NAN;
     let mut mixer = FrozenIndexMixer::new(options.outer_max_iter)?;
-    // The outer bound may be unbounded (gam#4566 stops the custom-family search on progress
-    // certificates), so this loop carries its own: the mixer discards its history on a pass
-    // whose residual did not fall below the previous pass's, and the pass after a discard takes
-    // the scalar relaxed step whose relaxation is derived from the measured multiplier. Two
-    // consecutive discards say that relaxed step did not contract either, which is the
-    // non-contraction the refusal below already explains; the loop stops there instead of
-    // running the budget out (gam#4570).
-    let mut consecutive_non_contractions = 0usize;
+    // The outer bound may be unbounded, so this loop carries its own stop. A pass whose residual
+    // did not fall discards the mixer's history and takes the scalar relaxed step. One such pass
+    // proves nothing: its damping may come from an older multiplier, and two more passes measure
+    // the current one and use it. But the map can also cycle through discards for ever. So the
+    // loop gives up at a discard once the lowest residual is older than the passes that led to
+    // it, those two aside.
+    let mut lowest_residual = f64::INFINITY;
+    let mut lowest_residual_pass = 0usize;
+    let mut stopped = "the pass budget ran out";
     let mut dominant_multiplier = f64::NAN;
     // The operating point the de-aliasing metric is evaluated at: the composite
     // index `q = X·β + B⊥·β_w` of the previous pass. The pilot carries no warp,
     // so on the first pass it is the pilot index itself (#2748).
     let mut working_q = frozen_eta.clone();
-    for _outer in 0..options.outer_max_iter {
+    let mut passes = 0usize;
+    while passes < options.outer_max_iter {
+        passes += 1;
         let (wiggle_block, alias, bda) = build_dealiased(
             &frozen_eta,
             &working_q,
@@ -2687,7 +2581,7 @@ pub(crate) fn fit_binomial_mean_wiggle(
         let mean_slope =
             warp_slope.iter().map(|value| value - 1.0).sum::<f64>() / warp_slope.len() as f64;
         log::debug!(
-            "[WIGGLE-OUTER] #2748 pass {_outer}: delta={last_delta:.6e} scale={last_scale:.6e} \
+            "[WIGGLE-OUTER] #2748 pass {passes}: delta={last_delta:.6e} scale={last_scale:.6e} \
              tol={:.6e} |step|={step_norm:.6e} |step_k|/|step_k-1|={step_ratio:.6e} \
              cos(step_k, step_k-1)={step_cosine:+.6} mu_hat={dominant_multiplier:+.6e} \
              relaxation={relaxation:.6e} max_warp_slope={max_slope:.6e} \
@@ -2724,22 +2618,18 @@ pub(crate) fn fit_binomial_mean_wiggle(
             .chain(step.iter().copied())
             .collect();
         let (advance, advance_kind, history_reset) = mixer.advance(&residual, relaxation)?;
-        if history_reset {
-            consecutive_non_contractions += 1;
-        } else {
-            consecutive_non_contractions = 0;
-        }
-        if consecutive_non_contractions >= 2 {
-            log::debug!(
-                "[WIGGLE-OUTER] #2748 pass {_outer}: the scalar relaxed step after a discarded \
-                 history did not contract the residual either; stopping (gam#4570)"
-            );
+        let residual_norm = mixer.last_residual_norm().unwrap_or(f64::NAN);
+        if residual_norm < lowest_residual {
+            lowest_residual = residual_norm;
+            lowest_residual_pass = passes;
+        } else if history_reset && passes - lowest_residual_pass > lowest_residual_pass + 2 {
+            stopped = "the residual stopped reaching new lows";
             break;
         }
         log::debug!(
-            "[WIGGLE-OUTER] #2748 pass {_outer}: advance={advance_kind} |residual|={:.6e} \
+            "[WIGGLE-OUTER] #2748 pass {passes}: advance={advance_kind} |residual|={:.6e} \
              history_reset={history_reset}",
-            mixer.last_residual_norm().unwrap_or(f64::NAN),
+            residual_norm,
         );
         // The quotient of the next pass is `(1−t) + t·mu` only after a scalar
         // relaxed step; after an accelerated step it is not a reading of `mu`.
@@ -2765,8 +2655,8 @@ pub(crate) fn fit_binomial_mean_wiggle(
     let converged = converged.ok_or_else(|| {
         GamlssError::NumericalFailure {
             reason: format!(
-                "fit_binomial_mean_wiggle frozen-index fixed point did not converge in {} outer \
-                 iterations: delta={last_delta:.3e}, scale={last_scale:.3e}, \
+                "fit_binomial_mean_wiggle frozen-index fixed point did not converge: \
+                 {stopped} (pass {passes}); delta={last_delta:.3e}, scale={last_scale:.3e}, \
                  tolerance={:.3e}; the fixed-point map's measured dominant multiplier is \
                  mu={dominant_multiplier:.3e} (successive residuals satisfy \
                  d_k = ((1-t)I + tM) d_(k-1) for the relaxation t of the previous advance, so \
@@ -2777,7 +2667,6 @@ pub(crate) fn fit_binomial_mean_wiggle(
                  index the warp and the mean block are competing for is not pinned by this \
                  model at these smoothing parameters. mu <= -1 with the relaxation at 1 would \
                  mean the damping was declined and is a defect here, not a modelling limit",
-                options.outer_max_iter,
                 options.outer_tol * last_scale,
                 frozen_index_relaxation(dominant_multiplier),
             ),
@@ -2898,11 +2787,6 @@ pub(crate) trait LocationScaleFamilyBuilder {
         noise_design: &TermCollectionDesign,
     ) -> Self::Family;
 
-    fn extract_primary_betas(
-        &self,
-        fit: &UnifiedFitResult,
-    ) -> Result<(Array1<f64>, Array1<f64>), String>;
-
     /// Fit this builder's family over `blocks` at the caller's options. A family
     /// whose Jeffreys/Firth prior arms on evidence overrides this with
     /// `fit_custom_family_arming_on_evidence` (#979). The solver's
@@ -2916,14 +2800,6 @@ pub(crate) trait LocationScaleFamilyBuilder {
         fit_custom_family(family, blocks, options).map_err(FitFailure::from)
     }
 
-    fn mean_penalty_count(&self, mean_design: &TermCollectionDesign) -> usize {
-        mean_design.penalties.len()
-    }
-
-    fn noise_penalty_count(&self, noise_design: &TermCollectionDesign) -> usize {
-        noise_design.penalties.len()
-    }
-
     fn exact_spatial_joint_supported(&self) -> bool {
         false
     }
@@ -2932,8 +2808,9 @@ pub(crate) trait LocationScaleFamilyBuilder {
         false
     }
 
-    fn extra_rho0(&self) -> Result<Array1<f64>, String> {
-        Ok(Array1::zeros(0))
+    /// The link-wiggle block this model carries after its two primary blocks.
+    fn wiggle_block(&self) -> Option<&ParameterBlockInput> {
+        None
     }
 
     /// The certified pilot mode a refit of a nested model enters from (#2940).
@@ -2941,14 +2818,56 @@ pub(crate) trait LocationScaleFamilyBuilder {
         None
     }
 
+    /// Each block's spatial ψ derivatives. The wiggle block contributes none of
+    /// its own: ψ moves it only through the realized mean and noise designs, which
+    /// perturb the index and so the basis `B(q)`, and the families' joint ψ hooks
+    /// rebuild that from the two primary payloads.
     fn build_psiderivative_blocks(
         &self,
-        arr: ndarray::ArrayView2<'_, f64>,
-        term_spec: &TermCollectionSpec,
-        term_spec2: &TermCollectionSpec,
-        term_design: &TermCollectionDesign,
-        term_design2: &TermCollectionDesign,
-    ) -> Result<Vec<Vec<CustomFamilyBlockPsiDerivative>>, String>;
+        data: ndarray::ArrayView2<'_, f64>,
+        meanspec: &TermCollectionSpec,
+        noisespec: &TermCollectionSpec,
+        mean_design: &TermCollectionDesign,
+        noise_design: &TermCollectionDesign,
+    ) -> Result<Vec<Vec<CustomFamilyBlockPsiDerivative>>, String> {
+        let mut blocks = vec![
+            build_block_spatial_psi_derivatives(data, meanspec, mean_design)?
+                .ok_or("missing location-scale mean spatial psi derivatives")?,
+            build_block_spatial_psi_derivatives(data, noisespec, noise_design)?
+                .ok_or("missing location-scale noise spatial psi derivatives")?,
+        ];
+        blocks.extend(self.wiggle_block().map(|_| Vec::new()));
+        Ok(blocks)
+    }
+}
+
+/// Append the link-wiggle block to a model's two primary blocks.
+///
+/// The dynamic monotone wiggle basis is regenerated at full raw width every inner
+/// iteration and asserts `x.ncols() == spec.design.ncols()` in `block_geometry`, so
+/// it cannot tolerate a canonical-gauge column drop. The level direction the
+/// I-spline shares with the primary blocks is therefore routed onto them: their
+/// static designs are column-reducible and lifted back via the canonical per-block
+/// transform `T`. Both get a lower gauge priority than the wiggle block's, which
+/// `build_location_scale_wiggle_block` fixes at 100.
+fn append_link_wiggle_block(
+    (mut mean, mut noise): (ParameterBlockSpec, ParameterBlockSpec),
+    wiggle: &ParameterBlockInput,
+    log_lambdas: Array1<f64>,
+) -> Result<Vec<ParameterBlockSpec>, String> {
+    mean.gauge_priority = LINK_WIGGLE_GAUGE_PRIORITY;
+    noise.gauge_priority = LINK_WIGGLE_GAUGE_PRIORITY;
+    let wiggle = build_location_scale_wiggle_block(
+        "wiggle",
+        wiggle.design.clone(),
+        wiggle.offset.clone(),
+        wiggle_block_penalty_matrices(wiggle),
+        wiggle.nullspace_dims.clone(),
+        log_lambdas,
+        wiggle.initial_beta.clone(),
+        mean.design.nrows(),
+    )?;
+    Ok(vec![mean, noise, wiggle])
 }
 
 pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
@@ -2963,14 +2882,16 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
     // large-scale downgrade to BFGS here.
 
     // A refit of a nested model starts its coefficients at the pilot's mode.
-    let mut mean_beta_hint: Option<Array1<f64>> =
-        builder.nested_start().map(|start| start.mean_beta.clone());
-    let mut noise_beta_hint: Option<Array1<f64>> =
-        builder.nested_start().map(|start| start.noise_beta.clone());
+    let nested_start = builder.nested_start();
+    let mean_beta_hint =
+        std::cell::RefCell::new(nested_start.map(|start| start.mean_beta.clone()));
+    let noise_beta_hint =
+        std::cell::RefCell::new(nested_start.map(|start| start.noise_beta.clone()));
     // The only extra seeds are the selected link-wiggle block's, which the
     // engine built itself, so a refusal here is an engine defect.
     let extra_rho0 = builder
-        .extra_rho0()
+        .wiggle_block()
+        .map_or_else(|| Ok(Array1::zeros(0)), initial_log_lambdas_orzeros)
         .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
 
     let mean_boot_design = build_term_collection_design(data, builder.meanspec())?;
@@ -3016,354 +2937,266 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
             )
         })?;
     }
-    let mean_penalty_count = builder.mean_penalty_count(&mean_boot_design);
-    let noise_penalty_count = builder.noise_penalty_count(&noise_boot_design);
+    let mean_penalty_count = mean_boot_design.penalties.len();
+    let noise_penalty_count = noise_boot_design.penalties.len();
 
-    // Macro to invoke the exact-joint spatial optimizer with shared closures.
     // The exact path evaluates the full profiled/Laplace objective over
-    // theta = [rho, psi] with the real joint Hessian required by NewtonTR/ARC.
-    macro_rules! run_exact_joint_spatial {
-        () => {{
-            let rho_seed = two_block_rho_seed(
-                mean_penalty_count,
-                noise_penalty_count,
-                extra_rho0.as_slice().unwrap_or(&[]),
+    // theta = [rho, psi] with the joint Hessian ARC and the mint require.
+    let rho_seed = two_block_rho_seed(
+        mean_penalty_count,
+        noise_penalty_count,
+        extra_rho0.as_slice().unwrap_or(&[]),
+    );
+    // The blocks realized at the seed: every block that owns a ρ
+    // coordinate, the noise ridge and the link wiggle included. The
+    // family reports its capability on them, and the search takes its ρ
+    // domain from them by the #2812 law `fit_custom_family` applies to
+    // the same blocks (#2902 item 15). Neither depends on ρ: the domain
+    // is a function of each block's design and penalties only.
+    let seed_blocks = builder
+        .build_blocks(
+            &rho_seed,
+            &mean_boot_design,
+            &noise_boot_design,
+            mean_beta_hint.borrow().clone(),
+            noise_beta_hint.borrow().clone(),
+        )
+        .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
+    let (rho_lower, rho_upper) =
+        crate::fit_orchestration::drivers::realized_blocks_rho_domain(
+            &seed_blocks,
+            options,
+            rho_seed.len(),
+        )?;
+    let rho_seed = match builder.nested_start() {
+        Some(start) => start.warm_rho_seed(
+            rho_seed,
+            mean_penalty_count + noise_penalty_count,
+            &rho_lower,
+            &rho_upper,
+        )?,
+        None => rho_seed,
+    };
+    let joint_setup = build_two_block_exact_joint_setup(
+        data,
+        builder.meanspec(),
+        builder.noisespec(),
+        rho_seed,
+        rho_lower,
+        rho_upper,
+    )?;
+    let mean_terms = spatial_length_scale_term_indices(builder.meanspec());
+    let noise_terms = spatial_length_scale_term_indices(builder.noisespec());
+    // The blocks at ρ, entered from the last mode; the first blocks' own starts
+    // become the hints where nothing better is known yet.
+    let hinted_blocks = |rho: &Array1<f64>,
+                         designs: &[TermCollectionDesign]|
+     -> Result<Vec<ParameterBlockSpec>, String> {
+        let blocks = builder.build_blocks(
+            rho,
+            &designs[0],
+            &designs[1],
+            mean_beta_hint.borrow().clone(),
+            noise_beta_hint.borrow().clone(),
+        )?;
+        for (hint, block) in [&mean_beta_hint, &noise_beta_hint].into_iter().zip(&blocks) {
+            let mut hint = hint.borrow_mut();
+            if hint.is_none() {
+                hint.clone_from(&block.initial_beta);
+            }
+        }
+        Ok(blocks)
+    };
+    // Every evaluation starts from the certified mode of the accepted outer iterate, never from
+    // the last trial's: a trial the optimizer rejected would otherwise choose the inner mode of
+    // the next one, and the criterion would depend on the order of the search.
+    let walk_signals = crate::exact_mode_branch::OuterWalkSignals::default();
+    let exact_mode_branch = std::cell::RefCell::new(
+        crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
+    );
+    let outer_policy = {
+        // The family reports its capability on the seed blocks.
+        let policy_family = builder.build_family(&mean_boot_design, &noise_boot_design);
+        let mut policy = crate::custom_family::CustomFamily::outer_derivative_policy(
+            &policy_family,
+            &seed_blocks,
+            options,
+        );
+        if !analytic_joint_derivatives_available {
+            // Capability must not exceed what the analytic derivatives path can
+            // supply: the evaluation below refuses otherwise.
+            policy.capability =
+                crate::custom_family::ExactOuterDerivativeOrder::First;
+        }
+        policy
+    };
+    let mut solved = optimize_spatial_length_scale_exact_joint_typed(
+        data,
+        &[builder.meanspec().clone(), builder.noisespec().clone()],
+        &[mean_terms, noise_terms],
+        kappa_options,
+        &joint_setup,
+        analytic_joint_derivatives_available,
+        analytic_joint_derivatives_available,
+        Some(walk_signals),
+        outer_policy,
+        // The final coefficient fit: the solver's error is carried whole
+        // (#2937). Its blocks are built from designs the engine built
+        // from a validated spec, so failing to build them, or a fit
+        // missing its own blocks, is an engine defect.
+        |theta,
+         specs: &[TermCollectionSpec],
+         designs: &[TermCollectionDesign],
+         provenance| {
+            assert_eq!(
+                specs.len(),
+                2,
+                "joint spatial closure expects exactly two block specs (mean, noise); got {}",
+                specs.len(),
             );
-            // The blocks realized at the seed: every block that owns a ρ
-            // coordinate, the noise ridge and the link wiggle included. The
-            // family reports its capability on them, and the search takes its ρ
-            // domain from them by the #2812 law `fit_custom_family` applies to
-            // the same blocks (#2902 item 15). Neither depends on ρ: the domain
-            // is a function of each block's design and penalties only.
-            let seed_blocks = builder
-                .build_blocks(
-                    &rho_seed,
-                    &mean_boot_design,
-                    &noise_boot_design,
-                    mean_beta_hint.clone(),
-                    noise_beta_hint.clone(),
-                )
-                .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-            let (rho_lower, rho_upper) =
-                crate::fit_orchestration::drivers::realized_blocks_rho_domain(
-                    &seed_blocks,
-                    options,
-                    rho_seed.len(),
-                )?;
-            let rho_seed = match builder.nested_start() {
-                Some(start) => start.warm_rho_seed(
-                    rho_seed,
-                    mean_penalty_count + noise_penalty_count,
-                    &rho_lower,
-                    &rho_upper,
-                )?,
-                None => rho_seed,
-            };
-            let joint_setup = build_two_block_exact_joint_setup(
-                data,
-                builder.meanspec(),
-                builder.noisespec(),
-                rho_seed,
-                rho_lower,
-                rho_upper,
-            )?;
-            let mean_terms = spatial_length_scale_term_indices(builder.meanspec());
-            let noise_terms = spatial_length_scale_term_indices(builder.noisespec());
-            let mean_beta_hint_cell = std::cell::RefCell::new(mean_beta_hint.clone());
-            let noise_beta_hint_cell = std::cell::RefCell::new(noise_beta_hint.clone());
-            let hyper_warm_start_cell =
-                std::cell::RefCell::new(None::<CustomFamilyWarmStart>);
-            // Two-block GAMLSS/location-scale joint likelihoods have a
-            // β-dependent cross-block Hessian (the (μ,log σ) / (t,log σ)
-            // off-diagonal blocks involve residual/response scalars that
-            // shift when β moves). The Wood-Fasiolo structural property
-            // `H^{-1/2} B_k H^{-1/2} ≽ 0` plus parameter-independent
-            // nullspace — the mathematical basis for EFS convergence —
-            // fails here, so EFS/HybridEFS must be excluded at plan time
-            // rather than retried as a silent first attempt that stalls
-            // for hundreds of seconds before the runner falls back.
-            let gamlss_disable_fixed_point = true;
-            let outer_policy = {
-                // The family reports its capability on the seed blocks.
-                let policy_family = builder.build_family(&mean_boot_design, &noise_boot_design);
-                let mut policy = crate::custom_family::CustomFamily::outer_derivative_policy(
-                    &policy_family,
-                    &seed_blocks,
-                    options,
-                );
-                if !analytic_joint_derivatives_available {
-                    // Capability must not exceed what the analytic derivatives
-                    // path can supply — the macro's hyper evaluator returns
-                    // an error otherwise.
-                    policy.capability =
-                        crate::custom_family::ExactOuterDerivativeOrder::First;
-                }
-                policy
-            };
-            optimize_spatial_length_scale_exact_joint_typed(
-                data,
-                &[builder.meanspec().clone(), builder.noisespec().clone()],
-                &[mean_terms, noise_terms],
-                kappa_options,
-                &joint_setup,
-                analytic_joint_derivatives_available,
-                analytic_joint_derivatives_available,
-                gamlss_disable_fixed_point,
-                None,
-                outer_policy,
-                // The final coefficient fit: the solver's error is carried whole
-                // (#2937). Its blocks are built from designs the engine built
-                // from a validated spec, so failing to build them, or a fit
-                // missing its own blocks, is an engine defect.
-                |theta,
-                 specs: &[TermCollectionSpec],
-                 designs: &[TermCollectionDesign],
-                 provenance| {
-                    assert_eq!(
-                        specs.len(),
-                        2,
-                        "joint spatial closure expects exactly two block specs (mean, noise); got {}",
-                        specs.len(),
-                    );
-                    assert_eq!(
-                        designs.len(),
-                        2,
-                        "joint spatial closure expects exactly two block designs (mean, noise); got {}",
-                        designs.len(),
-                    );
-                    let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
-                    let fit = {
-                        let blocks = builder
-                            .build_blocks(
-                                &rho,
-                                &designs[0],
-                                &designs[1],
-                                mean_beta_hint_cell.borrow().clone(),
-                                noise_beta_hint_cell.borrow().clone(),
-                            )
-                            .map_err(|reason| {
-                                FitFailure::raised(FailureCategory::Invariant, reason)
-                            })?;
-                        if mean_beta_hint_cell.borrow().is_none()
-                            && let Some(beta) = blocks.first().and_then(|block| block.initial_beta.clone())
-                        {
-                            *mean_beta_hint_cell.borrow_mut() = Some(beta);
-                        }
-                        if noise_beta_hint_cell.borrow().is_none()
-                            && let Some(beta) =
-                                blocks.get(1).and_then(|block| block.initial_beta.clone())
-                        {
-                            *noise_beta_hint_cell.borrow_mut() = Some(beta);
-                        }
-                        let family = builder.build_family(&designs[0], &designs[1]);
-                        // Branch on whether the κ optimizer drives rho.
-                        //
-                        // * `log_kappa_dim() > 0 && kappa_options.enabled` ⇒
-                        //   the outer (ρ, ψ) optimizer is active and
-                        //   passes each candidate ρ to this closure;
-                        //   the inner fit must hold log-lambdas fixed
-                        //   at the supplied ρ so the outer derivative
-                        //   has a well-defined directional gradient.
-                        //
-                        // * Otherwise (κ disabled via the locked-κ
-                        //   short-circuit, or no spatial terms at all)
-                        //   the fast path in
-                        //   `optimize_spatial_length_scale_exact_joint_typed`
-                        //   calls this closure exactly once at
-                        //   `theta = theta0`; ρ must still be optimized
-                        //   from data because the user never pinned it.
-                        //   `fit_custom_family` performs the joint
-                        //   ρ + coefficient REML fit at the user's
-                        //   (now-fixed) kernel scale, which is the
-                        //   intended behaviour when `length_scale=…` is
-                        //   set on every spatial term.
-                        if joint_setup.log_kappa_dim() > 0 && kappa_options.enabled {
-                            let (certified_outer, mode) = match provenance {
-                                SpatialFitProvenance::Certified { outer, mode } => (outer, mode),
-                                SpatialFitProvenance::NoOuterOptimization => {
-                                    return Err(FitFailure::raised(
-                                        FailureCategory::Invariant,
-                                        "active GAMLSS spatial optimization returned no certified outer provenance",
-                                    ));
-                                }
-                            };
-                            let exact_options = crate::outer_subsample::exact_outer_options(options);
-                            fit_custom_family_fixed_log_lambdas_from_owned_mode(
-                                &family,
-                                &blocks,
-                                &exact_options,
-                                mode,
-                                theta,
-                                certified_outer,
-                            )?
-                        } else {
-                            builder.fit_blocks(&family, &blocks, options)?
+            assert_eq!(
+                designs.len(),
+                2,
+                "joint spatial closure expects exactly two block designs (mean, noise); got {}",
+                designs.len(),
+            );
+            let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
+            let fit = {
+                let blocks = hinted_blocks(&rho, designs)
+                    .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
+                let family = builder.build_family(&designs[0], &designs[1]);
+                // Branch on whether the κ optimizer drives rho.
+                //
+                // * `log_kappa_dim() > 0 && kappa_options.enabled` ⇒
+                //   the outer (ρ, ψ) optimizer is active and
+                //   passes each candidate ρ to this closure;
+                //   the inner fit must hold log-lambdas fixed
+                //   at the supplied ρ so the outer derivative
+                //   has a well-defined directional gradient.
+                //
+                // * Otherwise (κ disabled via the locked-κ
+                //   short-circuit, or no spatial terms at all)
+                //   the fast path in
+                //   `optimize_spatial_length_scale_exact_joint_typed`
+                //   calls this closure exactly once at
+                //   `theta = theta0`; ρ must still be optimized
+                //   from data because the user never pinned it.
+                //   `fit_custom_family` performs the joint
+                //   ρ + coefficient REML fit at the user's
+                //   (now-fixed) kernel scale, which is the
+                //   intended behaviour when `length_scale=…` is
+                //   set on every spatial term.
+                if joint_setup.log_kappa_dim() > 0 && kappa_options.enabled {
+                    let (certified_outer, mode) = match provenance {
+                        SpatialFitProvenance::Certified { outer, mode } => (outer, mode),
+                        SpatialFitProvenance::NoOuterOptimization => {
+                            return Err(FitFailure::raised(
+                                FailureCategory::Invariant,
+                                "active GAMLSS spatial optimization returned no certified outer provenance",
+                            ));
                         }
                     };
-                    let (mean_beta, noise_beta) = builder
-                        .extract_primary_betas(&fit)
-                        .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-                    mean_beta_hint = Some(mean_beta);
-                    noise_beta_hint = Some(noise_beta);
-                    *mean_beta_hint_cell.borrow_mut() = mean_beta_hint.clone();
-                    *noise_beta_hint_cell.borrow_mut() = noise_beta_hint.clone();
-                    Ok(fit)
-                },
-                |theta,
-                 specs: &[TermCollectionSpec],
-                 designs: &[TermCollectionDesign],
-                 eval_mode,
-                 _| {
-                    use gam_problem::EvalMode;
-                    if !analytic_joint_derivatives_available {
-                        return Err(
-                            "analytic spatial psi derivatives are unavailable for this exact two-block path"
-                                .to_string().into(),
-                        );
-                    }
-                    let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
-                    let blocks = builder.build_blocks(
-                        &rho,
-                        &designs[0],
-                        &designs[1],
-                        mean_beta_hint_cell.borrow().clone(),
-                        noise_beta_hint_cell.borrow().clone(),
-                    )?;
-                    if mean_beta_hint_cell.borrow().is_none()
-                        && let Some(beta) = blocks.first().and_then(|block| block.initial_beta.clone())
-                    {
-                        *mean_beta_hint_cell.borrow_mut() = Some(beta);
-                    }
-                    if noise_beta_hint_cell.borrow().is_none()
-                        && let Some(beta) = blocks.get(1).and_then(|block| block.initial_beta.clone())
-                    {
-                        *noise_beta_hint_cell.borrow_mut() = Some(beta);
-                    }
-                    let family = builder.build_family(&designs[0], &designs[1]);
-                    let psiderivative_blocks = builder.build_psiderivative_blocks(
-                        data,
-                        &specs[0],
-                        &specs[1],
-                        &designs[0],
-                        &designs[1],
-                    )?;
-                    let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(
-                        psiderivative_blocks,
-                        Vec::new(),
-                        theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
-                    )?;
-                    let warm_start = hyper_warm_start_cell.borrow().clone();
-                    // The spatial driver evaluates every row, so the family sees
-                    // no inherited pilot mask and no automatic sample.
-                    let eval_options = crate::outer_subsample::exact_outer_options(options);
-                    let owned = evaluate_custom_family_joint_hyper_owned(
+                    let exact_options = crate::outer_subsample::exact_outer_options(options);
+                    fit_custom_family_fixed_log_lambdas_from_owned_mode(
                         &family,
                         &blocks,
-                        &eval_options,
-                        &rho,
-                        &hyper_layout,
-                        warm_start.as_ref(),
-                        eval_mode,
-                    )?;
-                    // An unconverged inner state is neither a fit nor a seed
-                    // (#2902): the next trial warm-starts from the last converged mode.
-                    if !owned.result.inner_converged {
-                        return Err(
-                            "exact two-block spatial inner solve did not converge".to_string().into(),
-                        );
-                    }
-                    *hyper_warm_start_cell.borrow_mut() = Some(owned.result.warm_start.clone());
-                    if matches!(eval_mode, EvalMode::ValueGradientHessian)
-                        && !owned.result.outer_hessian.is_analytic()
-                    {
-                        return Err(
-                            "exact two-block spatial objective requires a full joint [rho, psi] hessian"
-                            .to_string().into(),
-                        );
-                    }
-                    Ok(ExactJointEvaluation {
-                        objective: owned.result.objective,
-                        gradient: owned.result.gradient,
-                        hessian: owned.result.outer_hessian,
-                        mode: owned.mode,
-                    })
-                },
-                |theta,
-                 specs: &[TermCollectionSpec],
-                 designs: &[TermCollectionDesign]| {
-                    if !analytic_joint_derivatives_available {
-                        return Err(
-                            "analytic spatial psi derivatives are unavailable for this exact two-block path"
-                                .to_string().into(),
-                        );
-                    }
-                    let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
-                    let blocks = builder.build_blocks(
-                        &rho,
-                        &designs[0],
-                        &designs[1],
-                        mean_beta_hint_cell.borrow().clone(),
-                        noise_beta_hint_cell.borrow().clone(),
-                    )?;
-                    if mean_beta_hint_cell.borrow().is_none()
-                        && let Some(beta) = blocks.first().and_then(|block| block.initial_beta.clone())
-                    {
-                        *mean_beta_hint_cell.borrow_mut() = Some(beta);
-                    }
-                    if noise_beta_hint_cell.borrow().is_none()
-                        && let Some(beta) = blocks.get(1).and_then(|block| block.initial_beta.clone())
-                    {
-                        *noise_beta_hint_cell.borrow_mut() = Some(beta);
-                    }
-                    let family = builder.build_family(&designs[0], &designs[1]);
-                    let psiderivative_blocks = builder.build_psiderivative_blocks(
-                        data,
-                        &specs[0],
-                        &specs[1],
-                        &designs[0],
-                        &designs[1],
-                    )?;
-                    let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(
-                        psiderivative_blocks,
-                        Vec::new(),
-                        theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
-                    )?;
-                    let warm_start = hyper_warm_start_cell.borrow().clone();
-                    let eval_options = crate::outer_subsample::exact_outer_options(options);
-                    let owned = evaluate_custom_family_joint_hyper_efs_owned(
-                        &family,
-                        &blocks,
-                        &eval_options,
-                        &rho,
-                        &hyper_layout,
-                        warm_start.as_ref(),
-                    )?;
-                    if !owned.result.inner_converged {
-                        return Err(
-                            "exact two-block spatial EFS inner solve did not converge".to_string().into(),
-                        );
-                    }
-                    *hyper_warm_start_cell.borrow_mut() = Some(owned.result.warm_start.clone());
-                    Ok(ExactJointEfsEvaluation {
-                        evaluation: owned.result.efs_eval,
-                        mode: owned.mode,
-                    })
-                },
-                |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
-            )
-        }};
-    }
+                        &exact_options,
+                        mode,
+                        theta,
+                        certified_outer,
+                    )?
+                } else {
+                    builder.fit_blocks(&family, &blocks, options)?
+                }
+            };
+            // Every location-scale family orders its blocks [mean, noise, ...].
+            for (index, hint) in [&mean_beta_hint, &noise_beta_hint].into_iter().enumerate() {
+                let state = fit.block_states.get(index).ok_or_else(|| {
+                    assembly_failure(format!("location-scale fit is missing block {index}"))
+                })?;
+                *hint.borrow_mut() = Some(state.beta.clone());
+            }
+            Ok(fit)
+        },
+        |theta,
+         specs: &[TermCollectionSpec],
+         designs: &[TermCollectionDesign],
+         eval_mode,
+         _| {
+            use gam_problem::EvalMode;
+            if !analytic_joint_derivatives_available {
+                return Err(
+                    "analytic spatial psi derivatives are unavailable for this exact two-block path"
+                        .to_string().into(),
+                );
+            }
+            let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
+            let blocks = hinted_blocks(&rho, designs)?;
+            let family = builder.build_family(&designs[0], &designs[1]);
+            let psiderivative_blocks = builder.build_psiderivative_blocks(
+                data,
+                &specs[0],
+                &specs[1],
+                &designs[0],
+                &designs[1],
+            )?;
+            let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(
+                psiderivative_blocks,
+                Vec::new(),
+                theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
+            )?;
+            let start = exact_mode_branch.borrow_mut().candidates(eval_mode, theta, &rho).1;
+            // The spatial driver evaluates every row, so the family sees
+            // no inherited pilot mask and no automatic sample.
+            let eval_options = crate::outer_subsample::exact_outer_options(options);
+            let owned = evaluate_custom_family_joint_hyper_owned(
+                &family,
+                &blocks,
+                &eval_options,
+                &rho,
+                &hyper_layout,
+                start[0].as_ref(),
+                eval_mode,
+            )?;
+            exact_mode_branch.borrow_mut().record_value(
+                eval_mode,
+                theta,
+                owned.result.warm_start.clone(),
+                owned.result.inner_converged,
+            );
+            // An unconverged inner state is neither a fit nor a seed (#2902).
+            if !owned.result.inner_converged {
+                return Err(
+                    "exact two-block spatial inner solve did not converge".to_string().into(),
+                );
+            }
+            if matches!(eval_mode, EvalMode::ValueGradientHessian)
+                && !owned.result.outer_hessian.is_analytic()
+            {
+                return Err(
+                    "exact two-block spatial objective requires a full joint [rho, psi] hessian"
+                    .to_string().into(),
+                );
+            }
+            Ok(ExactJointEvaluation {
+                objective: owned.result.objective,
+                gradient: owned.result.gradient,
+                hessian: owned.result.outer_hessian,
+                mode: owned.mode,
+            })
+        },
+        |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
+    )
+    .map_err(|failure| failure.context("exact two-block spatial optimization failed"))?;
 
-    let mut solved = run_exact_joint_spatial!()
-        .map_err(|failure| failure.context("exact two-block spatial optimization failed"))?;
-
-    BlockwiseTermFitResult::try_from_parts(BlockwiseTermFitResultParts {
+    BlockwiseTermFitResult {
         fit: solved.fit,
         meanspec_resolved: solved.resolved_specs.remove(0),
         noisespec_resolved: solved.resolved_specs.remove(0),
         mean_design: solved.designs.remove(0),
         noise_design: solved.designs.remove(0),
-    })
+    }
+    .validated()
     .map_err(assembly_failure)
 }
 
@@ -3421,7 +3254,7 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleTermBuilder {
     ) -> Result<Vec<ParameterBlockSpec>, String> {
         let layout = GamlssLambdaLayout::two_block(
             mean_design.penalties.len(),
-            self.noise_penalty_count(noise_design),
+            noise_design.penalties.len(),
         );
         layout.validate_theta_len(theta.len(), "gaussian location-scale")?;
         let (meanspec, noisespec) = build_gaussian_mean_and_scale_blocks(
@@ -3457,42 +3290,6 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleTermBuilder {
             policy: gam_runtime::resource::ResourcePolicy::default_library(),
             cached_row_scalars: std::sync::RwLock::new(None),
         }
-    }
-
-    fn extract_primary_betas(
-        &self,
-        fit: &UnifiedFitResult,
-    ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        let mean_beta = fit
-            .block_states
-            .get(GaussianLocationScaleFamily::BLOCK_MU)
-            .ok_or_else(|| "missing Gaussian mu block state".to_string())?
-            .beta
-            .clone();
-        let noise_beta = fit
-            .block_states
-            .get(GaussianLocationScaleFamily::BLOCK_LOG_SIGMA)
-            .ok_or_else(|| "missing Gaussian log_sigma block state".to_string())?
-            .beta
-            .clone();
-        Ok((mean_beta, noise_beta))
-    }
-
-    fn build_psiderivative_blocks(
-        &self,
-        data: ndarray::ArrayView2<'_, f64>,
-        meanspec_resolved: &TermCollectionSpec,
-        noisespec_resolved: &TermCollectionSpec,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-    ) -> Result<Vec<Vec<CustomFamilyBlockPsiDerivative>>, String> {
-        let mean_derivs =
-            build_block_spatial_psi_derivatives(data, meanspec_resolved, mean_design)?
-                .ok_or_else(|| "missing Gaussian mean spatial psi derivatives".to_string())?;
-        let noise_derivs =
-            build_block_spatial_psi_derivatives(data, noisespec_resolved, noise_design)?
-                .ok_or_else(|| "missing Gaussian log-sigma spatial psi derivatives".to_string())?;
-        Ok(vec![mean_derivs, noise_derivs])
     }
 }
 
@@ -3541,8 +3338,8 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleWiggleTermBuilder {
         true
     }
 
-    fn extra_rho0(&self) -> Result<Array1<f64>, String> {
-        initial_log_lambdas_orzeros(&self.wiggle_block)
+    fn wiggle_block(&self) -> Option<&ParameterBlockInput> {
+        Some(&self.wiggle_block)
     }
 
     fn nested_start(&self) -> Option<&LocationScaleNestedStart> {
@@ -3559,11 +3356,11 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleWiggleTermBuilder {
     ) -> Result<Vec<ParameterBlockSpec>, String> {
         let layout = GamlssLambdaLayout::withwiggle(
             mean_design.penalties.len(),
-            self.noise_penalty_count(noise_design),
+            noise_design.penalties.len(),
             self.wiggle_block.penalties.len(),
         );
         layout.validate_theta_len(theta.len(), "gaussian location-scale wiggle")?;
-        let (mut meanspec, mut noisespec) = build_gaussian_mean_and_scale_blocks(
+        let primary = build_gaussian_mean_and_scale_blocks(
             &self.y,
             &self.weights,
             mean_design,
@@ -3576,25 +3373,7 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleWiggleTermBuilder {
             noise_beta_hint,
             "GaussianLocationScaleWiggle::build_blocks",
         )?;
-        // Keep the dynamic full-width wiggle basis safe from a canonical-gauge
-        // column drop: route the shared level/intercept alias onto the
-        // column-reducible mean and log-sigma blocks by giving them a lower
-        // gauge priority than the wiggle block's fixed 100 (see the binomial
-        // wiggle path and `build_location_scale_wiggle_block`).
-        meanspec.gauge_priority = LINK_WIGGLE_GAUGE_PRIORITY;
-        noisespec.gauge_priority = LINK_WIGGLE_GAUGE_PRIORITY;
-        let n_rows = meanspec.design.nrows();
-        let wigglespec = build_location_scale_wiggle_block(
-            "wiggle",
-            self.wiggle_block.design.clone(),
-            self.wiggle_block.offset.clone(),
-            wiggle_block_penalty_matrices(&self.wiggle_block),
-            self.wiggle_block.nullspace_dims.clone(),
-            layout.wiggle_from(theta),
-            self.wiggle_block.initial_beta.clone(),
-            n_rows,
-        )?;
-        Ok(vec![meanspec, noisespec, wigglespec])
+        append_link_wiggle_block(primary, &self.wiggle_block, layout.wiggle_from(theta))
     }
 
     fn build_family(
@@ -3617,45 +3396,6 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleWiggleTermBuilder {
             policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: true,
         }
-    }
-
-    fn extract_primary_betas(
-        &self,
-        fit: &UnifiedFitResult,
-    ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        let mean_beta = fit
-            .block_states
-            .get(GaussianLocationScaleWiggleFamily::BLOCK_MU)
-            .ok_or_else(|| "missing Gaussian wiggle mu block state".to_string())?
-            .beta
-            .clone();
-        let noise_beta = fit
-            .block_states
-            .get(GaussianLocationScaleWiggleFamily::BLOCK_LOG_SIGMA)
-            .ok_or_else(|| "missing Gaussian wiggle log_sigma block state".to_string())?
-            .beta
-            .clone();
-        Ok((mean_beta, noise_beta))
-    }
-
-    fn build_psiderivative_blocks(
-        &self,
-        data: ndarray::ArrayView2<'_, f64>,
-        meanspec_resolved: &TermCollectionSpec,
-        noisespec_resolved: &TermCollectionSpec,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-    ) -> Result<Vec<Vec<CustomFamilyBlockPsiDerivative>>, String> {
-        let mean_derivs =
-            build_block_spatial_psi_derivatives(data, meanspec_resolved, mean_design)?.ok_or_else(
-                || "missing Gaussian wiggle mean spatial psi derivatives".to_string(),
-            )?;
-        let noise_derivs =
-            build_block_spatial_psi_derivatives(data, noisespec_resolved, noise_design)?
-                .ok_or_else(|| {
-                    "missing Gaussian wiggle log-sigma spatial psi derivatives".to_string()
-                })?;
-        Ok(vec![mean_derivs, noise_derivs, Vec::new()])
     }
 }
 
@@ -3708,7 +3448,7 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleTermBuilder {
     ) -> Result<Vec<ParameterBlockSpec>, String> {
         let layout = GamlssLambdaLayout::two_block(
             mean_design.penalties.len(),
-            self.noise_penalty_count(noise_design),
+            noise_design.penalties.len(),
         );
         layout.validate_theta_len(theta.len(), "binomial location-scale")?;
         let (thresholdspec, log_sigmaspec) = build_binomial_threshold_and_scale_blocks(
@@ -3745,42 +3485,6 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleTermBuilder {
             policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: false,
         }
-    }
-
-    fn extract_primary_betas(
-        &self,
-        fit: &UnifiedFitResult,
-    ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        let mean_beta = fit
-            .block_states
-            .get(BinomialLocationScaleFamily::BLOCK_T)
-            .ok_or_else(|| "missing Binomial threshold block state".to_string())?
-            .beta
-            .clone();
-        let noise_beta = fit
-            .block_states
-            .get(BinomialLocationScaleFamily::BLOCK_LOG_SIGMA)
-            .ok_or_else(|| "missing Binomial log_sigma block state".to_string())?
-            .beta
-            .clone();
-        Ok((mean_beta, noise_beta))
-    }
-
-    fn build_psiderivative_blocks(
-        &self,
-        data: ndarray::ArrayView2<'_, f64>,
-        meanspec_resolved: &TermCollectionSpec,
-        noisespec_resolved: &TermCollectionSpec,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-    ) -> Result<Vec<Vec<CustomFamilyBlockPsiDerivative>>, String> {
-        let mean_derivs =
-            build_block_spatial_psi_derivatives(data, meanspec_resolved, mean_design)?
-                .ok_or_else(|| "missing threshold spatial psi derivatives".to_string())?;
-        let noise_derivs =
-            build_block_spatial_psi_derivatives(data, noisespec_resolved, noise_design)?
-                .ok_or_else(|| "missing log_sigma spatial psi derivatives".to_string())?;
-        Ok(vec![mean_derivs, noise_derivs])
     }
 }
 
@@ -3826,8 +3530,8 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleWiggleTermBuilder {
         true
     }
 
-    fn extra_rho0(&self) -> Result<Array1<f64>, String> {
-        initial_log_lambdas_orzeros(&self.wiggle_block)
+    fn wiggle_block(&self) -> Option<&ParameterBlockInput> {
+        Some(&self.wiggle_block)
     }
 
     fn build_blocks(
@@ -3840,11 +3544,11 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleWiggleTermBuilder {
     ) -> Result<Vec<ParameterBlockSpec>, String> {
         let layout = GamlssLambdaLayout::withwiggle(
             mean_design.penalties.len(),
-            self.noise_penalty_count(noise_design),
+            noise_design.penalties.len(),
             self.wiggle_block.penalties.len(),
         );
         layout.validate_theta_len(theta.len(), "wiggle location-scale")?;
-        let (mut thresholdspec, mut log_sigmaspec) = build_binomial_threshold_and_scale_blocks(
+        let primary = build_binomial_threshold_and_scale_blocks(
             &self.y,
             &self.weights,
             &self.link_kind,
@@ -3858,31 +3562,7 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleWiggleTermBuilder {
             noise_beta_hint,
             "BinomialLocationScaleWiggle::build_blocks",
         )?;
-        // The dynamic monotone wiggle basis is regenerated at full raw width
-        // every inner iteration and asserts `x.ncols() == spec.design.ncols()`
-        // in `block_geometry`, so it cannot tolerate a canonical-gauge column
-        // drop. The level/intercept direction the I-spline shares with the
-        // threshold block must therefore be routed onto the threshold (and the
-        // log-sigma) block, whose static designs are column-reducible and
-        // lifted back via the canonical per-block transform `T`. Give both
-        // non-wiggle blocks a lower gauge priority than the wiggle block (which
-        // `build_location_scale_wiggle_block` fixes at 100) so the shared-level
-        // alias drop lands on them and leaves the dynamic wiggle basis full
-        // width — mirroring the binomial mean-wiggle path.
-        thresholdspec.gauge_priority = LINK_WIGGLE_GAUGE_PRIORITY;
-        log_sigmaspec.gauge_priority = LINK_WIGGLE_GAUGE_PRIORITY;
-        let n_rows = thresholdspec.design.nrows();
-        let wigglespec = build_location_scale_wiggle_block(
-            "wiggle",
-            self.wiggle_block.design.clone(),
-            self.wiggle_block.offset.clone(),
-            wiggle_block_penalty_matrices(&self.wiggle_block),
-            vec![],
-            layout.wiggle_from(theta),
-            self.wiggle_block.initial_beta.clone(),
-            n_rows,
-        )?;
-        Ok(vec![thresholdspec, log_sigmaspec, wigglespec])
+        append_link_wiggle_block(primary, &self.wiggle_block, layout.wiggle_from(theta))
     }
 
     fn build_family(
@@ -3904,50 +3584,6 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleWiggleTermBuilder {
             policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: false,
         }
-    }
-
-    fn extract_primary_betas(
-        &self,
-        fit: &UnifiedFitResult,
-    ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        let mean_beta = fit
-            .block_states
-            .get(BinomialLocationScaleWiggleFamily::BLOCK_T)
-            .ok_or_else(|| "missing Binomial wiggle threshold block state".to_string())?
-            .beta
-            .clone();
-        let noise_beta = fit
-            .block_states
-            .get(BinomialLocationScaleWiggleFamily::BLOCK_LOG_SIGMA)
-            .ok_or_else(|| "missing Binomial wiggle log_sigma block state".to_string())?
-            .beta
-            .clone();
-        Ok((mean_beta, noise_beta))
-    }
-
-    fn build_psiderivative_blocks(
-        &self,
-        data: ndarray::ArrayView2<'_, f64>,
-        meanspec_resolved: &TermCollectionSpec,
-        noisespec_resolved: &TermCollectionSpec,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-    ) -> Result<Vec<Vec<CustomFamilyBlockPsiDerivative>>, String> {
-        let mean_derivs =
-            build_block_spatial_psi_derivatives(data, meanspec_resolved, mean_design)?
-                .ok_or_else(|| "missing threshold spatial psi derivatives".to_string())?;
-        let noise_derivs =
-            build_block_spatial_psi_derivatives(data, noisespec_resolved, noise_design)?
-                .ok_or_else(|| "missing log_sigma spatial psi derivatives".to_string())?;
-        // The wiggle block has no direct spatial design matrix of its own in the
-        // term builder. Spatial psi moves the wiggle family only through the
-        // realized threshold/log-sigma designs, which in turn perturb q0 and the
-        // realized wiggle basis B(q0). The exact joint wiggle psi hooks consume
-        // those threshold/log-sigma derivative payloads and reconstruct the full
-        // flattened likelihood-side [rho, psi] calculus internally, so the
-        // wiggle block intentionally contributes no direct CustomFamilyBlockPsiDerivative
-        // entries here.
-        Ok(vec![mean_derivs, noise_derivs, Vec::new()])
     }
 }
 
@@ -4066,12 +3702,11 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
         kappa_options,
     )?;
 
-    BlockwiseTermWiggleFitResult::try_from_parts(BlockwiseTermWiggleFitResultParts {
+    Ok(BlockwiseTermWiggleFitResult {
         fit: solved,
         wiggle_knots,
         wiggle_degree,
     })
-    .map_err(assembly_failure)
 }
 
 /// Pin the exact likelihood gauge of the binomial location-scale predictor in
@@ -4220,12 +3855,11 @@ pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
         kappa_options,
     )?;
 
-    BlockwiseTermWiggleFitResult::try_from_parts(BlockwiseTermWiggleFitResultParts {
+    Ok(BlockwiseTermWiggleFitResult {
         fit: solved,
         wiggle_knots,
         wiggle_degree,
     })
-    .map_err(assembly_failure)
 }
 
 pub(crate) fn select_binomial_mean_link_wiggle_basis_from_pilot(
@@ -4719,26 +4353,6 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         Ok((eval, resolvedspec, design))
     };
 
-    let build_efs = |theta: &Array1<f64>,
-                     warm_cache: Option<&crate::custom_family::CustomFamilyWarmStart>|
-     -> Result<crate::custom_family::CustomFamilyJointHyperEfsResult, String> {
-        let (_, _, blocks, eta_derivs) = build_realized_blocks(theta)?;
-        let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(
-            vec![eta_derivs, Vec::new()],
-            Vec::new(),
-            theta.slice(s![rho_dim..]).to_owned(),
-        )?;
-        evaluate_custom_family_joint_hyper_efs(
-            &outer_family,
-            &blocks,
-            &outer_options,
-            &theta.slice(s![0..rho_dim]).to_owned(),
-            &hyper_layout,
-            warm_cache,
-        )
-        .map_err(|e| e.to_string())
-    };
-
     use crate::model_types::EstimationError;
     use gam_problem::{DeclaredHessianForm, Derivative, OuterEval};
     use gam_solve::rho_optimizer::OuterEvalOrder;
@@ -4874,19 +4488,12 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
             state.warm_cache = None;
             state.last_eval = None;
         }),
-        Some(|state: &mut MeanWiggleOuterState, theta: &Array1<f64>| {
-            let eval = build_efs(theta, state.warm_cache.as_ref())
-                .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
-            if !eval.inner_converged {
-                state.warm_cache = Some(eval.warm_start);
-                return Err(EstimationError::TrialPointRefused {
-                    reason: "binomial mean-wiggle exact spatial EFS inner solve did not converge"
-                        .to_string(),
-                });
-            }
-            state.warm_cache = Some(eval.warm_start);
-            Ok(eval.efs_eval)
-        }),
+        None::<
+            fn(
+                &mut MeanWiggleOuterState,
+                &Array1<f64>,
+            ) -> Result<gam_problem::EfsEval, EstimationError>,
+        >,
     );
 
     let outer = problem

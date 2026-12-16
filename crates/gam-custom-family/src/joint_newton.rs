@@ -1120,7 +1120,7 @@ pub(crate) fn apply_joint_penalized_hessian_into(
         JointHessianSource::Operator(operator) => operator.apply_into(vector, out)?,
     }
     penalty_scratch.fill(0.0);
-    apply_joint_block_penalty_into(
+    apply_joint_penalty_curvature_into(
         ranges,
         s_lambdas,
         vector,

@@ -15,6 +15,8 @@ error has a floor above 0: compare the tools with each other, not with 0.
 import json
 import sys
 from pathlib import Path
+from random import Random
+from statistics import NormalDist
 
 import numpy as np
 from models import MODELS, Model
@@ -157,6 +159,15 @@ def by_longitude(rng, n, p):
     return x, noisy_risk(rng, 0.01 + 0.09 * abs(2 * lon - 1), 0.05 + 1.25 * (1 - lat))
 
 
+def five_groups(rng, n, p):
+    """A score, then components in five groups; the second one changes how strongly the score acts."""
+    centre = np.array([[draw.gauss(0, 0.9) for _ in range(p - 1)] for draw in map(Random, range(5))]).T
+    x = centre[:, rng.integers(5, size=n)] + rng.normal(0, 0.45, (p - 1, n))
+    score, slope = rng.normal(size=n), 0.55 * np.exp(0.25 * x[1])
+    risk = np.vectorize(NormalDist().cdf)((0.3 * x[0] - 0.52) * np.sqrt(1 + slope**2) + slope * score)
+    return np.concatenate([score[None], x]), risk, (rng.uniform(size=n) < risk).astype(float)
+
+
 def line(shape, sd):
     def draw(rng, n, p):
         x = np.linspace(-1, 1, n)
@@ -189,7 +200,7 @@ def demand(file):
 TRUTHS = {
     "additive": additive, "surface": plane, "groups": groups, "arms": arms, "disease": disease, "one region": one_region,
     "clusters": clusters, "cliff": cliff, "by population": by_population, "by latitude": by_latitude,
-    "by longitude": by_longitude, "fractional": line(fractional, 0.2),
+    "by longitude": by_longitude, "five groups": five_groups, "fractional": line(fractional, 0.2),
     "random walk": line(lambda rng, x: rng.normal(size=x.size).cumsum(), 0.3),
     "sine": line(lambda rng, x: 1.4 * np.sin(2 * np.pi * (x + 0.1)) + 0.8 * np.cos(np.pi / 2 * (x - 0.2)), 0.03),
     "demand, 5 days": demand("five_day.csv"), "demand, 31 days": demand("31_day.csv"),

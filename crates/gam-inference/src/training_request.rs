@@ -21,10 +21,9 @@ pub fn standard_training_request<'a>(
             prediction_model_class_label(model)
         ));
     }
-    if model.spline_scan.is_some() || model.residual_cascade.is_some() {
+    if model.residual_cascade.is_some() {
         return Err(format!(
-            "{purpose}: this model was fitted by the O(n) spline scan or the residual cascade, \
-             which keep no coefficients"
+            "{purpose}: this model was fitted by the residual cascade, which keeps no coefficients"
         ));
     }
     let config = FitConfig {
