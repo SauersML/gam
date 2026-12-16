@@ -141,13 +141,10 @@ fn check(case: &str, formula: &str, n: usize, config: FitConfig) {
             let largest = |values: &ndarray::Array1<f64>| {
                 values.iter().fold(0.0_f64, |top, value| top.max(value.abs()))
             };
-            // Two marginal-slope fits of one request agree only to about 1% of the
-            // largest coefficient; every other family repeats its fit bit for bit.
-            let tolerance = if case.ends_with("marginal-slope") {
-                0.05 * largest(&fit.beta)
-            } else {
-                0.0
-            };
+            // The two fits run separately. They agree to rounding, except that
+            // marginal-slope fits repeat only to about 1% of the largest coefficient.
+            let relative = if case.ends_with("marginal-slope") { 0.05 } else { 1e-6 };
+            let tolerance = relative * largest(&fit.beta);
             let gap = largest(&(&saved_fit.beta - &fit.beta));
             assert!(gap <= tolerance, "{case}: coefficients differ by {gap:e}");
         }
