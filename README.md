@@ -57,10 +57,11 @@ model.save("mcycle.gam")
 On the command line:
 
 ```bash
-gam fit train.csv 'y ~ s(x) + group(site)' --out model.gam
-gam summary model.gam
-gam predict model.gam new.csv --out predictions.csv --uncertainty
-gam report model.gam train.csv report.html
+curl -fsSLO https://vincentarelbundock.github.io/Rdatasets/csv/MASS/mcycle.csv
+gam fit mcycle.csv 'accel ~ s(times)' --out mcycle.gam
+gam summary mcycle.gam
+gam predict mcycle.gam mcycle.csv --out predictions.csv --uncertainty
+gam report mcycle.gam mcycle.csv report.html
 ```
 
 From Rust, see [the Rust guide](https://github.com/SauersML/gam/blob/main/docs/rust-library-surface.md).
@@ -130,7 +131,7 @@ you pay to take part. So the bar to *contribute* is zero:
 - **Beginners welcome.** You don't need REML, Rust, or PyO3 to help. A
   confusing error message, a typo, a docs gap, or "why does it do this?"
   is a real contribution.
-- **AI is allowed.** Wrote it with Claude, Codex, or a some other agent? Great.
+- **AI is allowed.** Wrote it with Claude, Codex, or some other agent? Great.
 - **Any feature request, however far-fetched.** "Can it do X?" is useful
   even when the answer is no — it shows how people want to use this.
 - **No template, no checklist, no CLA, no guidelines.** Have fun.

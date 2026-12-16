@@ -78,10 +78,11 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/gam/main/install.sh | bash
 `gam` reads CSV and Parquet files with a header row.
 
 ```bash
-gam fit train.csv 'y ~ s(x) + group(site)' --out model.gam
-gam summary model.gam
-gam predict model.gam new.csv --out predictions.csv --uncertainty
-gam report model.gam train.csv report.html
+curl -fsSLO https://vincentarelbundock.github.io/Rdatasets/csv/MASS/mcycle.csv
+gam fit mcycle.csv 'accel ~ s(times)' --out mcycle.gam
+gam summary mcycle.gam
+gam predict mcycle.gam mcycle.csv --out predictions.csv --uncertainty
+gam report mcycle.gam mcycle.csv report.html
 ```
 
 A model saved on the command line loads in Python, and the other way round. See
