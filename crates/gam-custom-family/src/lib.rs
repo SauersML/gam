@@ -149,6 +149,7 @@ mod block_spec;
 mod blockwise_solve;
 mod branch_continuation;
 mod covariance;
+mod face_model;
 mod fit;
 mod inner_blockwise_fit;
 mod jeffreys;
