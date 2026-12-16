@@ -6,15 +6,16 @@
 //! `FitError`. On main 666558f622 this fixture reported
 //! `variant=FitFailure::Unclassified category=Unclassified` with the message
 //! "REML smoothing optimization failed to converge: survival transformation
-//! smoothing-parameter selection (dim=3): ..." (job 1217032). The outer search's
+//! smoothing-parameter selection (dim=3): ...". The outer search's
 //! `EstimationError` now reaches the boundary whole, so the class names
 //! convergence and the message is the engine's.
 //!
-//! Which convergence refusal ends the search is the engine's choice. By
-//! 19143a1511 it had become `EstimationError::TrialPointRefused` ("survival
-//! transformation inner P-IRLS at this trial rho ended with status
-//! LmStepSearchExhausted ...", sw1a job 1277503), so the pin names the category,
-//! the typed variant and the route's own words, not one verdict's text.
+//! The fixture needs a fit without an optimum. Every event happens to the row
+//! with the lowest `x` still at risk, so the likelihood rises for ever as the
+//! slope of `x` falls, and only an unpenalized slope lets it. With `s(x, k=8)`,
+//! which this test used before, all directions are penalized and the fit has a
+//! finite optimum. The pin names the category, the typed variant and the
+//! route's own words, not one verdict's text.
 
 use csv::StringRecord;
 use gam::{
@@ -22,8 +23,8 @@ use gam::{
     init_parallelism,
 };
 
-/// Events at short times and censoring at long times: the time effect separates
-/// the outcome, and the smoothing search cannot certify an optimum.
+/// The first half of the rows, those with the lowest `x`, have their events one
+/// after the other in the order of `x`; the others are censored long after.
 fn separable_survival_rows(n: usize) -> gam::data::EncodedDataset {
     let headers = vec!["time".to_string(), "event".to_string(), "x".to_string()];
     let rows = (0..n)
@@ -49,8 +50,9 @@ fn survival_transformation_search_failure_raises_its_category_2937() {
         survival_likelihood: Some("transformation".to_string()),
         ..FitConfig::default()
     };
-    let error = match fit_from_formula("Surv(time, event) ~ s(x, k=8)", &data, &config) {
-        Ok(_) => panic!("#2937: the separable fixture must refuse, not mint a fit"),
+    let formula = "Surv(time, event) ~ linear(x, double_penalty=false)";
+    let error = match fit_from_formula(formula, &data, &config) {
+        Ok(_) => panic!("#2937: a likelihood without a maximum must be refused, not fitted"),
         Err(error) => error,
     };
     eprintln!(
