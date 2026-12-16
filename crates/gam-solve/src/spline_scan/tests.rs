@@ -416,7 +416,7 @@ fn leading_abscissae_equal_to_rounding_fit_as_the_tie() {
 fn only_lost_digits_are_refused() {
     let (mut x, mut y, w) = noisy_curve(1_000, 6.0, 0.3, 0x0dd_ba11);
     for (i, x) in x.iter_mut().enumerate() {
-        *x = if i < 4 { 1e-13 * i as f64 } else { 0.05 + 0.95 * *x };
+        *x = if i < 4 { 1e-14 * i as f64 } else { 0.05 + 0.95 * *x };
     }
     for order in 2..=MAX_ORDER {
         let error = fit_spline_scan(&x, &y, &w, order).expect_err("a cluster before a gap");
