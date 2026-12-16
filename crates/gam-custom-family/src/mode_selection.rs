@@ -33,6 +33,9 @@ use super::*;
 /// is one more. In between, a θ where another start would reach a lower mode prices the followed
 /// one. A check where the starts part ends the following, and so do a refused solve and a lower
 /// mode past the saddle: every later evaluation solves from every start until they agree again.
+///
+/// Nothing is followed between a reset and the walk's next accepted step. The certificate moves
+/// its point after the last reset, and the fit is built from the mode found there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StartAgreement {
     /// The accepted steps since the last check.

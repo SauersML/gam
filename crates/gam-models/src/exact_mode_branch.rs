@@ -125,6 +125,10 @@ pub(crate) struct ExactCoefficientModeBranch {
     walk_resets_adopted: usize,
     /// Whether the current walk's starting iterate has anchored.
     walk_started: bool,
+    /// Whether the current walk has accepted a step. Until then every evaluation solves from
+    /// every start (gam#3173): the certificate moves its point after the last reset, and the
+    /// fit is built from the mode found there.
+    walk_has_stepped: bool,
     /// The latest converged derivative-bearing evaluation since the last accepted
     /// step, held until the optimizer reports that step accepted.
     pending_iterate: Option<(Vec<u64>, CustomFamilyWarmStart)>,
@@ -146,6 +150,7 @@ impl ExactCoefficientModeBranch {
             accepted_steps_adopted,
             walk_resets_adopted,
             walk_started: false,
+            walk_has_stepped: false,
             pending_iterate: None,
         }
     }
@@ -167,6 +172,7 @@ impl ExactCoefficientModeBranch {
         let accepted = self.signals.accepted_steps.load(Ordering::Relaxed);
         if accepted != self.accepted_steps_adopted {
             self.accepted_steps_adopted = accepted;
+            self.walk_has_stepped = true;
             if let Some((key, warm_start)) = self.pending_iterate.take() {
                 self.anchor_iterate(key, warm_start);
             }
@@ -175,6 +181,7 @@ impl ExactCoefficientModeBranch {
         if resets != self.walk_resets_adopted {
             self.walk_resets_adopted = resets;
             self.walk_started = false;
+            self.walk_has_stepped = false;
             self.pending_iterate = None;
         }
     }
@@ -211,7 +218,8 @@ impl ExactCoefficientModeBranch {
             .map(|(_, warm)| warm)
             .or(self.anchor.as_ref())
             .filter(|warm| warm.compatible_with_rho(rho))
-            .cloned();
+            .cloned()
+            .map(|warm| if self.walk_has_stepped { warm } else { warm.without_agreement() });
         (first_iterate_evaluation, vec![warm])
     }
 

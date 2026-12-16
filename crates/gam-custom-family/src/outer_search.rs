@@ -583,12 +583,13 @@ impl CustomOuterState {
     }
 
     /// Record the mode of a first-order evaluation. The first one after a reset is the walk's
-    /// starting iterate and seeds at once. A later one waits for its step to be accepted.
+    /// starting iterate and seeds at once, without an agreement to follow ([`StartAgreement`]).
+    /// A later one waits for its step to be accepted.
     pub(crate) fn record_first_order_mode(&mut self, mode: ConstrainedWarmStart) {
         if self.incumbent_established {
             self.pending_first_order_mode = Some(mode);
         } else {
-            self.accept_iterate(mode);
+            self.accept_iterate(ConstrainedWarmStart { agreement: None, ..mode });
             self.incumbent_established = true;
         }
     }

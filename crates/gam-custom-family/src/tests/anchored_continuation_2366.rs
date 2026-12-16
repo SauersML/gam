@@ -1075,6 +1075,46 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
     }
 }
 
+/// #3173: after a reset no evaluation follows one mode before the walk has accepted a step. The
+/// last points of a fit are the certificate's own, and they come after the last reset.
+#[test]
+fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let specs = [double_well_spec(2.0)];
+    let options = double_well_options();
+    let layout = label_layout(&specs);
+    let criterion = crate::outer_search::OuterCriterion {
+        specs: &specs,
+        options: &options,
+        layout: &layout,
+        rho_prior: &gam_problem::RhoPrior::Flat,
+        canonical_start: None,
+        store: None,
+        hessian_declared: true,
+    };
+    let accepted_steps = Arc::new(AtomicUsize::new(0));
+    let accept_step = || accepted_steps.fetch_add(1, Ordering::Relaxed);
+    let mut state =
+        CustomOuterState::new_with_cold_signal(None, Arc::default(), Arc::clone(&accepted_steps))
+            .with_fixed_starts(vec![Some(deep_well_seed_3173())]);
+    // Whether a trial followed the incumbent. A walk's starting iterate is no trial.
+    let trial_follows = |state: &mut CustomOuterState, rho: f64| {
+        let order = gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient;
+        criterion
+            .evaluate(&family, state, &array![rho], order)
+            .expect("the double well has one minimum here");
+        state.pending_first_order_mode.as_ref().map(|mode| mode.was_followed())
+    };
+    assert_eq!(trial_follows(&mut state, 3.0), None);
+    assert_eq!(trial_follows(&mut state, 2.9), Some(false), "no step is accepted yet");
+    accept_step();
+    assert_eq!(trial_follows(&mut state, 2.8), Some(true), "the starts agreed at the last step");
+    accept_step();
+    state.reset();
+    assert_eq!(trial_follows(&mut state, 2.8), None);
+    assert_eq!(trial_follows(&mut state, 2.79), Some(false), "a step of the certificate");
+}
+
 /// #3173: an outer evaluation's starts are the incumbent's and the fit's fixed starts, except at
 /// a θ where the rule already published a mode (here the incumbent's): the fixed starts would
 /// reproduce that selection there, so they are left out, and only there.
