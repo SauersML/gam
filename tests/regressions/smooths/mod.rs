@@ -1,7 +1,6 @@
 mod beta_phi_smooth_plus_parametric;
 mod convex_shape_smooth_parks_in_linear_corner_1654;
 mod cyclic_bs_cc_outer_loop_terminates;
-mod cyclic_period_option;
 mod double_penalty_concurvity_collapse_1476;
 mod double_penalty_inflates_edf_instead_of_shrinking;
 mod double_penalty_shrinks_irrelevant_covariate_1266;
@@ -33,7 +32,6 @@ mod smooth_not_covariate_scale_invariant;
 mod summary_penalty_cursor_skips_unpenalized_re;
 mod sz_factor_smooth_fits_and_predicts;
 mod tensor_null_blocks_keep_a_supported_trend_1561;
-mod tensor_periodic_margin_predict_offbyone;
 mod thinplate_formula_fit_knot_collision;
 mod tps_smallk_basis_regression;
 mod univariate_matern_gp_degenerate_range_penalty;

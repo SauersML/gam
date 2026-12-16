@@ -79,7 +79,6 @@ mod bug_hunt_te_tensor_smooth_not_invariant_to_margin_order;
 mod bug_hunt_thin_plate_2d_recovers_truth_1074;
 mod bug_hunt_univariate_cr_smooth_low_cardinality;
 mod curvature_certificate_penalty_invariance_2676;
-mod cyclic_smooth_invariant_to_period_origin_1593;
 mod issue_1476_concurvity_double_penalty_collapse;
 mod issue_1476_concurvity_dp_toggle;
 mod issue_2355_linear_nullspace_recovery;

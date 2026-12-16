@@ -1,7 +1,13 @@
 use crate::common::{dataset, grid, term_spec};
-use gam::terms::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, OneDimensionalBoundary, PeriodicBSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_first_derivative_nd};
+use gam::terms::basis::{
+    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, CenterStrategy, MaternBasisSpec,
+    MaternIdentifiability, MaternNu, OneDimensionalBoundary, PeriodicBSplineBasisSpec,
+    build_bspline_basis_1d, build_periodic_bspline_basis_1d,
+    cyclic_bspline_derivative_penalty_matrix, periodic_bspline_first_derivative_nd,
+};
 use gam::terms::smooth::{
-    SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec, build_term_collection_design,
+    ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec,
+    build_term_collection_design,
 };
 use ndarray::{Array2, Axis, array};
 use std::f64::consts::TAU;
@@ -91,7 +97,7 @@ fn periodic_bspline_terms_build_with_cyclic_penalty() {
                 boundary_conditions: Default::default(),
             },
         },
-        shape: gam::terms::smooth::ShapeConstraint::None.into(),
+        shape: ShapeConstraint::None.into(),
         joint_null_rotation: None,
     };
     let mut spec = TermCollectionSpec {
@@ -216,31 +222,38 @@ fn periodic_bspline_terms_build_with_cyclic_penalty() {
     }
 }
 
+/// The period was once dropped for the observed range in some spellings (#815, #816).
 #[test]
 fn every_cyclic_spelling_builds_one_periodic_basis() {
-    let u = grid(40);
-    let y: Vec<f64> = u.iter().map(|u| (TAU * u).sin()).collect();
-    let data = dataset(&[("y", &y), ("u", &u)]);
-    let size = |term: &str| {
+    let t: Vec<f64> = grid(40).iter().map(|u| 5.0 * u).collect();
+    let data = dataset(&[("y", &t), ("t", &t)]);
+    let shape = |term: &str| {
         let spec = term_spec(&format!("y ~ {term}"), &data).expect(term);
         let SmoothBasisSpec::BSpline1D { spec, .. } = &spec.smooth_terms[0].basis else {
             panic!("`{term}` is not a B-spline");
         };
         match spec.knotspec {
             BSplineKnotSpec::PeriodicUniform { data_range, num_basis, .. } => {
-                assert_eq!(data_range, (0.0, 1.0), "`{term}`");
-                num_basis
+                (data_range, num_basis)
             }
             ref other => panic!("`{term}` is not periodic: {other:?}"),
         }
     };
-    assert_eq!(size("s(u, bs=cyclic, k=9, period=1)"), 9);
-    assert_eq!(size("cyclic(u, k=9, period_start=0, period_end=1)"), 9);
-    assert_eq!(
-        size("s(u, periodic=true, period_start=0, period_end=1)"),
-        size("cyclic(u, period_start=0, period_end=1)")
-    );
-    let refused = term_spec("y ~ s(u, type=periodic, k=9, period=1)", &data).expect_err("type=");
+    let turn = (0.0, TAU);
+    for term in [
+        "s(t, bs=cyclic, k=9, period=2*pi)",
+        "s(t, periodic=true, k=9, period=2*pi)",
+        "cyclic(t, k=9, period=2*pi)",
+        "cyclic(t, k=9, period=6.283185307179586)",
+        "cyclic(t, k=9, period_start=0, period_end=2*pi)",
+        "cyclic(t, k=9, period_start=0, period_end=6.283185307179586)",
+    ] {
+        assert_eq!(shape(term), (turn, 9), "`{term}`");
+    }
+    let default = shape("cyclic(t, period_start=0, period_end=2*pi)");
+    assert_eq!(shape("s(t, periodic=true, period_start=0, period_end=2*pi)"), default);
+    assert_eq!(shape("cyclic(t, k=9)"), ((0.0, 5.0), 9));
+    let refused = term_spec("y ~ s(t, type=periodic, k=9, period=1)", &data).expect_err("type=");
     assert!(refused.contains("use `bs`"), "{refused}");
 }
 
@@ -260,5 +273,61 @@ fn cylinder_formula_builds_tensor_with_periodic_margin() {
     let columns = design.smooth.term_designs[0].to_dense();
     for (start, end) in columns.row(0).iter().zip(columns.row(1)) {
         assert!((start - end).abs() < 1e-12, "{start} at 0 and {end} at 2π");
+    }
+}
+
+#[test]
+fn radial_periodic_smooth_uses_ghost_centers_but_freezes_original_centers() {
+    let data = array![[0.0, 0.0], [TAU / 2.0, 0.5], [TAU, 1.0]];
+    let centers: Array2<f64> = data.clone();
+    let spec = TermCollectionSpec {
+        linear_terms: vec![],
+        random_effect_terms: vec![],
+        smooth_terms: vec![SmoothTermSpec {
+            frozen_parametric_residualization: None,
+            name: "s(theta,h)".to_string(),
+            basis: SmoothBasisSpec::Matern {
+                feature_cols: vec![0, 1],
+                spec: MaternBasisSpec {
+                    center_strategy: CenterStrategy::UserProvided(centers.clone()),
+                    periodic: Some(vec![Some(TAU), None]),
+                    length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
+                    nu: MaternNu::FiveHalves,
+                    include_intercept: false,
+                    double_penalty: true,
+                    identifiability: MaternIdentifiability::None,
+                    aniso_log_scales: None,
+                },
+                input_scale: None,
+            },
+            shape: ShapeConstraint::None.into(),
+            joint_null_rotation: None,
+        }],
+        level: Default::default(),
+    };
+
+    let design = build_term_collection_design(data.view(), &spec).expect("radial periodic design");
+    let dense = design.smooth.term_designs[0].to_dense();
+    assert_eq!(dense.nrows(), 3);
+    assert_eq!(
+        dense.ncols(),
+        centers.nrows() * 3,
+        "one periodic axis should add ±period ghosts"
+    );
+
+    match &design.smooth.terms[0].metadata {
+        gam::terms::basis::BasisMetadata::Matern {
+            centers: frozen,
+            periodic,
+            ..
+        } => {
+            assert_eq!(
+                frozen.nrows(),
+                centers.nrows(),
+                "metadata stores unexpanded centers"
+            );
+            assert_eq!(periodic.as_ref().unwrap()[0], Some(TAU));
+        }
+        other => panic!("expected Matern metadata, got {other:?}"),
     }
 }

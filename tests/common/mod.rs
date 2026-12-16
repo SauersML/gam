@@ -2,6 +2,7 @@
 //! through the library and the `gam` binary, and predictions at new points.
 
 pub(crate) mod coverage;
+pub(crate) mod recovery;
 #[path = "misc/smooth_truth_scoring.rs"]
 pub(crate) mod smooth_truth_scoring;
 
@@ -64,7 +65,10 @@ pub(crate) fn dataset(columns: &[(&str, &[f64])]) -> EncodedDataset {
 }
 
 /// The terms that `formula` builds on `data`.
-pub(crate) fn term_spec(formula: &str, data: &EncodedDataset) -> Result<TermCollectionSpec, String> {
+pub(crate) fn term_spec(
+    formula: &str,
+    data: &EncodedDataset,
+) -> Result<TermCollectionSpec, String> {
     let parsed = parse_formula(formula).map_err(|error| error.to_string())?;
     build_termspec(&parsed.terms, data, &data.column_map(), &mut Vec::new())
         .map_err(|error| error.to_string())
@@ -81,6 +85,15 @@ pub(crate) fn fit_standard(
         Ok(FitResult::Standard(fit)) => fit,
         Ok(_) => panic!("`{formula}` did not return the standard fit"),
         Err(error) => panic!("`{formula}` failed: {error:?}"),
+    }
+}
+
+/// The error that refuses `formula`.
+#[track_caller]
+pub(crate) fn refusal(formula: &str, data: &EncodedDataset) -> String {
+    match fit_from_formula(formula, data, &config("gaussian")) {
+        Ok(_) => panic!("`{formula}` was accepted"),
+        Err(error) => error.to_string(),
     }
 }
 

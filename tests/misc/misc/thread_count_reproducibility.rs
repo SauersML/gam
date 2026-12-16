@@ -9,7 +9,8 @@
 //! they only prove the serial path is deterministic. `gaussian_wide` has enough
 //! rows that the dense row contractions (`XᵀWX`, `XᵀWy`) split into several row
 //! blocks and the Rayon row reductions fan out, which is where a fold order
-//! that followed the pool width would show up.
+//! that followed the pool width would show up. `gaussian_tensor` does the same for
+//! the row products of a tensor design and for an end condition.
 
 use std::process::Command;
 
@@ -102,6 +103,10 @@ fn print_child_result(kind: &str) {
             config.family = Some("gaussian".into());
             "y ~ s(x1, k=12) + s(x2, k=12) + s(x3, k=12)"
         }
+        "gaussian_tensor" => {
+            config.family = Some("gaussian".into());
+            "y ~ te(x1, x2, k=5) + s(x3, bc=anchored)"
+        }
         "binomial" => {
             config.family = Some("binomial".into());
             "y ~ s(x, k=10)"
@@ -114,7 +119,7 @@ fn print_child_result(kind: &str) {
         }
         _ => panic!("unknown child fixture"),
     };
-    let dataset = if kind == "gaussian_wide" {
+    let dataset = if kind.starts_with("gaussian_") {
         wide_data()
     } else {
         data(kind)
@@ -148,6 +153,11 @@ fn thread_count_fit_child_gaussian_wide() {
 }
 
 #[test]
+fn thread_count_fit_child_gaussian_tensor() {
+    print_child_result("gaussian_tensor");
+}
+
+#[test]
 fn thread_count_fit_child_binomial() {
     print_child_result("binomial");
 }
@@ -163,7 +173,7 @@ fn fits_are_bit_identical_across_rayon_thread_counts_and_runs() {
     let (_, module) = module_path!()
         .split_once("::")
         .expect("this test is a module of the suite binary");
-    for kind in ["gaussian", "gaussian_wide", "binomial", "survival"] {
+    for kind in ["gaussian", "gaussian_wide", "gaussian_tensor", "binomial", "survival"] {
         let mut baseline = None;
         for threads in [1, 2, 8] {
             for run in 0..2 {

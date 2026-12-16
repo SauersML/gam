@@ -1,0 +1,43 @@
+//! One check for every smooth with a known truth.
+
+use super::dataset;
+use super::smooth_truth_scoring::{FAMILY_WISE_ALPHA, fit_and_score, probe_matrix};
+use gam::test_support::rng::TestRng;
+
+/// The mean of the response at a row of covariates.
+pub(crate) type Truth = fn(&[f64]) -> f64;
+
+/// Fit each formula to its truth at the rows `train` plus noise of size `sd`, and
+/// require that the band of the fit covers the truth at the rows `probes`. The rows
+/// hold the covariates `names`; the response is `y`. The cases share one false alarm
+/// rate.
+#[track_caller]
+pub(crate) fn assert_recovery(
+    names: &[&str],
+    train: &[Vec<f64>],
+    probes: &[Vec<f64>],
+    sd: f64,
+    cases: &[(&str, Truth)],
+) {
+    let alpha = FAMILY_WISE_ALPHA / cases.len() as f64;
+    let covariates: Vec<Vec<f64>> =
+        (0..names.len()).map(|j| train.iter().map(|row| row[j]).collect()).collect();
+    let with_response: Vec<Vec<f64>> =
+        probes.iter().map(|row| row.iter().copied().chain([0.0]).collect()).collect();
+    let mut failures = Vec::new();
+    for &(formula, truth) in cases {
+        let signal: Vec<f64> = train.iter().map(|row| truth(row)).collect();
+        let expected: Vec<f64> = probes.iter().map(|row| truth(row)).collect();
+        let mut rng = TestRng::new(4377);
+        let y: Vec<f64> = signal.iter().map(|mean| mean + sd * rng.normal()).collect();
+        let mut columns: Vec<(&str, &[f64])> =
+            names.iter().copied().zip(covariates.iter().map(Vec::as_slice)).collect();
+        columns.push(("y", &y));
+        let data = dataset(&columns);
+        let at = probe_matrix(&with_response);
+        if let Err(error) = fit_and_score(formula, &data, &at, &expected, &signal, alpha) {
+            failures.push(format!("`{formula}` on {} rows: {error}", train.len()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
