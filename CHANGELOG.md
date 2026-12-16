@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **`bounded()` works in a model without an intercept.** Such a fit centred its columns although
+  nothing took up their means, and then took the means out of the first coefficient:
+  `y ~ 0 + z + bounded(x, min=0, max=2)` had a wrong slope of `z`.
+
 - **A default smooth grows also when a smoothing parameter runs to its limit.** The basis of a
   default smooth grows while the criterion certifies that a larger one is better. A fit whose
   penalty was best at infinity recorded no error bound for its criterion, so it was never compared
