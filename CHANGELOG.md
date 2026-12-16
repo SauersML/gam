@@ -183,6 +183,11 @@
   scatter around one point. It has no upper bound on the curvature, integrates the unknown center
   out of the likelihood, counts `weights`, and refuses responses that reach around the sphere or
   to the end of hyperbolic space.
+  In 20 simulated settings of 4,000 samples each (20 to 240 responses in 1 to 3 dimensions,
+  curvatures -2, 0 and 2.5) the 95% interval held the truth in 93.9% to 98.9% of the samples that
+  it answered. The lowest is 20 responses at 2.5. The highest is 20 widely spread responses at -2,
+  where it refused 2,282 of the 4,000; it refused 537 and 316 in two other settings at -2, and at
+  most 171 in the rest.
 
 - **An array is read in the order of the training table also when the columns there are named
   `x0`, `x1`, ….** `Model.predict` read an array without names as `x0`, `x1`, … whenever these
