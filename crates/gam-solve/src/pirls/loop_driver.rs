@@ -1444,10 +1444,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // gradient = Qs^T X^T (w * residual) (composed)
             let xt_wr = x_original.apply_transpose(&weighted_residual);
             let gradient_data = to_active_basis(xt_wr);
-            let score_operands = [
-                to_active_basis(x_original.apply_transpose(&(&finalmu * &priorweights_owned))),
-                to_active_basis(x_original.apply_transpose(&(&y * &priorweights_owned))),
-            ];
+            let xt_w_eta =
+                to_active_basis(x_original.apply_transpose(&(&finalmu * &priorweights_owned)));
+            let xt_w_y = &xt_w_eta - &gradient_data;
+            let score_operands = [xt_w_eta, xt_w_y];
             let deviance = calculate_deviance_from_eta(
                 y,
                 &final_eta,

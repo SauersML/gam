@@ -1284,11 +1284,10 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         }
 
         let z = &self.lastz;
-        // The score's operands `XᵀWη` and `XᵀWz`, for the natural gradient
-        // scale: the score is their difference and cancels at the optimum, so
-        // the scale is built from them rather than from it (#3339). The
-        // residual buffer holds each weighted operand in turn before the score
-        // residual below overwrites it.
+        // The score's operands `XᵀWη` and `XᵀWz` set the natural gradient scale:
+        // the score is their difference and cancels at the optimum (#3339). Only
+        // their norms are read, so `XᵀWz` is `XᵀWη` less the score, not a third
+        // pass over the rows.
         ndarray::Zip::from(&mut self.workspace.weighted_residual)
             .and(&self.workspace.eta_buf)
             .and(&self.lastweights)
@@ -1296,13 +1295,6 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
                 *wr = eta * wi;
             });
         let xt_w_eta = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
-        ndarray::Zip::from(&mut self.workspace.weighted_residual)
-            .and(z)
-            .and(&self.lastweights)
-            .par_for_each(|wr, &zi, &wi| {
-                *wr = zi * wi;
-            });
-        let xt_w_z = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
         // Single-pass score residual: W(eta - z).
         ndarray::Zip::from(&mut self.workspace.weighted_residual)
             .and(&self.workspace.eta_buf)
@@ -1312,6 +1304,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
                 *wr = (eta - zi) * wi;
             });
         let mut gradient = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
+        let xt_w_z = &xt_w_eta - &gradient;
         let s_beta = self.penalty.apply(beta.as_ref());
         let gradient_natural_scale = penalized_gradient_natural_scale(&xt_w_eta, &xt_w_z, &s_beta);
         gradient += &s_beta;
