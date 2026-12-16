@@ -120,6 +120,10 @@ pub(crate) fn pullback_labeled_outer_eval(
         result.gradient = Array1::<f64>::zeros(layout.initial_rho.len());
     } else {
         result.gradient = aggregate_labeled_gradient(&result.gradient, layout)?;
+        gam_solve::estimate::outer_eval_capture::fold_certificate_parts(
+            &layout.all_to_outer(),
+            layout.initial_rho.len(),
+        );
     }
     if eval_mode == EvalMode::ValueGradientHessian {
         result.outer_hessian = match result.outer_hessian {

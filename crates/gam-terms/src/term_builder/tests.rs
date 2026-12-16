@@ -206,9 +206,7 @@ fn measure_jet_reml_selects_the_representer_range_by_default_2761() {
 /// numeric marker `0.0`, so an explicit `length_scale=0` / `s=0` accepted by
 /// the formula path became indistinguishable from an omitted option and was
 /// silently swapped for the data-derived seed. For `curv` it was worse: the
-/// explicit value set `length_scale_fixed`, pinning ℓ at the auto seed. The
-/// descriptor path (`smooth_overrides`) already refuses these values; the
-/// formula path must too, while an omitted option still selects auto.
+/// explicit value set `length_scale_fixed`, pinning ℓ at the auto seed.
 #[test]
 fn explicit_zero_kernel_range_or_order_is_rejected_not_read_as_auto_3764() {
     let ds = continuous_dataset(
@@ -3758,6 +3756,29 @@ fn random_effect_flavour_refuses_the_basis_options_it_cannot_honour_2791() {
     );
 }
 
+/// Of two columns of numbers either could be the group of a random line. Only `group()` says which.
+/// The first one was taken, so `s(time, subject, bs="re")` fitted a line in `subject` for every time.
+#[test]
+fn a_random_line_in_two_numeric_columns_needs_its_group_named() {
+    let rows = (0..30).map(|i| vec![0.0, f64::from(2000 + i % 3), f64::from(i) / 29.0]).collect();
+    let ds = continuous_dataset(&["y", "year", "x"], rows);
+    let build = |formula: &str| {
+        let parsed = parse_formula(formula).expect("the formula parses");
+        build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut Vec::new())
+    };
+    let unclear = build("y ~ s(x, year, bs=re)").expect_err("the group is unclear").to_string();
+    assert!(unclear.contains("group(year)"), "{unclear}");
+    for formula in
+        ["y ~ group(year) + s(x, year, bs=re)", "y ~ group(year) + s(year, x, bs=re)"]
+    {
+        let spec = build(formula).expect("group() names the group");
+        let SmoothBasisSpec::FactorSmooth { spec } = &spec.smooth_terms[0].basis else {
+            panic!("{formula}: expected a factor smooth");
+        };
+        assert_eq!((spec.group_col, spec.continuous_cols.clone()), (1, vec![2]), "{formula}");
+    }
+}
+
 #[test]
 fn factor_by_smooth_plus_bare_categorical_does_not_duplicate_factor_block() {
     let ds = factor_dataset_l3();
@@ -5395,6 +5416,35 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
     );
 }
 
+/// At a kernel range far below the centre spacing the squares of the tension Gram's entries are
+/// below the smallest positive number. The fit gets the block at Frobenius norm one there too.
+#[test]
+fn a_short_range_matern_tension_penalty_has_unit_norm() {
+    let centers = array![[0.0], [0.15], [0.4], [0.5505], [0.8], [1.0]];
+    for scaled_spacing in [100.0, 210.0, 250.0, 300.0, 350.0, 400.0] {
+        let filtered = crate::smooth::matern_operator_penalty_triplet_at_length_scale(
+            centers.view(),
+            None,
+            None,
+            crate::basis::MaternNu::FiveHalves,
+            false,
+            None,
+            5.0_f64.sqrt() * 0.15 / scaled_spacing,
+        )
+        .expect("Matérn operator triplet");
+        let tension = filtered
+            .active
+            .iter()
+            .find(|penalty| matches!(penalty.info.source, PenaltySource::OperatorTension))
+            .expect("tension block");
+        let norm = tension.matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-12,
+            "κr = {scaled_spacing}: the tension block has Frobenius norm {norm:e}"
+        );
+    }
+}
+
 fn smooth_option_dataset() -> Dataset {
     continuous_dataset(
         &["y", "x", "z"],
@@ -6204,6 +6254,57 @@ fn term_prediction_columns_match_the_full_prediction_design() {
     let columns = crate::smooth::build_term_prediction_columns(grid.view(), &frozen, "s(x)")
         .expect("s(x) must not build s(z)");
     assert_eq!(columns, reference);
+}
+
+/// `te(x, z)` and the curves of the groups are fitted beside `matern(x)`, so they are kept
+/// orthogonal to its columns. When a search moves its length scale, its new columns count: with
+/// the correction for the old ones the model holds part of the curve twice.
+///
+/// With six values of `x` the tensor contains every function of `x`, and its shared directions
+/// are deleted instead. The columns of `matern(x)` turn inside that space all the same.
+#[test]
+fn a_moved_smooth_takes_along_the_smooths_that_gave_up_columns_to_it() {
+    use crate::smooth as sm;
+    let train = prediction_design_dataset(160);
+    let mut coarse = train.clone();
+    coarse.values.column_mut(1).mapv_inplace(|x| (5.0 * x).round() / 5.0);
+    for (train, formula, expected) in [
+        (&train, "y ~ matern(x, centers=8) + te(x, z, k=5) + s(x, g, bs=fs, k=5, double_penalty=false)", 2),
+        (&coarse, "y ~ matern(x, centers=4) + te(x, z, k=6)", 1),
+    ] {
+        let data = train.values.view();
+        let spec = build_formula(formula, train);
+        let fitted = sm::build_term_collection_design(data, &spec).expect("training design");
+        let mut moved = sm::freeze_term_collection_from_design(&spec, &fitted).expect("freeze");
+        let owner = moved
+            .smooth_terms
+            .iter()
+            .position(|term| matches!(term.basis, sm::SmoothBasisSpec::Matern { .. }))
+            .expect("a Matérn smooth");
+        let dependents: Vec<usize> = (0..moved.smooth_terms.len())
+            .filter(|&index| {
+                let chart = &moved.smooth_terms[index].frozen_parametric_residualization;
+                chart.as_ref().is_some_and(|chart| chart.owner_terms.contains(&owner))
+            })
+            .collect();
+        assert_eq!(dependents.len(), expected, "{formula}: they give up columns to `matern(x)`");
+
+        let length = sm::get_spatial_length_scale(&moved, owner).expect("a frozen length scale");
+        sm::set_spatial_length_scale(&mut moved, owner, 0.4 * length).expect("move");
+        let design = sm::build_term_collection_design(data, &moved).expect("moved design");
+        let overlap = |index: usize, columns: &gam_linalg::matrix::DesignMatrix| {
+            let term = &design.smooth.term_designs[index];
+            sm::orthogonality_relative_residual_for_design(term, columns.to_dense().view())
+                .expect("the same rows")
+        };
+        for index in dependents {
+            let name = &moved.smooth_terms[index].name;
+            let old = overlap(index, &fitted.smooth.term_designs[owner]);
+            assert!(old > 1e-4, "{name}: the move has to change the columns, not by {old:e}");
+            let now = overlap(index, &design.smooth.term_designs[owner]);
+            assert!(now <= 1e-8, "{name} still overlaps the moved smooth by {now:e}");
+        }
+    }
 }
 
 #[test]

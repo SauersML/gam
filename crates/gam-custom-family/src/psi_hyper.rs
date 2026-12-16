@@ -409,7 +409,7 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
         evaluation,
         start: selected_candidate,
         refusals,
-    } = evaluate_lowest_mode(family, rho_current, &starts, certify, price)?;
+    } = evaluate_lowest_mode(family, rho_current, &starts, 0, certify, price)?;
 
     if !matches!(eval_mode, EvalMode::ValueOnly) {
         validate_requested_best_mode_derivatives(

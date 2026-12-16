@@ -102,6 +102,7 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
     layout: &PenaltyLabelLayout,
     rho: &Array1<f64>,
     starts: &[Option<&ConstrainedWarmStart>],
+    incumbent: usize,
     rho_prior: &gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
@@ -113,6 +114,7 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
         family,
         rho,
         starts,
+        incumbent,
         |start| {
             let (mut inner, _) =
                 correct_labeled_mode(family, specs, solve_options, layout, rho, start)?;
@@ -134,8 +136,7 @@ pub(crate) struct OuterCriterion<'a> {
     pub(crate) options: &'a BlockwiseFitOptions,
     pub(crate) layout: &'a PenaltyLabelLayout,
     pub(crate) rho_prior: &'a gam_problem::RhoPrior,
-    /// Where a cold evaluation starts: the mode the fit's rule chose, so that dropping the
-    /// history does not change the branch (#2349).
+    /// Where a cold evaluation starts first: the mode the fit's rule chose (#2349).
     pub(crate) canonical_start: Option<&'a ConstrainedWarmStart>,
     pub(crate) store:
         Option<&'a crate::custom_family_persistent_warm_start::PersistentCustomFamilyCache>,
@@ -171,11 +172,7 @@ impl OuterCriterion<'_> {
         if mode != EvalMode::ValueOnly {
             outer.terminal_mode = None;
         }
-        let seed = SeedIdentity::of(if force_cold {
-            self.canonical_start
-        } else {
-            outer.seed_for(rho)
-        });
+        let seed = SeedIdentity::of(outer.seed_for(rho));
         let mut answered = false;
         let priced = match outer.published_at(rho, &seed) {
             Some((published, incumbent_mode_excess)) => match published.answer(mode) {
@@ -202,13 +199,14 @@ impl OuterCriterion<'_> {
             None => {
                 // Its outer Hessian may hold a whole workspace, and this solve needs the room.
                 outer.published = None;
-                let starts: Vec<_> = if force_cold {
-                    std::iter::once(self.canonical_start)
-                        .chain(outer.fixed_starts.iter().map(Option::as_ref))
-                        .collect()
-                } else {
-                    outer.mode_starts_for(rho)
-                };
+                let mut starts = outer.mode_starts_for(rho);
+                let mut incumbent = 0;
+                if force_cold && inner_objective_may_have_several_modes(family) {
+                    starts.insert(0, self.canonical_start);
+                    incumbent = 1;
+                } else if force_cold {
+                    starts = vec![self.canonical_start];
+                }
                 evaluate_labeled_lowest_mode(
                     family,
                     self.specs,
@@ -216,6 +214,7 @@ impl OuterCriterion<'_> {
                     self.layout,
                     rho,
                     &starts,
+                    incumbent,
                     self.rho_prior,
                     mode,
                 )
@@ -365,8 +364,12 @@ pub(crate) struct CustomOuterState {
     pub(crate) last_inner_refusal: Option<CustomFamilyError>,
     /// Raised by the optimizer to leave a stall that the history of modes caused (#2349).
     pub(crate) force_cold_signal: Arc<AtomicBool>,
-    /// Set by the first such signal. Every later evaluation then starts cold, the terminal one
-    /// included, so that the certificate reads the surface the search descended.
+    /// Set by the first such signal. In every later evaluation the canonical start then comes
+    /// before the walk's own mode, which it replaces within a tie. That holds for the terminal
+    /// evaluation too, so that the certificate reads the surface the search descended.
+    ///
+    /// The walk's mode stays among the starts. Without it a trial beside an accepted point could
+    /// publish a higher mode than that point's own, and no step from there was accepted.
     pub(crate) force_cold_latched: bool,
     /// Accepted outer steps, counted by the optimizer.
     pub(crate) accepted_step_signal: Arc<AtomicUsize>,
@@ -556,8 +559,10 @@ impl CustomOuterState {
 
     /// Whether this evaluation starts cold ([`Self::force_cold_latched`]).
     pub(crate) fn take_force_cold(&mut self) -> bool {
-        if self.force_cold_signal.swap(false, Ordering::Relaxed) {
+        if self.force_cold_signal.swap(false, Ordering::Relaxed) && !self.force_cold_latched {
             self.force_cold_latched = true;
+            // The walk's mode won its ties there.
+            self.published = None;
         }
         self.force_cold_latched
     }

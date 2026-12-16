@@ -609,7 +609,6 @@ impl<'a> ConeFrame<'a> {
         lift: Array2<f64>,
         ambient: Array2<f64>,
     ) -> Result<TruncatedLawPieces, String> {
-        let raw_dimension = ambient.nrows();
         let active_dimension = self.transform.ncols();
         let unconstrained_center = constrained.unconstrained_center()?;
         let retained = correction.rows.len();
@@ -634,23 +633,21 @@ impl<'a> ConeFrame<'a> {
             .dot(&self.transform.t());
         let normal_covariance = pulled_rows.dot(&ambient).dot(&pulled_rows.t());
 
-        // `Σ_res = Σ − GWGᵀ`. The constraint-normal block is removed exactly,
-        // so the tangent moves no constraint normal and every point of the rule
-        // below is feasible.
-        let residual_covariance = {
-            let scaled = lift.dot(&normal_covariance);
-            let mut out = ambient;
-            for i in 0..raw_dimension {
-                for j in 0..=i {
-                    let removed = scaled.row(i).dot(&lift.row(j));
-                    out[[i, j]] -= removed;
-                    if i != j {
-                        out[[j, i]] = out[[i, j]];
-                    }
-                }
-            }
-            symmetrize_and_clip_covariance(&out)
-        };
+        // `Σ_res = Σ − GWGᵀ`: the constraint-normal block is removed exactly, so
+        // the tangent moves no constraint normal and every point of the rule below
+        // is feasible. With `C` the raw rows, `G = ΣCᵀW⁻¹` makes it the congruence
+        // `(I − GC)Σ(I − GC)ᵀ`, so with `Σ = FFᵀ` it is the Gram of `F − G(CF)`, and
+        // that is how it is formed. The subtraction rounds at the size of `Σ`; where
+        // the constraint rows carry nearly all of the variance that is far above
+        // `Σ_res` itself, and the block came out indefinite.
+        let ambient_factor = factorize_psd_covariance(
+            &ambient,
+            "survival location-scale ambient covariance",
+        )?
+        .factor;
+        let residual_root = &ambient_factor - &lift.dot(&pulled_rows.dot(&ambient_factor));
+        let residual_covariance =
+            symmetrize_and_clip_covariance(&residual_root.dot(&residual_root.t()));
 
         // `Δ = W − Cov[u]` with both PSD, so `0 ≤ Δ_kk ≤ W_kk`. `Δ` is READ from
         // the correction while `W` is RECONSTRUCTED here from the raw ambient
@@ -2361,5 +2358,64 @@ mod tests {
             refusal.contains("neither the fit's conditional nor its smoothing-corrected"),
             "unexpected refusal: {refusal}"
         );
+    }
+
+    /// Two constraint rows that carry all but `1e-8` of a rank-three law's
+    /// variance. `Σ − GWGᵀ` rounds at `1e-16`, far above the residual's own
+    /// rounding band, so formed by subtraction the residual had an eigenvalue of
+    /// `−1.6e-16` and every prediction from such a fit was refused as indefinite.
+    #[test]
+    fn the_residual_covariance_stays_psd_where_the_cone_carries_the_variance() {
+        let root = array![
+            [0.83, 0.31, 0.0],
+            [-0.42, 0.77, 0.0],
+            [0.57, -0.26, 1.3e-4],
+            [0.19, 0.64, -0.7e-4]
+        ];
+        let ambient = root.dot(&root.t());
+        let center = array![0.1, -0.2, 0.3, 0.4];
+        let mut rows = Array2::<f64>::zeros((2, 4));
+        rows[[0, 0]] = 1.0;
+        rows[[1, 1]] = 1.0;
+        let constraints = LinearInequalityConstraints {
+            a: rows,
+            b: Array1::zeros(2),
+        };
+        let correction =
+            constrained_posterior_correction_from_covariance(&ambient, &center, &constraints)
+                .expect("both rows are liftable")
+                .expect("both rows truncate the law");
+        let constrained = ConstrainedPosteriorGeometry::with_moments(
+            constraints,
+            center.clone(),
+            center,
+            Some(correction.clone()),
+        );
+        let geometry = FitGeometry {
+            coefficient_gauge: Gauge::identity(&[4]),
+            penalized_hessian: Array2::<f64>::eye(4).into(),
+            constrained_posterior: None,
+            working: None,
+        };
+        let frame = ConeFrame::new(&geometry, &constrained, 4).expect("an identity frame");
+        let lift = frame.lift(&correction).expect("the raw lift");
+        let pieces = frame
+            .pieces(&constrained, &correction, lift, ambient)
+            .expect("the law's pieces");
+        let factor = factorize_psd_covariance(&pieces.residual_covariance, "residual")
+            .expect("a covariance's Gram form is positive semidefinite")
+            .factor;
+        assert_eq!(factor.ncols(), 1, "the residual law has one direction left");
+        let tangent = root.column(2);
+        for i in 0..4 {
+            for j in 0..4 {
+                let exact = tangent[i] * tangent[j];
+                assert!(
+                    (pieces.residual_covariance[[i, j]] - exact).abs() <= 1e-6 * 1.69e-8,
+                    "residual[{i}][{j}] = {:e} against {exact:e}",
+                    pieces.residual_covariance[[i, j]]
+                );
+            }
+        }
     }
 }

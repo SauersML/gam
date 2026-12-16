@@ -371,6 +371,7 @@ fn dispersion_joint_hessian_second_directional_matches_the_difference_of_the_fir
             weights: Array1::from_elem(n, 1.0),
             jeffreys_armed: true,
         };
+        assert!(family.exact_newton_joint_hessian_beta_dependent());
         let analytic = family
             .exact_newton_joint_hessian_second_directional_derivative_with_specs(
                 &states_at(0.0),
