@@ -72,12 +72,11 @@
 /// curvature. That routine carries two coordinates `(κ, η)`. The screen has only
 /// `η = ln ℓ`, so the κ blocks are exact zeros and only the η entries are read.
 ///
-/// The evaluator inverts the design's Gram, which the longest ranges make singular. So the
-/// design is first written in coefficients in which a direction can leave without moving the
-/// rest: the unpenalized columns are orthonormal, the penalized ones are orthogonal to them
-/// and carry the identity as their penalty. A direction with Gram eigenvalue `μ` then takes
-/// `½ log(1 + μ/λ)` of the criterion and nothing else, and [`identifiable_subspace_chart_jet`]
-/// drops it once `μ` is negligible.
+/// At the longest ranges the rows hardly see most columns, and still a direction may only leave
+/// where its share of the criterion is zero. So the design is first written in coefficients that
+/// keep the directions apart: the unpenalized columns are orthonormal, the penalized ones are
+/// orthogonal to them and to each other, and their penalty is the identity. A direction whose
+/// column has squared length `μ` then takes `½ log(1 + μ/λ)` of the criterion, at any `μ`.
 fn measure_jet_range_screen_jet(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -85,7 +84,7 @@ fn measure_jet_range_screen_jet(
     spec: &gam_terms::basis::MeasureJetBasisSpec,
     ln_ell: f64,
 ) -> Result<(f64, f64, f64), EstimationError> {
-    use gam_linalg::faer_ndarray::{FaerEigh, FaerQr};
+    use gam_linalg::faer_ndarray::{FaerEigh, FaerQr, FaerSvd};
     let ell = ln_ell.exp();
     if !(ell.is_finite() && ell > 0.0) {
         crate::bail_invalid_estim!(
@@ -126,7 +125,9 @@ fn measure_jet_range_screen_jet(
         crate::bail_invalid_estim!("measure-jet range screen: design and jet shapes disagree");
     }
     // `X = [X₀ | X₁]` with `X₀` the penalty's null space, the affine functions and so the
-    // intercept among them, and `X₁` scaled so that its penalty is the identity.
+    // intercept among them, and `X₁` scaled so that its penalty is the identity. Turning `X₁` to
+    // its right singular vectors leaves that penalty alone and makes the columns orthogonal.
+    // The criterion does not depend on the chart, so the one of this range serves the jets too.
     let (values, vectors) = basis.active_penalties[0]
         .matrix
         .eigh(faer::Side::Lower)
@@ -143,201 +144,42 @@ fn measure_jet_range_screen_jet(
     let (free, _) = rows(&fast_ab(&smooth_design, &vectors.slice(s![.., ..nullity])))
         .qr()
         .map_err(EstimationError::LinearSystemSolveFailed)?;
-    let residualized = |block: &Array2<f64>| {
-        let block = rows(&fast_ab(block, &scaled));
+    let residualized = |block: &Array2<f64>, columns: &Array2<f64>| {
+        let block = rows(&fast_ab(block, columns));
         &block - &fast_ab(&free, &fast_atb(&free, &block))
     };
-    let design = residualized(&smooth_design);
-    let first = residualized(design_first);
-    let second = residualized(design_second);
-    let response = &y * &root;
-    let chart_jet = identifiable_subspace_chart_jet(&design, &first, &second).ok_or_else(|| {
-        EstimationError::InvalidInput(
-            "measure-jet range screen: the representer design identifies no curved direction"
-                .to_string(),
-        )
-    })?;
-    let IdentifiableChartJet {
-        value: transform,
-        first: transform_first,
-        second: transform_second,
-    } = &chart_jet;
-    // `X(ℓ)T(ℓ)` and its first two ℓ-derivatives.
-    let design_first_chart = fast_ab(&first, transform) + fast_ab(&design, transform_first);
-    let design_second_chart = fast_ab(&second, transform)
-        + fast_ab(&first, transform_first) * 2.0
-        + fast_ab(&design, transform_second);
-    let design_chart = fast_ab(&design, transform);
-    // `T(ℓ)ᵀT(ℓ)`, the penalty in this chart, and its first two ℓ-derivatives; each mixed
-    // pair is twice the symmetric part of one product. The free columns take zeros.
-    let bordered = |block: Array2<f64>| {
-        let mut out = Array2::<f64>::zeros((nullity + block.nrows(), nullity + block.ncols()));
-        out.slice_mut(s![nullity.., nullity..]).assign(&((&block + &block.t()) * 0.5));
-        out
+    let (_, _, axes) = residualized(&smooth_design, &scaled)
+        .svd(false, true)
+        .map_err(EstimationError::EigendecompositionFailed)?;
+    let Some(axes) = axes else {
+        crate::bail_invalid_estim!("measure-jet range screen: the design has no singular vectors");
     };
-    let penalty = bordered(fast_atb(transform, transform));
-    let penalty_first = bordered(fast_atb(transform_first, transform) * 2.0);
-    let penalty_second = bordered(
-        fast_atb(transform_first, transform_first) * 2.0
-            + fast_atb(transform_second, transform) * 2.0,
-    );
+    let turned = fast_ab(&scaled, &axes.t().to_owned());
+    let response = &y * &root;
     let still = Array2::<f64>::zeros((n, nullity));
-    let beside = |left: &Array2<f64>, right: &Array2<f64>| {
+    let beside = |left: &Array2<f64>, right: Array2<f64>| {
         ndarray::concatenate![ndarray::Axis(1), left.view(), right.view()]
     };
-    let design = beside(&free, &design_chart);
-    let first = beside(&still, &design_first_chart);
-    let second = beside(&still, &design_second_chart);
-    let kept = design.ncols();
-    let zero_design = Array2::<f64>::zeros((n, kept));
-    let zero_penalty = Array2::<f64>::zeros((kept, kept));
+    let design = beside(&free, residualized(&smooth_design, &turned));
+    let first = beside(&still, residualized(design_first, &turned));
+    let second = beside(&still, residualized(design_second, &turned));
+    let zero_design = Array2::<f64>::zeros((n, p));
+    let zero_penalty = Array2::<f64>::zeros((p, p));
+    let penalty = Array2::from_diag(&Array1::from_shape_fn(p, |column| {
+        if column < nullity { 0.0 } else { 1.0 }
+    }));
     let jet = profiled_gaussian_reml_psi_jet(
         &design,
         &penalty,
         &PsiCoordinateBlocks {
             design_first: [&zero_design, &first],
             design_second: [&zero_design, &zero_design, &second],
-            penalty_first: [&zero_penalty, &penalty_first],
-            penalty_second: [&zero_penalty, &zero_penalty, &penalty_second],
+            penalty_first: [&zero_penalty, &zero_penalty],
+            penalty_second: [&zero_penalty, &zero_penalty, &zero_penalty],
         },
         response.view(),
     )?;
     Ok((jet.value, jet.gradient[1], jet.hessian[1][1]))
-}
-
-/// The chart `T` (`p × k`) that restricts a design to the subspace it actually
-/// identifies, with the Gram the identity there: `(XT)ᵀ(XT) = I`, and its first
-/// two derivatives along the design's `ln ℓ` jet.
-///
-/// ## Why this is needed at all
-///
-/// A Gaussian representer design LOSES RANK as the range grows — that is the
-/// whole reason the range is worth screening — and the profiled evaluator
-/// classifies the penalty in the `XᵀWX` metric (`L⁻¹ S L⁻ᵀ`, `L` the Cholesky
-/// of the Gram). On a rank-deficient design that congruence turns an
-/// exactly-PSD penalty into one with a negative eigenvalue and the evaluation
-/// REFUSES: measured on the gam#2750 fixture, `-8.9e-8` at `ℓ = 0.166` and
-/// `-2.8e-7` at `ℓ = 0.298`. A screen that refuses at exactly the ranges it
-/// exists to reach would report the seed basin as the optimum for the second
-/// time, which is the defect rather than a measurement of it.
-///
-/// The kept directions are the Gram eigendirections above `√ε` of the leading
-/// eigenvalue — the half-mantissa bar, past which a direction cannot survive
-/// being squared into a Gram and inverted back out with any significant digits.
-///
-/// ## Why the chart must move with ℓ (gam#2959)
-///
-/// For an invertible `A`, `T → TA` leaves the profiled criterion exactly
-/// unchanged: `log|Aᵀ Tᵀ(XᵀWX + λS)T A|` and `log|λAᵀTᵀSTA|₊` both pick up
-/// `2 ln|det A|`, which cancels in their difference, and the deviance is
-/// invariant. So the criterion depends on `T` only through its SPAN, the kept
-/// eigenspace of the Gram `G(ℓ) = XᵀX` — and that span rotates with `ℓ`
-/// wherever a direction is dropped. A jet pushed through a frozen `T` differentiates
-/// a criterion on a frozen subspace, which is not the criterion the screen
-/// evaluates at a neighbouring range (#2959 measured V′ 9.620 against a central
-/// difference of 9.635).
-///
-/// The chart used is `T(ℓ) = P(ℓ)·T₀`, with `P` the spectral projector onto the kept
-/// eigenspace and `T₀` the whitened kept eigenvectors at this `ℓ`. It equals `T₀`
-/// here and spans the kept eigenspace at every nearby `ℓ` on the same rank, so by
-/// the invariance above its jet is the criterion's exact jet. The projector's
-/// derivatives follow from `P² = P` and `GP = PG` differentiated twice; in the
-/// eigenbasis of `G`, with `i` kept and `j` dropped,
-///
-/// ```text
-/// Ṗᵢⱼ = Ġᵢⱼ / (λᵢ − λⱼ),     P̈ᵢⱼ = (G̈ + 2(ṖĠ − ĠṖ))ᵢⱼ / (λᵢ − λⱼ),
-/// P̈_KK = −2 (Ṗ²)_KK,        Ṗ_KK = Ṗ_DD = 0,
-/// ```
-///
-/// where `Ġ = ẊᵀX + XᵀẊ` and `G̈ = ẌᵀX + 2ẊᵀẊ + XᵀẌ`. Every denominator spans the
-/// `√ε` cut, `λᵢ > cut ≥ λⱼ`; where it closes, a direction is crossing the cut and
-/// the criterion itself steps there.
-struct IdentifiableChartJet {
-    value: Array2<f64>,
-    first: Array2<f64>,
-    second: Array2<f64>,
-}
-
-fn identifiable_subspace_chart_jet(
-    design: &Array2<f64>,
-    design_first: &Array2<f64>,
-    design_second: &Array2<f64>,
-) -> Option<IdentifiableChartJet> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_ata, fast_atb};
-    let p = design.ncols();
-    if p == 0 {
-        return None;
-    }
-    let gram = fast_ata(design);
-    let (values, vectors) = gam_linalg::faer_ndarray::strict_symmetric_eigh(
-        &gram,
-        // `fast_ata` accumulates one triangle and mirrors it.
-        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-        faer::Side::Lower,
-    )
-    .ok()?;
-    let leading = values.iter().copied().fold(0.0_f64, |a, v| a.max(v));
-    if !(leading.is_finite() && leading > 0.0) {
-        return None;
-    }
-    let cut = leading * f64::EPSILON.sqrt();
-    let kept: Vec<usize> = (0..p).filter(|&i| values[i] > cut).collect();
-    if kept.is_empty() {
-        return None;
-    }
-    let is_kept: Vec<bool> = (0..p).map(|i| values[i] > cut).collect();
-    // The Gram's ℓ-jet in its own eigenbasis.
-    let rotated = fast_ab(design, &vectors);
-    let rotated_first = fast_ab(design_first, &vectors);
-    let rotated_second = fast_ab(design_second, &vectors);
-    let cross = fast_atb(&rotated_first, &rotated);
-    let gram_first = &cross + &cross.t();
-    let cross_second = fast_atb(&rotated_second, &rotated);
-    let gram_second =
-        &cross_second + &cross_second.t() + fast_atb(&rotated_first, &rotated_first) * 2.0;
-    // `Ṗ`: nonzero only on the kept × dropped blocks.
-    let mut projector_first = Array2::<f64>::zeros((p, p));
-    for i in 0..p {
-        for j in 0..p {
-            if is_kept[i] && !is_kept[j] {
-                let entry = gram_first[(i, j)] / (values[i] - values[j]);
-                projector_first[(i, j)] = entry;
-                projector_first[(j, i)] = entry;
-            }
-        }
-    }
-    // `P̈` on the kept columns: the kept × kept block and the dropped × kept block.
-    let commutator = fast_ab(&projector_first, &gram_first) - fast_ab(&gram_first, &projector_first);
-    let projector_square = fast_ab(&projector_first, &projector_first);
-    let mut projector_second_kept = Array2::<f64>::zeros((p, kept.len()));
-    for (column, &k) in kept.iter().enumerate() {
-        for row in 0..p {
-            projector_second_kept[(row, column)] = if is_kept[row] {
-                -2.0 * projector_square[(row, k)]
-            } else {
-                // `P̈` is symmetric, so its dropped × kept entry is the kept × dropped one.
-                (gram_second[(k, row)] + 2.0 * commutator[(k, row)]) / (values[k] - values[row])
-            };
-        }
-    }
-    // `T₀`, `Ṗ T₀` and `P̈ T₀` in the eigenbasis: column `c` reads the projector
-    // derivatives' kept column `kept[c]`, scaled by `λ^{-1/2}`.
-    let mut value = Array2::<f64>::zeros((p, kept.len()));
-    let mut first = Array2::<f64>::zeros((p, kept.len()));
-    let mut second = Array2::<f64>::zeros((p, kept.len()));
-    for (column, &k) in kept.iter().enumerate() {
-        let inverse_root = values[k].sqrt().recip();
-        value[(k, column)] = inverse_root;
-        for row in 0..p {
-            first[(row, column)] = projector_first[(row, k)] * inverse_root;
-            second[(row, column)] = projector_second_kept[(row, column)] * inverse_root;
-        }
-    }
-    Some(IdentifiableChartJet {
-        value: fast_ab(&vectors, &value),
-        first: fast_ab(&vectors, &first),
-        second: fast_ab(&vectors, &second),
-    })
 }
 
 /// The screened range for ONE measure-jet term, in standardized units, or

@@ -3300,6 +3300,17 @@ pub(crate) fn orthogonality_transform_for_design(
     orthogonality_transform_from_cross_and_gram(&constraint_cross, &gram)
 }
 
+/// Orthonormal basis of the coefficients whose realized functions are orthogonal to
+/// `constraint_matrix`, whether the rows tell all of them apart or not.
+pub(crate) fn constraint_nullspace_for_design(
+    design: &DesignMatrix,
+    constraint_matrix: ArrayView2<'_, f64>,
+) -> Result<Array2<f64>, BasisError> {
+    let normalized = unit_normalize_constraint_columns(constraint_matrix, None);
+    let (cross, _) = design_cross_and_gram(design, normalized.view(), None)?;
+    constraint_nullspace(&cross.view(), "constraint_nullspace_for_design")
+}
+
 /// Scale each column of a constraint block to unit L2 norm under the inner
 /// product used to form the identifiability cross — the `weights`-weighted
 /// product when `Some`, the plain product otherwise. A column that is already
