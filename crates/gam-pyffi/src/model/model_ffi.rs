@@ -3100,145 +3100,104 @@ const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
 /// Select a topology by fitting every candidate on a table and ranking their evidence
 /// (`gam_predict::topology_selection`).
 ///
-/// `response` names a response column for response selection (the AUTO formula is built
-/// from the other columns); otherwise `formula` is the caller's, and `latent` names the
-/// latent block each candidate retopologizes. `candidates_json` is a list of
-/// `{"name", "topology"}` with `topology` a `CandidateTopology`; `defaults` says they are
-/// a default portfolio, whose dimension-mismatched members are not candidates.
+/// `candidates_json` is a list of `{"name", "topology"}` with `topology` a
+/// `CandidateTopology`; `defaults` says they are a default portfolio, whose
+/// dimension-mismatched members are not candidates.
 ///
-/// Returns `(result_json, fits, fit_errors)`: the ranking document, the saved bytes of
-/// every ranked candidate's model by name, and the typed exception of every candidate
-/// whose fit failed, by name.
+/// Returns `{"ranked", "failures", "warnings"}`: each ranked candidate with its scores and
+/// its saved `model`, best first, and each failed one with the typed exception of its fit.
 #[pyfunction(signature = (
     headers,
     rows,
+    formula,
     candidates_json,
     defaults,
     score_kind,
     score_scale,
-    config_json = None,
-    response = None,
-    formula = None,
+    config_json,
     latent = None
 ))]
 fn select_topology_table(
     py: Python<'_>,
     headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
+    formula: String,
     candidates_json: &str,
     defaults: bool,
     score_kind: &str,
     score_scale: &str,
-    config_json: Option<String>,
-    response: Option<String>,
-    formula: Option<String>,
+    config_json: String,
     latent: Option<String>,
-) -> PyResult<(String, Vec<(String, Py<PyBytes>)>, Vec<(String, PyObject)>)> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct CandidateDocument {
-        name: String,
-        topology: gam::solver::topology_formula::CandidateTopology,
-    }
+) -> PyResult<Py<PyDict>> {
+    use gam_predict::topology_selection::{
+        TopologyCandidateSource, TopologySelectionRequest, select_topology,
+    };
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
-    let candidates: Vec<CandidateDocument> = serde_json::from_str(candidates_json)
+    let candidates = serde_json::from_str(candidates_json)
         .map_err(|err| py_value_error(format!("select_topology: invalid candidates: {err}")))?;
-    let candidates = candidates
-        .into_iter()
-        .map(|candidate| gam_predict::topology_selection::TopologyCandidate {
-            name: candidate.name,
-            topology: candidate.topology,
-        })
-        .collect();
     let score_kind =
         gam::solver::TopologySelectionScoreKind::from_name(score_kind).map_err(py_value_error)?;
     let score_scale =
         gam::solver::TopologySelectionScoreScale::from_name(score_scale).map_err(py_value_error)?;
     let source = if defaults {
-        gam_predict::topology_selection::TopologyCandidateSource::Defaults
+        TopologyCandidateSource::Defaults
     } else {
-        gam_predict::topology_selection::TopologyCandidateSource::Explicit
+        TopologyCandidateSource::Explicit
     };
-    let selection = detach_py_result(py, "select_topology_table", move || {
-        let formula = match (response, formula) {
-            (Some(response), None) => {
-                gam_predict::topology_selection::auto_topology_formula(&dataset, &response)?.0
-            }
-            (None, Some(formula)) => formula,
-            _ => {
-                return Err(
-                    "select_topology_table takes exactly one of response and formula".to_string()
-                );
-            }
-        };
-        let selection = gam_predict::topology_selection::select_topology(
+    let (result, models, errors) = detach_py_result(py, "select_topology_table", move || {
+        let selection = select_topology(
             &dataset,
-            gam_predict::topology_selection::TopologySelectionRequest {
+            TopologySelectionRequest {
                 formula: &formula,
                 candidates,
                 source,
                 latent: latent.as_deref(),
                 score_kind,
                 score_scale,
-                config_json: config_json.as_deref(),
+                config_json: Some(&config_json),
             },
         )?;
-        let fits = selection
+        let models = selection
             .fits
             .into_iter()
             .map(|(name, model)| model.to_saved_bytes().map(|bytes| (name, bytes)))
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<BTreeMap<_, _>, _>>()
             .map_err(|err| err.to_string())?;
-        Ok((selection.result, fits, selection.fit_errors))
+        Ok((selection.result, models, selection.fit_errors))
     })?;
-    let (result, fits, fit_errors) = selection;
-    let ranked: Vec<serde_json::Value> = result
-        .ranked
-        .into_iter()
-        .map(|row| {
-            serde_json::json!({
-                "name": row.name,
-                "score": row.score,
-                "raw_reml": row.raw_reml,
-                "effective_dim": row.effective_dim,
-                "basis_size": row.basis_size,
-                "n_obs": row.n_obs,
-            })
-        })
-        .collect();
-    let failed: Vec<serde_json::Value> = result
-        .failed
-        .into_iter()
-        .map(|failure| {
-            serde_json::json!({
-                "name": failure.name,
-                "stage": failure.stage.as_str(),
-                "error_type": failure.error_type,
-                "message": failure.message,
-                "evidence_at_failure": failure.evidence_at_failure,
-            })
-        })
-        .collect();
-    let document = serde_json::to_string(&serde_json::json!({
-        "ranked": ranked,
-        "winner_index": result.winner_index,
-        "failed": failed,
-        "warnings": result.warnings,
-    }))
-    .map_err(|err| py_value_error(format!("select_topology_table: serialise: {err}")))?;
-    let fits = fits
-        .into_iter()
-        .map(|(name, bytes)| (name, PyBytes::new(py, &bytes).unbind()))
-        .collect();
-    let fit_errors = fit_errors
-        .into_iter()
-        .map(|(name, error)| {
-            let exception = workflow_error_to_pyerr(py, error);
-            (name, exception.into_value(py).into_any())
-        })
-        .collect();
-    Ok((document, fits, fit_errors))
+    let mut errors: BTreeMap<_, _> = errors.into_iter().collect();
+    let ranked = PyList::empty(py);
+    for row in result.ranked {
+        let entry = PyDict::new(py);
+        entry.set_item("model", models.get(&row.name).map(|bytes| PyBytes::new(py, bytes)))?;
+        entry.set_item("name", row.name)?;
+        entry.set_item("score", row.score)?;
+        entry.set_item("raw_reml", row.raw_reml)?;
+        entry.set_item("effective_dim", row.effective_dim)?;
+        entry.set_item("basis_size", row.basis_size)?;
+        entry.set_item("n_obs", row.n_obs)?;
+        ranked.append(entry)?;
+    }
+    let failures = PyList::empty(py);
+    for failure in result.failed {
+        let entry = PyDict::new(py);
+        let error = errors
+            .remove(&failure.name)
+            .map(|error| workflow_error_to_pyerr(py, error).into_value(py));
+        entry.set_item("error", error)?;
+        entry.set_item("name", failure.name)?;
+        entry.set_item("stage", failure.stage.as_str())?;
+        entry.set_item("error_type", failure.error_type)?;
+        entry.set_item("message", failure.message)?;
+        entry.set_item("evidence_at_failure", failure.evidence_at_failure)?;
+        failures.append(entry)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("ranked", ranked)?;
+    out.set_item("failures", failures)?;
+    out.set_item("warnings", result.warnings)?;
+    Ok(out.unbind())
 }
 
 /// Select a skip-transcoder style integer rank in `[0, max_rank]` with the
@@ -3349,120 +3308,27 @@ fn select_rank_with_profiled_hyperparameters(
     })
 }
 
-/// Solve the stacking-of-predictive-distributions weight problem over retained
-/// topology candidates (#768). `names` aligns with the columns of the
-/// row-major held-out log-predictive-density table `log_density_rows` (each
-/// inner vector is one held-out observation row over candidates). Returns a
-/// JSON object `{ "weights": {name: w}, "mean_log_score": f, "iterations": k }`
-/// where the weights are the simplex maximiser of the held-out mean log-score.
-/// Candidates with no finite held-out density are rejected and zero-weighted.
-#[pyfunction]
-fn stacking_weights_from_log_density(
-    names: Vec<String>,
-    log_density_rows: Vec<Vec<f64>>,
-) -> PyResult<String> {
-    if names.is_empty() {
-        return Err(py_value_error(
-            "stacking_weights_from_log_density: at least one candidate name is required"
-                .to_string(),
-        ));
-    }
-    let n_cand = names.len();
-    if log_density_rows.is_empty() {
-        return Err(py_value_error(
-            "stacking_weights_from_log_density: at least one held-out row is required".to_string(),
-        ));
-    }
-    let n_rows = log_density_rows.len();
-    let mut table = Array2::<f64>::zeros((n_rows, n_cand));
-    for (i, row) in log_density_rows.iter().enumerate() {
-        if row.len() != n_cand {
-            return Err(py_value_error(format!(
-                "stacking_weights_from_log_density: row {i} has {} entries but {n_cand} candidates",
-                row.len()
-            )));
-        }
-        for (k, &value) in row.iter().enumerate() {
-            table[[i, k]] = value;
-        }
-    }
-    let solved = gam::solver::evidence::solve_stacking_weights(
-        table.view(),
-        gam::solver::evidence::StackingConfig::default(),
-    )
-    .map_err(|err| py_value_error(err.to_string()))?;
-    let weights_by_name: serde_json::Map<String, serde_json::Value> = names
-        .iter()
-        .zip(solved.weights.iter())
-        .map(|(name, &w)| (name.clone(), serde_json::json!(w)))
-        .collect();
-    let out = serde_json::json!({
-        "weights": weights_by_name,
-        "mean_log_score": solved.mean_log_score(),
-        "iterations": solved.iterations,
-    });
-    serde_json::to_string(&out).map_err(|err| {
-        py_value_error(format!(
-            "stacking_weights_from_log_density: serialise: {err}"
-        ))
-    })
-}
-
-/// Topology stacking from the raw per-candidate held-out predictive moments
-/// (#768). Migrated CORE-MATH from `gamfit._select_topology.stack_topologies`:
-/// recovers each candidate's per-point predictive σ by inverting its
-/// `[lower, upper]` observation interval at coverage `interval_level`, forms the
-/// held-out Gaussian log-density table, and solves for the simplex stacking
-/// weights. `means`, `lowers`, and `uppers` are indexed `[candidate][row]`, one
-/// inner list per name. Non-scorable rows (σ ≤ 0 or non-finite mean/σ) carry no
-/// density and are dropped by the solve, exactly as the old Python code did.
-/// Returns the SAME JSON shape as `stacking_weights_from_log_density`:
-/// `{ "weights": {name: w}, "mean_log_score": f, "iterations": k }`.
+/// The stacking weight of each candidate and the mixture's held-out mean log score, from
+/// each candidate's predictive mean and `interval_level` observation band at the rows of `y`.
 #[pyfunction]
 fn stack_topologies_gaussian(
     py: Python<'_>,
-    names: Vec<String>,
     y: Vec<f64>,
     means: Vec<Vec<f64>>,
     lowers: Vec<Vec<f64>>,
     uppers: Vec<Vec<f64>>,
     interval_level: f64,
-) -> PyResult<String> {
-    if names.is_empty() {
-        return Err(py_value_error(
-            "stack_topologies_gaussian: at least one candidate name is required".to_string(),
-        ));
-    }
-    if means.len() != names.len() {
-        return Err(py_value_error(format!(
-            "stack_topologies_gaussian: {} names but {} candidate mean columns",
-            names.len(),
-            means.len()
-        )));
-    }
-    let solved = py
-        .detach_on_pool(|| {
-            gam::solver::topology_stack_gaussian::stack_topologies_gaussian(
-                &y,
-                &means,
-                &lowers,
-                &uppers,
-                interval_level,
-            )
-        })
-        .map_err(|err| py_value_error(format!("stack_topologies_gaussian: {err}")))?;
-    let weights_by_name: serde_json::Map<String, serde_json::Value> = names
-        .iter()
-        .zip(solved.weights.iter())
-        .map(|(name, &w)| (name.clone(), serde_json::json!(w)))
-        .collect();
-    let out = serde_json::json!({
-        "weights": weights_by_name,
-        "mean_log_score": solved.mean_log_score(),
-        "iterations": solved.iterations,
-    });
-    serde_json::to_string(&out)
-        .map_err(|err| py_value_error(format!("stack_topologies_gaussian: serialise: {err}")))
+) -> PyResult<(Vec<f64>, f64)> {
+    let solved = detach_py_result(py, "stack_topologies_gaussian", move || {
+        gam::solver::topology_stack_gaussian::stack_topologies_gaussian(
+            &y,
+            &means,
+            &lowers,
+            &uppers,
+            interval_level,
+        )
+    })?;
+    Ok((solved.weights.to_vec(), solved.mean_log_score()))
 }
 
 /// Stacked response-scale predictive mean `Σ_k w_k μ_k(x)` over the candidates a

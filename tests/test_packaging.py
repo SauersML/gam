@@ -125,7 +125,6 @@ LOAD_PATH_MODULES = (
     "gamfit/_diagnostics.py",
     "gamfit/_equivariant.py",
     "gamfit/_protocol.py",
-    "gamfit/_select_topology.py",
     "gamfit/_sheaf.py",
     "gamfit/identifiability.py",
     "gamfit/diagnostics/__init__.py",

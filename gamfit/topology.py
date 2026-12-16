@@ -1,15 +1,23 @@
-"""Topology candidates for latent-coordinate fits, and data-driven topology selection.
+"""Topology candidates, and data-driven choice between them.
 
 The constructors (:func:`Circle`, :func:`Cylinder`, :func:`Torus`,
 :func:`Sphere`, :func:`EuclideanPatch`) return smooth descriptors for common
-closed and open latent geometries; :func:`select_topology` and
-:class:`TopologyAutoSelector` score such candidates against data.
+closed and open geometries. :func:`select_topology` fits such candidates and
+ranks their evidence; :func:`stack_topologies` mixes their predictions.
 """
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
+from ._binding import rust_module
+from ._exceptions import map_exception
+from ._fit_request import fit_request, fit_table
+from ._model import Model
+from ._tables import coerce_numeric_vector, normalize_table, table_columns
 from .smooth import (
     BSpline,
     Duchon,
@@ -22,18 +30,13 @@ from .smooth import (
 
 
 __all__ = [
-    "BasisSpec",
     "Circle",
     "Cylinder",
     "EuclideanPatch",
-    "ScoreKind",
-    "ScoreScale",
-    "SelectTopologyResult",
+    "RankedTopology",
     "Sphere",
-    "TopologyAutoSelector",
-    "TopologyAutoSelectorRank",
-    "TopologyAutoSelectorResult",
     "TopologyCandidateFailure",
+    "TopologySelection",
     "TopologySelectionError",
     "TopologyStack",
     "Torus",
@@ -42,63 +45,12 @@ __all__ = [
 ]
 
 
-def _make_topology(
-    kind: Literal["circle", "cylinder", "torus", "sphere", "euclidean_patch"],
-    **opts: Any,
+def _periodic_tensor(
+    periodic: tuple[bool, bool], n_knots: tuple[int, int], **common: Any
 ) -> Smooth:
-    common = {
-        "name": opts["name"],
-        "by": opts["by"],
-        "double_penalty": opts["double_penalty"],
-        "shape_constraint": opts["shape_constraint"],
-    }
-
-    if kind == "circle":
-        return PeriodicSplineCurve(
-            n_knots=int(opts["n_knots"]),
-            degree=int(opts["degree"]),
-            output_dim=int(opts["output_dim"]),
-            penalty_order=int(opts["penalty_order"]),
-            **common,
-        )
-
-    if kind in {"cylinder", "torus"}:
-        periodic = (True, kind == "torus")
-        spec: Smooth = TensorBSpline(
-            marginals=[BSpline(periodic=value) for value in periodic],
-            **common,
-        )
-        setattr(spec, "_gamfit_topology_dim", 2)
-        setattr(spec, "_gamfit_tensor_k", tuple(int(value) for value in opts["n_knots"]))
-        setattr(spec, "_gamfit_tensor_periods", tuple("2*pi" if value else None for value in periodic))
-        setattr(spec, "_gamfit_tensor_identifiability", "sum_tozero")
-        return spec
-
-    if kind == "sphere":
-        spec = _SphereSmooth(
-            n_centers=int(opts["n_knots"]),
-            penalty_order=int(opts["penalty_order"]),
-            kernel=str(opts["kernel"]),
-            radians=bool(opts["radians"]),
-            **common,
-        )
-        setattr(spec, "_gamfit_topology_dim", 2)
-        return spec
-
-    if kind == "euclidean_patch":
-        d = int(opts["d"])
-        centers = opts["centers"]
-        spec = Duchon(
-            centers=int(opts["n_centers"]) if centers is None and d == 1 else centers,
-            m=int(opts["m"]),
-            length_scale=opts["length_scale"],
-            periodic_per_axis=None,
-            **common,
-        )
-        setattr(spec, "_gamfit_topology_dim", d)
-        return spec
-
-    raise AssertionError(f"unknown topology kind: {kind}")
+    spec = TensorBSpline(marginals=[BSpline(periodic=axis) for axis in periodic], **common)
+    spec._gamfit_tensor_k = n_knots
+    return spec
 
 
 def Circle(
@@ -121,10 +73,19 @@ def Circle(
     Returns
     -------
     Smooth
-        ``PeriodicSplineCurve`` descriptor suitable for
-        :func:`gamfit.topology.select_topology` candidates or ``smooths=`` mappings.
+        ``PeriodicSplineCurve`` descriptor, for :func:`select_topology`
+        candidates or ``smooths=`` mappings.
     """
-    return _make_topology("circle", name=name, n_knots=n_knots, degree=degree, penalty_order=penalty_order, output_dim=output_dim, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
+    return PeriodicSplineCurve(
+        name=name,
+        n_knots=n_knots,
+        degree=degree,
+        penalty_order=penalty_order,
+        output_dim=output_dim,
+        by=by,
+        double_penalty=double_penalty,
+        shape_constraint=shape_constraint,
+    )
 
 
 def Cylinder(
@@ -145,7 +106,14 @@ def Cylinder(
     Smooth
         ``TensorBSpline`` descriptor with periodicity ``(True, False)``.
     """
-    return _make_topology("cylinder", name=name, n_knots=n_knots, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
+    return _periodic_tensor(
+        (True, False),
+        n_knots,
+        name=name,
+        by=by,
+        double_penalty=double_penalty,
+        shape_constraint=shape_constraint,
+    )
 
 
 def Torus(
@@ -166,7 +134,14 @@ def Torus(
     Smooth
         ``TensorBSpline`` descriptor with periodicity ``(True, True)``.
     """
-    return _make_topology("torus", name=name, n_knots=n_knots, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
+    return _periodic_tensor(
+        (True, True),
+        n_knots,
+        name=name,
+        by=by,
+        double_penalty=double_penalty,
+        shape_constraint=shape_constraint,
+    )
 
 
 def Sphere(
@@ -189,7 +164,16 @@ def Sphere(
     Smooth
         Spherical smooth descriptor.
     """
-    return _make_topology("sphere", name=name, n_knots=n_knots, penalty_order=penalty_order, kernel=kernel, radians=radians, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
+    return _SphereSmooth(
+        name=name,
+        n_centers=n_knots,
+        penalty_order=penalty_order,
+        kernel=kernel,
+        radians=radians,
+        by=by,
+        double_penalty=double_penalty,
+        shape_constraint=shape_constraint,
+    )
 
 
 def EuclideanPatch(
@@ -215,22 +199,291 @@ def EuclideanPatch(
     Smooth
         Duchon smooth descriptor marked with the requested Euclidean dimension.
     """
-    return _make_topology("euclidean_patch", d=d, name=name, n_centers=n_centers, centers=centers, m=m, length_scale=length_scale, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
+    spec = Duchon(
+        name=name,
+        centers=n_centers if centers is None and d == 1 else centers,
+        m=m,
+        length_scale=length_scale,
+        by=by,
+        double_penalty=double_penalty,
+        shape_constraint=shape_constraint,
+    )
+    spec._gamfit_topology_dim = d
+    return spec
 
 
-# The selector builds its candidates from the constructors above, so it is
-# imported after they are defined.
-from ._select_topology import (  # noqa: E402
-    BasisSpec,
-    ScoreKind,
-    ScoreScale,
-    SelectTopologyResult,
-    TopologyAutoSelector,
-    TopologyAutoSelectorRank,
-    TopologyAutoSelectorResult,
-    TopologyCandidateFailure,
-    TopologySelectionError,
-    TopologyStack,
-    select_topology,
-    stack_topologies,
-)
+#: The topologies a race can name, each with its constructor's defaults. The
+#: Euclidean one takes any number of covariates and the engine's own centers.
+_BY_NAME: dict[str, Callable[[], Smooth]] = {
+    "euclidean": Duchon,
+    "circle": Circle,
+    "sphere": Sphere,
+    "torus": Torus,
+    "cylinder": Cylinder,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class TopologyCandidateFailure:
+    """A candidate that could not be ranked, and why.
+
+    ``stage`` is ``"assembly"``, ``"fit"`` or ``"evidence"``. ``error`` is the
+    exception of a failed fit; its ``checkpoint``, when it has one, resumes the
+    fit.
+    """
+
+    name: str
+    stage: str
+    error_type: str
+    message: str
+    evidence_at_failure: float | None
+    error: BaseException | None
+
+
+class TopologySelectionError(ValueError):
+    """No candidate could be ranked; ``failures`` says why for each."""
+
+    def __init__(self, failures: Sequence[TopologyCandidateFailure]) -> None:
+        self.failures = tuple(failures)
+        super().__init__(
+            "no topology candidate produced a converged selectable fit: "
+            + "; ".join(f"{f.name} [{f.stage}]: {f.message}" for f in self.failures)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RankedTopology:
+    """One candidate's converged fit and its evidence; the lowest score wins."""
+
+    name: str
+    score: float
+    raw_reml: float
+    effective_dim: float
+    basis_size: int
+    n_obs: int
+    model: Model
+
+
+@dataclass(frozen=True, slots=True)
+class TopologySelection:
+    """What :func:`select_topology` found.
+
+    ``ranked`` is best first. ``warnings`` says when the REML, LAML and
+    Tierney-Kadane scores would order the candidates differently.
+    """
+
+    ranked: tuple[RankedTopology, ...]
+    failures: tuple[TopologyCandidateFailure, ...]
+    warnings: tuple[str, ...]
+
+    @property
+    def winner(self) -> RankedTopology:
+        return self.ranked[0]
+
+
+def select_topology(
+    data: Any,
+    formula: str,
+    candidates: Sequence[str | Smooth | tuple[str, Smooth]] | None = None,
+    *,
+    latent: str | None = None,
+    score: Literal["reml", "laml", "tk"] = "reml",
+    score_scale: Literal["per_observation", "raw"] = "per_observation",
+    **fit_options: Any,
+) -> TopologySelection:
+    """Fit every candidate topology and rank their evidence.
+
+    Parameters
+    ----------
+    data:
+        Table-like input accepted by :func:`gamfit.fit`.
+    formula:
+        A formula whose ``s(..., type=AUTO)`` term each candidate fills in, or
+        just a response column name: one smooth over every column that the
+        response and the options (``weights=``, ``offset=``, ...) do not use.
+    candidates:
+        Topology names (``"euclidean"``, ``"circle"``, ``"sphere"``,
+        ``"torus"``, ``"cylinder"``), smooths from this module, or
+        ``(name, smooth)`` pairs. The default is every named topology that
+        takes the term's number of covariates.
+    latent:
+        With ``latents=``, the latent whose manifold is raced: each candidate's
+        name becomes its ``manifold``. Needed only when there are several.
+    score:
+        ``"tk"`` adds the Tierney-Kadane null-space normalizer to the raw REML
+        score, which matters when the candidates' null spaces differ in size.
+    score_scale:
+        ``"per_observation"`` or ``"raw"``.
+    **fit_options:
+        Options of :func:`gamfit.fit`, the same for every candidate.
+
+    Raises
+    ------
+    TopologySelectionError
+        If no candidate could be ranked.
+    """
+    request = fit_request(fit_options, caller="select_topology")
+    headers, rows, table_kind = (
+        fit_table(data, formula, request) if "~" in formula else normalize_table(data)
+    )
+    request["training_table_kind"] = table_kind
+    try:
+        outcome = rust_module().select_topology_table(
+            headers,
+            rows,
+            formula,
+            json.dumps([_candidate(item) for item in candidates or _BY_NAME]),
+            candidates is None,
+            score,
+            score_scale,
+            json.dumps(request),
+            latent,
+        )
+    except Exception as exc:
+        raise map_exception(exc) from exc
+    failures = tuple(TopologyCandidateFailure(**failure) for failure in outcome["failures"])
+    if not outcome["ranked"]:
+        raise TopologySelectionError(failures)
+    ranked = []
+    for row in outcome["ranked"]:
+        model = Model(_model_bytes=row.pop("model"), _training_table_kind=table_kind)
+        ranked.append(RankedTopology(**row, model=model))
+    return TopologySelection(tuple(ranked), failures, tuple(outcome["warnings"]))
+
+
+def _candidate(item: str | Smooth | tuple[str, Smooth]) -> dict[str, Any]:
+    """The engine's description (``CandidateTopology``) of one candidate."""
+    if isinstance(item, str):
+        if item not in _BY_NAME:
+            raise ValueError(f"unknown topology {item!r}; known: {', '.join(_BY_NAME)}")
+        name, topology = item, _BY_NAME[item]()
+    elif isinstance(item, tuple):
+        name, topology = item
+    else:
+        name, topology = None, item
+    if not isinstance(topology, Smooth):
+        raise TypeError(f"a topology candidate is a gamfit smooth, not {type(topology).__name__}")
+    if topology.by is not None or topology.shape_constraint is not None:
+        raise ValueError(
+            "a topology candidate takes no by= or shape_constraint=; write them in the "
+            "formula's s(..., type=AUTO) term"
+        )
+    options: dict[str, Any] = {"double_penalty": topology.double_penalty}
+    if isinstance(topology, PeriodicSplineCurve):
+        kind = "circle"
+        options |= {
+            "kind": "periodic_spline_curve",
+            "n_knots": int(topology.n_knots),
+            "degree": int(topology.degree),
+            "penalty_order": int(topology.penalty_order),
+        }
+    elif isinstance(topology, _SphereSmooth) and topology.centers is None:
+        kind = "sphere"
+        options |= {
+            "kind": "sphere",
+            "n_centers": int(topology.n_centers),
+            "penalty_order": int(topology.penalty_order),
+            "kernel": topology.kernel,
+            "radians": topology.radians,
+        }
+    elif isinstance(topology, TensorBSpline) and topology._gamfit_tensor_k is not None:
+        periodic = [marginal.periodic for marginal in topology.marginals]
+        kind = "torus" if all(periodic) else "cylinder"
+        options |= {
+            "kind": "tensor",
+            "k": [int(k) for k in topology._gamfit_tensor_k],
+            "periodic": periodic,
+        }
+    elif isinstance(topology, Duchon) and isinstance(topology.centers, int | None):
+        kind = "euclidean"
+        options |= {
+            "kind": "duchon",
+            "m": int(topology.m),
+            "centers_int": topology.centers,
+            "per_axis_periodic": any(topology.periodic_per_axis or ()),
+            "length_scale": topology.length_scale,
+            "required_dim": topology._gamfit_topology_dim,
+        }
+    else:
+        raise TypeError(
+            f"this {type(topology).__name__} cannot be a topology candidate: use the "
+            "constructors of gamfit.topology, without explicit centers"
+        )
+    return {"name": name or kind, "topology": options}
+
+
+#: The coverage of the observation band that gives each prediction's standard
+#: deviation: wide, but short of the tails where a clamped band is no Gaussian.
+_BAND_LEVEL = 0.95
+
+
+@dataclass(frozen=True, slots=True)
+class TopologyStack:
+    """A predictive mixture of fitted candidates, from :func:`stack_topologies`.
+
+    ``weights`` sums to one; a candidate that the held-out rows could not score
+    has weight zero. ``mean_log_score`` is the held-out mean log score at these
+    weights (higher is better).
+    """
+
+    weights: dict[str, float]
+    mean_log_score: float
+    _models: Mapping[str, Model]
+
+    def predict(self, data: Any) -> Any:
+        """The mixture's response-scale mean at the rows of ``data``."""
+        import numpy as np
+
+        active = [name for name, weight in self.weights.items() if weight != 0.0]
+        means = [
+            _floats(self._models[name].predict(data, return_type="dict")["posterior_mean"])
+            for name in active
+        ]
+        return np.asarray(
+            rust_module().stacked_predictive_mean([self.weights[name] for name in active], means)
+        )
+
+
+def stack_topologies(models: Mapping[str, Model], holdout: Any) -> TopologyStack:
+    """Mix fitted models by how well each predicts held-out rows.
+
+    The weights maximise the mean log score of the mixture's predictive density
+    on ``holdout`` (Yao, Vehtari, Simpson & Gelman 2018), instead of keeping only
+    the winner of a race. Each model's density at a row is Gaussian, with the
+    posterior mean and the standard deviation of its observation band; a row
+    where that band has no width does not score the model.
+
+    Parameters
+    ----------
+    models:
+        Fitted models by name, such as
+        ``{c.name: c.model for c in select_topology(...).ranked}``.
+    holdout:
+        Rows that none of the models was fitted on, with the response column.
+    """
+    if not models:
+        raise ValueError("stack_topologies needs at least one model")
+    response = next(iter(models.values())).response_name
+    columns, _ = table_columns(holdout)
+    if response not in columns:
+        raise ValueError(f"response column {response!r} not found in the held-out rows")
+    bands = []
+    for name, model in models.items():
+        band = model.predict(
+            holdout, interval=_BAND_LEVEL, observation_interval=True, return_type="dict"
+        )
+        if "observation_lower" not in band:
+            raise ValueError(f"model {name!r} has no observation interval, so it cannot be stacked")
+        bands.append(band)
+    weights, mean_log_score = rust_module().stack_topologies_gaussian(
+        coerce_numeric_vector(columns[response], label=response),
+        [_floats(band["posterior_mean"]) for band in bands],
+        [_floats(band["observation_lower"]) for band in bands],
+        [_floats(band["observation_upper"]) for band in bands],
+        _BAND_LEVEL,
+    )
+    return TopologyStack(dict(zip(models, weights)), mean_log_score, dict(models))
+
+
+def _floats(values: Any) -> list[float]:
+    return [float(value) for value in values]

@@ -988,37 +988,22 @@ See the [Manifold SAE dictionary guide](manifold-sae.md) for the narrative.
 
 ## Topology selection
 
-::: gamfit.topology.BasisSpec
+::: gamfit.topology.TopologySelection
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.topology.ScoreKind
+::: gamfit.topology.RankedTopology
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.topology.ScoreScale
+::: gamfit.topology.TopologyCandidateFailure
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.topology.SelectTopologyResult
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.TopologyAutoSelector
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.TopologyAutoSelectorRank
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.TopologyAutoSelectorResult
+::: gamfit.topology.TopologySelectionError
     options:
       show_root_heading: true
       heading_level: 3

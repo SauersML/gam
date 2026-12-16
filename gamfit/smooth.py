@@ -173,16 +173,6 @@ class Smooth(_BasisDescriptor):
     shape_constraint: ShapeConstraintSpec | None = None
     _gamfit_topology_dim: int | None = field(default=None, init=False, repr=False)
     _gamfit_tensor_k: tuple[int, int] | None = field(default=None, init=False, repr=False)
-    _gamfit_tensor_periods: tuple[str | None, str | None] | None = field(
-        default=None,
-        init=False,
-        repr=False,
-    )
-    _gamfit_tensor_identifiability: str = field(
-        default="sum_tozero",
-        init=False,
-        repr=False,
-    )
 
     # ------------------------------------------------------------------
     # Callable-basis protocol is inherited from

@@ -8,12 +8,16 @@ depends on more than one option.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from ._binding import rust_module
 from ._calibrated_slope import normalize_ctn_stage1
 from ._model import Model
+from ._tables import normalize_table
 
 if TYPE_CHECKING:
     from ._calibrated_slope import CtnStage1
@@ -107,6 +111,14 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
             )
         document[name] = jsonable(value)
     return document
+
+
+def fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any, Any, str]:
+    """The training table of one request, holding only the columns the fit reads."""
+    return normalize_table(
+        data,
+        columns=partial(rust_module().fit_table_columns, formula, json.dumps(payload)),
+    )
 
 
 def _as_given(value: Any) -> Any:

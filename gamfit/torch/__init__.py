@@ -80,7 +80,6 @@ from .penalties import (
     MonotonicityPenalty,
     RiemannianGradientDescent,
     SmoothThresholdPenalty,
-    TopologyAutoSelector,
 )
 from .interchange import InterchangeSwapDecoder
 from .hyperbolic import PoincareAtoms
@@ -162,7 +161,6 @@ __all__ = [
     "MonotonicityPenalty",
     "RiemannianGradientDescent",
     "SmoothThresholdPenalty",
-    "TopologyAutoSelector",
     "Smooth",
     "Duchon",
     "BSpline",

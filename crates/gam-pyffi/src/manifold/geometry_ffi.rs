@@ -4494,7 +4494,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         select_rank_with_profiled_hyperparameters,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(stacking_weights_from_log_density, module)?)?;
     module.add_function(wrap_pyfunction!(stack_topologies_gaussian, module)?)?;
     module.add_function(wrap_pyfunction!(stacked_predictive_mean, module)?)?;
     module.add_function(wrap_pyfunction!(compare_models, module)?)?;

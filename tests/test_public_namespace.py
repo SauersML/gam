@@ -130,7 +130,7 @@ def test_import_gamfit_does_not_load_research_modules_or_matplotlib() -> None:
     code = (
         "import sys, gamfit\n"
         "heavy = ['gamfit._sae_spectral', 'gamfit._sparse_dictionary',"
-        " 'gamfit._select_topology', 'gamfit.sae', 'gamfit.plot', 'matplotlib', 'torch']\n"
+        " 'gamfit.topology', 'gamfit.sae', 'gamfit.plot', 'matplotlib', 'torch']\n"
         "print(','.join(m for m in heavy if m in sys.modules))\n"
     )
     out = subprocess.run(

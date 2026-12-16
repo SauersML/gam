@@ -4,7 +4,6 @@ import json
 import math
 from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, overload
 
@@ -292,14 +291,6 @@ def format_cuda_diagnostics() -> str:
     """Return CUDA loader diagnostics as stable, grep-friendly text."""
 
     return _format_cuda_diagnostics()
-
-
-def _fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any, Any, str]:
-    """The training table of one request, holding only the columns the fit reads."""
-    return normalize_table(
-        data,
-        columns=partial(rust_module().fit_table_columns, formula, json.dumps(payload)),
-    )
 
 
 def _warm_start_model_bytes(warm_start_from: Any) -> bytes | None:
@@ -769,7 +760,7 @@ def fit(
             fisher_rao_w=fisher_rao_w,
         )
 
-    headers, rows, table_kind = _fit_table(data, formula, payload)
+    headers, rows, table_kind = fit_table(data, formula, payload)
     payload["training_table_kind"] = table_kind
 
     fisher_w = None
@@ -989,7 +980,7 @@ def validate_formula(
     """
     payload = fit_request(options, caller="validate_formula")
     try:
-        headers, rows, _table_kind = _fit_table(data, formula, payload)
+        headers, rows, _table_kind = fit_table(data, formula, payload)
         raw = rust_module().validate_formula_json(headers, rows, formula, json.dumps(payload))
     except Exception as exc:
         raise map_exception(exc) from exc

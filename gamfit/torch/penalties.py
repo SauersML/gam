@@ -30,7 +30,6 @@ from .._penalty_bridge import (
     latent_json as _latent_json,
     penalty_json as _penalty_json,
 )
-from .._select_topology import TopologyAutoSelector
 from ._coerce import from_numpy_like, to_numpy_f64
 
 _LossT = TypeVar("_LossT")
@@ -910,5 +909,4 @@ __all__ = [
     "LazyPcaBasis",
     "MechanismSparsityPenalty",
     "RiemannianGradientDescent",
-    "TopologyAutoSelector",
 ]

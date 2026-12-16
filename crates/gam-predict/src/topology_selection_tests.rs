@@ -6,6 +6,7 @@ use crate::topology_selection::{
     select_topology,
 };
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::saved_summary::saved_model_summary;
 use gam_solve::topology_formula::CandidateTopology;
 use gam_solve::{TopologySelectionScoreKind, TopologySelectionScoreScale};
@@ -43,13 +44,18 @@ fn sphere() -> CandidateTopology {
 }
 
 #[test]
-fn the_auto_formula_smooths_every_non_response_column() {
+fn the_auto_formula_smooths_every_column_the_fit_does_not_use() {
     let dataset = angle_dataset(8);
-    let (formula, dim) = auto_topology_formula(&dataset, "y").expect("formula");
+    let config = FitConfig::default();
+    let formula = auto_topology_formula(&dataset, "y", &config).expect("formula");
     assert_eq!(formula, "y ~ s(theta, type=AUTO)");
-    assert_eq!(dim, 1);
-    assert!(auto_topology_formula(&dataset, "y ~ theta").is_err());
-    assert!(auto_topology_formula(&dataset, "missing").is_err());
+    assert!(auto_topology_formula(&dataset, "missing", &config).is_err());
+    let weighted = FitConfig {
+        weight_column: Some("theta".to_string()),
+        ..FitConfig::default()
+    };
+    let error = auto_topology_formula(&dataset, "y", &weighted).expect_err("no column is left");
+    assert!(error.contains("at least one column to smooth"), "{error}");
 }
 
 /// Every ranked candidate's evidence is read off its own fitted model's summary, and a
