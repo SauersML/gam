@@ -14,9 +14,9 @@
 //!
 //! Both operators interpolate a logarithm. Forward ([`ForwardKernel`]), the
 //! operand is a density, carried by its logarithm: `ln(density / envelope)`
-//! is interpolated by the tensor Lagrange polynomial on the nodes (continued
-//! beyond the hull by the quadratic through the end nodes), held to the bounds
-//! below, and exponentiated at the inner points, so every predicted density is
+//! is interpolated by the tensor Lagrange polynomial on the nodes (which gives
+//! way, over one node gap past the hull, to the quadratic through the end nodes),
+//! held to the bounds below, and exponentiated at the inner points, so every predicted density is
 //! a sum of positive terms and exact for any Gaussian density. Backward, the
 //! operand is the logarithm of a smoother residual, bounded and smooth, carried
 //! by the not-a-knot cubic spline through the nodes, continued linearly beyond
@@ -1050,7 +1050,12 @@ impl<S: Jet> KernelRow<S> {
 /// `ln h = ln(α/γ)` is concave (see the module docs). Along one axis, at `x`
 /// between the nodes `x_i` and `x_{i+1}`, it lies on or above their chord and on
 /// or below the lines through the two node pairs beside them; beyond an end node
-/// it lies on or below the line through the end pair. The kernel interpolates
+/// it lies on or below the line through the end pair. Over the node gap past the end,
+/// where the extrapolated polynomial still has a share
+/// ([`GaussHermite::forward_basis`]), it is also kept from falling further under that
+/// line than the next pair's line is above it, twice what a quadratic does. A line of
+/// readings that falls without bound leaves the next axis nodal values that are not
+/// concave, and an end pair among them may point upwards as steeply. The kernel interpolates
 /// `ln r = ln h + ln(γ/e)`, and along axis `c` `ln(γ/e)` is a quadratic with
 /// coefficient `κ = 1 − Σ_k F_{kc}²` in the standardised coordinate, so in terms
 /// of `ln r` the line through a pair becomes the parabola
@@ -1064,7 +1069,16 @@ struct ConcaveBounds<'a, S> {
     chord: PairLine,
     /// Through the pairs on either side of it.
     beside: [Option<PairLine>; 2],
-    inside: bool,
+    place: Place,
+}
+
+/// Where an inner point is: between the end nodes, within one node gap past them, or
+/// further out.
+#[derive(Clone, Copy)]
+enum Place {
+    Inside,
+    Passing,
+    Beyond,
 }
 
 /// The line through the node pair `(pair, pair + 1)` at one inner point, plus
@@ -1099,9 +1113,10 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
             }
         };
         let i = nodes[1..g - 1].partition_point(|&node| node <= at);
-        let inside = at >= nodes[0] && at <= nodes[g - 1];
+        let past = ((nodes[0] - at) / (nodes[1] - nodes[0])).max((at - nodes[g - 1]) / (nodes[g - 1] - nodes[g - 2]));
+        let place = if past <= 0.0 { Place::Inside } else if past < 1.0 { Place::Passing } else { Place::Beyond };
         let beside = [i.checked_sub(1).map(line), (i + 2 < g).then(|| line(i + 1))];
-        Some(Self { nodes, x, curvature, chord: line(i), beside, inside })
+        Some(Self { nodes, x, curvature, chord: line(i), beside, place })
     }
 
     /// The line through the pair at `pair`, as a bound on `ln r` at the point.
@@ -1133,12 +1148,13 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
         S: 'f,
     {
         let margin = f64::EPSILON.sqrt();
-        let (value, own) = (reading.value(), self.chord.value(&f));
-        let above = |line: &PairLine| value > line.value(&f) + margin;
-        let kept = if self.inside {
-            value >= own - margin && !self.beside.iter().flatten().any(above)
-        } else {
-            !above(&self.chord)
+        let over = reading.value() - self.chord.value(&f);
+        let gaps = self.beside.iter().flatten().map(|line| line.value(&f) - self.chord.value(&f));
+        let least = gaps.fold(f64::INFINITY, f64::min);
+        let kept = match self.place {
+            Place::Inside => over >= -margin && over <= least + margin,
+            Place::Passing => over <= margin && over >= -least.max(0.0) - margin,
+            Place::Beyond => over <= margin,
         };
         if kept {
             return reading;
@@ -1154,11 +1170,15 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
             own.constant_like(0.0)
         };
         let slack = add_real(&room.scale(0.1), margin);
-        if self.inside {
-            let held = beside.iter().fold(reading, |held, line| hold_below(held, &add_real(line, margin), &slack));
-            hold_below(held.neg(), &add_real(&own.neg(), margin), &slack).neg()
-        } else {
-            hold_below(reading, &add_real(&own, margin), &slack)
+        let (upper, lower) = match self.place {
+            Place::Inside => (beside, Some(own)),
+            Place::Passing => (vec![own.clone()], Some(own.sub(&room))),
+            Place::Beyond => (vec![own], None),
+        };
+        let held = upper.iter().fold(reading, |held, line| hold_below(held, &add_real(line, margin), &slack));
+        match lower {
+            Some(lower) => hold_below(held.neg(), &add_real(&lower.neg(), margin), &slack).neg(),
+            None => held,
         }
     }
 }

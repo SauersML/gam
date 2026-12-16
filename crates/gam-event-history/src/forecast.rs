@@ -423,7 +423,7 @@ impl EventHistoryPredictor {
         for &t in rows.column(self.document.time_column) {
             self.fitted.risk_set_normaliser_at(stratum, t)?;
         }
-        let rates = IntensityRows::new(self, rows)?.mean_rates(self);
+        let rates = IntensityRows::new(self, rows)?.mean_rates(self)?;
         if rates.iter().any(|rate| !rate.is_finite()) {
             return Err(refused("a baseline rate exceeds the floating-point range"));
         }

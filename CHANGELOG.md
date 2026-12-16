@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A survival marginal-slope fit on several scores follows a law whose shape moves** (gam#2949).
+  Where the third moment of a score still changes with the covariates after its mean and variance
+  are taken out, the default used to name the score and anchor on one pooled shape. The joint law
+  of the scores now has node weights that move with the covariates, and the cross-fitted
+  certificate chooses between it and the simpler laws. The model saves and predicts as before.
 - **An event-history fit no longer diverges at a high Gauss-Hermite order** (gam#4594). The filter
   carries the latent density between nodes as a polynomial in its logarithm, whose error grows like
   `exp(x²/2)` towards the edge of the grid and is then exponentiated. At order 33 ordinary cohorts
@@ -24,10 +29,12 @@
   within 0.05 posterior standard deviations.
 - **An event-history model fits a mark or a covariate level nobody had an event at.** Such a rate
   has no finite estimate, and the fit ran away or was refused. It now gets Jeffreys' prior, half an
-  event, where the fit without it proves that it needs one.
+  event, where the fit without it proves that it needs one. A rate with
+  events of its own keeps its own estimate.
 - **Event-history forecasts of rare marks were too high.** They averaged over a Gaussian posterior
-  of the log-rates, whose mean rate is a factor `exp(1/(2y))` too high after `y` events. The draws
-  now follow the posterior's skewness: at five events the excess falls from a tenth to a hundredth.
+  of the log-rates, whose mean rate is a factor `exp(1/(2y))` too high after `y` events: 65 % at one
+  event, a tenth at five. The draws now follow the posterior's skewness, mark by mark, and the mean
+  and the standard deviation of the rate are right to half a percent from one event on.
 - **A saved event-history predictor can be loaded from Python** (gam#2966):
   `gamfit.load(path)` reads what `model.save(path)` wrote. In Rust the
   forecast functions are methods of `EventHistoryPredictor`. Files saved by earlier versions are
@@ -43,6 +50,21 @@
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+
+- **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
+  replaced the gradient of the smoothing search with one of its own, which did not belong to the
+  value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
+  gap grew with the smoothing parameter. Searches from most starts then ended without a
+  certificate, and the start with the heaviest smoothing won with a value hundreds above a point
+  another start had reached. On three of four generated tables with 20,000 rows and six covariates
+  in one smooth, the error of the fitted risk was 0.116 to 0.117; with the gradient of the
+  evaluation itself all four are at 0.011 to 0.012. The four fits took 44 to 98 s and now take 8 to
+  15 s, one run each on 16 cores. Which term of the replaced gradient was wrong is not known; the
+  code is deleted. Fits of this family made before should be made again. One good fit is lost for
+  now: of 15 fits with learned length scales, a 16-dimensional Matern smooth with 24 centres on 768
+  rows was certified before and is refused now, because its search stops at a point that is not a
+  minimum.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

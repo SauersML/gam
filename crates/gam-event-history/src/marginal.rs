@@ -699,6 +699,17 @@ pub(crate) fn condition<S: JetField>(
             census(&mut grid.weights.iter().map(|w| ln(w).value())),
         )));
     }
+    // The density has mass one and `exp(ell − shift)` is at most one on the grid, so
+    // their integral is at most one, to the rule's error. An integral of two is no
+    // rule's error: the density did not come from a filter that worked.
+    if log_normaliser.value() > std::f64::consts::LN_2 {
+        return Err(numerical(format!(
+            "{label}: the predicted density holds exp({:e}) times its own mass over {} grid point(s) at centre {:?}",
+            log_normaliser.value(),
+            terms.len(),
+            grid.centre.iter().map(JetField::value).collect::<Vec<_>>(),
+        )));
+    }
     let log_alpha: Vec<S> = raw.iter().map(|r| r.sub(&log_normaliser)).collect();
     let alpha = log_alpha.iter().map(exp).collect();
     Ok(Conditioned {
@@ -1923,6 +1934,23 @@ mod tests {
     /// smoother reads its own certificate against.
     fn default_quadrature_tolerance() -> f64 {
         crate::family::EventHistorySpec::new(Vec::new()).quadrature_tolerance
+    }
+
+    /// A node factor is at most one after its shift, so it cannot leave a density of
+    /// mass one with more. One that gained mass on its way is refused: its normaliser
+    /// would pass for evidence (gam#4594).
+    #[test]
+    fn a_density_that_gained_mass_is_refused_4594() {
+        let gh = GaussHermite::new(9).expect("rule");
+        let grid = Grid::standard(&gh, vec![0], &0.0_f64);
+        let quiet = vec![0.0; grid.size()];
+        let mass = |gained: f64| {
+            let density: Vec<f64> = grid.log_envelope().iter().map(|p| p + gained).collect();
+            condition(&grid, &density, &quiet, 0.0, "node 3").map(|state| state.log_normaliser)
+        };
+        assert!(mass(0.0).expect("a density of mass one").abs() < 1e-14);
+        let refusal = mass(1.0).expect_err("a density of mass e").to_string();
+        assert!(refusal.contains("node 3"), "{refusal}");
     }
 
     /// A constant future-likelihood ratio cancels in the normalisation, so a

@@ -264,8 +264,10 @@ mod tests {
     use crate::cohort::{CovariateSegment, Event, SubjectHistory};
     use ndarray::array;
 
+    /// Louis' Hessian and the computed gradient's slope are two readings of one
+    /// integral. Order 15 leaves them 2.4e-5 apart, more than the tests below allow.
     fn single_event() -> (EventHistoryFamily, Vec<ParameterBlockState>) {
-        single_event_on(144, 15, 1e-8, [-1.2, 0.9])
+        single_event_on(144, 21, 1e-8, [-1.2, 0.9])
     }
 
     /// One subject with one event at six time units, on a reference grid of
@@ -832,9 +834,9 @@ mod tests {
     /// second derivatives enter against the posterior mean scores; a dropped
     /// term, a sign slip or a misplaced block moves an entry by the size of one
     /// of its parts. Seventeen coefficients make three blocks, the last holding
-    /// one coefficient. Orders 9 and 17 give each route its own refinement step,
+    /// one coefficient. Orders 17 and 33 give each route its own refinement step,
     /// and where the error at least halves from rung to rung the step bounds the
-    /// error left at order 17.
+    /// error left at order 33.
     #[test]
     fn a_reference_population_enters_the_louis_hessian_2965() {
         type Parts = [Vec<f64>; 3];
@@ -856,17 +858,17 @@ mod tests {
             let two = |jets: &[TwoSeed]| -> Vec<f64> { jets.iter().map(Directional::eps_del).collect() };
             ([hessian, one(&first), two(&second)], [computed, one(&computed_first), two(&computed_second)])
         };
-        let (coarse, coarse_computed) = read(9);
-        let (louis, computed) = read(17);
+        let (coarse, coarse_computed) = read(17);
+        let (louis, computed) = read(33);
         for (part, label) in ["the Hessian", "its derivative along u", "its derivative along u and v"].iter().enumerate() {
             let largest = |values: &[f64]| values.iter().fold(0.0_f64, |max, x| max.max(x.abs()));
             let apart = |a: &[f64], b: &[f64]| largest(&a.iter().zip(b).map(|(x, y)| x - y).collect::<Vec<_>>());
             let scale = largest(&computed[part]);
             let steps = apart(&coarse[part], &louis[part]) + apart(&coarse_computed[part], &computed[part]);
             let gap = apart(&louis[part], &computed[part]);
-            eprintln!("{label}: largest entry {scale:.3e}, gap at order 9 {:.3e}, at order 17 {gap:.3e}, refinement steps {steps:.3e}",
+            eprintln!("{label}: largest entry {scale:.3e}, gap at order 17 {:.3e}, at order 33 {gap:.3e}, refinement steps {steps:.3e}",
                 apart(&coarse[part], &coarse_computed[part]));
-            assert!(gap <= steps + 1e-10 * scale, "{label}: the routes are {gap:e} apart at order 17, their steps {steps:e}");
+            assert!(gap <= steps + 1e-10 * scale, "{label}: the routes are {gap:e} apart at order 33, their steps {steps:e}");
             assert!(gap <= 1e-4 * scale, "{label}: the routes are {gap:e} apart against a largest entry of {scale:e}");
         }
     }

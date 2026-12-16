@@ -766,6 +766,13 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
                 &score_maps,
                 &latent_calibration.per_score,
                 DEFAULT_JOINT_LATENT_NODES,
+                matches!(
+                    latent_calibration.consumed,
+                    crate::bms::LatentLawConsumed::EstimatedMovingLaw {
+                        arm: crate::bms::MovingLawArm::Local,
+                        ..
+                    }
+                ),
             )
             .map_err(FitFailure::unclassified)?;
             let runtime = law.runtime(span, n).map_err(FitFailure::unclassified)?;
@@ -2747,6 +2754,7 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
                 &score_maps,
                 &latent_calibration.per_score,
                 DEFAULT_JOINT_LATENT_NODES,
+                false,
             )
             .and_then(|law| law.runtime(span, n))
             .map_err(FitFailure::unclassified)?;
@@ -3002,11 +3010,10 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
     // before the spatial length-scale search: if that search moved the design,
     // the map at predict is not the map at fit, and the model must not be saved
     // claiming otherwise.
-    // A joint latent law with a conditional transport evaluates `L(a)` on the
-    // same span (gam#2929), so it is the same reproducibility question.
-    let joint_law_conditions = joint_latent_law
-        .as_ref()
-        .is_some_and(|law| law.conditional.is_some());
+    // A joint latent law evaluates a conditional transport `L(a)` and weights that
+    // move on the same span (gam#2929, gam#2949): the same reproducibility question.
+    let joint_law_conditions =
+        joint_latent_law.as_ref().is_some_and(SurvivalJointLatentLaw::moves_on_the_span);
     let latent_conditioning_reproducible = match latent_calibration.conditioning.as_ref() {
         Some(conditioning)
             if latent_calibration.primary_conditional().is_some() || joint_law_conditions =>

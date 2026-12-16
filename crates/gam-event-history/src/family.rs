@@ -131,9 +131,9 @@ pub struct EventHistoryFamily {
     /// The reference population's grid and designs, when the baselines are
     /// the risk sets' marginal rates.
     reference: Option<Arc<ReferenceTables>>,
-    /// The blocks' penalties, whose kernel within the mark blocks is what
-    /// Jeffreys' prior may act on ([`jeffreys::aggregate_penalty`]).
-    penalty: Option<Arc<Array2<f64>>>,
+    /// What penalties and events bound; Jeffreys' prior may act on its kernel
+    /// ([`Self::with_penalties`]).
+    bounded: Option<Arc<Array2<f64>>>,
     jeffreys_armed: bool,
     /// The last joint evaluation, keyed on the exact state it was made at.
     cache: Arc<Mutex<Option<(Vec<f64>, Arc<JointEvaluation>)>>>,
@@ -417,7 +417,7 @@ impl EventHistoryFamily {
             quadrature_tolerance,
             time_scale,
             reference: None,
-            penalty: None,
+            bounded: None,
             jeffreys_armed: false,
             cache: Arc::new(Mutex::new(None)),
             reference_refusal: Arc::new(Mutex::new(None)),
@@ -430,14 +430,6 @@ impl EventHistoryFamily {
         self.reference = reference;
         self.cache = Arc::new(Mutex::new(None));
         self.reference_refusal = Arc::new(Mutex::new(None));
-        self
-    }
-
-    /// Let Jeffreys' prior reach what the penalties of these blocks do not.
-    fn with_penalties(mut self, specs: &[ParameterBlockSpec]) -> Self {
-        let measured: Vec<usize> = self.measured_marks().collect();
-        let log_rates = |block: usize| block < self.marks() && !measured.contains(&block);
-        self.penalty = Some(Arc::new(jeffreys::aggregate_penalty(specs, log_rates)));
         self
     }
 
@@ -1128,7 +1120,7 @@ impl CustomFamily for EventHistoryFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        self.check_blocks(block_states, specs)?;
+        self.check_blocks(block_states, specs.len())?;
         let joint = self.joint_evaluation(block_states)?;
         Ok(Some(ExactNewtonJointGradientEvaluation {
             log_likelihood: joint.log_likelihood,
@@ -1162,7 +1154,7 @@ impl CustomFamily for EventHistoryFamily {
     }
 
     fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
-        Ok(self.penalty.as_deref().cloned())
+        Ok(self.bounded.as_deref().cloned())
     }
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
@@ -1174,7 +1166,7 @@ impl CustomFamily for EventHistoryFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs, None, &[]).map(Some)
+        self.mark_information(block_states, specs.len(), None, &[]).map(Some)
     }
 
     fn joint_jeffreys_information_directional_derivative_with_specs(
@@ -1183,7 +1175,7 @@ impl CustomFamily for EventHistoryFamily {
         specs: &[ParameterBlockSpec],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs, None, &[d_beta_flat]).map(Some)
+        self.mark_information(block_states, specs.len(), None, &[d_beta_flat]).map(Some)
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -1193,7 +1185,7 @@ impl CustomFamily for EventHistoryFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs, None, &[d_beta_u_flat, d_beta_v_flat]).map(Some)
+        self.mark_information(block_states, specs.len(), None, &[d_beta_u_flat, d_beta_v_flat]).map(Some)
     }
 
     fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
@@ -1202,7 +1194,7 @@ impl CustomFamily for EventHistoryFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs, Some(weight), &[]).map(Some)
+        self.mark_information(block_states, specs.len(), Some(weight), &[]).map(Some)
     }
 
     fn jeffreys_third_information_derivative(&self) -> Option<&dyn JeffreysThirdInformationDerivative> {
@@ -3155,6 +3147,13 @@ impl ProfileSampler {
     /// `first_step`), until under the prior precision `prior` its tail is
     /// [`resolved_profile_depth`] under its peak.
     ///
+    /// Between samples the profile is a Hermite cubic, off by `g⁗h⁴/384` across a
+    /// step `h`. After a step `p` the last cubic misses the next sample, `h` further
+    /// on, by `m = g⁗(h + p)²h²/24`, so across `2h` the error is `m (h/(h + p))²`. The
+    /// step doubles, up to four times the first, where that error times the integrand's
+    /// fall from its peak moves the log evidence by less than a shift of the fit's
+    /// tolerance in posterior sd does, and halves where the last one was too long.
+    ///
     /// Every sample must be evaluated successfully; a failed tail is an
     /// unresolved proposal, never an invented continuation.
     fn extend(
@@ -3168,9 +3167,18 @@ impl ProfileSampler {
             [.., before, last] => last - before,
             _ => first_step,
         };
+        let shortest = profile.points.get(1).copied().unwrap_or(first_step);
+        let mut longest = 4.0 * shortest;
+        let negligible = 0.5 * self.family.quadrature_tolerance().powi(2);
         loop {
-            let t = profile.points[profile.points.len() - 1] + step;
+            let samples = profile.points.len();
+            let last = profile.points[samples - 1];
+            let t = last + step;
             let (value, slope) = self.gain(direction, t)?;
+            let missed = (samples > 1).then(|| {
+                let share = step / (t - profile.points[samples - 2]);
+                (value - profile.continued(t)).abs() * share * share
+            });
             profile.points.push(t);
             profile.values.push(value);
             profile.slopes.push(slope);
@@ -3179,11 +3187,18 @@ impl ProfileSampler {
             // far enough under its peak — whether or not the likelihood itself
             // has turned down: a likelihood rising toward a finite limit still
             // has a negligible penalised tail.
-            if slope < prior * t && profile.tail_depth(prior) > resolved_profile_depth() {
+            let depth = profile.tail_depth(prior);
+            if slope < prior * t && depth > resolved_profile_depth() {
                 return Ok(());
             }
-            if profile.points.len() % 128 == 0 {
-                step *= 2.0;
+            if samples % 32 == 0 {
+                longest *= 2.0;
+            }
+            let doubled = missed.map_or(f64::INFINITY, |missed| missed * (-depth).exp());
+            if doubled <= negligible {
+                step = (2.0 * step).min(longest);
+            } else if doubled > 16.0 * negligible {
+                step = (0.5 * step).max(shortest);
             }
         }
     }
