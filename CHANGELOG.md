@@ -27,7 +27,8 @@
 - **Survival marginal-slope fits are refused as "not identified" on the fitted model only.** The check
   also refused smoothing parameters that the search only passed through, most often its first point,
   so fits whose optimum passes the check easily were never reached. Of 40 simulated fits with two
-  event types and 300 or 3,000 people, 2 were accepted before.
+  event types and 300 or 3,000 people, 2 were accepted before and 12 are now. Most of the others
+  stop before their search begins.
 
 - **A saved survival surface whose grid starts after time zero is interpolated from the origin**,
   where survival is one. It used to read survival one all the way up to its first knot.
