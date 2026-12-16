@@ -170,7 +170,8 @@ p-value is small.
 
 `shape=` takes `monotone_increasing`, `monotone_decreasing`, `convex`, `concave`,
 or a list such as `[monotone_increasing, concave]`. The constraint holds
-everywhere on the range of the data, not only at the data points.
+everywhere on the range of the data, not only at the data points. Where the true
+curve is flat, the intervals of a constrained smooth cover less than they state.
 
 ```python
 dose = rng.uniform(0, 1, 300)

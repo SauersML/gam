@@ -10,7 +10,7 @@ use crate::common::{cli_fit, cli_predict, dataset, read_column, write_csv};
 use gam::FitConfig;
 use gam::families::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictResult,
-    SurvivalPredictionCovarianceMode, predict_survival,
+    InferenceCovarianceMode, predict_survival,
 };
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
@@ -103,7 +103,7 @@ fn surfaces(
         with_uncertainty: false,
         estimand,
     };
-    let result = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
+    let result = predict_survival(request, InferenceCovarianceMode::Conditional)
         .expect("survival surfaces");
     assert_eq!(result.survival.dim(), (2, times.len()));
     result

@@ -1699,6 +1699,14 @@ impl FamilySpecKind {
 }
 
 impl LikelihoodSpec {
+    /// Whether `E[g⁻¹(η)]` over the coefficients' posterior differs from `g⁻¹(E[η])`, so that a
+    /// posterior-mean prediction reads their covariance. An identity link is linear, except in a
+    /// Royston-Parmar model, whose response is a survival probability.
+    pub fn has_curved_mean(&self) -> bool {
+        self.link_function() != LinkFunction::Identity
+            || self.response == ResponseFamily::RoystonParmar
+    }
+
     /// Unchecked constructor: assembles a `(response, link)` cell *without*
     /// validating the legal matrix. Reserved for the in-crate named const
     /// constructors below (`gaussian_identity`, `poisson_log`, `gamma_log`,

@@ -34,6 +34,7 @@ pub mod bernoulli_link;
 pub mod block_layout;
 pub mod bms;
 pub mod cell_moment_family;
+pub mod coefficient_law;
 pub mod cubic_cell_kernel;
 pub mod gpu_kernels;
 pub mod custom_family;

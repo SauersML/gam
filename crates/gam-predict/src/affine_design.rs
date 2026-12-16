@@ -12,7 +12,8 @@ use gam_models::survival::predict::fit_result_from_saved_model_for_prediction;
 use gam_problem::BlockRole;
 use ndarray::{Array1, Array2};
 
-use crate::{PredictInput, WarpedIndex};
+use crate::PredictInput;
+use crate::linear_block::warp_at;
 
 /// Named coordinate frame containing the coefficients multiplied by an
 /// [`AffineDesign`].
@@ -274,17 +275,16 @@ pub fn fitted_standard_affine_design(
                         .to_string(),
                 );
             }
-            let warped = WarpedIndex::new(&runtime, input, &fit.blocks[0].beta)
-                .map_err(|error| error.to_string())?;
-            let warp = DesignMatrix::from(warped.basis);
+            let index = input.design.dot(&fit.blocks[0].beta) + &input.offset;
+            let (warp, slope) = warp_at(&runtime, &index).map_err(|error| error.to_string())?;
             let affine = checked_affine_design(
                 input.offset.clone(),
-                DesignMatrix::hstack(vec![input.design.clone(), warp])?,
+                DesignMatrix::hstack(vec![input.design.clone(), DesignMatrix::from(warp)])?,
                 fit.beta.clone(),
                 AffineCoefficientFrame::LinkWiggleJoint,
                 fitted_covariances(&fit),
             )?;
-            let learned_link = Some((input.design.ncols(), warped.slope));
+            let learned_link = Some((input.design.ncols(), slope));
             Ok(AffineDesign { learned_link, ..affine })
         }
     }

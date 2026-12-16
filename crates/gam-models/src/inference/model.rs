@@ -779,21 +779,21 @@ impl FittedModelPayload {
 
 /// A refusal of the shared saved-model reader or writer, as the model's own
 /// error. A document of another kind or version names the remedy: refit.
-fn saved_model_error(error: SavedModelError) -> FittedModelError {
-    match error {
-        SavedModelError::Kind { .. } | SavedModelError::Version { .. } => {
-            FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{error}. This build reads only saved GAM models of kind \"{SAVED_MODEL_KIND}\" \
-                     at version {MODEL_PAYLOAD_VERSION}; refit the model with this build"
-                ),
-            }
+impl From<SavedModelError> for FittedModelError {
+    fn from(error: SavedModelError) -> Self {
+        match error {
+            SavedModelError::Kind { .. } => Self::SchemaMismatch {
+                reason: format!("{error}; refit the model with this build"),
+            },
+            SavedModelError::Version { .. } => Self::SchemaMismatch {
+                reason: error.to_string(),
+            },
+            SavedModelError::Malformed { .. }
+            | SavedModelError::Inconsistent { .. }
+            | SavedModelError::Io { .. } => Self::PayloadCorrupt {
+                reason: error.to_string(),
+            },
         }
-        SavedModelError::Malformed { .. }
-        | SavedModelError::Inconsistent { .. }
-        | SavedModelError::Io { .. } => FittedModelError::PayloadCorrupt {
-            reason: error.to_string(),
-        },
     }
 }
 
@@ -970,10 +970,6 @@ pub(crate) const fn survival_names(
 pub struct SavedLinkWiggleRuntime {
     pub knots: Vec<f64>,
     pub degree: usize,
-    /// Canonical penalty metadata is mandatory for standard fitted
-    /// link-wiggles, whose posterior sampler consumes it. Other model classes
-    /// do not expose the standard joint-wiggle sampling target.
-    pub penalty_metadata: Option<WigglePenaltyMetadata>,
     pub beta: Vec<f64>,
     /// Whether `beta` belongs to a [`CentredWarp`], as in a standard fit, or to the monotone
     /// basis itself, as in the location-scale families.
@@ -1079,8 +1075,7 @@ pub fn location_scale_noise_beta(fit: &UnifiedFitResult) -> Option<Array1<f64>> 
 /// threshold-scale predictor. The binomial location-scale (BMS ordinal) path is
 /// the only other non-Gaussian location-scale family, with a `Binomial`
 /// response.
-fn is_dispersion_location_scale_response(response: &gam_problem::types::ResponseFamily) -> bool {
-    use gam_problem::types::ResponseFamily;
+fn is_dispersion_location_scale_response(response: &ResponseFamily) -> bool {
     matches!(
         response,
         ResponseFamily::NegativeBinomial { .. }
@@ -3086,6 +3081,15 @@ impl FittedModel {
         &self.payload().estimator
     }
 
+    /// The column of this model's prediction table that holds its point: the class's, or the
+    /// survival of each row's own window under a latent survival model.
+    pub fn prediction_point_column(&self) -> &'static str {
+        match self.payload().family_state {
+            FittedFamily::LatentSurvival { .. } => "survival_prob",
+            _ => self.predict_model_class().point_column(),
+        }
+    }
+
     /// Point columns of a joint expectile fit, one per level in increasing
     /// level order; `None` for every other estimator.
     pub fn expectile_curve_columns(&self) -> Option<Vec<String>> {
@@ -3395,8 +3399,7 @@ impl FittedModel {
             });
         }
         let beta = block.beta.to_vec();
-        let penalty_metadata = payload.linkwiggle_penalty_metadata.clone();
-        if let Some(metadata) = penalty_metadata.as_ref() {
+        if let Some(metadata) = payload.linkwiggle_penalty_metadata.as_ref() {
             // Only a standard fit carries this metadata.
             let canonical = CentredWarp::new(&Array1::from_vec(knots.clone()), degree)
                 .and_then(|warp| {
@@ -3418,7 +3421,6 @@ impl FittedModel {
         Ok(Some(SavedLinkWiggleRuntime {
             knots,
             degree,
-            penalty_metadata,
             beta,
             centred,
         }))
@@ -3467,74 +3469,6 @@ impl FittedModel {
         self.saved_baseline_time_wiggle()
             .map(|runtime| runtime.is_some())
             .unwrap_or(false)
-    }
-
-    /// Whether the default point prediction must integrate the inverse link
-    /// over the coefficient posterior — reporting the posterior mean
-    /// `E[g⁻¹(Xβ)]` — rather than plugging in the posterior mode `g⁻¹(Xβ̂)`.
-    ///
-    /// SPEC (issue #960): the posterior mean is *always* the default point
-    /// estimate (never MAP). It is observably distinct from the plug-in exactly
-    /// when the inverse link is *curved* over the posterior's uncertainty, so
-    /// `E[g⁻¹(η)] ≠ g⁻¹(E[η])` by Jensen. The curvature-based classification is:
-    ///   * all log-link families (Poisson / Gamma / Tweedie / NegativeBinomial):
-    ///     `E[exp η] = exp(η + se²/2) ≠ exp(η)` (log-normal MGF);
-    ///   * the reciprocal links (`1/η` for Gaussian / Gamma, `η^{-1/2}` for
-    ///     Inverse-Gaussian) and Inverse-Gaussian's log link;
-    ///   * all Binomial links (logit / probit / cloglog / SAS / BetaLogistic /
-    ///     Mixture / LatentCLogLog): bounded sigmoidal inverse links;
-    ///   * Beta (logit link): `E[σ(η)] ≠ σ(E[η])`;
-    ///   * Royston–Parmar (curved survival-probability inverse link).
-    /// The integral collapses to the plug-in (so the cheaper plug-in path is
-    /// exact and taken instead) only for the linear identity-link Gaussian. Any
-    /// model carrying a link wiggle or baseline-time wiggle is curved regardless
-    /// of family, and so is a transformation-normal one: its mean `E[h⁻¹(Z)]` is
-    /// curved in the coefficients of `h`, though its saved likelihood is the
-    /// Gaussian of the latent `Z`. This curvature partition mirrors
-    /// `families::family_runtime::posterior_mean`, the compute path that produces the
-    /// corrected mean for each of these families.
-    ///
-    /// This is the single source of truth shared by the CLI (`gam predict`)
-    /// and the Python FFI prediction path so the two can never drift on which
-    /// models receive the posterior-mean correction.
-    #[inline]
-    pub fn prediction_uses_posterior_mean(&self) -> bool {
-        let family = self.likelihood();
-        let curved_family = match &family.response {
-            // Identity-link Gaussian: inverse link is linear, so the posterior
-            // mean equals the plug-in and the cheaper exact path is taken. The
-            // inverse link `1/η` is curved. Student-t is identity-only.
-            ResponseFamily::StudentT { .. } => false,
-            ResponseFamily::Gaussian => {
-                !matches!(&family.link, InverseLink::Standard(StandardLink::Identity))
-            }
-            // Log-link families: E[exp η] = exp(η + se²/2) ≠ exp(η). Gamma's
-            // inverse link and both Inverse-Gaussian links (`η^{-1/2}`, `exp`)
-            // are curved as well.
-            ResponseFamily::Poisson
-            | ResponseFamily::Gamma
-            | ResponseFamily::InverseGaussian
-            | ResponseFamily::Tweedie { .. }
-            | ResponseFamily::NegativeBinomial { .. } => true,
-            // Beta (logit link): E[σ(η)] ≠ σ(E[η]).
-            ResponseFamily::Beta { .. } => true,
-            // Royston–Parmar: curved survival-probability inverse link.
-            ResponseFamily::RoystonParmar => true,
-            // Binomial: every link variant (logit / probit / cloglog / SAS /
-            // BetaLogistic / Mixture / LatentCLogLog) is a curved sigmoid.
-            ResponseFamily::Binomial => matches!(
-                &family.link,
-                InverseLink::Standard(_)
-                    | InverseLink::Sas(_)
-                    | InverseLink::BetaLogistic(_)
-                    | InverseLink::Mixture(_)
-                    | InverseLink::LatentCLogLog(_)
-            ),
-        };
-        curved_family
-            || self.has_link_wiggle()
-            || self.has_baseline_time_wiggle()
-            || self.predict_model_class() == PredictModelClass::TransformationNormal
     }
 
     pub fn saved_prediction_runtime(&self) -> Result<SavedPredictionRuntime, FittedModelError> {
@@ -3816,8 +3750,8 @@ impl FittedModel {
     /// column order — clipping to the training ranges would freeze the
     /// distance signal at the hull and defeat the honesty contract — and
     /// `col_map` the prediction header → column map (the same map handed to
-    /// the design builder). [`FittedModel::extrapolation_variance`] is what predictions read; they
-    /// add it to that of the coefficients: `Var_total = Var_Vp + Var_extrap`.
+    /// the design builder). Predictions read [`FittedModel::extrapolation_variance`], and their
+    /// variance of `η` is `Var_Vp + Var_extrap`.
     pub fn measure_jet_extrapolation_variance(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
@@ -4225,7 +4159,7 @@ impl FittedModel {
         // model known to be finite; before them a NaN would surface as whatever check
         // it breaks first (`beta` no longer matching its blocks, since NaN != NaN).
         let text = saved_model_text(SAVED_MODEL_KIND, u64::from(MODEL_PAYLOAD_VERSION), &normalized)
-            .map_err(saved_model_error)?;
+            .map_err(FittedModelError::from)?;
         normalized.validate_for_persistence()?;
         normalized.validate_numeric_finiteness()?;
         Ok(text.into_bytes())
@@ -4240,7 +4174,7 @@ impl FittedModel {
     pub fn from_saved_bytes(bytes: &[u8]) -> Result<Self, FittedModelError> {
         let model: Self =
             read_saved_model_bytes(bytes, SAVED_MODEL_KIND, u64::from(MODEL_PAYLOAD_VERSION))
-                .map_err(saved_model_error)?;
+                .map_err(FittedModelError::from)?;
         let model = model.with_synchronized_stateful_link_metadata();
         model.validate_for_persistence()?;
         model.validate_numeric_finiteness()?;
@@ -4259,7 +4193,7 @@ impl FittedModel {
     /// corrupts the file already there.
     pub fn save_to_path(&self, path: &Path) -> Result<(), FittedModelError> {
         let bytes = self.to_saved_bytes()?;
-        write_saved_model(path, &bytes).map_err(saved_model_error)
+        write_saved_model(path, &bytes).map_err(FittedModelError::from)
     }
 
     pub fn require_data_schema(&self) -> Result<&DataSchema, FittedModelError> {
@@ -4856,11 +4790,7 @@ impl FittedModel {
     /// else is rejected at save/load time rather than failing on the first
     /// prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
-        // A transformation-normal model without a covariance still serves scores and draws; its
-        // prediction refuses by name.
-        if !self.prediction_uses_posterior_mean()
-            || self.predict_model_class() == PredictModelClass::TransformationNormal
-        {
+        if !self.likelihood().has_curved_mean() {
             return Ok(());
         }
         let fit = self
@@ -4897,37 +4827,13 @@ impl FittedModel {
             return Ok(());
         }
 
-        let active = match fit.geometry.as_ref().map(|geometry| &geometry.coefficient_gauge) {
-            Some(gauge) => {
-                gauge.validate().map_err(|reason| FittedModelError::PayloadCorrupt {
-                    reason: format!("curved-link model has an invalid coefficient gauge: {reason}"),
+        let (precision, _) =
+            fit.coefficient_precision(p)
+                .map_err(|reason| FittedModelError::SchemaMismatch {
+                    reason: format!(
+                        "curved-link model must persist the joint conditional covariance or penalized precision of its {p} coefficients to compute the required posterior mean: {reason}"
+                    ),
                 })?;
-                if gauge.raw_total() != p {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "curved-link model coefficient gauge lifts to {} coefficients, expected {p}",
-                            gauge.raw_total()
-                        ),
-                    });
-                }
-                gauge.reduced_total()
-            }
-            None => p,
-        };
-        let precision = fit.penalized_hessian().ok_or_else(|| FittedModelError::MissingField {
-            reason: format!(
-                "curved-link model must persist a {p}x{p} joint conditional covariance or penalized precision to compute the required posterior mean"
-            ),
-        })?;
-        if precision.dim() != (active, active) {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "curved-link model penalized precision has shape {}x{}, expected {active}x{active} on its active coordinates",
-                    precision.nrows(),
-                    precision.ncols(),
-                ),
-            });
-        }
         precision
             .cholesky(faer::Side::Lower)
             .map_err(|error| FittedModelError::PayloadCorrupt {
@@ -5489,7 +5395,7 @@ mod tests {
         let error = standard_binomial_model(fit)
             .validate_required_posterior_mean_state()
             .expect_err("a gauge onto other coefficients cannot serve this model");
-        assert!(error.to_string().contains("lifts to 2 coefficients, expected 1"));
+        assert!(error.to_string().contains("lifts to 2 coefficients instead of 1"));
     }
 
     /// gam#3008: a curved-link fit that converged on a constraint boundary and

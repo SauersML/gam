@@ -1,15 +1,14 @@
 //! What `gam diagnose` computes from a saved model: the leave-one-out shortcut and the criteria
 //! that compare models.
 
-use crate::common::{config, dataset, prediction_input, saved};
+use crate::common::{config, dataset, saved};
 use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::inference::model::{FittedModel, PredictModelClass};
 use gam::matrix::DesignMatrix;
 use gam::model_comparison::model_comparison_from_unified;
 use gam::predict::{
-    PredictInput, SavedAloObservations, SavedModelAloDiagnostics, SavedModelAloInput,
-    compute_saved_model_alo,
+    SavedAloObservations, SavedModelAloDiagnostics, compute_saved_model_alo, saved_alo_input,
 };
 use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::{Distributions, TestRng};
@@ -33,24 +32,11 @@ fn leading(model: &FittedModel, data: &EncodedDataset) -> Array1<f64> {
     eta + model.marginal_baseline.unwrap_or(0.0)
 }
 
-/// The shortcut for the rows of `data`, whose first column is the response.
+/// The shortcut for the rows of `data`, read as `gam diagnose` reads them.
 fn shortcut(model: &FittedModel, data: &EncodedDataset) -> SavedModelAloDiagnostics {
-    let n = data.values.nrows();
-    let input = match model.predict_model_class() {
-        // The prediction input of this class holds the mean of the response.
-        PredictModelClass::TransformationNormal => PredictInput {
-            design: design(model, data),
-            offset: Array1::zeros(n),
-            design_noise: None,
-            offset_noise: None,
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        },
-        _ => prediction_input(model, data),
-    };
-    let (response, prior_weights) = (data.values.column(0).to_owned(), Array1::ones(n));
-    let rows = SavedAloObservations { response: &response, prior_weights: &prior_weights };
-    compute_saved_model_alo(model, &SavedModelAloInput::affine(input), rows).expect("the shortcut")
+    let input = saved_alo_input(model, data).expect("the designs");
+    let rows = SavedAloObservations::read(model, data).expect("the responses");
+    compute_saved_model_alo(model, &input, &rows).expect("the shortcut")
 }
 
 /// Leaves out each of the `folds` rows with the greatest leverage in turn and fits again. The

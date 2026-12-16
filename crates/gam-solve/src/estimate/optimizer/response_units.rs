@@ -132,15 +132,14 @@ impl ResponseUnits {
             }
         }
         if let Some(inference) = fit.inference.as_mut() {
-            inference.dispersion = Dispersion::estimated(inference.dispersion.phi() * variance)
+            // A saved fit is read by its standard deviation, and both must name one number.
+            inference.dispersion = Dispersion::estimated(fit.standard_deviation.powi(2))
                 .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let covariances = [
-                &mut inference.smoothing_correction,
-                &mut inference.smoothing_correction_first_order,
-                &mut inference.beta_covariance_frequentist,
-            ];
-            for covariance in covariances.into_iter().flatten() {
-                *covariance *= variance;
+            for correction in inference.smoothing_corrections_mut() {
+                *correction *= variance;
+            }
+            if let Some(frequentist) = inference.beta_covariance_frequentist.as_mut() {
+                *frequentist *= variance;
             }
             if let Some(standard_errors) = inference.factorized_standard_errors.as_mut() {
                 *standard_errors *= scale;
@@ -286,6 +285,8 @@ mod tests {
                     }
                 };
                 compare(&fit.beta, &reference.beta, "coefficient");
+                let dispersion = fit.inference.as_ref().expect("inference").dispersion.phi();
+                assert_eq!(dispersion, fit.standard_deviation.powi(2), "scale {scale:e}");
                 if let (Some(got), Some(want)) = (mode(&fit), mode(reference)) {
                     compare(&got, &want, "mode");
                 }

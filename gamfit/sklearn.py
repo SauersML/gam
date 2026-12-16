@@ -225,13 +225,13 @@ class _BaseGAMEstimator(BaseEstimator):
         _require_fitted(self)
         return self.model_.summary()
 
-    def report(self, path: str) -> Any:
+    def report(self, path: str | None = None, *, data: Any = None) -> str:
         _require_fitted(self)
         if not isinstance(self.model_, Model):
             raise TypeError(
                 "report() needs a model with one response; this one is multinomial"
             )
-        return self.model_.report(path)
+        return self.model_.report(path, data=data)
 
     def check(self, X: Any) -> Any:
         _require_fitted(self)

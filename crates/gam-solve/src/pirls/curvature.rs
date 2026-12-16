@@ -190,6 +190,26 @@ pub(crate) fn compute_observed_hessian_curvature_arrays_into(
     Ok(())
 }
 
+/// Each row's negative log-likelihood at the linear predictor `eta`, up to the scale the penalized
+/// Hessian leaves out: its derivative, the curvature that Hessian is assembled from, and the
+/// expected curvature.
+pub fn row_likelihood_derivatives(
+    y: ArrayView1<'_, f64>,
+    eta: &Array1<f64>,
+    priorweights: ArrayView1<'_, f64>,
+    likelihood: &GlmLikelihoodSpec,
+) -> Result<[Array1<f64>; 3], EstimationError> {
+    let link = &likelihood.spec.link;
+    let (expected, response) = super::working_rows(y, eta, priorweights, likelihood, link)?;
+    let score = &expected * &(eta - &response);
+    let curvature = if supports_observed_hessian_curvature_for_likelihood(likelihood, link) {
+        compute_observed_hessian_curvature_arrays(likelihood, link, eta, y, priorweights)?.0
+    } else {
+        expected.clone()
+    };
+    Ok([score, curvature, expected])
+}
+
 pub(crate) fn compute_observed_hessian_curvature_arrays(
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,

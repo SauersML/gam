@@ -50,9 +50,7 @@ use gam::{
 };
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -172,11 +170,10 @@ fn assert_bands_cover(tau: f64) {
     let noisy_rows: Vec<usize> = (0..GRID).filter(|&i| grid[i] > 0.5).collect();
     let checks = LEVELS * 2;
     let z = -standard_normal_quantile(FAMILY_ALPHA / checks as f64).expect("normal quantile");
-    let options = PredictUncertaintyOptions {
-        confidence_level: NOMINAL,
-        covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
-        includeobservation_interval: false,
-        ..PredictUncertaintyOptions::default()
+    let options = BandRequest {
+        level: NOMINAL,
+        covariance: InferenceCovarianceMode::SmoothingCorrected,
+        observation: false,
     };
 
     let mut failures = Vec::new();
@@ -197,17 +194,18 @@ fn assert_bands_cover(tau: f64) {
         let fit = fit_expectile(&encode(&x, &y), tau);
         let xg = design_at(&fit, &grid);
         let offset = Array1::<f64>::zeros(GRID);
-        let pred = predict_gamwith_uncertainty(
+        let band = predict_gam_posterior(
             xg,
-            fit.fit.beta.view(),
             offset.view(),
-            LikelihoodSpec::gaussian_identity(),
+            &LikelihoodSpec::gaussian_identity(),
             &fit.fit,
-            &options,
+            Some(&options),
+            RowTerms::default(),
         )
-        .expect("expectile band");
-        let missed =
-            |rows: &[usize]| missed_fractions(&pred.mean_lower, &pred.mean_upper, &truth, rows);
+        .expect("expectile band")
+        .credible
+        .expect("a credible band");
+        let missed = |rows: &[usize]| missed_fractions(&band.lower, &band.upper, &truth, rows);
         overall.push(missed(&all_rows));
         noisy.push(missed(&noisy_rows));
     }

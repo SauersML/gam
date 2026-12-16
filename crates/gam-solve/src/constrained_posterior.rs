@@ -123,6 +123,8 @@ mod orthant_rule;
 use orthant_rule::{OrthantRule, holding_walls, truncated_moments};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
+mod projection_mixture;
+pub use projection_mixture::NormalMixture;
 mod cone_laplace;
 mod normal_lift;
 pub use cone_laplace::{
@@ -172,12 +174,10 @@ const ORTHANT_MOMENT_INITIAL_POINTS: usize = 1 << 9;
 /// which costs 2.5 times the nodes. On 31 degrees of freedom it reads 1.3 times.
 const ORTHANT_MOMENT_REPLICATES: usize = 32;
 
-/// Replicate lattices of a [`ConstrainedPosteriorJointRule`], and the nodes each
-/// starts from. Fewer and longer than the moments' own: its consumers keep one
-/// accumulator per replicate for every row they predict, and the lattice converges
-/// faster than the replicates average.
+/// Replicate lattices of a [`ConstrainedPosteriorJointRule`]. Fewer than the moments'
+/// own: its consumers keep one accumulator per replicate for every row they predict,
+/// and the lattice converges faster than the replicates average.
 const JOINT_RULE_REPLICATES: usize = 8;
-const JOINT_RULE_INITIAL_POINTS: usize = 1 << 11;
 
 /// Total node count, over all replicates, past which the cubature refuses
 /// rather than keep doubling. The refusal names the proposal's measured
@@ -1075,6 +1075,10 @@ pub struct ConstrainedPosteriorJointRule {
 }
 
 impl ConstrainedPosteriorJointRule {
+    /// The rule of a law with these constraint normals and `tangent_dimension`
+    /// independent standard-normal coordinates. With no constraint normal the law
+    /// is an ordinary Gaussian: every node has unit weight and only its tangent
+    /// coordinates.
     pub fn new(
         normal_center: &Array1<f64>,
         normal_covariance: &Array2<f64>,
@@ -1095,18 +1099,6 @@ impl ConstrainedPosteriorJointRule {
     /// read from their spread has one degree of freedom fewer.
     pub fn replicates(&self) -> usize {
         self.rule.replicates()
-    }
-
-    /// Nodes per replicate at a certified consumer's first pass: a starting point,
-    /// not a budget.
-    pub fn initial_points(&self) -> usize {
-        JOINT_RULE_INITIAL_POINTS
-    }
-
-    /// Nodes over all replicates past which a certified consumer refuses rather
-    /// than keep doubling, as the module's own moments do.
-    pub fn maximum_points(&self) -> usize {
-        ORTHANT_MOMENT_MAXIMUM_POINTS
     }
 
     /// The relative accuracy the law's constraint-normal moments are certified to.

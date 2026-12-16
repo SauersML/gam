@@ -4,6 +4,7 @@ pub mod categorical;
 mod double_double;
 pub mod edm_row;
 pub mod gaussian_reciprocal;
+pub mod half_line_normal;
 pub mod jet_scalar;
 pub mod jet_tower;
 pub mod nested_dual;

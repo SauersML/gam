@@ -1,76 +1,5 @@
 use super::*;
 
-/// The covariance definition a `gam predict` invocation uses: the explicit
-/// `--covariance-mode` when given, else the definition the saved fit
-/// publishes — the same resolution the Python bindings apply to
-/// `covariance_mode=None`, so the two front ends default identically.
-pub(crate) fn resolved_covariance_mode(
-    args: &PredictArgs,
-    model: &SavedModel,
-) -> InferenceCovarianceMode {
-    args.covariance_mode.unwrap_or_else(|| {
-        model
-            .fit_result
-            .as_ref()
-            .map_or(InferenceCovarianceMode::Conditional, |fit| {
-                fit.published_covariance_mode()
-            })
-    })
-}
-
-/// The coefficient-covariance backend a saved-model prediction applies under
-/// `mode`, selected by the library's own
-/// [`UncertaintyCovarianceSource::select_uncertainty_backend`] — the selection
-/// every library and Python predict path already uses — so `gam predict` reads
-/// one definition instead of a hand-rolled copy of it: the dense `Vb`/`Vp`,
-/// the factorized `Vp = Vb + B·Bᵀ` (#3283), `Vp = Vb` exactly when the fit has
-/// no smoothing coordinates, and otherwise `Vb = φ·H⁻¹` from the saved
-/// penalized Hessian, lifted through the coefficient gauge (#1561) and
-/// truncated by an active constraint set (#2385). A fit that withheld its
-/// covariance (#2718, #2985) or declined its posterior moments is refused with
-/// its own reason, in both modes.
-pub(crate) fn prediction_backend_from_model<'a>(
-    model: &'a SavedModel,
-    mode: InferenceCovarianceMode,
-) -> Result<PredictionCovarianceBackend<'a>, String> {
-    let fit = model
-        .fit_result
-        .as_ref()
-        .ok_or_else(|| "model is missing canonical fit_result payload; refit".to_string())?;
-    fit.select_uncertainty_backend(fit.beta.len(), mode, "saved-model prediction")
-        .map(|(backend, _)| backend)
-        .map_err(|error| {
-            // Refitting with the same binary publishes the same absent
-            // correction, so the refusal names the modes that exist (#2677).
-            let correction_absent = mode == InferenceCovarianceMode::SmoothingCorrected
-                && fit.has_smoothing_coordinate()
-                && fit.beta_covariance_corrected().is_none()
-                && fit.smoothing_correction_factorized().is_none();
-            if correction_absent {
-                format!(
-                    "{error}; request --covariance-mode conditional, or omit --covariance-mode \
-                     to use the covariance the fit publishes"
-                )
-            } else {
-                error.to_string()
-            }
-        })
-}
-
-/// The dense coefficient covariance [`prediction_backend_from_model`] applies,
-/// for the consumers that take the matrix itself.
-pub(crate) fn covariance_from_model(
-    model: &SavedModel,
-    mode: InferenceCovarianceMode,
-) -> Result<Array2<f64>, String> {
-    let backend = prediction_backend_from_model(model, mode)?;
-    backend
-        .apply_columns(&Array2::<f64>::eye(backend.nrows()))
-        .map_err(|e| {
-            format!("failed to recover the coefficient covariance from its saved source: {e}")
-        })
-}
-
 /// Render the covariance-provenance suffix for `gam predict` from
 /// RESULT-OWNED sources (#2296): what the evaluator actually consumed for the
 /// point estimate and for the attached uncertainty. A request is never
@@ -105,23 +34,14 @@ pub(crate) fn covariance_provenance_note(
     }
 }
 
-/// The line a prediction prints when its posterior-mean point integrates a
-/// covariance the fit withheld (gam#2985), so the note reaches the reader beside
-/// the output it qualifies.
-pub(crate) fn point_covariance_provenance_line(
-    provenance: Option<&gam_predict::PointCovarianceProvenance>,
-) -> Option<String> {
-    provenance.map(|provenance| format!("note: {}", provenance.explain()))
-}
-
 #[cfg(test)]
 mod per_term_edf_tests {
     use super::*;
     use csv::StringRecord;
-    // `FitConfig`/`FitResult` are already in scope via `super::*` (re-exported in
-    // `main.rs`); only the formula-fit entry points need an explicit import.
-    use gam::estimate::parametric_term_summary_rows;
-    use gam::{encode_recordswith_inferred_schema, fit_from_formula};
+    use gam::estimate::{
+        SummaryBlockOffset, parametric_term_summary_rows, smooth_term_summary_rows,
+    };
+    use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 
     /// Regression for issue #1219: the per-term effective degrees of freedom of a
     /// tensor-product smooth `te(x, z)` must never exceed the model total EDF (nor
@@ -243,31 +163,5 @@ mod per_term_edf_tests {
             "Σ per-term EDF (smooth {per_term_sum} + parametric {parametric_dof} = {reconstructed}) \
              must match model total EDF ({edf_total}) within tolerance"
         );
-    }
-}
-
-#[cfg(test)]
-mod point_covariance_provenance_tests {
-    use super::*;
-
-    /// gam#2985: `gam predict` prints this line after the predictions it
-    /// qualifies whenever the resolved columns carry a provenance (the columns'
-    /// half is pinned in gam-predict), and prints nothing extra otherwise.
-    #[test]
-    fn a_withheld_fit_prints_its_point_provenance_2985() {
-        let declined = gam::estimate::CovarianceDeclined::
-            BmsGeneratedRegressorResidualRepairChannelUnavailable {
-                unavailable_channel: "the pin's missing channel".to_string(),
-            };
-        let provenance =
-            gam_predict::PointCovarianceProvenance::ConditionalOnFittedLatentLaw { declined };
-        let line = point_covariance_provenance_line(Some(&provenance))
-            .expect("a withheld fit's prediction prints a note");
-        assert!(
-            line.starts_with("note: posterior mean conditional on the fitted latent law")
-                && line.contains("the pin's missing channel"),
-            "the note names what the point is conditional on and why: {line}"
-        );
-        assert_eq!(point_covariance_provenance_line(None), None);
     }
 }

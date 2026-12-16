@@ -4,7 +4,7 @@
 use crate::common::coverage::{Interval, LEVELS, assert_coverage, between, interior_row, smooth};
 use crate::common::{cli_fit, cli_predict, dataset, grid, read_column, write_csv};
 use gam::families::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
     predict_survival,
 };
 use gam::inference::model::FittedModel;
@@ -86,7 +86,7 @@ fn wald_intervals(
         with_uncertainty: true,
         estimand,
     };
-    let result = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
+    let result = predict_survival(request, InferenceCovarianceMode::Conditional)
         .expect("survival prediction");
     let survival = result.survival[[0, 0]];
     let error = result.survival_se.expect("standard error")[[0, 0]];

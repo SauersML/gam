@@ -5,6 +5,7 @@ use gam_math::jet_scalar::{
     DynamicJetArena, DynamicOrder2, JetScalar, Order2AtomChannels, RuntimeJetScalar,
 };
 use gam_row_macros::{row_atom, row_program};
+use gam_solve::inference::alo::AloRowGeometry;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SurvivalExactRowKernel {
@@ -1541,12 +1542,6 @@ pub struct SurvivalLocationScaleAloRowInput<'a> {
     pub link_wiggle: Option<SurvivalLocationScaleAloWiggleInput<'a>>,
 }
 
-pub struct SurvivalLocationScaleAloRowGeometry {
-    pub nll_score: Array1<f64>,
-    pub observed_hessian: Array2<f64>,
-    pub coordinate_values: Array1<f64>,
-}
-
 /// Replay one saved survival location-scale row through the exact fitting
 /// program and return its NLL score and observed Hessian.
 ///
@@ -1556,7 +1551,7 @@ pub struct SurvivalLocationScaleAloRowGeometry {
 /// semantics.
 pub fn survival_location_scale_alo_row_geometry(
     input: SurvivalLocationScaleAloRowInput<'_>,
-) -> Result<SurvivalLocationScaleAloRowGeometry, String> {
+) -> Result<AloRowGeometry, String> {
     if !input.prior_weight.is_finite() || input.prior_weight < 0.0 {
         return Err(format!(
             "survival location-scale ALO prior weight must be finite and non-negative, got {}",
@@ -1591,7 +1586,7 @@ pub fn survival_location_scale_alo_row_geometry(
     }
     let coordinate_values = Array1::from_vec(coordinate_values);
     if input.prior_weight == 0.0 {
-        return Ok(SurvivalLocationScaleAloRowGeometry {
+        return Ok(AloRowGeometry {
             nll_score: Array1::zeros(dimension),
             observed_hessian: Array2::zeros((dimension, dimension)),
             coordinate_values,
@@ -1783,7 +1778,7 @@ pub fn survival_location_scale_alo_row_geometry(
             "survival location-scale ALO row geometry contains a non-finite channel".to_string(),
         );
     }
-    Ok(SurvivalLocationScaleAloRowGeometry {
+    Ok(AloRowGeometry {
         nll_score: score,
         observed_hessian: hessian,
         coordinate_values,

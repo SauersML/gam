@@ -54,7 +54,8 @@ pub struct TopologySelection {
 }
 
 /// `response ~ s(<columns>, bs=auto)` over the columns of `dataset` that neither the
-/// response nor `config` (weights, offset, ...) reads.
+/// response nor `config` (weights, offset, ...) reads, by the rule the automatic `.` term
+/// follows ([`fit_required_columns`]).
 pub(crate) fn auto_topology_formula(
     dataset: &EncodedDataset,
     response: &str,

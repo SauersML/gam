@@ -147,6 +147,19 @@ impl FrailtySpec {
         !matches!(self, Self::None)
     }
 
+    /// The fixed standard deviation of a Gaussian shift, the only frailty a fitted marginal-slope
+    /// model carries; `None` without one.
+    pub fn fixed_gaussian_shift_sd(&self) -> Result<Option<f64>, String> {
+        match self {
+            Self::None => Ok(None),
+            Self::GaussianShift { scale: FrailtyScale::Fixed { sigma } } => Ok(Some(*sigma)),
+            other => Err(format!(
+                "a fitted marginal-slope model takes a Gaussian-shift frailty of fixed scale, not \
+                 {other:?}"
+            )),
+        }
+    }
+
     /// Validate the frailty scale domain independently of a model family.
     pub fn validate(&self) -> Result<(), LognormalKernelError> {
         let (kind, scale) = match self {

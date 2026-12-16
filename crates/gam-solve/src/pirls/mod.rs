@@ -62,6 +62,7 @@ mod tests;
 // named re-exports so their exact visibility — and crate-facing `pub` API — is
 // preserved; globbing them too would double-import every name listed there.
 pub(crate) use curvature::*;
+pub use curvature::row_likelihood_derivatives;
 pub use deviance::*;
 pub(crate) use dispersion::*;
 pub(crate) use family_state::*;

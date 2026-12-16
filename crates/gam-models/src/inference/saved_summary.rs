@@ -1,25 +1,19 @@
 //! What a saved model reports about itself: the summary payload and the report
 //! card, with one owner for every front door (#2899 F3).
 //!
-//! `gamfit`'s `Model.summary()` serializes [`saved_model_summary`] and its
-//! `Model.report()` renders [`saved_model_report_input`]. `gam report` starts
-//! from the same report input and adds only what the data it is given can show.
-//! Before this module the summary payload was assembled inside the Python
-//! binding, and each front door built its own report card. The two named the
-//! model class and the family differently, and the Python report left out the
-//! criterion certificate, the smoothing forensics, the anisotropic scales, the
-//! measure-jet spectrum and the residual-cascade route.
+//! `gamfit`'s `Model.summary()` serializes [`saved_model_summary`]. Both report
+//! front doors render [`saved_model_report_input`] with the diagnostics that
+//! `gam_predict::model_report` adds for the rows they are given.
 
 use crate::inference::coefficient_layout::coefficient_names;
 use crate::inference::model::{
     FittedFamily, FittedModel, FittedModelError, GroupMetadata, PredictModelClass,
     SavedDeploymentExtension,
 };
-use crate::survival::predict::fit_result_from_saved_model_for_prediction;
+use crate::survival::predict::{fit_result_from_saved_model_for_prediction, saved_fit_result};
 use crate::report::{
     AnisotropicScalesRow, AsymptoteRailRow, BasisCheckRow, CoefficientRow, CriterionCertificateRow,
     CriterionStationarityRow, EdfBlockRow, MeasureJetSpectrumRow, ReportInput,
-    SmoothingForensicsRow,
 };
 use gam_solve::estimate::{
     EstimationError, PValueUnavailable, UnifiedFitResult,
@@ -1460,7 +1454,7 @@ pub struct SummaryOuterCertificate {
 
 /// The report card of a saved model: every quantity the model itself records,
 /// and no data-dependent diagnostic. `model_path` is the label the card prints
-/// for the model. `gam report` adds the diagnostics of the data it is given.
+/// for the model.
 pub fn saved_model_report_input(
     model: &FittedModel,
     model_path: String,
@@ -1476,7 +1470,7 @@ pub fn saved_model_report_input(
             &fit,
         ));
     }
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    let fit = saved_fit_result(model)?;
     // Total EDF: shown on the summary card and used as the residual degrees
     // of freedom in the dispersion estimates behind the report residuals.
     let edf_total = fit.edf_total();
@@ -1497,47 +1491,31 @@ pub fn saved_model_report_input(
             std_error: standard_errors.and_then(|values| values.get(index).copied()),
         })
         .collect();
-    let edf_blocks: Vec<EdfBlockRow> = match model.unified() {
-        Some(unified) => unified
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| EdfBlockRow {
-                index,
-                edf: block.edf,
-                role: Some(block.role.name().to_string()),
-            })
-            .collect(),
-        None => fit
-            .edf_by_block()
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, edf)| EdfBlockRow {
-                index,
-                edf,
-                role: None,
-            })
-            .collect(),
-    };
-    let mut notes = Vec::new();
-    if let Some(unified) = model.unified() {
-        if unified.blocks.len() > 1 {
-            let role_labels: Vec<&str> =
-                unified.blocks.iter().map(|block| block.role.name()).collect();
-            notes.push(format!("Block roles: {}", role_labels.join(", ")));
-        }
-        notes.push(format!(
+    let edf_blocks = fit
+        .blocks
+        .iter()
+        .map(|block| EdfBlockRow {
+            role: block.role.name().to_string(),
+            edf: block.edf,
+            lambdas: block.lambdas.to_vec(),
+        })
+        .collect();
+    let notes = vec![
+        format!(
             "Outer iterations: {} (status: {})",
-            unified.outer_iterations,
-            unified.convergence_evidence().inner_status().label()
-        ));
-        notes.push(format!(
+            fit.outer_iterations,
+            fit.convergence_evidence().inner_status().label()
+        ),
+        format!(
             "Log-likelihood: {:.4}, penalized objective: {}",
-            unified.log_likelihood,
-            crate::report::criterion_display(unified.penalized_objective())
-        ));
-    }
+            fit.log_likelihood,
+            crate::report::criterion_display(fit.penalized_objective())
+        ),
+        format!(
+            "Residual scale: {}",
+            crate::report::format_significant(fit.standard_deviation)
+        ),
+    ];
     let criterion_certificate = fit.artifacts.criterion_certificate.as_ref().map(|cert| {
         use gam_solve::model_types::OuterStationarityCertificate;
         let stationarity = match &cert.stationarity {
@@ -1600,7 +1578,6 @@ pub fn saved_model_report_input(
             clean: cert.is_clean(),
         }
     });
-    let smoothing_forensics = smoothing_forensics_rows(&fit, &edf_blocks);
     let termspec = model.payload().resolved_termspec.as_ref();
     Ok(ReportInput {
         model_path,
@@ -1621,7 +1598,6 @@ pub fn saved_model_report_input(
             .to_string(),
         outer_gradient_norm: fit.outer_gradient_norm,
         criterion_certificate,
-        smoothing_forensics,
         edf_total,
         r_squared: None,
         coefficients,
@@ -1654,43 +1630,6 @@ fn report_basis_checks(model: &FittedModel) -> Vec<BasisCheckRow> {
             statistic: row.statistic,
             p_value: row.p_value,
             provenance: row.provenance.label().to_string(),
-        })
-        .collect()
-}
-
-fn smoothing_forensics_rows(
-    fit: &UnifiedFitResult,
-    edf_blocks: &[EdfBlockRow],
-) -> Vec<SmoothingForensicsRow> {
-    let sigma2 = (fit.standard_deviation * fit.standard_deviation).max(0.0);
-    let assembly_edfs = fit.edf_by_block();
-    fit.blocks
-        .iter()
-        .enumerate()
-        .map(|(block_idx, block)| {
-            let lambda_path = block.lambdas.iter().copied().collect::<Vec<_>>();
-            let edf_criterion = edf_blocks
-                .iter()
-                .find(|row| row.index == block_idx)
-                .map(|row| row.edf)
-                .or(Some(block.edf));
-            let edf_assembly = assembly_edfs.get(block_idx).copied().or(Some(block.edf));
-            let role = block.role.name();
-            SmoothingForensicsRow {
-                term: format!("block {block_idx} ({role})"),
-                lambda_path,
-                sigma2_path: vec![sigma2],
-                edf_criterion,
-                edf_assembly,
-                double_penalty_range: None,
-                double_penalty_null_space: fit.artifacts.null_space_dim.and_then(|dim| {
-                    if dim > 0 && block_idx == 0 {
-                        Some(dim as f64)
-                    } else {
-                        None
-                    }
-                }),
-            }
         })
         .collect()
 }
@@ -1739,7 +1678,6 @@ fn residual_cascade_report_input(
         convergence_status: "exact (multiresolution residual cascade)".to_string(),
         outer_gradient_norm: None,
         criterion_certificate: None,
-        smoothing_forensics: Vec::new(),
         edf_total: None,
         r_squared: None,
         coefficients: Vec::new(),

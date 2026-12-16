@@ -25,7 +25,6 @@ use crate::estimate::prefit::{
 use crate::model_types::PosteriorCenter;
 use crate::rho_optimizer::{OuterFirstOrderMeasurement, certified_optimum};
 use gam_linalg::utils::inf_norm;
-use gam_problem::EtaFeasibility;
 use std::sync::atomic::Ordering;
 
 mod identified_rank;
@@ -409,24 +408,17 @@ pub(crate) fn optimize_external_design_with_specs(
     if opts.compute_inference {
         covariance =
             CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
-        // Beside the wall of a link's domain a prediction averages over a law that ends
-        // there, and a Firth fit's score has one more term. Both still average around
-        // the mode.
-        let spec = &accepted.likelihood.spec;
-        if spec.link_function() != LinkFunction::Identity
-            && spec.eta_feasibility() == EtaFeasibility::Unrestricted
-            && constraints.is_none()
+        if constrained_posterior.is_none()
+            && cfg.likelihood.spec.has_curved_mean()
             && !cfg.firth_bias_reduction
             && !dispersion.is_zero
         {
-            posterior_center = posterior_center::FitAtMode {
-                state: &state,
-                pirls: accepted,
-                factor: &factors.transformed,
-                covariance: covariance.conditional.as_ref(),
-                covariance_scale: dispersion.covariance_scale,
-            }
-            .posterior_center();
+            posterior_center = posterior_center::posterior_center(
+                &fit,
+                &factors,
+                covariance.conditional.as_ref(),
+                dispersion.covariance_scale,
+            );
         }
         inference = Some(FitInference {
             edf_by_block: factors.edf.edf_by_block,

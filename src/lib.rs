@@ -43,6 +43,9 @@
 
 #![warn(missing_docs)]
 
+mod model;
+pub use model::Model;
+
 /// Joint latent event histories, reference populations, and forecasting.
 pub use gam_event_history as event_history;
 

@@ -17,8 +17,7 @@ use gam::{FitConfig, StandardFitResult, fit_from_formula};
 use gam_math::probability::{inverse_gaussian_cdf, regularized_incomplete_gamma_pair};
 use gam_math::special::{digamma, logistic, trigamma};
 use gam_predict::{
-    InferenceCovarianceMode, IntervalReference, PredictUncertaintyOptions,
-    predict_gamwith_uncertainty,
+    BandRequest, InferenceCovarianceMode, IntervalReference, RowTerms, predict_gam_posterior,
 };
 use ndarray::{Array1, Array2, Axis, array};
 use statrs::function::beta::beta_reg;
@@ -124,19 +123,19 @@ fn assert_errors_and_intervals(
         ResponseFamily::Beta { .. } => logistic,
         _ => f64::exp,
     };
-    let options = PredictUncertaintyOptions {
-        confidence_level: 0.95,
-        covariance_mode: InferenceCovarianceMode::Conditional,
-        includeobservation_interval: true,
-        ..PredictUncertaintyOptions::default()
+    let bands = BandRequest {
+        level: 0.95,
+        covariance: InferenceCovarianceMode::Conditional,
+        observation: true,
     };
     let offset = Array1::zeros(at.nrows());
-    let beta = fit.fit.beta.view();
+    let terms = RowTerms::default();
     let prediction =
-        predict_gamwith_uncertainty(at.clone(), beta, offset.view(), family, &fit.fit, &options);
+        predict_gam_posterior(at.clone(), offset.view(), &family, &fit.fit, Some(&bands), terms);
     let prediction = prediction.expect("a prediction");
+    let eta_error = prediction.credible.expect("a band").eta_standard_error;
     let errors = informations.map(|matrix| inverse_form(&matrix, at).mapv(f64::sqrt));
-    for (i, &error) in prediction.eta_standard_error.iter().enumerate() {
+    for (i, &error) in eta_error.iter().enumerate() {
         let [a, b] = [errors[0][i], errors[1][i]];
         let range = a.min(b) * (1.0 - 1e-4)..=a.max(b) * (1.0 + 1e-4);
         assert!(range.contains(&error), "{what}, row {i}: {error} is not in {range:?}");
@@ -148,9 +147,9 @@ fn assert_errors_and_intervals(
     let reference = IntervalReference::of_fit(&fit.fit).expect("the reference law");
     let z = reference.central_multiplier(0.95).expect("a multiplier");
     let [low, high] = [-z, z].map(|z| reference.cdf(z));
-    let lower = prediction.observation_lower.expect("the lower ends");
-    let upper = prediction.observation_upper.expect("the upper ends");
-    for (i, (eta, error)) in prediction.eta.iter().zip(&prediction.eta_standard_error).enumerate() {
+    let band = prediction.observation.expect("a band of new observations");
+    let (lower, upper) = (band.lower, band.upper);
+    for (i, (eta, error)) in prediction.eta.iter().zip(&eta_error).enumerate() {
         let (mean, variance) = moments(*eta, *error, inverse_link);
         let [zero, below, up_to] =
             [0.0, lower[i], upper[i]].map(|y| distribution(y, mean, variance));

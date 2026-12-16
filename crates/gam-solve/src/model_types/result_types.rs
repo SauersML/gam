@@ -2431,9 +2431,10 @@ pub enum InferenceCovarianceMode {
     /// Use conditional posterior covariance only:
     ///   Var(beta | lambda_hat) ~= H_{rho_hat}^{-1}.
     Conditional,
-    /// Require first-order smoothing-corrected covariance:
-    ///   Var(beta) ~= H_{rho_hat}^{-1} + J Var(rho_hat) J^T.
-    /// Absence is an error; this mode never substitutes conditional covariance.
+    /// Require the covariance that also holds the uncertainty of the smoothing parameters:
+    ///   Var(beta) ~= H_{rho_hat}^{-1} + C,
+    /// with `C` from [`SmoothingCorrectionMethod`]. Absence is an error; this mode never
+    /// substitutes conditional covariance.
     SmoothingCorrected,
 }
 
@@ -4603,6 +4604,13 @@ impl WorkingGeometry {
 }
 
 impl FitInference {
+    /// Every correction the fit holds, for a change of coordinates or of units.
+    pub fn smoothing_corrections_mut(&mut self) -> impl Iterator<Item = &mut Array2<f64>> {
+        [&mut self.smoothing_correction, &mut self.smoothing_correction_first_order]
+            .into_iter()
+            .flatten()
+    }
+
     pub fn validate_numeric_finiteness(&self) -> Result<(), EstimationError> {
         ensure_finite_scalar_estimation("fit_result.edf_total", self.edf_total)?;
         validate_all_finite_estimation(

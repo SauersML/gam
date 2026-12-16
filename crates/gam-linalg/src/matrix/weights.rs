@@ -143,25 +143,6 @@ impl<'a> PsdWeightsView<'a> {
         Self::try_new(array.view())
     }
 
-    /// Construct a PSD view *without* re-scanning. The caller asserts (in
-    /// human review) that the weights are nonneg by construction — e.g. the
-    /// canonical-link Fisher weights `μ(1-μ)` for Binomial-logit, the squared
-    /// magnitude of a vector, or the result of a prior scan that the type
-    /// system cannot reproject through the call graph (e.g. across an FFI
-    /// boundary). Pair with a comment explaining *why* the scan is redundant.
-    #[inline]
-    pub fn from_view_unchecked(view: ArrayView1<'a, f64>) -> Self {
-        Self(view)
-    }
-
-    /// Forget the PSD guarantee and degrade to the sign-honest view. The
-    /// signed kernels accept this view directly; useful when the same buffer
-    /// is consumed by both a PSD-Gram path and a sign-honest accumulator.
-    #[inline]
-    pub fn as_signed(self) -> SignedWeightsView<'a> {
-        SignedWeightsView(self.0)
-    }
-
     /// Underlying `ArrayView1<'_, f64>` for kernel bodies.
     #[inline]
     pub fn view(&self) -> ArrayView1<'a, f64> {
@@ -289,15 +270,6 @@ mod tests {
         let psd = PsdWeightsView::try_from_array(&a).unwrap();
         assert_eq!(psd.len(), 2);
         assert_eq!(psd.view()[0], 3.0);
-    }
-
-    #[test]
-    fn psd_as_signed_preserves_values() {
-        let a = array![7.0_f64, 8.0];
-        let psd = PsdWeightsView::try_from_array(&a).unwrap();
-        let signed = psd.as_signed();
-        assert_eq!(signed.len(), 2);
-        assert_eq!(signed.view()[1], 8.0);
     }
 
     // ── SignedWeightsArc ──────────────────────────────────────────────────────
