@@ -8,7 +8,7 @@ topical guides for narrative explanations.
 `import gamfit` exposes only the fit / load entry points and the fitted-model
 classes (`gamfit.__all__`):
 
-`fit`, `fit_array`, `load`, `loads`, `validate_formula`, `explain_error`,
+`fit`, `load`, `loads`, `validate_formula`,
 `compare_models`, `build_info`, `competing_risks_cif`, `fit_event_history`,
 `fit_joint_event_model`, `load_joint_event_model`, `Model`,
 `MultinomialModel`, `ResponseGeometryModel`, `EventHistoryModel`,
@@ -21,27 +21,19 @@ Everything else lives in a public submodule, imported on first access
 | --- | --- |
 | `gamfit.errors` | exception hierarchy rooted at `GamfitError`, plus `GamInferenceWarning` |
 | `gamfit.results` | prediction, summary, diagnostics, and posterior-sample result types |
-| `gamfit.plot` | matplotlib plotting (optional `gamfit[plot]` extra) |
-| `gamfit.smooth` | formula term specifications (`BSpline`, `Duchon`, `LatentCoord`, ...) |
-| `gamfit.basis` | raw basis / penalty matrix builders and compositional `Smooth` |
+| `gamfit.smooth` | smooth terms and their bases (`BSpline`, `Duchon`, ...), and `LatentCoord` |
 | `gamfit.penalties` | analytic latent-coordinate penalties |
 | `gamfit.reml` | array-level Gaussian / GLM REML and ridge primitives |
-| `gamfit.topology` | latent topologies and topology selection |
-| `gamfit.manifolds`, `gamfit.geometry` | manifold descriptors |
-| `gamfit.inference` | conformal, Bartlett, and shared-precision inference helpers |
-| `gamfit.response_geometry` | compositional / spherical response transforms |
+| `gamfit.topology` | topology selection and stacking |
+| `gamfit.manifolds` | Riemannian manifolds: exponential and logarithm maps, metrics, distances |
+| `gamfit.inference` | one precision shared by several fits |
+| `gamfit.response_geometry` | log-ratios, means and the curvature of responses on a manifold |
 | `gamfit.cuda` | CUDA runtime diagnostics |
-| `gamfit.diagnostics`, `gamfit.kernels` | diagnostic tools, kernels |
 | `gamfit.sklearn` | scikit-learn integration (optional extra) |
 
 ## Entry points
 
 ::: gamfit.fit
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.fit_array
     options:
       show_root_heading: true
       heading_level: 3
@@ -86,32 +78,7 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.cuda.format_cuda_diagnostics
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.cuda.cuda_subprocess_env
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.cuda.cuda_subprocess_library_dirs
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.explain_error
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.inference.glm_full_conformal
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.inference.lawley_bartlett_factor
     options:
       show_root_heading: true
       heading_level: 3
@@ -226,52 +193,7 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-## Basis and ridge primitives
-
-::: gamfit.basis.bspline_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.bspline_basis_derivative
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.duchon_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.duchon_function_norm_penalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.matern_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.periodic_spline_curve_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.sphere_basis
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.sphere_basis_jet
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.smoothness_penalty
-    options:
-      show_root_heading: true
-      heading_level: 3
+## Ridge primitives
 
 ::: gamfit.reml.gaussian_weighted_ridge
     options:
@@ -290,87 +212,27 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.reml.gaussian_reml_fit_backward
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.reml.gaussian_reml_fit_batched
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.reml.gaussian_reml_fit_batched_backward
+::: gamfit.reml.gaussian_reml_fit_blocks
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.reml.gaussian_reml_fit_positions
+::: gamfit.reml.gaussian_reml_fit_blocks_orthogonal
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.reml.gaussian_reml_fit_positions_backward
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_positions_batched
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_positions_batched_backward
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_blocks_forward
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_blocks_backward
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_with_constraints_forward
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_with_constraints_backward
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_formula
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_latent
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.gaussian_reml_fit_latent_backward
+::: gamfit.reml.gaussian_reml_fit_constrained
     options:
       show_root_heading: true
       heading_level: 3
 
 ::: gamfit.reml.gaussian_reml_optimize_latent
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.glm_reml_fit_latent
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.reml.glm_reml_fit_latent_backward
     options:
       show_root_heading: true
       heading_level: 3
@@ -388,11 +250,6 @@ Everything else lives in a public submodule, imported on first access
       heading_level: 3
 
 ::: gamfit.smooth.TensorBSpline
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.smooth.PeriodicSplineCurve
     options:
       show_root_heading: true
       heading_level: 3
@@ -427,186 +284,26 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.smooth.Categorical
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.smooth.ShapeConstraintLiteral
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.results.TermBlock
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Topology and smooth descriptors
-
-::: gamfit.topology.Circle
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.Cylinder
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.Torus
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.Sphere
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.EuclideanPatch
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.PeriodicHarmonic
     options:
       show_root_heading: true
       heading_level: 3
 
 ## Penalties and latent-coordinate tools
 
-::: gamfit.penalties.ARDPenalty
+::: gamfit.penalties
     options:
-      show_root_heading: true
+      show_root_heading: false
       heading_level: 3
+      inherited_members: false
 
-::: gamfit.penalties.OrderedBetaBernoulliPenalty
+## Manifolds
+
+::: gamfit.manifolds
     options:
-      show_root_heading: true
+      show_root_heading: false
       heading_level: 3
-
-::: gamfit.penalties.OrthogonalityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.BlockOrthogonalityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.SparsityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.SoftmaxAssignmentSparsityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.TopKActivationPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.SmoothThresholdPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.NuclearNormPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.ScadMcpPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.CompositePenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.Penalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.AnalyticPenaltyKind
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.AuxConditionalPriorPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.ParametricAuxConditionalPriorPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.BlockSparsityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.OrderedBetaBernoulliPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.IsometryPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.IvaeRidgeMeanGauge
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.MechanismSparsityPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.TotalVariationPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.SheafConsistencyPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.GatedSAEDecoder
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Descriptor protocol
-
-::: gamfit.basis.BasisDescriptor
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.manifolds.ManifoldDescriptor
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.PenaltyDescriptor
-    options:
-      show_root_heading: true
-      heading_level: 3
+      inherited_members: false
 
 ## scikit-learn integration
 
@@ -661,152 +358,7 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.errors.BasisError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.CalibratorError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.errors.ColumnNotFoundError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.DictionaryConvergenceError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.EigendecompositionError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitConvergenceError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitInputError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitInvariantError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitNumericalError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitSeedError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.GeometryError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.GradientUnavailableError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.HessianNotPositiveDefiniteError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.IllConditionedError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.InnerModeConvergenceError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.IntegrationError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.InvalidConfigurationError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.InvalidInputError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.InvalidSpecificationError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.LayoutError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.LinearSystemSolveError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.MissingDependencyError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.ModelOverparameterizedError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.MonotoneRootError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.ParameterConstraintError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.PenaltySpectrumError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.PerfectSeparationError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.PirlsConvergenceError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.PredictionError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.RemlConvergenceError
     options:
       show_root_heading: true
       heading_level: 3
@@ -816,81 +368,24 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
       show_root_heading: true
       heading_level: 3
 
-## Manifolds
-
-::: gamfit.geometry.CircleManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.EuclideanManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.GrassmannManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.ProductManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.SpdManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.SphereManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.StiefelManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.geometry.TorusManifold
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ## Topology selection
 
-::: gamfit.topology.BasisSpec
+::: gamfit.topology.TopologySelection
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.topology.ScoreKind
+::: gamfit.topology.RankedTopology
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.topology.ScoreScale
+::: gamfit.topology.TopologyCandidateFailure
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.topology.SelectTopologyResult
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.TopologyAutoSelector
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.TopologyAutoSelectorRank
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.TopologyAutoSelectorResult
+::: gamfit.topology.TopologySelectionError
     options:
       show_root_heading: true
       heading_level: 3
@@ -910,42 +405,9 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
       show_root_heading: true
       heading_level: 3
 
-## Plotting
-
-`gamfit.plot` needs the optional matplotlib extra (`pip install 'gamfit[plot]'`);
-the module imports without it and each function raises `ImportError` naming
-the extra when matplotlib is missing.
-
-::: gamfit.plot.model
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.plot.trace
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ## Staged coordinates
 
 ::: gamfit.CtnStage1
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-## Compositional smooth specs
-
-::: gamfit.basis.Smooth
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.basis.SmoothSum
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.smooth.Smooth
     options:
       show_root_heading: true
       heading_level: 3
@@ -963,12 +425,12 @@ the extra when matplotlib is missing.
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.response_geometry.alr
+::: gamfit.response_geometry.estimate_curvature
     options:
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.response_geometry.closure
+::: gamfit.response_geometry.CurvatureEstimate
     options:
       show_root_heading: true
       heading_level: 3

@@ -4,11 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gam_data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
-use gam_terms::inference::formula_dsl::{parse_formula, parse_surv_response, parsed_term_column_names};
+use gam_terms::inference::formula_dsl::{parse_formula, parsed_term_column_names};
 use ndarray::{Array1, Array2, Axis};
 use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
-use crate::fit_orchestration::{CtnStage1Recipe, FitConfig, FitFailure, WorkflowError};
+use crate::fit_orchestration::{
+    CtnStage1Recipe, FitConfig, FitFailure, WorkflowError, fit_required_columns,
+};
 use super::model::{FittedModel, FittedModelPayload, PredictModelClass};
 use super::model_payload_builders::fit_formula_to_payload;
 use super::predict_input::build_transformation_normal_observed_scores;
@@ -33,36 +35,6 @@ pub(crate) fn recipe_columns(recipe: &CtnStage1Recipe) -> Result<BTreeSet<String
     parsed_term_column_names(&parsed.terms, &mut names);
     names.extend(recipe.weight_column.iter().cloned());
     names.extend(recipe.offset_column.iter().cloned());
-    Ok(names)
-}
-
-/// Required input columns for CTN composition, resolved by the actual DSL parser.
-pub fn required_fit_columns(formula: &str, config: &FitConfig) -> Result<BTreeSet<String>, String> {
-    let parsed = parse_formula(formula).map_err(|error| error.to_string())?;
-    let mut names = BTreeSet::new();
-    parsed_term_column_names(&parsed.terms, &mut names);
-    if let Some((entry, exit, event)) = parse_surv_response(&parsed.response)? {
-        names.extend(entry); names.insert(exit); names.insert(event);
-    } else { names.insert(parsed.response.clone()); }
-    for rhs in [config.slope_formula.as_ref(), config.noise_formula.as_ref()].into_iter().flatten() {
-        if rhs == "same-as-main" { continue; }
-        let text = if rhs.contains('~') { rhs.clone() } else { format!("{} ~ {rhs}", parsed.response) };
-        let auxiliary = parse_formula(&text).map_err(|error| error.to_string())?;
-        parsed_term_column_names(&auxiliary.terms, &mut names);
-    }
-    names.extend(config.weight_column.iter().cloned());
-    names.extend(config.offset_column.iter().cloned());
-    names.extend(config.noise_offset_column.iter().cloned());
-    if let Some(recipe) = config.ctn_stage1.as_ref() {
-        names.extend(recipe_columns(recipe)?);
-        names.extend(recipe.fold_column.iter().cloned());
-        names.extend(recipe.group_column.iter().cloned());
-    }
-    if let Some(frozen) = config.frozen_ctn.as_ref() {
-        let transform = FittedModel::from_payload((*frozen.0).clone());
-        names.extend(transform.prediction_required_columns()?);
-        names.insert(parse_formula(&transform.formula).map_err(|error| error.to_string())?.response);
-    }
     Ok(names)
 }
 
@@ -228,7 +200,8 @@ pub fn structural_inputs(formula: &str, dataset: &EncodedDataset, config: &FitCo
     -> Result<(EncodedDataset, FitConfig), String> {
     validate_chain_inputs(dataset, config)?;
     let columns = dataset.column_map();
-    for name in required_fit_columns(formula, config)? {
+    let parsed = parse_formula(formula).map_err(|error| error.to_string())?;
+    for name in fit_required_columns(&parsed, config).map_err(|error| error.to_string())? {
         if !columns.contains_key(&name) {
             return Err(format!("missing CTN column '{name}'"));
         }
@@ -364,7 +337,8 @@ mod tests {
         recipe.offset_column = Some("score_offset".into());
         let config = FitConfig { ctn_stage1: Some(recipe), slope_formula: Some("1 + x".into()),
             weight_column: Some("outcome_weight".into()), ..FitConfig::default() };
-        let names = required_fit_columns("Surv(entry, exit, event) ~ x", &config).unwrap();
+        let parsed = parse_formula("Surv(entry, exit, event) ~ x").unwrap();
+        let names = fit_required_columns(&parsed, &config).unwrap();
         assert_eq!(names, ["entry", "exit", "event", "x", "pgs", "group", "score_weight", "score_offset", "outcome_weight"]
             .into_iter().map(String::from).collect());
     }

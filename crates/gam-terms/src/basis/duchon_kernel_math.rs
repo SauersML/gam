@@ -2549,9 +2549,9 @@ where
     //
     // The two states where the plain sum is not the answer announce themselves
     // in the accumulator, so nothing here assumes a bound on the inputs: an
-    // overflow (or a non-finite component) leaves it non-finite, and a total
-    // underflow leaves it exactly zero for a vector that has a non-zero
-    // component. Either way the scaled form runs and answers.
+    // overflow (or a non-finite component) leaves it non-finite, and an
+    // underflow, total or gradual, leaves it below the smallest sum that keeps
+    // all its digits. Either way the scaled form runs and answers.
     let mut plain = 0.0_f64;
     let mut any_nonzero = false;
     for component in components.clone() {
@@ -2560,7 +2560,7 @@ where
         }
         plain += component * component;
     }
-    if plain.is_finite() && (plain > 0.0 || !any_nonzero) {
+    if plain.is_finite() && (plain >= f64::MIN_POSITIVE / f64::EPSILON || !any_nonzero) {
         return plain.sqrt();
     }
     let mut scale = 0.0_f64;

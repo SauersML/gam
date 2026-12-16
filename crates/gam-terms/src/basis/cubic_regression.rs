@@ -31,14 +31,13 @@
 //! where `c₋ = (a₋³-a₋) h_j²/6`, `c₊ = (a₊³-a₊) h_j²/6`.
 //!
 //! Outside `[x*_1, x*_k]` mgcv extrapolates *linearly*: the value and first
-//! derivative are continued from the nearest endpoint knot. We reproduce that
-//! exactly so predict-time rows past the data range match mgcv.
+//! derivative are continued from the nearest endpoint knot, and so they are here.
 
 use super::*;
 
 /// Precomputed natural cubic regression spline geometry for a fixed knot set.
 #[derive(Clone, Debug)]
-pub(crate) struct CubicRegressionBasis {
+pub struct CubicRegressionBasis {
     /// Knot locations `x*_1 < … < x*_k` (strictly increasing).
     pub knots: Array1<f64>,
     /// The `k × k` second-derivative map `F` (`δ = F β`); rows 0 and k-1 are zero.
@@ -104,136 +103,42 @@ impl CubicRegressionBasis {
         s_sym
     }
 
-    /// Evaluate the cr design row for a single point `x` into `row` (length k).
-    /// `row` is overwritten.
-    pub(crate) fn eval_row_into(&self, x: f64, row: &mut [f64]) {
-        let k = self.knots.len();
-        assert_eq!(row.len(), k);
-        for r in row.iter_mut() {
-            *r = 0.0;
+    /// The derivatives of one `order` (0, 1 or 2) of the `k` functions at each point, `n × k`.
+    /// Outside the knots the functions are straight lines, as in mgcv.
+    pub fn partials(&self, points: ArrayView1<'_, f64>, order: usize) -> Array2<f64> {
+        let last = self.knots.len() - 1;
+        let mut rows = Array2::<f64>::zeros((points.len(), last + 1));
+        for (mut row, &x) in rows.rows_mut().into_iter().zip(points) {
+            let inside = x.clamp(self.knots[0], self.knots[last]);
+            let beyond = x - inside;
+            let above = self.knots.iter().take_while(|&&knot| knot <= inside).count();
+            let j = above.clamp(1, last) - 1;
+            let h = self.knots[j + 1] - self.knots[j];
+            let (left, right) = ((self.knots[j + 1] - inside) / h, (inside - self.knots[j]) / h);
+            // The weights of β_j, β_{j+1}, δ_j and δ_{j+1}.
+            let slope = [
+                -1.0 / h,
+                1.0 / h,
+                -(3.0 * left * left - 1.0) * h / 6.0,
+                (3.0 * right * right - 1.0) * h / 6.0,
+            ];
+            let weights = match order {
+                0 => [
+                    left + beyond * slope[0],
+                    right + beyond * slope[1],
+                    (left * left * left - left) * h * h / 6.0 + beyond * slope[2],
+                    (right * right * right - right) * h * h / 6.0 + beyond * slope[3],
+                ],
+                1 => slope,
+                _ if beyond == 0.0 => [0.0, 0.0, left, right],
+                _ => [0.0; 4],
+            };
+            row[j] += weights[0];
+            row[j + 1] += weights[1];
+            row.scaled_add(weights[2], &self.f_matrix.row(j));
+            row.scaled_add(weights[3], &self.f_matrix.row(j + 1));
         }
-        let x1 = self.knots[0];
-        let xk = self.knots[k - 1];
-
-        if x <= x1 {
-            // Linear extrapolation off the left endpoint, matching mgcv: the
-            // value at x1 is β_0, the slope is the spline's first derivative at
-            // x1. For the first interval [x*_0, x*_1] the cubic has
-            //   f(x) = a₋β_0 + a₊β_1 + c₋δ_0 + c₊δ_1   with δ_0 = 0 (natural),
-            // so f'(x1⁻side) at x = x1 is
-            //   slope = (β_1 - β_0)/h_0 - h_0/6 * δ_1     (δ_0 = 0).
-            let h0 = self.knots[1] - self.knots[0];
-            // row picks up β_0 (=1 at e_0) plus slope*(x-x1) expressed in β.
-            row[0] += 1.0;
-            // d/dx contributions: (β_1-β_0)/h0 term and -h0/6 * δ_1 term.
-            let dx = x - x1;
-            row[0] += dx * (-1.0 / h0);
-            row[1] += dx * (1.0 / h0);
-            // δ_1 = F[1,:]·β  → -h0/6 * δ_1 contributes -h0/6 * F[1,:].
-            let coeff = dx * (-h0 / 6.0);
-            for c in 0..k {
-                row[c] += coeff * self.f_matrix[[1, c]];
-            }
-            return;
-        }
-        if x >= xk {
-            // Linear extrapolation off the right endpoint. For the last
-            // interval [x*_{k-2}, x*_{k-1}], δ_{k-1} = 0 (natural), and the
-            // first derivative at x = xk is
-            //   slope = (β_{k-1} - β_{k-2})/h_{k-2} + h_{k-2}/6 * δ_{k-2}.
-            let hk = self.knots[k - 1] - self.knots[k - 2];
-            row[k - 1] += 1.0;
-            let dx = x - xk;
-            row[k - 2] += dx * (-1.0 / hk);
-            row[k - 1] += dx * (1.0 / hk);
-            // + h_{k-2}/6 * δ_{k-2}, δ_{k-2} = F[k-2,:]·β.
-            let coeff = dx * (hk / 6.0);
-            for c in 0..k {
-                row[c] += coeff * self.f_matrix[[k - 2, c]];
-            }
-            return;
-        }
-
-        // Interior: locate interval j with x*_j <= x <= x*_{j+1}.
-        // knots strictly increasing; binary search for the upper bound.
-        let mut j = match self
-            .knots
-            .as_slice()
-            .expect("contiguous knots")
-            .binary_search_by(|probe| probe.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Less))
-        {
-            Ok(idx) => idx,      // x equals a knot: use interval starting at idx
-            Err(idx) => idx - 1, // x in (knot[idx-1], knot[idx])
-        };
-        if j >= k - 1 {
-            j = k - 2;
-        }
-        let hj = self.knots[j + 1] - self.knots[j];
-        let a_minus = (self.knots[j + 1] - x) / hj;
-        let a_plus = (x - self.knots[j]) / hj;
-        let c_minus = (a_minus * a_minus * a_minus - a_minus) * hj * hj / 6.0;
-        let c_plus = (a_plus * a_plus * a_plus - a_plus) * hj * hj / 6.0;
-        row[j] += a_minus;
-        row[j + 1] += a_plus;
-        for c in 0..k {
-            row[c] += c_minus * self.f_matrix[[j, c]] + c_plus * self.f_matrix[[j + 1, c]];
-        }
-    }
-
-    /// Dense `n × k` first-derivative rows `f'(x) = row · β` for points inside
-    /// `[x*_1, x*_k]`, the interval the spline's function metrics integrate over.
-    ///
-    /// On knot interval `j` the design row is
-    /// `a₋e_j + a₊e_{j+1} + c₋F[j,:] + c₊F[j+1,:]`; differentiating
-    /// `a± = ±(x − x*_{j or j+1})/h_j` and `c± = (a±³ − a±)h_j²/6` gives
-    /// `(e_{j+1} − e_j)/h_j − (3a₋² − 1)h_j/6 · F[j,:] + (3a₊² − 1)h_j/6 · F[j+1,:]`.
-    pub(crate) fn interior_derivative_design(
-        &self,
-        data: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, BasisError> {
-        let k = self.knots.len();
-        let (x1, xk) = (self.knots[0], self.knots[k - 1]);
-        let mut rows = Array2::<f64>::zeros((data.len(), k));
-        for (i, &x) in data.iter().enumerate() {
-            if !(x >= x1 && x <= xk) {
-                crate::bail_invalid_basis!(
-                    "cubic regression derivative row requested at {x}, outside the knot range [{x1}, {xk}]"
-                );
-            }
-            let upper = self
-                .knots
-                .iter()
-                .position(|&knot| knot > x)
-                .unwrap_or(k - 1);
-            let j = upper.saturating_sub(1).min(k - 2);
-            let hj = self.knots[j + 1] - self.knots[j];
-            let a_minus = (self.knots[j + 1] - x) / hj;
-            let a_plus = (x - self.knots[j]) / hj;
-            let dc_minus = -(3.0 * a_minus * a_minus - 1.0) * hj / 6.0;
-            let dc_plus = (3.0 * a_plus * a_plus - 1.0) * hj / 6.0;
-            let mut row = rows.row_mut(i);
-            row[j] -= 1.0 / hj;
-            row[j + 1] += 1.0 / hj;
-            for c in 0..k {
-                row[c] += dc_minus * self.f_matrix[[j, c]] + dc_plus * self.f_matrix[[j + 1, c]];
-            }
-        }
-        Ok(rows)
-    }
-
-    /// Dense `n × k` design matrix for a column of evaluation points.
-    pub fn design(&self, data: ArrayView1<'_, f64>) -> Array2<f64> {
-        let k = self.knots.len();
-        let n = data.len();
-        let mut x = Array2::<f64>::zeros((n, k));
-        let mut row = vec![0.0f64; k];
-        for (i, &xi) in data.iter().enumerate() {
-            self.eval_row_into(xi, &mut row);
-            for c in 0..k {
-                x[[i, c]] = row[c];
-            }
-        }
-        x
+        rows
     }
 }
 
@@ -430,7 +335,7 @@ mod tests {
         // f(x) = 2 + 3x  → β_i = 2 + 3*knot_i.
         let beta: Array1<f64> = knots.mapv(|x| 2.0 + 3.0 * x);
         let xs = Array1::from(vec![-0.4, 0.0, 0.13, 0.5, 0.87, 1.0, 1.3]);
-        let design = cr.design(xs.view());
+        let design = cr.partials(xs.view(), 0);
         let fitted = design.dot(&beta);
         for (i, &x) in xs.iter().enumerate() {
             let truth = 2.0 + 3.0 * x;

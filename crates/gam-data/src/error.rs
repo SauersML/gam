@@ -32,7 +32,7 @@ pub enum DataError {
     /// non-finite numeric value, a missing categorical label, or a label the
     /// training data never had. Structured so every front end routes it by
     /// variant rather than by message: at predict time Python raises
-    /// `PredictInputError` and the CLI prints the same text and advice.
+    /// `DataError` and the CLI prints the same text and advice.
     InvalidCell {
         /// The column holding the cell.
         column: String,
@@ -59,7 +59,7 @@ pub enum DataError {
         /// supplied at the resolution site to disambiguate which slot in the
         /// formula referenced the bad name. `None` for bare term references.
         role: Option<String>,
-        /// All headers present in the input table at resolution time, sorted.
+        /// The headers of the input table, in its order.
         available: Vec<String>,
         /// Cheap similarity suggestions (case-insensitive substring or
         /// shared-prefix length ≥ 3), sorted; empty when no header is close.
@@ -261,7 +261,7 @@ impl DataError {
             .collect();
         similar.sort_unstable();
         let mut available: Vec<String> = col_map.keys().cloned().collect();
-        available.sort_unstable();
+        available.sort_unstable_by_key(|header| col_map[header]);
         let tsv_hint = available.len() == 1 && available[0].contains('\t');
         Self::ColumnNotFound {
             name: name.to_string(),

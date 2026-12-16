@@ -14,11 +14,11 @@ mod transformation;
 mod validation;
 
 pub use columns::{
-    expand_automatic_fit_formula, fit_required_columns, formula_columns,
+    expand_automatic_fit_formula, fit_required_columns, fit_table_columns, formula_columns,
     resolve_fit_weight_column, resolve_offset_column,
     resolve_weight_column,
 };
-pub(crate) use columns::{no_positive_weight_error, resolve_continuous_column};
+pub(crate) use columns::{check_smooths, no_positive_weight_error, resolve_continuous_column};
 pub(crate) use family::code_two_level_label_response;
 pub use family::{
     FamilyNuisanceOverrides, is_multinomial_family_name, resolve_family, response_column_kind,

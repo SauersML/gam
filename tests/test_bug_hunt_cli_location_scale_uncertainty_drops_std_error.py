@@ -103,6 +103,7 @@ def test_cli_location_scale_uncertainty_preserves_std_error(tmp_path: Path) -> N
             "mean_plugin",
             "posterior_mean",
             "noise_scale",
+            "linear_predictor_standard_error",
             "posterior_mean_standard_error",
             "posterior_mean_lower",
             "posterior_mean_upper",

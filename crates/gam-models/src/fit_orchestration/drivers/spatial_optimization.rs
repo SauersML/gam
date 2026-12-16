@@ -1984,10 +1984,6 @@ fn theta_values_match(left: &Array1<f64>, right: &Array1<f64>) -> bool {
             .all(|(&l, &r)| l.to_bits() == r.to_bits())
 }
 
-fn latent_values_match(left: &Array1<f64>, right: &Array1<f64>) -> bool {
-    theta_values_match(left, right)
-}
-
 fn spatial_aniso_matches(left: Option<&[f64]>, right: Option<&[f64]>) -> bool {
     match (left, right) {
         (None, None) => true,
@@ -4654,19 +4650,13 @@ where
 /// of an auxiliary column. Intersecting it there is the same hand-supplied box
 /// under another name.
 ///
-/// **Latent coordinates `t`** — a non-Euclidean axis has an exact domain and
-/// it is the manifold's own set: `Interval` retracts by clamping to
-/// `[lo, hi]`, `Circle` is the same point every `period`, and `Sphere` holds a
-/// unit vector, so each of its ambient axes lies in `[-1, 1]`. Off those sets
-/// the declared manifold has no points. A Euclidean axis has no such set and
-/// takes the precision box read in the axis's own units — `1/√ε` times the
-/// largest magnitude the seed puts on that axis, past which the seed's own
-/// structure sits below the criterion's rounding. An axis the seed leaves
-/// identically zero carries no scale of its own and takes the unit one. This
-/// replaces `±(max|t₀| + 10)`, whose slack was in the latent's own units, so
-/// its width moved one way under rescaling by `c > 1` and another under
-/// `c < 1`; the reach above is exactly proportional to the seed and so is
-/// invariant.
+/// **Latent coordinates `t`** — a coordinate is a number on the line, also where
+/// its smooth repeats, so it has no edge. It takes the precision box read in
+/// the axis's own units: `1/√ε` times the largest magnitude the seed puts on
+/// that axis, past which the seed's own structure sits below the criterion's
+/// rounding. An axis the seed leaves identically zero carries no scale of its
+/// own and takes the unit one. The reach is proportional to the seed, so the
+/// domain does not depend on the units of the latent.
 ///
 /// **Behavioral-head coefficients** — `η[n, c] = a_c + t_n · w_c` reaches the
 /// head's likelihood only through a logistic or softmax link, so `η` is
@@ -4678,12 +4668,10 @@ where
 fn latent_joint_auxiliary_domain(
     auxiliary_seed: ndarray::ArrayView1<'_, f64>,
     latent_flat_dim: usize,
-    latent_supports: &[gam_terms::latent::CoordinatePriorSupport],
+    latent_dim: usize,
     registry: Option<&gam_terms::AnalyticPenaltyRegistry>,
     direct_slots: &[LatentDirectHyperSlot],
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-    use gam_terms::latent::CoordinatePriorSupport;
-
     let analytic_rho_count = registry.map_or(0, |registry| registry.total_rho_count());
     let dim = latent_flat_dim + analytic_rho_count + direct_slots.len();
     if auxiliary_seed.len() != dim {
@@ -4694,28 +4682,11 @@ fn latent_joint_auxiliary_domain(
             direct_slots.len()
         );
     }
-    let latent_dim: usize = latent_supports
-        .iter()
-        .map(CoordinatePriorSupport::ambient_axes)
-        .sum();
-    if latent_dim == 0 {
-        if latent_flat_dim != 0 {
-            crate::bail_invalid_estim!(
-                "latent joint auxiliary domain got {latent_flat_dim} flat latent coordinates \
-                 with no prior supports to tile them"
-            );
-        }
-    } else if !latent_flat_dim.is_multiple_of(latent_dim) {
+    if latent_dim == 0 || !latent_flat_dim.is_multiple_of(latent_dim) {
         crate::bail_invalid_estim!(
-            "latent prior supports span {latent_dim} axes, which does not tile \
-             {latent_flat_dim} flat latent coordinates"
+            "{latent_flat_dim} latent coordinates are not whole points of {latent_dim}"
         );
     }
-    let rows = if latent_dim == 0 {
-        0
-    } else {
-        latent_flat_dim / latent_dim
-    };
 
     let log_strength_domain = gam_solve::estimate::rho_domain::coordinate_domain(None, None);
     // `exp(ln(1/√ε)) = 1/√ε`: the precision box's reach, read in linear units.
@@ -4725,11 +4696,9 @@ fn latent_joint_auxiliary_domain(
 
     // The realized scale of each latent axis, in that axis's own units.
     let mut axis_scale = vec![0.0_f64; latent_dim];
-    for row in 0..rows {
-        for axis in 0..latent_dim {
-            let magnitude = auxiliary_seed[row * latent_dim + axis].abs();
-            axis_scale[axis] = axis_scale[axis].max(magnitude);
-        }
+    for index in 0..latent_flat_dim {
+        let scale = &mut axis_scale[index % latent_dim];
+        *scale = scale.max(auxiliary_seed[index].abs());
     }
     for scale in axis_scale.iter_mut() {
         if !(*scale > 0.0) {
@@ -4737,57 +4706,10 @@ fn latent_joint_auxiliary_domain(
         }
     }
 
-    let mut axis = 0usize;
-    for support in latent_supports {
-        match *support {
-            CoordinatePriorSupport::Line => {
-                let reach = axis_scale[axis] * representable_reach;
-                for row in 0..rows {
-                    let index = row * latent_dim + axis;
-                    lower[index] = -reach;
-                    upper[index] = reach;
-                }
-                axis += 1;
-            }
-            CoordinatePriorSupport::Interval { lo, hi } => {
-                if !(lo.is_finite() && hi.is_finite() && lo < hi) {
-                    crate::bail_invalid_estim!(
-                        "latent axis {axis} declares an interval manifold [{lo}, {hi}] \
-                         with no searchable interior"
-                    );
-                }
-                for row in 0..rows {
-                    let index = row * latent_dim + axis;
-                    lower[index] = lo;
-                    upper[index] = hi;
-                }
-                axis += 1;
-            }
-            CoordinatePriorSupport::Circle { period } => {
-                if !(period.is_finite() && period > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "latent axis {axis} declares a circle manifold of period {period}"
-                    );
-                }
-                for row in 0..rows {
-                    let index = row * latent_dim + axis;
-                    let seed = auxiliary_seed[index];
-                    lower[index] = seed - 0.5 * period;
-                    upper[index] = seed + 0.5 * period;
-                }
-                axis += 1;
-            }
-            CoordinatePriorSupport::Sphere { dim: ambient } => {
-                for row in 0..rows {
-                    for offset in 0..ambient {
-                        let index = row * latent_dim + axis + offset;
-                        lower[index] = -1.0;
-                        upper[index] = 1.0;
-                    }
-                }
-                axis += ambient;
-            }
-        }
+    for index in 0..latent_flat_dim {
+        let reach = axis_scale[index % latent_dim] * representable_reach;
+        lower[index] = -reach;
+        upper[index] = reach;
     }
 
     if let Some(registry) = registry {
@@ -4884,21 +4806,18 @@ mod latent_joint_auxiliary_domain_tests {
     /// property `±(max|t₀| + 10)` did not have.
     #[test]
     fn ard_log_precisions_search_the_precision_box_and_seeds_are_feasible_4266() {
-        use gam_terms::latent::CoordinatePriorSupport;
         let mode = gam_terms::latent::LatentIdMode::DimSelection {
             init_log_precision: Some(ndarray::array![15.0, -30.0]),
         };
         let slots = latent_coord_direct_hyper_slots(&mode, 2);
         let direct = latent_coord_initial_direct_hypers(&mode, 2).unwrap();
         let latent = ndarray::array![0.5, -2.0, 1.0, 0.25];
-        let supports = vec![CoordinatePriorSupport::Line; 2];
         let mut seed = Array1::<f64>::zeros(latent.len() + direct.len());
         seed.slice_mut(s![..latent.len()]).assign(&latent);
         seed.slice_mut(s![latent.len()..]).assign(&direct);
 
         let (lower, upper) =
-            latent_joint_auxiliary_domain(seed.view(), latent.len(), &supports, None, &slots)
-                .unwrap();
+            latent_joint_auxiliary_domain(seed.view(), latent.len(), 2, None, &slots).unwrap();
         let (box_lo, box_hi) = gam_solve::estimate::rho_domain::precision_box();
         assert!(box_hi > 12.0 && box_lo < -12.0);
         for axis in latent.len()..seed.len() {
@@ -4930,7 +4849,7 @@ mod latent_joint_auxiliary_domain_tests {
                 *value *= c;
             }
             let (scaled_lower, scaled_upper) =
-                latent_joint_auxiliary_domain(scaled.view(), latent.len(), &supports, None, &slots)
+                latent_joint_auxiliary_domain(scaled.view(), latent.len(), 2, None, &slots)
                     .unwrap();
             for axis in 0..latent.len() {
                 assert_eq!(scaled_lower[axis], c * lower[axis], "axis {axis} at c={c}");
@@ -4939,19 +4858,10 @@ mod latent_joint_auxiliary_domain_tests {
         }
     }
 
-    /// A non-Euclidean latent axis has an exact domain and it is the
-    /// manifold's own set; a behavioral-head coefficient takes the face on
-    /// which its contribution to η is still a representable strength.
+    /// A latent coordinate has no edge; a behavioral-head coefficient takes the
+    /// face on which its contribution to η is still a representable strength.
     #[test]
-    fn latent_axes_take_their_manifolds_set_and_head_coefficients_take_the_link_face_4266() {
-        use gam_terms::latent::CoordinatePriorSupport;
-        let supports = vec![
-            CoordinatePriorSupport::Interval { lo: -1.5, hi: 2.5 },
-            CoordinatePriorSupport::Circle {
-                period: std::f64::consts::TAU,
-            },
-            CoordinatePriorSupport::Sphere { dim: 3 },
-        ];
+    fn latent_axes_reach_far_and_head_coefficients_take_the_link_face_4266() {
         let latent_dim = 5;
         let rows = 2;
         let latent_flat_dim = rows * latent_dim;
@@ -4968,32 +4878,16 @@ mod latent_joint_auxiliary_domain_tests {
         seed.slice_mut(s![..latent_flat_dim]).assign(&latent);
 
         let (lower, upper) =
-            latent_joint_auxiliary_domain(seed.view(), latent_flat_dim, &supports, None, &slots)
+            latent_joint_auxiliary_domain(seed.view(), latent_flat_dim, latent_dim, None, &slots)
                 .unwrap();
-
-        for row in 0..rows {
-            let base = row * latent_dim;
-            // Interval: the retraction clamps, so the set is [lo, hi] exactly.
-            assert_eq!((lower[base], upper[base]), (-1.5, 2.5));
-            // Circle: one full period around the row's own seed covers every
-            // distinct point of the manifold.
-            let seed_angle = latent[base + 1];
-            assert_eq!(
-                (lower[base + 1], upper[base + 1]),
-                (
-                    seed_angle - std::f64::consts::PI,
-                    seed_angle + std::f64::consts::PI
-                )
-            );
-            // Sphere: a unit vector, so every ambient axis lies in [-1, 1].
-            for offset in 2..5 {
-                assert_eq!((lower[base + offset], upper[base + offset]), (-1.0, 1.0));
-            }
-        }
 
         // Realized scales, per axis, over both rows.
         let axis_scale = [1.0_f64, 0.3, 0.6, 1.0, 0.8];
         let (box_lo, box_hi) = gam_solve::estimate::rho_domain::precision_box();
+        for index in 0..latent_flat_dim {
+            let reach = axis_scale[index % latent_dim] * box_hi.exp();
+            assert_eq!((lower[index], upper[index]), (-reach, reach));
+        }
         for channel in 0..2 {
             let intercept = latent_flat_dim + channel * head_block;
             assert_eq!(
@@ -5027,7 +4921,6 @@ mod latent_joint_auxiliary_domain_tests {
     /// nothing about a coordinate in an auxiliary column's units.
     #[test]
     fn analytic_log_strengths_search_registry_faces_within_the_precision_box_4266() {
-        use gam_terms::latent::CoordinatePriorSupport;
         let mut registry = gam_terms::AnalyticPenaltyRegistry::new();
         registry.push(AnalyticPenaltyKind::OrderedBetaBernoulli(Arc::new(
             OrderedBetaBernoulliPenalty::new(3, 1.7, 0.8, true),
@@ -5048,12 +4941,11 @@ mod latent_joint_auxiliary_domain_tests {
         let analytic = registry.total_rho_count();
         assert_eq!(analytic, 8);
         let latent_flat_dim = 4;
-        let supports = vec![CoordinatePriorSupport::Line; 2];
         let seed = Array1::<f64>::zeros(latent_flat_dim + analytic);
         let (lower, upper) = latent_joint_auxiliary_domain(
             seed.view(),
             latent_flat_dim,
-            &supports,
+            2,
             Some(&registry),
             &[],
         )
@@ -5113,11 +5005,11 @@ fn latent_joint_criterion_has_driver_terms(
 #[cfg(test)]
 mod latent_joint_efs_criterion_tests {
     use super::*;
-    use gam_terms::latent::{AuxPriorStrength, LatentCoordValues, LatentIdMode, LatentManifold};
+    use gam_terms::latent::{AuxPriorStrength, LatentCoordValues, LatentIdMode};
 
     fn latent_block(id_mode: LatentIdMode) -> LatentCoordValues {
         let t = ndarray::array![[0.4, -1.1], [1.3, 0.2], [-0.7, 0.9]];
-        LatentCoordValues::from_matrix_with_manifold(t.view(), id_mode, LatentManifold::Euclidean)
+        LatentCoordValues::new(t.view(), id_mode).expect("a latent")
     }
 
     /// Only the bare `None` gauge without analytic penalties leaves the base
@@ -5442,7 +5334,7 @@ fn try_exact_joint_latent_coord_optimization(
     let (auxiliary_lower, auxiliary_upper) = latent_joint_auxiliary_domain(
         theta0.slice(s![rho_dim..]),
         latent_flat_dim,
-        &latent.values.effective_prior_supports(),
+        latent.values.latent_dim(),
         latent.analytic_penalties.as_deref(),
         &direct_slots,
     )?;
@@ -5541,15 +5433,10 @@ fn try_exact_joint_latent_coord_optimization(
         ))
     })?;
     let mut final_data = data.to_owned();
-    let flat_t = theta_star
-        .slice(s![rho_dim..rho_dim + latent_flat_dim])
-        .to_owned();
-    for n in 0..latent.values.n_obs() {
-        for axis in 0..latent.values.latent_dim() {
-            final_data[[n, latent.feature_cols[axis]]] =
-                flat_t[n * latent.values.latent_dim() + axis];
-        }
-    }
+    let fitted = latent
+        .values
+        .moved_to(theta_star.slice(s![rho_dim..rho_dim + latent_flat_dim]).to_owned());
+    latent.write_points(&fitted, resolvedspec, &mut final_data);
     let optimized = fit_term_collection_forspecwith_heuristic_log_lambdas(
         final_data.view(),
         y,

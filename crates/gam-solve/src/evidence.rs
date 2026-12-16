@@ -730,7 +730,7 @@ pub struct ScoreRow {
 
 /// Refuse candidates that no information criterion can compare: different
 /// response families or different observation counts.
-fn check_comparable(candidates: &[&ComparisonCandidate]) -> Result<(), String> {
+fn check_comparable(candidates: &[ComparisonCandidate]) -> Result<(), String> {
     let Some(first) = candidates.first() else {
         return Err("compare_models requires at least one fit".to_string());
     };
@@ -818,17 +818,6 @@ fn representable_exp(log_ratio: f64) -> Option<f64> {
     Some(log_ratio.exp()).filter(|ratio| ratio.is_finite())
 }
 
-/// Log Akaike evidence ratio of `a` over `b`, `½·(AIC_c(b) − AIC_c(a))`, on
-/// the same corrected AIC and under the same comparability guards as
-/// [`compare_models`].
-pub fn log_evidence_ratio(
-    a: &ComparisonCandidate,
-    b: &ComparisonCandidate,
-) -> Result<f64, String> {
-    check_comparable(&[a, b])?;
-    Ok(0.5 * (b.aic_corrected - a.aic_corrected))
-}
-
 /// Rank fitted models on their smoothing-corrected AIC: lower wins, with
 /// stable original-order tie handling.
 ///
@@ -840,7 +829,7 @@ pub fn log_evidence_ratio(
 pub fn compare_models(
     candidates: Vec<ComparisonCandidate>,
 ) -> Result<ModelComparison, String> {
-    check_comparable(&candidates.iter().collect::<Vec<_>>())?;
+    check_comparable(&candidates)?;
     let priority_candidates = candidates
         .into_iter()
         .enumerate()
@@ -1316,15 +1305,11 @@ mod tests {
     }
 
     #[test]
-    fn log_evidence_ratio_agrees_with_compare_models_and_is_antisymmetric() {
-        let a = cand("a", 100.0, 90.0, 92.0);
-        let b = cand("b", 101.0, 91.0, 97.0);
-        let cmp = compare_models(vec![a.clone(), b.clone()]).expect("compare");
-        let b_row = cmp.ranking.iter().find(|r| r.name == "b").unwrap();
-        let log_ratio = log_evidence_ratio(&a, &b).expect("comparable");
-        assert!((log_ratio - 0.5 * b_row.delta_aic).abs() < 1e-12);
-        assert!((log_evidence_ratio(&b, &a).unwrap() + log_ratio).abs() < 1e-12);
-        assert_eq!(log_evidence_ratio(&a, &a).unwrap(), 0.0);
+    fn a_ratio_past_the_float_range_is_absent_and_its_gap_stays() {
+        let cmp = compare_models(vec![cand("a", 100.0, 0.0, 0.0), cand("b", 100.0, 0.0, 1500.0)])
+            .expect("compare");
+        assert_eq!(cmp.ranking[1].evidence_ratio, None);
+        assert_eq!(cmp.ranking[1].delta_aic, 1500.0);
     }
 
     #[test]
@@ -1358,10 +1343,9 @@ mod tests {
     fn compare_models_rejects_mismatched_observation_counts() {
         let mut other_n = cand("big_n", 100.0, 50.0, 51.0);
         other_n.n_obs = 500;
-        let err = compare_models(vec![cand("a", 100.0, 50.0, 51.0), other_n.clone()])
+        let err = compare_models(vec![cand("a", 100.0, 50.0, 51.0), other_n])
             .expect_err("cross-n comparison must be rejected");
         assert!(err.contains("number of observations") && err.contains("500"));
-        assert!(log_evidence_ratio(&cand("a", 1.0, 1.0, 1.0), &other_n).is_err());
     }
 
     #[test]

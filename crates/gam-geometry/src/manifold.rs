@@ -1,6 +1,9 @@
 use std::fmt;
+use std::num::NonZeroUsize;
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GeometryError {
@@ -146,6 +149,12 @@ pub trait RiemannianManifold: Send + Sync {
         p_from: ArrayView1<'_, f64>,
         p_to: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>>;
+
+    /// The length of the geodesic from `p` to `q`.
+    fn distance(&self, p: ArrayView1<'_, f64>, q: ArrayView1<'_, f64>) -> GeometryResult<f64> {
+        let velocity = self.log_map(p, q)?;
+        Ok(velocity.dot(&self.metric_product(p, velocity.view())?).sqrt())
+    }
 
     fn parallel_transport(
         &self,
@@ -406,215 +415,132 @@ pub trait RiemannianManifold: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Which manifold. Written as JSON it is one object, `{"kind": "sphere", "intrinsic_dim": 2}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ManifoldSpec {
-    Euclidean(usize),
+    Euclidean {
+        #[serde(deserialize_with = "positive")]
+        dim: usize,
+    },
     Circle,
-    Sphere { intrinsic_dim: usize },
-    Torus { dim: usize },
-    Grassmann { k: usize, n: usize },
-    Stiefel { k: usize, n: usize },
-    Spd { n: usize },
-    Product(Vec<ManifoldSpec>),
+    Sphere {
+        #[serde(deserialize_with = "positive")]
+        intrinsic_dim: usize,
+    },
+    Torus {
+        #[serde(deserialize_with = "positive")]
+        dim: usize,
+    },
+    Grassmann {
+        #[serde(deserialize_with = "positive")]
+        k: usize,
+        #[serde(deserialize_with = "positive")]
+        n: usize,
+    },
+    Stiefel {
+        #[serde(deserialize_with = "positive")]
+        k: usize,
+        #[serde(deserialize_with = "positive")]
+        n: usize,
+    },
+    Spd {
+        #[serde(deserialize_with = "positive")]
+        n: usize,
+    },
+    /// Hyperbolic space as an open ball around the origin.
+    Poincare {
+        #[serde(deserialize_with = "positive")]
+        dim: usize,
+        #[serde(deserialize_with = "negative")]
+        curvature: f64,
+    },
+    Product {
+        parts: Vec<ManifoldSpec>,
+    },
+}
+
+fn positive<'de, D: Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
+    NonZeroUsize::deserialize(input).map(NonZeroUsize::get)
+}
+
+fn negative<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    let curvature = f64::deserialize(input)?;
+    if curvature.is_finite() && curvature < 0.0 {
+        Ok(curvature)
+    } else {
+        Err(D::Error::custom(format!(
+            "the curvature of hyperbolic space is negative, not {curvature}"
+        )))
+    }
 }
 
 impl ManifoldSpec {
-    /// Instantiate the concrete [`RiemannianManifold`] for this descriptor.
-    ///
-    /// Fallible because the constrained-frame families have nonempty domains:
-    /// `Gr(k, n)` and `St(n, k)` exist only for `1 ≤ k ≤ n`. An out-of-domain
-    /// descriptor is rejected here (and recursively for [`Product`] parts)
-    /// before any dimension, projection, exponential, or curvature computation
-    /// can run on a nonexistent manifold.
-    ///
-    /// [`Product`]: Self::Product
+    /// The manifold itself. `Gr(k, n)` and `St(n, k)` exist only for `1 ≤ k ≤ n`; any other pair
+    /// is refused here, before a computation can run on a manifold that does not exist.
     pub fn build(&self) -> GeometryResult<Box<dyn RiemannianManifold>> {
-        match self {
-            Self::Euclidean(dim) => Ok(Box::new(crate::EuclideanManifold::new(*dim))),
-            Self::Circle => Ok(Box::new(crate::CircleManifold::new())),
-            Self::Sphere { intrinsic_dim } => {
-                Ok(Box::new(crate::SphereManifold::new(*intrinsic_dim)))
+        Ok(match self {
+            Self::Euclidean { dim } => Box::new(crate::EuclideanManifold::new(*dim)),
+            Self::Circle => Box::new(crate::CircleManifold::new()),
+            Self::Sphere { intrinsic_dim } => Box::new(crate::SphereManifold::new(*intrinsic_dim)),
+            Self::Torus { dim } => Box::new(crate::TorusManifold::new(*dim)),
+            Self::Grassmann { k, n } => Box::new(crate::GrassmannManifold::new(*k, *n)?),
+            Self::Stiefel { k, n } => Box::new(crate::StiefelManifold::new(*k, *n)?),
+            Self::Spd { n } => Box::new(crate::SpdManifold::new(*n)),
+            Self::Poincare { dim, curvature } => {
+                Box::new(crate::ConstantCurvature::new(*dim, *curvature))
             }
-            Self::Torus { dim } => Ok(Box::new(crate::TorusManifold::new(*dim))),
-            Self::Grassmann { k, n } => Ok(Box::new(crate::GrassmannManifold::new(*k, *n)?)),
-            Self::Stiefel { k, n } => Ok(Box::new(crate::StiefelManifold::new(*k, *n)?)),
-            Self::Spd { n } => Ok(Box::new(crate::SpdManifold::new(*n))),
-            Self::Product(parts) => {
-                let mut built = Vec::with_capacity(parts.len());
-                for part in parts {
-                    built.push(part.build()?);
-                }
-                Ok(Box::new(crate::ProductManifold::new(built)))
-            }
-        }
-    }
-
-    /// The descriptor every frontend exchanges for this manifold: `{"kind": …}` with the fields the Python descriptor
-    /// classes carry (`euclidean` `dim`, `sphere` `intrinsic_dim`, `torus` `dim`, `grassmann`/`stiefel` `k` and `n`,
-    /// `spd` `n`, `product` `parts`). [`Self::from_descriptor`] reads it back as the same spec.
-    pub fn descriptor(&self) -> serde_json::Value {
-        match self {
-            Self::Euclidean(dim) => serde_json::json!({ "kind": "euclidean", "dim": dim }),
-            Self::Circle => serde_json::json!({ "kind": "circle" }),
-            Self::Sphere { intrinsic_dim } => {
-                serde_json::json!({ "kind": "sphere", "intrinsic_dim": intrinsic_dim })
-            }
-            Self::Torus { dim } => serde_json::json!({ "kind": "torus", "dim": dim }),
-            Self::Grassmann { k, n } => serde_json::json!({ "kind": "grassmann", "k": k, "n": n }),
-            Self::Stiefel { k, n } => serde_json::json!({ "kind": "stiefel", "k": k, "n": n }),
-            Self::Spd { n } => serde_json::json!({ "kind": "spd", "n": n }),
-            Self::Product(parts) => serde_json::json!({
-                "kind": "product",
-                "parts": parts.iter().map(Self::descriptor).collect::<Vec<_>>(),
-            }),
-        }
-    }
-
-    /// Read a manifold descriptor. This is the one reader of the descriptor contract; every consumer that accepts a
-    /// descriptor maps the spec it returns. It accepts `kind` or `type`, the field spellings the Python descriptor
-    /// classes emit, and their aliases (`d` for a Euclidean or torus dimension, `n` or `dim` for a sphere's intrinsic
-    /// dimension, `components` for a product's parts). Dimensions must be positive, and `Gr(k, n)` / `St(n, k)` require
-    /// `k <= n`.
-    pub fn from_descriptor(value: &serde_json::Value) -> Result<Self, String> {
-        if let Some(name) = value.as_str() {
-            return match name.to_ascii_lowercase().as_str() {
-                "circle" | "s1" => Ok(Self::Circle),
-                other => Err(format!("unknown manifold string {other:?}")),
-            };
-        }
-        let obj = value
-            .as_object()
-            .ok_or_else(|| "manifold must be a string or object".to_string())?;
-        let kind = obj
-            .get("kind")
-            .or_else(|| obj.get("type"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "manifold.kind is required".to_string())?
-            .to_ascii_lowercase();
-        let positive = |keys: &[&str], context: &str| -> Result<usize, String> {
-            let value = keys
-                .iter()
-                .find_map(|key| obj.get(*key))
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| format!("{context} is required"))?;
-            if value == 0 {
-                return Err(format!("{context} must be > 0"));
-            }
-            usize::try_from(value).map_err(|_| format!("{context} exceeds usize::MAX"))
-        };
-        let frame = |family: &str, set: &str| -> Result<(usize, usize), String> {
-            let k = positive(&["k"], &format!("{family}.k"))?;
-            let n = positive(&["n"], &format!("{family}.n"))?;
-            if k > n {
-                return Err(format!(
-                    "{family} manifold requires k <= n (got k={k}, n={n}): {set}"
-                ));
-            }
-            Ok((k, n))
-        };
-        match kind.as_str() {
-            "euclidean" => Ok(Self::Euclidean(positive(&["dim", "d"], "euclidean.dim")?)),
-            "circle" | "s1" => Ok(Self::Circle),
-            "sphere" => Ok(Self::Sphere {
-                intrinsic_dim: positive(&["intrinsic_dim", "n", "dim"], "sphere.intrinsic_dim")?,
-            }),
-            "torus" => Ok(Self::Torus {
-                dim: positive(&["dim", "d"], "torus.dim")?,
-            }),
-            "grassmann" => {
-                let (k, n) = frame("grassmann", "Gr(k, n) is the set of k-dimensional subspaces of R^n")?;
-                Ok(Self::Grassmann { k, n })
-            }
-            "stiefel" => {
-                let (k, n) = frame(
-                    "stiefel",
-                    "St(n, k) is the set of k-frames (orthonormal columns) in R^n",
-                )?;
-                Ok(Self::Stiefel { k, n })
-            }
-            "spd" => Ok(Self::Spd {
-                n: positive(&["n"], "spd.n")?,
-            }),
-            "product" => {
-                let parts = obj
-                    .get("parts")
-                    .or_else(|| obj.get("components"))
-                    .and_then(serde_json::Value::as_array)
-                    .ok_or_else(|| "product manifold requires parts".to_string())?;
-                parts
-                    .iter()
-                    .map(Self::from_descriptor)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(Self::Product)
-            }
-            other => Err(format!("unknown manifold kind {other:?}")),
-        }
+            Self::Product { parts } => Box::new(crate::ProductManifold::new(
+                parts.iter().map(Self::build).collect::<Result<_, _>>()?,
+            )),
+        })
     }
 }
 
 #[cfg(test)]
-mod descriptor_tests {
+mod spec_tests {
     use super::ManifoldSpec;
+    use serde_json::json;
 
-    fn every_variant() -> Vec<ManifoldSpec> {
-        vec![
-            ManifoldSpec::Euclidean(3),
-            ManifoldSpec::Circle,
-            ManifoldSpec::Sphere { intrinsic_dim: 2 },
-            ManifoldSpec::Torus { dim: 3 },
-            ManifoldSpec::Grassmann { k: 2, n: 5 },
-            ManifoldSpec::Stiefel { k: 2, n: 4 },
-            ManifoldSpec::Spd { n: 3 },
-            ManifoldSpec::Product(vec![
-                ManifoldSpec::Circle,
-                ManifoldSpec::Euclidean(2),
-                ManifoldSpec::Product(vec![ManifoldSpec::Sphere { intrinsic_dim: 1 }]),
-            ]),
-        ]
-    }
-
-    /// Every variant's descriptor reads back as the same spec, nested products included, so the emitter and the
-    /// reader cannot drift apart without this test failing.
+    /// The names and fields of the documents that `gamfit.manifolds` writes.
     #[test]
-    fn descriptor_round_trips_every_variant() {
-        for spec in every_variant() {
-            let descriptor = spec.descriptor();
-            assert_eq!(
-                ManifoldSpec::from_descriptor(&descriptor),
-                Ok(spec.clone()),
-                "descriptor {descriptor} did not read back as {spec:?}"
-            );
+    fn a_manifold_reads_and_writes_its_document() {
+        let documents = [
+            (json!({"kind": "euclidean", "dim": 3}), ManifoldSpec::Euclidean { dim: 3 }),
+            (json!({"kind": "circle"}), ManifoldSpec::Circle),
+            (json!({"kind": "sphere", "intrinsic_dim": 2}), ManifoldSpec::Sphere { intrinsic_dim: 2 }),
+            (json!({"kind": "torus", "dim": 3}), ManifoldSpec::Torus { dim: 3 }),
+            (json!({"kind": "grassmann", "k": 2, "n": 5}), ManifoldSpec::Grassmann { k: 2, n: 5 }),
+            (json!({"kind": "stiefel", "k": 2, "n": 4}), ManifoldSpec::Stiefel { k: 2, n: 4 }),
+            (json!({"kind": "spd", "n": 3}), ManifoldSpec::Spd { n: 3 }),
+            (
+                json!({"kind": "poincare", "dim": 2, "curvature": -0.5}),
+                ManifoldSpec::Poincare { dim: 2, curvature: -0.5 },
+            ),
+            (
+                json!({"kind": "product", "parts": [{"kind": "circle"}, {"kind": "spd", "n": 2}]}),
+                ManifoldSpec::Product { parts: vec![ManifoldSpec::Circle, ManifoldSpec::Spd { n: 2 }] },
+            ),
+        ];
+        for (document, spec) in documents {
+            assert_eq!(serde_json::to_value(&spec).expect("a document"), document);
+            assert_eq!(serde_json::from_value::<ManifoldSpec>(document).expect("a manifold"), spec);
         }
     }
 
-    /// The spellings `gamfit._manifold` emits (`torus` `d`, a cylinder as a circle-plus-Euclidean product) read as the
-    /// same specs as the canonical descriptor.
     #[test]
-    fn descriptor_aliases_read_as_the_canonical_spec() {
-        let torus = serde_json::json!({ "kind": "torus", "d": 3 });
-        assert_eq!(ManifoldSpec::from_descriptor(&torus), Ok(ManifoldSpec::Torus { dim: 3 }));
-        let cylinder = serde_json::json!({
-            "type": "product",
-            "components": [{ "kind": "circle" }, { "kind": "euclidean", "dim": 2 }],
-        });
-        assert_eq!(
-            ManifoldSpec::from_descriptor(&cylinder),
-            Ok(ManifoldSpec::Product(vec![ManifoldSpec::Circle, ManifoldSpec::Euclidean(2)]))
-        );
-    }
-
-    /// A zero dimension, an empty frame domain and an unknown kind are refused by name.
-    #[test]
-    fn descriptor_refuses_out_of_domain_and_unknown_kinds() {
-        let zero = ManifoldSpec::from_descriptor(&serde_json::json!({ "kind": "euclidean", "dim": 0 }));
-        assert_eq!(zero, Err("euclidean.dim must be > 0".to_string()));
-        let frame = ManifoldSpec::from_descriptor(&serde_json::json!({ "kind": "grassmann", "k": 3, "n": 2 }));
-        assert!(
-            frame.as_ref().is_err_and(|message| message.contains("requires k <= n")),
-            "Gr(3, 2) must be refused; got {frame:?}"
-        );
-        let unknown = ManifoldSpec::from_descriptor(&serde_json::json!({ "kind": "hyperbolic" }));
-        assert_eq!(unknown, Err("unknown manifold kind \"hyperbolic\"".to_string()));
+    fn a_manifold_that_does_not_exist_is_refused() {
+        let refused = [
+            (json!({"kind": "euclidean", "dim": 0}), "nonzero"),
+            (json!({"kind": "sphere", "dim": 2}), "intrinsic_dim"),
+            (json!({"kind": "poincare", "dim": 2, "curvature": 0.0}), "is negative, not 0"),
+            (json!({"kind": "klein bottle"}), "klein bottle"),
+        ];
+        for (document, reason) in refused {
+            let error = serde_json::from_value::<ManifoldSpec>(document).expect_err(reason);
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        assert!(ManifoldSpec::Grassmann { k: 3, n: 2 }.build().is_err());
     }
 }
 

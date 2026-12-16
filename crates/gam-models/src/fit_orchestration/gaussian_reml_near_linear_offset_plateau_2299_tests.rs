@@ -145,6 +145,9 @@ fn near_linear_offset_fit_converges_railed_off_the_infinite_smoothing_plateau_22
             !rails.is_empty(),
             "#2299: the AsymptoteRail certificate must carry at least one certified rail",
         );
+        let error = certificate.criterion_error.expect("a bound for the next larger basis");
+        let gaps = rails.iter().map(|rail| rail.value_gap).sum::<f64>();
+        assert!(error.decrease_left >= gaps && error.value_band.is_finite(), "{error:?}");
         for rail in rails {
             assert!(
                 rail.tail_constant.is_finite() && rail.tail_constant > 0.0,

@@ -3620,6 +3620,7 @@ dependencies = [
  "gam-workspace-hack",
  "ndarray 0.17.2",
  "opt",
+ "serde",
  "serde_json",
 ]
 
@@ -3796,7 +3797,6 @@ name = "gam-problem"
 version = "0.3.157"
 dependencies = [
  "faer",
- "gam-geometry",
  "gam-linalg",
  "gam-runtime",
  "gam-workspace-hack",
@@ -3813,7 +3813,6 @@ name = "gam-pyffi"
 version = "0.1.276"
 dependencies = [
  "arrow",
- "csv",
  "faer",
  "gam",
  "gam-build-identity",

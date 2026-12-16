@@ -3,15 +3,15 @@ mod latent_seed;
 pub mod manifold;
 pub mod manifolds;
 mod optimizer;
+pub mod response_curvature;
 pub mod response_geometry;
-pub mod sinkhorn_barycenter;
 
 // Re-export each manifold submodule at the crate root so the historical paths
 // (`gam_geometry::sphere::SphereManifold`, …) keep resolving after the
 // `manifolds/` regrouping.
 pub use manifolds::{
-    circle, constant_curvature, euclidean, grassmann, poincare, product, simplex, spd,
-    sphere, stiefel, torus,
+    circle, constant_curvature, euclidean, grassmann, product, simplex, spd, sphere,
+    stiefel, torus,
 };
 
 pub use curvature_estimand::{
@@ -26,10 +26,8 @@ pub use manifolds::{
     distance_kappa_jet,
 };
 pub use optimizer::{RiemannianObjective, RiemannianTrustRegion, TrustRegionTermination};
-pub use response_geometry::{
-    ResponseCurvatureFit, ResponseGeometryError, ResponseManifold, fit_response_curvature,
-    response_curvature_criterion,
-};
+pub use response_curvature::{CurvatureEstimate, estimate_curvature};
+pub use response_geometry::{ResponseGeometry, ResponseManifold, TangentFrame};
 
 use ndarray::{Array1, ArrayView1};
 

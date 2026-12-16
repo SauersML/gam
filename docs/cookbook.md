@@ -28,9 +28,8 @@ train = {"x": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0],
          "y": [1.2, 1.9, 3.1, 4.5, 5.2, 6.3, 7.1, 7.8, 8.0, 7.7, 7.2, 6.5]}
 
 v = gamfit.validate_formula(train, "y ~ s(x)")
-assert v.supported_by_python
-assert v["model_class"] == "standard"
-assert v["family_name"] == "Gaussian Identity"
+assert v.model_class == "standard"
+assert v.family_name == "Gaussian Identity"
 ```
 
 ## Mixed input shapes
@@ -199,7 +198,7 @@ test = pd.DataFrame({"x": [0.5, 2.0, 3.5]})
 model = gamfit.fit(
     train,
     "composition ~ s(x)",          # LHS is a label; RHS is reused per coord
-    response_geometry="simplex",   # or "alr"
+    response_geometry="simplex",
     response_columns=["sand", "silt", "clay"],
 )
 pred = model.predict(test)         # columns: sand, silt, clay
@@ -220,7 +219,7 @@ test = pd.DataFrame({"x": [0.5, 1.5, 2.5]})
 model = gamfit.fit(
     train,
     "direction ~ s(x)",
-    response_geometry="spherical",
+    response_geometry="sphere",
     response_columns=["nx", "ny", "nz"],
 )
 pred = model.predict(test)         # columns: nx, ny, nz
@@ -351,12 +350,7 @@ df = pd.DataFrame({"entry": 0.0, "exit": np.minimum(t, c), "event": (t <= c).ast
 test_df = df.head(5)
 
 pred = gamfit.fit(df, "Surv(entry, exit, event) ~ s(age) + bmi").predict(test_df)
-pred.write_survival_at_csv(
-    "surv.csv",
-    times=[1, 5, 10, 20, 50, 100],
-    people_chunk=50_000,
-    time_grid_chunk=64,
-)
+pred.write_survival_at_csv("surv.csv", times=[1, 5, 10, 20, 50, 100])
 ```
 
 ## Calibrated marginal-slope pipeline
@@ -629,7 +623,7 @@ Focused demos live under `examples/`:
 | --- | --- |
 | Topology | `topology_selection_demo.py` |
 | Streaming / scale | `streaming_bspline_demo.py`, `streaming_matern_demo.py`, `streaming_arrow_schur_k100k_demo.py` |
-| Response geometry / topology | `sphere_optimization_demo.py`, `product_torus_demo.py`, `grassmann_subspace_demo.py`, `spd_metric_learning_demo.py` |
+| Response geometry / topology | `sphere_optimization_demo.py`, `spd_metric_learning_demo.py` |
 
 Performance-oriented Rust examples live under `examples/perf/`.
 

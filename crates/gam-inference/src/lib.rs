@@ -30,5 +30,6 @@ pub use gam_solve::inference::riesz;
 pub mod sample;
 pub mod shared_precision;
 pub mod skovgaard;
+pub mod training_request;
 pub use gam_terms::inference::smooth_test;
 pub mod truncated_gaussian;

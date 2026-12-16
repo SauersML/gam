@@ -233,6 +233,11 @@ supported with `s(x, group, bs="re")`, usually paired with `group(group)` for
 random intercepts. Where both columns are numbers, `group(group)` also says which
 one is the group; without it the term is refused.
 
+A population effect beside random curves, as in `y ~ x + s(x, g, bs="re")` or
+`y ~ s(x) + fs(x, g)`, has the standard error for the population that the groups were drawn
+from: it includes how much the groups differ. For the groups in the data alone, use
+`sz(g, x)`.
+
 ### How categorical terms are estimated {#factor-terms}
 
 A bare string column (`+ site`), `factor(site)` and `group(site)` all build
@@ -247,8 +252,8 @@ They differ in two ways only:
 
 | Spelling | Numeric column | Level unseen in training |
 | --- | --- | --- |
-| `+ site` | used as a numeric slope | `predict` raises `gamfit.errors.PredictionError` (a `DataError`); `check()` reports it |
-| `factor(site)` | forced to categorical levels | `predict` raises `gamfit.errors.PredictionError` (a `DataError`); `check()` reports it |
+| `+ site` | used as a numeric slope | `predict` raises `gamfit.errors.DataError`; `check()` reports it |
+| `factor(site)` | forced to categorical levels | `predict` raises `gamfit.errors.DataError`; `check()` reports it |
 | `group(site)` | forced to categorical levels | predicted at the population level (the level effect is 0) |
 
 So `factor(year)` treats `year` as levels rather than as a slope, and a
@@ -413,12 +418,15 @@ is needed.
 The basis dimension is `k = internal_knots + degree + 1`. Setting `k=` or
 `knots=` fixes the size: an explicit `k` is honoured exactly, down to
 `k = degree + 1` (zero interior knots), and never grows. Passing both `k`
-and `knots` is an error. A declared `domain=` also fixes the size, and a
-Python smooth override (`smooths=`) keeps its size. The cyclic default
+and `knots` is an error. A declared `domain=` also fixes the size. The cyclic default
 (`b` functions become `2b` on the same period), the factor-smooth marginal
-(`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, each
-knot interval split once, unless a `domain=` or `knot_placement=` is given)
-and the harmonic `sphere` degree grow by the same loop. Thin-plate, Duchon,
+(`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, unless a
+`domain=` or `knot_placement=` is given) and the harmonic `sphere` degree grow
+by the same loop. A tensor product splits the knot intervals of one margin at
+a time, so a surface that is rough along `z` only gets a fine basis along `z`
+only. It tries all margins together when no margin helps alone and the
+[basis check](diagnostics.md#basis_check-is-the-basis-big-enough) still finds
+structure in the residuals, as it does for a ridge across both covariates. Thin-plate, Duchon,
 `curv`, `mjs` and Wahba `sphere` smooths with automatic centers in at most
 three dimensions (farthest-point placement) grow their center count, also
 inside `by=`. These do not grow: an explicit `k`/`knots`, a `by=` smooth of
@@ -492,10 +500,7 @@ y ~ s(x, by=g, shape=monotone_increasing)           # every level of factor g
 Accepted spellings (case and hyphens are ignored): `none`;
 `monotone_increasing` (`monotonic_increasing`, `increasing`, `mono_inc`,
 `mpi`); `monotone_decreasing` (`monotonic_decreasing`, `decreasing`,
-`mono_dec`, `mpd`); `convex` (`cvx`); `concave` (`ccv`). From Python,
-`gamfit.fit(..., constraints={"s(x)": "monotone_increasing"})` rewrites the
-formula into the same `shape=` option; a Python list or tuple value becomes a
-bracketed list.
+`mono_dec`, `mpd`); `convex` (`cvx`); `concave` (`ccv`).
 
 The constraint is exact, not a penalty and not a check on a grid of points.
 The B-spline coefficients are written as `β = C·δ`, where `δ` holds

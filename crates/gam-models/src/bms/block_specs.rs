@@ -972,6 +972,7 @@ fn reparameterize_slope_design_reduced(
         linear_ranges: Vec::new(),
         linear_function_masses: Vec::new(),
         random_effect_ranges: Vec::new(),
+        exchangeable_ranges: Vec::new(),
         random_effect_levels: Vec::new(),
         smooth: gam_terms::smooth::SmoothDesign {
             term_designs: Vec::new(),
@@ -1625,6 +1626,7 @@ mod runaway_tests {
             linear_ranges,
             linear_function_masses: Vec::new(),
             random_effect_ranges: Vec::new(),
+            exchangeable_ranges: Vec::new(),
             random_effect_levels: Vec::new(),
             smooth: gam_terms::smooth::SmoothDesign {
                 term_designs: Vec::new(),

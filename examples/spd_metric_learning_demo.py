@@ -18,11 +18,11 @@ def main() -> None:
     model = gamfit.fit(
         data,
         "sphere ~ s(x, bs='duchon', centers=16)",
-        response_geometry="spherical",
+        response_geometry="sphere",
         response_columns=["sx", "sy", "sz"],
         fisher_rao_w=np.diag([1.0, 1.5, 2.0]),
     )
-    print("tangent_dimension", model.summary()["tangent_dimension"])
+    print("sigma2", model.summary()["sigma2"])
 
 
 if __name__ == "__main__":

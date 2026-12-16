@@ -603,19 +603,8 @@ pub struct FitConfig {
     /// validated against the declared latent-coordinate blocks before a
     /// standard latent fit starts.
     pub analytic_penalties: Option<JsonValue>,
-    /// `gamfit.fit(..., smooths={...})` Python kwarg routed through the FFI
-    /// bridge. JSON object keyed by formula symbol (single column name or
-    /// comma-joined tuple) → smooth descriptor (`{"kind": "duchon",
-    /// "centers": [[...], ...], ...}`). Applied as a post-processing step on
-    /// the [`TermCollectionSpec`] produced by the formula DSL: each smooth
-    /// term whose `feature_cols` match a registry key has its kind-specific
-    /// tunables (centers, knots, kernel hyperparameters) overridden with the
-    /// user-supplied values. The single canonical lowering path guarantees
-    /// `smooths={"x": Duchon(centers=K)}` (integer) produces a bit-identical
-    /// block spec to writing `duchon(x, centers=K)` in the formula; only
-    /// explicit array-valued `centers=` differs, routing through
-    /// `CenterStrategy::UserProvided` instead of `FarthestPoint`/`EqualMass`.
-    pub smooth_overrides: Option<JsonValue>,
+    /// Settings for smooths of the main, noise and slope formulas, by the columns of the term.
+    pub smooths: Vec<SmoothOverride>,
     /// Per-smooth resolution requests maintained by the adaptive
     /// fit→refine→refit loop. Outer `None` means no loop owns this request, so
     /// raw materialization keeps the ordinary full basis. `Some` activates the
@@ -706,7 +695,7 @@ impl Default for FitConfig {
             penalty_block_gamma_priors: Vec::new(),
             latents: None,
             analytic_penalties: None,
-            smooth_overrides: None,
+            smooths: Vec::new(),
             adaptive_resolution: None,
         }
     }
