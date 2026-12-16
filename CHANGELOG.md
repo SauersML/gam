@@ -33,9 +33,6 @@
   a criterion of -12888.11 after it had reached -13001.93, twice, and was refused. Such steps now
   follow the same rule as all others.
 
-  In the tails their 95% intervals still cover the truth less often than stated, in simulations
-  71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
-
 - **A K >= 2 survival marginal-slope fit keeps the law its own conditional evidence chose,
   and the saved model carries the map that law was read on** (gam#2949).
   With several scores the anchor reads the drive `rᵀz`, whose law is the joint latent law,
@@ -97,6 +94,8 @@
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+  In the tails their 95% intervals still cover the truth less often than stated, in simulations
+  71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
