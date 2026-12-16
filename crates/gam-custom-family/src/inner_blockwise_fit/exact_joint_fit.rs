@@ -74,8 +74,9 @@ fn row_sum_bands(
 ///
 /// `η = Xβ` is formed to within `γ_{p+1}|X||β|`, and an error `δη` moves the score by `XᵀWδη`. For
 /// `W ⪰ 0` Cauchy and Schwarz bound that by `γ_{p+1}·√H_ii·Σ_j |β_j|√H_jj` with `H = XᵀWX`, so the
-/// diagonal of the likelihood's Hessian is enough. Where that curvature is indefinite the band is an
-/// estimate. Rounding in the offsets is not in it.
+/// diagonal of the likelihood's Hessian is enough. The band is an estimate where that curvature is
+/// indefinite, and where one coefficient moves several predictors of a row: each rounds by itself,
+/// while their parts of `H_jj` can cancel. Rounding in the offsets is not in it.
 fn predictor_rounding_bands(hessian: &Array2<f64>, beta: &Array1<f64>) -> Array1<f64> {
     let root = hessian.diag().mapv(|curvature| curvature.abs().sqrt());
     let size = root.dot(&beta.mapv(f64::abs));
