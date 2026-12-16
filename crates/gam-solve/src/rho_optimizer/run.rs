@@ -825,8 +825,9 @@ impl OuterProblem {
     }
 
     /// The answer is only where another search starts: stop at the first certified point,
-    /// without following the criterion along the coordinates that show no minimum
-    /// ([`flat_tail`](super::flat_tail)). The later search does that at its own end.
+    /// without the Newton steps it still has and without following the criterion along the
+    /// coordinates that show no minimum ([`flat_tail`](super::flat_tail)). The later search
+    /// does both at its own end.
     pub(crate) fn with_preliminary(mut self, preliminary: bool) -> Self {
         self.preliminary = preliminary;
         self
@@ -4153,9 +4154,23 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // the first-order ladder below, which certifies it on `|Pg|` against the
     // coordinate band or refuses it on the same, rather than on a number the
     // criterion has contradicted.
+    //
+    // A certified point takes the Newton steps it still has (`settle_the_mint`), except the
+    // parent's own, which a resumed fit keeps bit by bit (#3002), and the end of a preliminary
+    // search. A search that was offered the parent's point and ended elsewhere is an ordinary one.
+    let parents_point = config.initial_rho_is_prior_terminal_certificate
+        && config.initial_rho.as_ref().is_some_and(|rho| outer_theta_bitwise_eq(rho, &result.rho));
+    let certified = decrement_decided.as_ref().and_then(|(decision, _)| match &decision.verdict {
+        opt::DecrementVerdict::Certified(evidence) => {
+            (evidence.lambda_sq > evidence.band_f && !parents_point && !config.preliminary)
+                .then_some(evidence)
+        }
+        _ => None,
+    });
+    let mut probes_ran = false;
     if matches!(fidelity, CertificationFidelity::Mint)
         && let Some((decision, _)) = decrement_decided.as_ref()
-        && let Some(evidence) = resolvable_decrease_evidence(&decision.verdict)
+        && let Some(evidence) = resolvable_decrease_evidence(&decision.verdict).or(certified)
     {
         let inputs = super::newton_polish::MintPolish {
             allow_certify_reseed,
@@ -4173,9 +4188,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             stationarity_bound,
             bound_source,
         };
-        if let Some(certificate) =
+        let polished = if certified.is_some() {
+            let probed = &mut probes_ran;
+            super::newton_polish::settle_the_mint(obj, config, context, result, inputs, probed)?
+        } else {
             super::newton_polish::polish_the_mint(obj, config, context, result, inputs)?
-        {
+        };
+        if let Some(certificate) = polished {
             return Ok(certificate);
         }
     }
@@ -4323,7 +4342,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // refusal summary, so a railed non-mint names the gate that refused
     // instead of failing silently.
     let mut asymptote_rail_note: Option<String> = None;
-    let mut probes_ran = rail_outcome.is_some();
+    probes_ran |= rail_outcome.is_some();
     if let Some(outcome) = rail_outcome {
         match outcome {
             Err(reason) => asymptote_rail_note = Some(reason),

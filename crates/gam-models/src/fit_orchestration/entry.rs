@@ -1795,7 +1795,7 @@ fn exact_gaussian_coefficients(
 /// needs `κ(X)² ≲ 1/ε`, and the error it leaves in a fitted value is at most about
 /// `ε·κ(X)·‖W^{1/2}X‖·‖β‖/√w ≤ √ε·‖W^{1/2}X‖·‖β‖/√w`.
 fn a_row_refutes_an_exact_fit(
-    design: &DesignMatrix,
+    design: &gam_linalg::matrix::DesignMatrix,
     adjusted_response: &Array1<f64>,
     weights: &Array1<f64>,
 ) -> bool {
@@ -3229,8 +3229,8 @@ mod adaptive_spatial_resolution_tests {
         // Both ends are flat.
         let flat = "y ~ s(x, bc=clamped)";
         assert_eq!(wanted(flat, None, noise, |_, _| 1.0), [false]);
-        let turn = std::f64::consts::TAU;
-        assert_eq!(wanted(flat, None, noise, |x, _| (turn * 10.0 * x).cos()), [true]);
+        let waves = |x: f64, _: f64| (20.0 * std::f64::consts::PI * x).cos();
+        assert_eq!(wanted(flat, None, noise, waves), [true]);
     }
 
     /// The same for a tensor smooth, split by split: a wave along `z` asks for a

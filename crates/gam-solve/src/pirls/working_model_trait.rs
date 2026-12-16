@@ -23,7 +23,7 @@ pub trait WorkingModel {
     }
 
     /// Evaluate a trial point. A model that can stop once the objective is known
-    /// returns [`CandidateEvaluation::Rows`]; the step search then either drops the
+    /// returns `CandidateEvaluation::Rows`; the step search then either drops the
     /// trial or hands it to [`Self::complete_candidate`].
     fn evaluate_candidate(
         &mut self,

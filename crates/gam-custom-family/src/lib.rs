@@ -174,11 +174,11 @@ pub(crate) use branch_continuation::*;
 pub(crate) use covariance::*;
 // Covariance helpers that are part of the public flat-namespace API: one consumed
 // by the relocated families (`crate::projected_linear_constraint_stationarity_vector`),
-// the first-order smoothing correction the single-cause survival fit mints
-// through (#2912), and the corrected pair a fit's parts carry. Surface them publicly (the `pub(crate) use covariance::*` glob
-// above keeps them crate-internal).
+// the covariance of the outer coordinates that the single-cause survival fit reads (#2912), and
+// the corrected law a fit's parts carry. Surface them publicly (the `pub(crate) use covariance::*`
+// glob above keeps them crate-internal).
 pub use covariance::{
-    SmoothingCorrected, first_order_smoothing_correction, identified_theta_covariance,
+    SmoothingCorrected, identified_theta_covariance,
     projected_linear_constraint_stationarity_vector,
 };
 pub use fit::*;

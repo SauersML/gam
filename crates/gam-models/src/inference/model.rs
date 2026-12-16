@@ -70,7 +70,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 ///   `used_device`, which was false in every fit, no longer is;
 /// * a standard fit's learned link is kept in the coefficients of a
 ///   [`CentredWarp`], without a shift of its index;
-/// * the influence columns of a survival marginal-slope fit are no longer stored.
+/// * the influence columns of a survival marginal-slope fit are no longer stored;
+/// * the pooled `floor` of a local latent law is stored beside its `bandwidth`,
+///   without a choice of rule.
 pub const MODEL_PAYLOAD_VERSION: u32 = 46;
 
 /// Exact topology required to replay a saved survival location-scale fit.

@@ -5,10 +5,10 @@
 //! The fit-side chain under test (gam-models
 //! `fit_orchestration/drivers/design_construction.rs`): `BoundedLinearFamily`
 //! declares its third information derivative on closed-form likelihoods, so the
-//! custom-family lane declares an analytic outer ρ-Hessian and mints
-//! `C = A·V_ρ·Aᵀ` on the latent coefficients, and
-//! `fit_bounded_term_collection_with_design` pushes it to user scale and
-//! publishes `Vp = Vb + C`.
+//! custom-family lane declares an analytic outer ρ-Hessian, averages the latent
+//! coefficients over the smoothing parameter and keeps the first-order
+//! `C = J·V_ρ·Jᵀ` beside it. `fit_bounded_term_collection_with_design` pushes both
+//! to user scale and publishes `Vp = Vb + correction`.
 //!
 //! DGP: deterministic Poisson counts with log mean `0.2 + 0.6·x + 0.8·sin(2πz)`,
 //! `x ∈ [0, 1]` entering through `bounded(x, min=0, max=1)` and the curved `z`
@@ -17,11 +17,12 @@
 //!
 //! Assertions:
 //! 1. the fit selected λ, and the corrected covariance and its typed method are
-//!    on the fit with an interior rank of at least one;
+//!    on the fit;
 //! 2. the corrected covariance matches the conditional dimensions and the
 //!    top-level mirror;
-//! 3. `C = V_c − V_cond` never shrinks a variance, and strictly widens at least
-//!    one;
+//! 3. the corrected covariance is the conditional one plus the correction, and the
+//!    first-order correction shrinks no variance and widens at least one. An average
+//!    may shrink one, so its sign is not asserted;
 //! 4. symmetry and finiteness of the corrected matrix.
 use csv::StringRecord;
 use gam::model_types::SmoothingCorrectionMethod;
@@ -146,27 +147,14 @@ fn bounded_fit_publishes_smoothing_corrected_covariance_2903() {
     let corrected = fit.beta_covariance_corrected().expect(
         "#2903: a lambda-selecting bounded fit must carry the smoothing-corrected covariance",
     );
-    match fit
+    let method = fit
         .smoothing_correction_method()
-        .expect("#2903: the corrected covariance must carry its typed method provenance")
-    {
-        SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-            active_rank,
-            rho_dimension,
-        } => {
-            assert_eq!(
-                rho_dimension,
-                fit.lambdas.len(),
-                "#2903: the correction's rho dimension must be the selected lambda count"
-            );
-            assert!(
-                active_rank >= 1 && active_rank <= rho_dimension,
-                "#2903: identified interior rank {active_rank} must be within 1..={rho_dimension}; \
-                 a zero rank means every smoothing coordinate railed and the fixture is vacuous",
-            );
-        }
-        other => panic!("#2903: expected FirstOrderIdentifiedSubspace provenance, got {other:?}"),
-    }
+        .expect("#2903: the corrected covariance must carry its typed method provenance");
+    assert_eq!(
+        method,
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: fit.lambdas.len() },
+        "#2903: every selected smoothing parameter is averaged over"
+    );
 
     // (2) Shape.
     assert_eq!(
@@ -175,27 +163,29 @@ fn bounded_fit_publishes_smoothing_corrected_covariance_2903() {
         "#2903: corrected covariance must match the conditional dimensions"
     );
 
-    // (3) The correction is PSD, so no corrected variance shrinks, and a selected
-    // λ on finite data carries genuine uncertainty, so at least one variance
-    // strictly grows.
-    let p = corrected.nrows();
-    let mut any_strict_growth = false;
-    for i in 0..p {
-        let vc = corrected[[i, i]];
-        let v0 = conditional[[i, i]];
+    // (3) The correction is what the two covariances differ by. The first-order one is PSD,
+    // and a selected λ on finite data carries genuine uncertainty, so it is not zero.
+    let correction = fit
+        .smoothing_correction()
+        .expect("#2903: the corrected covariance must carry its correction");
+    for ((index, &published), &added) in corrected.indexed_iter().zip(correction) {
+        let conditional = conditional[index];
         assert!(
-            vc >= v0 - 1e-10 * (1.0 + v0.abs()),
-            "#2903: corrected variance must not shrink below conditional at coordinate {i}: \
-             corrected {vc:.6e} vs conditional {v0:.6e}"
+            (published - conditional - added).abs() <= 1e-12 * (conditional.abs() + added.abs()),
+            "#2903: at {index:?} the corrected covariance is {published:.6e}, not \
+             {conditional:.6e} plus {added:.6e}"
         );
-        if vc > v0 * (1.0 + 1e-9) + 1e-14 {
-            any_strict_growth = true;
-        }
     }
+    let first_order = fit
+        .smoothing_correction_first_order()
+        .expect("#2903: the first-order correction is kept beside the average")
+        .diag();
+    let largest = first_order.iter().copied().fold(0.0, f64::max);
     assert!(
-        any_strict_growth,
-        "#2903: the rho-uncertainty inflation must strictly widen at least one coefficient variance"
+        largest > 0.0 && first_order.iter().all(|&variance| variance >= -1e-12 * largest),
+        "#2903: the first-order correction must widen a variance and shrink none: {first_order}"
     );
+    let p = corrected.nrows();
 
     // (4) Symmetry and finiteness.
     for i in 0..p {

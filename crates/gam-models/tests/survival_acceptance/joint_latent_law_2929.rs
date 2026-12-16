@@ -429,13 +429,13 @@ fn declared_on_planted_scores(
         "the declaration's certificate reads every row's exit and entry anchor on the joint law: \
          {certificate:?}"
     );
-    let null_sd = certificate
-        .null_modes
-        .map(|modes| (2.0 * certificate.noise_energy * certificate.noise_energy / modes).sqrt());
+    let null_sd = (2.0 * certificate.noise_energy * certificate.noise_energy
+        / certificate.null_modes)
+        .sqrt();
     eprintln!(
         "[2926 declared K=2 planted] D̂ = {:.4}, null sd {null_sd:?}, D̂/null sd {:?}, null tail {:?}",
         certificate.excess_kl,
-        null_sd.map(|sd| certificate.excess_kl / sd),
+        certificate.excess_kl / null_sd,
         certificate.null_p_value
     );
     Ok((adequacy.clone(), certificate.clone()))
@@ -494,9 +494,7 @@ fn a_gaussian_declaration_on_a_mildly_skewed_k2_score_keeps_a_loss_within_noise_
     assert!(
         certificate.excess_kl > 0.0
             && !certificate.closed_form_chosen
-            && certificate
-                .null_p_value
-                .is_some_and(|p| p < gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA),
+            && certificate.null_p_value < gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA,
         "a skewed score must cost the declaration's anchor beyond the estimated law's own \
          sampling error: {certificate:?}"
     );
@@ -737,9 +735,7 @@ fn default_on_several_scores_certifies_its_closed_form_on_the_joint_law_2926() {
             );
             assert!(
                 certificate.closed_form_chosen
-                    && certificate
-                        .null_p_value
-                        .is_some_and(|p| p >= gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA),
+                    && certificate.null_p_value >= gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA,
                 "a kept closed form's recorded decision must be its null tail at or above the design \
                  rate: {certificate:?}"
             );
@@ -758,9 +754,7 @@ fn default_on_several_scores_certifies_its_closed_form_on_the_joint_law_2926() {
             );
             assert!(
                 !certificate.closed_form_chosen
-                    && certificate
-                        .null_p_value
-                        .is_some_and(|p| p < gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA),
+                    && certificate.null_p_value < gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA,
                 "a re-solve's recorded decision must be its null tail below the design rate: \
                  {certificate:?}"
             );

@@ -2245,13 +2245,15 @@ mod tests {
             outer_converged: true,
             covariance_conditional: Some(sigma_pi.clone()),
             covariance_corrected: Some(corrected.clone()),
-            smoothing_correction: Some((
-                smoothing.clone(),
-                gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank: 2,
-                    rho_dimension: 2,
-                },
-            )),
+            smoothing_correction: Some([(); 2].map(|()| {
+                (
+                    smoothing.clone(),
+                    gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                        active_rank: 2,
+                        rho_dimension: 2,
+                    },
+                )
+            })),
             smoothing_correction_absence: None,
             geometry: Some(FitGeometry {
                 coefficient_gauge: Gauge::identity(&[2, 2, 2, 2]),
