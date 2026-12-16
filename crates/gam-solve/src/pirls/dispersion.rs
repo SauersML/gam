@@ -859,10 +859,10 @@ fn negbin_theta_score_and_info_from_means(
     let (magnitude, _) = certified_pairs_sum(&magnitudes)?;
     // Each row's score is formed with fourteen rounded operations (three argument
     // sums, two digammas, two logarithms, the quotient, five additions and the
-    // weight) over a cancelling sum of magnitude `magnitude`, and the rows are
-    // reduced pairwise.
-    let reduction_depth = 14 + (usize::BITS - eta.len().leading_zeros()) as usize;
-    let band = gam_linalg::roundoff::accumulation_band(reduction_depth, magnitude);
+    // weight) over a cancelling sum of magnitude `magnitude`, then added through
+    // the reduction tree.
+    let depth = 14 + gam_linalg::pairwise_reduce::pairwise_sum_max_depth(eta.len());
+    let band = gam_linalg::roundoff::accumulation_band(depth, magnitude);
     Ok(NegbinThetaScore { score, info, band })
 }
 
