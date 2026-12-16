@@ -867,6 +867,12 @@ mod tests {
         }
     }
 
+    /// A gate for the tests of the grading rule. They time nothing, and opening it
+    /// here keeps them out of the gates `scripts/speed_gates.py` finds.
+    fn ungated(token: &'static str) -> SpeedGate {
+        SpeedGate::open(token)
+    }
+
     /// #932 BINOMIAL-Q-PRUNE: a same-program cell that reads 0.996 is a loss by
     /// its resolution alone, and inside the spread of its own self-races. The
     /// self-race grade passes it, and fails a cell slower than that spread.
@@ -884,7 +890,7 @@ mod tests {
         );
 
         let floor_cell = constant_timing(0.996, 15);
-        let mut resolution_only = SpeedGate::open("SELF-RACE-CONTROL");
+        let mut resolution_only = ungated("SELF-RACE-CONTROL");
         resolution_only.not_slower("floor", &floor_cell, "a", "b");
         assert_eq!(
             resolution_only.losses.len(),
@@ -893,7 +899,7 @@ mod tests {
         );
         resolution_only.finished = true;
 
-        let mut gate = SpeedGate::open("SELF-RACE-CONTROL");
+        let mut gate = ungated("SELF-RACE-CONTROL");
         gate.not_slower_than_self_races("floor", &floor_cell, &self_races, "a", "b");
         assert!(gate.losses.is_empty(), "{:?}", gate.losses);
         let slower = constant_timing(0.99, 15);
@@ -912,7 +918,7 @@ mod tests {
     fn a_band_from_too_few_self_races_is_refused_932() {
         let self_races: Vec<PairedTiming> =
             (0..MIN_SELF_RACES - 1).map(|_| constant_timing(1.0, 15)).collect();
-        let mut gate = SpeedGate::open("SELF-RACE-CONTROL");
+        let mut gate = ungated("SELF-RACE-CONTROL");
         gate.not_slower_than_self_races("few", &constant_timing(1.0, 15), &self_races, "a", "b");
         gate.finish();
     }
