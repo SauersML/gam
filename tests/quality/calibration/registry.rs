@@ -198,27 +198,24 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             kind: SurfaceKind::WaldDeltaInterval,
             mode: AuditMode::CoverageSweep,
             guards: &[1875, 1878],
-            audited_by: "quality::misc::quality_vs_statsmodels_negbin_coefficient_se",
+            audited_by: "gamma_log_coefficient_se_coverage",
         },
         // ---- ALO / LOO predictive standard errors (#1869) -----------------
-        // AloDiagnostics exposes two SEs (alo.rs:88/91): the Bayesian H⁻¹ SE and
-        // the frequentist sandwich SE. Both are validated against exact n-refit
-        // brute-force LOO (ground truth) — the strongest possible audit.
+        // The Bayesian H⁻¹ SE and the frequentist sandwich SE, each compared with
+        // the influence matrix obtained by exact refits.
         CalibrationTarget {
             name: "alo_se_bayes",
             kind: SurfaceKind::AloStandardError,
             mode: AuditMode::CoverageSweep,
             guards: &[1869],
-            audited_by: "quality::families::quality_vs_loo_psis_gaussian_smooth \
-                         + quality_vs_brute_force_loo_binomial_logit \
-                         + quality_vs_brute_force_loo_poisson_log",
+            audited_by: "gaussian_leave_one_out_and_both_standard_errors_equal_refits",
         },
         CalibrationTarget {
             name: "alo_se_sandwich",
             kind: SurfaceKind::AloStandardError,
             mode: AuditMode::CoverageSweep,
             guards: &[1869],
-            audited_by: "quality::families::quality_vs_scipy_sandwich_glm_gaussian",
+            audited_by: "gaussian_leave_one_out_and_both_standard_errors_equal_refits",
         },
         // ---- Conformal predictive intervals -------------------------------
         CalibrationTarget {
@@ -238,7 +235,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             mode: AuditMode::TestSizeCurve,
             guards: &[1872, 939],
             audited_by: "sbc_skovgaard_rstar_size_curve \
-                         (skovgaard_rstar_corrected_pvalue_is_not_oversized_under_the_null) \
+                         (skovgaard_rstar_corrected_pvalue_is_calibrated_under_the_null) \
                          + bug_hunt_smooth_significance_ref_df_floor_and_null_fpr_test",
         },
         // Summary smooth-term p-value (the variance-component score test) +
@@ -270,18 +267,15 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
                          + multinomial_joint_row_is_invariant_to_the_reference_class)",
         },
         // ---- Posterior surfaces ------------------------------------------
-        // The ρ-posterior (smoothing-hyperparameter) adequacy diagnostic is a posterior
-        // surface; SBC rank uniformity is its ideal audit. Today it is gated by
-        // its consumed form — the ρ-quadrature MIXTURE must move a truth-known
-        // smooth band's coverage toward nominal (the #938 tier-1 gate) — which
-        // is why the mode is CoverageSweep, not SBC. A bespoke ρ|data SBC
-        // rank-uniformity gate is the noted stronger form (see report).
+        // The ρ-posterior (smoothing-hyperparameter) quadrature is checked for exact
+        // moments and normalizers on Gaussian criteria. No test measures the
+        // coverage of a band built from it.
         CalibrationTarget {
             name: "rho_posterior_adequacy",
             kind: SurfaceKind::PosteriorSample,
             mode: AuditMode::CoverageSweep,
             guards: &[1810, 938],
-            audited_by: "perf_scale::sae::rho_posterior_tier1_sae_coverage",
+            audited_by: "rho_posterior_escalation_tiers_tests",
         },
         // ---- Multinomial mean-probability prediction interval -------------
         // A completeness sweep of the library's public payload structs (#1891
@@ -639,6 +633,31 @@ fn posterior_mean_probe() -> PredictPosteriorMeanResult {
 #[test]
 fn registry_is_internally_well_formed() {
     assert_registry_well_formed(&uq_surface_registry());
+}
+
+/// Every file or test named in `audited_by` must exist, or the surface has no audit.
+#[test]
+fn every_named_gate_exists() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut folders = vec![root.join("tests"), root.join("crates")];
+    let mut gates = std::collections::BTreeSet::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("source folder") {
+            let path = entry.expect("source entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let source = std::fs::read_to_string(&path).expect("source file");
+                gates.extend(source.split("fn ").skip(1).filter_map(|rest| rest.split_once("()")).map(|(name, _)| name.to_string()));
+                gates.extend(path.file_stem().map(|stem| stem.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    for target in uq_surface_registry() {
+        for gate in target.audited_by.split([' ', '+', '(', ')']).filter(|gate| !gate.is_empty()) {
+            assert!(gates.contains(gate), "`{}` is audited by `{gate}`, which does not exist", target.name);
+        }
+    }
 }
 
 #[test]

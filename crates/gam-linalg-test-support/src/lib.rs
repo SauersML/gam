@@ -251,7 +251,7 @@ pub fn student_t_upper_quantile(df: usize, tail: f64) -> f64 {
 /// percentage — is the correct yardstick for the remaining gap.
 ///
 /// The per-fold effect is sign-normalized so that **negative means gam is
-/// better**, matching `bench/aggregate_quality_gate_1561.py`:
+/// better**:
 ///
 /// * `lower_is_better`: `e_k = ln(gam_k / reference_k)`
 /// * higher-is-better: `e_k = ln(reference_k / gam_k)`

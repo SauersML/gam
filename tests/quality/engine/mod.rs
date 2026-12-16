@@ -6,6 +6,7 @@ mod custom_poisson_identity_family;
 mod expectile_bands;
 mod expectile_joint_noncrossing;
 mod latent_cloglog_frailty;
+mod leave_one_out;
 mod lognormal_frailty_kernel;
 mod mixture_link;
 mod multinomial_uncertainty;
