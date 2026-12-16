@@ -1,24 +1,9 @@
 use ndarray::ArrayView2;
-use serde::{Deserialize, Serialize};
 
 use gam_math::quantile::quantile_from_sorted;
 
 type MatrixBands = (Vec<f64>, Vec<f64>, Vec<f64>);
 pub(crate) type PosteriorBands = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PosteriorPredictBandsPayload {
-    pub linear_predictor: Vec<f64>,
-    pub linear_predictor_lower: Vec<f64>,
-    pub linear_predictor_upper: Vec<f64>,
-    pub mean: Vec<f64>,
-    pub mean_lower: Vec<f64>,
-    pub mean_upper: Vec<f64>,
-    pub n_rows: usize,
-    pub n_draws: usize,
-    pub model_class: String,
-    pub family_kind: String,
-}
 
 fn validate_band_request(
     draws: ArrayView2<'_, f64>,

@@ -259,7 +259,7 @@ fn a_requested_column_the_file_lacks_is_a_typed_formula_error() {
     match &error {
         DataError::ColumnNotFound { name, available, .. } => {
             assert_eq!(name, "absent");
-            assert_eq!(available, &["x".to_string(), "y".to_string()]);
+            assert_eq!(available, &headers);
         }
         other => panic!("expected ColumnNotFound, got {other:?}"),
     }
@@ -1166,40 +1166,6 @@ fn encode_records_keeps_unlisted_categorical_columns_strict() {
 }
 
 // -----------------------------------------------------------------------
-// strip_categorical_sentinel
-// -----------------------------------------------------------------------
-
-#[test]
-fn sentinel_strip_present_returns_rest_and_true() {
-    let marked = format!("{}{}", CATEGORICAL_CELL_SENTINEL, "hello");
-    let (rest, found) = strip_categorical_sentinel(&marked);
-    assert_eq!(rest, "hello");
-    assert!(found);
-}
-
-#[test]
-fn sentinel_strip_absent_returns_original_and_false() {
-    let (rest, found) = strip_categorical_sentinel("hello");
-    assert_eq!(rest, "hello");
-    assert!(!found);
-}
-
-#[test]
-fn sentinel_strip_empty_string_returns_empty_and_false() {
-    let (rest, found) = strip_categorical_sentinel("");
-    assert_eq!(rest, "");
-    assert!(!found);
-}
-
-#[test]
-fn sentinel_strip_only_sentinel_returns_empty_and_true() {
-    let marked = CATEGORICAL_CELL_SENTINEL.to_string();
-    let (rest, found) = strip_categorical_sentinel(&marked);
-    assert_eq!(rest, "");
-    assert!(found);
-}
-
-// -----------------------------------------------------------------------
 // EncodedDataset::feature_ranges
 // -----------------------------------------------------------------------
 
@@ -1353,39 +1319,6 @@ fn detect_format_unknown_extension_is_error() {
         msg.contains("json") || msg.contains("unsupported"),
         "error should mention extension, got: {msg}"
     );
-}
-
-// ── strip_categorical_sentinel ────────────────────────────────────────────
-
-#[test]
-fn strip_categorical_sentinel_marked_cell() {
-    // Sentinel is a single NUL character prefix
-    let marked = "\u{0}hello";
-    let (text, found) = strip_categorical_sentinel(marked);
-    assert!(found);
-    assert_eq!(text, "hello");
-}
-
-#[test]
-fn strip_categorical_sentinel_unmarked_cell() {
-    let (text, found) = strip_categorical_sentinel("plain");
-    assert!(!found);
-    assert_eq!(text, "plain");
-}
-
-#[test]
-fn strip_categorical_sentinel_empty_string() {
-    let (text, found) = strip_categorical_sentinel("");
-    assert!(!found);
-    assert_eq!(text, "");
-}
-
-#[test]
-fn strip_categorical_sentinel_only_sentinel() {
-    let s = "\u{0}";
-    let (text, found) = strip_categorical_sentinel(s);
-    assert!(found);
-    assert_eq!(text, "");
 }
 
 // ── projected_headers ─────────────────────────────────────────────────────

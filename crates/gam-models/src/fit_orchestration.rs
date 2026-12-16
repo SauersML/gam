@@ -73,15 +73,9 @@ use crate::fit_orchestration::drivers::{
 // #1521: relocated DOWN into gam_terms::smooth (was drivers::build_term_collection_design).
 use gam_terms::smooth::build_term_collection_design;
 
-use gam_problem::LatentRetractionRegistry;
-
-use gam_problem::riemannian_retraction::{ProductRetraction, RetractionKind};
-
 use crate::survival::PenaltyBlock;
 
-use gam_terms::latent::{
-    AuxPriorFamily, AuxPriorStrength, LatentCoordValues, LatentIdMode, LatentManifold,
-};
+use gam_terms::latent::{AuxPriorFamily, AuxPriorStrength, LatentCoordValues, LatentIdMode};
 
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction, MixtureLinkSpec,
@@ -130,6 +124,7 @@ use gam_terms::inference::formula_dsl::{
 };
 
 pub use gam_terms::inference::formula_dsl::LinkWiggleFormulaSpec;
+pub use gam_terms::smooth_descriptor::SmoothOverride;
 pub use gam_terms::{FitNoteSink, FitNotes};
 use gam_terms::term_builder::{
     SECONDARY_CENTER_CAP_OPTION, build_termspec, column_map_with_alias, enable_scale_dimensions,

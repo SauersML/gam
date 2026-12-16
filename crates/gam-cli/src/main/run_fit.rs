@@ -105,7 +105,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
     let parsed = parse_formula(&formula_text)?;
     if fit_config.ctn_stage1.is_some() || fit_config.frozen_ctn.is_some() {
         let out = args.out.as_ref().ok_or("CTN fitting requires --out")?;
-        let required = gam::inference::ctn::required_fit_columns(&formula_text, &fit_config)?;
+        let required = fit_required_columns(&parsed, &fit_config)?;
         let dataset = load_fit_dataset_with_roles(&args.data, &required.into_iter().collect::<Vec<_>>(), &parsed, false)?;
         let payload = gam::inference::model_payload_builders::fit_formula_to_payload(formula_text, &dataset, &fit_config)?;
         let model = SavedModel::from_payload(payload);
@@ -189,7 +189,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         .collect::<Vec<_>>();
     // Force `group(g)` / `factor(g)` grouping columns to a factor
     // encoding even when their labels are numeric. An untyped CSV cannot carry
-    // the typed-frame categorical sentinel the Python path uses, so without this
+    // a column's type as a data frame does, so without this
     // a numeric-coded grouping column would be demoted to a single continuous
     // ramp — a strictly lower-capacity design than `gamfit.fit` builds for the
     // same data. Bare `+ x` and `s(x)` stay value-inferred, so a continuous

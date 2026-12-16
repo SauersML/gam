@@ -33,13 +33,11 @@ def main() -> None:
             gamfit.penalties.AuxConditionalPriorPenalty(
                 lambda_per_row=lambda_per_row,
                 weight=2.0,
-                n_eff=n,
-                target="t",
             )
         ],
     )
     summary = model.summary()
-    print(f"family={summary['family_name']} reml={summary['reml_score']:.6g}")
+    print(f"family={summary.family_name} reml={summary.reml_score:.6g}")
 
 
 if __name__ == "__main__":

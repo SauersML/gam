@@ -8,36 +8,41 @@ arguments through the FFI, hands payloads off to ``_survival`` /
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Iterator, Literal, Sequence, cast, overload
+from typing import Any, Iterator, Literal, Sequence, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
 from ._binding import rust_module
 from ._diagnostics import Diagnostics
-from ._exceptions import map_exception
+from .errors import FormulaError
 from ._partial_effect import PartialEffect
 from ._sampling import PosteriorSamples
 from ._schema import SchemaCheck
 from ._summary import Summary
-from ._predict_shape import shape_predict_response
 from ._survival import (
     CompetingRisksCIF,
     CompetingRisksPrediction,
     SurvivalPrediction,
     TermBlock,
     competing_risks_cif,
-    extract_row_ids,
-    term_blocks_for_model,
 )
 from ._tables import (
     normalize_table,
     restore_output_table,
 )
 
+# What a prediction says about its own uncertainty; it travels beside the columns.
+_PREDICTION_NOTES = (
+    "interval_method",
+    "covariance_source",
+    "point_covariance_source",
+    "point_covariance_note",
+)
 
 AffineCoefficientFrame = Literal["full", "link_wiggle_joint"]
 
@@ -101,35 +106,21 @@ def _affine_design_from_payload(payload: Any) -> AffineDesign:
 class Model:
     """Fitted scalar GAM/GLM model shell.
 
-    Instances are returned by :func:`gamfit.fit`, :func:`gamfit.fit_array`,
-    and :func:`gamfit.loads` for scalar-response fits. The serialized Rust
-    model payload is the source of truth; Python methods marshal table/array
-    inputs into the Rust extension and shape the returned predictions,
-    summaries, diagnostics, samples, and deployment extensions.
+    :func:`gamfit.fit` and :func:`gamfit.loads` return it for a scalar response.
+    A method that takes rows takes any table that :func:`gamfit.fit` takes. A 2-D
+    NumPy array has no column names: a model fitted from an array reads its columns
+    as ``x0, x1, ...``, and a model fitted from a named table takes them as its
+    predictor columns in the order of the training table, exactly that many.
 
-    Use :meth:`predict` for named table inputs, :meth:`predict_array` only for
-    models fitted from positional arrays, :meth:`summary` for typed fit
-    metadata, and :meth:`save` / :meth:`dumps` for persistence. ``pickle``,
-    ``copy`` and ``joblib`` go through the same :meth:`dumps` bytes.
+    :meth:`save` and :meth:`dumps` keep a model; ``pickle``, ``copy`` and ``joblib``
+    go through the same bytes.
     """
 
-    __slots__ = ("_model_bytes", "_prediction_model", "_training_table_kind")
+    __slots__ = ("_model_bytes", "_prediction_model")
 
-    def __init__(
-        self, *, _model_bytes: bytes, _training_table_kind: str | None = None
-    ) -> None:
+    def __init__(self, *, _model_bytes: bytes) -> None:
         self._model_bytes = _model_bytes
-        try:
-            self._prediction_model = rust_module().compile_model(_model_bytes)
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        # allow-list (a): a reloaded model reads its training table kind from
-        # the compiled payload instead of re-parsing the saved bytes.
-        self._training_table_kind = (
-            self._prediction_model.training_table_kind
-            if _training_table_kind is None
-            else _training_table_kind
-        )
+        self._prediction_model = rust_module()._FittedModel(_model_bytes)
 
     def __reduce__(self) -> tuple[Any, tuple[bytes]]:
         """Pickle (and ``copy.copy`` / ``copy.deepcopy``) through the saved-model
@@ -139,6 +130,17 @@ class Model:
         from ._api import loads  # local import avoids cycle
 
         return (loads, (self._model_bytes,))
+
+    def _table(self, data: Any, id_column: str | None = None) -> tuple[Any, str]:
+        """``data`` with only ``id_column`` and the columns the model was fitted from."""
+        fitted = self._prediction_model.training_headers
+        return normalize_table(
+            data,
+            columns=None if fitted is None else {*fitted, *([id_column] if id_column else [])},
+            positional_headers=partial(
+                rust_module().positional_prediction_headers, self._prediction_model
+            ),
+        )
 
     def predict(
         self,
@@ -161,12 +163,8 @@ class Model:
         data : table-like
             Input rows in any format accepted by :func:`gamfit.fit`
             (``pandas.DataFrame``, ``pyarrow.Table``, ``polars.DataFrame``,
-            ``dict`` of columns, ``list`` of record dicts, ...). Columns must
-            cover every predictor referenced by the fitted formula. A 2-D
-            NumPy array or a list of rows is positional: a model fitted from
-            one reads its columns as ``x0, x1, ...``; a model fitted from a
-            named table binds them to its predictor columns in training-table
-            order, and needs exactly that many columns.
+            ``dict`` of columns, ``list`` of record dicts, a NumPy array, ...).
+            Columns must cover every predictor referenced by the fitted formula.
         interval : float, "conformal", or None, default None
             Single uncertainty knob. ``None`` returns the point prediction(s)
             only. A float in ``(0, 1)`` (e.g. ``0.95``) requests the full
@@ -205,7 +203,7 @@ class Model:
             broken by one independent uniform per prediction row. Numerical
             uncertainty is enclosed conservatively. Offsets are honoured. A model
             fitted with prior
-            weights raises ``InvalidConfigurationError``: the candidate point
+            weights raises ``FormulaError``: the candidate point
             has no weight, so use ``calibration=`` (split conformal) instead.
             The saved model carries only the ``p x p`` frozen penalty and its
             smoothing-parameter count, never per-row training data, so the
@@ -271,7 +269,7 @@ class Model:
             variance). The credible ``posterior_mean_lower`` /
             ``posterior_mean_upper`` are left
             untouched.
-        return_type : {"dict", "pandas", "numpy", "polars", "pyarrow", "list"}, optional
+        return_type : {"dict", "pandas", "numpy", "polars", "pyarrow"}, optional
             Force a specific output container. ``None`` (default) mirrors the
             shape of ``data`` (and the training table where unambiguous).
             ``"numpy"`` is a structured array with one named field per output
@@ -311,8 +309,8 @@ class Model:
               (``pred.posterior_mean``, ``pred.posterior_mean_standard_error``,
               ``pred.posterior_mean_lower``, ``pred.posterior_mean_upper``).
             * Bernoulli marginal-slope: a 1-D ``ndarray`` of probabilities. Its
-              table form carries ``mean`` and, for a fit with no score warp,
-              link deviation or residual repair block, the analytic
+              table form carries ``linear_predictor``, ``mean`` and, for a fit
+              with no score warp, link deviation or residual repair block, the analytic
               derivative of that posterior-mean probability in the score
               column as supplied: ``mean_score_derivative``
               (``d mean / dz``) and ``probit_score_derivative``
@@ -343,96 +341,101 @@ class Model:
         distinction instead of presenting two different estimands as a generic
         ``linear_predictor`` / ``mean`` pair (#2785).
         """
-        required = rust_module().required_model_columns(self._prediction_model, False)
-        if required is not None and id_column is not None:
-            required = sorted(set(required) | {id_column})
-        headers, rows, table_kind = normalize_table(
-            data,
-            required_columns=required,
-            positional_headers=partial(
-                rust_module().positional_prediction_headers, self._prediction_model
-            ),
-        )
-        row_ids = extract_row_ids(headers, rows, id_column)
+        rows, table_kind = self._table(data, id_column)
+        row_ids = rust_module().extract_row_ids(rows, id_column)
         # interval='conformal' runs the gam_predict::conformal_routes column
         # builders `gam predict --conformal` uses: the exact full-conformal set
         # without a calibration fold, the split-conformal band with one. The
-        # returned payload has the model-based predict column schema, so
-        # shape_predict_response is unchanged.
+        # returned payload has the model-based predict column schema.
         if interval == "conformal":
-            # allow-list (a): FFI input validation.
             if (training_data is None) == (calibration is None):
-                raise ValueError(
+                raise FormulaError(
                     'interval="conformal" requires exactly one of training_data= '
                     "(exact full conformal) or calibration= (split conformal)"
                 )
-            try:
-                if training_data is not None:
-                    train_headers, train_rows, _ = normalize_table(training_data)
-                    payload = rust_module().predict_table_full_conformal(
-                        self._prediction_model,
-                        headers,
-                        rows,
-                        train_headers,
-                        train_rows,
-                        conformal_level,
-                    )
-                else:
-                    cal_headers, cal_rows, _ = normalize_table(calibration)
-                    opts_json = rust_module().build_model_predict_payload_json(
-                        self._prediction_model,
-                        headers,
-                        rows,
-                        conformal_level,
-                        covariance_mode,
-                        observation_interval,
-                    )
-                    payload = rust_module().predict_table_conformal(
-                        self._prediction_model,
-                        headers,
-                        rows,
-                        cal_headers,
-                        cal_rows,
-                        conformal_level,
-                        opts_json,
-                    )
-            except Exception as exc:
-                raise map_exception(exc) from exc
-            return shape_predict_response(
-                payload,
-                table_kind=table_kind,
-                training_table_kind=self._training_table_kind,
-                interval=conformal_level,
-                return_type=return_type,
-                id_column=id_column,
-                row_ids=row_ids,
-                restore=restore_output_table,
-            )
+            if training_data is not None:
+                train_rows, _ = self._table(training_data)
+                payload = rust_module().predict_table_full_conformal(
+                    self._prediction_model,
+                    rows,
+                    train_rows,
+                    conformal_level,
+                )
+            else:
+                cal_rows, _ = self._table(calibration)
+                payload = rust_module().predict_table_conformal(
+                    self._prediction_model,
+                    rows,
+                    cal_rows,
+                    conformal_level,
+                    covariance_mode,
+                    observation_interval,
+                )
+            return self._predicted(payload, table_kind, return_type, id_column, row_ids, True)
         if calibration is not None:
-            raise ValueError('calibration= applies only to interval="conformal"')
+            raise FormulaError('calibration= applies only to interval="conformal"')
         if training_data is not None:
-            raise ValueError('training_data= applies only to interval="conformal"')
-        try:
-            payload = rust_module().predict_table(
-                self._prediction_model,
-                headers,
-                rows,
-                interval,
-                covariance_mode,
-                observation_interval,
-                None if time_grid is None else [float(t) for t in time_grid],
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        return shape_predict_response(
-            payload,
-            table_kind=table_kind,
-            training_table_kind=self._training_table_kind,
-            interval=interval,
-            return_type=return_type,
-            id_column=id_column,
-            row_ids=row_ids,
-            restore=restore_output_table,
+            raise FormulaError('training_data= applies only to interval="conformal"')
+        payload = rust_module().predict_table(
+            self._prediction_model,
+            rows,
+            interval,
+            covariance_mode,
+            observation_interval,
+            None if time_grid is None else [float(t) for t in time_grid],
+        )
+        return self._predicted(
+            payload, table_kind, return_type, id_column, row_ids, interval is not None
+        )
+
+    def _predicted(
+        self,
+        payload: dict[str, Any],
+        table_kind: str,
+        return_type: str | None,
+        id_column: str | None,
+        row_ids: list[str] | None,
+        interval: bool,
+    ) -> Any:
+        """What :meth:`predict` returns for one engine payload.
+
+        The caller's request alone decides between the bare point and a table.
+        """
+        kind = payload.pop("class", None)
+        if kind == "survival_prediction":
+            return SurvivalPrediction(**payload, id_column=id_column, row_ids=row_ids)
+        if kind == "competing_risks_prediction":
+            return CompetingRisksPrediction(**payload, id_column=id_column, row_ids=row_ids)
+        columns = payload["columns"]
+        if not interval and return_type is None and id_column is None:
+            curves = payload.get("point_columns")
+            if curves is None:
+                return columns[payload["point_column"]]
+            return np.column_stack([columns[name] for name in curves])
+        table = self._output_table(columns, table_kind, return_type, id_column, row_ids)
+        notes = {name: payload[name] for name in _PREDICTION_NOTES if name in payload}
+        if isinstance(table, dict):
+            table.update(notes)
+        elif isinstance(getattr(table, "attrs", None), dict):
+            table.attrs.update(notes)
+        return table
+
+    def _output_table(
+        self,
+        columns: Mapping[str, Any],
+        table_kind: str,
+        return_type: str | None,
+        id_column: str | None,
+        row_ids: list[str] | None,
+    ) -> Any:
+        """``columns`` as a table of the requested kind, led by the row identifiers."""
+        if id_column in columns:
+            raise FormulaError(f"id_column {id_column!r} is also the name of an output column")
+        return restore_output_table(
+            {**({} if id_column is None or row_ids is None else {id_column: row_ids}), **columns},
+            requested=return_type,
+            input_kind=table_kind,
+            training_kind=self.training_table_kind,
         )
 
     def transformation_score(
@@ -456,28 +459,14 @@ class Model:
         array; ``return_type=`` or ``id_column=`` requests a one-column table
         named ``score`` (plus the requested identifier).
         """
-        required = rust_module().required_model_columns(self._prediction_model, True)
-        if required is not None and id_column is not None:
-            required = sorted(set(required) | {id_column})
-        headers, rows, table_kind = normalize_table(data, required_columns=required)
-        row_ids = extract_row_ids(headers, rows, id_column)
-        try:
-            scores = rust_module().transformation_score_table(
-                self._prediction_model, headers, rows
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rows, table_kind = self._table(data, id_column)
+        row_ids = rust_module().extract_row_ids(rows, id_column)
+        scores = rust_module().transformation_score_table(
+            self._prediction_model, rows
+        )
         if return_type is None and id_column is None:
             return scores
-        columns: dict[str, list[Any]] = {"score": scores.tolist()}
-        if id_column is not None:
-            columns = {id_column: list(row_ids or []), **columns}
-        return restore_output_table(
-            columns,
-            requested=return_type,
-            input_kind=table_kind,
-            training_kind=self._training_table_kind,
-        )
+        return self._output_table({"score": scores}, table_kind, return_type, id_column, row_ids)
 
     def latent_conditional_residual(
         self,
@@ -501,88 +490,22 @@ class Model:
         ``return_type=`` or ``id_column=`` requests a one-column table named
         ``residual`` (plus the requested identifier).
         """
-        headers, rows, table_kind = normalize_table(data)
-        row_ids = extract_row_ids(headers, rows, id_column)
-        try:
-            residual = rust_module().latent_conditional_residual_table(
-                self._prediction_model, headers, rows
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rows, table_kind = self._table(data, id_column)
+        row_ids = rust_module().extract_row_ids(rows, id_column)
+        residual = rust_module().latent_conditional_residual_table(
+            self._prediction_model, rows
+        )
         if residual is None or (return_type is None and id_column is None):
             return residual
-        columns: dict[str, list[Any]] = {"residual": residual.tolist()}
-        if id_column is not None:
-            columns = {id_column: list(row_ids or []), **columns}
-        return restore_output_table(
-            columns,
-            requested=return_type,
-            input_kind=table_kind,
-            training_kind=self._training_table_kind,
-        )
-
-    def predict_array(
-        self,
-        X: Any,
-        *,
-        interval: float | None = None,
-        covariance_mode: str | None = None,
-        observation_interval: bool = False,
-    ) -> Any:
-        """Predict directly from a numeric NumPy-compatible feature matrix.
-
-        Only valid for models fitted via :func:`gamfit.fit_array` — positional
-        column order is only well-defined when the model itself was fitted
-        from a positional array, so the engine knows the predictor columns
-        are the synthetic sequence ``x0, x1, ..., x{p-1}`` (issue #341). For
-        models fitted from a named table (``gamfit.fit(df, formula)``), call
-        :meth:`predict` with a ``dict`` / DataFrame instead so columns can
-        be matched by name; silently mapping positional X to named features
-        would misorder swapped columns and produce wrong predictions.
-
-        ``interval`` is the single uncertainty knob (issue #342); see
-        :meth:`predict` for its semantics. ``covariance_mode`` and
-        ``observation_interval`` mirror :meth:`predict` (CLI<->Python parity
-        with ``gam predict --covariance-mode``).
-        """
-        options: dict[str, Any] = {"interval": interval}
-        if covariance_mode is not None:
-            options["covariance_mode"] = covariance_mode
-        if observation_interval:
-            options["observation_interval"] = observation_interval
-        try:
-            rust = rust_module()
-            result = rust.predict_array(
-                self._prediction_model,
-                rust.numeric_matrix_f64(X, "X"),
-                json.dumps(options),
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        if interval is None:
-            # Parity with :meth:`predict` (#1537): with no interval the result is
-            # the 1-D response-scale prediction vector, not the engine's
-            # full estimand-explicit column matrix. The FFI returns the lone
-            # response-scale `posterior_mean` column as `(n, 1)`; drop the
-            # trailing axis. A joint expectile fit's point is its `(n, K)`
-            # level curves, returned as is.
-            import numpy as np
-
-            result = np.asarray(result)
-            return result.reshape(-1) if result.shape[1] == 1 else result
-        return result
+        return self._output_table({"residual": residual}, table_kind, return_type, id_column, row_ids)
 
     def summary(self) -> Summary:
         """Return the model summary (coefficients, family, deviance, REML score)."""
-        try:
-            payload = rust_module().summary_payload_from_model(self._prediction_model)
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        return Summary.from_dict(payload)
+        return Summary(**self._prediction_model.summary())
 
     def smoothing_parameters(self) -> dict[int, float]:
         """Return fitted smoothing/precision parameters by penalty index."""
-        return dict(rust_module().smoothing_parameters_from_model(self._prediction_model))
+        return dict(enumerate(self.summary().lambdas))
 
     # -- fitted-result accessors -------------------------------------------------
     # Each reads one field of the Rust ``SummaryPayload`` (the same document
@@ -630,12 +553,12 @@ class Model:
         return self.summary().log_likelihood
 
     @property
-    def deviance(self) -> float | None:
+    def deviance(self) -> float:
         """Model deviance at the fitted coefficients (prior weights included)."""
         return self.summary().deviance
 
     @property
-    def n_obs(self) -> int | None:
+    def n_obs(self) -> int:
         """Number of training rows the model was fitted on."""
         return self.summary().n_obs
 
@@ -677,21 +600,15 @@ class Model:
 
         ``gam residuals MODEL DATA --type TYPE`` returns the same values.
         """
-        headers, rows, _ = normalize_table(data)
-        try:
-            return rust_module().residuals_table(
-                self._prediction_model, headers, rows, type
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rows, _ = self._table(data)
+        return rust_module().residuals_table(
+            self._prediction_model, rows, type
+        )
 
     def check(self, data: Any) -> SchemaCheck:
         """Validate ``data`` against the model's training schema."""
-        headers, rows, _ = normalize_table(data)
-        try:
-            payload = rust_module().check_payload_from_model(self._prediction_model, headers, rows)
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rows, _ = self._table(data)
+        payload = rust_module().check_payload_from_model(self._prediction_model, rows)
         return SchemaCheck.from_dict(payload)
 
     def curvature(self, data: Any, *, level: float = 0.95) -> list[dict[str, Any]]:
@@ -728,13 +645,10 @@ class Model:
 
         Returns an empty list when the model has no ``curv(...)`` smooth.
         """
-        headers, rows, _ = normalize_table(data)
-        try:
-            raw = rust_module().curvature_inference_json(
-                self._prediction_model, headers, rows, level
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rows, _ = self._table(data)
+        raw = rust_module().curvature_inference_json(
+            self._prediction_model, rows, level
+        )
         payload = json.loads(raw)
         return list(payload.get("curvature_terms", []))
 
@@ -843,13 +757,10 @@ class Model:
         :meth:`curvature` does. Rows are in term order. Returns an empty list
         when the model has no penalized smooth term.
         """
-        headers, rows, _ = normalize_table(data)
-        try:
-            raw = rust_module().smooth_term_lr_inference_json(
-                self._prediction_model, headers, rows
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rows, _ = self._table(data)
+        raw = rust_module().smooth_term_lr_inference_json(
+            self._prediction_model, rows
+        )
         payload = json.loads(raw)
         terms = list(payload["smooth_terms"]) + list(payload["unavailable"])
         return sorted(terms, key=lambda row: row["term_idx"])
@@ -955,11 +866,8 @@ class Model:
         >>> [(row["name"], row["p_value"]) for row in model.basis_check(train)]
         [('duchon(pc1, ..., centers=24)', 9.0e-16)]
         """
-        headers, rows, _ = normalize_table(data)
-        try:
-            raw = rust_module().basis_adequacy_json(self._prediction_model, headers, rows)
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rows, _ = self._table(data)
+        raw = rust_module().basis_adequacy_json(self._prediction_model, rows)
         payload = json.loads(raw)
         return list(payload.get("basis_checks", []))
 
@@ -970,28 +878,20 @@ class Model:
         *,
         x0: dict[str, Any] | None = None,
         x1: dict[str, Any] | None = None,
-        weights: list[float] | None = None,
+        weights: Sequence[float] | NDArray[np.float64] | None = None,
         deriv_var: str | None = None,
-    ) -> dict[str, float]:
-        """Riesz-representer debiased / Neyman-orthogonal estimate of a smooth
-        functional (#1055).
+    ) -> dict[str, Any]:
+        """A functional of the fitted mean ``m`` without the bias of the penalty (#1055).
 
-        Computes a second-order-accurate point estimate of a smooth functional
-        ``θ = g(m)`` using the Riesz-representer one-step bias correction —
-        the standard Neyman-orthogonal / doubly-robust estimator for penalized
-        regression functionals. The orthogonal correction is always applied
-        (it strictly improves coverage under regularization; no flag).
-
-        Currently restricted to Gaussian/identity-link models (exact per-row
-        score contributions). For other families supply raw arrays via the
-        low-level ``gamfit._rust.debiased_functional(...)`` call.
+        One step along the functional's Riesz representer removes the bias to
+        first order, which makes the estimate Neyman-orthogonal. For Gaussian
+        models with the identity link.
 
         Parameters
         ----------
         data : table-like
-            The **training** data used to fit this model, in any format
-            accepted by :meth:`predict`. Required to reconstruct the per-row
-            score contributions ``∂nll_i/∂β``.
+            The **training** data, for the scores of the rows. Columns are found
+            by name.
         target : str
             The named functional estimand:
 
@@ -1003,10 +903,12 @@ class Model:
               Optional ``weights``.
             * ``"average_derivative"`` — ``mean_i w_i (∂m/∂x)(x_i)`` over
               training rows. Optional ``weights``.
+
+            ``m`` includes the model's offset, as :meth:`predict` does.
         x0, x1 : dict or None
-            Query-point column dicts for ``"point"`` and ``"contrast"``
-            targets.  Keys must match the model's predictor column names.
-        weights : list of float or None
+            The rows of ``"point"`` and ``"contrast"``: a value for every column
+            that :meth:`predict` needs.
+        weights : sequence of float or None
             Per-row importance weights for ``"average_value"`` /
             ``"average_derivative"`` (length == number of training rows).
         deriv_var : str or None
@@ -1018,37 +920,30 @@ class Model:
         Returns
         -------
         dict
-            ``theta_plugin`` (plug-in estimate without debiasing),
+            ``target``, ``theta_plugin`` (plug-in estimate without debiasing),
             ``theta_debiased`` (Neyman-orthogonal one-step estimate),
             ``se`` (influence-function standard error),
             ``penalty_bias`` (estimated regularization bias removed),
-            ``ci_lower`` / ``ci_upper`` (95% normal-approximation CI).
+            ``ci_lower`` / ``ci_upper`` (normal approximation, at ``ci_level``).
         """
-        headers, rows, _ = normalize_table(data)
-        spec: dict[str, Any] = {"target": target}
-        if x0 is not None:
-            spec["x0"] = {k: v for k, v in x0.items()}
-        if x1 is not None:
-            spec["x1"] = {k: v for k, v in x1.items()}
-        if weights is not None:
-            spec["weights"] = list(weights)
-        if deriv_var is not None:
-            spec["deriv_var"] = deriv_var
-        try:
-            raw = rust_module().model_debiased_functional_json(
-                self._prediction_model, headers, rows, json.dumps(spec)
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        return dict(json.loads(raw))
+        rows, _ = self._table(data)
+        queries = [row for row in (x0, x1) if row is not None]
+        query_rows = None
+        if queries:
+            shared = [name for name in queries[0] if all(name in row for row in queries)]
+            query_rows, _ = self._table({name: [row[name] for row in queries] for name in shared})
+        return rust_module().model_debiased_functional(
+            self._prediction_model,
+            rows,
+            target,
+            query_rows,
+            None if weights is None else np.asarray(weights, dtype=np.float64),
+            deriv_var,
+        )
 
     def report(self, path: str | Path | None = None) -> str:
         """Generate a standalone HTML report of the fitted model."""
-        try:
-            html = rust_module().report_html(self._prediction_model)
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        # allow-list (a): FFI response marshaling for optional file output.
+        html = rust_module().report_html(self._prediction_model)
         if path is None:
             return str(html)
         Path(path).write_text(html, encoding="utf-8")
@@ -1062,18 +957,10 @@ class Model:
         seed: int | None = None,
     ) -> PosteriorSamples:
         """Draw from the model's posterior with NUTS."""
-        headers, rows, _ = normalize_table(data)
-        try:
-            ffi = rust_module()
-            options_json = ffi.build_sample_payload_json(samples, seed)
-            payload = ffi.sample_table(
-                self._prediction_model,
-                headers,
-                rows,
-                options_json,
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rows, _ = self._table(data)
+        payload = rust_module().sample_table(
+            self._prediction_model, rows, samples, seed
+        )
         return PosteriorSamples.from_ffi_payload(payload, model=self._prediction_model)
 
     def sample_replicates(
@@ -1123,14 +1010,11 @@ class Model:
         """
         n_draws = int(n_draws)
         if n_draws < 1:
-            raise ValueError(f"n_draws must be >= 1, got {n_draws}")
-        headers, rows, _ = normalize_table(data)
-        try:
-            return rust_module().generative_replicates(
-                self._prediction_model, headers, rows, n_draws, int(seed)
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+            raise FormulaError(f"n_draws must be >= 1, got {n_draws}")
+        rows, _ = self._table(data)
+        return rust_module().generative_replicates(
+            self._prediction_model, rows, 0, n_draws, int(seed)
+        )
 
     def iter_replicates(
         self,
@@ -1175,28 +1059,23 @@ class Model:
         n_draws = int(n_draws)
         chunk_size = int(chunk_size)
         if n_draws < 1:
-            raise ValueError(f"n_draws must be >= 1, got {n_draws}")
+            raise FormulaError(f"n_draws must be >= 1, got {n_draws}")
         if chunk_size < 1:
-            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+            raise FormulaError(f"chunk_size must be >= 1, got {chunk_size}")
 
-        headers, rows, _ = normalize_table(data)
+        rows, _ = self._table(data)
         ffi = rust_module()
 
         def chunks() -> Iterator[NDArray[np.float64]]:
             for draw_start in range(0, n_draws, chunk_size):
                 draw_count = min(chunk_size, n_draws - draw_start)
-                try:
-                    chunk = ffi.generative_replicate_chunk(
-                        self._prediction_model,
-                        headers,
-                        rows,
-                        draw_start,
-                        draw_count,
-                        int(seed),
-                    )
-                except Exception as exc:
-                    raise map_exception(exc) from exc
-                yield np.asarray(chunk, dtype=np.float64)
+                yield ffi.generative_replicates(
+                    self._prediction_model,
+                    rows,
+                    draw_start,
+                    draw_count,
+                    int(seed),
+                )
 
         return chunks()
 
@@ -1218,25 +1097,9 @@ class Model:
         Scan-routed and coupled multi-surface models have no finite
         single-frame affine representation and are rejected explicitly.
         """
-        headers, rows, _ = normalize_table(data)
-        try:
-            payload = rust_module().affine_design_table(self._prediction_model, headers, rows)
-            return _affine_design_from_payload(payload)
-        except Exception as exc:
-            raise map_exception(exc) from exc
-
-    def design_matrix_array(self, X: Any) -> AffineDesign:
-        """Exact fitted affine predictor design for a numeric feature matrix."""
-        try:
-            rust = rust_module()
-            return _affine_design_from_payload(
-                rust.affine_design_array(
-                    self._prediction_model,
-                    rust.numeric_matrix_f64(X, "X"),
-                )
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        rows, _ = self._table(data)
+        payload = rust_module().affine_design_table(self._prediction_model, rows)
+        return _affine_design_from_payload(payload)
 
     def difference_smooth(
         self,
@@ -1254,48 +1117,26 @@ class Model:
         data: Any | None = None,
         return_type: str | None = None,
     ) -> Any:
-        """Covariance-aware pairwise difference smooths (Rust-backed)."""
-        template: dict[str, str] = {}
-        # allow-list (a): FFI input marshaling for an optional template row.
-        if data is not None:
-            headers, rows, _ = normalize_table(data)
-            # allow-list (a): FFI input marshaling for empty prediction tables.
-            if rows:
-                first = rows[0]
-                # allow-list (a): FFI payload marshaling.
-                template = dict(zip(headers, map(str, first), strict=True))
-        try:
-            # allow-list (a): FFI optional argument marshaling.
-            group_arg = str(group) if group is not None else None
-            # allow-list (a): FFI payload sequence marshaling.
-            pairs_arg = (
-                list(map(lambda pair: (str(pair[0]), str(pair[1])), pairs))
-                if pairs is not None
-                else None
-            )
-            # allow-list (a): FFI optional argument marshaling.
-            seed_arg = int(seed) if seed is not None else None
-            # allow-list (a): FFI optional argument marshaling.
-            template_arg = None if not template else template
-            request_json = rust_module().build_difference_smooth_request_json(
-                str(view),
-                group_arg,
-                pairs_arg,
-                int(n),
-                float(level) if level is not None else None,
-                bool(simultaneous),
-                int(n_sim) if n_sim is not None else None,
-                seed_arg,
-                bool(marginalise_random),
-                bool(group_means),
-                template_arg,
-            )
-            rows_out = rust_module().difference_smooth_rows(
-                self._prediction_model, request_json
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        # allow-list (a): FFI response marshaling for requested output type.
+        """The difference of the fitted curve in ``view`` between levels of ``group``.
+
+        The first row of ``data`` says where the other columns are held; one that
+        it lacks is held at its first level, at zero, or in the middle of its
+        training range.
+        """
+        rows_out = rust_module().difference_smooth_rows(
+            self._prediction_model,
+            view,
+            group,
+            None if pairs is None else [(str(a), str(b)) for a, b in pairs],
+            n,
+            level,
+            simultaneous,
+            n_sim,
+            seed,
+            marginalise_random,
+            group_means,
+            None if data is None else self._table(data)[0],
+        )
         if return_type == "list":
             return rows_out
         try:
@@ -1319,28 +1160,17 @@ class Model:
         prior: Any | None = None,
     ) -> "Model":
         """Return a no-refit model extended with deployment-time group levels."""
-        # allow-list (a): FFI input validation.
         if not isinstance(new_group_spec, dict):
             raise TypeError("new_group_spec must be a dict")
-        try:
-            rust = rust_module()
-            # allow-list (a): FFI optional argument marshaling.
-            metadata_json = json.dumps(metadata) if metadata is not None else None
-            # allow-list (a): FFI optional argument marshaling.
-            prior_json = json.dumps(prior) if prior is not None else None
-            payload_json = rust.build_extend_group_payload_json(
-                json.dumps(new_group_spec),
-                metadata_json,
-                prior_json,
-            )
-            model_bytes = bytes(
-                rust.extend_model_with_group(self._prediction_model, payload_json)
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        request = dict(new_group_spec)
+        if metadata is not None:
+            request["metadata"] = metadata
+        if prior is not None:
+            request["prior"] = prior
         return Model(
-            _model_bytes=model_bytes,
-            _training_table_kind=self._training_table_kind,
+            _model_bytes=rust_module().extend_model_with_group(
+                self._prediction_model, json.dumps(request)
+            )
         )
 
     def dumps(self) -> bytes:
@@ -1401,22 +1231,19 @@ class Model:
 
     @property
     def model_class(self) -> str:
-        return self._model_class_from_payload()
-
-    def _class_traits(self) -> dict[str, Any]:
-        return rust_module().saved_model_class_traits(self._prediction_model)
+        return self._prediction_model.predict_class_name
 
     @property
     def is_survival(self) -> bool:
-        return bool(self._class_traits()["is_survival"])
+        return self._prediction_model.is_survival
 
     @property
     def is_marginal_slope(self) -> bool:
-        return bool(self._class_traits()["is_marginal_slope"])
+        return self._prediction_model.is_marginal_slope
 
     @property
     def is_transformation_normal(self) -> bool:
-        return bool(self._class_traits()["is_transformation_normal"])
+        return self._prediction_model.is_transformation_normal
 
     @property
     def response_name(self) -> str | None:
@@ -1424,35 +1251,29 @@ class Model:
 
     @property
     def training_table_kind(self) -> str:
-        return self._training_table_kind
+        return self._prediction_model.training_table_kind
 
     @property
     def group_metadata(self) -> dict[str, Any] | None:
-        metadata: dict[str, Any] | None = rust_module().model_group_metadata(
-            self._prediction_model
-        )
-        return metadata
+        return self.summary().group_metadata
 
     @property
     def deployment_extensions(self) -> tuple[dict[str, Any], ...]:
-        return tuple(rust_module().model_deployment_extensions(self._prediction_model))
+        return tuple(self.summary().deployment_extensions)
 
     @property
     def term_blocks(self) -> tuple[TermBlock, ...]:
         """Per-term coefficient column ranges in fitted coefficient order."""
-        try:
-            return term_blocks_for_model(self._prediction_model)
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        return tuple(
+            TermBlock(*block)
+            for block in rust_module().term_blocks_for_model(self._prediction_model)
+        )
 
     def _coefficient_state(self) -> dict[str, Any]:
         """Decode the Rust coefficient-state JSON payload."""
-        try:
-            state: dict[str, Any] = json.loads(
-                rust_module().coefficient_state_json(self._prediction_model)
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        state: dict[str, Any] = json.loads(
+            rust_module().coefficient_state_json(self._prediction_model)
+        )
         return state
 
     def partial_dependence(
@@ -1502,22 +1323,17 @@ class Model:
             See :class:`gamfit.results.PartialEffect`. ``surface()`` reshapes any series
             of a multi-axis term onto its product grid.
         """
-        import numpy as np
-
         grid_matrix = None
         if grid is not None:
             grid_matrix = np.asarray(grid, dtype=float)
             if grid_matrix.ndim == 1:
                 grid_matrix = grid_matrix.reshape(-1, 1)
             elif grid_matrix.ndim != 2:
-                raise ValueError("partial_dependence: grid must be 1-D or 2-D")
+                raise FormulaError("partial_dependence: grid must be 1-D or 2-D")
             grid_matrix = np.ascontiguousarray(grid_matrix)
-        try:
-            raw = rust_module().model_partial_effect(
-                self._prediction_model, term, grid_matrix, int(n_points), float(level)
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
+        raw = rust_module().model_partial_effect(
+            self._prediction_model, term, grid_matrix, int(n_points), float(level)
+        )
         return PartialEffect._from_rust(dict(raw))
 
     def plot_terms(
@@ -1561,48 +1377,19 @@ class Model:
         predictor. Returns ``{term: share}`` for every non-intercept term, or
         the scalar share when ``term`` is given.
         """
-        headers, rows, _ = normalize_table(data)
+        rows, _ = self._table(data)
         pairs = rust_module().model_variance_share(
-            self._prediction_model, headers, rows, term
+            self._prediction_model, rows, term
         )
         shares = {str(name): float(frac) for name, frac in pairs}
         if term is not None:
             if term not in shares:
                 available = [b.name for b in self.term_blocks]
-                raise ValueError(
+                raise FormulaError(
                     f"variance_share: term {term!r} not found; available: {available}"
                 )
             return shares[term]
         return shares
-
-    def evidence_ratio_vs(self, other: "Model") -> float:
-        """Akaike evidence ratio of this fit over ``other``.
-
-        ``exp((other_aic - self_aic) / 2)`` on the smoothing-corrected AIC
-        (``Summary.aic_corrected``) that ``gamfit.compare_models`` ranks on
-        (Burnham & Anderson's relative likelihood). Returns ``> 1`` when this
-        fit is better supported than ``other`` and ``< 1`` otherwise, agreeing
-        with the winner ``gamfit.compare_models`` reports; ``inf`` / ``0.0``
-        once the ratio leaves the float range (AIC_c gap past ~1419.6). Both
-        fits must share the response family and the number of observations.
-
-        This is **not** a Bayes factor: it integrates over no prior and must
-        not be read against Jeffreys / Kass-Raftery thresholds.
-        """
-        # allow-list (a): FFI input validation.
-        if not isinstance(other, Model):
-            raise TypeError(
-                f"evidence_ratio_vs expects a gamfit.Model, got {type(other).__name__}"
-            )
-        return rust_module().evidence_ratio(
-            self._prediction_model, other._prediction_model
-        )
-
-    def _model_class_from_payload(self) -> str:
-        return self._prediction_model.predict_class_name
-
-    def _family_from_payload(self) -> str:
-        return self._prediction_model.family
 
     def diagnose(
         self,
@@ -1641,7 +1428,7 @@ class Model:
         parts = [
             f"formula={self.formula!r}",
             f"family_name={summary.family_name!r}",
-            f"training_table_kind={self._training_table_kind!r}",
+            f"training_table_kind={self.training_table_kind!r}",
         ]
         # The objective's name is rendered in Rust (`SummaryEstimator`), so the
         # repr, `print(model)` and `gam summary` print the same words.
@@ -1650,307 +1437,10 @@ class Model:
         return f"Model({', '.join(parts)})"
 
     def __str__(self) -> str:
-        # Human-readable multi-line summary for ``print(model)``. The terse
-        # developer one-liner stays on ``__repr__``. The rendering itself
-        # lives in ``Summary.__str__`` so there is exactly one place that
-        # knows how to format the summary fields. (issue #308)
-        return str(self.summary())
+        return self.summary().text
 
     def _repr_html_(self) -> str:
         return self.report()
-
-
-class MultinomialPrediction:
-    """Multinomial class-probability prediction with delta-method uncertainty.
-
-    Returned by :meth:`MultinomialModel.predict` with ``interval='confidence'``
-    (#1101). Every array is ``(N, K)`` with columns aligned to :attr:`classes`
-    (column ``j`` is class ``classes[j]``):
-
-    * :attr:`mean` — fitted class probabilities (rows sum to 1);
-    * :attr:`std_error` — delta-method per-class probability standard error
-      ``SE(p_c)`` from the softmax Jacobian and the joint posterior covariance;
-    * :attr:`mean_lower` / :attr:`mean_upper` — simplex-clamped band
-      ``p_c ± z·SE(p_c)`` at the requested :attr:`level`.
-    """
-
-    __slots__ = ("classes", "mean", "std_error", "mean_lower", "mean_upper", "level")
-
-    def __init__(
-        self,
-        *,
-        classes: Sequence[Any],
-        mean: NDArray[np.float64],
-        std_error: NDArray[np.float64],
-        mean_lower: NDArray[np.float64],
-        mean_upper: NDArray[np.float64],
-        level: float,
-    ) -> None:
-        self.classes = list(classes)
-        self.mean = mean
-        self.std_error = std_error
-        self.mean_lower = mean_lower
-        self.mean_upper = mean_upper
-        self.level = float(level)
-
-    def __repr__(self) -> str:
-        n = getattr(self.mean, "shape", ["?"])[0]
-        return (
-            f"MultinomialPrediction(n={n}, classes={self.classes!r}, "
-            f"level={self.level})"
-        )
-
-
-class MultinomialModel:
-    """Fitted penalized multinomial-logit GAM.
-
-    Returned by ``gamfit.fit(data, formula, family='multinomial')``. The
-    underlying solver is the canonical
-    ``gam::families::multinomial::fit_penalized_multinomial`` Newton solve
-    against a reference-coded softmax likelihood with ``K − 1`` linear
-    predictors; every (class, term) penalty carries its own smoothing
-    parameter, selected jointly by REML/LAML. Class levels are the sorted label
-    set of the categorical response column and the reference class is the last
-    of them.
-
-    Class names are preserved verbatim from the categorical response column,
-    so :attr:`classes_` matches what ``predict`` columns line up with — no
-    silent permutation.
-    """
-
-    __slots__ = ("_model_bytes", "_training_table_kind", "_metadata")
-
-    def __init__(
-        self,
-        *,
-        _model_bytes: bytes,
-        _training_table_kind: str,
-    ) -> None:
-        self._model_bytes = _model_bytes
-        self._training_table_kind = _training_table_kind
-        # Cache the metadata dict on construction; it never changes for a
-        # fitted model and downstream property accessors deserve a cheap
-        # attribute read rather than an FFI round-trip per call.
-        self._metadata = rust_module().multinomial_model_metadata_pyfunc(self._model_bytes)
-
-    def __reduce__(self) -> tuple[Any, tuple[bytes]]:
-        """Pickle (and ``copy.copy`` / ``copy.deepcopy``) through the saved-model
-        bytes, rebuilt by :func:`gamfit.loads`, exactly as :meth:`Model.__reduce__`."""
-        from ._api import loads  # local import avoids cycle
-
-        return (loads, (self._model_bytes,))
-
-    # ------------------------------------------------------------------ class metadata
-    @property
-    def classes_(self) -> list[str]:
-        """Class labels in the order ``predict`` columns line up with.
-
-        The last entry is the reference class. Matches the response level
-        order recorded in the training dataset schema.
-        """
-        return list(self._metadata["class_levels"])
-
-    @property
-    def formula(self) -> str:
-        return str(self._metadata["formula"])
-
-    @property
-    def family_name(self) -> str:
-        return "multinomial"
-
-    @property
-    def training_table_kind(self) -> str:
-        return self._training_table_kind
-
-    @property
-    def deviance(self) -> float:
-        return float(self._metadata["deviance"])
-
-    @property
-    def n_iter_(self) -> int:
-        return int(self._metadata["iterations"])
-
-    # ------------------------------------------------------------------ persistence
-    def save(self, path: str | Path) -> None:
-        """Serialise the fitted multinomial model to ``path``.
-
-        Mirrors :meth:`Model.save`, atomic and durable alike; the resulting
-        file round-trips through :func:`gamfit.load`, which reconstructs a
-        :class:`MultinomialModel`.
-        """
-        rust_module().write_saved_model_file(path, self._model_bytes)
-
-    def dumps(self) -> bytes:
-        """Return the serialised multinomial model as raw bytes."""
-        return self._model_bytes
-
-    # ------------------------------------------------------------------ predict
-    @overload
-    def predict(
-        self, data: Any, *, interval: None = None, level: float = 0.95
-    ) -> NDArray[np.float64]: ...
-
-    @overload
-    def predict(
-        self, data: Any, *, interval: Literal["confidence"], level: float = 0.95
-    ) -> MultinomialPrediction: ...
-
-    def predict(
-        self, data: Any, *, interval: Literal["confidence"] | None = None, level: float = 0.95
-    ) -> NDArray[np.float64] | MultinomialPrediction:
-        """Predict class probabilities for new rows.
-
-        With ``interval=None`` (default) returns an ``(N, K)`` numpy array whose
-        columns are aligned with :attr:`classes_` (column ``j`` is
-        ``P(Y = self.classes_[j] | x)``); rows sum to 1.
-
-        With ``interval='confidence'`` returns a
-        :class:`MultinomialPrediction` carrying the same ``(N, K)`` ``mean``
-        probabilities plus delta-method per-class probability standard errors
-        (``std_error``) and simplex-clamped confidence bounds (``mean_lower`` /
-        ``mean_upper``) at the requested ``level``. The bounds come from the
-        softmax-Jacobian delta method ``p_c ± z·SE(p_c)`` against the joint
-        Laplace posterior covariance ``H⁻¹`` (#1101). Available only for
-        REML-fitted models (which carry the covariance); a model without stored
-        covariance raises.
-        """
-        headers, rows, _ = normalize_table(data)
-        if interval is None:
-            try:
-                probs = rust_module().predict_multinomial_formula_pyfunc(
-                    self._model_bytes, headers, rows
-                )
-            except Exception as exc:
-                raise map_exception(exc) from exc
-            return probs
-        if interval != "confidence":
-            raise ValueError(
-                f"MultinomialModel.predict: interval={interval!r} is not supported; "
-                "use None or 'confidence'"
-            )
-        if not (0.0 < level < 1.0):
-            raise ValueError(f"level must be in (0, 1), got {level}")
-        # Pass the LEVEL, not a z-score. The pyfunction's signature is
-        # `(model_bytes, headers, rows, level = 0.95)` and the Rust side does its
-        # own `standard_normal_quantile(0.5 + 0.5 * level)`. Converting here sent
-        # z = 1.96 in as a "level", so the quantile was taken at 0.5 + 0.98.
-        try:
-            out = rust_module().predict_multinomial_intervals_pyfunc(
-                self._model_bytes, headers, rows, level
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        if out.get("prob_se") is None:
-            raise ValueError(
-                "MultinomialModel.predict(interval='confidence'): this model carries no "
-                "posterior covariance (refit with the current REML path to enable intervals)"
-            )
-        return MultinomialPrediction(
-            classes=self.classes_,
-            mean=out["probs"],
-            std_error=out["prob_se"],
-            mean_lower=out["mean_lower"],
-            mean_upper=out["mean_upper"],
-            level=level,
-        )
-
-    def posterior_predict(
-        self,
-        data: Any,
-        *,
-        n_draws: int = 100,
-        seed: int = 0,
-    ) -> Any:
-        """Draw posterior-predictive replicate class labels at ``data`` (#1101).
-
-        Each of the ``n_draws`` rows is a fresh synthetic class-label vector
-        drawn from the fitted predictive distribution — every row's label is
-        sampled from ``Categorical(softmax(X·beta_hat))`` (the plug-in
-        categorical observation noise around the fitted mean). This is the
-        multinomial analogue of :meth:`Model.sample_replicates` and the engine
-        for posterior-predictive checks and synthetic-data generation.
-
-        Parameters
-        ----------
-        data : table-like
-            New rows in any format accepted by :meth:`predict`. Must cover every
-            predictor referenced by the fitted formula (the response column, if
-            present, is ignored).
-        n_draws : int, default 100
-            Number of replicate label vectors to draw.
-        seed : int, default 0
-            Seed for the deterministic draw stream; the same
-            ``(data, n_draws, seed)`` reproduce bit-identically.
-
-        Returns
-        -------
-        numpy.ndarray
-            An ``(n_draws, n_rows)`` object array of class labels (strings from
-            :attr:`classes_`).
-        """
-        import numpy as np
-
-        n_draws = int(n_draws)
-        if n_draws < 1:
-            raise ValueError(f"n_draws must be >= 1, got {n_draws}")
-        headers, rows, _ = normalize_table(data)
-        try:
-            out = rust_module().posterior_predict_multinomial_pyfunc(
-                self._model_bytes, headers, rows, n_draws, int(seed)
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        idx = np.asarray(out["draws"])
-        levels = list(out["class_levels"])
-        labels = np.empty(idx.shape, dtype=object)
-        for c, name in enumerate(levels):
-            labels[idx == c] = name
-        return labels
-
-    def smooth_significance(self) -> list[dict[str, Any]]:
-        """Variance-component score test of every smooth term (#1101, #3569).
-
-        One row per ``(active class, smooth term)`` testing the term's effect
-        on that class's log-odds against the reference class, plus, when there
-        are three or more classes, one ``contrast == "joint"`` row per term
-        testing that the term moves no class probability; that row does not
-        depend on which class is the reference. Keys: ``contrast``
-        (``"class"`` or ``"joint"``), ``class`` (``None`` on a joint row),
-        ``term``, ``edf``, ``ref_df``, ``statistic``, ``p_value`` and
-        ``p_value_unavailable``, the reason a row has no test (its numeric
-        fields are then ``None``). Empty when the model has no smooth terms.
-        """
-        try:
-            return list(
-                rust_module().multinomial_smooth_significance_pyfunc(self._model_bytes)
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-
-    # ------------------------------------------------------------------ summary
-    def summary(self) -> str:
-        """Human-readable summary covering convergence, classes, per-class λ and edf.
-
-        Rendered by the Rust ``MultinomialSavedModel::summary_text``: the
-        selected per-class REML λ, the per-class hat-matrix trace (effective
-        degrees of freedom) when the inference block is available, the
-        separation decision that fixed the published estimand, and the
-        score-test smooth-significance table.
-        """
-        try:
-            return str(rust_module().multinomial_summary_text_pyfunc(self._model_bytes))
-        except Exception as exc:
-            raise map_exception(exc) from exc
-
-    # ------------------------------------------------------------------ identity / repr
-    def __repr__(self) -> str:
-        return (
-            f"MultinomialModel(formula={self.formula!r}, "
-            f"classes={self.classes_!r})"
-        )
-
-    def __str__(self) -> str:
-        return self.summary()
 
 
 __all__ = [
@@ -1958,8 +1448,6 @@ __all__ = [
     "CompetingRisksCIF",
     "CompetingRisksPrediction",
     "Model",
-    "MultinomialModel",
-    "MultinomialPrediction",
     "SurvivalPrediction",
     "TermBlock",
     "competing_risks_cif",

@@ -47,6 +47,9 @@ pub(crate) const DEFAULT_BSPLINE_DEGREE: usize = 3;
 /// convention.
 pub(crate) const DEFAULT_PENALTY_ORDER: usize = 2;
 
+/// The smoothness of a Matérn smooth without a `nu=`.
+pub(crate) const DEFAULT_MATERN_NU: MaternNu = MaternNu::FiveHalves;
+
 /// Admissible `lmax=` for the truncated Wahba sphere kernels, matching the
 /// documented range on [`SphereWahbaKernel::SobolevTruncated`]. The lower end
 /// keeps at least a few degrees of resolution; the upper end is the bound the
@@ -1262,7 +1265,7 @@ fn push_factor_level_slope_terms(
     Ok(())
 }
 
-fn split_list_option(raw: &str) -> Vec<String> {
+pub(crate) fn split_list_option(raw: &str) -> Vec<String> {
     let t = raw.trim();
     // Accept the Python/JSON list form `[a, b]` AND mgcv's R-vector forms
     // `c(a, b)` / `(a, b)` as bracketed wrappers around a comma-separated body.
@@ -1609,13 +1612,13 @@ fn axes_with_declared_period(
 }
 
 /// Option keys that declare a periodic domain by its endpoints.
-const PERIOD_ENDPOINT_OPTION_KEYS: [&str; 4] = ["period_start", "period_end", "start", "end"];
+pub(crate) const PERIOD_ENDPOINT_OPTION_KEYS: [&str; 4] = ["period_start", "period_end", "start", "end"];
 
 /// Option keys that declare a period length.
-const PERIOD_LENGTH_OPTION_KEYS: [&str; 2] = ["period", "periods"];
+pub(crate) const PERIOD_LENGTH_OPTION_KEYS: [&str; 2] = ["period", "periods"];
 
 /// Option keys that place the start of a periodic domain.
-const PERIOD_ORIGIN_OPTION_KEYS: [&str; 5] = [
+pub(crate) const PERIOD_ORIGIN_OPTION_KEYS: [&str; 5] = [
     "origin",
     "origins",
     "period_origin",
@@ -2290,12 +2293,14 @@ fn parse_tensor_k_list(
             cols.len()
         ));
     }
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let k: usize = entry
-            .parse()
-            .map_err(|err| format!("invalid tensor k '{entry}': {err}"))?;
-        out.push(k);
+    // `none` leaves the size of its margin to the default.
+    let mut out = heuristic_tensor_margin_knots(cols, ds, sizing_rows);
+    for (k, entry) in out.iter_mut().zip(entries) {
+        if !entry.eq_ignore_ascii_case("none") {
+            *k = entry
+                .parse()
+                .map_err(|err| format!("invalid tensor k '{entry}': {err}"))?;
+        }
     }
     Ok((out, false))
 }
@@ -2881,6 +2886,46 @@ pub(crate) fn build_smooth_basis(
             smooth: Box::new(inner),
             by_kind,
         });
+    }
+
+    // Given centers fix the number of centers, so the builder below takes the term as one with
+    // that count and the centers then replace the ones it would have placed.
+    if let Some(centers) = options.get("centers").filter(|raw| strip_list_wrapper(raw).is_some()) {
+        let centers = parse_number_rows("centers", centers)?;
+        if centers.ncols() != cols.len() {
+            return Err(TermBuilderError::invalid_option(format!(
+                "centers= has {} coordinates per center, but the smooth of {} has {}",
+                centers.ncols(),
+                vars.join(", "),
+                cols.len()
+            ))
+            .to_string());
+        }
+        let mut counted = options.clone();
+        counted.insert("centers".to_string(), centers.nrows().to_string());
+        let mut basis = build_smooth_basis(kind, vars, cols, &counted, ds, inference_notes)?;
+        let strategy = match &mut basis {
+            SmoothBasisSpec::ThinPlate { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::ConstantCurvature { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::MeasureJet { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::Matern { spec, .. } => &mut spec.center_strategy,
+            SmoothBasisSpec::Duchon { spec, .. } => match &mut spec.center_strategy {
+                CenterStrategy::DuchonSpectral { knots, .. } => knots.as_mut(),
+                strategy => strategy,
+            },
+            SmoothBasisSpec::Sphere { spec, .. } if matches!(spec.method, SphereMethod::Wahba) => {
+                &mut spec.center_strategy
+            }
+            _ => {
+                return Err(TermBuilderError::invalid_option(format!(
+                    "the smooth of {} has no centers to give",
+                    vars.join(", ")
+                ))
+                .to_string());
+            }
+        };
+        *strategy = CenterStrategy::UserProvided(centers);
+        return Ok(basis);
     }
 
     let smooth_double_penalty = option_bool(options, "double_penalty")?.unwrap_or(true);
@@ -3883,7 +3928,10 @@ pub(crate) fn build_smooth_basis(
             } else {
                 auto_spatial_center_strategy(centers, cols.len())
             };
-            let nu = parse_matern_nu(options.get("nu").map(String::as_str).unwrap_or("5/2"))?;
+            let nu = match options.get("nu") {
+                Some(raw) => parse_matern_nu(raw)?,
+                None => DEFAULT_MATERN_NU,
+            };
             // The exponential (ν = 1/2) Matérn kernel has a singular Laplacian
             // at zero in d ≥ 2, so the operator-collocation penalty machinery
             // hits a non-invertible matrix during fit. Surface the cause
@@ -4642,24 +4690,46 @@ pub(crate) fn build_smooth_basis(
                 .or_else(|| options.get("pca_basis_path"))
                 .or_else(|| options.get("path"))
                 .map(|raw| PathBuf::from(strip_quotes(raw)));
-            let Some(path) = path else {
-                return Err(TermBuilderError::incompatible_config(
-                    "pca smooth requires lazy_path=... on the formula path",
-                )
-                .to_string());
+            let k = option_usize(options, "k")?;
+            let basis_matrix = match (options.get("basis"), &path) {
+                (Some(raw), None) => {
+                    let basis = parse_number_rows("basis", raw)?;
+                    if basis.nrows() != cols.len() || k.is_some_and(|k| k != basis.ncols()) {
+                        return Err(TermBuilderError::incompatible_config(format!(
+                            "pca smooth: basis= has {} rows and {} columns; it needs one row for \
+                             each of the {} variables, and a k= can only repeat its columns",
+                            basis.nrows(),
+                            basis.ncols(),
+                            cols.len()
+                        ))
+                        .to_string());
+                    }
+                    basis
+                }
+                (None, Some(_)) => Array2::<f64>::zeros((cols.len(), k.unwrap_or(0))),
+                _ => {
+                    return Err(TermBuilderError::incompatible_config(
+                        "pca smooth needs its projection as basis=[[...], ...], one row per \
+                         variable, or the scores as lazy_path=, and not both",
+                    )
+                    .to_string());
+                }
             };
-            let k = option_usize_any(options, &["k"])?
-                .unwrap_or(0);
             let chunk_size = option_usize(options, "chunk_size")?.unwrap_or(DEFAULT_PCA_CHUNK_SIZE);
             Ok(SmoothBasisSpec::Pca {
                 feature_cols: cols.to_vec(),
-                basis_matrix: Array2::<f64>::zeros((cols.len(), k)),
+                basis_matrix,
                 centered: option_bool(options, "centered")?.unwrap_or(true),
                 center_mean: None,
-                pca_basis_path: Some(path),
+                pca_basis_path: path,
                 chunk_size,
             })
         }
+        "auto" => Err(TermBuilderError::incompatible_config(
+            "bs=auto is the term that select_topology fills with each candidate; a fit needs a \
+             smooth type",
+        )
+        .to_string()),
         other => Err(
             match crate::removed_spellings::canonical_for(
                 crate::removed_spellings::SMOOTH_TYPES,
@@ -6013,6 +6083,7 @@ pub(crate) const PCA_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs",
     "by",
     "k",
+    "basis",
     "lazy_path",
     "path",
     "pca_basis_path",
@@ -6354,6 +6425,32 @@ fn strip_list_wrapper(raw: &str) -> Option<&str> {
         })
 }
 
+/// `[[a, b], [c, d]]`, one list per row, as a matrix.
+fn parse_number_rows(key: &str, raw: &str) -> Result<Array2<f64>, String> {
+    let shape_error = || {
+        TermBuilderError::invalid_option(format!(
+            "{key}= must be a list with one list of numbers per row, such as [[0, 1], [2, 3]]"
+        ))
+        .to_string()
+    };
+    let rows = split_top_level_commas(strip_list_wrapper(raw).ok_or_else(shape_error)?)
+        .into_iter()
+        .map(|row| {
+            let row = split_top_level_commas(strip_list_wrapper(row).ok_or_else(shape_error)?);
+            row.into_iter().map(parse_numeric_expr).collect()
+        })
+        .collect::<Result<Vec<Vec<f64>>, String>>()?;
+    let columns = rows.first().map_or(0, Vec::len);
+    if columns == 0 || rows.iter().any(|row| row.len() != columns) {
+        return Err(shape_error());
+    }
+    let matrix = Array2::from_shape_fn((rows.len(), columns), |(i, j)| rows[i][j]);
+    if matrix.iter().any(|value| !value.is_finite()) {
+        return Err(shape_error());
+    }
+    Ok(matrix)
+}
+
 /// Split on the commas of `raw` that are not nested inside brackets or
 /// parentheses, so `[0, 1], none` splits into `[0, 1]` and `none`.
 fn split_top_level_commas(raw: &str) -> Vec<&str> {
@@ -6589,7 +6686,7 @@ pub(crate) fn parse_periodic_domain_1d(
     Ok((start, end - start))
 }
 
-fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
+pub(crate) fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
     let trimmed = raw.trim();
     let lowered = trimmed.to_ascii_lowercase();
     // Exact spellings of the half-integer smoothnesses that have closed-form

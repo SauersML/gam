@@ -16,7 +16,7 @@ def main() -> None:
         "y ~ matern(x0, x1, x2, x3, centers=24, nu=2.5, length_scale=1.0)",
         family="gaussian",
     )
-    print(f"matern fit: deviance={model.summary()['deviance']:.3f}")
+    print(f"matern fit: deviance={model.summary().deviance:.3f}")
 
 
 if __name__ == "__main__":
