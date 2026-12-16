@@ -97,9 +97,8 @@ yourself:
 ```python
 design = model.design_matrix(new)
 eta = design.offset + design.matrix @ design.coefficients
-variance = np.einsum("ij,jk,ik->i", design.eta_gradient, design.covariance_conditional, design.eta_gradient)
+variance = np.einsum("ij,jk,ik->i", design.matrix, design.covariance_conditional, design.matrix)
 ```
 
-Use `matrix` for values and `eta_gradient` for variances. They differ only when
-the link is learned. `covariance_smoothing_corrected` also includes smoothing
-uncertainty, and is `None` when the fit has none.
+`covariance_smoothing_corrected` also includes smoothing uncertainty, and is
+`None` when the fit has none.

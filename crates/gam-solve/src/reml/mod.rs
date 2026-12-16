@@ -437,6 +437,63 @@ mod tests {
         );
     }
 
+    /// The profiled Gaussian criterion does not see a part of the response that the offset or an
+    /// unpenalized column explains, however large it is.
+    #[test]
+    fn a_response_shift_the_model_explains_leaves_the_gaussian_criterion_unchanged() {
+        let (n, waves) = (60, 8);
+        let at = |row: usize| (row as f64 + 0.5) / n as f64;
+        let x = Array2::from_shape_fn((n, 2 + waves), |(row, col)| match col {
+            0 => 1.0,
+            1 => at(row) - 0.5,
+            wave => (wave as f64 * std::f64::consts::PI * at(row)).cos(),
+        });
+        let root = Array2::from_shape_fn((waves, 2 + waves), |(row, col)| {
+            if col == row + 2 { (col * col) as f64 } else { 0.0 }
+        });
+        let y = Array1::from_shape_fn(n, |row| {
+            (6.0 * at(row)).sin() + 0.1 * ((row * 7919 % 101) as f64 / 50.0 - 1.0)
+        });
+        let shift = x.column(1).mapv(|value| 1.0e5 * value);
+        let none = Array1::<f64>::zeros(n);
+        let w = Array1::<f64>::ones(n);
+        let cfg = RemlConfig::external(gaussian_identity_glm_spec(), 1e-12, false);
+        let criterion = |y: &Array1<f64>, offset: &Array1<f64>, rho: f64| {
+            let p = x.ncols();
+            let penalty = gam_terms::construction::CanonicalPenalty::from_dense_root(root.clone(), p);
+            let state = RemlState::newwith_offset(
+                y.view(),
+                x.clone(),
+                w.view(),
+                offset.view(),
+                vec![penalty],
+                p,
+                &cfg,
+                Some(vec![2]),
+                None,
+                None,
+            )
+            .expect("state");
+            let rho = array![rho];
+            let bundle = state.obtain_eval_bundle(&rho).expect("inner mode");
+            let mode = super::reml_outer_engine::EvalMode::ValueAndGradient;
+            let result = state.evaluate_unified(&rho, &bundle, mode).expect("criterion");
+            (result.cost, result.gradient.expect("gradient")[0])
+        };
+        let shifted = &y + &shift;
+        for rho in [-8.0, -3.0, 2.0] {
+            let (value, slope) = criterion(&y, &none, rho);
+            for (carrier, offset) in [("offset", &shift), ("unpenalized column", &none)] {
+                let (other, other_slope) = criterion(&shifted, offset, rho);
+                assert!(
+                    (value - other).abs() <= 1.0e-6 && (slope - other_slope).abs() <= 1.0e-6,
+                    "{carrier}, rho={rho}: V {value:.12e} became {other:.12e}, \
+                     V' {slope:.12e} became {other_slope:.12e}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn repeated_penalty_ranges_keep_analytic_outer_hessian() {
         let y = array![0.2, -0.1, 0.3, 0.0];
@@ -2298,6 +2355,57 @@ mod tests {
             (costs[last] - costs[last - 1]).abs() <= band * (grid[last] - grid[last - 1]),
             "upper-edge criterion must plateau\n{table}"
         );
+    }
+
+    /// The gradient of a Firth criterion along a moving design is the slope of its cost.
+    ///
+    /// The solver's working response carries the Jeffreys score `∂Φ/∂η`. Read as the likelihood
+    /// score, it priced `∂Φ/∂η·X_τβ̂` twice, once there and once in `Φ`'s own partials.
+    #[test]
+    fn a_moving_design_counts_the_jeffreys_score_once() {
+        let y = array![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0];
+        let w = array![1.0, 2.0, 1.0, 0.5, 1.0, 1.5, 1.0, 1.0];
+        let x = array![
+            [1.0, -1.0, 0.3],
+            [1.0, -0.7, -0.2],
+            [1.0, -0.3, 0.4],
+            [1.0, 0.0, -0.5],
+            [1.0, 0.2, 0.6],
+            [1.0, 0.6, -0.4],
+            [1.0, 0.9, 0.2],
+            [1.0, 1.3, -0.1],
+        ];
+        let x_tau = array![
+            [0.0, 0.5, -0.2],
+            [0.0, -0.3, 0.1],
+            [0.0, 0.2, 0.4],
+            [0.0, -0.6, -0.3],
+            [0.0, 0.4, 0.1],
+            [0.0, -0.1, 0.6],
+            [0.0, 0.3, -0.5],
+            [0.0, 0.7, 0.2],
+        ];
+        let s = array![[0.0, 0.0, 0.0], [0.0, 1.2, 0.1], [0.0, 0.1, 0.7]];
+        let s_tau = array![[0.0, 0.0, 0.0], [0.0, 0.3, -0.1], [0.0, -0.1, 0.2]];
+        let rho = array![0.15];
+        for link in [StandardLink::Logit, StandardLink::Probit] {
+            let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+                ResponseFamily::Binomial,
+                InverseLink::Standard(link),
+            ));
+            let cfg = RemlConfig::external(likelihood, 1e-12, true).with_max_iterations(500);
+            let state = build_logit_state(&y, &w, &x, &s, &cfg);
+            let hyper =
+                DirectionalHyperParam::single_penalty(0, x_tau.clone(), s_tau.clone(), None, None)
+                    .expect("design-moving direction");
+            let gradient = single_directional_tau_gradient(&state, &rho, hyper)
+                .expect("the gradient along the design");
+            let slope = fd_directional_tau_cost_gradient(&y, &w, &x, &s, &cfg, &rho, &x_tau, &s_tau);
+            assert!(
+                (gradient - slope).abs() <= 1e-6 * (1.0 + slope.abs()),
+                "{link:?}: gradient {gradient:.10e}, slope of the cost {slope:.10e}"
+            );
+        }
     }
 
     #[test]
@@ -5908,7 +6016,7 @@ pub(crate) fn pirls_cache_byte_budget(x: &DesignMatrix) -> usize {
 /// * the `ReparamResult` payload, the dominant term beyond n: besides
 ///   `s_transformed`, `qs` and `e_transformed` it carries one rotated penalty
 ///   per smoothing coordinate, each with a dense p×p Gram, so it grows as K·p²;
-/// * the p-length penalized gradient, the Firth hat diagonal and any
+/// * the p-length penalized gradient, the Jeffreys row score and any
 ///   transformed inequality constraints.
 /// A small constant overhead absorbs scalar fields, enum discriminants, and
 /// the HashMap entry. Every array the entry owns is counted: an entry that
@@ -5928,7 +6036,7 @@ pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
     let stab_h = symmetric_matrix_cache_bytes(&result.stabilizedhessian_transformed);
     let firth = match &result.firth {
         crate::pirls::FirthDiagnostics::Inactive => 0,
-        crate::pirls::FirthDiagnostics::Active { hat_diag, .. } => hat_diag.len(),
+        crate::pirls::FirthDiagnostics::Active { eta_score, .. } => eta_score.len(),
     };
     let constraints = result
         .linear_constraints_transformed
@@ -6774,7 +6882,7 @@ pub(crate) struct RemlState<'a> {
     /// #1033: memoized fit-invariant O(n) response/weight scalars.
     ///
     /// `gaussian_weight_log_sum_half` (`½·Σ log wᵢ`),
-    /// `gaussian_dp_floor_scale` (the weighted null deviance `D₀`), the
+    /// `gaussian_dp_floor_scale` (which also reads the fixed offset), the
     /// positive-weight observation count, and `rho_weight_anchor`
     /// (`mean(log wᵢ)`) are pure functions of the borrowed `(y, weights)` —
     /// fields `reset_surface` NEVER reassigns — so they are constant for the
