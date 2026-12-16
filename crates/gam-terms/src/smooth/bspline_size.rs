@@ -13,8 +13,9 @@
 
 use super::SmoothBasisSpec;
 use crate::basis::{
-    BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotSpec, BasisError,
-    OneDimensionalBoundary, automatic_knot_vector, refined_internal_knots,
+    BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotSpec, BandedRows,
+    BasisError, BsplineRows, OneDimensionalBoundary, automatic_knot_vector,
+    refined_internal_knots,
 };
 use gam_math::special::gauss_legendre;
 use gam_problem::log_gradient_resolution;
@@ -84,7 +85,7 @@ pub fn needed_internal_knots(
         .par_iter()
         .map(|&size| {
             let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
-            let model = SizeModel::new(&x, &data, &knots, spec.degree, &ends);
+            let model = SizeModel::new(&x, &data, &knots, spec.degree, &ends)?;
             let best = model.best_evidence();
             Ok(best.map(|best| (best.value, model.resolution(), data.is_met_by(best.misfit))))
         })
@@ -96,50 +97,6 @@ pub fn needed_internal_knots(
     let enough = |(value, _, met): (f64, f64, bool)| met || value <= bar;
     let needed = scored().position(enough).map_or(sizes[0], |at| sizes[at]);
     Ok(Some(needed))
-}
-
-/// The `order`-th derivatives of the B-splines on ascending `knots`, at points
-/// between the first and the last knot.
-struct SplineRows<'a> {
-    knots: &'a [f64],
-    degree: usize,
-    order: usize,
-}
-
-impl SplineRows<'_> {
-    fn ncols(&self) -> usize {
-        self.knots.len() - self.degree - 1
-    }
-
-    /// Write the `degree + 1` splines that are nonzero around `x` into `row` and
-    /// return the first one's column. Cox and de Boor's recurrence raises the
-    /// degree, and its last `order` steps differentiate as well:
-    /// `B'_{i,d} = d·(B_{i,d−1}/(t_{i+d} − t_i) − B_{i+1,d−1}/(t_{i+d+1} − t_{i+1}))`.
-    /// Every divisor is the width of an interval that holds the span of `x`.
-    fn row(&self, x: f64, row: &mut [f64]) -> usize {
-        let Self { knots, degree, order } = *self;
-        let inner = &knots[degree + 1..self.ncols()];
-        // The last knot belongs to the span on its left.
-        let first = inner.partition_point(|&knot| knot <= x && knot < knots[knots.len() - 1]);
-        let span = first + degree;
-        row[0] = 1.0;
-        for d in 1..=degree {
-            let mut carried = 0.0;
-            for r in 0..d {
-                let (left, right) = (knots[span + 1 + r - d], knots[span + r + 1]);
-                let share = row[r] / (right - left);
-                if d <= degree - order {
-                    row[r] = carried + (right - x) * share;
-                    carried = (x - left) * share;
-                } else {
-                    row[r] = carried - d as f64 * share;
-                    carried = d as f64 * share;
-                }
-            }
-            row[d] = carried;
-        }
-        first
-    }
 }
 
 /// What the conditions at the ends leave of the coefficients. On knots repeated
@@ -342,13 +299,12 @@ impl SizeModel {
         knots: &Array1<f64>,
         degree: usize,
         ends: &Ends,
-    ) -> Self {
-        let knots = &knots.to_vec();
-        let basis = SplineRows { knots, degree, order: 0 };
-        let curvature = SplineRows { knots, degree, order: 2 };
-        let (free, width) = (basis.ncols(), degree + 1);
+    ) -> Result<Self, BasisError> {
+        let basis = BsplineRows::new(knots.view(), degree, 0)?;
+        let curvature = BsplineRows::new(knots.view(), degree, 2)?;
+        let (free, width) = (basis.ncols(), basis.support());
         let size = free - ends.lost[0] - ends.lost[1];
-        let evaluate = |rows: &SplineRows<'_>, at: f64, scale: f64, row: &mut [f64]| {
+        let evaluate = |rows: &BsplineRows<'_>, at: f64, scale: f64, row: &mut [f64]| {
             let first = rows.row(at, row);
             row.iter_mut().for_each(|value| *value *= scale);
             ends.restrict(first, free, row)
@@ -388,7 +344,7 @@ impl SizeModel {
         let bound = if ends.lines == 2 { 48.0 } else { 3.0 };
         let last_step = (knots[free + degree - 1] - knots[free - 1]) / degree as f64;
         let lines = if ends.lines == 2 { 2.0 * last_step.ln() } else { 0.0 };
-        Self {
+        Ok(Self {
             seen,
             gram,
             observations: data.weights.iter().filter(|weight| **weight > 0.0).count() as f64,
@@ -400,7 +356,7 @@ impl SizeModel {
             ),
             normalizer: lines - bending.log_det(size - ends.lines),
             bending,
-        }
+        })
     }
 
     /// `None` where the working response leaves no scale to profile, or the rows
@@ -518,6 +474,7 @@ mod tests {
 
     fn model(x: &Array1<f64>, data: &WorkingData<'_>, size: usize) -> SizeModel {
         SizeModel::new(x, data, &knots(x, size), DEGREE, &Ends::new(Default::default()))
+            .expect("valid knots")
     }
 
     /// Every kind of pair of ends.
@@ -540,6 +497,7 @@ mod tests {
             for ends in all_ends() {
                 let at_the_line = |size: usize| {
                     let model = SizeModel::new(&x, &data, &knots(&x, size), DEGREE, &ends);
+                    let model = model.expect("valid knots");
                     model.evidence(model.domain.1).expect("a scale").value
                 };
                 let first = at_the_line(8);
@@ -561,25 +519,16 @@ mod tests {
         let weights = x.mapv(|x| 1.0 + x);
         let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
         let (knots, rho) = (knots(&x, 8), -3.0_f64);
-        let free = knots.len() - DEGREE - 1;
-        let row = |order: usize, x: f64| {
-            let knots = knots.as_slice().expect("one stretch");
-            let rows = SplineRows { knots, degree: DEGREE, order };
-            let (mut stretch, mut full) = ([0.0; DEGREE + 1], Array1::<f64>::zeros(free));
-            let first = rows.row(x, &mut stretch);
-            full.slice_mut(s![first..=first + DEGREE]).assign(&ndarray::aview1(&stretch));
-            full
-        };
-        let mut all_rows = Array2::<f64>::zeros((x.len(), free));
-        for (mut out, &x) in all_rows.rows_mut().into_iter().zip(&x) {
-            out.assign(&row(0, x));
-        }
+        let rows = |order| BsplineRows::new(knots.view(), DEGREE, order).expect("valid knots");
+        let (basis, curvature) = (rows(0), rows(2));
+        let free = basis.ncols();
+        let all_rows = basis.dense(x.view());
         let mut full_penalty = Array2::<f64>::zeros((free, free));
         let (nodes, node_weights) = gauss_legendre(4);
         for span in DEGREE..free {
             let half = 0.5 * (knots[span + 1] - knots[span]);
             for (node, weight) in nodes.iter().zip(&node_weights) {
-                let bend = row(2, knots[span] + half * (1.0 + node)).insert_axis(Axis(0));
+                let bend = curvature.dense(ndarray::aview1(&[knots[span] + half * (1.0 + node)]));
                 full_penalty += &(bend.t().dot(&bend) * (half * weight));
             }
         }
@@ -622,7 +571,7 @@ mod tests {
                     + line.ln());
 
             let model = SizeModel::new(&x, &data, &knots, DEGREE, &ends);
-            let found = model.evidence(rho).expect("a scale");
+            let found = model.expect("valid knots").evidence(rho).expect("a scale");
             let penalized = rho.exp() * (&inverse * &penalty).sum();
             for (name, found, defined) in [
                 ("value", found.value, value),
