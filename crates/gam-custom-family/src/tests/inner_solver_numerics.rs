@@ -4986,6 +4986,42 @@ pub(crate) fn zero_psi_derivative_operator_resolves_to_zero_design_map() {
     assert!(fwd_second.iter().all(|x| *x == 0.0));
 }
 
+/// A smooth with one length scale carries no group and numbers its axis 0. Two of them in one
+/// block are still two coordinates: each has its own second derivative and none across the pair.
+#[test]
+fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
+    let (n, p) = (3, 4);
+    let policy = gam_runtime::resource::ResourcePolicy::default_library();
+    let empty = || Array2::<f64>::zeros((0, 0));
+    let smooth = |second: &Array2<f64>, columns: std::ops::Range<usize>| {
+        let mut deriv =
+            CustomFamilyBlockPsiDerivative::new(None, empty(), empty(), None, None, None, None);
+        deriv.implicit_operator = Some(
+            build_embedded_dense_psi_operator(&(second * 2.0), second, None, columns, p, 0)
+                .expect("dense operator"),
+        );
+        deriv
+    };
+    let second_a = array![[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]];
+    let second_b = array![[-1.0, 0.25], [-1.5, 0.5], [-2.0, 0.75]];
+    let block = [smooth(&second_a, 0..2), smooth(&second_b, 2..4)];
+    let second = |i: usize, j: usize| {
+        resolve_custom_family_x_psi_psi_map(&block[i], &block[j], j, n, p, 0..n, "pair", &policy)
+            .and_then(|map| map.row_chunk(0..n))
+            .expect("second design derivative")
+    };
+
+    assert_eq!(second(0, 0).slice(ndarray::s![.., 0..2]), second_a);
+    assert_eq!(second(1, 1).slice(ndarray::s![.., 2..4]), second_b);
+    assert_eq!(second(0, 1), Array2::<f64>::zeros((n, p)));
+    assert_eq!(second(1, 0), Array2::<f64>::zeros((n, p)));
+
+    let narrow = resolve_custom_family_x_psi_psi_map(
+        &block[0], &block[0], 0, n, p + 1, 0..n, "narrow", &policy,
+    );
+    assert!(narrow.is_err(), "an operator of another width is not a design that stands still");
+}
+
 #[test]
 pub(crate) fn rowwise_kronecker_psi_row_chunks_are_window_consistent() {
     let first = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];

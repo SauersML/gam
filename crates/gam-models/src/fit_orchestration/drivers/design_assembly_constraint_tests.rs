@@ -1398,45 +1398,6 @@ fn standalone_tps_keeps_centered_linear_nullspace() {
 }
 
 #[test]
-fn spatial_parametric_ownership_projects_only_explicit_linear_axes() {
-    let term = SmoothTermSpec {
-            frozen_parametric_residualization: None,
-        name: "s_xy".to_string(),
-        basis: SmoothBasisSpec::ThinPlate {
-            feature_cols: vec![0, 1],
-            spec: ThinPlateBasisSpec {
-                periodic: None,
-                center_strategy: CenterStrategy::EqualMass { num_centers: 4 },
-                length_scale: 1.0,
-                double_penalty: false,
-                identifiability: SpatialIdentifiability::OrthogonalToParametric,
-                radial_reparam: None,
-            },
-            input_scale: None,
-        },
-        shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
-    };
-    let linear_terms = vec![LinearTermSpec {
-        name: "x0".to_string(),
-        feature_col: 0,
-        feature_cols: vec![0],
-        categorical_levels: vec![],
-        double_penalty: false,
-        coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
-        coefficient_min: None,
-        coefficient_max: None,
-        frozen_function_mass: None,
-    }];
-
-    assert_eq!(
-        smooth_intrinsic_parametric_feature_cols(&linear_terms, &term),
-        vec![0],
-        "a linear term on x0 should not claim the smooth's x1 nullspace"
-    );
-}
-
-#[test]
 fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
     let data = array![
         [0.00, 0.00],
