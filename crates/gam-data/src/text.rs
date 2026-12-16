@@ -115,11 +115,7 @@ pub(crate) struct TextColumns<'a> {
     reads: &'a [Reads<'a>],
 }
 
-impl<'a> TextColumns<'a> {
-    pub(crate) fn new(headers: &'a [String], reads: &'a [Reads<'a>]) -> Self {
-        Self { headers, reads }
-    }
-
+impl TextColumns<'_> {
     pub(crate) fn new_block(&self) -> RowBlock {
         RowBlock::new(self.headers.len())
     }
@@ -174,7 +170,10 @@ pub(crate) fn encode_text_table(
     pass: impl Fn(&TextColumns<'_>) -> Result<TableBuilder, DataError>,
 ) -> Result<EncodedDataset, DataError> {
     loop {
-        let columns = TextColumns::new(&headers, &reads);
+        let columns = TextColumns {
+            headers: &headers,
+            reads: &reads,
+        };
         let table = pass(&columns)?;
         let factors = columns.factors_in(&table);
         if factors.is_empty() {

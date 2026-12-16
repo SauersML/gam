@@ -22,7 +22,6 @@ pub use levels::{
 pub use load::{
     load_column_text, load_csvwith_inferred_schema, load_dataset_projected,
     load_dataset_projected_with_categorical_roles, load_datasetwith_schema_projected,
-    visit_table_blocks,
 };
 pub use table::{
     ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn, UnseenCategoryPolicy,

@@ -1,14 +1,11 @@
 //! Data files: the format follows from the file's extension.
 
-use crate::arrow_table::{
-    load_parquet, load_parquet_with_schema, parquet_column_text, visit_parquet,
-};
+use crate::arrow_table::{load_parquet, load_parquet_with_schema, parquet_column_text};
 use crate::blocks::Reads;
-use crate::delimited::{delimited_column_text, load_delimited, visit_delimited};
+use crate::delimited::{delimited_column_text, load_delimited};
 use crate::error::DataError;
 use crate::table::{DataSchema, EncodedDataset, UnseenCategoryPolicy};
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Instant;
 
@@ -121,56 +118,6 @@ pub fn load_datasetwith_schema_projected(
     })
 }
 
-/// Read the requested columns of a data file against a fitted model's schema and give them to
-/// `visit` some rows at a time, in file order, so that memory does not grow with the file.
-///
-/// Every table is encoded as [`load_datasetwith_schema_projected`] encodes the whole file, and an
-/// error names the row of the file. `schema` has to name every requested column: a kind that is
-/// inferred is known only after the last row. With no requested columns the tables have rows and no
-/// columns. The second argument of `visit` holds the cells of `text_column` as [`load_column_text`]
-/// returns them, and is empty when there is no such column. An error of `visit` ends the reading.
-pub fn visit_table_blocks<E: From<DataError> + Send>(
-    path: &Path,
-    schema: &DataSchema,
-    unseen_policy: UnseenCategoryPolicy,
-    requested_columns: &[String],
-    text_column: Option<&str>,
-    mut visit: impl FnMut(EncodedDataset, Vec<String>) -> Result<(), E> + Send,
-) -> Result<(), E> {
-    let by_name = schema.by_name();
-    let column = |name: &str| {
-        by_name.get(name).copied().ok_or_else(|| DataError::SchemaMismatch {
-            reason: format!("the model's schema has no column '{name}'"),
-        })
-    };
-    for name in requested_columns {
-        column(name)?;
-    }
-    let mut stopped = None;
-    let visit = |table: EncodedDataset, cells: Vec<String>| match visit(table, cells) {
-        Ok(()) => ControlFlow::Continue(()),
-        Err(error) => {
-            stopped = Some(error);
-            ControlFlow::Break(())
-        }
-    };
-    gam_runtime::parallel::install(|| -> Result<(), DataError> {
-        match detect_format(path)? {
-            DataFormat::Delimited(delimiter) => {
-                let reads = |name: &str| {
-                    column(name).map(|column| Reads::schema(column, &unseen_policy))
-                };
-                visit_delimited(path, delimiter, requested_columns, text_column, reads, visit)
-            }
-            DataFormat::Parquet => {
-                visit_parquet(path, requested_columns, text_column, schema, &unseen_policy, visit)
-            }
-        }
-    })
-    .map_err(|error| error.with_source_path(path))?;
-    stopped.map_or(Ok(()), Err)
-}
-
 /// Read one column as text, one string per data row, with no kind inference.
 ///
 /// This is for columns that are carried through rather than modelled, such as
@@ -246,23 +193,6 @@ pub(crate) fn resolve_requested_columns(
     }
 
     Ok(selected)
-}
-
-/// Where a file has the requested columns, none when none are named, and its text column.
-pub(crate) fn visited_columns(
-    all_headers: &[String],
-    requested_columns: &[String],
-    text_column: Option<&str>,
-) -> Result<(Vec<usize>, Option<usize>), DataError> {
-    let selected = if requested_columns.is_empty() {
-        Vec::new()
-    } else {
-        resolve_requested_columns(all_headers, requested_columns)?
-    };
-    let text = text_column
-        .map(|name| resolve_requested_columns(all_headers, &[name.to_string()]))
-        .transpose()?;
-    Ok((selected, text.map(|index| index[0])))
 }
 
 pub(crate) fn projected_headers(all_headers: &[String], selected_indices: &[usize]) -> Vec<String> {

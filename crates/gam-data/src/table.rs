@@ -425,17 +425,6 @@ pub fn project_encoded_to_schema(
     schema: &DataSchema,
     unseen_policy: &UnseenCategoryPolicy,
 ) -> Result<EncodedDataset, DataError> {
-    project_rows_to_schema(inferred, 1, schema, unseen_policy)
-}
-
-/// [`project_encoded_to_schema`] for the rows of a longer table that start at its 1-based row
-/// `first_row`.
-pub(crate) fn project_rows_to_schema(
-    inferred: EncodedDataset,
-    first_row: usize,
-    schema: &DataSchema,
-    unseen_policy: &UnseenCategoryPolicy,
-) -> Result<EncodedDataset, DataError> {
     let p = inferred.headers.len();
     let n = inferred.values.nrows();
     let schema_byname = schema.by_name();
@@ -476,7 +465,7 @@ pub(crate) fn project_rows_to_schema(
             }
             (ColumnKindTag::Continuous | ColumnKindTag::Binary, _) => {
                 if let Some(row) = values.column(j).iter().position(|value| !value.is_finite()) {
-                    return Err(DataError::non_finite_cell(name, first_row + row));
+                    return Err(DataError::non_finite_cell(name, row + 1));
                 }
                 if sc.kind == ColumnKindTag::Binary
                     && let Some(row) = values
@@ -487,7 +476,7 @@ pub(crate) fn project_rows_to_schema(
                     return Err(DataError::SchemaMismatch {
                         reason: format!(
                             "column '{name}' is binary in schema but row {} has value {}; expected 0 or 1",
-                            first_row + row,
+                            row + 1,
                             values[[row, j]]
                         ),
                     });
@@ -500,13 +489,13 @@ pub(crate) fn project_rows_to_schema(
                     let code = values[[i, j]];
                     let unseen = || unseen_policy.unseen_code_for(name, sc.levels.len());
                     values[[i, j]] = if code.is_nan() {
-                        unseen().ok_or_else(|| DataError::missing_level_cell(name, first_row + i))?
+                        unseen().ok_or_else(|| DataError::missing_level_cell(name, i + 1))?
                     } else if code < 0.0 || code.fract() != 0.0 || code >= inferred_levels.len() as f64
                     {
                         return Err(DataError::EncodingFailure {
                             reason: format!(
                                 "categorical column '{name}' has invalid encoded value {code} at row {}",
-                                first_row + i
+                                i + 1
                             ),
                         });
                     } else {
@@ -516,7 +505,7 @@ pub(crate) fn project_rows_to_schema(
                             .copied()
                             .or_else(unseen)
                             .ok_or_else(|| {
-                                DataError::unseen_level_cell(name, first_row + i, label, &sc.levels)
+                                DataError::unseen_level_cell(name, i + 1, label, &sc.levels)
                             })?
                     };
                 }

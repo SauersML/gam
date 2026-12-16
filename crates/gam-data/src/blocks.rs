@@ -192,23 +192,6 @@ impl TableBuilder {
     }
 }
 
-/// The table of `rows` consecutive rows, encoded as `blocks`. The blocks of a table without columns
-/// do not know how many rows they hold.
-pub(crate) fn table_of_blocks(
-    blocks: Vec<RowBlock>,
-    rows: usize,
-    headers: &[String],
-    reads: &[Reads<'_>],
-) -> Result<EncodedDataset, DataError> {
-    let mut table = TableBuilder::new(headers.len());
-    table.append(blocks);
-    let mut table = table.finish(headers.to_vec(), reads)?;
-    if headers.is_empty() {
-        table.values = Array2::zeros((rows, 0));
-    }
-    Ok(table)
-}
-
 /// Replace each factor code by the code `codes` gives it. A column with no
 /// entry in its list, and a missing cell, stay as they are.
 fn recode(values: &mut [f64], width: usize, codes: &[Vec<f64>]) {

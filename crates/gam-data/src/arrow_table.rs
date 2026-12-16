@@ -1,12 +1,9 @@
 //! Tables that arrive typed: Arrow record batches and Parquet files.
 
-use crate::blocks::{BLOCK_ROWS, ColumnScan, Reads, RowBlock, TableBuilder, table_of_blocks};
+use crate::blocks::{BLOCK_ROWS, ColumnScan, Reads, RowBlock, TableBuilder};
 use crate::error::DataError;
-use crate::load::{projected_headers, resolve_requested_columns, visited_columns};
-use crate::table::{
-    DataSchema, EncodedDataset, UnseenCategoryPolicy, project_encoded_to_schema,
-    project_rows_to_schema,
-};
+use crate::load::{projected_headers, resolve_requested_columns};
+use crate::table::{DataSchema, EncodedDataset, UnseenCategoryPolicy, project_encoded_to_schema};
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::{TakeOptions, cast, take};
 use arrow::datatypes::{DataType, Float64Type};
@@ -16,7 +13,6 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::ops::ControlFlow;
 use std::path::Path;
 
 /// The type of a column's values, whatever dictionaries they are stored in.
@@ -369,113 +365,36 @@ pub(crate) fn load_parquet_with_schema(
     project_encoded_to_schema(inferred, schema, unseen_policy)
 }
 
-/// Give the requested columns of a Parquet file, read against a fitted model's schema, to `visit` a
-/// few record batches at a time, with the cells of `text_column` as text.
-pub(crate) fn visit_parquet(
-    path: &Path,
-    requested_columns: &[String],
-    text_column: Option<&str>,
-    schema: &DataSchema,
-    unseen_policy: &UnseenCategoryPolicy,
-    mut visit: impl FnMut(EncodedDataset, Vec<String>) -> ControlFlow<()>,
-) -> Result<(), DataError> {
-    let read_error = |error: &dyn std::fmt::Display| DataError::ParseError {
-        reason: format!("failed to read parquet '{}': {error}", path.display()),
-    };
-    let file = ParquetFile::open(path)?;
-    let (selected, text) = visited_columns(&file.headers, requested_columns, text_column)?;
-    let headers = projected_headers(&file.headers, &selected);
-    let reads: Vec<_> = selected
-        .iter()
-        .map(|&index| reads_of(file.metadata.schema().field(index).data_type(), false))
-        .collect();
-    // A batch holds the columns it was asked for in file order.
-    let mut read: Vec<usize> = selected.iter().copied().chain(text).collect();
-    read.sort_unstable();
-    read.dedup();
-    let place = |index: &usize| read.partition_point(|other| other < index);
-    let model_columns: Vec<usize> = selected.iter().map(place).collect();
-    let text = text.map(|index| (place(&index), file.headers[index].as_str()));
-    let projection = ProjectionMask::roots(file.metadata.parquet_schema(), read.iter().copied());
-    // One reader in file order: a row group on every worker would hold as many rows as the groups
-    // are long.
-    let mut reader =
-        ParquetRecordBatchReaderBuilder::new_with_metadata(open_parquet(path)?, file.metadata.clone())
-            .with_projection(projection)
-            .with_batch_size(BLOCK_ROWS)
-            .build()
-            .map_err(|error| read_error(&error))?;
-    let mut first_row = 1;
-    loop {
-        let mut end = first_row;
-        let mut batches = Vec::new();
-        for batch in reader.by_ref().take(2 * rayon::current_num_threads()) {
-            let batch = batch.map_err(|error| read_error(&error))?;
-            let start = end;
-            end += batch.num_rows();
-            batches.push((start, batch));
-        }
-        if end == first_row {
-            break;
-        }
-        let encoded: Vec<Result<_, DataError>> = batches
-            .par_iter()
-            .map(|(start, batch)| {
-                let modelled = batch.project(&model_columns).map_err(|error| read_error(&error))?;
-                let block = encode_batch(&modelled, *start, &headers, &reads)?;
-                let cells = match text {
-                    Some((place, name)) => text_cells(batch.column(place), name)?,
-                    None => Vec::new(),
-                };
-                Ok((block, cells))
-            })
-            .collect();
-        let (blocks, cells): (Vec<_>, Vec<_>) =
-            encoded.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
-        let table = table_of_blocks(blocks, end - first_row, &headers, &reads)?;
-        let table = project_rows_to_schema(table, first_row, schema, unseen_policy)?;
-        if visit(table, cells.into_iter().flatten().collect()).is_break() {
-            return Ok(());
-        }
-        first_row = end;
-    }
-    if first_row == 1 {
-        return Err(DataError::EmptyInput {
-            reason: "parquet file has no rows".to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// The cells of column `name` as text: integers are exact, floats use the
-/// shortest text that round-trips (`17`, where Arrow's display writes `17.0`),
-/// and every other type uses Arrow's display. A null is the empty string.
-fn text_cells(column: &ArrayRef, name: &str) -> Result<Vec<String>, DataError> {
+/// One column's cells as text: integers are exact, floats use the shortest
+/// text that round-trips (`17`, where Arrow's display writes `17.0`), and
+/// every other type uses Arrow's display. A null is the empty string.
+pub(crate) fn parquet_column_text(path: &Path, column: &str) -> Result<Vec<String>, DataError> {
     use arrow::array::{Float32Array, Float64Array};
     use arrow::util::display::{ArrayFormatter, FormatOptions};
 
-    let values = column.as_any();
-    if let Some(floats) = values.downcast_ref::<Float64Array>() {
-        Ok(floats.iter().map(|v| v.map_or_else(String::new, |v| v.to_string())).collect())
-    } else if let Some(floats) = values.downcast_ref::<Float32Array>() {
-        Ok(floats.iter().map(|v| v.map_or_else(String::new, |v| v.to_string())).collect())
-    } else {
-        ArrayFormatter::try_new(column, &FormatOptions::default())
-            .and_then(|text| (0..column.len()).map(|row| text.value(row).try_to_string()).collect())
-            .map_err(|error| DataError::InvalidValue {
-                reason: format!("cannot render parquet column '{name}' as text: {error}"),
-            })
-    }
-}
-
-/// One column's cells as [`text_cells`].
-pub(crate) fn parquet_column_text(path: &Path, column: &str) -> Result<Vec<String>, DataError> {
     let file = ParquetFile::open(path)?;
     let selected = resolve_requested_columns(&file.headers, &[column.to_string()])?;
     let mut cells = Vec::new();
     file.scan(
         &selected,
-        |batch, _| text_cells(batch.column(0), column),
+        |batch, _| {
+            let values = batch.column(0).as_any();
+            if let Some(floats) = values.downcast_ref::<Float64Array>() {
+                Ok(floats.iter().map(|v| v.map_or_else(String::new, |v| v.to_string())).collect::<Vec<_>>())
+            } else if let Some(floats) = values.downcast_ref::<Float32Array>() {
+                Ok(floats.iter().map(|v| v.map_or_else(String::new, |v| v.to_string())).collect::<Vec<_>>())
+            } else {
+                ArrayFormatter::try_new(batch.column(0), &FormatOptions::default())
+                    .and_then(|text| {
+                        (0..batch.num_rows())
+                            .map(|row| text.value(row).try_to_string())
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .map_err(|error| DataError::InvalidValue {
+                        reason: format!("cannot render parquet column '{column}' as text: {error}"),
+                    })
+            }
+        },
         |batches| cells.extend(batches.into_iter().flatten()),
     )?;
     Ok(cells)
