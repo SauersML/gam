@@ -33,6 +33,10 @@
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
 
+- **A coefficient solve follows a slope where the likelihood has no curvature.** The step left out
+  every direction whose curvature is lost in rounding, also where the objective still fell along it,
+  as in the linear part of a robust loss. Such a solve could never finish and was refused. The trust
+  region now bounds the step there, and only a direction whose slope is rounding too stands still.
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
   value the search minimizes: at some points of a search the two were 1e8 and more apart, and the

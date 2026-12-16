@@ -1036,7 +1036,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             )?;
             Ok(out)
         };
-        let (model, likelihood) = match iterative {
+        let (model, measured) = match iterative {
             Some(newton) => {
                 let descent = &rhs / &metric;
                 let cauchy = joint_cauchy_step(&rhs, &descent, &curvature_along(&descent)?);
@@ -1054,14 +1054,29 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     hessian += &jeffreys.term.curvature;
                     hessian += &jeffreys.completion;
                 }
-                let model =
-                    FaceModel::new(hessian, rhs.clone(), &metric, &beta, constraints.as_ref())?;
+                let row_bands =
+                    row_sum_bands(workspace.as_ref(), total_p)?.unwrap_or(assembled_band);
+                let gradient_bands = stationarity_bands(
+                    row_bands + predictor_rounding_bands(&likelihood, &beta),
+                    s_lambdas,
+                    &states,
+                    joint_bundle,
+                    jeffreys.as_ref().map(|jeffreys| &jeffreys.term.score_rounding_band),
+                )?;
+                let model = FaceModel::new(
+                    hessian,
+                    rhs.clone(),
+                    &gradient_bands,
+                    &metric,
+                    &beta,
+                    constraints.as_ref(),
+                )?;
                 pcg_condition = if jeffreys.is_none() {
                     JointPcgConditionRecord::from_spectrum(&model.spectrum)
                 } else {
                     None
                 };
-                (StepModel::Dense(Box::new(model)), Some(likelihood))
+                (StepModel::Dense(Box::new(model)), Some((likelihood, gradient_bands)))
             }
         };
 
@@ -1070,20 +1085,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let mut targets = [residual_tol, 0.0, 0.0];
         let mut nullity = 0;
         saddle = false;
-        if let (StepModel::Dense(model), Some(likelihood)) = (&model, likelihood) {
+        if let (StepModel::Dense(model), Some((likelihood, gradient_bands))) = (&model, measured) {
             let spectrum = &model.spectrum;
-            let row_bands = row_sum_bands(workspace.as_ref(), total_p)?.unwrap_or(assembled_band);
-            let gradient_bands = stationarity_bands(
-                row_bands + predictor_rounding_bands(&likelihood, &beta),
-                s_lambdas,
-                &states,
-                joint_bundle,
-                jeffreys.as_ref().map(|jeffreys| &jeffreys.term.score_rounding_band),
-            )?;
             // No trust region can referee a decrement below what one evaluation of the
             // objective resolves (#2695).
             let floor = joint_objective_roundoff_slack(objective, objective, resolution.measured());
-            let mut bands = spectrum.decrement_rounding_bands(&gradient_bands);
+            let mut bands = spectrum.decrement_rounding_bands();
             bands.identified = bands.identified.max(floor);
             bands.weakly_identified = bands.weakly_identified.max(floor);
             let decrement = spectrum.newton_decrement();

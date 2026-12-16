@@ -31,13 +31,18 @@ pub(crate) struct JointSpectralNewtonStep {
 /// serves every radius of a cycle.
 ///
 /// A mode whose curvature the eigensolver does not resolve is a gauge direction and carries no
-/// step (gam#553).
+/// step (gam#553), unless the right-hand side has a slope along it that rounding does not explain.
+/// The model falls along such a mode in a straight line, and the region bounds the step.
 pub(crate) struct WhitenedHessianSpectrum {
     pub(crate) gamma: Array1<f64>,
     /// One eigenvector per column.
     pub(crate) evecs: Array2<f64>,
     /// `Vᵀ D^{-1/2} rhs`.
     pub(crate) c: Array1<f64>,
+    /// How far the rounding of the right-hand side can move each entry of `c`.
+    c_band: Array1<f64>,
+    /// The modes the step moves along: those with a resolved curvature or a resolved slope.
+    moves: Vec<bool>,
     pub(crate) d_inv_sqrt: Array1<f64>,
     pub(crate) lambda_max_abs: f64,
     /// Curvature at and below which a mode is weakly identified. The step still resolves such a
@@ -49,18 +54,22 @@ pub(crate) struct WhitenedHessianSpectrum {
 }
 
 impl WhitenedHessianSpectrum {
+    /// The spectrum for a right-hand side known to within `rhs_band` per coefficient.
     pub(crate) fn decompose(
         h_pen: &Array2<f64>,
         rhs: &Array1<f64>,
+        rhs_band: &Array1<f64>,
         metric_diag: &Array1<f64>,
     ) -> Result<Self, CustomFamilyError> {
         let p = h_pen.nrows();
-        if h_pen.ncols() != p || rhs.len() != p || metric_diag.len() != p {
+        if [h_pen.ncols(), rhs.len(), rhs_band.len(), metric_diag.len()] != [p; 4] {
             return Err(CustomFamilyError::trial_point(format!(
-                "whitened trust-region decomposition dimension mismatch: H={}x{}, rhs={}, metric={}",
+                "whitened trust-region decomposition dimension mismatch: H={}x{}, rhs={}, \
+                 band={}, metric={}",
                 h_pen.nrows(),
                 h_pen.ncols(),
                 rhs.len(),
+                rhs_band.len(),
                 metric_diag.len()
             )));
         }
@@ -73,16 +82,34 @@ impl WhitenedHessianSpectrum {
                 "whitened trust-region eigendecomposition failed: {error}"
             ))
         })?;
-        let c = evecs.t().dot(&(&d_inv_sqrt * rhs));
+        let whitened_rhs = &d_inv_sqrt * rhs;
+        let c = evecs.t().dot(&whitened_rhs);
+        let magnitudes = evecs.mapv(f64::abs);
+        let c_band = magnitudes.t().dot(&(&d_inv_sqrt * rhs_band));
         let lambda_max_abs = gamma.iter().fold(0.0_f64, |max, value| max.max(value.abs()));
         let numerical_floor = gam_linalg::curvature_resolution::CurvatureResolution::analytic_weyl(
             lambda_max_abs * (p as f64).sqrt() * f64::EPSILON,
         )
         .map_or(f64::NAN, |resolution| resolution.resolution());
+        // Where `H` is known to within `f`, a gauge direction keeps a slope of up to `2f` times
+        // the length of the step along the other modes, and `c` rounds by its own sum.
+        let curved = |k: usize| gamma[k].abs() > numerical_floor;
+        let length =
+            (0..p).filter(|&k| curved(k)).map(|k| (c[k] / gamma[k]).powi(2)).sum::<f64>().sqrt();
+        let sums = magnitudes.t().dot(&whitened_rhs.mapv(f64::abs));
+        let growth = gam_linalg::roundoff::accumulation_growth(p + 2);
+        let moves = (0..p)
+            .map(|k| {
+                let gauge = c_band[k] + growth * sums[k] + 2.0 * numerical_floor * length;
+                curved(k) || c[k].abs() > gauge
+            })
+            .collect();
         Ok(Self {
             gamma,
             evecs,
             c,
+            c_band,
+            moves,
             d_inv_sqrt,
             lambda_max_abs,
             null_cutoff: (RANK_TOLERANCE * lambda_max_abs).max(numerical_floor),
@@ -95,6 +122,13 @@ impl WhitenedHessianSpectrum {
         (0..self.gamma.len())
             .map(|k| (k, self.gamma[k], self.c[k]))
             .filter(|(_, gamma, _)| gamma.abs() > self.numerical_floor)
+    }
+
+    /// The same of every mode the step moves along.
+    fn moving(&self) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
+        (0..self.gamma.len())
+            .filter(|&k| self.moves[k])
+            .map(|k| (k, self.gamma[k], self.c[k]))
     }
 
     /// Whether the objective has a resolvable direction of negative curvature here. A stationary
@@ -164,23 +198,17 @@ impl WhitenedHessianSpectrum {
         0.5 * twice
     }
 
-    /// The rounding the two decrements carry when the right-hand side is known to within
-    /// `rhs_band` per coefficient (#2977).
+    /// The rounding the two decrements carry from that of the right-hand side (#2977).
     ///
-    /// Such a right-hand side moves `c_k` by at most `δ_k = Σ_i |v_ik| D_i^{-1/2} b_i`, hence
+    /// A band `b` of the right-hand side moves `c_k` by at most `δ_k = Σ_i |v_ik| D_i^{-1/2} b_i`, hence
     /// `c_k²` by at most `δ_k(2|c_k| + δ_k)`, and the eigensolver's rounding `f` moves `1/|γ_k|`
     /// by at most `f/(|γ_k|(|γ_k| − f))`. The rounding of the eigenvectors and of `D` is not
     /// charged, so the band can only be too narrow.
-    pub(crate) fn decrement_rounding_bands(
-        &self,
-        rhs_band: &Array1<f64>,
-    ) -> DecrementResolution {
-        let c_bands =
-            self.evecs.mapv(f64::abs).t().dot(&(&self.d_inv_sqrt * &rhs_band.mapv(f64::abs)));
+    pub(crate) fn decrement_rounding_bands(&self) -> DecrementResolution {
         let band_over = |weak: bool| {
             let (mut band, mut decrement, mut terms) = (0.0, 0.0, 0_usize);
             for (k, gamma, c) in self.resolved() {
-                let (gamma, c, c_band) = (gamma.abs(), c.abs(), c_bands[k]);
+                let (gamma, c, c_band) = (gamma.abs(), c.abs(), self.c_band[k]);
                 if (gamma <= self.null_cutoff) != weak {
                     continue;
                 }
@@ -202,7 +230,7 @@ impl WhitenedHessianSpectrum {
     /// `‖δ(λ)‖²_D` and its derivative in λ.
     fn squared_length(&self, lambda: f64) -> (f64, f64) {
         let (mut square, mut slope) = (0.0, 0.0);
-        for (_, gamma, c) in self.resolved() {
+        for (_, gamma, c) in self.moving() {
             let denominator = gamma + lambda;
             if denominator.abs() <= f64::MIN_POSITIVE {
                 return (f64::INFINITY, f64::NEG_INFINITY);
@@ -214,26 +242,23 @@ impl WhitenedHessianSpectrum {
         (square, slope)
     }
 
-    /// `δ = D^{-1/2} V a` for the coefficients `a` of the resolved modes.
-    fn step_from(&self, coefficient: impl Fn(usize) -> f64) -> Array1<f64> {
+    /// `δ = D^{-1/2} V a` for the entries `(k, a_k)`.
+    fn step_from(&self, entries: impl Iterator<Item = (usize, f64)>) -> Array1<f64> {
         let mut coefficients = Array1::<f64>::zeros(self.gamma.len());
-        for (k, ..) in self.resolved() {
-            coefficients[k] = coefficient(k);
+        for (k, value) in entries {
+            coefficients[k] = value;
         }
         &self.d_inv_sqrt * &self.evecs.dot(&coefficients)
     }
 
     /// `δ(λ)`, without the modes `λ` makes singular, plus `fill` along one mode.
     fn shifted_step(&self, lambda: f64, fill: Option<(usize, f64)>) -> JointSpectralNewtonStep {
-        let delta = self.step_from(|k| {
-            let denominator = self.gamma[k] + lambda;
-            let regular = if denominator.abs() > f64::MIN_POSITIVE {
-                self.c[k] / denominator
-            } else {
-                0.0
-            };
-            regular + fill.map_or(0.0, |(mode, length)| if mode == k { length } else { 0.0 })
-        });
+        let delta = self.step_from(self.moving().map(|(k, gamma, c)| {
+            let denominator = gamma + lambda;
+            let regular = if denominator.abs() > f64::MIN_POSITIVE { c / denominator } else { 0.0 };
+            let filled = fill.map_or(0.0, |(mode, length)| if mode == k { length } else { 0.0 });
+            (k, regular + filled)
+        }));
         JointSpectralNewtonStep {
             delta,
             trust_region_shift: Some(lambda),
@@ -243,21 +268,21 @@ impl WhitenedHessianSpectrum {
     /// The exact minimizer of the model within `radius`; a radius that is not positive and
     /// finite stands for no region.
     pub(crate) fn trust_region_step(&self, radius: f64) -> JointSpectralNewtonStep {
-        let Some(lowest) = self.resolved().map(|(_, gamma, _)| gamma).reduce(f64::min) else {
+        if !(radius.is_finite() && radius > 0.0) {
+            // Nothing bounds the step along a flat mode, and an indefinite model has no minimum.
+            // The step with every resolved curvature reflected to `|γ|` is a finite descent
+            // direction, and Newton's where the model is convex.
+            let convex = !self.has_resolvable_negative_curvature();
+            return JointSpectralNewtonStep {
+                delta: self.step_from(self.resolved().map(|(k, gamma, c)| (k, c / gamma.abs()))),
+                trust_region_shift: convex.then_some(0.0),
+            };
+        }
+        let Some(lowest) = self.moving().map(|(_, gamma, _)| gamma).reduce(f64::min) else {
             return self.shifted_step(0.0, None);
         };
-        let bounded = radius.is_finite() && radius > 0.0;
-        if lowest > 0.0 {
-            if !bounded || self.squared_length(0.0).0.sqrt() <= radius {
-                return self.shifted_step(0.0, None);
-            }
-        } else if !bounded {
-            // The model has no minimum. The step with every curvature reflected to `|γ|` is still
-            // a finite descent direction.
-            return JointSpectralNewtonStep {
-                delta: self.step_from(|k| self.c[k] / self.gamma[k].abs()),
-                trust_region_shift: None,
-            };
+        if lowest > 0.0 && self.squared_length(0.0).0.sqrt() <= radius {
+            return self.shifted_step(0.0, None);
         }
 
         // The hard case: the right-hand side has no part along the lowest modes, and the rest of
@@ -266,7 +291,7 @@ impl WhitenedHessianSpectrum {
         let pole = (-lowest).max(0.0);
         let mut pole_mode = None;
         let (mut total, mut along_pole, mut rest) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for (k, gamma, c) in self.resolved() {
+        for (k, gamma, c) in self.moving() {
             total += c * c;
             if gamma == lowest {
                 along_pole += c * c;
@@ -333,6 +358,11 @@ mod tests {
         joint_trust_region_metric_step_norm(delta, d)
     }
 
+    /// The spectrum for a right-hand side without rounding.
+    fn exact(h: &Array2<f64>, rhs: &Array1<f64>, d: &Array1<f64>) -> WhitenedHessianSpectrum {
+        WhitenedHessianSpectrum::decompose(h, rhs, &Array1::zeros(rhs.len()), d).unwrap()
+    }
+
     /// Interior case: a positive-definite model with a generous trust radius
     /// must return the exact (full) Newton step `H⁻¹ rhs`, i.e. λ = 0.
     #[test]
@@ -340,7 +370,7 @@ mod tests {
         let h = array![[3.0, 1.0], [1.0, 2.0]];
         let rhs = array![1.0, -2.0];
         let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         let step = spec.trust_region_step(1e6);
         // Exact Newton: H δ = rhs.
         let resid = h.dot(&step.delta) - &rhs;
@@ -357,7 +387,7 @@ mod tests {
         let h = array![[3.0, 1.0], [1.0, 2.0]];
         let rhs = array![1.0, -2.0];
         let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         let r = 0.3;
         let step = spec.trust_region_step(r);
         let norm = metric_norm(&step.delta, &d);
@@ -388,7 +418,7 @@ mod tests {
         let h = array![[1.5, 2.5], [2.5, 1.5]];
         let rhs = array![1.0, 0.4];
         let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         let r = 0.7;
         let step = spec.trust_region_step(r);
         assert!(spec.gamma.iter().any(|&gamma| gamma < 0.0));
@@ -420,7 +450,7 @@ mod tests {
         let h = array![[-1.0e-3, 0.0, 0.0], [0.0, 2.0e-3, 0.0], [0.0, 0.0, 1.0e8]];
         let rhs = array![0.0, 0.0, 0.0];
         let d = array![1.0, 1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         assert!(spec.has_resolvable_negative_curvature());
         // At radius 1e-4 the escape lowers the model by 5e-12: below an
         // objective resolution of 1e-9 it is not a decision the objective can
@@ -429,8 +459,7 @@ mod tests {
         assert!(spec.negative_curvature_escape_is_resolvable(1.0, 1.0e-9));
         // A gradient component along the negative direction counts linearly.
         let rhs_tilted = array![1.0e-3, 0.0, 0.0];
-        let tilted =
-            WhitenedHessianSpectrum::decompose(&h, &rhs_tilted, &d).unwrap();
+        let tilted = exact(&h, &rhs_tilted, &d);
         assert!(tilted.negative_curvature_escape_is_resolvable(1.0e-4, 1.0e-9));
         // A collapsed or unusable radius resolves nothing.
         assert!(!spec.negative_curvature_escape_is_resolvable(0.0, 1.0e-9));
@@ -442,7 +471,7 @@ mod tests {
         let h = array![[-2.0, 0.0], [0.0, 1.0]];
         let rhs = array![0.0, 0.0];
         let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         assert!(spec.has_resolvable_negative_curvature());
 
         let radius = 0.5;
@@ -466,7 +495,7 @@ mod tests {
         let h = array![[-1.0e-3, 0.0, 0.0], [0.0, 2.0e-3, 0.0], [0.0, 0.0, 1.0e8]];
         let rhs = array![0.0, 0.0, 0.0];
         let d = array![1.0, 1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         assert!(spec.has_resolvable_negative_curvature());
 
         let radius = 0.5;
@@ -497,7 +526,7 @@ mod tests {
         let h = array![[3.0, 1.0], [1.0, 2.0]];
         let rhs = array![1e-13, -2e-13];
         let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         let step = spec.trust_region_step(0.5);
         assert!(
             step.delta.iter().all(|v| v.abs() < 1e-11),
@@ -506,24 +535,57 @@ mod tests {
         );
     }
 
-    /// Null space: a zero-curvature direction is dropped from the step
-    /// (Moore–Penrose range restriction).
+    /// A direction without curvature is a gauge only while its slope is rounding. A real slope is
+    /// followed to the boundary, and nowhere if there is none.
     #[test]
-    pub(crate) fn null_direction_is_dropped() {
-        // Second coordinate has zero curvature; rhs has mass there.
+    fn a_flat_direction_is_followed_where_it_has_a_slope() {
         let h = array![[2.0, 0.0], [0.0, 0.0]];
-        let rhs = array![1.0, 0.5];
-        let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
-        let step = spec.trust_region_step(1e6);
-        assert_eq!(
-            spec.gamma.iter().filter(|gamma| gamma.abs() <= spec.numerical_floor).count(),
-            1,
-            "one null direction expected"
-        );
-        // The identified direction takes its exact Newton component (1/2).
-        assert!((step.delta[0] - 0.5).abs() < 1e-10);
-        assert!(step.delta[1].abs() < 1e-10, "null coordinate left at 0");
+        let (rhs, d) = (array![1.0, 0.5], array![1.0, 1.0]);
+        let step = |band: f64, radius: f64| {
+            let spectrum =
+                WhitenedHessianSpectrum::decompose(&h, &rhs, &array![0.0, band], &d).unwrap();
+            assert_eq!(spectrum.resolved().count(), 1);
+            spectrum.trust_region_step(radius).delta
+        };
+        for gauge in [step(0.6, 10.0), step(0.0, f64::INFINITY)] {
+            assert!((gauge[0] - 0.5).abs() < 1e-10 && gauge[1] == 0.0, "{gauge}");
+        }
+        let slope = step(0.4, 10.0);
+        assert!((metric_norm(&slope, &d) - 10.0).abs() < 1e-8, "{slope}");
+        assert!(slope[1] > 9.9 && slope[0] > 0.48, "{slope}");
+    }
+
+    /// With a column that repeats two others, the slope along the gauge is the rounding of the
+    /// sums and of the spectrum. A slope of 1e-9 beside it is found.
+    #[test]
+    fn rounding_along_a_gauge_is_no_slope() {
+        const ROWS: usize = 200;
+        let noise = |seed: usize, i: usize, j: usize| {
+            (((seed * 911 + i) * 37 + j * 1009 + 1) as f64 * 12.9898).sin()
+        };
+        let mut gauges = 0;
+        for seed in 0..200 {
+            let mut design = Array2::from_shape_fn((ROWS, 5), |(i, j)| noise(seed, i, j));
+            let weights = [noise(seed, ROWS, 0), 3.0 * noise(seed, ROWS, 1)];
+            let repeated = &design.column(0) * weights[0] + &design.column(1) * weights[1];
+            design.column_mut(4).assign(&repeated);
+            let response = Array1::from_shape_fn(ROWS, |i| 10.0 * noise(seed, i, 7));
+            let h = design.t().dot(&design);
+            let d = h.diag().to_owned();
+            let band = design.mapv(f64::abs).t().dot(&response.mapv(f64::abs))
+                * gam_linalg::roundoff::accumulation_growth(ROWS);
+            let gauge = array![weights[0], weights[1], 0.0, 0.0, -1.0];
+            for slope in [0.0, 1.0e-9] {
+                let rhs = design.t().dot(&response) + &gauge * (slope * ROWS as f64);
+                let spectrum =
+                    WhitenedHessianSpectrum::decompose(&h, &rhs, &band, &d).unwrap();
+                let flat = 5 - spectrum.resolved().count();
+                gauges += flat;
+                let followed = spectrum.moving().count() + flat - 5;
+                assert_eq!(followed, if slope > 0.0 { flat } else { 0 }, "case {seed}, {slope}");
+            }
+        }
+        assert!(gauges >= 40, "only {gauges} of 400 spectra held a flat direction");
     }
 
     /// #2977: a Newton decrement settles within the rounding its own inputs
@@ -545,8 +607,8 @@ mod tests {
         let rhs_band = array![1.0e-5, 2.0e-5];
         let within = array![6.0e-6, -1.5e-5];
         let spectrum =
-            WhitenedHessianSpectrum::decompose(&h, &within, &d).unwrap();
-        let bands = spectrum.decrement_rounding_bands(&rhs_band);
+            WhitenedHessianSpectrum::decompose(&h, &within, &rhs_band, &d).unwrap();
+        let bands = spectrum.decrement_rounding_bands();
         let floor = spectrum.numerical_floor;
         let mode = |r: f64, b: f64, h: f64, d: f64| {
             let (c, band, gamma) = (r.abs() / d.sqrt(), b / d.sqrt(), h / d);
@@ -578,8 +640,8 @@ mod tests {
         // promises a correction.
         let descending = array![3.0e-3, -2.0e-3];
         let spectrum =
-            WhitenedHessianSpectrum::decompose(&h, &descending, &d).unwrap();
-        let bands = spectrum.decrement_rounding_bands(&rhs_band);
+            WhitenedHessianSpectrum::decompose(&h, &descending, &rhs_band, &d).unwrap();
+        let bands = spectrum.decrement_rounding_bands();
         assert!(
             spectrum.newton_decrement() > bands.identified,
             "a decrement {:.3e} far above its band {:.3e} must not settle",
@@ -604,7 +666,7 @@ mod tests {
         let h = array![[1.0, 0.0], [0.0, 1e-12]];
         let rhs = array![1.0, 0.5];
         let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
 
         // γ=1e-12 sits in the weakly-identified band:
         // numerical_floor (≈3.1e-16) < 1e-12 ≤ null_cutoff (=1e-10).
@@ -669,7 +731,7 @@ mod tests {
         let h = array![[1.0, 0.0], [0.0, 1e-12]];
         let rhs = array![1.0, 0.5];
         let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
 
         // The weak mode is excluded from the step and the raw decrement.
         let raw = spec.newton_decrement();
@@ -689,8 +751,7 @@ mod tests {
         // A genuine numerical-null mode (below numerical_floor) contributes
         // nothing: γ = 1e-300 ≪ floor, so it is true gauge, not weakly identified.
         let h_null = array![[1.0, 0.0], [0.0, 1e-300]];
-        let spec_null =
-            WhitenedHessianSpectrum::decompose(&h_null, &rhs, &d).unwrap();
+        let spec_null = exact(&h_null, &rhs, &d);
         let weak_null = spec_null.weakly_identified_decrement();
         assert!(
             weak_null < 1e-12,
@@ -715,7 +776,7 @@ mod tests {
         let h = array![[1.0, 0.0], [0.0, -1.0e-12]];
         let rhs = array![1.0, 0.0];
         let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         let radius = 1.0e3;
         let step = spec.trust_region_step(radius);
         let norm = step.delta.dot(&step.delta).sqrt();
@@ -731,8 +792,7 @@ mod tests {
         // orders above `null_cutoff`, travelling the radius reduces the model by
         // ½·1e-2·r², so the boundary solution is the right answer.
         let h_real = array![[1.0, 0.0], [0.0, -1.0e-2]];
-        let spec_real =
-            WhitenedHessianSpectrum::decompose(&h_real, &rhs, &d).unwrap();
+        let spec_real = exact(&h_real, &rhs, &d);
         let step_real = spec_real.trust_region_step(radius);
         let norm_real = step_real.delta.dot(&step_real.delta).sqrt();
         assert!(
@@ -754,7 +814,7 @@ mod tests {
         let d = array![1.0, 1.0];
         let radius = 1.0e3;
         let h = array![[1.0, 0.0], [0.0, -1.0e-12]];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         let step = spec.trust_region_step(radius);
         let shift = step.trust_region_shift.expect("trust-region solution");
         let norm = step.delta.dot(&step.delta).sqrt();
@@ -771,8 +831,7 @@ mod tests {
         );
 
         let h_real = array![[1.0, 0.0], [0.0, -1.0e-2]];
-        let spec_real =
-            WhitenedHessianSpectrum::decompose(&h_real, &rhs, &d).unwrap();
+        let spec_real = exact(&h_real, &rhs, &d);
         let step_real = spec_real.trust_region_step(radius);
         let shift_real = step_real.trust_region_shift.expect("trust-region solution");
         assert!(
@@ -789,7 +848,7 @@ mod tests {
         let h = array![[2.0, 0.0], [0.0, 8.0]];
         let rhs = array![1.0, 1.0];
         let d = array![1.0, 16.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         let r = 0.2;
         let step = spec.trust_region_step(r);
         let norm = metric_norm(&step.delta, &d);
@@ -807,7 +866,7 @@ mod tests {
         let h = array![[50.0, 0.0], [0.0, 0.5]];
         let rhs = array![1.0, 1.0];
         let d = array![1.0, 1.0];
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
         let big = spec.trust_region_step(1.0).delta;
         let small = spec.trust_region_step(0.25).delta;
         // Direction (unit vectors) must differ: a pure truncation keeps the
@@ -845,7 +904,7 @@ mod tests {
         let h = array![[1.0e12, 0.0], [0.0, 1.0]];
         let rhs = array![1.0, 0.5];
         let d = array![1.0, 1.0]; // identity metric ⇒ whitened spectrum == H
-        let spec = WhitenedHessianSpectrum::decompose(&h, &rhs, &d).unwrap();
+        let spec = exact(&h, &rhs, &d);
 
         // 1. The cutoff is driven by rank_tol·λ_max (NOT the machine floor), and
         //    it is large enough to swallow the γ = 1.0 mode for the CERTIFICATE.

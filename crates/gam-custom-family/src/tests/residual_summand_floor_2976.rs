@@ -363,3 +363,42 @@ fn a_score_at_the_rounding_of_its_predictors_settles_4592() {
     assert!(largest > INNER_TOL * (1.0 + largest), "the score must stand above its target: {score}");
     assert!(result.converged, "score {score} after {} cycles", result.cycles);
 }
+
+/// `½(β₀ + β₁ − 1)²` and Huber's loss of `β₀ − β₁`, which beyond 1 has a slope and no curvature.
+#[derive(Clone)]
+struct LinearTailFamily;
+
+impl CustomFamily for LinearTailFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let beta = &block_states[0].beta;
+        let (sum, difference) = (beta[0] + beta[1] - 1.0, beta[0] - beta[1]);
+        let (loss, slope, bend) = if difference.abs() <= 1.0 {
+            (0.5 * difference * difference, difference, 1.0)
+        } else {
+            (difference.abs() - 0.5, difference.signum(), 0.0)
+        };
+        Ok(FamilyEvaluation {
+            log_likelihood: -0.5 * sum * sum - loss,
+            blockworking_sets: vec![exact_newton_block(
+                array![-sum - slope, slope - sum],
+                array![[1.0 + bend, 1.0 - bend], [1.0 - bend, 1.0 + bend]],
+            )],
+        })
+    }
+}
+
+/// From the linear part the Hessian is singular, and only the slope says where the mode is (#4592).
+#[test]
+fn a_solve_that_starts_on_a_linear_tail_finds_its_mode_4592() {
+    let spec = ParameterBlockSpec {
+        initial_beta: Some(array![25.5, -24.5]),
+        ..spec_from_dense("tail", Array2::eye(2))
+    };
+    let options = BlockwiseFitOptions { inner_tol: INNER_TOL, ..BlockwiseFitOptions::default() };
+    let result =
+        inner_blockwise_fit(&LinearTailFamily, &[spec], &[Array1::zeros(0)], &options, None)
+            .expect("the solve ends with an inner result");
+    let beta = &result.block_states[0].beta;
+    assert!(result.converged, "{beta} after {} cycles", result.cycles);
+    assert!(beta.iter().all(|value| (value - 0.5).abs() < 1e-6), "{beta}");
+}

@@ -1301,7 +1301,8 @@ mod penalized_hessian_rank_tests {
         let mut rhs = Array1::<f64>::zeros(P);
         rhs[WEAK_INDEX] = 0.25;
         let metric = Array1::<f64>::ones(P);
-        let spectrum = WhitenedHessianSpectrum::decompose(&h_penalized, &rhs, &metric)
+        let exact = Array1::zeros(P);
+        let spectrum = WhitenedHessianSpectrum::decompose(&h_penalized, &rhs, &exact, &metric)
             .expect("diagonal penalized Hessian must decompose");
         assert!(
             WEAK_CURVATURE > spectrum.numerical_floor,
@@ -1403,7 +1404,8 @@ mod joint_pcg_route_tests {
 
     fn record(hessian: &Array2<f64>, metric: &Array1<f64>) -> Option<JointPcgConditionRecord> {
         let rhs = Array1::from_elem(metric.len(), 1.0);
-        let spectrum = WhitenedHessianSpectrum::decompose(hessian, &rhs, metric)
+        let exact = Array1::zeros(metric.len());
+        let spectrum = WhitenedHessianSpectrum::decompose(hessian, &rhs, &exact, metric)
             .expect("a finite symmetric matrix decomposes");
         JointPcgConditionRecord::from_spectrum(&spectrum)
     }
@@ -1421,6 +1423,7 @@ mod joint_pcg_route_tests {
         let spectrum = WhitenedHessianSpectrum::decompose(
             &operator,
             &rhs,
+            &Array1::zeros(p),
             &Array1::from_elem(p, 1.0),
         )
         .expect("a finite symmetric matrix decomposes");
