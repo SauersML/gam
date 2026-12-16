@@ -10,7 +10,8 @@
 //! A finite latent law has no cells: `super::empirical_flex_row` sums its nodes.
 
 use super::family::BernoulliMarginalSlopeFamily;
-use super::hessian_paths::{BernoulliMarginalSlopeExactEvalCache, CachedDenestedCellMoments};
+use super::exact_eval_cache::BernoulliMarginalSlopeExactEvalCache;
+use super::hessian_paths::CachedDenestedCellMoments;
 use super::*;
 use std::borrow::Cow;
 

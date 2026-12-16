@@ -328,6 +328,60 @@ fn empirical_cell_contractions_match_the_dense_row_program_3290() {
     }
 }
 
+/// The second-correction traces read `Σ_ab G_ab·∂⁴ℓ[a, b, ·, ·]` from a root of
+/// the row Gram. The dense program contracted along each root column, summed,
+/// is the same matrix.
+#[test]
+fn empirical_fourth_trace_matches_the_dense_row_program_3290() {
+    let (row, rank) = (0usize, 3usize);
+    let (family, states) = empirical_flex_fixture(4);
+    let cache = family
+        .build_exact_eval_cache(&states)
+        .expect("empirical FLEX exact cache");
+    let primary = cache.primary.clone();
+    let r = primary.total;
+    let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
+    let grid = grid();
+    let columns: Vec<Array1<f64>> = (0..rank)
+        .map(|k| Array1::from_shape_fn(r, |axis| 0.4 - 0.15 * (((axis + 2 * k) % 5) as f64)))
+        .collect();
+    let mut root = vec![0.0; r * rank];
+    for (k, column) in columns.iter().enumerate() {
+        for (axis, &value) in column.iter().enumerate() {
+            root[axis * rank + k] = value;
+        }
+    }
+    let traced = family
+        .with_empirical_flex_row(row, &states, row_ctx, |lowered| lowered.fourth_trace(&root, rank))
+        .expect("empirical row lowering")
+        .expect("the fixture's latent law is finite");
+    let point = family
+        .primary_point_from_block_states(row, &states, &primary)
+        .expect("primary point");
+    let (q, b, beta_h, beta_w) = family.primary_point_components(&point, &primary);
+    let primary_point =
+        BernoulliMarginalSlopeFamily::intercept_primary_point(q, b, beta_h.as_ref(), beta_w.as_ref());
+    let plan = family
+        .compile_empirical_bms_row_program(
+            row,
+            &primary,
+            q,
+            b,
+            beta_h.as_ref(),
+            beta_w.as_ref(),
+            row_ctx.intercept,
+            &grid,
+        )
+        .expect("canonical empirical-flex row plan");
+    let pairs: Vec<_> = columns.iter().map(|column| (column, column)).collect();
+    let dense = dense_fourth_contracted(&plan, &primary_point, &pairs, r, rank)
+        .expect("dense fourth contractions")
+        .into_iter()
+        .reduce(|sum, fourth| sum + fourth)
+        .expect("a nonempty root");
+    assert_matches_dense("fourth trace", &traced, &dense, rank * grid.nodes.len());
+}
+
 /// The per-contraction cost record for gam#3290: the cell route and the dense
 /// row program from the issue's link width (`internal_knots = 2`) past the
 /// eight-knot default, one row, the median of nine warm calls per route, the

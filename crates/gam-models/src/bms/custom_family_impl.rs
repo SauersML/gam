@@ -1,5 +1,5 @@
 use super::cell_moment_assembly::{
-    assemble_bms_block_local_s_psi, fill_link_basis_cell_coeff_jet, fill_score_basis_cell_coeff_jet,
+    assemble_bms_block_local_s_psi,
 };
 use super::exact_eval_cache::*;
 use super::family::*;

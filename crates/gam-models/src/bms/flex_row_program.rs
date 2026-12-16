@@ -613,17 +613,6 @@ impl BmsFlexRowProgram {
         Ok(())
     }
 
-    /// Interpret the dependency-ordered directional finalizer for a backend.
-    pub(super) fn try_for_each_order3_finalizer<E>(
-        primary_count: usize,
-        direction_count: usize,
-        mut visit: impl FnMut(BmsFlexRowOrder3FinalizerNode) -> Result<(), E>,
-    ) -> Result<(), E> {
-        Self::try_for_each_order3_finalizer_phase(direction_count, |phase| {
-            Self::try_expand_order3_finalizer_phase(primary_count, phase, &mut visit)
-        })
-    }
-
     fn try_expand_order3_finalizer_phase<E>(
         primary_count: usize,
         phase: BmsFlexRowOrder3FinalizerPhase,
@@ -929,6 +918,23 @@ impl BmsFlexRowProgram {
 mod tests {
     use super::*;
 
+    /// The directional finalizer's nodes, phase by phase.
+    fn order3_finalizer_nodes(primaries: usize, directions: usize) -> Vec<BmsFlexRowOrder3FinalizerNode> {
+        let mut nodes = Vec::new();
+        BmsFlexRowProgram::try_for_each_order3_finalizer_phase(directions, |phase| {
+            BmsFlexRowProgram::try_expand_order3_finalizer_phase(
+                primaries,
+                phase,
+                &mut |node| -> Result<(), std::convert::Infallible> {
+                    nodes.push(node);
+                    Ok(())
+                },
+            )
+        })
+        .expect("the visitor never fails");
+        nodes
+    }
+
     #[test]
     fn derivative_node_stream_owns_sparse_primary_and_direction_order() {
         let active = [1, 4];
@@ -1127,16 +1133,7 @@ mod tests {
             ]
         );
 
-        let mut order3_finalizer = Vec::new();
-        BmsFlexRowProgram::try_for_each_order3_finalizer(
-            2,
-            1,
-            |node| -> Result<(), std::convert::Infallible> {
-                order3_finalizer.push(node);
-                Ok(())
-            },
-        )
-        .unwrap();
+        let order3_finalizer = order3_finalizer_nodes(2, 1);
         let mut expected_order3_finalizer = finalizer
             .iter()
             .copied()
@@ -1223,16 +1220,7 @@ mod tests {
         ]);
         assert_eq!(order3_finalizer_phases, expected_order3_phases);
 
-        let mut order3_two_directions = Vec::new();
-        BmsFlexRowProgram::try_for_each_order3_finalizer(
-            2,
-            2,
-            |node| -> Result<(), std::convert::Infallible> {
-                order3_two_directions.push(node);
-                Ok(())
-            },
-        )
-        .unwrap();
+        let order3_two_directions = order3_finalizer_nodes(2, 2);
         let mut order4_finalizer = Vec::new();
         BmsFlexRowProgram::try_for_each_order4_finalizer(
             2,
