@@ -27,7 +27,6 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use ndarray::{Array1, Array2};
 use std::hint::black_box;
 
-use gam::terms::analytic_penalties::PenaltyOp;
 use gam::terms::basis::ClosedFormPenaltyOperator;
 use gam::terms::basis::closed_form_anisotropic_pair_block;
 
