@@ -64,7 +64,7 @@ impl<R> MultistartOutcome<R> {
                 Ok(certified) => format!(
                     "seed {index} rho={:?}: certified value={:.9e}",
                     seed.to_vec(),
-                    certified.final_value()
+                    certified.compared_value()
                 ),
                 Err(error) => format!(
                     "seed {index} rho={:?}: not certified [{}]: {error}",
@@ -264,7 +264,12 @@ fn certified_run(ran: &SeedRun) -> Option<CertifiedRun<'_>> {
 /// What keep-best reads of a certified run.
 #[derive(Clone, Copy)]
 struct CertifiedRun<'a> {
+    /// What the runs are ranked by.
     value: f64,
+    /// The value on the criterion every search starts on, which is what a search that is still
+    /// running can be measured against. The two differ where each end is ranked by an average
+    /// along its own line ([`CertifiedOuterResult::compare_by`]).
+    shared: f64,
     rho: &'a Array1<f64>,
     hessian: Option<&'a Array2<f64>>,
 }
@@ -272,7 +277,8 @@ struct CertifiedRun<'a> {
 impl<'a> CertifiedRun<'a> {
     fn of(certified: &'a CertifiedOuterResult) -> Self {
         Self {
-            value: certified.final_value(),
+            value: certified.compared_value(),
+            shared: certified.shared_value(),
             rho: certified.rho(),
             hessian: certified.final_hessian(),
         }
@@ -287,7 +293,8 @@ impl<'a> CertifiedRun<'a> {
 /// that optimum is confirmed, and only a run below its value less the certificate's
 /// tolerance is read at all: that is the `floor`. Two certificates of one optimum
 /// differ by up to the tolerance they stop at, so a lower value above the floor is
-/// where a search happened to stop, not a better optimum.
+/// where a search happened to stop, not a better optimum. The floor and the values held against
+/// it are of the criterion that all searches start on.
 ///
 /// The floor also decides which seeds may be released while they search
 /// ([`SeedQuorum`]). It is set by finished seeds alone, each read after every seed
@@ -334,7 +341,7 @@ impl<'a> KeepBest<'a> {
         let Some(run) = run else {
             return;
         };
-        if self.floor.is_some_and(|floor| !(run.value < floor)) {
+        if self.floor.is_some_and(|floor| !(run.shared < floor)) {
             return;
         }
         let (best, incumbent) = match self.incumbent {
@@ -350,7 +357,7 @@ impl<'a> KeepBest<'a> {
                 .find_map(|(_, other)| same_optimum(&incumbent, other, tau))
         });
         if let Some(tolerance) = confirmed {
-            self.floor = Some(incumbent.value - tolerance);
+            self.floor = Some(incumbent.shared - tolerance);
         }
     }
 
@@ -365,7 +372,8 @@ impl<'a> KeepBest<'a> {
     /// Among the seeds read, only the incumbent can still win, since a run that is
     /// not the incumbent after its own step never becomes it. A certified run after
     /// a seed still searching cannot win at or above the floor, nor when a certified
-    /// run after it lies lower by more than any tolerance the two are compared at.
+    /// run after it lies lower by more than any tolerance the two are compared at, on the
+    /// criterion of the floor too, so that it is read whenever the first one is.
     /// The first seed's payload is needed only until some seed certifies.
     fn publishable_payloads(&self, runs: &[Option<Option<CertifiedRun<'_>>>]) -> Vec<bool> {
         let any_certified = runs.iter().any(|run| matches!(run, Some(Some(_))));
@@ -382,12 +390,15 @@ impl<'a> KeepBest<'a> {
                 Some(None) => index == 0 && !any_certified,
                 Some(Some(_)) if index < self.seeds => self.winner() == Some(index),
                 Some(Some(own)) => {
-                    self.floor.is_none_or(|floor| own.value < floor)
+                    self.floor.is_none_or(|floor| own.shared < floor)
                         && !runs[index + 1..]
                             .iter()
                             .flatten()
                             .flatten()
-                            .any(|later| displaces_for_sure(own.value, later.value))
+                            .any(|later| {
+                                displaces_for_sure(own.value, later.value)
+                                    && displaces_for_sure(own.shared, later.shared)
+                            })
                 }
             })
             .collect()
@@ -453,10 +464,10 @@ impl SeedQuorum {
 fn same_optimum(a: &CertifiedRun<'_>, b: &CertifiedRun<'_>, tau: f64) -> Option<f64> {
     let tolerance = crate::rho_optimizer::decrement_bands::DecrementTolerance {
         tau_stat: tau,
-        band_f: outer_value_agreement_bound(a.value, b.value),
+        band_f: outer_value_agreement_bound(a.shared, b.shared),
     }
     .value();
-    if !((a.value - b.value).abs() <= tolerance) || a.rho.len() != b.rho.len() {
+    if !((a.shared - b.shared).abs() <= tolerance) || a.rho.len() != b.rho.len() {
         return None;
     }
     let delta = b.rho - a.rho;
@@ -1188,7 +1199,7 @@ impl OuterProblem {
                 outcomes.len(),
                 outcomes[index]
                     .as_ref()
-                    .map(CertifiedOuterResult::final_value)
+                    .map(CertifiedOuterResult::compared_value)
                     .unwrap_or(f64::NAN),
                 started.elapsed().as_secs_f64(),
             ),

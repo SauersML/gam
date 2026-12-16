@@ -3726,7 +3726,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             let mut problem = problem.clone();
             let mut warm_cache = initial_warm_cache.clone();
             loop {
-                let (found, state) = search_once(
+                let (mut found, state) = search_once(
                     family,
                     &problem,
                     Arc::clone(&force_cold),
@@ -3737,7 +3737,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 let Some(line) = line.as_deref() else {
                     return (found, state);
                 };
-                let next = crate::next_search(line, &found, n_obs, |rho| {
+                let next = crate::next_search(line, &mut found, n_obs, |rho| {
                     evaluate_on_branch(
                         family,
                         specs,
@@ -3748,7 +3748,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                         &rho_prior,
                         EvalMode::ValueAndGradient,
                     )
-                    .map(|evaluation| evaluation.gradient)
+                    .map(|evaluation| (evaluation.objective, evaluation.gradient))
                     .map_err(|refusal| EstimationError::CustomFamily(refusal.into_trial_point()))
                 });
                 let rho = match next {
@@ -3756,7 +3756,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     Ok(None) => return (found, state),
                     Err(refusal) => return (Err(refusal), state),
                 };
-                problem = problem.with_initial_rho(rho);
+                problem = problem.again_on_its_own(rho);
                 warm_cache = state.warm_cache;
             }
         };
@@ -4190,7 +4190,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             precomputed_edf,
             canonical: Some(&canonical),
             result_specs: raw_specs,
-            penalized_objective,
+            penalized_objective: certified_outer.compared_value(),
             outer_iterations: certified_outer.iterations(),
             outer_gradient_norm: certified_outer.final_grad_norm(),
             criterion_certificate: Some(certified_outer.criterion_certificate().clone()),
@@ -4827,7 +4827,8 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
             precomputed_edf: None,
             canonical: Some(&canonical),
             result_specs: specs,
-            penalized_objective: selected_objective,
+            penalized_objective: certified_outer
+                .map_or(selected_objective, |outer| outer.compared_value()),
             outer_iterations,
             outer_gradient_norm,
             criterion_certificate,

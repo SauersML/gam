@@ -535,32 +535,40 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Surroundings<'_, F> {
 /// Where a search that ended as `found` goes on, along the line taken there; `None` where its end
 /// stands ([`gam_problem::SearchedLine::settles`]). A search refused on the Laplace criterion goes
 /// on from its best point: the hole it may have run into is not in the criterion along a line.
-/// `gradient_at` evaluates the criterion, which is over `rows` rows, at a point.
+/// `evaluate` gives value and gradient of the criterion, which is over `rows` rows, at a point.
+///
+/// An end that stands is ranked by its average, so that all ends of a multistart are, whether a
+/// search went on or not.
 pub fn next_search(
     line: &gam_problem::SearchedLine,
-    found: &Result<gam_solve::rho_optimizer::CertifiedOuterResult, EstimationError>,
+    found: &mut Result<gam_solve::rho_optimizer::CertifiedOuterResult, EstimationError>,
     rows: usize,
-    gradient_at: impl FnOnce(&Array1<f64>) -> Result<Array1<f64>, EstimationError>,
+    evaluate: impl FnOnce(&Array1<f64>) -> Result<(f64, Array1<f64>), EstimationError>,
 ) -> Result<Option<Array1<f64>>, EstimationError> {
-    let end = match found {
-        Ok(certified) => certified.rho().clone(),
+    let (end, reached) = match &*found {
+        Ok(certified) => (certified.rho().clone(), certified.final_value()),
         Err(
-            EstimationError::RemlDidNotConverge { rho_checkpoint: best, .. }
-            | EstimationError::DominatedCertifiedPlateau { incumbent_rho: best, .. },
-        ) if line.current().0.is_none() => Array1::from(best.clone()),
+            EstimationError::RemlDidNotConverge { rho_checkpoint: best, final_value: value, .. }
+            | EstimationError::DominatedCertifiedPlateau { incumbent_rho: best, incumbent_value: value, .. },
+        ) if line.current().0.is_none() => (Array1::from(best.clone()), *value),
         Err(_) => return Ok(None),
     };
+    let shared = line.first_end(reached);
     line.renew();
-    let gradient = gradient_at(&end).and_then(|gradient| {
+    let evaluated = evaluate(&end).and_then(|evaluated| {
         if line.current().1 {
             return Err(EstimationError::CustomFamily(CustomFamilyError::trial_point(
                 "the end of the search has no fit to take a line from",
             )));
         }
-        Ok(gradient)
+        Ok(evaluated)
     });
-    let left = match (found, gradient) {
-        (Ok(certified), gradient) => certified.decrease_left(&gradient?),
+    let left = match (found, evaluated) {
+        (Ok(certified), evaluated) => {
+            let (value, gradient) = evaluated?;
+            certified.compare_by(value, shared);
+            certified.decrease_left(&gradient)
+        }
         (Err(_), Ok(_)) => f64::INFINITY,
         // The refusal of the search says more than that of its best point.
         (Err(_), Err(_)) => return Ok(None),

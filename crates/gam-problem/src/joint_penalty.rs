@@ -482,6 +482,8 @@ struct LineState {
     renewing: bool,
     /// The decrease that was left at the end of the search before.
     left: Option<f64>,
+    /// The value the first search ended at, before there was a line.
+    first_end: Option<f64>,
 }
 
 impl SearchedLine {
@@ -504,6 +506,11 @@ impl SearchedLine {
         let mut state = self.state();
         state.next = Some(line);
         state.renewing = false;
+    }
+
+    /// The value the first search ended at: `value`, if that is this one.
+    pub fn first_end(&self, value: f64) -> f64 {
+        *self.state().first_end.get_or_insert(value)
     }
 
     /// Whether the end of a search stands where the criterion along the new line has a decrease of
@@ -1083,6 +1090,7 @@ mod tests {
         assert!(ends(4.0, 0.06), "more than half of what was left before");
         assert_eq!(line.current(), (Some(taken(3.0)), false), "an end that stands keeps its line");
         assert!(SearchedLine::default().settles(1e-3, 1e-3), "within the tolerance");
+        assert_eq!([line.first_end(2.0), line.first_end(1.0)], [2.0; 2]);
     }
 
     #[test]

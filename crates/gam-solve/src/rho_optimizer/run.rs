@@ -633,6 +633,12 @@ impl OuterProblem {
         self.initial_rho = Some(rho);
         self
     }
+    /// This search again, from `rho` and on a criterion of its own. The searches beside it cannot
+    /// release it any more: their values are not of that criterion.
+    pub fn again_on_its_own(mut self, rho: Array1<f64>) -> Self {
+        self.seed_release = None;
+        self.with_initial_rho(rho)
+    }
     /// Bind the exact outer Hessian measured at `theta` to this search; see
     /// [`OuterConfig::initial_curvature`].
     pub(crate) fn with_initial_curvature(mut self, theta: Array1<f64>, hessian: Array2<f64>) -> Self {
@@ -1811,6 +1817,8 @@ impl OuterResult {
 #[derive(Clone, Debug)]
 pub struct CertifiedOuterResult {
     result: OuterResult,
+    compared_value: f64,
+    shared_value: f64,
 }
 
 impl CertifiedOuterResult {
@@ -1854,7 +1862,11 @@ impl CertifiedOuterResult {
                 certificate.summary()
             ));
         }
-        Ok(Self { result })
+        Ok(Self {
+            compared_value: result.final_value,
+            shared_value: result.final_value,
+            result,
+        })
     }
 
     /// Exact optimizer-owned hyperparameter vector covered by the certificate.
@@ -1868,6 +1880,24 @@ impl CertifiedOuterResult {
 
     pub fn final_value(&self) -> f64 {
         self.result.final_value
+    }
+
+    /// The value that ranks this end among those of other searches: [`Self::final_value`], unless
+    /// [`Self::compare_by`] gave another.
+    pub fn compared_value(&self) -> f64 {
+        self.compared_value
+    }
+
+    /// The value reached on the criterion that every search of the model starts on.
+    pub fn shared_value(&self) -> f64 {
+        self.shared_value
+    }
+
+    /// Ranks this end by `compared`, a better value than the search itself had, where the search
+    /// reached `shared` on the criterion that all of them start on.
+    pub fn compare_by(&mut self, compared: f64, shared: f64) {
+        self.compared_value = compared;
+        self.shared_value = shared;
     }
 
     pub fn final_grad_norm(&self) -> Option<f64> {

@@ -4223,7 +4223,7 @@ where
         let problem =
             crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
 
-        let found = {
+        let mut found = {
             let seed_inner_beta = &mut seed_inner_beta_fn;
             let eval_outer = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
                               theta: &Array1<f64>,
@@ -4488,7 +4488,7 @@ where
         };
         // An end that stands keeps the terminal evaluation it was certified with.
         let terminal_mode = state.terminal_mode.take();
-        let next = gam_custom_family::next_search(line, &found, n_total, |theta| {
+        let next = gam_custom_family::next_search(line, &mut found, n_total, |theta| {
             state.ensure_theta(theta)?;
             (*exact_fn_cell.borrow_mut())(
                 theta,
@@ -4497,7 +4497,7 @@ where
                 gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueAndGradient,
                 None,
             )
-            .map(|evaluation| evaluation.gradient)
+            .map(|evaluation| (evaluation.objective, evaluation.gradient))
             .map_err(|error| error.into_trial_error("the end of the search along a new line"))
         })?;
         let Some(theta) = next else {
