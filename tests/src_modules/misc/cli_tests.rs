@@ -909,10 +909,7 @@ mod saved_survival_marginal_slope_test_support {
             1e-12,
             64,
             64,
-        )
-        // Top-level CLI entry returns Result<_, String>; stringify the typed
-        // monotone-root error here to keep the surrounding pipeline uniform.
-        .map_err(|e| e.to_string())?;
+        )?;
         let (root, residual) = (solution.root, solution.residual);
         let target_survival = gam::probability::normal_cdf(-q);
         let tail_mass = target_survival.min(1.0 - target_survival).max(0.0);

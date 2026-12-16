@@ -38,7 +38,6 @@ pub mod joint_penalty;
 mod linear_constraints;
 pub mod log_strength;
 pub mod model_spec;
-pub mod monotone_root_error;
 pub mod outer_subsample;
 pub mod penalty_coordinate;
 pub mod penalty_matrix;
@@ -165,7 +164,6 @@ pub use log_strength::{
     validate_log_strength,
     validate_log_strengths,
 };
-pub use monotone_root_error::MonotoneRootError;
 pub use penalty_coordinate::{
     PenaltyCoordinate, ProjectedBlockRoot, project_block_root_out_of_null_directions,
 };
