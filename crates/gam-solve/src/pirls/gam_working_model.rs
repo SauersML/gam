@@ -664,12 +664,6 @@ impl<'a> GamWorkingModel<'a> {
             DesignMatrix::Dense(x) if x.is_materialized_dense() => {
                 let p = x.ncols();
                 let x_dense = x.to_dense_arc();
-                // Reuse workspace hessian buffer to avoid per-iteration allocation.
-                if workspace.hessian_buf.nrows() != p || workspace.hessian_buf.ncols() != p {
-                    workspace.hessian_buf = Array2::zeros((p, p).f());
-                } else {
-                    workspace.hessian_buf.fill(0.0);
-                }
                 if gam_gpu::cuda_selected()
                     .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
                 {
@@ -730,26 +724,7 @@ impl<'a> GamWorkingModel<'a> {
                     .require_supported()
                     .map_err(EstimationError::InvalidInput)?;
                 gpu_decision.log();
-                if weights.iter().any(|&w| w < 0.0) {
-                    // Observed-information assembly may have signed row
-                    // weights.  Use Xᵀ(WX) exactly; never sqrt/clip.
-                    PirlsWorkspace::add_dense_xtwx_signed(
-                        weights,
-                        x_dense.as_ref(),
-                        &mut workspace.hessian_buf,
-                    );
-                } else {
-                    // All weights are non-negative; the shared dense helper
-                    // computes Xᵀ·diag(w)·X directly without sqrt/clip.
-                    PirlsWorkspace::add_dense_xtwx_signed(
-                        weights,
-                        x_dense.as_ref(),
-                        &mut workspace.hessian_buf,
-                    );
-                }
-                // Move the buffer out instead of cloning — saves O(p²) memcpy.
-                // Next call will reallocate (same cost as the existing zero-fill).
-                Ok(std::mem::take(&mut workspace.hessian_buf))
+                Ok(crate::estimate::reml::assembly::xt_diag_x_dense(&x_dense, weights))
             }
             // Observed-Hessian assembly: working weights may be signed
             // (binomial + cloglog, Gamma + identity, etc.). Route through the

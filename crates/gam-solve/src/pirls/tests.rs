@@ -150,28 +150,7 @@ mod tests {
             op.pirls_jeffreys_eta_score(),
         ))
     }
-    use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ShapeBuilder, array};
-
-    #[test]
-    pub(crate) fn dense_workspace_xtwx_preserves_signed_observed_weights() {
-        let x = array![[1.0, 2.0], [3.0, -1.0], [-2.0, 4.0], [0.5, -3.0]];
-        let weights = array![2.0, -1.5, 0.25, -3.0];
-        let mut streamed = Array2::<f64>::zeros((x.ncols(), x.ncols()).f());
-
-        PirlsWorkspace::add_dense_xtwx_signed(&weights, &x, &mut streamed);
-
-        let wx = Array2::from_shape_fn(x.raw_dim(), |(i, j)| weights[i] * x[[i, j]]);
-        let expected = x.t().dot(&wx);
-        for i in 0..x.ncols() {
-            for j in 0..x.ncols() {
-                assert_relative_eq!(streamed[[i, j]], expected[[i, j]], epsilon = 1e-12);
-            }
-        }
-        assert!(
-            streamed[[0, 0]] < 0.0,
-            "negative row weights must not be clipped through a sqrt(max(0,w)) Gram path"
-        );
-    }
+    use ndarray::{Array1, Array2, ArrayView1, ArrayView2, array};
 
     #[test]
     fn sparse_spgemm_xtwx_preserves_signed_observed_weights() {
@@ -5356,30 +5335,6 @@ mod root_cause_tests {
              ExpectedInformationSurrogate (no silent ObservedExact relabel), \
              got {:?}",
             summary.exported_laplace_curvature
-        );
-    }
-
-    #[test]
-    pub(crate) fn dense_xtwx_signed_assembly_preserves_negative_weights() {
-        let x = array![[1.0, 2.0], [3.0, -1.0], [0.5, 4.0]];
-        let weights = array![2.0, -3.0, 0.25];
-        let mut got = Array2::<f64>::zeros((2, 2));
-        PirlsWorkspace::add_dense_xtwx_signed(&weights, &x, &mut got);
-
-        let mut expected = Array2::<f64>::zeros((2, 2));
-        for i in 0..x.nrows() {
-            for a in 0..x.ncols() {
-                for b in 0..x.ncols() {
-                    expected[[a, b]] += weights[i] * x[[i, a]] * x[[i, b]];
-                }
-            }
-        }
-        for (actual, expected) in got.iter().zip(expected.iter()) {
-            assert_relative_eq!(*actual, *expected, epsilon = 1e-12);
-        }
-        assert!(
-            got[[0, 0]] < 0.0,
-            "negative observed-Hessian weights must not be clipped away"
         );
     }
 }

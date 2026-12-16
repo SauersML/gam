@@ -28,7 +28,7 @@ use gam_linalg::faer_ndarray::{
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_linalg::utils::{StableSolver, array_is_finite, inf_norm};
 use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink};
-use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ShapeBuilder};
+use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
 use std::sync::Arc;
 
 /// Once-built, hyperparameter-invariant length-`n` row carrier for a
@@ -343,38 +343,11 @@ pub(super) fn solve_penalized_least_squares_implicit(
         }
         cache.xtwx_orig.clone()
     } else {
-        let weights_owned = weights.to_owned();
-        match x_original {
-            // Only materialized dense designs can use the shared dense assembly path.
-            // Lazy operator-backed dense designs route to diag_xtw_x like sparse.
-            DesignMatrix::Dense(x_dense) if x_dense.is_materialized_dense() => {
-                let p = x_dense.ncols();
-                let x_dense = x_dense.to_dense_arc();
-                if workspace.hessian_buf.nrows() != p || workspace.hessian_buf.ncols() != p {
-                    workspace.hessian_buf = Array2::zeros((p, p).f());
-                } else {
-                    workspace.hessian_buf.fill(0.0);
-                }
-                PirlsWorkspace::add_dense_xtwx_signed(
-                    &weights_owned,
-                    x_dense.as_ref(),
-                    &mut workspace.hessian_buf,
-                );
-                std::mem::take(&mut workspace.hessian_buf)
-            }
-            _ => {
-                // Operator-form fallback: sparse designs and lazy operator-backed
-                // dense designs cannot be densified, so route through the signed
-                // XᵀWX operator.
-                gam_linalg::matrix::xt_diag_x_signed(
-                    x_original,
-                    gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&weights_owned)
-                        .map_err(EstimationError::InvalidInput)?,
-                )
-                .map(|h| h.to_dense())
-                .map_err(EstimationError::InvalidInput)?
-            }
-        }
+        super::gam_working_model::GamWorkingModel::compute_xtwx_blas(
+            workspace,
+            x_original,
+            &weights.to_owned(),
+        )?
     };
     let xtwx_orig_asym = max_symmetric_asymmetry(&xtwx_orig);
     let xtwx_transformed = if let Some(transform) = transform {
