@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
+  They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
+  test. Where the curvature at the fit does not allow a test, the row says so and has no p-value: 17
+  of 80 simulated fits without an effect.
+- **A survival location-scale fit can search the length scale of a spatial term** (gam#3201). Its
+  criterion now has the exact derivatives of the designs that move with the length scale.
 - **The gradient of the smoothing criterion no longer counts a penalized direction once too often.**
   With several penalties on the same coefficients, one form of the gradient used the assembled sum
   of the penalties. Beside a large smoothing parameter that sum loses weak directions, and each one
