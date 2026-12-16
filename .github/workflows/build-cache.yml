@@ -44,20 +44,14 @@ name: Build cache (session warm start)
 # entry's mtime on every hit), so the artifact tracks current main instead of
 # growing without bound.
 #
-# CONCURRENCY. `cancel-in-progress: false`, deliberately: main takes a push every
-# few minutes and a cold build takes far longer, so cancelling superseded runs
-# would mean no run ever finishes (the failure recorded in wheel-nightly.yml:
-# 19 of 20 runs cancelled). With false, GitHub keeps the running build and
-# coalesces every pending push down to the newest one: at most one running and
-# one waiting.
-#
 # This workflow never publishes anything; it only uploads a 7-day run artifact.
 
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - 'bench/gha_results/**'
+  # Daily: dependency entries, which are most of the value, change only with
+  # Cargo.lock or the toolchain, and a build after every push held a runner for
+  # half an hour each time.
+  schedule:
+    - cron: '0 10 * * *'
   workflow_dispatch:
 
 concurrency:
