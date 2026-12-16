@@ -470,7 +470,7 @@ pub struct ParametricResidualizationChart {
     /// `R`, `q × k`.
     pub correction: Array2<f64>,
     /// Set when a search moved, on a frozen spec, the basis parameters of the smooth or of one
-    /// whose columns are in `C` ([`TermCollectionSpec::basis_moved`]). `T` stays, but `R` is a
+    /// whose columns are in `C` (`TermCollectionSpec::basis_moved`). `T` stays, but `R` is a
     /// function of both designs: the old one leaves a block orthogonal to nothing (#2747,
     /// #3171). A stale `R` is derived again on the rows being built, which are the training
     /// rows whenever a search moved something. Never saved.
