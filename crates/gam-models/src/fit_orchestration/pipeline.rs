@@ -380,6 +380,9 @@ fn fit_standard(
         Some(fit) => fit,
         None => fit_standard_past_exact_gaussian_boundary(request, realized_design)?,
     };
+    notes
+        .advisories
+        .extend(falling_link::falling_link_notes(&fit, prior_weights.view()));
     let tests = drivers::variance_component_test_records(&fit.design, &fit.fit);
     fit.fit.artifacts.random_effect_tests = tests.random_effect;
     fit.fit.artifacts.linear_term_tests = tests.linear_term;

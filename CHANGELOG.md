@@ -28,11 +28,13 @@
 - **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
   start for all causes, where the marginal likelihood can have no value, and were then refused.
 
-- **Survival marginal-slope fits are refused as "not identified" on the fitted model only.** The check
-  also refused smoothing parameters that the search only passed through, most often its first point,
-  so fits whose optimum passes the check easily were never reached. Of 40 simulated fits with two
-  event types and 300 or 3,000 people, 2 were accepted before and 12 are now. Most of the others
-  stop before their search begins.
+- **Survival marginal-slope fits are refused less often.** The check for a model that is "not
+  identified" now reads the fitted model only. It also refused smoothing parameters that the search
+  only passed through, most often its first point. And a fresh fit starts its coefficients at a
+  log-normal fit without covariates; the old start ignored that events need a rising time trend. Of
+  40 simulated fits with two event types and 300 or 3,000 people, 2 were accepted before, 12 with
+  the first change and 17 with both. Of the other 23, 10 find no optimum of the coefficients, 7 take
+  over five minutes, and 6 end at a point that is no valid fit.
 
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
@@ -266,6 +268,22 @@
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
   71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
+- **A fit with a flexible link says where its link falls.** The learned link can turn downwards, so
+  that a larger linear predictor gives a smaller probability. The fit now looks for this, exactly
+  and over the whole link, and its notes name the ranges, those inside the data apart from those
+  beyond it. The cure, a link that cannot fall, is not in yet (#4630).
+- **A constrained fit's published mean no longer leaves its constraints** (gam#3228). Truncating
+  the posterior moves its mean, and could carry it across a constraint that was slack at the mode
+  and had therefore been left out of the truncation. Such rows are now judged again at the
+  truncated mean and join the truncation when it brings them to their wall. Means and intervals of
+  those fits change.
+- **A constrained survival location-scale fit predicts where rounding used to refuse it.** The
+  covariance left after removing the constrained directions was formed by subtraction, and came
+  out indefinite where those directions carried nearly all the variance. It is now formed as a
+  Gram matrix.
+- **A binomial location-scale fit refuses an intercept-only log-sigma again** (gam#3879), such as
+  `noise_formula="1"`. A constant sigma is only the scale of the threshold, so there is nothing to
+  fit. It is still accepted with a known log-sigma offset that varies by row.
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
   value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
@@ -375,6 +393,9 @@
 - **A single-hazard survival fit reports its marginal likelihood as `reml_score`.** The field held
   the penalized negative log-likelihood, which does not compare models with different smoothing.
   `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
+  The marginal likelihood needs a positive definite Hessian, so a fit without smoothing is now
+  refused when it ends at a point without one. A column that repeats another is no such case: the
+  marginal likelihood is then the one of the fit without that column.
 
 - **A saved survival surface whose grid starts after time zero is interpolated from the origin**,
   where survival is one. It used to read survival one all the way up to its first knot.
