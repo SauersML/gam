@@ -141,7 +141,7 @@ mod tests {
     fn directions_a_heavy_penalty_hides_are_counted() {
         let curvature = second_differences(4);
         let root = array![[1.0, 2.0, 3.0, 5.0]];
-        for lambda in [1.0, 1e8, 1e16, 1e20] {
+        for lambda in [1.0_f64, 1e8, 1e16, 1e20] {
             let exact = 5.0_f64.ln() + (78.8 * lambda).ln_1p();
             let full = full_logdet(&curvature, &[WeightedRoot { lambda, root: &root, start: 0 }])
                 .expect("positive definite");

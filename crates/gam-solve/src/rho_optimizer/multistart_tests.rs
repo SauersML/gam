@@ -4,16 +4,20 @@
 use super::*;
 use ndarray::array;
 
-/// The fixtures' criteria leave nothing out.
+/// The shortfall of a criterion that counts every direction at every point.
+fn nothing_left_out(rho: &[f64]) -> Option<CriterionShortfall> {
+    rho.iter().all(|value| !value.is_nan()).then_some(CriterionShortfall::NONE)
+}
+
 impl SeedState for () {
-    fn shortfall_at(&self, _: &[f64]) -> Option<CriterionShortfall> {
-        Some(CriterionShortfall::NONE)
+    fn shortfall_at(&self, rho: &[f64]) -> Option<CriterionShortfall> {
+        nothing_left_out(rho)
     }
 }
 
 impl SeedState for Vec<f64> {
-    fn shortfall_at(&self, _: &[f64]) -> Option<CriterionShortfall> {
-        Some(CriterionShortfall::NONE)
+    fn shortfall_at(&self, rho: &[f64]) -> Option<CriterionShortfall> {
+        nothing_left_out(rho)
     }
 }
 
@@ -485,8 +489,8 @@ fn a_certified_run_that_another_start_ended_below_is_refused() {
 struct Lacking(Option<CriterionShortfall>);
 
 impl SeedState for Lacking {
-    fn shortfall_at(&self, _: &[f64]) -> Option<CriterionShortfall> {
-        self.0
+    fn shortfall_at(&self, rho: &[f64]) -> Option<CriterionShortfall> {
+        nothing_left_out(rho).and(self.0)
     }
 }
 
@@ -937,8 +941,8 @@ impl CountedPayload {
 }
 
 impl SeedState for CountedPayload {
-    fn shortfall_at(&self, _: &[f64]) -> Option<CriterionShortfall> {
-        Some(CriterionShortfall::NONE)
+    fn shortfall_at(&self, rho: &[f64]) -> Option<CriterionShortfall> {
+        nothing_left_out(rho)
     }
 }
 
