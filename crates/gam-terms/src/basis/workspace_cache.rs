@@ -944,9 +944,7 @@ fn spherical_center_dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 /// have the SAME profile, which is what makes it a legal tie-break key: it
 /// depends on neither the frame nor the row order.
 ///
-/// The tie-break machinery itself — extremum-then-refine, one `O(n log n)`
-/// profile per candidate serving both the choice and the class filter, none at
-/// all for a lone candidate — is shared with the Euclidean twin
+/// The tie-break machinery itself is shared with the Euclidean twin
 /// ([`select_thin_plate_knots`]) in [`crate::basis::invariant_tie_break`]. Only
 /// the pairwise scalar differs: a dot product here, a squared distance there.
 fn resolve_spherical_profile_tie<F>(
@@ -960,6 +958,10 @@ where
     resolve_sorted_profile_tie(
         units.len(),
         tied,
+        |a, b| {
+            let mut axes = units[a].iter().zip(&units[b]).map(|(x, y)| x.total_cmp(y));
+            axes.find(|ordering| ordering.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+        },
         |anchor, row| spherical_center_dot(&units[anchor], &units[row]),
         on_profile_builds,
     )
