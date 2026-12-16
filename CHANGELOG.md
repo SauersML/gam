@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **A Gaussian fit's coefficients stay right when the smoothing is very heavy.** A direct solve
+  of the penalized least-squares system loses digits of the data's part once a smoothing
+  parameter is large. The coefficients then missed the minimum, and the criterion that chooses
+  the smoothing was too high: by 0.12 at `ln lambda = 40` and by 0.22 at 41 on a straight line
+  with 100,000 rows, where it has to be right to 5e-6. The solution is now refined with the
+  factorization it came from until what is left is below rounding. Where one solve was enough,
+  the coefficients don't change.
+
 - **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
   wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
   threw away the lowest range it had visited when no search could certify it. On five test curves
@@ -204,6 +212,28 @@
   not. Recording a binomial location-scale noise covariate in units 1000× smaller grew it from
   5.3e-11 to 6.1e-2, and the outer search stopped at a different point. The bound is now the
   Cholesky factorization's componentwise one, which does not move with units.
+
+- **A factor stored as numbers in a Parquet file can be used for prediction.** A model with
+  `group(region)` could be fitted to a Parquet file with an integer column `region`, but every
+  prediction, diagnosis or report from such a file was refused because "the data column is
+  numeric".
+
+- **Text columns of a Parquet file have the same level order as in a CSV file.** They kept the
+  order in which the labels occur, so a factor could have another reference level than the same
+  data in a CSV file. A model fitted again from Parquet can change its reference level.
+
+- Decimal columns of Arrow tables and Parquet files are read as numbers instead of being refused.
+  An empty label among the records of a prediction is a level the fit never saw, as it already is
+  in a file.
+
+- **Yes/no fits take about a quarter to a third of the time** (gam#4595). Measured with one thread
+  and one run each: three data sets of 3,000 rows with one smooth went from 28.2 to 9.4 s, from
+  36.3 to 10.2 s and from 111.6 to 29.5 s, and a probit fit of 200,000 rows with three smooths went
+  from 4,177 to 1,106 s. Basis sizes are the same, and predictions differ only by rounding.
+
+- **A grouped binomial row no longer stops a fit when its fitted mean equals the observed share.**
+  With a link other than logit, that row's deviance, which is zero there, could round below zero,
+  and the row was refused.
 
 - **A spatial smooth whose length scale was optimized predicts new rows correctly again.** When
   the length-scale search accepted a new scale, the fitted model kept a term specification whose

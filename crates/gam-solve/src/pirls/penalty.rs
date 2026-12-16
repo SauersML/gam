@@ -1,16 +1,10 @@
-use faer::sparse::SparseRowMat;
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av};
-use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
 /// Coordinate frame for PIRLS inner iteration.
 pub(crate) enum WorkingCoordinateDesign {
     OriginalSparseNative,
-    TransformedExplicit {
-        x_transformed: DesignMatrix,
-        x_csr: Option<SparseRowMat<usize, f64>>,
-    },
     TransformedImplicit {
         transform: WorkingReparamTransform,
     },
@@ -37,6 +31,14 @@ impl WorkingReparamTransform {
     pub(super) fn materialize_dense(&self) -> Array2<f64> {
         match self {
             Self::Dense(qs) => qs.as_ref().clone(),
+        }
+    }
+
+    /// Bounds on the columns of `X Qs` from the norms of those of `X`, without the cancellation
+    /// between them: the scale of the rounding in [`Self::conjugate_matrix`] of their Gram.
+    pub(super) fn column_norms(&self, norms: &Array1<f64>) -> Array1<f64> {
+        match self {
+            Self::Dense(qs) => fast_atv(&qs.mapv(f64::abs), norms),
         }
     }
 
@@ -79,61 +81,29 @@ impl PirlsPenalty {
     /// Reparameterized dense penalties store mutually orthogonal spectral-root
     /// rows, so their squared row norms are exactly the represented positive
     /// eigenvalues.
-    pub(super) fn requires_root_solve(&self, stabilizing_floor: f64) -> bool {
+    pub(super) fn requires_root_solve(&self) -> bool {
+        let (least, most) = self
+            .root()
+            .rows()
+            .into_iter()
+            .map(|row| row.dot(&row))
+            .filter(|&energy| energy > 0.0)
+            .fold((f64::INFINITY, 0.0_f64), |(least, most), energy| {
+                (least.min(energy), most.max(energy))
+            });
+        most.is_infinite() || most / least > f64::EPSILON.sqrt().recip()
+    }
+
+    pub(super) fn root(&self) -> &Array2<f64> {
         let Self::Dense { e_transformed, .. } = self;
-        let mut min_positive = if stabilizing_floor.is_finite() && stabilizing_floor > 0.0 {
-            stabilizing_floor
-        } else {
-            f64::INFINITY
-        };
-        let mut max_energy = if stabilizing_floor.is_finite() && stabilizing_floor > 0.0 {
-            stabilizing_floor
-        } else {
-            0.0
-        };
-        for row in e_transformed.rows() {
-            let energy = row.dot(&row);
-            if energy.is_infinite() {
-                return true;
-            }
-            if energy > 0.0 && energy.is_finite() {
-                min_positive = min_positive.min(energy);
-                max_energy = max_energy.max(energy);
-            }
-        }
-        min_positive.is_finite() && max_energy / min_positive > f64::EPSILON.sqrt().recip()
+        e_transformed
     }
 
-    pub(super) fn write_root_rows(&self, out: &mut Array2<f64>, first_row: usize) {
-        match self {
-            Self::Dense { e_transformed, .. } => {
-                let end = first_row + e_transformed.nrows();
-                out.slice_mut(ndarray::s![first_row..end, ..])
-                    .assign(e_transformed);
-            }
-        }
-    }
-
-    /// Write the penalty residual `q = E beta` whose normal-equation image is
-    /// the exact penalty gradient: `E' q = S beta`.
-    ///
-    /// Keeping this residual in root space lets the stiff-penalty PIRLS path
-    /// solve the augmented least-squares problem directly. Forming `S beta` in
-    /// coefficient space first would lose precisely the stationarity digits
-    /// that the root solve is meant to preserve.
-    pub(super) fn write_root_residual(
-        &self,
-        beta: &Array1<f64>,
-        out: &mut Array1<f64>,
-        first_row: usize,
-    ) {
-        match self {
-            Self::Dense { e_transformed, .. } => {
-                let e_beta = fast_av(e_transformed, beta);
-                out.slice_mut(ndarray::s![first_row..first_row + e_beta.len()])
-                    .assign(&e_beta);
-            }
-        }
+    /// The penalty residual `q = E beta`, whose normal-equation image is the exact
+    /// penalty gradient: `E' q = S beta`. Forming `S beta` first would lose the
+    /// stationarity digits that the root solve preserves.
+    pub(super) fn root_residual(&self, beta: &Array1<f64>) -> Array1<f64> {
+        fast_av(self.root(), beta)
     }
 
     pub(super) fn add_to_hessian(&self, hessian: &mut Array2<f64>) {
@@ -180,7 +150,7 @@ impl PirlsPenalty {
 #[cfg(test)]
 mod tests {
     use super::PirlsPenalty;
-    use ndarray::{Array1, array};
+    use ndarray::array;
 
     #[test]
     fn dense_penalty_value_and_gradient_use_the_psd_root() {
@@ -212,15 +182,18 @@ mod tests {
             e_transformed: array![[1.0e3, 0.0], [0.0, 1.0]],
         };
 
-        assert!(stiff.requires_root_solve(0.0));
-        assert!(!ordinary.requires_root_solve(0.0));
+        assert!(stiff.requires_root_solve());
+        assert!(!ordinary.requires_root_solve());
 
+        // One stiff direction has no second penalty scale to lose. Off the
+        // coordinate axes the assembled sum still rounds the data's curvature
+        // beside it, which slows the last steps but not the fixed point: the
+        // gradient goes through the root.
         let rank_one = PirlsPenalty::Dense {
             s_transformed: array![[1.0e10, 1.0e10], [1.0e10, 1.0e10]],
             e_transformed: array![[1.0e5, 1.0e5]],
         };
-        assert!(rank_one.requires_root_solve(1.0));
-        assert!(!rank_one.requires_root_solve(1.0e4));
+        assert!(!rank_one.requires_root_solve());
     }
 
     #[test]
@@ -231,10 +204,7 @@ mod tests {
             e_transformed: root.clone(),
         };
         let beta = array![0.25, -0.75];
-        let mut residual = Array1::<f64>::zeros(4);
-
-        penalty.write_root_residual(&beta, &mut residual, 2);
-        let mapped = root.t().dot(&residual.slice(ndarray::s![2..]).to_owned());
+        let mapped = root.t().dot(&penalty.root_residual(&beta));
 
         assert_eq!(mapped, penalty.apply(&beta));
     }
