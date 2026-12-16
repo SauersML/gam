@@ -4541,10 +4541,9 @@ where
             rows: n as usize,
         })
     } else {
-        WorkingResidual::of(
-            pirls_res.solveweights.view(),
-            pirls_res.likelihood_score().view(),
-        )
+        let scores =
+            &pirls_res.solveweights * &(&pirls_res.solveworking_response - &pirls_res.final_eta);
+        WorkingResidual::of(pirls_res.solveweights.view(), scores.view())
     };
     let inference = opts.compute_inference.then(|| FitInference {
         edf_by_block,
