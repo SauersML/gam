@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::test_support::{
-    certified_mode, exact_newton_block, outerobjectivegradienthessian_labeled,
+    certified_mode, exact_newton_block, label_layout, outerobjectivegradienthessian_labeled,
+    penalized_coefficient,
 };
 use gam_linalg::matrix::{FiniteSignedWeightsView, SymmetricMatrix};
 use gam_problem::test_support::spec_from_dense;
@@ -295,7 +296,6 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
 
 use approx::assert_relative_eq;
 use faer::sparse::{SparseColMat, Triplet};
-use gam_linalg::faer_ndarray::fast_av;
 use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, Array2, array};
 
@@ -1266,7 +1266,6 @@ pub(crate) fn inner_workspace_prevalidation_reuses_cycle0_hessian_without_family
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
 
@@ -1532,7 +1531,6 @@ fn declared_dense_quartic_specs() -> Vec<ParameterBlockSpec> {
 fn declared_dense_quartic_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         inner_tol: 1e-11,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     }
 }
@@ -2935,8 +2933,6 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_drive_profiled_outer_hes
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
     let options = BlockwiseFitOptions {
-        use_outer_hessian: true,
-        compute_covariance: false,
         inner_max_cycles: 1,
         ..BlockwiseFitOptions::default()
     };
@@ -2992,8 +2988,6 @@ pub(crate) fn nonconverged_inner_refuses_profile_derivatives() {
         &family,
         &declared_dense_quartic_specs(),
         &BlockwiseFitOptions {
-            use_outer_hessian: true,
-            compute_covariance: false,
             inner_max_cycles: 1,
             ..BlockwiseFitOptions::default()
         },
@@ -3028,7 +3022,6 @@ fn an_uncertified_fixed_lambda_fit_records_its_cycle_budget_2943() {
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
         inner_tol: 1e-11,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let refusal = match fit_custom_family_fixed_log_lambdas(
@@ -3176,8 +3169,6 @@ pub(crate) fn generic_single_block_fallback_includes_nonzero_d2h_drift() {
     };
     let options = BlockwiseFitOptions {
         inner_tol: 1e-11,
-        use_outer_hessian: true,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let penalty_counts = vec![1];
@@ -3254,7 +3245,6 @@ fn cached_mode_is_corrected_when_the_requested_accuracy_tightens_979() {
     }];
     let loose_options = BlockwiseFitOptions {
         inner_tol: 1e-2,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let rho = array![0.0];
@@ -3930,7 +3920,6 @@ fn infeasible_warm_seed_is_seated_inside_this_evaluations_constraints_2714() {
     };
     let options = BlockwiseFitOptions {
         inner_tol: 1e-10,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let seed_at = |beta: f64| ConstrainedWarmStart {
@@ -4573,7 +4562,6 @@ fn a_count_capped_inner_solve_never_publishes_a_certificate_above_its_target_262
         let options = BlockwiseFitOptions {
             inner_max_cycles: 12,
             inner_tol: 1e-6,
-            compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
         let result = inner_blockwise_fit(
@@ -4627,7 +4615,6 @@ fn a_decrement_at_the_step_floor_never_certifies_a_mode_above_its_target_2627() 
     let options = BlockwiseFitOptions {
         inner_max_cycles: 6,
         inner_tol: 1e-6,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let result = inner_blockwise_fit(
@@ -4675,7 +4662,6 @@ fn a_head_never_settles_above_its_residual_target_at_decrement_resolution_2627()
         let options = BlockwiseFitOptions {
             inner_max_cycles: 6,
             inner_tol: 1e-6,
-            compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
         let result = inner_blockwise_fit(
@@ -4735,7 +4721,6 @@ fn a_revoked_settlement_is_never_re_marked_without_a_step_2627() {
         let options = BlockwiseFitOptions {
             inner_max_cycles: 40,
             inner_tol: 1e-6,
-            compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
         let result = inner_blockwise_fit(
@@ -4794,7 +4779,6 @@ fn a_correction_the_line_search_rejects_is_refused_not_certified_at_an_unchanged
     let options = BlockwiseFitOptions {
         inner_max_cycles: 30,
         inner_tol: 1e-6,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let outcome = inner_blockwise_fit(
@@ -4851,7 +4835,6 @@ fn a_mode_marked_without_a_step_is_settled_on_its_own_residual_2627() {
         let options = BlockwiseFitOptions {
             inner_max_cycles: 40,
             inner_tol: 1e-6,
-            compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
         let result = inner_blockwise_fit(
@@ -5359,17 +5342,8 @@ pub(crate) fn certified_test_outer(
 
 #[test]
 pub(crate) fn owned_mode_outer_finalizer_rejects_certified_objective_mismatch() {
-    let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("certified_fixed_rho", array![[1.0]])
-    }];
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let specs = vec![penalized_coefficient("certified_fixed_rho")];
+    let options = BlockwiseFitOptions::default();
     let selected_theta = array![0.0];
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let owned = evaluate_custom_family_joint_hyper_owned(
@@ -5410,13 +5384,7 @@ pub(crate) fn owned_mode_outer_finalizer_rejects_certified_objective_mismatch() 
 /// Before #2677 this entry published no correction at all.
 #[test]
 pub(crate) fn owned_mode_certified_fit_mints_the_smoothing_correction_2677() {
-    let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("owned_mode_correction", array![[1.0]])
-    }];
+    let specs = vec![penalized_coefficient("owned_mode_correction")];
     let family = OneBlockGaussianFamily { y: array![1.0] };
     let options = BlockwiseFitOptions {
         compute_covariance: true,
@@ -5476,17 +5444,8 @@ pub(crate) fn owned_mode_certified_fit_mints_the_smoothing_correction_2677() {
 
 #[test]
 pub(crate) fn terminal_mode_binding_rejects_gradient_substitution() {
-    let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("terminal_gradient_identity", array![[1.0]])
-    }];
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let specs = vec![penalized_coefficient("terminal_gradient_identity")];
+    let options = BlockwiseFitOptions::default();
     let theta = array![0.0];
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let owned = evaluate_custom_family_joint_hyper_owned(
@@ -5532,13 +5491,8 @@ pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalti
         initial_beta: Some(array![0.0]),
         ..spec_from_dense("tied_terminal_rho", array![[1.0]])
     }];
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
-    let penalty_counts = validate_blockspecs(&specs).expect("valid tied penalties");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid tied layout");
+    let options = BlockwiseFitOptions::default();
+    let layout = label_layout(&specs);
     assert_eq!(layout.initial_rho, array![0.25]);
     let theta = array![-0.375];
     let eval = outerobjectivegradienthessian_labeled(
@@ -5590,13 +5544,8 @@ pub(crate) fn rejected_outer_trial_never_displaces_the_incumbent_mode_2668() {
             [1.0, 1.0],
         ])
     }];
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
-    let penalty_counts = validate_blockspecs(&specs).expect("valid incumbent-seed spec");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid incumbent-seed layout");
+    let options = BlockwiseFitOptions::default();
+    let layout = label_layout(&specs);
     let accepted_steps = Arc::new(AtomicUsize::new(0));
     let mut state = CustomOuterState::new_with_cold_signal(
         None,
@@ -5862,21 +5811,10 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
     let family = ActiveJeffreysQuadraticFamily {
         evaluations: Arc::new(AtomicUsize::new(0)),
     };
-    let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("active_jeffreys", array![[1.0]])
-    }];
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let specs = vec![penalized_coefficient("active_jeffreys")];
+    let options = BlockwiseFitOptions::default();
     let rho = array![0.0];
-    let penalty_counts = validate_blockspecs(&specs).expect("valid test block");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid labeled layout");
+    let layout = label_layout(&specs);
     let flat = outerobjectivegradienthessian_labeled(
         &family,
         &specs,
@@ -5958,20 +5896,9 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
 
 #[test]
 pub(crate) fn failed_terminal_probe_clears_stale_owned_mode() {
-    let specs = vec![ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("failed_terminal_probe", array![[1.0]])
-    }];
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
-    let penalty_counts = validate_blockspecs(&specs).expect("one penalty");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("one outer coordinate");
+    let specs = vec![penalized_coefficient("failed_terminal_probe")];
+    let options = BlockwiseFitOptions::default();
+    let layout = label_layout(&specs);
     let criterion = crate::outer_search::OuterCriterion {
         specs: &specs,
         options: &options,
@@ -6079,79 +6006,40 @@ pub(crate) fn returned_mode_finalizer_preserves_owned_mode_without_family_replay
 }
 
 #[test]
-pub(crate) fn returned_mode_finalizer_rejects_different_certified_theta() {
+pub(crate) fn returned_mode_finalizer_rejects_another_certificate() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions {
-        compute_covariance: true,
-        ..BlockwiseFitOptions::default()
+    let options = BlockwiseFitOptions { compute_covariance: true, ..Default::default() };
+    let refusal = |theta: Array1<f64>, certified_theta: Array1<f64>, objective_shift: f64| {
+        let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
+            &family,
+            &specs,
+            &options,
+            &Array1::zeros(0),
+            Arc::new(test_design_hyper_layout(vec![Vec::new(); specs.len()])),
+            &[None],
+            EvalMode::ValueOnly,
+        )
+        .expect("the bounded hard case should select a mode");
+        let certified_outer =
+            certified_test_outer(certified_theta, selection.result.objective + objective_shift);
+        fit_custom_family_fixed_log_lambdas_from_mode_selection(
+            &family,
+            &specs,
+            &options,
+            selection,
+            &theta,
+            &certified_outer,
+        )
+        .expect_err("another optimum's certificate cannot mint the fit")
+        .to_string()
     };
-    let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-        &family,
-        &specs,
-        &options,
-        &Array1::zeros(0),
-        Arc::new(test_design_hyper_layout(
-            (0..specs.len()).map(|_| Vec::new()).collect(),
-        )),
-        &[None],
-        EvalMode::ValueOnly,
-    )
-    .expect("the bounded hard case should select a mode");
-    let objective = selection.result.objective;
-    let certified_outer = certified_test_outer(array![2.0], objective);
-    let error = fit_custom_family_fixed_log_lambdas_from_mode_selection(
-        &family,
-        &specs,
-        &options,
-        selection,
-        &array![1.0],
-        &certified_outer,
-    )
-    .expect_err("a certificate at a different full theta cannot mint the fit");
+    let theta = refusal(array![1.0], array![2.0], 0.0);
+    assert!(theta.contains("full hyperparameter vector"), "unexpected error: {theta}");
+    let objective = refusal(array![0.0], array![0.0], 1.0);
     assert!(
-        error.to_string().contains("full hyperparameter vector"),
-        "unexpected error: {error}",
-    );
-}
-
-#[test]
-pub(crate) fn returned_mode_finalizer_rejects_different_certified_objective() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions {
-        compute_covariance: true,
-        ..BlockwiseFitOptions::default()
-    };
-    let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-        &family,
-        &specs,
-        &options,
-        &Array1::zeros(0),
-        Arc::new(test_design_hyper_layout(
-            (0..specs.len()).map(|_| Vec::new()).collect(),
-        )),
-        &[None],
-        EvalMode::ValueOnly,
-    )
-    .expect("the bounded hard case should select a mode");
-    let selected_theta = Array1::zeros(1);
-    let certified_outer =
-        certified_test_outer(selected_theta.clone(), selection.result.objective + 1.0);
-    let error = fit_custom_family_fixed_log_lambdas_from_mode_selection(
-        &family,
-        &specs,
-        &options,
-        selection,
-        &selected_theta,
-        &certified_outer,
-    )
-    .expect_err("a different certified objective cannot mint the selected-mode fit");
-    assert!(
-        error
-            .to_string()
-            .contains("does not belong to the certified outer optimum"),
-        "unexpected error: {error}",
+        objective.contains("does not belong to the certified outer optimum"),
+        "unexpected error: {objective}",
     );
 }
 
@@ -6722,11 +6610,7 @@ pub(crate) fn completion_priced_outer_hessian_matches_central_differences_with_g
     let mut spec = default_diagonal_exact_hook_spec();
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
-    let options = BlockwiseFitOptions {
-        use_outer_hessian: true,
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let options = BlockwiseFitOptions::default();
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let family = GateBandCompletionFamily;
     let evaluate = |rho: f64, mode: EvalMode| {

@@ -1324,10 +1324,7 @@ pub(crate) fn an_unpenalized_objective_is_half_the_log_determinant_of_h() {
         initial_beta: Some(array![0.0]),
         ..spec_from_dense("unpenalized", array![[1.0]])
     };
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let options = BlockwiseFitOptions::default();
     let fit = fit_custom_family(
         &OneBlockQuadraticFamily { target: 1.5 },
         &[spec],
@@ -1367,10 +1364,7 @@ pub(crate) fn exact_newton_joint_psi_hook_can_supply_fixed_beta_termswithout_qua
     let result = evaluate_custom_family_joint_hyper(
         &OneBlockExactPsiHookFamily,
         &[spec],
-        &BlockwiseFitOptions {
-            compute_covariance: false,
-            ..BlockwiseFitOptions::default()
-        },
+        &BlockwiseFitOptions::default(),
         &Array1::zeros(0),
         &hyper_layout,
         None,
@@ -1396,10 +1390,7 @@ pub(crate) fn an_indefinite_hessian_is_rejected_748() {
     let result = fit_custom_family(
         &OneBlockIndefiniteFamily,
         &[spec],
-        &BlockwiseFitOptions {
-            compute_covariance: false,
-            ..BlockwiseFitOptions::default()
-        },
+        &BlockwiseFitOptions::default(),
     );
     let err = result
             .expect_err(
@@ -1421,10 +1412,7 @@ pub(crate) fn an_asymmetric_hessian_is_priced_by_its_symmetric_part() {
     let fit = fit_custom_family(
         &OneBlockAsymmetricHessianFamily,
         &[spec],
-        &BlockwiseFitOptions {
-            compute_covariance: false,
-            ..BlockwiseFitOptions::default()
-        },
+        &BlockwiseFitOptions::default(),
     )
     .expect("an asymmetric Hessian is accepted after symmetrization");
     // The symmetric part of `[[2, 0.1], [3, 2]]` has the off-diagonal 1.55.
@@ -2170,7 +2158,6 @@ pub(crate) fn exact_newton_nan_hessian_fails_loudly_before_eigendecomposition() 
     let per_block_log_lambdas = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let result = inner_blockwise_fit(
@@ -2197,7 +2184,6 @@ pub(crate) fn exact_newton_finite_hessian_succeeds_where_nan_hessian_fails() {
     let per_block_log_lambdas = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let result = inner_blockwise_fit(
@@ -2482,7 +2468,6 @@ pub(crate) fn uniform_eta_lengths_do_not_panic() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 3,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     // Must NOT panic — uniform eta lengths keep eta_backup
@@ -2506,7 +2491,6 @@ pub(crate) fn heterogeneous_eta_lengths_inner_fit_completes() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 3,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
@@ -2523,7 +2507,6 @@ pub(crate) fn heterogeneous_eta_single_cycle_completes() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
@@ -2576,7 +2559,6 @@ pub(crate) fn heterogeneous_eta_no_panic_when_all_blocks_converged() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     // All blocks converged → step=0 → `continue` before swap →
@@ -2635,7 +2617,6 @@ pub(crate) fn heterogeneous_eta_completes_when_only_small_block_steps() {
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
@@ -3874,13 +3855,7 @@ impl CustomFamily for FadingInformationFamily {
 /// step begins. A solve with a budget of `k` returns the `k`-th iterate.
 #[test]
 fn a_step_into_the_jeffreys_gate_is_judged_with_the_term() {
-    let spec = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("fading", array![[1.0]])
-    };
+    let spec = penalized_coefficient("fading");
     let mut objective = 0.0;
     let mut converged = false;
     for budget in 1..=12 {

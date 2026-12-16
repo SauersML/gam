@@ -12,7 +12,6 @@
 //! was six identical 26-cycle solves, about 61 s (job 1212656). This replays that
 //! sequence against `CustomOuterState` and counts the family evaluations.
 use super::*;
-use crate::penalty_labels::penalty_label_layout_with_joint;
 use crate::test_support::outerobjectivegradienthessian_labeled;
 use gam_solve::estimate::outer_eval_capture::{
     begin_certificate_parts_capture, take_certificate_evidence,
@@ -73,13 +72,8 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
         stacked_design: None,
         stacked_offset: None,
     }];
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
-    let penalty_counts = validate_blockspecs(&specs).expect("valid walk-endpoint spec");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid walk-endpoint layout");
+    let options = BlockwiseFitOptions::default();
+    let layout = label_layout(&specs);
     // One outer evaluation from `seed`, with the number of family evaluations
     // it made.
     let evaluate = |seed: Option<&ConstrainedWarmStart>, theta: &Array1<f64>, mode: EvalMode| {
@@ -229,13 +223,8 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
         stacked_design: None,
         stacked_offset: None,
     }];
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
-    let penalty_counts = validate_blockspecs(&specs).expect("valid value-probe spec");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid value-probe layout");
+    let options = BlockwiseFitOptions::default();
+    let layout = label_layout(&specs);
     let criterion = crate::outer_search::OuterCriterion {
         specs: &specs,
         options: &options,

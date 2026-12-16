@@ -92,7 +92,6 @@ fn custom_family_rho_ladder(probes: &[f64]) -> Vec<(f64, f64)> {
     let (family, specs) = gaussian_face_fixture();
     let options = BlockwiseFitOptions {
         use_outer_hessian: false,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);

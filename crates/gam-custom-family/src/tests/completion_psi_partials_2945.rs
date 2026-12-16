@@ -324,8 +324,6 @@ fn the_outer_hessian_needs_both_psi_partials_of_the_completion_2945() {
     let specs = [spec];
     let options = BlockwiseFitOptions {
         inner_tol: 1e-11,
-        use_outer_hessian: true,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     // `θ = (ρ, ψ)`.

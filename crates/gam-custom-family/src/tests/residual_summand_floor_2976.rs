@@ -184,7 +184,6 @@ fn fit_result(
     let options = BlockwiseFitOptions {
         inner_max_cycles,
         inner_tol: INNER_TOL,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     inner_blockwise_fit(family, &[spec], &[Array1::zeros(0)], &options, None)

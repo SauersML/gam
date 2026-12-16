@@ -4,7 +4,7 @@
 //! reaches it via `super::test_support::...` exactly as before.
 
 use super::*;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, array};
 
 pub(crate) fn outerobjectivegradienthessian<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
@@ -98,6 +98,23 @@ pub(crate) fn outerobjectivegradienthessian_labeled<
         eval_mode,
     )?;
     pullback_labeled_outer_eval(base, rho, layout, rho_prior, eval_mode)
+}
+
+/// The outer coordinates of `specs` without joint penalties.
+pub(crate) fn label_layout(specs: &[ParameterBlockSpec]) -> PenaltyLabelLayout {
+    let counts = validate_blockspecs(specs).expect("valid blocks");
+    penalty_label_layout_with_joint(specs, counts, Vec::new()).expect("a valid layout")
+}
+
+/// One coefficient with design and penalty 1, at log strength and start 0.
+pub(crate) fn penalized_coefficient(name: &str) -> ParameterBlockSpec {
+    ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
+        nullspace_dims: vec![0],
+        initial_log_lambdas: array![0.0],
+        initial_beta: Some(array![0.0]),
+        ..gam_problem::test_support::spec_from_dense(name, array![[1.0]])
+    }
 }
 
 /// One block's exact score and observed information.

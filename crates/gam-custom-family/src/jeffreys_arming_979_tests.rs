@@ -11,7 +11,9 @@
 //! the caller unchanged.
 
 use super::*;
-use crate::test_support::{exact_newton_block, outerobjectivegradienthessian_labeled};
+use crate::test_support::{
+    exact_newton_block, label_layout, outerobjectivegradienthessian_labeled,
+};
 use gam_solve::model_types::UnifiedFitResult;
 use ndarray::array;
 
@@ -132,8 +134,6 @@ fn quartic_specs() -> Vec<ParameterBlockSpec> {
 fn quartic_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         inner_tol: 1e-11,
-        use_outer_hessian: true,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     }
 }
@@ -155,9 +155,7 @@ fn a_clean_fit_through_the_arming_lifecycle_is_the_unarmed_fit_979() {
     let plain = fit_custom_family(&family.with_jeffreys_armed(None), &specs, &options)
         .expect("the unarmed quartic fit must certify");
 
-    let penalty_counts = validate_blockspecs(&specs).expect("valid quartic spec");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid label layout");
+    let layout = label_layout(&specs);
     let value_at = |member: &ArmableQuarticFamily| {
         outerobjectivegradienthessian_labeled(
             member,
@@ -424,9 +422,7 @@ fn armed_outer_gradient_without_a_contracted_completion_is_the_value_derivative_
     };
     let specs = vec![block("first"), block("second")];
     let options = quartic_options();
-    let penalty_counts = validate_blockspecs(&specs).expect("valid coupled quartic specs");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid label layout");
+    let layout = label_layout(&specs);
     let evaluate = |rho: &Array1<f64>, mode: EvalMode| {
         outerobjectivegradienthessian_labeled(
             &family,
