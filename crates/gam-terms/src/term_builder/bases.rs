@@ -73,8 +73,7 @@ pub(super) const DUCHON_SMOOTH_OPTION_KEYS: &[&str] = &[
 
 const PCA_SMOOTH_OPTION_KEYS: &[&str] = &["bs", "basis", "centered"];
 
-/// The `lmax=` of a truncated Sobolev kernel, whose upper end is compiled into the
-/// device kernel.
+/// The degrees at which `lmax=` may cut off the series of a Sobolev kernel.
 const SPHERE_TRUNCATION_LMAX_RANGE: std::ops::RangeInclusive<usize> = 5..=200;
 
 /// The basis of a smooth: the one `bs=` names, else a P-spline of one variable and a
