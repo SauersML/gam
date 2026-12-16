@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **A default smooth keeps growing when its first basis is far too small** (gam#3993). The best
+  smoothing parameter of such a basis can sit at the edge of its range, and the comparison with a
+  larger basis was then skipped. One row with a covariate value far from all others could leave
+  the whole curve nearly straight.
+
+- **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
+  `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
+  let that index move with the mean coefficients, and so did posterior draws. The standard
+  errors of the linear predictor came out far too large, which pulled the default
+  prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
+  not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
