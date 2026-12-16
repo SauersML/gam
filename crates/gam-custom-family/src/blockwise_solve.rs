@@ -3662,6 +3662,7 @@ mod penalty_logdet_unify_tests {
                 columns: 0..width,
                 lambda,
                 root: Arc::new(reflection.slice(ndarray::s![rows, ..]).to_owned()),
+                target: 0.0,
             };
             let terms = [term(0..18, bend), term(18..width, shrink)];
             let mut s_psi = Array2::<f64>::zeros((width, width));

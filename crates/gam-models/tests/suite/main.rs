@@ -14,6 +14,7 @@ mod bms_rigid_fit_keeps_its_surface;
 mod bms_route_arming_3164;
 mod bms_pooled_pilot_separation_3217;
 mod bspline_nonzero_anchor_affine_2297;
+mod constrained_terms_are_enforced_or_refused;
 mod default_basis_by_route_3149;
 mod delayed_entry_smoothing_start_4589;
 mod duchon_grid_fit_and_rotation_2319;
