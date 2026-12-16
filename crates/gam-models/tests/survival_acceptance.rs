@@ -43,9 +43,6 @@ fn initialize_cpu_fitting() {
                 gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
             )),
         );
-        drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
-            Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
-        ));
         // Match the public fitting startup's stack allowance for survival jets.
         rayon::ThreadPoolBuilder::new()
             .stack_size(64 << 20)

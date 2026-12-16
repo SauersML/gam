@@ -99,7 +99,6 @@ fn gaussian_opts(nullspace_dims: Vec<usize>) -> ExternalOptimOptions {
             InverseLink::Standard(StandardLink::Identity),
         ),
         compute_inference: false,
-        skip_rho_posterior_inference: true,
         max_iter: 500,
         tol: 1e-12,
         nullspace_dims,

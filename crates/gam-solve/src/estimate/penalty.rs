@@ -1,4 +1,5 @@
 use super::*;
+use crate::model_types::PosteriorCenter;
 
 pub(crate) fn kahan_sum<I>(iter: I) -> f64
 where
@@ -393,6 +394,9 @@ impl ParametricColumnConditioning {
             return Ok(result);
         }
         result.beta = self.backtransform_beta(&result.beta);
+        if let PosteriorCenter::Shifted(shift) = &mut result.artifacts.posterior_center {
+            *shift = self.backtransform_beta(shift);
+        }
         result.covariance_conditional = result
             .covariance_conditional
             .take()
