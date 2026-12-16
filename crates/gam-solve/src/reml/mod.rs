@@ -2292,8 +2292,8 @@ mod tests {
         );
     }
 
-    /// Logit rows whose design moves along two axes,
-    /// `X(ψ) = X₀ + ψ₁X₁ + ψ₂X₂ + ψ₁ψ₂X₁₂`, under one penalty that moves the same way.
+    /// Binomial rows whose design moves along two axes and bends along the first,
+    /// `X(ψ) = X₀ + ψ₁X₁ + ψ₂X₂ + (ψ₁ψ₂ + ψ₁²/2)X₁₂`, under one penalty that moves the same way.
     struct MovingDesign {
         y: Array1<f64>,
         w: Array1<f64>,
@@ -2344,28 +2344,27 @@ mod tests {
 
         /// The criterion's state at `(ρ, ψ₁, ψ₂)` and its two design directions there.
         fn state(&self, [_, psi_1, psi_2]: [f64; 3]) -> (RemlState<'_>, [DirectionalHyperParam; 2]) {
+            let bend = psi_1 * psi_2 + 0.5 * psi_1 * psi_1;
             let x = &self.base
                 + &(&self.axes[0] * psi_1)
                 + &(&self.axes[1] * psi_2)
-                + &(&self.cross * (psi_1 * psi_2));
+                + &(&self.cross * bend);
             let [s_0, s_1, s_2, s_12] = &self.penalty;
-            let penalty = s_0 + &(s_1 * psi_1) + &(s_2 * psi_2) + &(s_12 * (psi_1 * psi_2));
-            let direction = |axis: usize, other: f64| {
+            let penalty = s_0 + &(s_1 * psi_1) + &(s_2 * psi_2) + &(s_12 * bend);
+            let direction = |axis: usize, bend_rate: f64| {
                 let second = |cross: &Array2<f64>| {
-                    let mut second = vec![None, None];
-                    second[1 - axis] = Some(cross.clone());
-                    Some(second)
+                    Some(vec![Some(cross.clone()), (axis == 0).then(|| cross.clone())])
                 };
                 DirectionalHyperParam::single_penalty(
                     0,
-                    &self.axes[axis] + &(&self.cross * other),
-                    &self.penalty[1 + axis] + &(s_12 * other),
+                    &self.axes[axis] + &(&self.cross * bend_rate),
+                    &self.penalty[1 + axis] + &(s_12 * bend_rate),
                     second(&self.cross),
                     second(s_12),
                 )
                 .expect("moving-design direction")
             };
-            let hyper_dirs = [direction(0, psi_2), direction(1, psi_1)];
+            let hyper_dirs = [direction(0, psi_2 + psi_1), direction(1, psi_1)];
             let (canonical, _) = gam_terms::construction::canonicalize_penalty_specs(
                 &[crate::estimate::PenaltySpec::Dense(penalty)],
                 &[1],
