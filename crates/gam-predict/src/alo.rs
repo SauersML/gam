@@ -774,9 +774,7 @@ fn compute_saved_transformation_normal_alo(
             additive_offset[row] + chart.floor(observations.response[row]),
             observations.prior_weights[row],
         )
-        .map_err(|reason| {
-            invalid(format!("saved transformation-normal ALO row {row}: {reason}"))
-        })?;
+        .map_err(|reason| format!("saved transformation-normal ALO row {row}: {reason}"))?;
         Ok(AloRowGeometry {
             nll_score,
             observed_hessian,
