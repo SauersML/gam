@@ -32,6 +32,39 @@
   rounding. Far below that its size is used, which stays finite where the fit leaves the constraint.
   Fits whose curvature lies above -1/72 keep their numbers.
 
+- **A Duchon smooth with a half-integer power works in an odd number of dimensions**, for example
+  `duchon(x, y, z, power=0.5)`. Its kernel is `r² log r` there, and gam left out the logarithm:
+  what remained was a multiple of `r²`, about 10¹⁴ times too large, which the smooth's side
+  conditions remove, so its curved part was rounding error. Affected are smooths without a length
+  scale in `d` = 3, 5, 7, … dimensions with `power` = 0.5, 1.5, … below `d/2`. The default power,
+  whole powers and even dimensions do not change.
+
+- **A latent-coordinate Duchon smooth follows the gradient of its own kernel in an even number of
+  dimensions.** The default power is fractional there (one half in two dimensions), and the
+  derivative with respect to the latent coordinates rounded the kernel's order down to an integer.
+  In two dimensions the design used `r³` while its gradient was that of `r² log r`.
+
+- **A periodic one-dimensional Duchon smooth predicts with the kernel it was fitted with.**
+  `duchon(x, periodic=true)` fits with the periodic spline kernel of the requested order (2 by
+  default), but the fitted model recorded order 1, so every prediction evaluated a different
+  kernel under the fitted coefficients. The wrong curve still wrapped at the seam, which is all
+  the existing tests checked. Models saved before this fix must be refitted.
+
+- **The curvature of a response space is no longer estimated beside predictors.**
+  `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
+  60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
+  no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
+  curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
+  estimate before. With the formula `y ~ 1` it is still estimated.
+
+- **A search with smoothing parameters at their lower bound keeps its best point.** With two or
+  more of them held there, each accepted step lowered the criterion but was not recorded, so a
+  search that had to stop resumed from its start. A Gaussian fit with four penalties went back to
+  a criterion of -12888.11 after it had reached -13001.93, twice, and was refused. Such steps now
+  follow the same rule as all others.
+
+  In the tails their 95% intervals still cover the truth less often than stated, in simulations
+  71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
@@ -42,6 +75,24 @@
   `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
   fit with precision priors, left the anchor's fixed function out of the likelihood while
   prediction added it. Fit such models again.
+
+- **Left-truncated survival fits start their smoothing search where the criterion has a value**
+  (gam#4589). With delayed entry the marginal likelihood can have no value at the seed smoothing,
+  and the fit was then refused. The seed is now raised by one e-fold at a time until the criterion
+  evaluates. On 208 fits of generated left-truncated cohorts (200 to 1800 rows, Weibull and
+  log-normal), 61 fit before and 194 fit now. The 61 predict with the same error against the truth
+  as before, and the new ones have a median survival error between 0.019 and 0.024. Of the 14 still
+  refused, 8 end their search at a point that is not stationary.
+
+- **A single-hazard survival fit reports its marginal likelihood as `reml_score`.** The field held
+  the penalized negative log-likelihood, which does not compare models with different smoothing.
+  `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
+
+- **A saved survival surface whose grid starts after time zero is interpolated from the origin**,
+  where survival is one. It used to read survival one all the way up to its first knot.
+
+- **The censoring curve behind the IPCW Brier score counts a tied death as already gone.** On
+  rounded times, survivors past the horizon got too small a weight.
 
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
