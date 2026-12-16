@@ -7549,7 +7549,7 @@ pub(crate) fn outer_coordinate_bands(
     Some(
         (0..coordinates)
             .map(|k| {
-                let part = evidence.parts.iter().find(|part| part.index == k)?;
+                let part = super::decrement_bands::coordinate_parts(config, evidence, k)?;
                 let kkt = part.total - (part.fixed_beta + part.logdet_h + part.logdet_s);
                 let scale = 0.5 * part.rank as f64 + part.fixed_beta.abs();
                 let band = CoordinateBand {

@@ -62,55 +62,21 @@ impl RemlConfig {
         }
     }
 }
-/// Minimum penalized-deviance floor, as a fraction of the problem's own deviance scale (the
-/// weighted null deviance `D₀`, see [`smooth_floor_dp`]). It keeps the profiled dispersion
-/// `φ̂ = D_p/(n−M_p)` strictly positive when a smooth fits the data essentially perfectly
-/// (`D_p ↓ 0`). An absolute floor would break the exact scale-equivariance of the Gaussian REML
-/// fit under `y → a·y` (#1127).
-pub(crate) const DP_FLOOR: f64 = 1e-12;
-/// Width of the smooth transition region for the deviance floor, also as a
-/// fraction of the deviance scale `D₀`.
-const DP_FLOOR_SMOOTH_WIDTH: f64 = 1e-8;
-
-/// Smooth, differentiable approximation of `max(dp, floor)`, with the floor and the width of
-/// the smoothing band taken relative to the deviance `scale` (the weighted null deviance `D₀`
-/// of the response). Returns the smoothed value and its first and second derivative in `dp`.
+/// The profiled Gaussian deviance kept strictly positive, `τ·ln(1 + e^{D_p/τ})`, with its first and
+/// second derivatives in `D_p`.
 ///
-/// Under `y → a·y` the penalized deviance scales as `D_p → a²·D_p`, and the profiled criterion
-/// depends on it only through `log D_p`, so the rescale shifts the cost by the constant
-/// `ν·log a` and leaves the selected `λ̂`, the EDF and `ŝ(x)/a` exactly invariant. With floor
-/// and width proportional to `D₀ ∝ a²` the band is a fixed fraction of the deviance,
-/// `smooth_floor_dp(a²·dp, a²·D₀) = a²·smooth_floor_dp(dp, D₀)`, and the invariance survives.
-/// An absolute band would inflate a small `D_p` and over-smooth (#1127).
+/// The criterion reads `log D_p`, which has no value at an exact fit. `scale` is the magnitude
+/// `D_p` is accumulated from, so `τ = u·scale` is the rounding `D_p` carries. A wider `τ` flattens
+/// `log D_p` where the residual is still resolved, and the fit is oversmoothed. `scale` is
+/// quadratic in the response, as `D_p` is, so the selected `λ̂` does not depend on the response's
+/// unit (#1127).
 pub(crate) fn smooth_floor_dp(dp: f64, scale: f64) -> (f64, f64, f64) {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let floor = DP_FLOOR * scale;
-    let tau = (DP_FLOOR_SMOOTH_WIDTH * scale).max(f64::MIN_POSITIVE);
-    let scaled = (dp - floor) / tau;
-
-    let softplus = if scaled > 20.0 {
-        scaled + (-scaled).exp()
-    } else if scaled < -20.0 {
-        scaled.exp()
-    } else {
-        (1.0 + scaled.exp()).ln()
-    };
-
-    let sigma = if scaled >= 0.0 {
-        let exp_neg = (-scaled).exp();
-        1.0 / (1.0 + exp_neg)
-    } else {
-        let exp_pos = scaled.exp();
-        exp_pos / (1.0 + exp_pos)
-    };
-
-    let dp_c = floor + tau * softplus;
-    let dp_cgrad2 = sigma * (1.0 - sigma) / tau;
-    (dp_c, sigma, dp_cgrad2)
+    let tau = (gam_linalg::roundoff::UNIT_ROUNDOFF * scale).max(f64::MIN_POSITIVE);
+    let scaled = dp / tau;
+    let decay = (-scaled.abs()).exp();
+    let floored = tau * (scaled.max(0.0) + decay.ln_1p());
+    let slope = 1.0 / (1.0 + (-scaled).exp());
+    (floored, slope, decay / ((1.0 + decay) * (1.0 + decay) * tau))
 }
 
 /// The smoothing-parameter uncertainty correction `V_corr = J V_ρ Jᵀ` (Wood et al. 2016), in

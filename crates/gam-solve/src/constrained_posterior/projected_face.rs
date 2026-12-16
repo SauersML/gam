@@ -64,7 +64,8 @@ pub(super) struct ProjectedFace {
 /// their normals.
 #[derive(Default)]
 pub(super) struct HeldRows {
-    rows: Vec<usize>,
+    /// Positions among the retained rows and the others after them.
+    pub(super) rows: Vec<usize>,
     multipliers: Vec<f64>,
     /// Orthonormal directions, one after the other.
     basis: Vec<f64>,
