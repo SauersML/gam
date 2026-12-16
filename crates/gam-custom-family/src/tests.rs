@@ -215,7 +215,6 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
             log_likelihood: -1.0,
             deviance: None,
             log_lambdas: Array1::zeros(0),
-            lambdas: Array1::zeros(0),
             covariance_conditional: Some(Array2::eye(1)),
             stable_penalty_term: 0.0,
             penalized_objective: 1.0,
@@ -232,6 +231,7 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
                     response: Array1::zeros(2),
                 }),
             },
+            likelihood_curvature: Array2::eye(1),
             edf: BlockwiseEdf {
                 total: 1.0,
                 by_penalty: Vec::new(),

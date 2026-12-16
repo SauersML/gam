@@ -56,6 +56,7 @@ pub(crate) fn fit_reduced_parametric_aft(
 
     let log_lambdas = Array1::<f64>::zeros(0);
     let edf = crate::custom_family::custom_family_blockwise_edf(&h, specs, &log_lambdas.view())?;
+    let likelihood_curvature = h.clone();
     let geometry = FitGeometry {
         coefficient_gauge: gam_problem::gauge::Gauge::identity(
             &specs
@@ -94,7 +95,6 @@ pub(crate) fn fit_reduced_parametric_aft(
             // survival location-scale fit keeps `−2·log_likelihood` as its
             // reported deviance (#2786).
             deviance: None,
-            lambdas: log_lambdas.clone(),
             log_lambdas,
             covariance_conditional,
             stable_penalty_term: 0.0,
@@ -106,6 +106,7 @@ pub(crate) fn fit_reduced_parametric_aft(
             criterion_certificate: None,
             inner_cycles: 0,
             geometry,
+            likelihood_curvature,
             edf,
             joint_log_lambdas: None,
             smoothing_corrected: None,

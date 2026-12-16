@@ -1,7 +1,6 @@
 //! Building the published fit from a converged coefficient mode.
 
 use super::*;
-use gam_problem::{ensure_finite_scalar_estimation, validate_all_finite_estimation};
 
 /// Lift reduced-space `ParameterBlockState`s back to the raw block
 /// dimensions described by `canonical.gauge`. Each block's
@@ -165,6 +164,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         reason: format!("{stage}: {reason}; rho_checkpoint={log_lambdas:?}; no fit was assembled"),
     };
     audit_converged_identifiability(family, raw_specs, canonical, &inner.block_states)?;
+    let likelihood_curvature = inner.certified_curvature()?.likelihood.clone();
     let JointPosteriorAssembly {
         covariance_conditional,
         mut geometry,
@@ -234,7 +234,6 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
             log_likelihood: inner.log_likelihood,
             deviance,
             log_lambdas,
-            lambdas,
             covariance_conditional: covariance_conditional
                 .map(|covariance| canonical.gauge.lift_covariance(&covariance)),
             stable_penalty_term: 2.0 * inner.penalty_value,
@@ -244,6 +243,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
             criterion_certificate,
             inner_cycles: inner.cycles,
             geometry,
+            likelihood_curvature,
             edf,
             joint_log_lambdas,
             smoothing_corrected,
@@ -277,7 +277,6 @@ pub struct BlockwiseFitResultParts {
     /// log-likelihood is zero or undefined (#2786).
     pub deviance: Option<f64>,
     pub log_lambdas: Array1<f64>,
-    pub lambdas: Array1<f64>,
     pub covariance_conditional: Option<Array2<f64>>,
     pub stable_penalty_term: f64,
     pub penalized_objective: f64,
@@ -293,6 +292,10 @@ pub struct BlockwiseFitResultParts {
     pub criterion_certificate: Option<gam_solve::rho_optimizer::OuterCriterionCertificate>,
     pub inner_cycles: usize,
     pub geometry: FitGeometry,
+    /// `−∇²ℓ` at the mode, or the expected information where the family's curvature is that, in
+    /// the frame of the penalized Hessian. The smooth score test reads the score's covariance
+    /// from it (gam#3346, gam#3568). It need not be positive semidefinite.
+    pub likelihood_curvature: Array2<f64>,
     /// Taken in the frame where the penalized Hessian has full rank. The trace is
     /// invariant under the gauge, so it is also the raw fit's.
     pub edf: BlockwiseEdf,
@@ -306,43 +309,6 @@ pub struct BlockwiseFitResultParts {
     pub smoothing_corrected: Option<SmoothingCorrection>,
     /// Why no correction was minted on a fit that selected ρ (#2677).
     pub smoothing_correction_absence: Option<gam_solve::model_types::SmoothingCorrectionAbsence>,
-}
-
-pub(crate) fn validate_parameter_block_state_finiteness(
-    label: &str,
-    state: &ParameterBlockState,
-) -> Result<(), CustomFamilyError> {
-    validate_all_finite_estimation(&format!("{label}.beta"), state.beta.iter().copied())
-        .map_err(|e| e.to_string())?;
-    validate_all_finite_estimation(&format!("{label}.eta"), state.eta.iter().copied())
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-pub(crate) fn validate_lambda_pair_consistency(
-    log_lambdas: &Array1<f64>,
-    lambdas: &Array1<f64>,
-    label: &str,
-) -> Result<(), CustomFamilyError> {
-    if log_lambdas.len() != lambdas.len() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "{label} length mismatch: log_lambdas={}, lambdas={}",
-                log_lambdas.len(),
-                lambdas.len()
-            ),
-        });
-    }
-    for (idx, (&log_lambda, &lambda)) in log_lambdas.iter().zip(lambdas.iter()).enumerate() {
-        let expected = gam_problem::checked_exp_log_strength(log_lambda)
-            .map_err(|error| CustomFamilyError::DimensionMismatch { reason: format!("{label} log coordinate {idx}: {error}") })?;
-        if lambda.to_bits() != expected.to_bits() {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "{label}[{idx}] inconsistent with exp(log_lambda): got {lambda}, expected {expected}",
-            ) });
-        }
-    }
-    Ok(())
 }
 
 /// The joint-layout columns a block penalty acts on. `PenaltyMatrix::to_dense`
@@ -369,393 +335,212 @@ fn joint_penalty_columns(
     }
 }
 
-/// The likelihood curvature `H − S(λ)` of a blockwise custom-family fit in its
-/// joint coefficient layout, with `S(λ) = Σ_k λ_k S_k` over every block's
-/// penalties. At the penalized mode this is `−∇²ℓ(β̂)` (the observed
-/// information), or the expected information when that is the curvature the
-/// family's penalized Hessian carries: exactly `H` with the prior's curvature
-/// taken back out. Unlike a GLM's `X'WX` it need not be positive semidefinite.
-pub(crate) fn custom_family_likelihood_curvature(
-    penalized_hessian: &Array2<f64>,
-    specs: &[ParameterBlockSpec],
-    lambdas: &ndarray::ArrayView1<'_, f64>,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    let p = penalized_hessian.nrows();
-    let total_cols: usize = specs.iter().map(|s| s.design.ncols()).sum();
-    let expected_rho: usize = specs.iter().map(|s| s.penalties.len()).sum();
-    if penalized_hessian.ncols() != p || total_cols != p || lambdas.len() != expected_rho {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "custom-family likelihood curvature: penalized Hessian {}x{}, total block width {total_cols}, \
-                 {} lambdas for {expected_rho} penalties",
-                penalized_hessian.nrows(),
-                penalized_hessian.ncols(),
-                lambdas.len()
-            ),
-        });
-    }
-    let mut curvature = penalized_hessian.clone();
-    let mut global_k = 0usize;
-    let mut block_col_start = 0usize;
-    for spec in specs {
-        let block_cols = spec.design.ncols();
-        for penalty in &spec.penalties {
-            let s_local = penalty.to_dense();
-            let placed = joint_penalty_columns(&s_local, p, block_col_start, block_cols)
-                .map_err(|reason| CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "custom-family likelihood curvature: penalty {global_k} {reason}"
-                    ),
-                })?;
-            curvature
-                .slice_mut(ndarray::s![placed.clone(), placed])
-                .scaled_add(-lambdas[global_k], &s_local);
-            global_k += 1;
-        }
-        block_col_start += block_cols;
-    }
-    Ok(curvature)
-}
-
-/// [`custom_family_likelihood_curvature`] in the frame of a gauged Hessian:
-/// `H_θ − TᵀS(λ)T`, with `S(λ)` assembled in the raw joint layout and pulled
-/// back through the gauge. On the identity gauge this is the raw form.
-pub(crate) fn custom_family_likelihood_curvature_in_gauge(
-    penalized_hessian: &Array2<f64>,
-    specs: &[ParameterBlockSpec],
-    lambdas: &ndarray::ArrayView1<'_, f64>,
-    gauge: &gam_problem::gauge::Gauge,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    if gauge.is_identity() {
-        return custom_family_likelihood_curvature(penalized_hessian, specs, lambdas);
-    }
-    let raw_total = gauge.raw_total();
-    let reduced_total = gauge.reduced_total();
-    if penalized_hessian.dim() != (reduced_total, reduced_total) {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "custom-family likelihood curvature: a {:?} penalized Hessian under a gauge of \
-                 {reduced_total} active coordinates",
-                penalized_hessian.dim()
-            ),
-        });
-    }
-    // `S(λ)` in the raw layout: the raw curvature of a zero Hessian, negated.
-    let raw_penalty =
-        custom_family_likelihood_curvature(&Array2::zeros((raw_total, raw_total)), specs, lambdas)?
-            .mapv(|value| -value);
-    Ok(penalized_hessian - &gauge.restrict_penalty(&raw_penalty))
-}
-
-/// Effective degrees of freedom for a converged blockwise custom-family fit,
-/// computed from the joint penalized Hessian `H = X'W_HX + S(λ)` and the
-/// per-penalty matrices `S_k` exactly as the standard GAM path and mgcv do:
+/// The trace EDF of a fit, by the standard lane's accounting. Penalty `k` spends
+/// `λ_k·tr(H⁻¹S_k)`. The total is `p` less every penalty's spending, a block's is its width less
+/// that of its own penalties, and a penalty's is `rank(S_k)` less its own.
 ///
-/// ```text
-/// edf_total   = p − Σ_k λ_k · tr(H⁻¹ S_k)
-/// edf_penalty = (rank_k − λ_k · tr(H⁻¹ S_k))   clamped to [0, rank_k]
-/// ```
+/// `by_penalty` has one entry per penalty in block order. The entries do not add up where
+/// penalties overlap.
 ///
-/// `S_k` here is the *unscaled* penalty (its `λ_k` factor is applied here), and
-/// each `S_k.to_dense()` is already embedded in the joint `p × p` coefficient
-/// layout (the Blockwise / Kronecker variants place their local block at the
-/// correct column range), so the trace solve runs in the full joint space and
-/// no per-block offset bookkeeping is required.
-///
-/// `by_penalty` is aligned 1:1 with the flattened `lambdas`
-/// (one entry per penalty across all blocks), matching the
-/// `FitInference::edf_by_block` ↔ `lambdas` length invariant. Per-penalty EDFs
-/// are not additive when penalty ranges overlap: each starts from its own
-/// `rank(S_k)`. The per-parameter-block aggregate is therefore computed
-/// independently as `p_block - Σ_k λ_k tr(H⁻¹S_k)`; an unpenalized block
-/// contributes its full column count.
+/// A trace is bound to `[0, rank(S_k)]` only where `H ⪰ λ_k S_k`. The observed information of an
+/// arbitrary likelihood need not satisfy that, and then the trace is published as it is (#2901):
+/// the double well of #2366 spends 2.945 against a rank of 1.
 pub fn custom_family_blockwise_edf(
     penalized_hessian: &Array2<f64>,
     specs: &[ParameterBlockSpec],
     lambdas: &ndarray::ArrayView1<'_, f64>,
 ) -> Result<BlockwiseEdf, CustomFamilyError> {
+    use gam_linalg::faer_ndarray::{FaerArrayView, factorize_symmetricwith_fallback};
     use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 
     let p = penalized_hessian.nrows();
-    let total_cols: usize = specs.iter().map(|s| s.design.ncols()).sum();
-    if penalized_hessian.ncols() != p || total_cols != p {
-        return Err(CustomFamilyError::trial_point(format!(
-            "custom-family edf: penalized Hessian {}x{} inconsistent with total block width {}",
-            penalized_hessian.nrows(),
-            penalized_hessian.ncols(),
-            total_cols
-        )));
+    let width = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
+    let penalties = specs.iter().map(|spec| spec.penalties.len()).sum::<usize>();
+    if penalized_hessian.ncols() != p || width != p || lambdas.len() != penalties {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!(
+                "custom-family edf: a {:?} penalized Hessian and {} strengths for blocks of \
+                 {width} coefficients and {penalties} penalties",
+                penalized_hessian.dim(),
+                lambdas.len()
+            ),
+        });
     }
-    let expected_rho: usize = specs.iter().map(|s| s.penalties.len()).sum();
-    if lambdas.len() != expected_rho {
-        return Err(CustomFamilyError::trial_point(format!(
-            "custom-family edf: lambdas length {} does not match total penalty count {}",
-            lambdas.len(),
-            expected_rho
-        )));
-    }
+    let failed = |stage: &str, error: String| CustomFamilyError::NumericalFailure {
+        reason: format!("custom-family edf: {stage}: {error}"),
+    };
 
-    // EDF and covariance are properties of the fitted Hessian, not of a
-    // nearby matrix selected because it factors. Refuse invalid curvature
-    // rather than silently reporting inference for a ridge-perturbed estimand.
-    //
-    // A custom family assembles its own OBSERVED information, which is not an
-    // accumulation of PSD pieces: at a cone-constrained mode it is legitimately
-    // indefinite (#2635), and its trace then publishes raw and uncertified
-    // (#2901). Declaring it a penalized Gram (`PsdAccumulation`) asserted
-    // non-negative diagonal summands, so the strict factorization refused that
-    // mode by its diagonal before the trace was read; and the PSD symmetry band
-    // `2γ·√(A_ii·A_jj)` rests on the pieces being PSD, which signed pieces are
-    // not. With no per-entry magnitudes for a signed band, the matrix used is the
-    // Hessian's symmetric part, formed once here.
-    //
-    // `SymmetricMatrix::factorize` is the strict SPD gate (#3696) and refuses that
-    // indefinite mode too, so the trace solves go through the backward-stable
-    // symmetric factor: Cholesky where the Hessian is positive definite,
-    // Bunch–Kaufman otherwise. Each trace's band is measured from its own solve's
-    // residual, so it prices either factor.
+    // The Hessian of a cone-constrained mode may be indefinite (#2635), so the factor is not a
+    // Cholesky one there. Every trace takes its band from the residual of its own solve.
     let symmetric_part = (penalized_hessian + &penalized_hessian.t()) * 0.5;
-    let factor = gam_linalg::faer_ndarray::factorize_symmetricwith_fallback(
-        gam_linalg::faer_ndarray::FaerArrayView::new(&symmetric_part).as_ref(),
+    let factor = factorize_symmetricwith_fallback(
+        FaerArrayView::new(&symmetric_part).as_ref(),
         faer::Side::Lower,
     )
-    .map_err(|error| {
-        format!("custom-family edf: exact penalized-Hessian factorization failed: {error:?}")
-    })?;
+    .map_err(|error| failed("the penalized Hessian does not factor", format!("{error:?}")))?;
     let solve_columns = |rhs: &Array2<f64>| -> Result<Array2<f64>, String> {
-        let solved = factor.solve(gam_linalg::faer_ndarray::FaerArrayView::new(rhs).as_ref());
+        let solved = factor.solve(FaerArrayView::new(rhs).as_ref());
         let solved = Array2::from_shape_fn(rhs.dim(), |(row, column)| solved[(row, column)]);
         if solved.iter().all(|value| value.is_finite()) {
             Ok(solved)
         } else {
-            Err("the symmetric factor's solve is not finite: the penalized Hessian is singular"
-                .to_string())
+            Err("the penalized Hessian is singular".to_string())
         }
     };
-
-    // Per-penalty traces, the rounding band of the solve behind each, each
-    // penalty's rank-bound certificate and their block ranks, handed to the shared
-    // accounting below (#2470, #2901). A custom family's penalized Hessian is the
-    // observed information of an arbitrary likelihood, so `H ⪰ λ_k S_k` is
-    // certified per penalty from the inertia of `H − λ_k S_k` shifted by its rounding
-    // band. The tilted double well of
-    // #2366 traces 2.945 against a rank of 1 at a certified mode and publishes that
-    // trace unclamped. This route previously floored `edf_total` at 0, which permits
-    // an effective dimension below the joint penalty null space.
     let solve = |values: &mut [f64]| -> Result<(), String> {
-        let rhs = Array2::from_shape_vec((values.len(), 1), values.to_vec())
-            .map_err(|error| error.to_string())?;
-        let solved = solve_columns(&rhs)?;
-        for (slot, value) in values.iter_mut().zip(solved.iter()) {
+        let rhs = Array2::from_shape_fn((values.len(), 1), |(row, _)| values[row]);
+        for (slot, value) in values.iter_mut().zip(&solve_columns(&rhs)?) {
             *slot = *value;
         }
         Ok(())
     };
     let inverse_one_norm = gam_linalg::condition::estimate_inverse_one_norm(p, solve, solve)
-        .map_err(|error| format!("custom-family edf: inverse-norm estimate failed: {error}"))?;
-    let mut raw_traces = vec![0.0_f64; expected_rho];
-    let mut trace_bands = vec![0.0_f64; expected_rho];
-    let mut rank_bounds = Vec::with_capacity(expected_rho);
-    let mut penalty_ranks = vec![0_usize; expected_rho];
-    // `Σ_k S_k` in the joint layout, whose rank gives the null-space floor.
-    // Unscaled on purpose: the floor is a structural property of the penalty
-    // geometry, exactly as the canonical path reads it off the stacked
-    // penalty root rather than off `λ`.
+        .map_err(|error| failed("inverse norm", error))?;
+
+    let (mut traces, mut bands) = (Vec::new(), Vec::new());
+    let (mut ranks, mut rank_bounds) = (Vec::new(), Vec::new());
+    // `Σ_k S_k`, without the strengths: its nullity is a property of the penalties alone.
     let mut joint_penalty = Array2::<f64>::zeros((p, p));
-    let mut block_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(specs.len());
-    let mut penalty_offset = 0usize;
-    let mut block_col_start = 0usize;
-    for spec in specs.iter() {
-        let block_cols = spec.design.ncols();
-        block_spans.push((penalty_offset, spec.penalties.len(), block_cols));
-        for (local_k, penalty) in spec.penalties.iter().enumerate() {
-            let global_k = penalty_offset + local_k;
-            let lambda = lambdas[global_k];
-            // Embed S_k into the full p×p joint layout. `PenaltyMatrix::to_dense`
-            // returns the *local* block matrix for the `Dense` variant but the
-            // already-embedded full-width matrix for `Blockwise`/`Kronecker`, so
-            // dispatch on the materialized dimension: a local (block_cols-wide)
-            // penalty is placed at this block's column range, a full-width
-            // penalty is used as-is (mirrors `survival_transformation_edf`'s
-            // explicit block placement).
-            let s_local = penalty.to_dense();
-            // Use the same realized penalty root as the REML assembly. Its row
-            // count is the exact rank of the penalty coordinate that contributes
-            // `rank(S_k)·rho_k` to the criterion. Reconstructing rank from the
-            // containing block width overstates every component of a
-            // multi-penalty block; consulting `nullspace_dims` here is also
-            // incorrect after canonical pullback, which intentionally clears
-            // stale pre-transform nullities.
-            let root = penalty_matrix_root(&s_local).map_err(|error| {
-                format!("custom-family edf: penalty {global_k} rank factorization failed: {error}")
-            })?;
-            let penalty_rank = root.nrows();
-            let placed = joint_penalty_columns(&s_local, p, block_col_start, block_cols)
-                .map_err(|reason| {
-                    CustomFamilyError::trial_point(format!("custom-family edf: penalty {global_k} {reason}"))
-                })?;
-            let mut s_full = Array2::<f64>::zeros((p, p));
-            s_full
-                .slice_mut(ndarray::s![placed.clone(), placed.clone()])
-                .assign(&s_local);
-            // The root's rows are its modes (`S_k = RᵀR`); they become the columns
-            // of the right-hand side in the joint layout.
-            let mut root_columns = Array2::<f64>::zeros((p, penalty_rank));
-            root_columns
-                .slice_mut(ndarray::s![placed, ..])
-                .assign(&root.t());
-            // λ_k tr(H⁻¹S_k) = λ_k Σ_c r_cᵀ H⁻¹ r_c over the root columns, priced
-            // against the Hessian the solve represents.
-            if lambda > 0.0 {
-                let solution = solve_columns(&root_columns).map_err(|e| {
-                    format!("custom-family edf trace solve failed for penalty {global_k}: {e}")
-                })?;
-                let (trace, band) = gam_linalg::roundoff::solved_penalty_trace(
-                    lambda,
-                    root_columns.view(),
-                    solution.view(),
-                    penalized_hessian.view(),
-                    inverse_one_norm,
-                )
-                .map_err(|error| {
-                    format!("custom-family edf: penalty {global_k} trace band failed: {error}")
-                })?;
-                raw_traces[global_k] = trace;
-                trace_bands[global_k] = band;
-            }
-            // `λ_k S_k` on the block it penalizes: a full-width penalty at the origin, a
-            // local one at this block's columns.
-            let block_start = if s_local.nrows() == p { 0 } else { block_col_start };
+    let mut start = 0;
+    for spec in specs {
+        let block_width = spec.design.ncols();
+        for penalty in &spec.penalties {
+            let k = traces.len();
+            let refused = |error: String| failed(&format!("penalty {k}"), error);
+            let matrix = penalty.to_dense();
+            let columns =
+                joint_penalty_columns(&matrix, p, start, block_width).map_err(refused)?;
+            joint_penalty
+                .slice_mut(s![columns.clone(), columns.clone()])
+                .scaled_add(1.0, &matrix);
             rank_bounds.push(
                 gam_solve::estimate::numerical_rank_bound(
                     penalized_hessian.view(),
-                    (&s_local * lambda.max(0.0)).view(),
-                    block_start,
+                    (&matrix * lambdas[k]).view(),
+                    columns.start,
                     gam_runtime::resource::MemoryGovernor::global(),
                 )
-                .map_err(|error| CustomFamilyError::NumericalFailure {
-                    reason: format!(
-                        "custom-family edf: penalty {global_k} rank certificate failed: {error}"
-                    ),
-                })?,
+                .map_err(|error| refused(error.to_string()))?,
             );
-            joint_penalty += &s_full;
-            penalty_ranks[global_k] = penalty_rank;
+            // `S_k = RᵀR`. The number of rows of `R` is the rank the criterion counts for it;
+            // the block's width and `nullspace_dims` are not.
+            let root = penalty_matrix_root(&matrix).map_err(refused)?;
+            let mut root_columns = Array2::<f64>::zeros((p, root.nrows()));
+            root_columns.slice_mut(s![columns, ..]).assign(&root.t());
+            let solution = solve_columns(&root_columns).map_err(refused)?;
+            let (trace, band) = gam_linalg::roundoff::solved_penalty_trace(
+                lambdas[k],
+                root_columns.view(),
+                solution.view(),
+                penalized_hessian.view(),
+                inverse_one_norm,
+            )
+            .map_err(refused)?;
+            traces.push(trace);
+            bands.push(band);
+            ranks.push(root.nrows());
         }
-        penalty_offset += spec.penalties.len();
-        block_col_start += block_cols;
+        start += block_width;
     }
-
-    let joint_penalty_rank = penalty_matrix_root(&joint_penalty)
-        .map_err(|error| CustomFamilyError::trial_point(format!("custom-family edf: joint penalty rank failed: {error}")))?
+    let joint_rank = penalty_matrix_root(&joint_penalty)
+        .map_err(|error| failed("joint penalty", error))?
         .nrows();
     let bundle = gam_solve::estimate::penalized_edf_bundle_within_bands(
-        &raw_traces,
-        &trace_bands,
+        &traces,
+        &bands,
         &rank_bounds,
-        &penalty_ranks,
+        &ranks,
         p,
-        (p - joint_penalty_rank.min(p)) as f64,
+        p.saturating_sub(joint_rank) as f64,
     )
-    .map_err(|error| CustomFamilyError::NumericalFailure {
-        reason: format!("custom-family edf: {error}"),
-    })?;
-    let edf_by_penalty = bundle.edf_by_block;
-    let penalty_trace = bundle.penalty_block_trace;
-    let rank_bound = bundle.rank_bound;
-    // A block's edf is its column count minus the trace its penalties spend, so
-    // multiple penalties on one block compose. It is built from the ADMITTED
-    // traces above, not the raw products, so the block figure and the per-penalty
-    // figures cannot disagree about how much each penalty absorbed. It is clamped
-    // to the block's column count only when every penalty on the block is certified
-    // (#2901).
-    let block_edf: Vec<f64> = block_spans
+    .map_err(|error| failed("accounting", error.to_string()))?;
+    let mut first = 0;
+    let by_block = specs
         .iter()
-        .map(|&(start, count, block_cols)| {
-            let spent: f64 = penalty_trace[start..start + count].iter().sum();
-            let raw = block_cols as f64 - spent;
-            if rank_bound[start..start + count]
-                .iter()
-                .all(gam_solve::estimate::EdfRankBound::is_certified)
-            {
-                raw.clamp(0.0, block_cols as f64)
+        .map(|spec| {
+            let own = first..first + spec.penalties.len();
+            first = own.end;
+            let block_width = spec.design.ncols() as f64;
+            let edf = block_width - bundle.penalty_block_trace[own.clone()].iter().sum::<f64>();
+            if bundle.rank_bound[own].iter().all(gam_solve::estimate::EdfRankBound::is_certified) {
+                edf.clamp(0.0, block_width)
             } else {
-                raw
+                edf
             }
         })
         .collect();
-    let edf_total = bundle.edf_total;
-    if !edf_total.is_finite()
-        || edf_by_penalty.iter().any(|v| !v.is_finite())
-        || block_edf.iter().any(|v| !v.is_finite())
-        || penalty_trace.iter().any(|v| !v.is_finite())
-    {
-        return Err(CustomFamilyError::trial_point("custom-family edf: non-finite effective degrees of freedom".to_string()));
-    }
     Ok(BlockwiseEdf {
-        total: edf_total,
-        by_penalty: edf_by_penalty,
-        by_block: block_edf,
-        penalty_trace,
-        rank_bound,
+        total: bundle.edf_total,
+        by_penalty: bundle.edf_by_block,
+        by_block,
+        penalty_trace: bundle.penalty_block_trace,
+        rank_bound: bundle.rank_bound,
     })
 }
 
 #[cfg(test)]
 mod assembly_convergence_tests {
     use super::*;
+    use gam_linalg::matrix::DesignMatrix;
+    use ndarray::array;
 
-    fn parts_with_outer_evidence(
-        outer_iterations: usize,
+    /// What the assembly says of a fit with one penalized coefficient after one outer iteration.
+    fn refusal(
         criterion_certificate: Option<gam_solve::rho_optimizer::OuterCriterionCertificate>,
-    ) -> BlockwiseFitResultParts {
-        BlockwiseFitResultParts {
-            block_states: Vec::new(),
+    ) -> String {
+        let spec = ParameterBlockSpec {
+            name: "penalized".to_string(),
+            design: DesignMatrix::from(Array2::<f64>::ones((2, 1))),
+            offset: Array1::zeros(2),
+            penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
+            nullspace_dims: Vec::new(),
+            initial_log_lambdas: array![0.0],
+            initial_beta: None,
+            gauge_priority: 100,
+            jacobian_callback: None,
+            stacked_design: None,
+            stacked_offset: None,
+        };
+        let edf = custom_family_blockwise_edf(
+            &array![[2.0]],
+            std::slice::from_ref(&spec),
+            &array![1.0].view(),
+        )
+        .expect("the trace of a scalar");
+        let parts = BlockwiseFitResultParts {
+            block_states: vec![ParameterBlockState { beta: array![0.0], eta: Array1::zeros(2) }],
             log_likelihood: 0.0,
             deviance: None,
-            log_lambdas: Array1::zeros(0),
-            lambdas: Array1::zeros(0),
+            log_lambdas: array![0.0],
             covariance_conditional: None,
             stable_penalty_term: 0.0,
             penalized_objective: 0.0,
-            outer_iterations,
+            outer_iterations: 1,
             outer_gradient_norm: None,
             criterion_certificate,
             inner_cycles: 0,
             geometry: FitGeometry {
-                coefficient_gauge: gam_problem::gauge::Gauge::identity(&[]),
-                penalized_hessian: Array2::zeros((0, 0)).into(),
+                coefficient_gauge: gam_problem::gauge::Gauge::identity(&[1]),
+                penalized_hessian: array![[2.0]].into(),
                 constrained_posterior: None,
                 working: None,
             },
-            edf: BlockwiseEdf {
-                total: 0.0,
-                by_penalty: Vec::new(),
-                by_block: Vec::new(),
-                penalty_trace: Vec::new(),
-                rank_bound: Vec::new(),
-            },
+            likelihood_curvature: array![[1.0]],
+            edf,
             joint_log_lambdas: None,
             smoothing_corrected: None,
             smoothing_correction_absence: None,
-        }
+        };
+        blockwise_fit_from_parts(parts, &[spec])
+            .expect_err("an outer search that did not certify makes no fit")
+            .to_string()
     }
 
     #[test]
-    fn outer_run_without_certificate_cannot_reach_fit_assembly() {
-        let error = blockwise_fit_from_parts(parts_with_outer_evidence(1, None), &[])
-            .expect_err("an outer run without a certificate must be rejected");
-        assert!(matches!(
-            error,
-            CustomFamilyError::Optimization { context, reason }
-                if context == "blockwise_fit_from_parts"
-                    && reason.contains("without its analytic convergence certificate")
-        ));
-    }
-
-    #[test]
-    fn failed_outer_certificate_cannot_reach_fit_assembly() {
-        let certificate = gam_solve::rho_optimizer::OuterCriterionCertificate {
+    fn an_uncertified_outer_search_makes_no_fit() {
+        let missing = refusal(None);
+        assert!(missing.contains("without an analytic stationarity certificate"), "{missing}");
+        let failed = refusal(Some(gam_solve::rho_optimizer::OuterCriterionCertificate {
             stationarity:
                 gam_solve::rho_optimizer::OuterStationarityCertificate::AnalyticGradient {
                     grad_norm: 1.0,
@@ -773,30 +558,27 @@ mod assembly_convergence_tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
-        };
-        let error =
-            blockwise_fit_from_parts(parts_with_outer_evidence(1, Some(certificate)), &[])
-                .expect_err("a failed analytic certificate must be rejected");
-        assert!(matches!(
-            error,
-            CustomFamilyError::Optimization { context, reason }
-                if context == "blockwise_fit_from_parts"
-                    && reason.contains("analytic outer certificate failed")
-        ));
+        }));
+        assert!(failed.contains("analytic certificate failed"), "{failed}");
     }
 }
 
-/// Build a `UnifiedFitResult` from blockwise-specific fields.
+/// Assemble the published fit. [`gam_solve::model_types::UnifiedFitResult`] checks what every
+/// fit must satisfy, its convergence evidence first. Checked here is what only the block
+/// specifications can say.
 pub fn blockwise_fit_from_parts(
     parts: BlockwiseFitResultParts,
     specs: &[ParameterBlockSpec],
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
+    use gam_solve::model_types::{
+        Dispersion, FitArtifacts, FitInference, FittedBlock, FittedLinkState, UnifiedFitResult,
+        UnifiedFitResultParts,
+    };
     let BlockwiseFitResultParts {
         block_states,
         log_likelihood,
         deviance,
         log_lambdas,
-        lambdas,
         covariance_conditional,
         stable_penalty_term,
         penalized_objective,
@@ -804,199 +586,57 @@ pub fn blockwise_fit_from_parts(
         outer_gradient_norm,
         criterion_certificate,
         inner_cycles,
-        geometry: geom,
+        geometry,
+        likelihood_curvature,
         edf,
         joint_log_lambdas,
         smoothing_corrected,
         smoothing_correction_absence,
     } = parts;
-
-    // SPEC 20: a fit only ever comes from a converged optimization, so an outer search
-    // brings the certificate that says so.
-    match criterion_certificate.as_ref() {
-        Some(certificate) => {
-            if !certificate.certifies() {
-                return Err(CustomFamilyError::Optimization {
-                    context: "blockwise_fit_from_parts",
-                    reason: format!(
-                        "refusing to assemble a fit whose analytic outer certificate failed: {}; \
-                         no fit was assembled",
-                        certificate.summary()
-                    ),
-                });
-            }
-        }
-        None => {
-            if outer_iterations > 0 {
-                return Err(CustomFamilyError::Optimization {
-                    context: "blockwise_fit_from_parts",
-                    reason: "refusing to assemble a fit after an outer optimization without its \
-                             analytic convergence certificate"
-                        .to_string(),
-                });
-            }
-        }
-    }
-    if block_states.is_empty() {
-        return Err(CustomFamilyError::UnsupportedConfiguration {
-            reason: "blockwise fit requires at least one block state".to_string(),
-        });
-    }
-    ensure_finite_scalar_estimation("blockwise_fit.log_likelihood", log_likelihood)
-        .map_err(|e| e.to_string())?;
-    validate_all_finite_estimation("blockwise_fit.log_lambdas", log_lambdas.iter().copied())
-        .map_err(|e| e.to_string())?;
-    validate_all_finite_estimation("blockwise_fit.lambdas", lambdas.iter().copied())
-        .map_err(|e| e.to_string())?;
-    validate_lambda_pair_consistency(&log_lambdas, &lambdas, "blockwise_fit.lambdas")?;
-    ensure_finite_scalar_estimation("blockwise_fit.penalized_objective", penalized_objective)
-        .map_err(|e| e.to_string())?;
-    ensure_finite_scalar_estimation("blockwise_fit.stable_penalty_term", stable_penalty_term)
-        .map_err(|e| e.to_string())?;
-    if let Some(g) = outer_gradient_norm {
-        ensure_finite_scalar_estimation("blockwise_fit.outer_gradient_norm", g)
-            .map_err(|e| e.to_string())?;
-    }
-
-    if block_states.len() != specs.len() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "blockwise_fit.block_states length ({}) does not match specs length ({})",
-                block_states.len(),
-                specs.len()
-            ),
-        });
-    }
-    // `design`, unlike `solver_design()`, has one row per original
-    // experimental unit. Survival and multi-output blocks may expand their
-    // solver design, but that expansion is not a larger training sample.
-    let n = specs[0].design.nrows();
-    if n == 0 {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: "blockwise_fit requires at least one original training row".to_string(),
-        });
-    }
-    for (idx, spec) in specs.iter().enumerate().skip(1) {
-        if spec.design.nrows() != n {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "blockwise_fit spec {idx} has {} original training rows, expected {n}",
-                    spec.design.nrows()
-                ),
-            });
-        }
-    }
-    let total_p = block_states
-        .iter()
-        .map(|state| state.beta.len())
-        .sum::<usize>();
-    for (idx, state) in block_states.iter().enumerate() {
-        validate_parameter_block_state_finiteness(
-            &format!("blockwise_fit.block_states[{idx}]"),
-            state,
-        )?;
-        let expected_rows = specs[idx].solver_design().nrows();
-        if state.eta.len() != expected_rows {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "blockwise_fit.block_states[{idx}] eta length mismatch: got {}, expected {} (solver design rows)",
-                state.eta.len(),
-                expected_rows
-            ) });
-        }
-    }
-
-    if let Some(cov) = covariance_conditional.as_ref() {
-        validate_all_finite_estimation("blockwise_fit.covariance_conditional", cov.iter().copied())
-            .map_err(|e| e.to_string())?;
-        let (rows, cols) = cov.dim();
-        if rows != total_p || cols != total_p {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "blockwise_fit.covariance_conditional must be {}x{}, got {}x{}",
-                    total_p, total_p, rows, cols
-                ),
-            });
-        }
-    }
-
-    geom.validate_numeric_finiteness()
-        .map_err(|e| e.to_string())?;
+    let mismatch = |reason: String| CustomFamilyError::DimensionMismatch {
+        reason: format!("blockwise fit: {reason}"),
+    };
+    let lambdas = exact_lambdas_from_log_strengths(&log_lambdas, "blockwise fit log strength")?;
+    let penalties = specs.iter().map(|spec| spec.penalties.len()).sum::<usize>();
+    if block_states.len() != specs.len()
+        || edf.by_block.len() != specs.len()
+        || lambdas.len() != penalties
     {
-        let mut end = 0;
-        let mut raw_block_starts = vec![0];
-        raw_block_starts.extend(block_states.iter().map(|state| {
-            end += state.beta.len();
-            end
-        }));
-        if geom.coefficient_gauge.block_starts_raw != raw_block_starts {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "blockwise_fit.geometry raw gauge partition {:?} does not match fitted block partition {:?}",
-                    geom.coefficient_gauge.block_starts_raw, raw_block_starts
-                ),
-            });
-        }
-        let active_dimension = geom.coefficient_gauge.reduced_total();
-        let (rows, cols) = geom.penalized_hessian.dim();
-        if rows != active_dimension || cols != active_dimension {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "blockwise_fit.geometry active penalized_hessian must be {active_dimension}x{active_dimension}, got {rows}x{cols}"
-                ),
-            });
-        }
-        if let Some(working) = geom.working.as_ref()
-            && working.weights.len() != n
-        {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "blockwise_fit.geometry single-diagonal working row count mismatch: got {}, expected {n}",
-                working.weights.len(),
-            ) });
-        }
-    }
-
-    // Build unified blocks from the blockwise states.
-    use gam_solve::model_types::{FittedBlock, FittedLinkState, UnifiedFitResultParts};
-    let expected_rho: usize = specs.iter().map(|s| s.penalties.len()).sum();
-    if lambdas.len() != expected_rho {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "blockwise_fit.lambdas length ({}) does not match sum of per-block penalty counts ({})",
+        return Err(mismatch(format!(
+            "{} block states, {} block degrees of freedom and {} strengths for {} blocks with \
+             {penalties} penalties",
+            block_states.len(),
+            edf.by_block.len(),
             lambdas.len(),
-            expected_rho
-        ) });
+            specs.len()
+        )));
     }
-    let mut lambda_offset = 0usize;
-    let blocks: Vec<FittedBlock> = block_states
-        .iter()
-        .enumerate()
-        .map(|(i, bs)| {
-            let role = custom_family_block_role(&specs[i].name, i, block_states.len());
-            let k = specs[i].penalties.len();
-            let block_lambdas = lambdas
-                .slice(s![lambda_offset..lambda_offset + k])
-                .to_owned();
-            lambda_offset += k;
-            FittedBlock {
-                beta: bs.beta.clone(),
-                role,
-                edf: edf.by_block[i],
-                lambdas: block_lambdas,
-            }
-        })
-        .collect();
-    // A family that declares a classical deviance publishes it — the unscaled
-    // `2·Σ w·d(y, μ̂)` every standard fit reports. The others publish
-    // `−2·log_likelihood`, which is that deviance exactly when the saturated
-    // log-likelihood is zero (categorical responses) and the family's own
-    // convention when no finite saturated point exists (#2786).
-    let deviance = deviance.unwrap_or(-2.0 * log_likelihood);
-
-    // Assemble the inference block from the converged geometry. CTN and other
-    // custom families estimate their own likelihood scale, so the penalized
-    // Hessian is reported unscaled (dispersion = 1) — the EDF trace is
-    // dispersion-free, and downstream covariance scaling pairs `H` with the
-    // family's own dispersion where needed.
-    let (first_order, smoothing_correction_method, corrected_cov) = match smoothing_corrected {
+    // `design` has one row per training observation. `solver_design()` may stack several.
+    let training_sample_size = specs.first().map_or(0, |spec| spec.design.nrows());
+    let mut blocks = Vec::with_capacity(specs.len());
+    let mut first = 0;
+    for (index, (spec, state)) in specs.iter().zip(&block_states).enumerate() {
+        let predictor_rows = spec.solver_design().nrows();
+        if spec.design.nrows() != training_sample_size || state.eta.len() != predictor_rows {
+            return Err(mismatch(format!(
+                "block `{}` has {} training rows where the first has {training_sample_size}, and \
+                 {} predictor values for {predictor_rows} rows",
+                spec.name,
+                spec.design.nrows(),
+                state.eta.len()
+            )));
+        }
+        let own = first..first + spec.penalties.len();
+        first = own.end;
+        blocks.push(FittedBlock {
+            beta: state.beta.clone(),
+            role: custom_family_block_role(&spec.name, index, specs.len()),
+            edf: edf.by_block[index],
+            lambdas: lambdas.slice(s![own]).to_owned(),
+        });
+    }
+    let (first_order, smoothing_correction_method, covariance_corrected) = match smoothing_corrected
+    {
         Some(correction) => (
             Some(correction.first_order),
             Some(correction.method),
@@ -1004,66 +644,17 @@ pub fn blockwise_fit_from_parts(
         ),
         None => (None, None, None),
     };
-    // The published standard errors derive from the top-level covariance, the
-    // one store (gam#2955), so `display_coefficient_uncertainty()` (#2296) sees
-    // this lane's pairs whenever the matrices are published. The gate names this
-    // lane before the fit is minted (gam-2929).
-    for (name, covariance) in [
-        ("conditional", covariance_conditional.as_ref()),
-        ("smoothing-corrected", corrected_cov.as_ref()),
-    ] {
-        covariance.map(gam_problem::se_from_covariance).transpose().map_err(|reason| {
-            CustomFamilyError::NumericalFailure {
-                reason: format!("the {name} covariance has an invalid diagonal: {reason}"),
-            }
-        })?;
-    }
-    // The likelihood curvature `H − S(λ)` beside `H`, so the smooth score test
-    // can read the score's covariance off the fit as it does on the standard
-    // lane. It is stored in `H`'s own frame. Under a gauge `β = Tθ + a` that
-    // frame is the active one, where the penalty's curvature is `TᵀS(λ)T`, the
-    // same congruence that carried it into `H`. So the difference is the
-    // likelihood curvature in θ, and `saved_frame_weighted_gram` pushes it
-    // forward exactly as it pushes `H` (gam#3346, gam#3568).
-    let weighted_gram = Some(custom_family_likelihood_curvature_in_gauge(
-        geom.penalized_hessian.as_array(),
-        specs,
-        &lambdas.view(),
-        &geom.coefficient_gauge,
-    )?);
-    let inference = Some(gam_solve::model_types::FitInference {
-        edf_by_block: edf.by_penalty,
-        penalty_block_trace: edf.penalty_trace,
-        edf_rank_bound: edf.rank_bound,
-        edf_total: edf.total,
-        smoothing_correction_first_order: first_order.clone(),
-        smoothing_correction_method_first_order: smoothing_correction_method,
-        smoothing_correction: first_order,
-        smoothing_correction_method,
-        smoothing_correction_absence,
-        penalized_hessian: geom.penalized_hessian.clone(),
-        reparam_qs: None,
-        dispersion: gam_solve::model_types::Dispersion::UNIT,
-        factorized_standard_errors: None,
-        smoothing_correction_factorized: None,
-        beta_covariance_frequentist: None,
-        coefficient_influence: None,
-        weighted_gram,
-        identified_subspace: None,
-        working_residual: None,
-    });
-
-    gam_solve::model_types::UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
+    UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
         blocks,
-        training_sample_size: n,
+        training_sample_size,
         training_response_fingerprint: None,
-        log_lambdas: log_lambdas.clone(),
-        lambdas: lambdas.clone(),
+        log_lambdas,
+        lambdas,
         likelihood_family: None,
         likelihood_scale: gam_problem::LikelihoodScaleMetadata::Unspecified,
         log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::UserProvided,
         log_likelihood,
-        deviance,
+        deviance: deviance.unwrap_or(-2.0 * log_likelihood),
         reml_score: Some(penalized_objective),
         stable_penalty_term,
         penalized_objective: Some(penalized_objective),
@@ -1073,18 +664,36 @@ pub fn blockwise_fit_from_parts(
         outer_gradient_norm,
         standard_deviation: 1.0,
         covariance_conditional,
-        // The result validation requires the inference-level corrected matrix to
-        // be mirrored at the top level (bitwise-equal), exactly as the standard
-        // lane publishes it.
-        covariance_corrected: corrected_cov,
-        inference,
+        covariance_corrected,
+        inference: Some(FitInference {
+            edf_by_block: edf.by_penalty,
+            penalty_block_trace: edf.penalty_trace,
+            edf_rank_bound: edf.rank_bound,
+            edf_total: edf.total,
+            smoothing_correction_first_order: first_order.clone(),
+            smoothing_correction_method_first_order: smoothing_correction_method,
+            smoothing_correction: first_order,
+            smoothing_correction_method,
+            smoothing_correction_absence,
+            penalized_hessian: geometry.penalized_hessian.clone(),
+            reparam_qs: None,
+            // A custom family estimates its scale within its own likelihood.
+            dispersion: Dispersion::UNIT,
+            factorized_standard_errors: None,
+            smoothing_correction_factorized: None,
+            beta_covariance_frequentist: None,
+            coefficient_influence: None,
+            weighted_gram: Some(likelihood_curvature),
+            identified_subspace: None,
+            working_residual: None,
+        }),
         fitted_link: FittedLinkState::Standard(None),
-        geometry: Some(geom),
+        geometry: Some(geometry),
         block_states,
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         max_abs_eta: 0.0,
         constraint_kkt: None,
-        artifacts: gam_solve::model_types::FitArtifacts {
+        artifacts: FitArtifacts {
             pirls: None,
             criterion_certificate,
             joint_log_lambdas,
@@ -1093,7 +702,7 @@ pub fn blockwise_fit_from_parts(
         inner_cycles,
     })
     .map_err(|error| CustomFamilyError::Optimization {
-        context: "blockwise_fit_from_parts result validation",
+        context: "blockwise_fit_from_parts",
         reason: error.to_string(),
     })
 }
