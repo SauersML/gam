@@ -62,18 +62,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           url=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/wheel-latest" --jq \
-            '[.assets[] | select(.name | test("cp310-abi3-manylinux.*x86_64.whl$|manylinux.*x86_64.whl$"))] | max_by(.updated_at).browser_download_url')
+            '[.assets[] | select(.name | test("manylinux.*x86_64.whl$"))] | max_by(.updated_at).browser_download_url')
           echo "gamfit wheel: $url" | tee -a "$GITHUB_STEP_SUMMARY"
           python -m pip install -q "gamfit @ $url" "pytest>=8" "pytest-timeout>=2" "pytest-xdist>=3" \
             "pandas>=2" "scipy>=1.13" "scikit-learn>=1.6" "pygam>=0.10" "interpret-core[glassbox]>=0.6"
 
       - name: Run the suite
+        env:
+          SELECT: ${{ inputs.select }}
         run: |
           mkdir -p quality-report
           # From outside the checkout, whose gamfit/ has no compiled extension.
           cd "$RUNNER_TEMP"
           python -m pytest -q -p no:cacheprovider -c "$GITHUB_WORKSPACE/pyproject.toml" \
-            -n 4 --timeout=180 --timeout-method=thread --tb=short -k "${{ inputs.select }}" \
+            -n 4 --timeout=180 --timeout-method=thread --tb=short -k "$SELECT" \
             "$GITHUB_WORKSPACE"/tests/quality/quality_*.py || true
 
       - name: Report, and fail unless every case finished and passed

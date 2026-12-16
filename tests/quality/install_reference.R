@@ -3,7 +3,8 @@
 # the install, before a comparison could go unmeasured.
 packages <- c("mgcv", "survival", "MASS", "gamlss", "gamlss.cens", "gamboostLSS",
               "flexsurv", "rstpm2", "lme4", "scam", "fields")
-distribution <- Sys.getenv("POSIT_DISTRIBUTION", "jammy")
+release <- readLines("/etc/os-release")
+distribution <- sub("VERSION_CODENAME=", "", grep("^VERSION_CODENAME=", release, value = TRUE))
 options(repos = sprintf("https://packagemanager.posit.co/cran/__linux__/%s/latest", distribution),
         HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(),
                                 paste(getRversion(), R.version$platform, R.version$arch, R.version$os)),
