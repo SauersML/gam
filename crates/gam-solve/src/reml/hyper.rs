@@ -2099,7 +2099,7 @@ impl<'a> RemlState<'a> {
         )?;
 
         let mut coords = Vec::with_capacity(psi_dim);
-        for (j, dir) in hyper_dirs.iter().enumerate() {
+        for dir in hyper_dirs {
             let s_tau_j = dir.penalty_total_at(rho, p_dim)?;
 
             let x_tau_beta_j = dir.x_tau_original.forward_mul_original(&beta_eval)?;
