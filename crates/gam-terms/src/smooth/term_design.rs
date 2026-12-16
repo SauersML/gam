@@ -1397,9 +1397,7 @@ fn basis_local_identifiability_transform(metadata: &BasisMetadata) -> Option<Arr
         // A `by=` wrapper keeps its inner basis's chart, in the slot
         // `with_identifiability_transform` composes into.
         BasisMetadata::BySmooth { inner, .. } => basis_local_identifiability_transform(inner),
-        BasisMetadata::Pca { .. }
-        | BasisMetadata::SphereHarmonics { .. }
-        | BasisMetadata::FactorSmooth { .. } => None,
+        BasisMetadata::Pca { .. } | BasisMetadata::FactorSmooth { .. } => None,
     }
 }
 
@@ -3632,13 +3630,6 @@ fn map_identifiability_transform(
             radial_reparam: radial_reparam.clone(),
             spectral_basis: spectral_basis.clone(),
             identifiability_transform: chart(identifiability_transform.as_ref())?,
-        }),
-        BasisMetadata::SphereHarmonics {
-            max_degree,
-            radians,
-        } => Ok(BasisMetadata::SphereHarmonics {
-            max_degree: *max_degree,
-            radians: *radians,
         }),
         BasisMetadata::TensorBSpline {
             feature_cols,

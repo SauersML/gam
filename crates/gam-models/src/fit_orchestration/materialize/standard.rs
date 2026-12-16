@@ -89,7 +89,7 @@ pub(crate) fn materialize_standard<'a>(
         &term_col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         config
             .adaptive_resolution
             .as_deref()
@@ -108,18 +108,11 @@ pub(crate) fn materialize_standard<'a>(
                     .is_some_and(|cols| cols == coord.feature_cols)
             })
             .ok_or_else(|| {
-                "latent-coordinate smooth term disappeared during formula materialization"
+                "the smooth of a latent cannot have a by= variable: the search moves the points \
+                 along the derivative of the smooth alone"
                     .to_string()
             })?;
         coord.term_index = gam_problem::SmoothTermIdx::new(resolved_idx);
-        if coord.manifold_auto {
-            let inferred = natural_latent_manifold_for_basis(
-                &spec.smooth_terms[coord.term_index.get()].basis,
-                coord.feature_cols.len(),
-            );
-            coord.manifold = inferred.clone();
-            coord.values = Arc::new(coord.values.with_manifold(inferred));
-        }
     }
 
     let offset = resolve_offset_column(data, col_map, config.offset_column.as_deref())?;

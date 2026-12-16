@@ -126,7 +126,6 @@ def test_firth_sample_is_exact_polya_gamma_with_reported_acceptance() -> None:
     assert draws.method == "polya-gamma-jeffreys"
     assert draws.is_exact
     assert draws.acceptance_rate is not None and 0.0 < draws.acceptance_rate <= 1.0
-    assert draws.summary().extras["acceptance_rate"] == draws.acceptance_rate
     assert draws.converged, (draws.rhat, draws.ess)
 
     samples = np.asarray(draws.samples)

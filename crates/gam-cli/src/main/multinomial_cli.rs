@@ -157,7 +157,7 @@ pub(crate) fn run_fit_multinomial(
     // along in the projected dataset for the driver to resolve it by name.
     requested_columns.extend(fit_config.weight_column.iter().cloned());
     // Force the categorical response to a factor encoding. An untyped CSV cannot
-    // carry the typed-frame categorical sentinel the Python path uses, so this
+    // declare a column's type as a data frame does, so this
     // is exactly the `response_is_categorical` role the dataset loader already
     // plumbs (`load_fit_dataset_with_roles`).
     let ds = load_fit_dataset_with_roles(&args.data, &requested_columns, parsed, true)?;
