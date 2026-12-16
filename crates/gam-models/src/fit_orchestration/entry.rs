@@ -612,8 +612,9 @@ mod unread_firth_and_family_refusal_tests {
         };
         let message = refusal("e ~ x", config(Some("gaussian")));
         assert!(message.contains("family `gaussian` conflicts with slope_formula"), "{message}");
+        let data = dataset();
         for family in [None, Some("auto"), Some("bernoulli_marginal_slope")] {
-            let fitted = materialize("e ~ x", &dataset(), &config(family))
+            let fitted = materialize("e ~ x", &data, &config(family))
                 .unwrap_or_else(|error| panic!("{family:?} names this fit: {error}"));
             assert!(matches!(fitted.request, FitRequest::BernoulliMarginalSlope(_)));
         }
