@@ -24,7 +24,7 @@ pub(super) fn calculate_edf_from_factor(
     factor: &FaerSymmetricFactor,
     penalty: &PirlsPenalty,
 ) -> Result<f64, EstimationError> {
-    edf_from_solve(penalty.root(), |mut rhs| {
+    edf_from_solve(&penalty.root, |mut rhs| {
         factor.solve_in_place(array2_to_matmut(&mut rhs));
         Some(rhs)
     })
@@ -43,7 +43,7 @@ pub(super) fn calculate_edf_from_sparse_factor(
     factor: &SparseExactFactor,
     penalty: &PirlsPenalty,
 ) -> Result<f64, EstimationError> {
-    let root = penalty.root();
+    let root = &penalty.root;
     let solve_flops = factor.factor_nnz().saturating_mul(4 * root.nrows());
     if factor.selected_inverse_flops() < solve_flops {
         let trace = factor
@@ -65,7 +65,7 @@ pub(super) fn calculate_edf(
     penalty: &PirlsPenalty,
 ) -> Result<f64, EstimationError> {
     let assembly = SymmetricAssembly::penalized_gram(0, penalty.rank());
-    edf_from_solve(penalty.root(), |rhs| {
+    edf_from_solve(&penalty.root, |rhs| {
         penalized_hessian.factorize(assembly).ok()?.solvemulti(&rhs).ok()
     })
 }
@@ -125,9 +125,9 @@ mod tests {
         assert_eq!(e_transformed.nrows(), 3);
         assert_eq!(e_transformed.ncols(), p);
 
-        let penalty = PirlsPenalty::Dense {
-            s_transformed: e_transformed.t().dot(&e_transformed),
-            e_transformed,
+        let penalty = PirlsPenalty {
+            gram: e_transformed.t().dot(&e_transformed),
+            root: e_transformed,
         };
         let edf = calculate_edf(&hessian, &penalty)
             .expect("EDF solve should succeed for an SPD Hessian with r > p");
@@ -186,9 +186,9 @@ mod tests {
         let h_sparse = SparseColMat::try_new_from_triplets(p, p, &triplets).unwrap();
         let factor = factorize_sparse_spd(&h_sparse).unwrap();
 
-        let penalty = PirlsPenalty::Dense {
-            s_transformed: s,
-            e_transformed: e.clone(),
+        let penalty = PirlsPenalty {
+            gram: s,
+            root: e.clone(),
         };
         let dense_edf = calculate_edf(&SymmetricMatrix::Dense(h), &penalty).unwrap();
         let sparse_edf = calculate_edf_from_sparse_factor(&factor, &penalty).unwrap();

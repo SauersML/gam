@@ -391,13 +391,12 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
     // `Model.report()` renders too. This command adds only what the data it is
     // given can show.
     let mut input = saved_model_report_input(&model, args.model.display().to_string())?;
-    // Spline-scan (#1030/#1034/#1046) and residual-cascade (#1032) models keep
-    // only their exact smoother's posterior, not a dense fit_result, so the card
+    // Residual-cascade (#1032) models keep only their smoother's posterior, not a dense fit_result, so the card
     // shows the reconstructed scalar quantities and nothing is computed from data.
-    if model.spline_scan.is_some() || model.residual_cascade.is_some() {
+    if model.residual_cascade.is_some() {
         if args.data.is_some() {
             input.notes.push(
-                "Data provided, but held-out diagnostics for exact state-space smoother \
+                "Data provided, but held-out diagnostics for residual-cascade \
                  models are served through the predict() path; the CLI report shows the \
                  fitted scalar quantities only."
                     .to_string(),

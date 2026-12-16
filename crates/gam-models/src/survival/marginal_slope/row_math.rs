@@ -2193,20 +2193,11 @@ mod tests {
         }
     }
 
+    /// `quadratic_value` has its own code for a diagonal, a full and a low-rank
+    /// covariance; each must be the sum over that covariance's coefficients.
     #[test]
-    fn covariance_quadratic_primitive_matches_scalar_program_all_forms_932() {
-        use gam_math::jet_scalar::{JetScalar, Order2};
-        use gam_math::nested_dual::JetField;
-
-        const DIM: usize = 5;
-        let values = [0.4, -0.7, 1.1, 0.25, -0.3];
-        let vars: [Order2<DIM>; DIM] =
-            std::array::from_fn(|axis| Order2::variable(values[axis], axis));
-        let inputs = [
-            vars[0].mul(&vars[1]).add(&vars[3]),
-            vars[1].exp().add(&vars[2].scale(0.4)),
-            vars[2].mul(&vars[4]).sub(&vars[0]),
-        ];
+    fn quadratic_value_is_the_coefficient_sum_in_every_form_932() {
+        let inputs = [0.4 * -0.7 + 0.25, (-0.7_f64).exp() + 0.44, 1.1 * -0.3 - 0.4];
         let covariances = [
             MarginalSlopeCovariance::diagonal(Array1::from_vec(vec![1.2, 0.8, 1.5])).unwrap(),
             MarginalSlopeCovariance::full(
@@ -2225,40 +2216,18 @@ mod tests {
         ];
 
         for covariance in &covariances {
-            let direct = Order2::symmetric_quadratic_form(&inputs, covariance);
-            let mut scalar = Order2::constant(0.0);
+            let direct = covariance.quadratic_value(&inputs, |value| *value);
+            let mut sum = 0.0;
             for row in 0..inputs.len() {
-                scalar = scalar.add(
-                    &inputs[row]
-                        .mul(&inputs[row])
-                        .scale(covariance.coefficient(row, row)),
-                );
-                for column in row + 1..inputs.len() {
-                    scalar = scalar.add(
-                        &inputs[row]
-                            .mul(&inputs[column])
-                            .scale(2.0 * covariance.coefficient(row, column)),
-                    );
+                for column in 0..inputs.len() {
+                    sum += covariance.coefficient(row, column) * inputs[row] * inputs[column];
                 }
             }
-            let tolerance = 2.0e-13;
-            let close = |actual: f64, expected: f64| {
-                assert!(
-                    (actual - expected).abs()
-                        <= tolerance * actual.abs().max(expected.abs()).max(1.0),
-                    "quadratic primitive mismatch: direct={actual:+.16e}, scalar={expected:+.16e}"
-                );
-            };
-            close(direct.value(), scalar.value());
-            for primary_a in 0..DIM {
-                close(direct.g()[primary_a], scalar.g()[primary_a]);
-                for primary_b in 0..DIM {
-                    close(
-                        direct.h()[primary_a][primary_b],
-                        scalar.h()[primary_a][primary_b],
-                    );
-                }
-            }
+            assert!(
+                (direct - sum).abs() <= 2.0e-13 * sum.abs().max(1.0),
+                "{:?} form: {direct:+.16e} against {sum:+.16e}",
+                covariance.shape(),
+            );
         }
     }
 

@@ -6,7 +6,7 @@ use survival_prediction::{
 
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
-    saved_model_summary, scan_introspection, scan_smooth_label,
+    saved_model_summary,
 };
 use gam::families::inference::summary_text::render_summary_text;
 

@@ -1,5 +1,40 @@
 ## Unreleased
 
+- **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
+  column, the row or the option at fault. A missing column gives the same message from the data
+  file and from the formula, and a fit that finds no optimum comes with advice. `gam fit` says at
+  once when the data file and the formula are swapped or when the folder given in `--out` does not
+  exist; the missing folder used to show only after the fit. Code that compares message texts has to
+  change. In Rust, `WorkflowError::FormulaDsl` has no `context` field any more.
+
+- **P-IRLS runs on the CPU only; the CUDA version is deleted.** Its loop worked on a design held as
+  one dense matrix, and formula fits keep theirs as an operator or a sparse matrix: in 14 binomial
+  and Poisson fits with Duchon, tensor, P-spline, group and linear terms at 20,000 and 100,000 rows,
+  none of the 490 inner solves had a dense design. A Gaussian fit had no such condition. On a machine
+  with a GPU it took its coefficients from one factorization on the device and skipped the CPU's
+  solve with all that it checks and corrects, so the two kinds of machine could give different
+  answers. That comes from reading the code; it was not run on a GPU. Single dense products and
+  factorizations still go to the device when that is faster. `gam_solve::gpu`,
+  `gpu_kernels::pirls_row` and `gam_gpu::cuda_selected` are gone from the Rust crates.
+
+- **Every fit gets the `gpu` setting it asks for.** The first fit of a process used to fix the setting
+  for all later ones: after an ordinary fit, `gpu="required"` or `gpu="off"` was ignored without a
+  word. Fits that run at the same time in one process still share the setting of the latest.
+
+- **`gpu="required"` without a CUDA device is refused at once, with one message.** The refusal used
+  to depend on which solver a fit reached, and an exact spline fit ran on the CPU.
+
+- **`s(x, double_penalty=False)` with a Gaussian response is fitted like every other smooth**
+  (gam#2627). It used to go to a separate exact spline scan with a knot at every row, at every size.
+  The scan was slow (a median of 24 s at 200 rows), ignored `k=`, `knots=` and `domain=`, and was
+  less accurate: at 10,000 rows with noise its squared error on a curve of five periods was 1.6 to
+  2.2 times that of the ordinary fit. Such fits now also have coefficients, `design_matrix()`,
+  `smooth_significance()` and a corrected AIC. Very wiggly curves in very large data lose accuracy
+  for now: with 25 periods in a million rows (one data set) the ordinary basis stops at 102 columns,
+  and its squared error is 2.4 times the scan's. A model saved from a scan must be refitted.
+  `gam_solve::spline_scan`,
+  `FitResult::SplineScan` and `fit_spline_scan_from_formula` are gone from the Rust crates.
+
 - **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
   The saved deviation block was checked again for every evaluated value, which took 94 % of the
   time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
@@ -348,11 +383,6 @@
   matrix". The symmetric eigensolver lost accuracy on matrices with small entries and returned a
   negative eigenvalue for a positive definite penalty. Every matrix is now decomposed at unit scale.
 
-- **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
-  correction for a skewed posterior splits its integral into cells, and may put a border so close to
-  zero that one minus it rounds to one. A check then rejected the split that the same rule had just
-  chosen, and the fit ended with an error. A binomial fit with a cauchit link did so.
-
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
@@ -378,7 +408,7 @@
   uncertain, intervals that existed before are slightly narrower. A row is still refused when its
   quantiles do not increase, which takes a covariate far outside the data.
 
-- **Saved models have to be fitted again** (format 42). The format states each fact once, and a
+- **Saved models have to be fitted again** (format 43). The format states each fact once, and a
   document with a field the reader does not know is refused.
 
 - **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
@@ -3504,15 +3534,6 @@ one gate since 2026-09-08; the prefix is now the `$MSI_HOME` placeholder.
   producer records the resolved binomial likelihood and dispersion. Standard
   payload assembly rejects missing family metadata instead of substituting
   Gaussian identity.
-- **The composed-warp degree floor is the measured `C¹` degree, 4 (#2695).**
-  The floor had been raised to 5 on the reading that `∇Φ` consumes a
-  piecewise-constant `I⁗` at degree 4. Its own non-vacuity arm refused on MSI:
-  driving the production Jeffreys gradient across an event-row knot crossing,
-  the gap shrinks 99.5× for a 100× smaller straddle at degree 4 (and ≈100× at
-  5 and 6) and only 1.02× at degree 3. The required continuous basis order is
-  therefore 3, the floor is degree 4 again, the negative control measures
-  degree 3, and the ladder that produced the table (`knot_ladder_2695`) ships
-  as a fixture that prints it on every run.
 - **REML and constrained solves** (#2668, #2830, #2831, #2834, #2835, #2840,
   #2863). The final constrained face is certified after refinement; terminal
   inner accuracy is preserved and unfinished trials are classified rather than

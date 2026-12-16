@@ -902,7 +902,7 @@ mod saved_survival_marginal_slope_test_support {
         };
         let scale = probit_frailty_scale(gaussian_frailty_sd);
         let a_init = q * (1.0 + (scale * slope) * (scale * slope)).sqrt();
-        let (root, _, residual) = gam::families::monotone_root::solve_monotone_root(
+        let solution = gam::families::monotone_root::solve_monotone_root(
             eval,
             a_init,
             "saved survival intercept",
@@ -913,6 +913,7 @@ mod saved_survival_marginal_slope_test_support {
         // Top-level CLI entry returns Result<_, String>; stringify the typed
         // monotone-root error here to keep the surrounding pipeline uniform.
         .map_err(|e| e.to_string())?;
+        let (root, residual) = (solution.root, solution.residual);
         let target_survival = gam::probability::normal_cdf(-q);
         let tail_mass = target_survival.min(1.0 - target_survival).max(0.0);
         let probability_tol = 1e-12_f64.max(1e-8 * tail_mass);
@@ -3742,7 +3743,7 @@ fn cli_error_carries_the_typed_advice_of_a_conditioning_refusal_and_none_for_bar
         },
     );
     let advice = err.advice().expect("a rank-deficiency refusal carries advice");
-    assert!(advice.contains("conditioning"), "{advice}");
+    assert!(advice.contains("constant"), "{advice}");
     assert!(advice.contains("[2]"), "{advice}");
     // A message with no typed identity is printed as it is, with no guessed
     // remediation — even when it happens to contain "dimension".

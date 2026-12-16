@@ -139,8 +139,8 @@ fn moved_point(point: LatentSurvivalPrimaryPoint, direction: &Array1<f64>, t: f6
 
 #[test]
 fn latent_survival_row_fifth_is_the_directional_derivative_of_the_fourth_2677() {
-    let store = KernelStore::new(0, LATENT_SURVIVAL_MASSES);
-    let kernels = store.row(0);
+    let quadctx = QuadratureContext::new();
+    let kernels = RowKernels::once(&quadctx);
     let rows = [
         ("right", LatentSurvivalRow::right_censored(0.3, 0.67, 0.01, 0.02)),
         ("exact", LatentSurvivalRow::exact_event(0.3, 0.67, 0.01, 0.02, 0.73, 0.08)),
@@ -209,8 +209,8 @@ fn latent_survival_row_fifth_is_the_directional_derivative_of_the_fourth_2677() 
 
 #[test]
 fn latent_binary_row_fifth_is_the_directional_derivative_of_the_fourth_2677() {
-    let store = KernelStore::new(0, LATENT_SURVIVAL_MASSES);
-    let kernels = store.row(0);
+    let quadctx = QuadratureContext::new();
+    let kernels = RowKernels::once(&quadctx);
     let row = LatentSurvivalRow::right_censored(0.3, 0.67, 0.01, 0.02);
     // The binary deployment reads only the entry, exit and mean primaries.
     let direction_u = array![0.17, -0.11, 0.0, 0.0, -0.07, 0.0];
@@ -297,7 +297,7 @@ fn stress_survival_family(n: usize) -> LatentSurvivalFamily {
             0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 }
         }))),
         time_linear_constraints: None,
-        kernels: Arc::new(KernelStore::new(64, LATENT_SURVIVAL_MASSES)),
+        kernels: Arc::new(KernelStore::new(64)),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     }
@@ -388,7 +388,7 @@ fn binary_family() -> LatentBinaryFamily {
         x_time_exit: array![[1.3, 0.1], [0.9, 1.0], [1.1, 0.5]],
         x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0, -0.3], [0.2, 0.9], [0.5, 0.4]])),
         time_linear_constraints: None,
-        kernels: Arc::new(KernelStore::new(64, LATENT_BINARY_MASSES)),
+        kernels: Arc::new(KernelStore::new(64)),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     }

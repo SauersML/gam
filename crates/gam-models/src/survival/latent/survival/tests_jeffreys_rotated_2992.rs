@@ -49,7 +49,7 @@ fn stress_survival_family(n: usize, estimate_sigma: bool) -> LatentSurvivalFamil
             0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 }
         }))),
         time_linear_constraints: None,
-        kernels: Arc::new(KernelStore::new(64, LATENT_SURVIVAL_MASSES)),
+        kernels: Arc::new(KernelStore::new(64)),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     }

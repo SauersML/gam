@@ -87,7 +87,7 @@ impl SurvivalMarginalSlopeFamily {
                 .and_then(|cache| cache.load(row, kind, beta_tag))
         });
         let a_init = cached_a.unwrap_or(a_closed_form);
-        let solve_result = monotone_root::solve_monotone_root_detailed(
+        let solve_result = monotone_root::solve_monotone_root(
             eval,
             a_init,
             "survival intercept",
