@@ -1593,8 +1593,8 @@ mod tests {
         let descriptor2 = obj(json!({"kind": "bspline", "shape_constraint": 7}));
         let mut notes2 = Vec::new();
         let err2 = apply_one_override(&mut term2, "bspline", &descriptor2, "x", &mut notes2)
-            .expect_err("non-string shape constraint must error");
-        assert!(err2.contains("must be a string"), "got: {err2}");
+            .expect_err("a number is no shape");
+        assert!(err2.contains("unknown shape constraint `7`"), "got: {err2}");
     }
 
     #[test]

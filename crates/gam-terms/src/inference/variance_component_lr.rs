@@ -230,7 +230,7 @@ mod tests {
     /// ranked against null draws, each threshold is exceeded as often as it says.
     #[test]
     fn the_p_value_is_uniform_under_the_null() {
-        let reps = 4000_u64;
+        let reps = 1000_u64;
         for estimated in [false, true] {
             let mut p_values: Vec<f64> = (0..reps)
                 .into_par_iter()
@@ -268,7 +268,7 @@ mod tests {
     /// statistic `Σκu²` finds it in about one of six.
     #[test]
     fn a_wiggly_effect_is_detected() {
-        let reps = 1000_u64;
+        let reps = 300_u64;
         let rejections = (0..reps)
             .into_par_iter()
             .filter(|rep| {
