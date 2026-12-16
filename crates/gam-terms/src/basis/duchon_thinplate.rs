@@ -1540,10 +1540,11 @@ pub(crate) fn transform_leading_columns(
     }
     // Close the gap that the dropped columns leave in every row.
     let kept = width - old + new;
-    let mut values = design.into_raw_vec_and_offset().0;
+    let (mut values, offset) = design.into_raw_vec_and_offset();
     for row in 0..rows {
-        values.copy_within(row * width..row * width + new, row * kept);
-        values.copy_within(row * width + old..(row + 1) * width, row * kept + new);
+        let start = offset.unwrap_or(0) + row * width;
+        values.copy_within(start..start + new, row * kept);
+        values.copy_within(start + old..start + width, row * kept + new);
     }
     values.truncate(rows * kept);
     Array2::from_shape_vec((rows, kept), values)
@@ -4167,11 +4168,13 @@ mod retained_radial_indices_tests {
 mod in_place_design_tests {
     use super::*;
 
-    /// More than two blocks of rows, the last one incomplete.
+    /// More than two blocks of rows, the last one incomplete, in storage that
+    /// begins one row before the first element.
     fn design() -> Array2<f64> {
-        Array2::from_shape_fn((2 * DESIGN_CROSS_CHUNK_SIZE + 37, 7), |(row, column)| {
+        Array2::from_shape_fn((2 * DESIGN_CROSS_CHUNK_SIZE + 38, 7), |(row, column)| {
             ((row * 7 + column) as f64 * 0.37).sin()
         })
+        .slice_move(s![1.., ..])
     }
 
     fn largest_difference(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
