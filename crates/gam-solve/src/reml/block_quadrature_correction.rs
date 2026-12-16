@@ -353,7 +353,7 @@ impl<'a> RemlState<'a> {
             return Ok(None);
         };
         let shift = curvature.solvevec(&gradient);
-        correction.decrease_left = 0.5 * gradient.dot(&shift);
+        correction.decrease_left = gradient.dot(&shift);
 
         let bundle = self.obtain_eval_bundle(rho)?;
         let mode = bundle.pirls_result.as_ref();

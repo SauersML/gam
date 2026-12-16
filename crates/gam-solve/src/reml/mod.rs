@@ -6288,8 +6288,9 @@ pub(crate) enum BlockCorrectionDecision {
 pub(crate) struct NegligibleBlockCorrection {
     /// `−Δ_b`, which the corrected criterion adds there.
     pub(crate) cost: f64,
-    /// `½ δρᵀ V_ρρ δρ`: how far the corrected criterion falls from there to its
-    /// own minimum, for the first-order shift `δρ` of the optimum.
+    /// `δρᵀ V_ρρ δρ` for the first-order shift `δρ` of the optimum. Added to the
+    /// `λ̂²` the search left, it is at least how far the corrected criterion
+    /// falls to its own minimum: `½(x + y)² ≤ x² + y²`.
     pub(crate) decrease_left: f64,
     /// The certified error of the quadrature behind `cost`.
     pub(crate) error: f64,
