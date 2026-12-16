@@ -8,10 +8,10 @@
 //! that point was the first evaluation (`max|γ| = 0.238` against `τ = 0.126`),
 //! while the published optimum's verdict declines (`0.066`), so an `m = 8`
 //! block was integrated at every later inner solution, about 142 s each on the
-//! isotropic Smolyak route (job 1246493).
+//! isotropic Smolyak route.
 //!
 //! Three small fits, each from starts `ρ = −6` and `ρ = 3`, the two Poisson ones
-//! measured before the repair (job 1250999) and after it (job 1251000):
+//! measured before and after the repair:
 //!
 //! - `y ~ s(x, k=8) + s(z, k=8)` on seed 7: the verdict engages at the start
 //!   `−6` and declines at the optimum (`max|γ| = 0.083` against `τ = 0.173`).
@@ -37,8 +37,7 @@
 //! its statistical resolution `τ_stat = 1/(2n)` (`OuterProblemSize::
 //! statistical_resolution`), a decrease that changes no reported quantity by
 //! more than the error of the inference built on it, so two starts publish the
-//! same model to that resolution, not to the bit. Measured at 7fff1617da (dy7
-//! run w2thb-probe2): on seed 7 the starts end `4.8e-2` apart in `ρ₂` (a flat
+//! same model to that resolution, not to the bit. Measured at 7fff1617da: on seed 7 the starts end `4.8e-2` apart in `ρ₂` (a flat
 //! direction, `λ₂ ≈ e^8.6`) with criterion values `6.6e-5` apart, against
 //! `τ_stat = 3.1e-3`; on seed 1 they end `1.7e-10` apart in `ρ`, values `3e-14`
 //! apart.
