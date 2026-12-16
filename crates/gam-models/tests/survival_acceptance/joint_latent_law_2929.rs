@@ -623,6 +623,62 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
     );
 }
 
+/// gam#2949: the default where a score's conditional mean moves. The first score is
+/// recorded as `0.6·x + 0.8·z₀`, so the model simulated on `z₀` is the closed form on
+/// the calibrated score, and the certificate must keep it. With the upper half of
+/// `z₀` halved the residual is no Gaussian law: the finite joint law is chosen, saved
+/// with the first score's map, and read back by prediction.
+#[test]
+fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
+    use gam_models::bms::{LatentLawConsumed, MovingLawArm};
+    install();
+    let formula = "Surv(time, event) ~ x + x2";
+    let moving = |seed: u64, plant: &dyn Fn(f64) -> f64| {
+        let mut fixture = build_fixture_with(seed, plant);
+        for row in 0..N {
+            fixture.data.values[[row, 4]] = 0.6 * fixture.x[row] + 0.8 * fixture.scores[row][0];
+        }
+        fixture
+    };
+    let certified = |consumed: &LatentLawConsumed| match consumed {
+        LatentLawConsumed::EstimatedMovingLaw { arm, certificate: Some(certificate), .. } => {
+            eprintln!("[2949 K=2] {certificate:?}");
+            assert_eq!(*arm, certificate.chosen);
+            *arm
+        }
+        other => panic!("a moving score must be certified on the joint arms; got {other:?}"),
+    };
+
+    let gaussian = moving(0x2949_0000_0001, &|e| e);
+    let fitted = fit(&gaussian.data, formula, &config("auto"));
+    assert_eq!(certified(&fitted.latent_law_consumed), MovingLawArm::LocationScaleGaussian);
+    for k in 0..2 {
+        assert!(
+            (fitted.slopes[k] - SLOPES[k]).abs() < 0.15,
+            "the slope on calibrated score {k} must recover the planted one; got {:.4} vs {}",
+            fitted.slopes[k],
+            SLOPES[k]
+        );
+    }
+
+    let skewed = moving(0x2949_0000_0002, &|e| if e > 0.0 { 0.5 * e } else { e });
+    let payload = fit_formula_to_payload(formula.to_string(), &skewed.data, &config("auto"))
+        .expect("fit the default K=2 model to a saved payload");
+    let consumed = payload.latent_law_consumed.as_ref().expect("the saved model records its law");
+    assert_eq!(certified(consumed), MovingLawArm::LocationScaleEmpirical);
+    let law = payload.survival_marginal_slope_joint_latent_law.as_ref();
+    assert!(
+        law.is_some_and(|law| law.score_calibrations.first().is_some_and(Option::is_some)),
+        "the moving score's map travels with the law"
+    );
+    let prediction = predict_at_training_rows(&FittedModel::from_payload(payload), &skewed.data);
+    let truth = skewed.true_survival();
+    let error = (0..N).map(|row| (prediction.survival[[row, 0]] - truth[row]).abs()).sum::<f64>()
+        / N as f64;
+    eprintln!("[2949 K=2 skewed residual] mean |Ŝ − S| = {error:.4}");
+    assert!(error < 0.02, "the saved fit must be calibrated in context; mean |Ŝ − S| = {error:.4}");
+}
+
 /// gam#2926: the default on the same two conditionally standard-normal scores.
 /// Each score passes the adequacy screen, so the fit lowers the identity in
 /// closed form at the conditional `Σ(x)` provisionally, and the converged fit
