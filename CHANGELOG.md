@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **A fit is no longer certified on a level stretch of its criterion.** Far from its optimum a
+  smoothing parameter's REML criterion levels off, and one e-fold then changes it by less than the
+  certificate resolves, whether it rises or falls further along. A search that landed or started
+  there was certified there. `y ~ s(x)` on 100,000 rows stopped 396 above the minimum, and
+  `duchon(x, k=30)` and `duchon(x, centers=50)` lost the linear trend in 13 of 16 simulated data
+  sets. The certificate now follows the criterion both ways along every smoothing parameter whose
+  slope and curvature show no minimum, all of them together, and a lower value starts the search
+  again from there. A smoothing parameter whose optimum is infinite stays certified.
 - **The smoothing criterion keeps every coefficient direction it can resolve.** At a very small or
   very large smoothing parameter a direction could fall below the rounding of the largest
   eigenvalue and was left out, which moved the criterion. On 300 rows with one outlier at
@@ -96,6 +104,11 @@
   no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
   curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
   estimate before. With the formula `y ~ 1` it is still estimated.
+- **A default smooth grows also when a smoothing parameter runs to its limit.** The basis of a
+  default smooth grows while the criterion certifies that a larger one is better. A fit whose
+  penalty was best at infinity recorded no error bound for its criterion, so it was never compared
+  and stayed at its first, coarse basis: `te(x, z)` on data of `x * sin(z)` could miss most of the
+  surface, without a warning.
 
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
