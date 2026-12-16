@@ -229,8 +229,18 @@ fn alo_row_geometry(
             "Hessian, score and coordinate values have shapes {shape:?}, expected {b} coordinates"
         )));
     }
-    // A row program may round the two halves on their own, and the solver takes one.
-    symmetrize_in_place(&mut row.observed_hessian);
+    // Many row programs round the two halves on their own, and the solver takes one. Halves that
+    // agree in fewer than half of their digits come from a wrong program.
+    let hessian = &mut row.observed_hessian;
+    let halves = hessian.iter().zip(hessian.t());
+    let gap = halves.fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+    let largest = hessian.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+    if gap > f64::EPSILON.sqrt() * largest {
+        return Err(invalid(format!(
+            "the two halves of the Hessian differ by {gap:e}, where its largest entry is {largest:e}"
+        )));
+    }
+    symmetrize_in_place(hessian);
     validate_finite_symmetric_matrix(
         &row.observed_hessian,
         SymmetricAssembly::Mirrored,
@@ -838,13 +848,14 @@ mod tests {
         assert!((result.cook_distance[0] - expected_cook).abs() < 2e-12);
     }
 
-    /// One unit in the last place between the halves once refused the whole model.
+    /// One unit in the last place between the halves once refused the whole model. A larger gap is no
+    /// rounding.
     #[test]
     fn the_halves_of_a_row_hessian_may_differ_by_their_rounding() {
         let coordinate_designs = [(); 2].map(|()| DesignMatrix::from(Array2::ones((1, 1))));
         let penalized_hessian = Array2::eye(2);
-        for lower in [0.1, 0.1_f64.next_up()] {
-            let input = MultiBlockAloInput {
+        let leverage_with = |lower: f64| {
+            let found = compute_multiblock_alo(&MultiBlockAloInput {
                 n_obs: 1,
                 coordinate_designs: &coordinate_designs,
                 coordinate_coefficient_ranges: &[0..1, 1..2],
@@ -856,11 +867,16 @@ mod tests {
                         coordinate_values: Array1::zeros(2),
                     })
                 },
-            };
+            });
+            found.map(|found| found.leverage[0])
+        };
+        for lower in [0.1, 0.1_f64.next_up()] {
             // The precision is the identity, so the leverage is the trace of the Hessian.
-            let found = compute_multiblock_alo(&input).expect("the leave-one-out shortcut");
-            assert!((found.leverage[0] - 0.5).abs() < 1e-15);
+            let leverage = leverage_with(lower).expect("the leave-one-out shortcut");
+            assert!((leverage - 0.5).abs() < 1e-15);
         }
+        let error = leverage_with(0.1 + 1e-6).expect_err("another second derivative");
+        assert!(error.to_string().contains("the two halves of the Hessian differ"), "{error}");
     }
 
     #[test]
