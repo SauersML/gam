@@ -2,7 +2,7 @@
 
 ``Model.save`` used ``Path.write_bytes``, which truncates the file at ``path``
 before writing it, so a save that failed part way lost the user's previous
-model. The save now goes through ``gam_model_api::saved_model::write_saved_model``:
+model. The save now goes through ``gam_problem::saved_model::write_saved_model``:
 the bytes are written and synced to a temporary sibling, which is renamed over
 ``path``. A save that fails leaves ``path`` as it was and leaves no temporary
 file. A filesystem refusal raises the ``OSError`` subclass its kind names.

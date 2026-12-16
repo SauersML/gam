@@ -37,7 +37,7 @@ use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use gam_model_api::saved_model::{
+use gam_problem::saved_model::{
     SavedModelError, read_saved_model_bytes, saved_model_text, write_saved_model,
 };
 use std::fs;
@@ -45,7 +45,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
 /// The kind a saved GAM file carries in the shared saved-model envelope
-/// (`gam_model_api::saved_model`).
+/// (`gam_problem::saved_model`).
 pub const SAVED_MODEL_KIND: &str = "gam";
 
 /// Saved-model schema version: the envelope version of every file of
@@ -97,8 +97,8 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // the same field names and must not be read as this one.
 // v41 stored a constrained fit's smoothing-corrected posterior as a mixture of truncated laws at
 // several smoothing strengths (#3229).
-// v42 stores no such mixture. A constrained fit's smoothing-corrected law is the one Gaussian
-// `N(ĉ, Σ + C)` truncated to the fit's constraints, which the stored centre, penalized Hessian
+// v42 stores no such mixture. A constrained fit's smoothing-corrected law is one Gaussian of
+// covariance `Σ + C` truncated to the fit's constraints, which the stored centre, penalized Hessian
 // and correction `C` define. The corrected covariance in a v41 document is another law's.
 pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
@@ -281,7 +281,7 @@ pub enum FittedModelError {
     InvalidInput { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     FittedModelError {
         SchemaMismatch,
         PayloadCorrupt,

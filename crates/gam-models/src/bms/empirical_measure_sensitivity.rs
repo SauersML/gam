@@ -54,9 +54,7 @@
 //! which is why it is materially smaller in the published standard error than
 //! its own matrix norm suggests, and why what it scales with is the slope
 //! (the thing that lets a row see the latent axis at all) rather than the grid
-//! size. Both identities are gated in `empirical_measure_2484_tests`, and the
-//! standard-error sweep behind the claim is
-//! `scripts/probe_2484_empirical_measure_sensitivity.py`.
+//! size. Both identities are gated in `empirical_measure_2484_tests`.
 //!
 //! The one thing that is NOT differentiable is the sort order, and it fails in
 //! exactly one place: a tied group of rows whose cumulative-mass span a bin

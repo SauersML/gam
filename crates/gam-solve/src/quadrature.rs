@@ -3432,7 +3432,7 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
     use gam_math::special::logistic;
-    use gam_spec::LikelihoodSpec;
+    use gam_problem::LikelihoodSpec;
 
     fn even_moment_exp_neg_x2(power: usize) -> f64 {
         assert!(power.is_multiple_of(2));

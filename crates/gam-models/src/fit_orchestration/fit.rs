@@ -410,7 +410,7 @@ fn record_null_deviance(
     let nested = design.intercept_range.len() == 1 && offset.iter().all(|&o| o == 0.0);
     fit.artifacts.null_deviance = nested
         .then(|| {
-            let likelihood = gam_spec::GlmLikelihoodSpec {
+            let likelihood = gam_problem::GlmLikelihoodSpec {
                 spec: fit
                     .likelihood_family
                     .clone()
@@ -2802,7 +2802,7 @@ fn survival_unified_fit_result(
     };
     let covariance_conditional = match (constrained_posterior.as_ref(), ambient_conditional.as_ref())
     {
-        (Some(geometry), Some(ambient)) => Some(geometry.truncated_covariance_at(ambient)?),
+        (Some(geometry), Some(ambient)) => Some(geometry.covariance(ambient)?),
         _ => ambient_conditional.clone(),
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
@@ -2918,28 +2918,31 @@ fn survival_unified_fit_result(
             _ => (None, None),
         }
     };
-    // A constrained posterior's corrected law is `N(β_unc, Vb + C)` truncated once, at its
-    // own width.
+    // A constrained posterior's corrected law is the Gaussian of covariance `Vb + C` and the
+    // same slope at the mode, truncated once.
     let covariance_corrected = if lambda_is_fixed {
         covariance_conditional.clone()
     } else {
-        let ambient_corrected = smoothing_corrected
-            .as_ref()
-            .zip(ambient_conditional.as_ref())
-            .map(|((correction, _), v_cond)| v_cond + correction);
-        match (ambient_corrected, constrained_posterior.as_ref()) {
-            (Some(ambient), Some(geometry)) => match geometry.truncated_covariance_at(&ambient) {
-                Ok(truncated) => Some(truncated),
-                Err(detail) => {
-                    smoothing_correction_absence = Some(
-                        gam_solve::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
-                            detail,
-                        },
-                    );
-                    None
+        let terms = smoothing_corrected.as_ref().zip(ambient_conditional.as_ref());
+        match (terms, constrained_posterior.as_ref()) {
+            (Some(((correction, _), conditional)), Some(geometry)) => {
+                let truncated = geometry
+                    .slope_at_mode(penalized_hessian.as_array(), 1.0)
+                    .and_then(|slope| geometry.smoothing_corrected(conditional, correction, &slope))
+                    .and_then(|(ambient, law)| law.covariance(&ambient));
+                match truncated {
+                    Ok(truncated) => Some(truncated),
+                    Err(detail) => {
+                        smoothing_correction_absence = Some(
+                            gam_solve::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
+                                detail,
+                            },
+                        );
+                        None
+                    }
                 }
-            },
-            (ambient, _) => ambient,
+            }
+            (terms, _) => terms.map(|((correction, _), conditional)| conditional + correction),
         }
     };
     covariance_corrected

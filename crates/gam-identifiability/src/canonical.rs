@@ -2602,7 +2602,7 @@ mod tests {
     // the same sweep deleted it, leaving only the private
     // `canonicalize_for_identifiability_inner` and the public
     // `canonicalize_for_identifiability_with_operating_scalars`, and #2829
-    // retired the wrapper's name (docs/rust-library-surface.md). These gates
+    // retired the wrapper's name. These gates
     // therefore call the surviving
     // public entry point with `None` operating scalars, which is byte-for-byte
     // what the deleted wrapper did: its entire body was

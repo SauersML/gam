@@ -230,7 +230,7 @@ impl Probe {
         let weights = Array1::<f64>::ones(n);
         let offset = Array1::<f64>::zeros(n);
         let config = RemlConfig::external(
-            gam_spec::GlmLikelihoodSpec::canonical((self.family)(&at[1..])),
+            gam_problem::GlmLikelihoodSpec::canonical((self.family)(&at[1..])),
             1e-12,
             false,
         );

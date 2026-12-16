@@ -513,7 +513,7 @@ mod tests {
         let geometry = law(&covariance, &array![center, -0.3], &array![0.0, -0.175], &constraints);
         let ambient = &covariance + &widening;
         let wider = geometry
-            .under(ambient.dot(&constraints.a.t()).view())
+            .under(ambient.dot(&constraints.a.t()).view(), &Array1::zeros(2))
             .expect("the law of the wider Gaussian");
         let (below, density) = (normal_cdf(center / sd), normal_pdf(center / sd));
         let expected = center * below + sd * density;
@@ -553,7 +553,7 @@ mod tests {
         assert!(geometry.correction().expect("moments").is_none(), "out of the fit's reach");
         let ambient = array![[9.0, 0.0], [0.0, 1.0]];
         let wider = geometry
-            .under(ambient.dot(&constraints.a.t()).view())
+            .under(ambient.dot(&constraints.a.t()).view(), &Array1::zeros(2))
             .expect("the law of the wider Gaussian");
         let mean = wider.posterior_mean().expect("a mean");
         let expected = 6.0 * normal_cdf(2.0) + 3.0 * normal_pdf(2.0);
@@ -597,7 +597,9 @@ mod tests {
         let of_fit = law(&covariance, &center, &mode.row(0).to_owned(), &constraints);
         let widening = Array2::from_shape_fn((5, 2), |_| 0.5 * normal());
         let wide = &covariance + &widening.dot(&widening.t());
-        let of_wide = of_fit.under(wide.dot(&constraints.a.t()).view()).expect("a wider law");
+        let of_wide = of_fit
+            .under(wide.dot(&constraints.a.t()).view(), &Array1::zeros(5))
+            .expect("a wider law");
         let standard = Array2::from_shape_fn((DRAWS, 5), |_| normal());
         let draws_of_fit = standard.dot(&root.t()) + &center;
         let more = Array2::from_shape_fn((DRAWS, 2), |_| normal());
