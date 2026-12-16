@@ -18,8 +18,6 @@ on:
         required: false
         default: ""
         type: string
-  schedule:
-    - cron: "0 4 * * *"
 
 # #2443/#2437: a SCHEDULED run is a record of that commit's benchmark, so it is
 # keyed on `github.sha` and never cancelled — a lane's `workflow_dispatch` from

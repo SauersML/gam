@@ -158,8 +158,7 @@ locked = true
 # the unpacked sdist and refuses any file that compilation did not read, so a
 # glob here can neither drop a source the build needs nor miss a test module
 # (it runs on every PR touching the crates or the packaging, and before every
-# PyPI upload). PyPI
-# holds every file of every release against one project size limit (RELEASING.md).
+# PyPI upload). PyPI holds every file of every release against one size limit.
 exclude = [
   { path = "crates/**/tests/**", format = "sdist" },
   { path = "crates/**/tests.rs", format = "sdist" },
@@ -179,7 +178,6 @@ exclude = [
   { path = "!crates/gam-problem/src/test_support.rs", format = "sdist" },
   { path = "!crates/gam-runtime/src/test_support.rs", format = "sdist" },
   { path = "!crates/gam-models/src/fit_orchestration/drivers/*_tests.rs", format = "sdist" },
-  { path = "!crates/gam-sae/src/manifold/tests_topology_fixtures.rs", format = "sdist" },
   { path = "!crates/gam-terms/src/smooth/term_specs_tests.rs", format = "sdist" },
 ]
 # One `include` list. crates/gam-cli is not a dependency of the extension, so

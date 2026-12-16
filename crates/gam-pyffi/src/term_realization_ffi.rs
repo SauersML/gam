@@ -1,7 +1,7 @@
 //! One smooth term's penalties, realized by the term builder that fits it.
 //!
 //! SPEC: the CLI, the Python library and the Rust library have a single source
-//! of truth. `gamfit/torch/fit.py` builds its own design for a smooth, because
+//! of truth. A torch caller builds its own design for a smooth, because
 //! the design is what a torch caller differentiates through and only torch can
 //! carry that autograd. Its PENALTY is not a torch quantity at all: it is a
 //! structural property of the realized basis, and the engine already decides
