@@ -678,7 +678,7 @@ pub(crate) fn binomial_location_scale_expected_info_derivatives_match_finite_dif
         .as_dense_ref()
         .expect("log-sigma dense design");
     // gam#1020: the expected-information override must disarm the
-    // observed-Hessian "Jeffreys skippable" matvec pre-checks.
+    // observed-Hessian pre-check `jeffreys_term_skippable`.
     assert!(!family.joint_jeffreys_information_matches_observed_hessian());
     let beta_t = Array1::from_iter((0..x_t.ncols()).map(|j| 0.12 - 0.03 * j as f64));
     let beta_ls = Array1::from_iter((0..x_ls.ncols()).map(|j| -0.08 + 0.02 * j as f64));
@@ -1724,7 +1724,7 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
             .iter()
             .zip(eta_ls.iter())
             .map(|(&eta_t_i, &eta_ls_i)| {
-                binomial_location_scale_q0(eta_t_i, gam_model_kernels::sigma_link::exp_sigma_from_eta_scalar(eta_ls_i))
+                binomial_location_scale_q0(eta_t_i, crate::sigma_link::exp_sigma_from_eta_scalar(eta_ls_i))
             }),
     );
     let wiggle_design_current = family
