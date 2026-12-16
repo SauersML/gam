@@ -927,18 +927,7 @@ pub(crate) fn materialize_survival<'a>(
                 &prepared.derivative_offset_exit,
             )?),
         };
-        let time_block = TimeBlockInput {
-            design_entry: prepared.time_design_entry.clone(),
-            design_exit: prepared.time_design_exit.clone(),
-            design_derivative_exit: prepared.time_design_derivative_exit.clone(),
-            offset_entry: prepared.eta_offset_entry.clone(),
-            offset_exit: prepared.eta_offset_exit.clone(),
-            derivative_offset_exit: prepared.derivative_offset_exit.clone(),
-            penalties: prepared.time_penalties.clone(),
-            nullspace_dims: prepared.time_nullspace_dims.clone(),
-            initial_log_lambdas: prepared.time_initial_log_lambdas.clone(),
-            initial_beta: None,
-        };
+        let time_block = prepared.time_block(None);
         let spec = SurvivalLocationScaleTermSpec {
             age_entry: age_entry.clone(),
             age_exit: age_exit.clone(),
@@ -967,34 +956,13 @@ pub(crate) fn materialize_survival<'a>(
             kappa_options: config.spatial_optimization.clone(),
         })
     };
-    let location_scale_collapses_time_warp = || -> Result<bool, WorkflowError> {
-        let request =
-            build_location_scale_request().map_err(|reason| WorkflowError::InvalidConfig { reason })?;
-        crate::survival::location_scale::survival_location_scale_terms_collapse_time_warp(
-            request.data,
-            &request.spec,
-        )
-        .map_err(WorkflowError::from)
-    };
 
     let build_marginal_slope_request = || {
         let (prepared, baseline_hyper) = marginal_slope_time_state.as_ref().ok_or_else(|| {
             "internal error: frozen marginal-slope time state is missing".to_string()
         })?;
-        let time_p = prepared.time_design_exit.ncols();
-        let time_initial_log_lambdas = prepared.time_initial_log_lambdas.clone();
-        let time_block = TimeBlockInput {
-            design_entry: prepared.time_design_entry.clone(),
-            design_exit: prepared.time_design_exit.clone(),
-            design_derivative_exit: prepared.time_design_derivative_exit.clone(),
-            offset_entry: prepared.eta_offset_entry.clone(),
-            offset_exit: prepared.eta_offset_exit.clone(),
-            derivative_offset_exit: prepared.derivative_offset_exit.clone(),
-            penalties: prepared.time_penalties.clone(),
-            nullspace_dims: prepared.time_nullspace_dims.clone(),
-            initial_log_lambdas: time_initial_log_lambdas,
-            initial_beta: Some(Array1::zeros(time_p)),
-        };
+        let time_block =
+            prepared.time_block(Some(Array1::zeros(prepared.time_design_exit.ncols())));
         Ok::<_, String>(SurvivalMarginalSlopeFitRequest {
             data: data.values.view(),
             spec: SurvivalMarginalSlopeTermSpec {
@@ -1034,195 +1002,144 @@ pub(crate) fn materialize_survival<'a>(
         })
     };
 
-    let build_latent_survival_request =
-        |candidate: &crate::survival::construction::SurvivalBaselineConfig| {
-            let loading = latent_loading.ok_or_else(|| {
-                "internal error: latent survival loading missing after frailty validation"
-                    .to_string()
-            })?;
-            let prepared = prepare_survival_time_stack(
-                &age_entry,
-                &age_exit,
-                candidate,
-                survival_mode,
-                None,
-                time_anchor,
-                exact_derivative_guard,
-                &time_build,
-                None,
-                Some(loading),
-            )?;
-            // Interval-censored: build the matching time stack at the RIGHT
-            // boundary `R` (the exit slot holds `age_right`, evaluated through the
-            // frozen-knot `time_build_right`). Its exit channel is exactly the
-            // `R`-evaluated design / offset / unloaded mass, which feed the
-            // dedicated `_right` spec fields the kernel consumes for
-            // `log[S(L) − S(R)]`. The `event_target` then marks bracketed rows
-            // (`event >= 1`) with the `LATENT_SURVIVAL_EVENT_INTERVAL` sentinel
-            // and leaves `event < 1` rows right-censored at `L`.
-            let (time_design_right, time_offset_right, unloaded_mass_right, event_target) =
-                if let (Some(age_right), Some(time_build_right)) =
-                    (age_right.as_ref(), time_build_right.as_ref())
+    let build_latent_survival_request = || {
+        let loading = latent_loading.ok_or_else(|| {
+            "internal error: latent survival loading missing after frailty validation"
+                .to_string()
+        })?;
+        let prepared = prepare_survival_time_stack(
+            &age_entry,
+            &age_exit,
+            &baseline_cfg,
+            survival_mode,
+            None,
+            time_anchor,
+            exact_derivative_guard,
+            &time_build,
+            None,
+            Some(loading),
+        )?;
+        // Interval-censored: build the matching time stack at the RIGHT
+        // boundary `R` (the exit slot holds `age_right`, evaluated through the
+        // frozen-knot `time_build_right`). Its exit channel is exactly the
+        // `R`-evaluated design / offset / unloaded mass, which feed the
+        // dedicated `_right` spec fields the kernel consumes for
+        // `log[S(L) − S(R)]`. The `event_target` then marks bracketed rows
+        // (`event >= 1`) with the `LATENT_SURVIVAL_EVENT_INTERVAL` sentinel
+        // and leaves `event < 1` rows right-censored at `L`.
+        let (time_design_right, time_offset_right, unloaded_mass_right, event_target) =
+            if let (Some(age_right), Some(time_build_right)) =
+                (age_right.as_ref(), time_build_right.as_ref())
+            {
+                let prepared_right = prepare_survival_time_stack(
+                    &age_entry,
+                    age_right,
+                    &baseline_cfg,
+                    survival_mode,
+                    None,
+                    time_anchor,
+                    exact_derivative_guard,
+                    time_build_right,
+                    None,
+                    Some(loading),
+                )?;
+                if prepared_right.time_design_exit.ncols() != prepared.time_design_exit.ncols()
                 {
-                    let prepared_right = prepare_survival_time_stack(
-                        &age_entry,
-                        age_right,
-                        candidate,
-                        survival_mode,
-                        None,
-                        time_anchor,
-                        exact_derivative_guard,
-                        time_build_right,
-                        None,
-                        Some(loading),
-                    )?;
-                    if prepared_right.time_design_exit.ncols() != prepared.time_design_exit.ncols()
-                    {
-                        return Err(format!(
-                            "interval-censored right time design has {} columns but the left/exit design has {}; the right boundary basis must share the exit basis columns",
-                            prepared_right.time_design_exit.ncols(),
-                            prepared.time_design_exit.ncols()
-                        ));
-                    }
-                    let event_target = event.mapv(|v| {
-                        if v >= 0.5 {
-                            crate::survival::latent::LATENT_SURVIVAL_EVENT_INTERVAL
-                        } else {
-                            0
-                        }
-                    });
-                    (
-                        Some(prepared_right.time_design_exit.clone()),
-                        Some(prepared_right.eta_offset_exit.clone()),
-                        prepared_right.unloaded_mass_exit.clone(),
-                        event_target,
-                    )
-                } else {
-                    (
-                        None,
-                        None,
-                        Array1::zeros(0),
-                        event.mapv(|v| if v >= 0.5 { 1 } else { 0 }),
-                    )
-                };
-            let time_p = prepared.time_design_exit.ncols();
-            let time_initial_log_lambdas = prepared.time_initial_log_lambdas.clone();
-            let time_block = TimeBlockInput {
-                design_entry: prepared.time_design_entry.clone(),
-                design_exit: prepared.time_design_exit.clone(),
-                design_derivative_exit: prepared.time_design_derivative_exit.clone(),
-                offset_entry: prepared.eta_offset_entry.clone(),
-                offset_exit: prepared.eta_offset_exit.clone(),
-                derivative_offset_exit: prepared.derivative_offset_exit.clone(),
-                penalties: prepared.time_penalties.clone(),
-                nullspace_dims: prepared.time_nullspace_dims.clone(),
-                initial_log_lambdas: time_initial_log_lambdas,
-                initial_beta: Some(Array1::from_elem(time_p, 1e-4)),
-            };
-            Ok::<_, String>(LatentSurvivalFitRequest {
-                data: data.values.view(),
-                spec: LatentSurvivalTermSpec {
-                    age_entry: age_entry.clone(),
-                    age_exit: age_exit.clone(),
-                    event_target,
-                    weights: weights.clone(),
-                    derivative_guard: exact_derivative_guard,
-                    time_block,
-                    time_design_right,
-                    age_right: if time_offset_right.is_some() {
-                        age_right.clone()
+                    return Err(format!(
+                        "interval-censored right time design has {} columns but the left/exit design has {}; the right boundary basis must share the exit basis columns",
+                        prepared_right.time_design_exit.ncols(),
+                        prepared.time_design_exit.ncols()
+                    ));
+                }
+                let event_target = event.mapv(|v| {
+                    if v >= 0.5 {
+                        crate::survival::latent::LATENT_SURVIVAL_EVENT_INTERVAL
                     } else {
-                        None
-                    },
-                    time_offset_right,
-                    unloaded_mass_entry: prepared.unloaded_mass_entry,
-                    unloaded_mass_exit: prepared.unloaded_mass_exit,
-                    unloaded_mass_right,
-                    unloaded_hazard_exit: prepared.unloaded_hazard_exit,
-                    meanspec: termspec.clone(),
-                    mean_offset: threshold_offset.clone(),
-                    baseline_config: candidate.clone(),
-                },
-                frailty: config.frailty.clone(),
-                options: blockwise_fit_options(config),
-            })
-        };
-
-    let build_latent_binary_request =
-        |candidate: &crate::survival::construction::SurvivalBaselineConfig| {
-            let loading = latent_loading.ok_or_else(|| {
-                "internal error: latent binary loading missing after frailty validation".to_string()
-            })?;
-            let prepared = prepare_survival_time_stack(
-                &age_entry,
-                &age_exit,
-                candidate,
-                survival_mode,
-                None,
-                time_anchor,
-                exact_derivative_guard,
-                &time_build,
-                None,
-                Some(loading),
-            )?;
-            let time_p = prepared.time_design_exit.ncols();
-            let time_initial_log_lambdas = prepared.time_initial_log_lambdas.clone();
-            let time_block = TimeBlockInput {
-                design_entry: prepared.time_design_entry.clone(),
-                design_exit: prepared.time_design_exit.clone(),
-                design_derivative_exit: prepared.time_design_derivative_exit.clone(),
-                offset_entry: prepared.eta_offset_entry.clone(),
-                offset_exit: prepared.eta_offset_exit.clone(),
-                derivative_offset_exit: prepared.derivative_offset_exit.clone(),
-                penalties: prepared.time_penalties.clone(),
-                nullspace_dims: prepared.time_nullspace_dims.clone(),
-                initial_log_lambdas: time_initial_log_lambdas,
-                initial_beta: Some(Array1::from_elem(time_p, 1e-4)),
+                        0
+                    }
+                });
+                (
+                    Some(prepared_right.time_design_exit.clone()),
+                    Some(prepared_right.eta_offset_exit.clone()),
+                    prepared_right.unloaded_mass_exit.clone(),
+                    event_target,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    Array1::zeros(0),
+                    event.mapv(|v| if v >= 0.5 { 1 } else { 0 }),
+                )
             };
-            Ok::<_, String>(LatentBinaryFitRequest {
-                data: data.values.view(),
-                spec: LatentBinaryTermSpec {
-                    age_entry: age_entry.clone(),
-                    age_exit: age_exit.clone(),
-                    event_target: event.mapv(|v| if v >= 0.5 { 1 } else { 0 }),
-                    weights: weights.clone(),
-                    derivative_guard: exact_derivative_guard,
-                    time_block,
-                    unloaded_mass_entry: prepared.unloaded_mass_entry,
-                    unloaded_mass_exit: prepared.unloaded_mass_exit,
-                    meanspec: termspec.clone(),
-                    mean_offset: threshold_offset.clone(),
-                    baseline_config: candidate.clone(),
+        let time_block = prepared
+            .time_block(Some(Array1::from_elem(prepared.time_design_exit.ncols(), 1e-4)));
+        Ok::<_, String>(LatentSurvivalFitRequest {
+            data: data.values.view(),
+            spec: LatentSurvivalTermSpec {
+                age_entry: age_entry.clone(),
+                age_exit: age_exit.clone(),
+                event_target,
+                weights: weights.clone(),
+                derivative_guard: exact_derivative_guard,
+                time_block,
+                time_design_right,
+                age_right: if time_offset_right.is_some() {
+                    age_right.clone()
+                } else {
+                    None
                 },
-                frailty: config.frailty.clone(),
-                options: blockwise_fit_options(config),
-            })
-        };
+                time_offset_right,
+                unloaded_mass_entry: prepared.unloaded_mass_entry,
+                unloaded_mass_exit: prepared.unloaded_mass_exit,
+                unloaded_mass_right,
+                unloaded_hazard_exit: prepared.unloaded_hazard_exit,
+                meanspec: termspec.clone(),
+                mean_offset: threshold_offset.clone(),
+                baseline_config: baseline_cfg.clone(),
+            },
+            frailty: config.frailty.clone(),
+            options: blockwise_fit_options(config),
+        })
+    };
 
-    // A location-scale fit selects a nonlinear baseline's θ together with ρ
-    // (#3413), and a latent survival or binary fit selects its baseline chart on
-    // the one LAML criterion (#2714), so the configured baseline is the seed of
-    // every request below. Structural formula validation builds no fit topology
-    // beyond the request metadata, so it skips the collapse check.
-    if !structural_only
-        && baseline_cfg.target != SurvivalBaselineTarget::Linear
-        && survival_mode == SurvivalLikelihoodMode::LocationScale
-        && location_scale_collapses_time_warp()?
-    {
-        // The constant-scale fit replaces its time warp with `−log t` on the
-        // location channel (#892) and reads none of the time block's offsets,
-        // so a target's parameters do not enter its likelihood.
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "survival location-scale: baseline_target='{}' has no parameter in this \
-                 likelihood. With a constant scale and no time wiggle the fit replaces its \
-                 time warp with -log t on the location channel and reads no time offset. \
-                 Drop the target, or fit a scale (noise_formula) or a timewiggle(...) so a \
-                 warp is estimated",
-                crate::survival::construction::survival_baseline_targetname(baseline_cfg.target)
-            ),
-        });
-    }
+    let build_latent_binary_request = || {
+        let loading = latent_loading.ok_or_else(|| {
+            "internal error: latent binary loading missing after frailty validation".to_string()
+        })?;
+        let prepared = prepare_survival_time_stack(
+            &age_entry,
+            &age_exit,
+            &baseline_cfg,
+            survival_mode,
+            None,
+            time_anchor,
+            exact_derivative_guard,
+            &time_build,
+            None,
+            Some(loading),
+        )?;
+        let time_block = prepared
+            .time_block(Some(Array1::from_elem(prepared.time_design_exit.ncols(), 1e-4)));
+        Ok::<_, String>(LatentBinaryFitRequest {
+            data: data.values.view(),
+            spec: LatentBinaryTermSpec {
+                age_entry: age_entry.clone(),
+                age_exit: age_exit.clone(),
+                event_target: event.mapv(|v| if v >= 0.5 { 1 } else { 0 }),
+                weights: weights.clone(),
+                derivative_guard: exact_derivative_guard,
+                time_block,
+                unloaded_mass_entry: prepared.unloaded_mass_entry,
+                unloaded_mass_exit: prepared.unloaded_mass_exit,
+                meanspec: termspec.clone(),
+                mean_offset: threshold_offset.clone(),
+                baseline_config: baseline_cfg.clone(),
+            },
+            frailty: config.frailty.clone(),
+            options: blockwise_fit_options(config),
+        })
+    };
 
     let request = match survival_mode {
         SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull => {
@@ -1266,16 +1183,41 @@ pub(crate) fn materialize_survival<'a>(
             })
         }
         SurvivalLikelihoodMode::LocationScale => {
-            FitRequest::SurvivalLocationScale(build_location_scale_request()?)
+            let request = build_location_scale_request()?;
+            // The constant-scale fit replaces its time warp with `−log t` on the
+            // location channel (#892) and reads none of the time block's offsets,
+            // so a target's parameters do not enter its likelihood. Structural
+            // validation builds no fit topology, so it skips the check.
+            if !structural_only
+                && baseline_cfg.target != SurvivalBaselineTarget::Linear
+                && crate::survival::location_scale::survival_location_scale_terms_collapse_time_warp(
+                    request.data,
+                    &request.spec,
+                )?
+            {
+                return Err(WorkflowError::InvalidConfig {
+                    reason: format!(
+                        "survival location-scale: baseline_target='{}' has no parameter in this \
+                         likelihood. With a constant scale and no time wiggle the fit replaces its \
+                         time warp with -log t on the location channel and reads no time offset. \
+                         Drop the target, or fit a scale (noise_formula) or a timewiggle(...) so a \
+                         warp is estimated",
+                        crate::survival::construction::survival_baseline_targetname(
+                            baseline_cfg.target
+                        )
+                    ),
+                });
+            }
+            FitRequest::SurvivalLocationScale(request)
         }
         SurvivalLikelihoodMode::MarginalSlope => {
             FitRequest::SurvivalMarginalSlope(build_marginal_slope_request()?)
         }
         SurvivalLikelihoodMode::Latent => {
-            FitRequest::LatentSurvival(build_latent_survival_request(&baseline_cfg)?)
+            FitRequest::LatentSurvival(build_latent_survival_request()?)
         }
         SurvivalLikelihoodMode::LatentBinary => {
-            FitRequest::LatentBinary(build_latent_binary_request(&baseline_cfg)?)
+            FitRequest::LatentBinary(build_latent_binary_request()?)
         }
     };
 
