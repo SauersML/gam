@@ -290,6 +290,22 @@ pub fn build_periodic_bspline_basis_1d(
     Ok(out)
 }
 
+/// The periodic B-spline design on the circle `domain = (left, right)` with `num_basis` controls.
+pub fn periodic_bspline_basis_dense_via_spec(
+    t: ArrayView1<'_, f64>,
+    domain: (f64, f64),
+    degree: usize,
+    num_basis: usize,
+) -> Result<Array2<f64>, BasisError> {
+    let (left, right) = domain;
+    // Only the design is read, but a spec needs a penalty order that the degree supports.
+    let penalty_order = degree.min(2);
+    build_periodic_bspline_basis_1d(
+        t,
+        &PeriodicBSplineBasisSpec::new(degree, num_basis, right - left, left, penalty_order),
+    )
+}
+
 /// Compute the k-th derivative of an I-spline basis as a dense matrix.
 ///
 /// The I-spline of degree `degree` uses internal B-splines of degree `degree+1`.

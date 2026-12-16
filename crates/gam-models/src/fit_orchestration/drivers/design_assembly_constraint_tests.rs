@@ -415,32 +415,7 @@ fn assert_frozen_replay_matches_fit(
         // matched against what the frozen path replays that the fit path
         // recomputes. Thin-plate and matern pass the same bar, so whatever this
         // is lives in the Duchon-only artifacts.
-        // The divergence is bit-stable and confined to ONE column, so a specific
-        // TERM differs rather than arithmetic drifting. The Duchon replay's only
-        // fit-derived artifact is the data-metric radial reparameterization `V`:
-        // `build_duchon_basis_spec_chart` COMPUTES it on the fit path
-        // (`radial_reparam: None`) and early-returns to consume the STORED one on
-        // replay (`radial_reparam: Some`). Thin-plate and matern pass this same
-        // bar and never run that chart.
-        //
-        // So report whether `V` itself survived the round trip. If `V` matches
-        // bit-for-bit the difference enters AFTER it (the
-        // `fast_ab(&kernel_transform, v)` fold, or the constrained-penalty
-        // assembly feeding it); if it does not, storage/retrieval of `V` is the
-        // defect and the design column is just where it shows first.
-        // `V` round-trips bit-identically (measured), so the defect is DOWNSTREAM
-        // of it. Both paths reach the same `fast_ab(&kernel_transform, v)` fold
-        // with the same `v`, which leaves `kernel_transform` — i.e. what
-        // `kernel_constraint_nullspace` returned — as the remaining candidate.
-        //
-        // Note the asymmetry that makes this plausible: the fit path calls that
-        // routine TWICE (once in `build_duchon_basis_spec_chart` to assemble
-        // `omega_constrained`, again inside `build_duchon_basis`), while the
-        // replay path early-returns and calls it ONCE. If it is not
-        // bit-deterministic (an eigen/QR sign or ordering convention), the two
-        // folded transforms differ in exactly one direction — the observed
-        // signature. Compare every replayed matrix so the differing one names
-        // itself instead of being guessed at.
+        // Compare every replayed matrix, so that the one that differs names itself.
         let matrix_notes = {
             let mats = |d: &TermCollectionDesign| -> Vec<(&'static str, Option<Array2<f64>>)> {
                 match &d.smooth.terms[0].metadata {

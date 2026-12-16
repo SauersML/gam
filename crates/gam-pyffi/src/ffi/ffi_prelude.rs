@@ -11,12 +11,7 @@ pub(crate) use csv::StringRecord;
 pub(crate) use faer::Side;
 
 pub(crate) use gam::solver::estimate::{
-    EstimationError, ExternalOptimOptions,
-    optimize_external_designwith_heuristic_log_lambdas,
-};
-
-pub(crate) use gam::linalg::faer_ndarray::{
-    array2_to_matmut, factorize_symmetricwith_fallback,
+    EstimationError,
 };
 
 pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
@@ -76,44 +71,27 @@ pub(crate) use gam::terms::smooth::build_term_collection_design;
 pub(crate) use gam::families::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors as build_analytic_penalty_registry_from_json;
 
 pub(crate) use gam::terms::basis::{
-    BasisOptions, CenterStrategy, Dense, DuchonBasisSpec, DuchonNullspaceOrder,
-    DuchonOperatorPenaltySpec, MaternLengthScale, MaternNu,
-    OneDimensionalBoundary, OperatorPenaltySpec, PeriodicBSplineBasisSpec, SpatialIdentifiability,
+    BasisOptions, CenterStrategy, Dense, MaternNu, PeriodicBSplineBasisSpec,
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
     bspline_derivative_penalty_matrix,
-    build_duchon_basis_mixed_periodicity_auto, build_duchon_basis_spec_chart,
     build_periodic_bspline_basis_1d,
     build_spherical_spline_basis, create_basis,
     cyclic_bspline_derivative_penalty_matrix,
     matern_design_nd, matern_input_location_hessian_nd, matern_input_location_jet_nd,
-    periodic_bspline_derivative_nd,
-    resolve_duchon_orders, select_spherical_farthest_point_centers,
+    periodic_bspline_basis_dense_via_spec, periodic_bspline_derivative_nd,
+    select_spherical_farthest_point_centers,
     spherical_spline_design_hessian, spherical_spline_design_jet,
 };
 
-pub(crate) use gam::terms::basis::input_loc_derivatives::contract_input_loc_gradient;
-
 pub(crate) use gam::terms::basis::position_basis::{
-    PositionBasisKind, PositionBasisLocations, validate_duchon_period,
+    PositionBasisKind, PositionBasisLocations,
 };
-
-pub(crate) use gam::terms::basis::{
-    duchon_cubic_default_with_periodicity,
-    duchon_function_norm_penalty as core_duchon_function_norm_penalty,
-};
-
-pub(crate) use gam::terms::latent::{AuxPriorFamily, aux_prior_targets};
-pub(crate) use gam::terms::basis::latent_design::{latent_basis_kind, latent_input_location_jet, periodic_bspline_basis_dense_via_spec, build_latent_duchon_design, build_latent_forward_design};
-pub(crate) use gam::terms::latent::{LatentAuxStrengthState, latent_aux_prior_stats, ValidatedDimSelectionPrecisions, latent_prior_score_and_aux_state_for_t, latent_analytic_penalty_value};
-pub(crate) use gam::families::latent_outer::{LatentOptimizeError, LatentStart, optimize_gaussian_reml_latent, LatentOuterProblem, latent_manifold_periodic_descriptor, gaussian_reml_weight_vector_local, latent_scalar_weights_with_fisher, latent_row_weights, validate_dense_fisher_w, gaussian_reml_fit_latent_impl};
-
-pub(crate) use gam::terms::smooth::BlockwisePenalty;
 
 pub(crate) use gam::terms::{
     AnalyticPenaltyKind, AnalyticPenaltyRegistry, IsometryEvaluationOrder, PenaltyTier,
 };
 
-pub(crate) use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink};
+pub(crate) use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 
 pub(crate) use gam::families::fit_orchestration::{
     FitConfig, FitRequest, WorkflowError, materialize, materialize_structural,

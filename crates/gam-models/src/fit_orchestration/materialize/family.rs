@@ -1068,6 +1068,27 @@ mod tweedie_power_tests {
         assert!(err.contains("negative_binomial_theta applies only to"), "{err}");
     }
 
+    /// Outside (1, 2) the Tweedie deviance is undefined, and without a theta the negative-binomial
+    /// shape is estimated.
+    #[test]
+    fn a_tweedie_power_is_checked_and_an_absent_theta_is_estimated() {
+        for power in [0.5, 1.0, 2.0, -1.0, f64::INFINITY, f64::NAN] {
+            let overrides = FamilyNuisanceOverrides {
+                tweedie_power: Some(power),
+                ..FamilyNuisanceOverrides::default()
+            };
+            let err = scalar_family_from_name("tweedie", overrides).expect_err("out of range");
+            assert!(err.contains("between 1 and 2"), "{power}: {err}");
+        }
+        let (nb, _) =
+            scalar_family_from_name("negative-binomial", FamilyNuisanceOverrides::default())
+                .expect("negative-binomial");
+        assert!(matches!(
+            nb.response,
+            ResponseFamily::NegativeBinomial { theta_fixed: false, .. }
+        ));
+    }
+
     /// SPEC R25: one spelling per family. The other spellings are refused
     /// with an error that names the accepted one.
     #[test]

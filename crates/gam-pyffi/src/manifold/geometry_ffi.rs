@@ -625,11 +625,10 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(bspline_basis, module)?)?;
     module.add_function(wrap_pyfunction!(bspline_basis_derivative, module)?)?;
     module.add_function(wrap_pyfunction!(periodic_spline_curve_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(duchon_basis_with_jets, module)?)?;
-    module.add_function(wrap_pyfunction!(duchon_basis, module)?)?;
+    module.add_function(wrap_pyfunction!(basis::duchon_basis, module)?)?;
+    module.add_function(wrap_pyfunction!(basis::duchon_penalty, module)?)?;
     module.add_function(wrap_pyfunction!(matern_basis, module)?)?;
     module.add_function(wrap_pyfunction!(smoothness_penalty, module)?)?;
-    module.add_function(wrap_pyfunction!(duchon_function_norm_penalty, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_size, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_with_centers, module)?)?;
@@ -672,8 +671,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         gaussian_reml_fit_batched_backward,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_latent, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_optimize_latent, module)?)?;
+    module.add_function(wrap_pyfunction!(reml::gaussian_reml_optimize_latent, module)?)?;
     module.add_function(wrap_pyfunction!(analytic_penalty_value_grad, module)?)?;
     module.add_function(wrap_pyfunction!(analytic_penalty_hvp, module)?)?;
     module.add_function(wrap_pyfunction!(manifold_exp_map, module)?)?;
@@ -715,9 +713,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     inference_instruments::register(module)?;
     crate::joint_event_ffi::register(module)?;
     crate::event_history_ffi::register(module)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_latent_backward, module)?)?;
-    module.add_function(wrap_pyfunction!(glm_reml_fit_latent, module)?)?;
-    module.add_function(wrap_pyfunction!(glm_reml_fit_latent_backward, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_predict_bands_table, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_draw_bands, module)?)?;
@@ -764,15 +759,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         survival_lifted_metrics_from_predictions,
         module
     )?)?;
-    // LatentCoord input-location derivative helpers (one per basis kind).
-    // The Duchon descriptor differentiates the *built* design (kernel-nullspace
-    // projection + polynomial columns + amplification) via `duchon_basis_with_jets`,
-    // not the raw centerwise radial kernel, so no Duchon raw-radial FFI is
-    // registered here. The Matérn descriptor has no nullspace projection /
-    // polynomial tail, so its input-location jet and Hessian are the full
-    // metric-aware kernel derivatives (anisotropy threaded through, matching the
-    // forward design exactly — issue #437); the assembly lives in Rust, Python
-    // only contracts the returned tensors with upstream gradients.
     module.add_function(wrap_pyfunction!(matern_input_location_first_jet, module)?)?;
     module.add_function(wrap_pyfunction!(matern_input_location_hessian, module)?)?;
     module.add_function(wrap_pyfunction!(diagnostics_aux_richness, module)?)?;

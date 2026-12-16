@@ -33,6 +33,7 @@ mod test_support {
         Python::attach(f)
     }
 }
+mod basis;
 mod event_history_ffi;
 mod ffi;
 
@@ -45,6 +46,7 @@ mod sklearn;
 mod manifold;
 
 mod joint_event_ffi;
+mod reml;
 
 // Re-export the foundation modules at the crate root. The concern modules
 // (and the `#[pyfunction]`s in the included fragments) reach the exception
@@ -74,7 +76,6 @@ pub(crate) use sklearn::sklearn_metadata;
 
 include!("model/model_ffi.rs");
 include!("latent/latent_basis_and_sae_ffi.rs");
-include!("latent/latent_basis_and_sae_ffi_tail.rs");
 include!("latent/reml_latent_fit_ffi.rs");
 include!("manifold/geometry_ffi.rs");
 include!("manifold/manifold_and_posterior_ffi.rs");

@@ -239,40 +239,6 @@ fn default_univariate_duchon_center_count(t: ArrayView1<'_, f64>) -> usize {
     )
 }
 
-/// Check a Duchon basis's period against its centers.
-///
-/// The period is the domain wrap, not the center span: centers on a half-open
-/// grid `[start, start + period)` span only `period - one spacing`, so the only
-/// constraint is that every center fits inside one period (gam#580).
-pub fn validate_duchon_period(
-    centers: ArrayView1<'_, f64>,
-    periodic: bool,
-    period: Option<f64>,
-) -> Result<(), String> {
-    if !periodic {
-        return match period {
-            Some(_) => Err("duchon period is only valid when periodic=true".to_string()),
-            None => Ok(()),
-        };
-    }
-    let left = centers.iter().copied().fold(f64::INFINITY, f64::min);
-    let right = centers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !left.is_finite() || !right.is_finite() || left >= right {
-        return Err("duchon periodic support must have increasing finite endpoints".to_string());
-    }
-    let span = right - left;
-    match period {
-        Some(period) if !(period.is_finite() && period > 0.0) => Err(format!(
-            "duchon period must be finite and positive; got {period}"
-        )),
-        Some(period) if period < span - 1.0e-10 * span.max(1.0) => Err(format!(
-            "duchon explicit period ({period}) is smaller than the center span ({span}); every \
-             center must lie within a single period"
-        )),
-        _ => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

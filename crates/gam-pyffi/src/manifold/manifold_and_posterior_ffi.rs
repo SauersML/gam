@@ -1924,7 +1924,8 @@ fn periodic_bspline_derivative_dense(
     order: usize,
 ) -> Result<Array2<f64>, String> {
     if order == 0 {
-        return periodic_bspline_basis_dense_via_spec(t, domain, degree, num_basis);
+        return periodic_bspline_basis_dense_via_spec(t, domain, degree, num_basis)
+            .map_err(|err| err.to_string());
     }
     let coords = column_array(t);
     let jet = periodic_bspline_derivative_nd(coords.view(), domain, degree, num_basis, order)
@@ -1943,6 +1944,7 @@ fn bspline_basis_impl(
     if periodic {
         let (left, right, num_basis) = periodic_knot_domain(knots)?;
         periodic_bspline_basis_dense_via_spec(t, (left, right), degree, num_basis)
+            .map_err(|err| err.to_string())
     } else {
         let (basis, _) = create_basis::<Dense>(
             t,
@@ -2245,123 +2247,6 @@ fn periodic_knot_domain(knots: ArrayView1<'_, f64>) -> Result<(f64, f64, usize),
         }
     }
     Ok((left, right, num_basis))
-}
-
-/// Parse the ``nullspace_order`` keyword on the primitive Duchon bindings.
-/// Accepted strings:
-/// ``"zero"`` (constant nullspace), ``"linear"`` (constant + linear),
-/// or ``"degree<k>"`` for k ≥ 2 (polynomials of total degree ≤ k).
-fn parse_nullspace_order(raw: Option<&str>) -> PyResult<DuchonNullspaceOrder> {
-    let Some(raw) = raw else {
-        return Err(py_value_error(
-            "nullspace_order is required; pass 'zero', 'linear', or 'degree<k>'".to_string(),
-        ));
-    };
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
-        "zero" => Ok(DuchonNullspaceOrder::Zero),
-        "linear" => Ok(DuchonNullspaceOrder::Linear),
-        other if other.starts_with("degree") => {
-            let suffix = other.trim_start_matches("degree").trim_start_matches('=');
-            let k: usize = suffix.parse().map_err(|_| {
-                py_value_error(format!(
-                    "invalid nullspace_order '{raw}'; expected 'zero', 'linear', or 'degree<k>' with integer k ≥ 2"
-                ))
-            })?;
-            if k < 2 {
-                return Err(py_value_error(format!(
-                    "nullspace_order 'degree{k}' must have k ≥ 2; use 'zero' or 'linear' instead"
-                )));
-            }
-            Ok(DuchonNullspaceOrder::Degree(k))
-        }
-        _ => Err(py_value_error(format!(
-            "invalid nullspace_order '{raw}'; expected 'zero', 'linear', or 'degree<k>'"
-        ))),
-    }
-}
-
-/// Resolved Duchon hybrid-mode configuration as derived from the public
-/// keyword surface (``length_scale``, ``nullspace_order``, ``power``).
-/// All three primitives share this resolver so the auto-resolution policy
-/// matches the formula path 1:1.
-struct DuchonHybridConfig {
-    length_scale: Option<f64>,
-    nullspace_order: DuchonNullspaceOrder,
-    power: f64,
-}
-
-/// Resolve the (nullspace_order, power) pair given the optional public
-/// keywords. ``max_op`` is the highest radial-derivative order required by
-/// the downstream consumer of this spec:
-///
-/// * ``max_op = 0`` — consumers that never assemble operator penalties: both
-///   the Python ``duchon_basis`` PyFFI (returns only the design matrix) AND
-///   the ``duchon_function_norm_penalty`` PyFFI (returns only the native
-///   reproducing-norm Gram ``PenaltySource::Primary`` plus a null-space
-///   shrinkage ridge). Only kernel-existence (``2(p+s) > d``) and the
-///   pure-Duchon CPD guard (``2s < d``) apply; D1 / D2 collocation is not
-///   required. These two primitives MUST resolve identically so the penalty
-///   matches the basis it penalizes (gam#880).
-/// * ``max_op = 2`` — collocation up to the curvature operator (mass +
-///   tension + stiffness). No PyFFI primitive routes through this any longer;
-///   it is retained for any future consumer that re-introduces the closed-form
-///   collocation operator Grams. The formula path does NOT route through this
-///   resolver either: the non-periodic Euclidean smooth term resolves
-///   ``(nullspace_order, power)`` via the cubic structural rule (``Linear``
-///   null space, spectral power ``s = (d−1)/2``) and ships the native
-///   reproducing-norm Gram plus a null-space shrinkage ridge, not the operator
-///   triplet.
-///
-/// When ``any_periodic`` is set, the spec is destined for the mixed-periodicity
-/// (cylinder/torus) builder, whose additive per-axis reproducing kernel is
-/// derived only for the pure-polyharmonic spectrum (Sobolev tail ``s = 0``):
-/// the periodic Bernoulli Green's function and the non-periodic Sobolev kernel
-/// have no validated fractional-power generalization. The auto-power branch
-/// therefore pins ``power = 0`` on periodic requests, keeping the SAME cubic
-/// ``Linear`` null space (so the ``{1, y}`` polynomial block still matches
-/// ``duchon_p_from_nullspace_order``) rather than emitting the Euclidean
-/// ``s = (d−1)/2`` default the periodic builder cannot represent.
-fn resolve_duchon_hybrid_config(
-    dim: usize,
-    length_scale: Option<f64>,
-    nullspace_order: Option<&str>,
-    explicit_power: Option<f64>,
-    max_op: usize,
-    any_periodic: bool,
-) -> PyResult<DuchonHybridConfig> {
-    let requested_nullspace = parse_nullspace_order(nullspace_order)?;
-    // Pure, auto-power requests (no `length_scale`, no explicit `power`) resolve
-    // via the SAME cubic structural default the formula/CLI front-ends use
-    // (`duchon_cubic_default`): an affine (`Linear`) null space plus the
-    // fractional spectral power `s = (d-1)/2`, i.e. the r³ Duchon kernel in every
-    // dimension. This is what keeps the kernel admissible — `2(p+s) = d+1 > d`
-    // with only the `d+1` affine columns — and, crucially, robust to the
-    // center-count-driven null-space degradation that the integer-power operator
-    // resolver below cannot survive: that path escalates the null space to absorb
-    // the pure-mode CPD order at an *integer* `s` (e.g. d=2 ⇒ `Degree(2)`, six
-    // polynomial columns, `s=0`), but on sparse centers the escalated polynomial
-    // block degrades back down while `s` stays put, leaving `2(p+s) ≤ d` and an
-    // inadmissible kernel (gam#880). The integer-power resolver is reserved for
-    // an explicit `power` or the hybrid Matérn-blended kernel (`length_scale`),
-    // whose partial-fraction spectrum is only defined for integer `s`.
-    if length_scale.is_none() && explicit_power.is_none() {
-        let (nullspace_order, power) = duchon_cubic_default_with_periodicity(dim, any_periodic);
-        return Ok(DuchonHybridConfig {
-            length_scale,
-            nullspace_order,
-            power,
-        });
-    }
-    let (resolved_nullspace, auto_power) =
-        resolve_duchon_orders(dim, requested_nullspace, max_op, length_scale);
-    let power = explicit_power.unwrap_or(auto_power as f64);
-    Ok(DuchonHybridConfig {
-        length_scale,
-        nullspace_order: resolved_nullspace,
-        power,
-    })
 }
 
 fn column_array(values: ArrayView1<'_, f64>) -> Array2<f64> {

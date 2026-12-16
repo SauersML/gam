@@ -70,8 +70,6 @@ use gam_problem::LatentRetractionRegistry;
 use gam_problem::riemannian_retraction::RetractionKind;
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::{AnalyticPenaltyRegistry, IsometryEvaluationOrder, PenaltyTier};
-use ndarray::s;
 static NEXT_LATENT_COORD_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_latent_coord_id() -> u64 {
@@ -1033,9 +1031,7 @@ impl LatentIdMode {
 ///   `∂Φ/∂t = q(r) · (t − c)` is applied internally. This covers every
 ///   isotropic radial basis — Duchon (any nullspace order), Matérn (every
 ///   supported half-integer ν), and anything else whose pointwise
-///   gradient is radial. Helpers:
-///   [`crate::basis::duchon_radial_first_derivative_nd`],
-///   [`crate::basis::matern_radial_first_derivative_nd`].
+///   gradient is radial. Helper: [`crate::basis::duchon_radial_first_derivative_nd`].
 /// * [`InputLocationDerivative::Jet`] is the *pre-computed jet* path: the
 ///   caller has already assembled a closed-form `(N, K, d)` tensor for a
 ///   basis whose chain rule is not a simple radial scalar times a unit
@@ -1862,67 +1858,42 @@ impl ValidatedDimSelectionPrecisions {
     }
 }
 
-pub fn latent_prior_score_and_aux_state_for_t(
-    t_mat: ArrayView2<'_, f64>,
-    aux_u: Option<ArrayView2<'_, f64>>,
-    aux_family: AuxPriorFamily,
-    aux_strength: Option<f64>,
-    dim_selection_precision: Option<&ValidatedDimSelectionPrecisions>,
-) -> Result<(f64, Option<LatentAuxStrengthState>), String> {
-    let latent_dim = t_mat.ncols();
-    let mut latent_prior_score = 0.0_f64;
-    let mut aux_strength_state = None;
-    if let Some(u_view) = aux_u {
-        let stats = latent_aux_prior_stats(t_mat, u_view, aux_family, aux_strength)?;
-        latent_prior_score += stats.score;
-        aux_strength_state = Some(stats.strength);
-    }
-    if let Some(precisions) = dim_selection_precision {
-        assert_eq!(latent_dim, precisions.log.len());
-        latent_prior_score += precisions.prior_score(t_mat)?;
-    }
-    Ok((latent_prior_score, aux_strength_state))
-}
-
-/// The registry energy a latent REML score adds, at descriptor-pinned weights
-/// (ρ = 0 on every owned axis).
-///
-/// #2933 F02 — these fits declare only the latent block `t` and install no
-/// decoder jets. A β-tier penalty would be priced on the fitted coefficients,
-/// whose layout none of the β-tier kinds describes here (each self-disables to
-/// 0 on the mismatch), so it is refused instead of scored as zero; an isometry
-/// penalty has no `J` and refuses through the registry precondition.
-pub fn latent_analytic_penalty_value(
-    registry: &AnalyticPenaltyRegistry,
-    t: ArrayView1<'_, f64>,
-) -> Result<f64, String> {
-    if let Some((_, _, name)) = registry
-        .rho_layout()
-        .into_iter()
-        .find(|(_, tier, _)| matches!(tier, PenaltyTier::Beta))
-    {
-        return Err(format!(
-            "analytic penalty `{name}` is β-tier, but a latent REML fit declares only the latent \
-             block t, so it has no coefficient block to price; refused instead of scored as zero"
-        ));
-    }
-    registry.isometry_evaluation_precondition(IsometryEvaluationOrder::Value, t.len())?;
-    let rho = Array1::<f64>::zeros(registry.total_rho_count());
-    registry.validate_rho(rho.view())?;
-    let mut value = 0.0_f64;
-    for (penalty, (rho_slice, tier, _name)) in registry.penalties.iter().zip(registry.rho_layout())
-    {
-        if matches!(tier, PenaltyTier::Psi) {
-            value += penalty.value(t, rho.slice(s![rho_slice]));
-        }
-    }
-    Ok(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::array;
+
+    #[test]
+    fn validates_the_complete_vector_in_axis_order_on_the_shared_domain() {
+        let logs = array![0.0, 701.0, f64::NAN];
+        let error = ValidatedDimSelectionPrecisions::new(logs.view(), 3).unwrap_err();
+        assert!(error.contains("dim_selection_log_precision[1]"));
+        assert!(error.contains("[-700, 700]"));
+    }
+
+    #[test]
+    fn caches_exact_endpoint_precisions_and_scales_large_coordinate_energy() {
+        let logs = array![-700.0, 700.0];
+        let precisions = ValidatedDimSelectionPrecisions::new(logs.view(), 2).unwrap();
+        for axis in 0..2 {
+            assert_eq!(
+                precisions.physical()[axis].to_bits(),
+                gam_problem::checked_exp_log_strength(logs[axis]).unwrap().to_bits()
+            );
+        }
+
+        // Squaring 1e200 first overflows, while alpha=exp(-700) makes the final
+        // normalized prior energy representable. The scaled norm preserves it.
+        let tiny = ValidatedDimSelectionPrecisions::new(array![-700.0].view(), 1).unwrap();
+        let coordinates = array![[1.0e200], [-1.0e200]];
+        let energy = tiny.axis_energy(coordinates.view(), 0).unwrap();
+        let scaled_coordinate = (0.5 * tiny.physical()[0]).sqrt() * 1.0e200;
+        let expected = 2.0 * scaled_coordinate * scaled_coordinate;
+        assert!(
+            (energy - expected).abs() <= 1e-12 * expected,
+            "scaled large-coordinate energy: expected {expected}, got {energy}"
+        );
+    }
 
     /// #2933 F24: the prior normalizer needs the support, which periodicity alone
     /// cannot supply — an interval axis and a sphere axis are both non-periodic.
