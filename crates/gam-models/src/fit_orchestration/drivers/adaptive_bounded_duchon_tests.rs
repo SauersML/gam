@@ -974,7 +974,7 @@ mod adaptive_bounded_duchon_tests {
         let y = array![0.4, 1.0, 1.7, 2.2];
         let weights = Array1::ones(y.len());
         let family = BoundedLinearFamily {
-            likelihood: gam_spec::GlmLikelihoodSpec::canonical(
+            likelihood: gam_problem::GlmLikelihoodSpec::canonical(
                 LikelihoodSpec::gaussian_identity(),
             ),
             latent_cloglog_state: None,
@@ -1072,7 +1072,7 @@ mod adaptive_bounded_duchon_tests {
         let h = 1e-5;
         for (spec, y, prior) in cases {
             let family = BoundedLinearFamily {
-                likelihood: gam_spec::GlmLikelihoodSpec::canonical(spec),
+                likelihood: gam_problem::GlmLikelihoodSpec::canonical(spec),
                 latent_cloglog_state: None,
                 mixture_link_state: None,
                 sas_link_state: None,
@@ -1143,7 +1143,7 @@ mod adaptive_bounded_duchon_tests {
         let family_for =
             |spec: LikelihoodSpec, y: Array1<f64>, prior: BoundedCoefficientPriorSpec| {
                 BoundedLinearFamily {
-                    likelihood: gam_spec::GlmLikelihoodSpec::canonical(spec),
+                    likelihood: gam_problem::GlmLikelihoodSpec::canonical(spec),
                     latent_cloglog_state: None,
                     mixture_link_state: None,
                     sas_link_state: None,

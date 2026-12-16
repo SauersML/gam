@@ -3848,58 +3848,34 @@ impl<'a> RemlState<'a> {
             .get_or_init(|| self.weights.iter().filter(|&&weight| weight > 0.0).count())
     }
 
-    /// Weighted null deviance `D₀ = Σ wᵢ(yᵢ − ȳ_w)²` of the Gaussian response,
-    /// used as the *relative* reference scale for the smooth penalized-deviance
-    /// floor (`InnerSolution::dp_floor_scale`, see
-    /// [`crate::estimate::smooth_floor_dp`]).
+    /// The magnitude the profiled Gaussian deviance is accumulated from
+    /// ([`crate::estimate::smooth_floor_dp`]): `(γ_n/u)·Σ wᵢ(zᵢ − z̄_w)²` with `z = y − offset`, so
+    /// that its unit roundoff is the forward error of a sum over the `n` rows.
     ///
-    /// `D₀` is the deviance of the intercept-only model — the natural upper
-    /// bound for the penalized deviance `D_p` — and is the right scale at which
-    /// to judge "is `D_p` essentially zero?". It is computed once per fit from
-    /// the data alone (no ρ dependence), so flooring `D_p` at a fixed fraction
-    /// of it cannot perturb the ρ-gradient, only guard the `log φ̂` singularity
-    /// at a perfect fit. Crucially it is exactly quadratic in the response, so
-    /// under a rescale `y → a·y` it transforms as `D₀ → a²·D₀` in lockstep with
-    /// `D_p`, which is what makes the profiled Gaussian REML criterion — and
-    /// hence the selected `λ̂`, the EDF, and `ŝ(x)/a` — exactly scale-equivariant
-    /// (issue #1127).
-    ///
-    /// Falls back to `1.0` (the historical absolute floor) when the weighted
-    /// null deviance is not a usable positive scale — a degenerate constant
-    /// response, where `D_p` is genuinely ~0 and equivariance is vacuous
-    /// (`a·const` is still constant).
+    /// It reads `z` because the variation an offset explains is not in the deviance. It is fixed
+    /// by the data, so one pass serves the whole fit (#1033). A constant `z` has no magnitude of
+    /// its own and takes 1.
     pub(crate) fn gaussian_dp_floor_scale(&self) -> f64 {
-        // #1033: the weighted null deviance `D₀` depends only on the
-        // fit-invariant `(y, weights)` views (never reassigned by
-        // `reset_surface`), so memoize the two O(n) passes once per fit. Every
-        // in-window κ-trial eval then reads the cached scalar rather than
-        // re-scanning n rows.
-        *self
-            .gaussian_dp_floor_scale_cache
-            .get_or_init(|| self.gaussian_dp_floor_scale_uncached())
-    }
-
-    fn gaussian_dp_floor_scale_uncached(&self) -> f64 {
-        let mut sw = 0.0_f64;
-        let mut swy = 0.0_f64;
-        for (&yi, &wi) in self.y.iter().zip(self.weights.iter()) {
-            if wi > 0.0 && yi.is_finite() {
-                sw += wi;
-                swy += wi * yi;
-            }
-        }
-        if sw <= 0.0 {
-            return 1.0;
-        }
-        let ybar = swy / sw;
-        let mut d0 = 0.0_f64;
-        for (&yi, &wi) in self.y.iter().zip(self.weights.iter()) {
-            if wi > 0.0 && yi.is_finite() {
-                let r = yi - ybar;
-                d0 += wi * r * r;
-            }
-        }
-        if d0.is_finite() && d0 > 0.0 { d0 } else { 1.0 }
+        use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
+        *self.gaussian_dp_floor_scale_cache.get_or_init(|| {
+            let rows = || {
+                self.y
+                    .iter()
+                    .zip(self.offset.iter())
+                    .zip(self.weights.iter())
+                    .map(|((&y, &offset), &weight)| (weight, y - offset))
+                    .filter(|&(weight, z)| weight > 0.0 && z.is_finite())
+            };
+            let (weight, total) = rows().fold((0.0, 0.0), |(weight, total), (w, z)| {
+                (weight + w, total + w * z)
+            });
+            let center: f64 = total / weight;
+            let spread: f64 = rows().map(|(w, z)| w * (z - center) * (z - center)).sum();
+            let scale = accumulation_growth(self.positive_weight_observation_count())
+                / UNIT_ROUNDOFF
+                * spread;
+            if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+        })
     }
 
     /// Geometric-mean log-weight anchor `log g(w) = (1/n₊)·Σ log wᵢ` over the
@@ -7399,24 +7375,23 @@ impl<'a> RemlState<'a> {
             //
             // This relaxes nothing. The retry solves the SAME inner problem
             // with the SAME configuration and the SAME convergence tolerance;
-            // only the initializer changes, and a point that fails both ways
-            // keeps its original verdict. It costs one extra inner solve on
-            // exactly the path that today returns a wrong +inf. The
-            // first-Fisher-step Gram is deliberately not carried into the retry: the flat variant
-            // is admissible only when a warm start supplied its frozen working
-            // weight.
-            let warm_started_non_minimum = warm_start_ref.is_some()
-                && match &result {
-                    Ok((res, _)) => {
-                        !matches!(
-                            res.status,
-                            pirls::PirlsStatus::Converged
-                                | pirls::PirlsStatus::StalledAtValidMinimum
-                        )
-                    }
-                    Err(_) => false,
-                };
-            if warm_started_non_minimum {
+            // only the initializer changes, and a point that stops short both
+            // ways keeps its original verdict. An error gives way to the cold
+            // solve's answer: a predicted start outside the link's domain fails
+            // before the first step, which says nothing about this rho. The
+            // first-Fisher-step Gram is deliberately not carried into the
+            // retry: the flat variant is admissible only when a warm start
+            // supplied its frozen working weight.
+            let reached_minimum = |solve: &Result<(pirls::PirlsResult, _), EstimationError>| {
+                matches!(
+                    solve,
+                    Ok((res, _)) if matches!(
+                        res.status,
+                        pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
+                    )
+                )
+            };
+            if warm_start_ref.is_some() && !reached_minimum(&result) {
                 let problem_cold = pirls::PirlsProblem {
                     x: &self.x,
                     offset: self.offset.view(),
@@ -7441,18 +7416,10 @@ impl<'a> RemlState<'a> {
                     false,
                     cost_only_gaussian_rows.as_ref(),
                 );
-                let cold_reached_minimum = matches!(
-                    &cold,
-                    Ok((res, _)) if matches!(
-                        res.status,
-                        pirls::PirlsStatus::Converged
-                            | pirls::PirlsStatus::StalledAtValidMinimum
-                    )
-                );
-                if cold_reached_minimum {
+                if result.is_err() || reached_minimum(&cold) {
                     log::debug!(
-                        "[PIRLS] the warm-started inner solve did not reach a valid minimum \
-                         and the cold retry did; taking the cold solve (#2519)"
+                        "[PIRLS] the warm-started inner solve did not reach a valid minimum; \
+                         taking the cold solve (#2519)"
                     );
                     cold
                 } else {

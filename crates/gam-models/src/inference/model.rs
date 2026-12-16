@@ -37,7 +37,7 @@ use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use gam_model_api::saved_model::{
+use gam_problem::saved_model::{
     SavedModelError, read_saved_model_bytes, saved_model_text, write_saved_model,
 };
 use std::fs;
@@ -45,7 +45,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
 /// The kind a saved GAM file carries in the shared saved-model envelope
-/// (`gam_model_api::saved_model`).
+/// (`gam_problem::saved_model`).
 pub const SAVED_MODEL_KIND: &str = "gam";
 
 /// Saved-model schema version: the envelope version of every file of
@@ -289,7 +289,7 @@ pub enum FittedModelError {
     InvalidInput { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     FittedModelError {
         SchemaMismatch,
         PayloadCorrupt,
@@ -1283,10 +1283,7 @@ pub enum PredictModelClass {
 impl PredictModelClass {
     /// Whether this class publishes the estimand-explicit prediction schema
     /// (`linear_predictor_plugin`, `mean_plugin`, `posterior_mean`, and the
-    /// `posterior_mean_*` uncertainty columns; #2785). It is the single owner
-    /// of that decision: the Python predict FFI builds its columns from it,
-    /// `predict_array` reads its point column from [`Self::point_column`], and
-    /// the Python shaper's "standard GAM / GLM" branch is exactly this set.
+    /// `posterior_mean_*` uncertainty columns; #2785).
     ///
     /// The three location-scale classes are GLM-mean models with a second
     /// (scale) predictor, so their mean-side estimands are the same objects as
@@ -1317,24 +1314,6 @@ impl PredictModelClass {
         }
     }
 
-    /// Which point-payload shape this class's prediction publishes, read by the
-    /// Python shaper instead of the class label: the estimand-explicit schema,
-    /// a transformation-normal conditional mean, or a Bernoulli marginal-slope
-    /// probability that is clipped to `(0, 1)`. Survival classes publish a
-    /// survival payload, never a point payload.
-    #[inline]
-    pub const fn point_shape(self) -> &'static str {
-        match self {
-            Self::TransformationNormal => "transformation_normal_mean",
-            Self::BernoulliMarginalSlope => "marginal_slope_probability",
-            Self::Survival => "survival",
-            Self::Standard
-            | Self::GaussianLocationScale
-            | Self::BinomialLocationScale
-            | Self::DispersionLocationScale => "estimand_explicit",
-        }
-    }
-
     #[inline]
     pub const fn name(self) -> &'static str {
         match self {
@@ -1358,14 +1337,14 @@ pub struct SavedLinkWiggleRuntime {
     /// do not expose the standard joint-wiggle sampling target.
     pub penalty_metadata: Option<WigglePenaltyMetadata>,
     pub beta: Vec<f64>,
-    /// Frozen-index mean-coordinate shift `s` (#2141). When present the predict
-    /// layer evaluates the warp basis at the frozen index
-    /// `η̂ = base + X·s` rather than at the de-aliased base predictor `base`, so
-    /// predict reproduces the exact `q` (and deviance) the fit computed. This is
-    /// mandatory for standard link-wiggle fits and `None` only for other model
-    /// classes whose warp path never de-aliased, where the base predictor is
-    /// already the warp index.
-    pub index_shift: Option<Vec<f64>>,
+    /// Coefficients of the warp index the fit held fixed (#2141): the basis is
+    /// evaluated at `X·frozen_index_beta + offset`. This is data, not a function
+    /// of the mean coefficients. The fit's covariance is that of
+    /// `η = X·β + B(index)·β_w` at this index, so an index that followed `β`
+    /// would belong to a different model. Mandatory for standard link-wiggle
+    /// fits; `None` for the model classes whose warp index is their live base
+    /// predictor.
+    pub frozen_index_beta: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Debug)]
@@ -2148,64 +2127,36 @@ impl SavedLinkWiggleRuntime {
         self.constrained_basis(q0, BasisOptions::value())
     }
 
-    /// Reconstruct the exact index at which the saved link-wiggle basis is
-    /// evaluated.
-    ///
-    /// The frozen-basis de-aliased standard link fit persists a mean-coordinate
-    /// shift `s` so its fitted warp index is `base + X s` (#2141).  Other warp
-    /// paths persist no shift and evaluate at `base`.  Keeping this operation on
-    /// the saved runtime gives prediction and public affine-design export one
-    /// source of truth for the fitted coordinate frame.
-    pub fn warp_index(
+    /// The index a standard fit held its warp basis at, on the rows of
+    /// `mean_design` (#2141).
+    pub fn frozen_index(
         &self,
-        base: &Array1<f64>,
         mean_design: &DesignMatrix,
+        offset: &Array1<f64>,
     ) -> Result<Array1<f64>, FittedModelError> {
-        if mean_design.nrows() != base.len() {
+        let beta = self.frozen_index_beta.as_ref().ok_or_else(|| {
+            FittedModelError::MissingField {
+                reason: "standard link wiggle is missing its frozen warp index".to_string(),
+            }
+        })?;
+        if beta.len() != mean_design.ncols() || offset.len() != mean_design.nrows() {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
-                    "link-wiggle base predictor has {} rows but mean design has {}",
-                    base.len(),
-                    mean_design.nrows()
-                ),
-            });
-        }
-        if let Some((row, value)) = base
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(FittedModelError::InvalidInput {
-                reason: format!("link-wiggle base predictor is non-finite at row {row}: {value}"),
-            });
-        }
-        let Some(shift) = self.index_shift.as_ref() else {
-            return Ok(base.clone());
-        };
-        if shift.len() != mean_design.ncols() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "link-wiggle frozen-index shift has {} entries but the mean design has {} columns",
-                    shift.len(),
+                    "link-wiggle frozen index has {} coefficients and {} offset rows, but the mean design is {}x{}",
+                    beta.len(),
+                    offset.len(),
+                    mean_design.nrows(),
                     mean_design.ncols()
                 ),
             });
         }
-        if let Some((column, value)) = shift
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(FittedModelError::PayloadCorrupt {
-                reason: format!(
-                    "link-wiggle frozen-index shift is non-finite at column {column}: {value}"
-                ),
+        let index = mean_design.dot(&Array1::from_vec(beta.clone())) + offset;
+        if let Some((row, value)) = index.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(FittedModelError::InvalidInput {
+                reason: format!("link-wiggle frozen index is non-finite at row {row}: {value}"),
             });
         }
-        let shift = Array1::from_vec(shift.clone());
-        Ok(base + &mean_design.dot(&shift))
+        Ok(index)
     }
 
     pub fn basis_row_scalar(&self, q0: f64) -> Result<Array1<f64>, FittedModelError> {
@@ -2223,40 +2174,14 @@ impl SavedLinkWiggleRuntime {
     }
 
     pub fn apply(&self, q0: &Array1<f64>) -> Result<Array1<f64>, FittedModelError> {
-        self.apply_with_index(q0, q0)
-    }
-
-    /// Apply the warp with the additive base predictor `base` and the warp basis
-    /// evaluated at a possibly distinct index `warp_index` (#2141):
-    /// `q = base + B(warp_index)·β`. The frozen-basis de-aliased binomial-mean
-    /// link fit pins `B` at the frozen index `η̂`, which differs from the
-    /// de-aliased base predictor `base` by `X·s`; evaluating `B` at `warp_index`
-    /// (= `base + X·s`) reproduces the exact `q` the fit scored. Monotonicity is
-    /// certified at `warp_index`, where the link's `dq/dη = 1 + B'(warp_index)·β`
-    /// is defined. When no shift is active `warp_index == base` and this reduces
-    /// to the original `q = q0 + B(q0)·β`.
-    pub fn apply_with_index(
-        &self,
-        base: &Array1<f64>,
-        warp_index: &Array1<f64>,
-    ) -> Result<Array1<f64>, FittedModelError> {
-        if base.len() != warp_index.len() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "link-wiggle base predictor has {} rows but warp index has {}",
-                    base.len(),
-                    warp_index.len()
-                ),
-            });
-        }
-        Ok(base + &self.contribution(warp_index)?)
+        Ok(q0 + &self.contribution(q0)?)
     }
 
     /// The wiggle's share `B(warp_index)·β` of the link, certified monotone at
-    /// `warp_index`. This is the one evaluation of that share:
-    /// [`Self::apply_with_index`] adds it to the base predictor, and a Gaussian
-    /// location-scale fit publishes it as its wiggle block's state, so the saved
-    /// model reproduces the fit's own mean bit for bit (#3001).
+    /// `warp_index`. This is the one evaluation of that share: [`Self::apply`]
+    /// adds it to the base predictor, and a Gaussian location-scale fit
+    /// publishes it as its wiggle block's state, so the saved model reproduces
+    /// the fit's own mean bit for bit (#3001).
     pub fn contribution(&self, warp_index: &Array1<f64>) -> Result<Array1<f64>, FittedModelError> {
         self.validate_monotone_derivative(warp_index)?;
         let xwiggle = self.constrained_basis(warp_index, BasisOptions::value())?;
@@ -2883,6 +2808,96 @@ impl FittedFamily {
             _ => None,
         }
     }
+}
+
+/// The columns of [`FittedModel::random_effect_group_columns`], for the frozen
+/// `specs` of any model trained on `training_headers`.
+pub(crate) fn random_effect_group_columns(
+    specs: &[&TermCollectionSpec],
+    training_headers: &[String],
+) -> HashSet<String> {
+    let mut per_level_curve_cols = HashSet::<usize>::new();
+    let mut lenient_cols = HashSet::<usize>::new();
+    for spec in specs {
+        for term in &spec.smooth_terms {
+            collect_per_level_curve_group_cols(&term.basis, &mut per_level_curve_cols);
+            // `s(x, g, bs="re")` is a smooth term with a `FactorSmooth { flavour: Re }`
+            // basis, not a `random_effect_terms` entry (#2365).
+            lenient_cols.extend(re_factor_smooth_group_col(&term.basis));
+        }
+        lenient_cols.extend(
+            spec.random_effect_terms
+                .iter()
+                .filter(|term| term.lenient_unseen)
+                .map(|term| term.feature_col),
+        );
+    }
+    lenient_cols
+        .difference(&per_level_curve_cols)
+        .filter_map(|&col| training_headers.get(col).cloned())
+        .collect()
+}
+
+/// The refusals of [`FittedModel::unseen_numeric_factor_levels`], for the frozen
+/// `specs` of any model trained on `training_headers` under `schema`.
+pub(crate) fn unseen_numeric_factor_levels(
+    specs: &[&TermCollectionSpec],
+    training_headers: &[String],
+    schema: &gam_data::DataSchema,
+    headers: &[String],
+    values: ndarray::ArrayView2<'_, f64>,
+) -> Vec<gam_data::DataError> {
+    let mut out = Vec::new();
+    for spec in specs {
+        for term in &spec.random_effect_terms {
+            if term.lenient_unseen {
+                continue;
+            }
+            let Some(levels) = term.frozen_levels.as_ref() else {
+                continue;
+            };
+            let Some(name) = training_headers.get(term.feature_col) else {
+                continue;
+            };
+            // Skip string factors: they are Categorical in the schema and
+            // are already validated by the schema projection.
+            let is_numeric = schema
+                .columns
+                .iter()
+                .find(|c| &c.name == name)
+                .map(|c| matches!(c.kind, ColumnKindTag::Continuous | ColumnKindTag::Binary))
+                .unwrap_or(false);
+            if !is_numeric {
+                continue;
+            }
+            let Some(index) = headers.iter().position(|header| header == name) else {
+                continue;
+            };
+            let vocab: HashSet<u64> = levels
+                .iter()
+                .map(|&b| gam_data::canonical_level_bits(f64::from_bits(b)))
+                .collect();
+            let column = values.column(index);
+            let Some((row, value)) = column
+                .iter()
+                .enumerate()
+                .find(|(_, value)| !vocab.contains(&gam_data::canonical_level_bits(**value)))
+            else {
+                continue;
+            };
+            let known_levels = levels
+                .iter()
+                .map(|&b| f64::from_bits(b).to_string())
+                .collect::<Vec<_>>();
+            out.push(gam_data::DataError::unseen_level_cell(
+                name,
+                row + 1,
+                &value.to_string(),
+                &known_levels,
+            ));
+        }
+    }
+    out
 }
 
 /// The grouping column of a random-slope factor smooth (`s(x, g, bs="re")`),
@@ -3699,18 +3714,6 @@ impl FittedModel {
         &self.payload().estimator
     }
 
-    /// Point-payload shape this model's prediction publishes. A joint expectile
-    /// fit publishes one curve per level (`expectile_curves`); every other
-    /// model publishes its class shape (`PredictModelClass::point_shape`).
-    pub fn prediction_point_shape(&self) -> &'static str {
-        match self.estimator() {
-            FittedEstimator::ExpectileLocationScale { .. } => "expectile_curves",
-            FittedEstimator::Likelihood | FittedEstimator::Expectile { .. } => {
-                self.predict_model_class().point_shape()
-            }
-        }
-    }
-
     /// Point columns of a joint expectile fit, one per level in increasing
     /// level order; `None` for every other estimator.
     pub fn expectile_curve_columns(&self) -> Option<Vec<String>> {
@@ -4013,6 +4016,7 @@ impl FittedModel {
         // finalization then moves the complete fit, including every
         // covariance, into `[Mean, LinkWiggle]` prediction coordinates, and
         // the warp basis is evaluated at the frozen index `X·(β + s)`.
+        let mut frozen_index_beta = None;
         if matches!(self.predict_model_class(), PredictModelClass::Standard) {
             if fit.blocks.len() != 2
                 || fit.blocks[0].role != BlockRole::Mean
@@ -4039,6 +4043,8 @@ impl FittedModel {
                     ),
                 });
             }
+            let source = fit.blocks[0].beta.iter().zip(shift).map(|(b, s)| b + s);
+            frozen_index_beta = Some(source.collect());
         }
         let beta = block.beta.to_vec();
         let penalty_metadata = payload.linkwiggle_penalty_metadata.clone();
@@ -4077,17 +4083,12 @@ impl FittedModel {
                 });
             }
         }
-        // #2141: the frozen-index shift lets predict evaluate the warp basis at
-        // the index `η̂` the fit pinned `B` at (`base + X·s`). Standard models
-        // were required to carry a complete shift above. Other model classes
-        // may omit it only when their base predictor already is the warp index.
-        let index_shift = payload.link_wiggle_index_shift.clone();
         Ok(Some(SavedLinkWiggleRuntime {
             knots,
             degree,
             penalty_metadata,
             beta,
-            index_shift,
+            frozen_index_beta,
         }))
     }
 
@@ -5042,45 +5043,9 @@ impl FittedModel {
     /// column is therefore removed from the whitelist, so an unseen level hits
     /// the strict schema encode (see `collect_per_level_curve_group_cols`).
     pub fn random_effect_group_columns(&self) -> HashSet<String> {
-        let Some(training_headers) = self.training_headers.as_ref() else {
-            return HashSet::new();
-        };
-        let mut per_level_curve_cols = HashSet::<usize>::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_per_level_curve_group_cols(&term.basis, &mut per_level_curve_cols);
-            }
-        }
-        let per_level_curve_names: HashSet<&String> = per_level_curve_cols
-            .iter()
-            .filter_map(|&col| training_headers.get(col))
-            .collect();
-        let mut out = HashSet::<String>::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.random_effect_terms {
-                if !term.lenient_unseen {
-                    continue;
-                }
-                if let Some(name) = training_headers.get(term.feature_col) {
-                    out.insert(name.clone());
-                }
-            }
-            // The `s(x, g, bs="re")` spelling is a smooth term whose basis is
-            // `FactorSmooth { flavour: Re }`, not a `random_effect_terms`
-            // entry — without this arm its group column never entered the
-            // lenient whitelist and the schema encode rejected a held-out
-            // group before the design operator could apply its zero-deviation
-            // contract (#2365).
-            for term in &spec.smooth_terms {
-                if let Some(group_col) = re_factor_smooth_group_col(&term.basis)
-                    && let Some(name) = training_headers.get(group_col)
-                {
-                    out.insert(name.clone());
-                }
-            }
-        }
-        out.retain(|name| !per_level_curve_names.contains(name));
-        out
+        self.training_headers.as_ref().map_or_else(HashSet::new, |headers| {
+            random_effect_group_columns(&self.saved_term_specs(), headers)
+        })
     }
 
     /// Refuse the out-of-vocabulary levels of FIXED-factor terms (`factor(g)`
@@ -5107,63 +5072,18 @@ impl FittedModel {
         headers: &[String],
         values: ndarray::ArrayView2<'_, f64>,
     ) -> Vec<gam_data::DataError> {
-        let Some(training_headers) = self.training_headers.as_ref() else {
+        let (Some(training_headers), Some(schema)) =
+            (self.training_headers.as_ref(), self.data_schema.as_ref())
+        else {
             return Vec::new();
         };
-        let Some(schema) = self.data_schema.as_ref() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.random_effect_terms {
-                if term.lenient_unseen {
-                    continue;
-                }
-                let Some(levels) = term.frozen_levels.as_ref() else {
-                    continue;
-                };
-                let Some(name) = training_headers.get(term.feature_col) else {
-                    continue;
-                };
-                // Skip string factors: they are Categorical in the schema and
-                // are already validated by the schema projection.
-                let is_numeric = schema
-                    .columns
-                    .iter()
-                    .find(|c| &c.name == name)
-                    .map(|c| matches!(c.kind, ColumnKindTag::Continuous | ColumnKindTag::Binary))
-                    .unwrap_or(false);
-                if !is_numeric {
-                    continue;
-                }
-                let Some(index) = headers.iter().position(|header| header == name) else {
-                    continue;
-                };
-                let vocab: HashSet<u64> = levels
-                    .iter()
-                    .map(|&b| gam_data::canonical_level_bits(f64::from_bits(b)))
-                    .collect();
-                let column = values.column(index);
-                let Some((row, value)) = column
-                    .iter()
-                    .enumerate()
-                    .find(|(_, value)| !vocab.contains(&gam_data::canonical_level_bits(**value)))
-                else {
-                    continue;
-                };
-                let known_levels = levels
-                    .iter()
-                    .map(|&b| f64::from_bits(b).to_string())
-                    .collect::<Vec<_>>();
-                out.push(gam_data::DataError::unseen_level_cell(
-                    name,
-                    row + 1,
-                    &value.to_string(),
-                    &known_levels,
-                ));
-            }
-        }
-        out
+        unseen_numeric_factor_levels(
+            &self.saved_term_specs(),
+            training_headers,
+            schema,
+            headers,
+            values,
+        )
     }
 
     pub fn validate_for_persistence(&self) -> Result<(), FittedModelError> {
@@ -7753,37 +7673,24 @@ mod tests {
     }
 
     #[test]
-    fn saved_link_wiggle_warp_index_applies_exact_2141_mean_shift() {
-        let runtime = SavedLinkWiggleRuntime {
+    fn saved_link_wiggle_frozen_index_is_its_own_predictor_and_rejects_other_widths() {
+        let mut runtime = SavedLinkWiggleRuntime {
             knots: vec![],
             degree: 0,
             penalty_metadata: None,
             beta: vec![],
-            index_shift: Some(vec![0.25, -0.5]),
+            frozen_index_beta: Some(vec![0.25, -0.5]),
         };
         let design = DesignMatrix::from(array![[1.0, 2.0], [-3.0, 0.5]]);
-        let base = array![0.75, -0.25];
-        let index = runtime
-            .warp_index(&base, &design)
-            .expect("complete saved shift");
+        let offset = array![0.75, -0.25];
+        let index = runtime.frozen_index(&design, &offset).expect("complete frozen index");
         assert_eq!(index, array![0.0, -1.25]);
-    }
-
-    #[test]
-    fn saved_link_wiggle_warp_index_rejects_partial_shift_coordinates() {
-        let runtime = SavedLinkWiggleRuntime {
-            knots: vec![],
-            degree: 0,
-            penalty_metadata: None,
-            beta: vec![],
-            index_shift: Some(vec![0.25]),
-        };
-        let design = DesignMatrix::from(array![[1.0, 2.0]]);
+        runtime.frozen_index_beta = Some(vec![0.25]);
         let error = runtime
-            .warp_index(&array![0.5], &design)
-            .expect_err("partial #2141 shift metadata must fail loudly");
-        assert!(error.to_string().contains("shift has 1 entries"));
-        assert!(error.to_string().contains("mean design has 2 columns"));
+            .frozen_index(&design, &offset)
+            .expect_err("a partial frozen index must fail loudly");
+        assert!(error.to_string().contains("has 1 coefficients"), "{error}");
+        assert!(error.to_string().contains("2x2"), "{error}");
     }
 
     /// A Matérn term over `(x, z)` on five fixed centers, anisotropic when `aniso`.

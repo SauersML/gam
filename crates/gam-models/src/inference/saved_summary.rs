@@ -14,7 +14,7 @@ use crate::inference::model::{
     FittedFamily, FittedModel, FittedModelError, GroupMetadata, SavedDeploymentExtension,
 };
 use crate::survival::predict::fit_result_from_saved_model_for_prediction;
-use gam_report::{
+use crate::report::{
     AnisotropicScalesRow, AsymptoteRailRow, BasisCheckRow, CoefficientRow, CriterionCertificateRow,
     CriterionStationarityRow, EdfBlockRow, MeasureJetSpectrumRow, ReportInput,
     SmoothingForensicsRow,
@@ -796,7 +796,7 @@ fn scan_summary_payload(
         adjusted_r_squared: None,
         scale: Some(scan.sigma2),
         log_likelihood: Some(scan.log_likelihood),
-        n_obs: Some(scan.training_sample_size),
+        n_obs: scan.training_sample_size,
         // The O(n) scan route carries its row count but not the identity of the
         // rows, so it establishes no provenance rather than a partial one.
         response_fingerprint: None,
@@ -822,8 +822,7 @@ fn scan_summary_payload(
         smooth_terms,
         smooth_terms_unavailable: None,
         covariance_kind: None,
-        covariance_n: None,
-        covariance_flat: None,
+        covariance: None,
         coefficient_se_source: None,
         // Scan-routed (O(n) 1D spline) models carry no `curv(...)` curvature
         // smooths, so there are no curvature estimands to report.
@@ -937,7 +936,6 @@ pub struct SummaryInformationCriteria {
     /// Estimated dispersion parameters counted in both AICs.
     pub scale_dof: Option<f64>,
     /// Why `aic_corrected` is `null`. Present iff it is.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub aic_corrected_unavailable: Option<&'static str>,
 }
 
@@ -1108,7 +1106,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         // stored `0.0` is the `UserProvided` tag saying so. Emitting it as a
         // number lets `compare_models` rank an exact fit on `−2·0 + 2·edf`.
         log_likelihood,
-        n_obs: Some(fit.training_sample_size()),
+        n_obs: fit.training_sample_size(),
         response_fingerprint: fit.training_response_fingerprint(),
         reml_score,
         raw_reml_score,
@@ -1132,8 +1130,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         curvature_estimands: summary_curvature_estimands(model),
         basis_checks: summary_basis_checks(model),
         covariance_kind: covariance.as_ref().map(|(kind, _)| kind.clone()),
-        covariance_n: covariance.as_ref().map(|(_, cov)| cov.nrows()),
-        covariance_flat: covariance.map(|(_, cov)| cov.iter().copied().collect()),
+        covariance: covariance.map(|(_, matrix)| matrix.to_owned()),
         coefficient_se_source: display_uncertainty.map(|view| view.definition.as_str().to_string()),
         convergence: Some(summary_convergence(&fit)),
         notes: summary_notes(model),
@@ -1160,7 +1157,7 @@ fn deviance_explained(fit: &UnifiedFitResult, model: &FittedModel) -> Result<Fit
     if !(null_deviance > 0.0) {
         return Err("the intercept-only deviance is zero: the response is constant");
     }
-    let adjusted_r_squared = (model.likelihood().response == gam_spec::ResponseFamily::Gaussian)
+    let adjusted_r_squared = (model.likelihood().response == gam_problem::ResponseFamily::Gaussian)
         .then(|| {
             let n = fit.training_sample_size() as f64;
             fit.wald_residual_degrees_of_freedom()
@@ -1213,6 +1210,16 @@ fn serialize_parametric_pvalue_unavailable<S: serde::Serializer>(
     }
 }
 
+fn serialize_rows<S: serde::Serializer>(
+    matrix: &Option<Array2<f64>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    matrix
+        .as_ref()
+        .map(|matrix| matrix.rows().into_iter().map(|row| row.to_vec()).collect::<Vec<_>>())
+        .serialize(serializer)
+}
+
 /// The comparison candidate a saved model's summary defines, or the summary's
 /// own reason it has no corrected AIC to rank on.
 fn comparison_candidate(
@@ -1235,13 +1242,10 @@ fn comparison_candidate(
     let edf_conditional = summary
         .edf_total
         .ok_or_else(|| format!("compare_models: model '{name}' publishes no edf_total"))?;
-    let n_obs = summary
-        .n_obs
-        .ok_or_else(|| format!("compare_models: model '{name}' publishes no n_obs"))?;
     Ok(gam_solve::evidence::ComparisonCandidate {
         name,
         family: summary.family_name,
-        n_obs,
+        n_obs: summary.n_obs,
         response_fingerprint: summary.response_fingerprint,
         null_deviance: summary.null_deviance,
         aic_corrected,
@@ -1265,23 +1269,6 @@ pub fn compare_saved_models(
         })
         .collect::<Result<Vec<_>, String>>()?;
     gam_solve::evidence::compare_models(candidates)
-}
-
-/// Akaike evidence ratio of model `a` over model `b` on the corrected AIC,
-/// `exp(½·(AIC_c(b) − AIC_c(a)))`: the pairwise form of
-/// [`compare_saved_models`].
-///
-/// The exponential is rounded by IEEE arithmetic: a ratio above `f64::MAX`
-/// (log gap past ~709.78) is `+inf` and one below the smallest subnormal is
-/// `0`, which are the correctly rounded values of the true ratio. The
-/// `compare_models` table instead reports such a ratio as absent because its
-/// JSON transport cannot carry `inf`.
-pub fn saved_models_evidence_ratio(a: &FittedModel, b: &FittedModel) -> Result<f64, String> {
-    let a = saved_model_summary(a).map_err(|err| err.to_string())?;
-    let b = saved_model_summary(b).map_err(|err| err.to_string())?;
-    let a = comparison_candidate("a".to_string(), a)?;
-    let b = comparison_candidate("b".to_string(), b)?;
-    Ok(gam_solve::evidence::log_evidence_ratio(&a, &b)?.exp())
 }
 
 #[derive(Serialize)]
@@ -1430,9 +1417,7 @@ pub struct SummaryPayload {
     /// The link function's name, e.g. `"identity"`, `"logit"`.
     pub link: String,
     pub model_class: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub group_metadata: Option<GroupMetadata>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deployment_extensions: Vec<SavedDeploymentExtension>,
     pub deviance: f64,
     /// Deviance of the intercept-only model on the training data, recorded at
@@ -1445,7 +1430,6 @@ pub struct SummaryPayload {
     /// every other family.
     pub adjusted_r_squared: Option<f64>,
     /// Why `deviance_explained` is `None`. Present iff it is.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub deviance_explained_unavailable: Option<&'static str>,
     /// Estimated scale (dispersion) `φ̂` of the response distribution, the
     /// same value the log-likelihood and every standard error are evaluated
@@ -1460,17 +1444,11 @@ pub struct SummaryPayload {
     /// `compare_models` can form the Occam-penalised conditional AIC it ranks on
     /// (issue #1362). `None` means the fit has no normalized likelihood at the
     /// exact zero-dispersion boundary; it never means "not recorded".
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub log_likelihood: Option<f64>,
-    /// Number of original rows the fit was trained on. Carried so `compare_models`
-    /// can REFUSE to rank fits made on different-sized (hence different) data:
-    /// `−2·loglik` / REML evidence grow with `n`, so a score gap between two fits
-    /// with different `n` is not a Bayes factor (#1384 sibling — the same
-    /// fail-loud contract as the family guard). Model summaries source it only
-    /// from their required persisted training-sample-size authority; `None` is
-    /// reserved for non-model summary kinds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub n_obs: Option<usize>,
+    /// Number of rows the fit was trained on. `compare_models` refuses to rank
+    /// fits with different numbers of rows: `−2·loglik` and REML evidence grow
+    /// with `n`, so the gap between two such fits is not a Bayes factor (#1384).
+    pub n_obs: usize,
     /// Value identity of the rows the fit was trained on — the response and the
     /// prior weights, by value
     /// (`gam_solve::model_types::training_response_fingerprint`, #4556 P3).
@@ -1482,7 +1460,7 @@ pub struct SummaryPayload {
     /// field existed, a route whose response is not a `(response, weights)`
     /// pair, or a summary kind with no fit — and a comparison then falls back to
     /// the necessary conditions it can test, which it says in its refusal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub response_fingerprint: Option<u64>,
     /// Cross-model comparable criterion: `raw_reml_score` plus the rank-aware
     /// Tierney-Kadane normalizer over the penalty null space.
@@ -1503,18 +1481,14 @@ pub struct SummaryPayload {
     pub raw_reml_score: Option<f64>,
     /// Why `reml_score` is `null`. Present iff `reml_score` is `null`, so a
     /// reader never sees an absence without its reason.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reml_score_unavailable: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub null_space_logdet: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub null_dim: Option<f64>,
     pub edf_total: Option<f64>,
     /// Each penalty block's rank-bound status beside the EDF fields (#2901). An
     /// `Uncertified` or `NotAssessed` block's trace and EDF are published unclamped,
     /// and so is `edf_total` when any block is not certified. Empty when the fit
     /// recorded none.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub edf_rank_bound: Vec<gam_solve::estimate::EdfRankBound>,
     /// Conditional and smoothing-corrected AIC, flattened into the summary.
     #[serde(flatten)]
@@ -1530,12 +1504,10 @@ pub struct SummaryPayload {
     pub parametric_terms: Vec<SummaryParametricTermRow>,
     /// Why `parametric_terms` could not be built; the same causes as
     /// `smooth_terms_unavailable` short of the smoothing-parameter layout.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parametric_terms_unavailable: Option<String>,
     /// Per-smooth significance table (mgcv-style). Empty when the model has no
     /// smooth/random-effect terms — and ONLY then without a reason: every other
     /// absence names itself in `smooth_terms_unavailable`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub smooth_terms: Vec<SummarySmoothTermRow>,
     /// Why `smooth_terms` could not be built: the model was saved without
     /// `resolved_termspec` / training feature ranges, the frozen spec failed
@@ -1545,13 +1517,11 @@ pub struct SummaryPayload {
     /// `reml_score_unavailable`. A replay failure used to be swallowed into an
     /// empty table indistinguishable from "no smooth terms", which is how a
     /// categorical main effect erased every co-fitted `s(x)` row (#2787).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub smooth_terms_unavailable: Option<String>,
     /// Fitted curvature estimates for any `curv(...)` constant-curvature smooths
     /// (#944). Empty when the model has no constant-curvature term. κ̂ is the
     /// estimate the fit already produced; the CI and flatness p-value are
     /// produced on demand by `curvature_inference_json`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub curvature_estimands: Vec<SummaryCurvatureRow>,
     /// Per-smooth basis-adequacy evidence (#2774): does the fit's residual still
     /// carry structure in each smooth's covariates that its realized basis
@@ -1560,27 +1530,24 @@ pub struct SummaryPayload {
     /// certificate below covers the OPTIMIZER only — it makes no statement about
     /// the adequacy of the basis it converged on, and this table is where that
     /// separate question is answered.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub basis_checks: Vec<SummaryBasisCheckRow>,
     pub covariance_kind: Option<String>,
-    pub covariance_n: Option<usize>,
-    pub covariance_flat: Option<Vec<f64>>,
+    /// The coefficient covariance of that kind, in JSON a list of its rows.
+    #[serde(serialize_with = "serialize_rows")]
+    pub covariance: Option<Array2<f64>>,
     /// Exact covariance definition behind the coefficient `std_error` column
     /// (#2296): `"conditional"` or `"smoothing-corrected"`, recorded from the
     /// definition-consistent pair the summary actually consumed. `None` when
     /// the fit carries no coefficient standard errors.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub coefficient_se_source: Option<String>,
     /// The convergence certificate the fit itself carries (#2411). `None` only
     /// for routes that solve no optimizer whose termination could be certified
     /// (the O(n) spline scan).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub convergence: Option<SummaryConvergence>,
     /// The notes the fit recorded, advisories (`inference_notes`: the model
     /// differs from the literal request) first, then informational notes
     /// (`informational_notes`: defaults chosen on the user's behalf). Empty
     /// when the fit recorded none.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 
@@ -1796,7 +1763,7 @@ pub fn saved_model_report_input(
         notes.push(format!(
             "Log-likelihood: {:.4}, penalized objective: {}",
             unified.log_likelihood,
-            gam_report::criterion_display(unified.penalized_objective())
+            crate::report::criterion_display(unified.penalized_objective())
         ));
     }
     let criterion_certificate = fit.artifacts.criterion_certificate.as_ref().map(|cert| {

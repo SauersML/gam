@@ -1,9 +1,10 @@
 use super::*;
+use std::borrow::Cow;
 
 /// Standard (single-block) GAM predictor.
 pub(crate) struct StandardPredictor {
     pub beta: Array1<f64>,
-    pub family: gam_spec::LikelihoodSpec,
+    pub family: gam_problem::LikelihoodSpec,
     pub link_kind: Option<InverseLink>,
     pub covariance: Option<Array2<f64>>,
     pub link_wiggle: Option<SavedLinkWiggleRuntime>,
@@ -14,7 +15,7 @@ impl StandardPredictor {
     /// from the first block and covariance from the unified result.
     pub(crate) fn from_unified(
         unified: &UnifiedFitResult,
-        family: gam_spec::LikelihoodSpec,
+        family: gam_problem::LikelihoodSpec,
         link_kind: Option<InverseLink>,
         link_wiggle: Option<SavedLinkWiggleRuntime>,
     ) -> Result<Self, String> {
@@ -55,134 +56,82 @@ impl StandardPredictor {
 }
 
 impl StandardPredictor {
-    /// Full-uncertainty η/mean point and standard errors for the link-wiggle
-    /// path, computed from an arbitrary covariance `backend` (so the caller can
-    /// select conditional vs. smoothing-corrected covariance). Mirrors the
-    /// wiggle SE arm of [`predict_with_uncertainty`] but parameterised on the
-    /// backend instead of the predictor's stored conditional covariance.
-    fn wiggle_state_from_backend(
+    /// The design in this predictor's whole coefficient frame, and those
+    /// coefficients. With a link wiggle this is [`frozen_warp_design`].
+    fn joint_design<'a>(
         &self,
-        input: &PredictInput,
-        backend: &PredictionCovarianceBackend<'_>,
-    ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>, Array1<f64>), EstimationError> {
-        let runtime = self.link_wiggle.as_ref().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "standard link-wiggle uncertainty requires a link wiggle".to_string(),
-            )
-        })?;
-        let eta_base = input.design.dot(&self.beta) + &input.offset;
-        let warp_index = runtime
-            .warp_index(&eta_base, &input.design)
-            .map_err(EstimationError::from)?;
-        let eta = runtime
-            .apply_with_index(&eta_base, &warp_index)
-            .map_err(EstimationError::from)?;
-        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
-        let (mean, dmu_deta) = inverse_link_mean_and_d1(&strategy, eta.view())?;
-        let p_main = self.beta.len();
-        let p_w = runtime.beta.len();
-        let p_total = p_main + p_w;
-        let eta_se = link_wiggle_eta_se_from_backend(
-            backend,
-            eta.len(),
-            &input.design,
-            &warp_index,
-            runtime,
-            LinkWiggleGradientLayout {
-                p_main,
-                p_total,
-                wiggle_col_start: p_main,
-            },
-            "standard link-wiggle covariance dimension mismatch",
-        )?;
-        let mean_se = delta_method_mean_se_from_d1(&dmu_deta, &eta_se);
-        Ok((eta, mean, eta_se, mean_se))
+        input: &'a PredictInput,
+    ) -> Result<(Cow<'a, DesignMatrix>, Array1<f64>), EstimationError> {
+        let Some(runtime) = self.link_wiggle.as_ref() else {
+            return Ok((Cow::Borrowed(&input.design), self.beta.clone()));
+        };
+        let coefficients = self.beta.iter().chain(&runtime.beta).copied().collect();
+        Ok((Cow::Owned(frozen_warp_design(runtime, input)?), coefficients))
     }
 
-    /// The wiggle-path posterior-mean state: η-scale SE through the link-wiggle
-    /// chain rule, then the per-row coefficient-uncertainty-integrated mean.
-    /// Only reached when a link wiggle is active; the wiggle-free path is the
-    /// richer [`predict_gam_posterior_mean_from_backend`] engine.
+    /// The point prediction, with standard errors when a covariance `backend`
+    /// is given (conditional or smoothing-corrected, at the caller's choice).
+    fn state_from_backend(
+        &self,
+        input: &PredictInput,
+        backend: Option<&PredictionCovarianceBackend<'_>>,
+    ) -> Result<PredictionWithSE, EstimationError> {
+        let (design, coefficients) = self.joint_design(input)?;
+        let eta = design.dot(&coefficients) + &input.offset;
+        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
+        // One jet evaluation gives the mean and the slope its delta-method SE needs.
+        let (mean, dmu_deta) = inverse_link_mean_and_d1(&strategy, eta.view())?;
+        let eta_se = backend
+            .map(|backend| eta_standard_errors_from_backend(&design, backend))
+            .transpose()?;
+        let mean_se = eta_se
+            .as_ref()
+            .map(|se| delta_method_mean_se_from_d1(&dmu_deta, se));
+        Ok(PredictionWithSE {
+            eta,
+            mean,
+            eta_se,
+            mean_se,
+        })
+    }
+
+    /// The link-wiggle posterior-mean state: the per-row mean integrated over
+    /// the posterior of η. The wiggle-free path is the richer
+    /// [`predict_gam_posterior_mean_from_backend`] engine.
     fn wiggle_posterior_mean_state(
         &self,
         input: &PredictInput,
         fit: &UnifiedFitResult,
     ) -> Result<LinearState, EstimationError> {
-        let runtime = self.link_wiggle.as_ref().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "standard wiggle posterior mean requires a link wiggle".to_string(),
-            )
-        })?;
-        let plugin = self.predict_plugin_response(input)?;
-        let eta_base = input.design.dot(&self.beta) + &input.offset;
-        let warp_index = runtime
-            .warp_index(&eta_base, &input.design)
-            .map_err(EstimationError::from)?;
-        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
-        // The posterior mean requires a coefficient covariance at the full warp
-        // width p_main + p_w. The identifiable frozen-basis learnable-link fit
-        // (#1596) keeps its covariance in a reduced coordinate that does not
-        // match the widened standard-basis warp the predict layer reconstructs;
-        // that mismatch is a typed error here — silently substituting the
-        // plug-in mean g⁻¹(q̂) would change the estimand of this pass.
+        let (design, coefficients) = self.joint_design(input)?;
         let backend = require_posterior_mean_backend(
             fit,
             self.covariance.as_ref(),
-            self.beta.len() + runtime.beta.len(),
+            coefficients.len(),
             "standard link-wiggle posterior mean",
         )?;
-        let p_main = self.beta.len();
-        let p_w = runtime.beta.len();
-        let p_total = p_main + p_w;
-        let eta_se = link_wiggle_eta_se_from_backend(
-            &backend,
-            plugin.eta.len(),
-            &input.design,
-            &warp_index,
-            runtime,
-            LinkWiggleGradientLayout {
-                p_main,
-                p_total,
-                wiggle_col_start: p_main,
-            },
-            "standard link-wiggle posterior mean covariance mismatch",
-        )?;
+        let eta = design.dot(&coefficients) + &input.offset;
+        let eta_se = eta_standard_errors_from_backend(&design, &backend)?;
+        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
         let quadctx = gam_solve::quadrature::QuadratureContext::new();
-        let mean = plugin
-            .eta
+        // `E[g⁻¹(η)]` can genuinely overflow f64 on a degenerate fit (se in the
+        // thousands); +inf is then the correctly rounded value of the integral
+        // and is reported as such, like the wiggle-free engine does.
+        let mean = eta
             .iter()
             .zip(eta_se.iter())
-            .map(|(&e, &se)| {
-                // The posterior-integrated mean E[g⁻¹(η)] can genuinely overflow
-                // f64 on a degenerate fit (near-singular Hessian, se in the
-                // thousands); +inf IS the correctly rounded value of that
-                // integral. Report it honestly, exactly like the non-wiggle
-                // engine (predict_gam_posterior_mean_from_backend) —
-                // substituting the finite plug-in g⁻¹(η̂) silently reported an
-                // unbounded posterior mean as an innocuous finite number.
-                strategy.posterior_mean(&quadctx, e, se)
-            })
+            .map(|(&e, &se)| strategy.posterior_mean(&quadctx, e, se))
             .collect::<Result<Array1<f64>, _>>()?;
-        // Response-scale SE: the posterior SD `√Var[g⁻¹(η)]` over the same η
-        // posterior the mean integrates. The η-scale SE alone is on the link
-        // scale, and the delta-method `|dμ/dη̂|·SE(η)` collapses to zero where
-        // the inverse link saturates although the posterior of μ stays wide.
-        let mean_se = plugin
-            .eta
-            .iter()
-            .zip(eta_se.iter())
-            .map(|(&e, &se)| {
-                strategy
-                    .posterior_meanvariance(&quadctx, e, se)
-                    .map(|(_, var)| var.sqrt())
-            })
-            .collect::<Result<Array1<f64>, _>>()?;
+        // The posterior SD `√Var[g⁻¹(η)]`: the delta-method `|dμ/dη̂|·SE(η)`
+        // collapses to zero where the inverse link saturates although the
+        // posterior of μ stays wide.
+        let mean_se = self.posterior_response_sd(&eta, &eta_se)?;
         Ok(LinearState {
             score_derivative: None,
-            eta: plugin.eta,
+            eta,
             mean,
             eta_se: Some(eta_se),
-            mean_se: Some(mean_se),
+            mean_se,
             response_index: None,
             // Posterior-mean integration always uses the conditional posterior.
             covariance_source: InferenceCovarianceMode::Conditional,
@@ -229,25 +178,20 @@ impl PredictionTransform for StandardPredictor {
                 // here; the wiggle-free path is served by the dedicated
                 // `predict_gamwith_uncertainty` engine, which already threads the
                 // mode through `select_uncertainty_backend`.
-                let runtime = self.link_wiggle.as_ref().ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "standard link-wiggle uncertainty requires a link wiggle".to_string(),
-                    )
-                })?;
-                let p_total = self.beta.len() + runtime.beta.len();
+                let p_total = self.beta.len()
+                    + self.link_wiggle.as_ref().map_or(0, |runtime| runtime.beta.len());
                 let (backend, covariance_source) = fit.select_uncertainty_backend(
                     p_total,
                     covariance_mode,
                     "standard link-wiggle",
                 )?;
-                let (eta, mean, eta_se, mean_se) =
-                    self.wiggle_state_from_backend(input, &backend)?;
+                let state = self.state_from_backend(input, Some(&backend))?;
                 Ok(LinearState {
                     score_derivative: None,
-                    eta,
-                    mean,
-                    eta_se: Some(eta_se),
-                    mean_se: Some(mean_se),
+                    eta: state.eta,
+                    mean: state.mean,
+                    eta_se: state.eta_se,
+                    mean_se: state.mean_se,
                     response_index: None,
                     covariance_source,
                 })
@@ -264,9 +208,8 @@ impl PredictionTransform for StandardPredictor {
     fn response_jacobian_rows(&self) -> Result<ResponseInterval, EstimationError> {
         // Both passes report the image of the wiggled-η interval
         // `η ± z·SE(η)` under the monotone inverse link. The wiggle is already
-        // inside η and its SE carries the warp chain rule exactly, so the band
-        // lies inside the link's range by construction; a delta band
-        // `μ ± z·|dμ/dη|·SE(η)` leaves `[0, 1]` wherever the link saturates.
+        // inside η, so the band lies inside the link's range by construction; a
+        // delta band `μ ± z·|dμ/dη|·SE(η)` leaves `[0, 1]` where the link saturates.
         // Half-line links (sqrt/inverse/identity on a positive family) cut
         // the η interval at the feasible boundary before mapping it.
         let spec = spec_from_family_link(self.family.clone(), self.link_kind.as_ref());
@@ -306,17 +249,8 @@ impl PredictableModel for StandardPredictor {
         &self,
         input: &PredictInput,
     ) -> Result<PredictResult, EstimationError> {
-        let eta_base = input.design.dot(&self.beta) + &input.offset;
-        let eta = if let Some(runtime) = self.link_wiggle.as_ref() {
-            let warp_index = runtime
-                .warp_index(&eta_base, &input.design)
-                .map_err(EstimationError::from)?;
-            runtime
-                .apply_with_index(&eta_base, &warp_index)
-                .map_err(EstimationError::from)?
-        } else {
-            eta_base
-        };
+        let (design, coefficients) = self.joint_design(input)?;
+        let eta = design.dot(&coefficients) + &input.offset;
         let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
         let mean = strategy.inverse_link_array(eta.view())?;
         Ok(PredictResult { eta, mean })
@@ -326,69 +260,11 @@ impl PredictableModel for StandardPredictor {
         &self,
         input: &PredictInput,
     ) -> Result<PredictionWithSE, EstimationError> {
-        // Compute eta once; if a covariance is available, jointly compute the
-        // inverse-link mean and `dmu/deta` so the delta-method SE below can
-        // reuse the d1 array instead of re-evaluating the (often nonlinear)
-        // jet a second time.
-        let eta_base = input.design.dot(&self.beta) + &input.offset;
-        let eta = if let Some(runtime) = self.link_wiggle.as_ref() {
-            let warp_index = runtime
-                .warp_index(&eta_base, &input.design)
-                .map_err(EstimationError::from)?;
-            runtime
-                .apply_with_index(&eta_base, &warp_index)
-                .map_err(EstimationError::from)?
-        } else {
-            eta_base
-        };
-        let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
-        // Cache d1 from the same jet that produces mean so we do not recompute it
-        // in `delta_method_mean_se` below.
-        let (mean, dmu_deta) = inverse_link_mean_and_d1(&strategy, eta.view())?;
-        let result = PredictResult { eta, mean };
-        let (eta_se, mean_se) = if let Some(ref cov) = self.covariance {
-            let backend = PredictionCovarianceBackend::from_dense(cov.view());
-            let se = if let Some(runtime) = self.link_wiggle.as_ref() {
-                // `eta_base` is the pre-wiggle linear predictor; it differs
-                // from `result.eta` only when a wiggle is active, so we
-                // recompute it here to avoid the double matvec on the
-                // common no-wiggle path. The warp Jacobian is evaluated at the
-                // frozen index `η̂ = eta_base + X·s` (#2141), where the link's
-                // `dq/dη = 1 + B'(η̂)·β_w` is defined.
-                let eta_base = input.design.dot(&self.beta) + &input.offset;
-                let warp_index = runtime
-                    .warp_index(&eta_base, &input.design)
-                    .map_err(EstimationError::from)?;
-                let p_main = self.beta.len();
-                let p_w = runtime.beta.len();
-                let p_total = p_main + p_w;
-                link_wiggle_eta_se_from_backend(
-                    &backend,
-                    result.eta.len(),
-                    &input.design,
-                    &warp_index,
-                    runtime,
-                    LinkWiggleGradientLayout {
-                        p_main,
-                        p_total,
-                        wiggle_col_start: p_main,
-                    },
-                    "standard link-wiggle covariance dimension mismatch",
-                )?
-            } else {
-                eta_standard_errors_from_backend(&input.design, &backend)?
-            };
-            let mean_se = delta_method_mean_se_from_d1(&dmu_deta, &se);
-            (Some(se), Some(mean_se))
-        } else {
-            (None, None)
-        };
-        Ok(PredictionWithSE {
-            eta: result.eta,
-            mean: result.mean,
-            eta_se,
-            mean_se,
-        })
+        let backend = self
+            .covariance
+            .as_ref()
+            .map(|covariance| PredictionCovarianceBackend::from_dense(covariance.view()));
+        self.state_from_backend(input, backend.as_ref())
     }
 
     fn predict_full_uncertainty(
@@ -523,8 +399,9 @@ impl PredictableModel for StandardPredictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_spec::StandardLink;
-    use ndarray::{Array2, array};
+    use gam_models::wiggle::monotone_wiggle_basis_with_derivative_order;
+    use gam_problem::StandardLink;
+    use ndarray::{Array2, array, s};
 
     fn make_std(beta: Array1<f64>, family: LikelihoodSpec) -> StandardPredictor {
         StandardPredictor {
@@ -544,6 +421,54 @@ mod tests {
             offset_noise: None,
             auxiliary_scalar: None,
             auxiliary_matrix: None,
+        }
+    }
+
+    /// #2141: a flexible-link fit holds its warp index fixed, and its saved
+    /// covariance is the solver's one lifted through `β_saved = β − A·β_w`. So
+    /// `Var(η)` is `x·V_β·xᵀ + b⊥·V_w·b⊥ᵀ` with `b⊥ = B(u) − x·A`, and moving the
+    /// mean coefficients by `δ` moves `η` by `x·δ`. A warp index that follows
+    /// `β_saved` breaks both, the first by the whole aliased variance `A·V_w·Aᵀ`.
+    #[test]
+    fn frozen_warp_uncertainty_is_that_of_the_fitted_model() {
+        let knots = array![-2.0, -2.0, -2.0, -2.0, -0.7, 0.3, 1.1, 2.0, 2.0, 2.0, 2.0];
+        let width = monotone_wiggle_basis_with_derivative_order(array![0.0].view(), &knots, 3, 0)
+            .expect("warp basis")
+            .ncols();
+        let source = array![0.2, 0.9];
+        let x = Array2::from_shape_fn((7, 2), |(i, j)| [1.0, -1.5 + 0.5 * i as f64][j]);
+        let offset = Array1::from_elem(7, 0.1);
+        let runtime = SavedLinkWiggleRuntime {
+            knots: knots.to_vec(),
+            degree: 3,
+            penalty_metadata: None,
+            beta: vec![0.4; width],
+            frozen_index_beta: Some(source.to_vec()),
+        };
+        let alias = Array2::from_shape_fn((2, width), |(i, j)| [0.5, 0.1 * (j + 1) as f64][i]);
+        let index = x.dot(&source) + &offset;
+        let residual_warp = runtime.design(&index).expect("warp at the index") - x.dot(&alias);
+        let (v_beta, v_warp) = (0.01, 4.0);
+        let solver = Array1::from_shape_fn(2 + width, |j| if j < 2 { v_beta } else { v_warp });
+        let mut lift = Array2::<f64>::eye(2 + width);
+        lift.slice_mut(s![..2, 2..]).assign(&(-&alias));
+        let mut predictor = make_std(array![-0.6, 0.3], LikelihoodSpec::gaussian_identity());
+        predictor.covariance = Some((&lift * &solver).dot(&lift.t()));
+        predictor.link_wiggle = Some(runtime);
+        let input = simple_input(x.clone(), offset);
+
+        let state = predictor.predict_with_uncertainty(&input).expect("prediction");
+        let se = state.eta_se.expect("standard errors");
+        for (row, &se) in se.iter().enumerate() {
+            let (x, warp) = (x.row(row), residual_warp.row(row));
+            let expected = (v_beta * x.dot(&x) + v_warp * warp.dot(&warp)).sqrt();
+            assert!((se - expected).abs() < 1e-9 * expected, "row {row}: {se} vs {expected}");
+        }
+        let step = array![1.0, -2.0];
+        predictor.beta += &step;
+        let moved = predictor.predict_plugin_response(&input).expect("moved").eta;
+        for (change, expected) in (moved - &state.eta).iter().zip(&x.dot(&step)) {
+            assert!((change - expected).abs() < 1e-12, "{change} vs {expected}");
         }
     }
 

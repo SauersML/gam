@@ -418,7 +418,7 @@ pub fn scalar_family_from_name(
                     // latent FFI and PIRLS deviance paths enforce, so a
                     // bad power fails here with an actionable message
                     // instead of an opaque downstream NaN deviance.
-                    if !gam_spec::is_valid_tweedie_power(p) {
+                    if !gam_problem::is_valid_tweedie_power(p) {
                         return Err(WorkflowError::InvalidConfig {
                             reason: format!(
                                 "tweedie power p must be finite and strictly \
@@ -448,7 +448,7 @@ pub fn scalar_family_from_name(
         .into());
     }
     if let Some(p) = tweedie_p_override
-        && !gam_spec::is_valid_tweedie_power(p)
+        && !gam_problem::is_valid_tweedie_power(p)
     {
         return Err(WorkflowError::InvalidConfig {
             reason: format!("tweedie power p must be finite and strictly between 1 and 2; got {p}"),
@@ -1066,6 +1066,27 @@ mod tweedie_power_tests {
         )
         .expect_err("--family poisson --negative-binomial-theta must be refused");
         assert!(err.contains("negative_binomial_theta applies only to"), "{err}");
+    }
+
+    /// Outside (1, 2) the Tweedie deviance is undefined, and without a theta the negative-binomial
+    /// shape is estimated.
+    #[test]
+    fn a_tweedie_power_is_checked_and_an_absent_theta_is_estimated() {
+        for power in [0.5, 1.0, 2.0, -1.0, f64::INFINITY, f64::NAN] {
+            let overrides = FamilyNuisanceOverrides {
+                tweedie_power: Some(power),
+                ..FamilyNuisanceOverrides::default()
+            };
+            let err = scalar_family_from_name("tweedie", overrides).expect_err("out of range");
+            assert!(err.contains("between 1 and 2"), "{power}: {err}");
+        }
+        let (nb, _) =
+            scalar_family_from_name("negative-binomial", FamilyNuisanceOverrides::default())
+                .expect("negative-binomial");
+        assert!(matches!(
+            nb.response,
+            ResponseFamily::NegativeBinomial { theta_fixed: false, .. }
+        ));
     }
 
     /// SPEC R25: one spelling per family. The other spellings are refused
