@@ -6,7 +6,7 @@
 // src items and cross-module consumption rules out a private test_support
 // submodule in `deviance.rs`.
 use super::{LN_2PI, tweedie_exact_series_loglik_from_eta};
-use gam_spec::is_valid_tweedie_power;
+use gam_problem::is_valid_tweedie_power;
 
 #[inline]
 fn tweedie_unit_deviance(yi: f64, mui_c: f64, p: f64) -> f64 {

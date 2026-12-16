@@ -129,7 +129,6 @@ jobs:
       - name: Set up warm Rust toolchain
         uses: ./.github/actions/setup-rust-ci
         with:
-          free-disk-space: "false"
           cache-targets: "false"
 
       - name: Record execution host and compiler

@@ -142,7 +142,7 @@ fn check_fit(law: Law) {
         y: data.values.column(0).to_owned(),
         weights: Array1::ones(N),
         z: data.values.column(1).to_owned(),
-        base_link: gam_spec::InverseLink::Standard(gam_spec::StandardLink::Probit),
+        base_link: gam_problem::InverseLink::Standard(gam_problem::StandardLink::Probit),
         marginalspec,
         slopespec,
         marginal_offset: Array1::zeros(N),

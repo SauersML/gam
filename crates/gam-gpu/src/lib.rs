@@ -1,13 +1,9 @@
-//! GPU acceleration support.
+//! GPU acceleration, callable from CPU-only builds.
 //!
-//! Infrastructure modules live at this level and are intentionally callable
-//! from CPU-only builds: all public entry points are available without CUDA,
-//! and the runtime reports an unavailable backend instead of changing
-//! numerical results. CUDA-specific code is compiled only for Linux builds that
-//! enable the `cuda` feature, so cudarc is never loaded by default CPU-only
-//! builds.
+//! Every public entry point exists without CUDA; the runtime then reports an
+//! unavailable backend and numerical results do not change.
 
-// First, so that its macros are in scope for every module below.
+// First, so that its macros are in scope for the modules below.
 #[macro_use]
 pub mod gpu_error;
 pub mod apple_gpu;
@@ -46,18 +42,6 @@ pub use pool::{balanced_partition, scatter_batched};
 pub use row_kernel_race::{
     ReusedStateRace, RowKernelShape, race_row_kernel, run_measured_row_kernel,
 };
-
-// ---------------------------------------------------------------------------
-// User-facing policy and instrumentation hooks.
-//
-// The first production-safe step for acceleration is an explicit policy
-// layer: `Auto` may opportunistically use supported device-resident kernels,
-// `Off` guarantees the CPU path, and `Required` turns an unsupported GPU route
-// into a hard error instead of a silent CPU fallback. The numerical kernels
-// are wired to call these helpers before selecting a backend; until a vendor
-// backend is compiled in this module intentionally reports "unsupported" so
-// `required` fails loudly while `auto` remains a correct CPU fallback.
-// ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

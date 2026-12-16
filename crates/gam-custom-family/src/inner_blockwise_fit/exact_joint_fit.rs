@@ -1981,26 +1981,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             options.ridge_floor,
             joint_bundle,
         );
-        // CHEAP CONDITIONING PRE-CHECK (always-on robustness, zero-cost on
-        // easy/large fits). Before paying for the dense joint-Hessian
-        // materialization + `O(p³)` reduced eigendecomposition inside the
-        // Jeffreys term, ask whether the term is PROVABLY skippable from a few
-        // matrix-free Hessian-vector products against the source we just built.
-        // When `true`, the exact conditioning gate is certain to return the
-        // zero term, so every Jeffreys call this cycle short-circuits to the
-        // exact-zero contribution WITHOUT forming anything dense — byte-
-        // identical to the gated-off path, and preserving the matrix-free path
-        // on wide well-conditioned fits. Only runs the estimate when a Jeffreys
-        // subspace exists and `total_p` is wide enough that the dense eigh is
-        // the cost we want to avoid (the helper itself gates on the size
-        // threshold and conservatively returns `false` if unsure). Computed
-        // once per inner cycle and reused across the cycle's head-KKT, step,
-        // and trial-value calls; the conditioning changes slowly across cycles
-        // so re-estimating per cycle (one `O(p·k)` burst) is already cheap
-        // against the work it guards.
+        // One Cholesky factorization of this cycle's Hessian proves the Jeffreys term is the exact
+        // zero term on a well-conditioned fit. Every Jeffreys call of the cycle (head KKT, step,
+        // trial values) then skips its reduced eigendecomposition and `p` directional derivatives.
         let jeffreys_skippable_this_cycle: bool = if joint_jeffreys_subspace.is_some() {
-            // EXPECTED-INFORMATION GUARD (gam#1020): the skippable
-            // certificate probes the OBSERVED Hessian source; it only
+            // EXPECTED-INFORMATION GUARD (gam#1020): the skip proof
+            // reads the OBSERVED Hessian source; it only
             // transfers to the Jeffreys gate when the family's Jeffreys
             // information IS the observed Hessian. Expected-information
             // families (probit-class) bypass the pre-check — observed
@@ -2318,7 +2304,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             let mut rhs_step = &grad_joint - &penalty_beta_joint;
             // Reuse the head-β Jeffreys triple (consistently attenuated in
             // `head_jeffreys_term` — both ∇Φ and H_Φ scaled by one scalar,
-            // gam#826/#872/#715). Skipped when the cheap pre-check certifies
+            // gam#826/#872/#715). Skipped when the pre-check proves
             // well-conditioning: ∇Φ = 0 and H_Φ = 0 there, so neither
             // rhs_step nor lhs change.
             // The QP is convexified only after every objective component is
