@@ -1468,7 +1468,6 @@ dependencies = [
  "gam-runtime",
  "gam-workspace-hack",
  "libloading",
- "libm",
  "log",
  "ndarray",
  "objc2",
@@ -1563,7 +1562,6 @@ dependencies = [
  "gam-workspace-hack",
  "libm",
  "statrs",
- "wide 1.5.0",
 ]
 
 [[package]]

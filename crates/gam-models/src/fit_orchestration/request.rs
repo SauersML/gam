@@ -296,18 +296,8 @@ pub enum FitResult {
     LatentSurvival(LatentSurvivalTermFitResult),
     LatentBinary(LatentBinaryTermFitResult),
     TransformationNormal(TransformationNormalFitResult),
-    /// Exact O(n) state-space cubic/linear/quintic smoothing-spline scan
-    /// (#1030/#1034). A scan-bearing model IS a Gaussian-identity model with a
-    /// different (exact) representation: rather than a dense design + coefficient
-    /// vector it carries the Durbin–Koopman smoother posterior directly (knots,
-    /// smoothed states, pointwise variances, σ², log λ, exact diffuse-REML EDF,
-    /// and an exact per-row `predict`). Library callers that want the fitted
-    /// posterior get it here without paying the dense O(n·k²)+O(k³) route; the
-    /// CLI/FFI save paths build the persistence payload from the same
-    /// `SplineScanFit` via `assemble_spline_scan_payload`.
-    SplineScan(gam_solve::spline_scan::SplineScanFit),
-    /// O(n log n) multiresolution residual-cascade smooth (#1032). UNLIKE the
-    /// 1-D scan, the cascade is NOT the same posterior as the Duchon/Matérn term
+    /// O(n log n) multiresolution residual-cascade smooth (#1032).
+    /// The cascade is NOT the same posterior as the Duchon/Matérn term
     /// it stands in for (a different finite basis — the multilevel Wendland
     /// frame), so it is never a silent swap: this variant is produced only when
     /// the structural detector [`residual_cascade_fast_path`] fires on an
@@ -770,19 +760,6 @@ pub struct MaterializedModel<'a> {
     /// path, so a left-truncated location-scale model persisted an anchor its
     /// own fit never used (#2470). `None` for every non-survival request.
     pub survival_time_basis: Option<crate::survival::SavedSurvivalTimeBasis>,
-}
-pub struct SplineScanInputs {
-    /// Abscissae of the single 1-D smooth (training rows of its feature column).
-    pub x: Vec<f64>,
-    /// Gaussian response.
-    pub y: Vec<f64>,
-    /// Observation weights (variance is `σ²/w`).
-    pub w: Vec<f64>,
-    /// Smoothing-spline order `m = penalty_order ∈ {1, 2, 3}`: `m = 1` the
-    /// random-walk/linear smoother (penalty `λ∫f′²`), `m = 2` the cubic
-    /// smoother (penalty `λ∫f″²`), `m = 3` the quintic smoother (penalty
-    /// `λ∫(f‴)²`).
-    pub order: usize,
 }
 pub struct ResidualCascadeInputs {
     /// One slice per coordinate axis (2 or 3) of the single scattered smooth.

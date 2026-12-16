@@ -13,7 +13,7 @@ mod tests;
 mod text;
 
 pub use arrow_table::encode_arrow_record_batch_reader_with_inferred_schema;
-pub use error::{CellProblem, DataError};
+pub use error::{CellProblem, DataError, column_not_found_message};
 pub use levels::{
     UntypedCell, canonical_level_bits, encode_categorical_codes,
     encode_optional_categorical_column, encode_untyped_column, natural_level_cmp,
