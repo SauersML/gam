@@ -16,16 +16,14 @@ miscalibrated.
 
 | where | tests | statistic | reference distribution |
 |---|---|---|---|
-| `model.summary().smooth_terms[i]["p_value"]`, penalized smooth | the smooth is identically zero | likelihood ratio of the variance component, averaged over its size, computed from the term's score | its exact null law, with the unpenalized residual `χ²_ν` when the fit estimates the scale (Gaussian, Gamma) |
-| `model.summary().smooth_terms[i]["p_value"]`, random effect `group(g)` | the variance component is zero | variance-component score statistic `‖X̃_Rᵀv‖²` (Lin 1997) | its exact spectral law `Σ μ_j χ²₁` (Wood 2013), against the residual `χ²_ν` when the scale is estimated |
+| `model.summary().smooth_terms[i]["p_value"]`, penalized smooth, `group(g)` or factor | the term is identically zero | likelihood ratio of the variance component, averaged over its size, computed from the term's score | its exact null law, with the unpenalized residual `χ²_ν` when the fit estimates the scale (Gaussian, Gamma) |
 | `model.summary().parametric_terms[i]["p_value"]`, unpenalized coefficient | the coefficient is zero | Wald ratio `estimate / std_error` | `t` on the residual degrees of freedom when the fit estimates the scale, `N(0, 1)` when it is known |
-| `model.summary().parametric_terms[i]["p_value"]`, ridged linear term (the default) | the slope is zero | variance-component score statistic of the slope's ridge, reported as its signed square root | `χ²₁` (known scale) or `F_{1, ν}` on the unpenalized residual (estimated scale); for a Gaussian fit it is exactly the partial `t` of the unpenalized slope |
+| `model.summary().parametric_terms[i]["p_value"]`, ridged linear term (the default) | the slope is zero | the same test for one coefficient, reported as its signed square root | `χ²₁` (known scale) or `F_{1, ν}` on the unpenalized residual (estimated scale); for a Gaussian fit it is exactly the partial `t` of the unpenalized slope |
 | `model.summary().basis_checks[i]["p_value"]` | the basis of the smooth is rich enough | penalized score (Rao) lack-of-fit statistic | `χ²_{enrichment_rank}` |
 
 A bare categorical factor (`g`) is lowered to a penalized random-effect
-block. Like `group(g)`, its `smooth_terms` row carries the recorded
-variance-component score test, or a typed reason why that test is unavailable.
-It has no single-coefficient `parametric_terms` row.
+block, so its test is in `smooth_terms`. It has no single-coefficient
+`parametric_terms` row.
 
 ### The variance-component tests in `summary()`
 
@@ -35,11 +33,14 @@ everywhere. A penalized smooth `f_j = X_j β_j` is the random effect
 through the term's score vector:
 
 ```text
-s = b_j − G_jo G_oo⁻ b_o,        b = Hβ̂,
+s = b_j − G_jo G_oo⁻ b_o,        b = XᵀWz,
 ```
 
-with `G = XᵀWX`, `H = G + S(λ)`, `o` every other coefficient and `K` built from
-the term's structural penalties, each on its own null scale. Whitened, the score
+with `z` the working response, `G = XᵀWX` and `o` every other coefficient. `K` is
+built from a smooth's structural penalties, each on its own null scale. For the
+levels of a factor and for one slope it is the identity, which makes the test the
+analysis-of-variance `F` test of a balanced factor and the partial `t` test of the
+slope. Whitened, the score
 is `u ~ N(0, φI)` under the null and `u ~ N(0, φ(I + τ·diag(κ)))` otherwise. The
 test statistic is the likelihood ratio of these two laws averaged over `τ`, with
 the average shrinkage `1/(1 + τκ̄)` uniform on `(0, 1)`. The p-value is its exact
@@ -57,17 +58,14 @@ covariates are correlated. A true random effect `group(g)` is the exception:
 it keeps its fitted prior, which adds its variance to `C`, so a covariate that
 is constant within groups is judged against the variation between groups.
 
+Expectile regression has no likelihood, and its weights are not inverse
+variances. There the variance of `s` is taken from the rows' own squared scores,
+as in the published coefficient covariance.
+
 A Wald statistic on `β̂_j` is a function of the term's own fitted smoothing
 parameter, which under the null runs to its boundary in a large share of
 replicates and leaves an atom of p-values at 1. This test never reads `λ_j`, and
 `K` is fixed by the basis.
-
-A random effect `group(g)` carries the score test of its variance component
-`σ²_b = 0` (Lin 1997): `T = ‖u‖²`, `u = X̃_Rᵀ v`, with `v` the working
-residual of the model without the random effect and `X̃_R` the random-effect
-design with every other column projected out. Its null law is the exact
-spectral sum `Σ μ_j χ²₁` (Wood 2013). When the scale is estimated, `T` is
-referred to the unpenalized residual, `P(Σ μ_j χ²₁ − t·χ²_ν > 0)`.
 
 A row that cannot be scored has no `p_value` and carries a
 `p_value_unavailable` reason instead.
@@ -82,13 +80,9 @@ A linear term is ridged by default, and REML picks the ridge from the same
 data, so its estimate is shrunk toward zero and shrinks furthest exactly when
 the slope is null. The Wald ratio of that shrunk estimate is far below its
 nominal law under the null: its p-values pile up near one. The ridged row
-therefore reports the score test of the ridge's variance component, which
-never reads the shrunk estimate (gam#3573). A ridged row on a fit that records
-no such test (the location-scale, GAMLSS and expectile families) has no
-statistic and no p-value, rather than the invalid Wald ratio.
-
-A ridged row reports the signed square root of its score statistic, with
-the sign of the fitted slope, and the score test's p-value.
+therefore reports the variance-component test above, which never reads the shrunk
+estimate (gam#3573). `statistic` is its signed square root, with the sign of the
+slope fitted without the ridge.
 
 ### The basis check
 

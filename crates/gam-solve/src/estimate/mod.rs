@@ -123,9 +123,8 @@ pub use smoothing_correction::{
 };
 pub use smoothing_curvature::{CovarianceCurvatureAbsence, laplace_covariance_curvature_term};
 pub use summary::{
-    ContinuousSmoothnessOrder, ContinuousSmoothnessOrderStatus,
-    ParametricPValueUnavailable, ParametricTermSummary, ParametricTest,
-    PValueUnavailable, SmoothTermSummary,
+    ContinuousSmoothnessOrder, ContinuousSmoothnessOrderStatus, PValueUnavailable,
+    ParametricTermSummary, ParametricTest, SmoothTermSummary,
 };
 
 #[cfg(test)]

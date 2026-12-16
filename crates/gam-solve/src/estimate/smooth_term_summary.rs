@@ -236,6 +236,7 @@ pub(super) struct ScoreTestFit<'a> {
     working_moment: Array1<f64>,
     penalized_hessian: Cow<'a, Array2<f64>>,
     weighted_gram: Cow<'a, Array2<f64>>,
+    score_gram: Option<&'a Array2<f64>>,
     random_effects: Vec<Range<usize>>,
     scale: ScoreTestScale,
 }
@@ -268,8 +269,10 @@ impl<'a> ScoreTestFit<'a> {
             // `H·β̂ = XᵀWz`.
             None => penalized_hessian.dot(&*centred),
         };
+        let score_gram =
+            fit.artifacts.working_model.as_ref().and_then(|working| working.score_gram.as_ref());
         // Both scales are fit-owned, so no presentation surface chooses one.
-        let scale = if fit.likelihood_scale.wald_scale_is_estimated() {
+        let scale = if score_gram.is_none() && fit.likelihood_scale.wald_scale_is_estimated() {
             fit.artifacts
                 .working_model
                 .as_ref()
@@ -284,7 +287,14 @@ impl<'a> ScoreTestFit<'a> {
         };
         let random_effects =
             design.exchangeable_ranges.iter().map(|range| offset.global(range)).collect();
-        Ok(Self { working_moment, penalized_hessian, weighted_gram, random_effects, scale })
+        Ok(Self {
+            working_moment,
+            penalized_hessian,
+            weighted_gram,
+            score_gram,
+            random_effects,
+            scale,
+        })
     }
 
     /// The score test of the coefficients `coeff_range` under `prior`.
@@ -297,6 +307,7 @@ impl<'a> ScoreTestFit<'a> {
             working_moment: self.working_moment.view(),
             penalized_hessian: &self.penalized_hessian,
             weighted_gram: &self.weighted_gram,
+            score_gram: self.score_gram.unwrap_or(&self.weighted_gram),
             coeff_range,
             prior,
             random_effects: &self.random_effects,

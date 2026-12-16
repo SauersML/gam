@@ -300,8 +300,7 @@ class Summary:
     smooth_terms : list of dict
         The mgcv-style per-smooth significance table: one record per
         smooth / random-effect term with keys ``name``, ``edf``, ``ref_df``,
-        ``lambdas`` (the term's smoothing parameters) and — for penalized
-        smooths — ``chi_sq`` and ``p_value`` from the
+        ``lambdas`` (the term's smoothing parameters), ``chi_sq`` and ``p_value`` from the
         variance-component test of ``f = 0``: the likelihood ratio of the term's
         score with and without the effect, averaged over the size of the effect.
         The other terms are projected out, and the term's own fitted smoothing
@@ -309,9 +308,8 @@ class Summary:
         Gaussian response. ``chi_sq`` is the squared length of the whitened score
         and ``ref_df`` its number of coordinates, which is its null mean; the
         p-value also uses the direction of the score.
-        Random-effect blocks carry the score test of their variance component
-        against its exact boundary null law, or a ``"random_effect_*"``
-        reason when it could not be scored. A smooth with no valid
+        For the levels of a balanced factor it is the analysis-of-variance ``F``
+        test. A term with no valid
         p-value has no ``chi_sq`` or ``p_value`` and carries a
         ``p_value_unavailable`` reason instead: ``"shape_constrained"`` (the
         null is the apex of the constraint cone), ``"unpenalized_direction"``

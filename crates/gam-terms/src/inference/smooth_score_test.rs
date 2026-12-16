@@ -56,6 +56,12 @@
 //! and not `u_i²/W_H,i` in the observed curvature of `G`: for a Gamma log link
 //! `W_H = y/μ`, so `E[(y/μ − 1)²·μ/y] = φ/(1 − φ)` overstates `φ̂`.
 //!
+//! An expectile fit has a loss and no likelihood: its weights are the loss's
+//! asymmetry, not inverse variances, so `Var(s)` is not `φC`. There the row
+//! scores' own second moment `V = Xᵀdiag(u²)X/φ` replaces `G` in `C`, and only
+//! there: `C = V_jj − V_jo A − Aᵀ V_oj + Aᵀ(V_oo + P)A`, which is the `C` above at
+//! `V = G`.
+//!
 //! Why not a Wald test on `β̂_j`: under the null the term's own `λ_j` goes to its
 //! boundary in a large share of samples, which puts an atom at `p ≈ 1` in the
 //! Wald statistic's law and no fixed reference fits. This test looks at no
@@ -148,6 +154,9 @@ pub struct SmoothScoreTestInput<'a> {
     pub working_moment: ArrayView1<'a, f64>,
     pub penalized_hessian: &'a Array2<f64>,
     pub weighted_gram: &'a Array2<f64>,
+    /// `V = Var(Xᵀu)/φ`: `G` itself under a likelihood, or
+    /// [`WorkingModel::score_gram`].
+    pub score_gram: &'a Array2<f64>,
     pub coeff_range: Range<usize>,
     pub prior: EffectPrior<'a>,
     pub random_effects: &'a [Range<usize>],
@@ -186,6 +195,10 @@ pub struct WorkingModel {
     pub weighted_norm: f64,
     /// `n⁺`, the rows with `W_F,i > 0`.
     pub rows: usize,
+    /// `Xᵀdiag(u²)X/φ` for a fit whose weights are not inverse variances; `None`
+    /// under a likelihood, where it is `G`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_gram: Option<Array2<f64>>,
 }
 
 impl WorkingModel {
@@ -233,7 +246,7 @@ impl WorkingModel {
             .iter()
             .chain(&moment)
             .all(|v| v.is_finite())
-            .then_some(Self { moment, gradient, weighted_norm, rows })
+            .then_some(Self { moment, gradient, weighted_norm, rows, score_gram: None })
     }
 
     /// The full model's unpenalized residual `D′` and its degrees of freedom
@@ -299,6 +312,7 @@ pub fn smooth_score_test(
     let m = range.len();
     let h = input.penalized_hessian;
     let g = input.weighted_gram;
+    let v = input.score_gram;
     let penalties: &[Array2<f64>] = match input.prior {
         EffectPrior::Independent => &[],
         EffectPrior::Penalties(penalties) => penalties,
@@ -307,6 +321,7 @@ pub fn smooth_score_test(
         || range.end > p
         || h.dim() != (p, p)
         || g.dim() != (p, p)
+        || v.dim() != (p, p)
         || penalties.iter().any(|penalty| penalty.dim() != (m, m))
         || matches!(input.scale, ScoreTestScale::Known { covariance_scale }
             if !(covariance_scale.is_finite() && covariance_scale > 0.0))
@@ -315,6 +330,7 @@ pub fn smooth_score_test(
             .iter()
             .chain(h.iter())
             .chain(g.iter())
+            .chain(v.iter())
             .chain(penalties.iter().flat_map(|penalty| penalty.iter()))
             .any(|v| !v.is_finite())
     {
@@ -326,8 +342,9 @@ pub fn smooth_score_test(
     let b = input.working_moment.to_owned();
     let b_j = select_vector(&b, &term);
     let g_jj = select(g, &term, &term);
+    let v_jj = select(v, &term, &term);
     let (score, score_cov) = if other.is_empty() {
-        (b_j, g_jj.clone())
+        (b_j, v_jj.clone())
     } else {
         let random = |i: usize| input.random_effects.iter().position(|range| range.contains(&i));
         let nuisance = Array2::from_shape_fn((other.len(), other.len()), |(r, c)| {
@@ -342,10 +359,11 @@ pub fn smooth_score_test(
         }
         let a = inverse.inverse.dot(&g_oj);
         let score = &b_j - &a.t().dot(&select_vector(&b, &other));
-        // `G_jj − G_jo A`, written as the congruence it is so that rounding in
-        // `A` enters only to second order.
-        let cross = g_oj.t().dot(&a);
-        let cov = &g_jj - &cross - &cross.t() + &a.t().dot(&nuisance.dot(&a));
+        // `V_oo + P`. With `V = G` the sum below is `G_jj − G_jo A`, written as the
+        // congruence it is so that rounding in `A` enters only to second order.
+        let spread = nuisance - select(g, &other, &other) + select(v, &other, &other);
+        let cross = select(v, &other, &term).t().dot(&a);
+        let cov = &v_jj - &cross - &cross.t() + &a.t().dot(&spread.dot(&a));
         (score, symmetrized(&cov))
     };
     // `C` is a covariance whenever `G` is; a likelihood curvature that is not (an
@@ -356,10 +374,10 @@ pub fn smooth_score_test(
         .eigh(faer::Side::Lower)
         .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
     let score_cov_tolerance = crate::basis::spectral_noise_tolerance(&score_cov_evals);
-    // `C` is a difference of quantities of the size of `G_jj`, so a direction the
+    // `C` is a difference of quantities of the size of `V_jj`, so a direction the
     // other columns span leaves the rounding of that difference, not zero. It
     // carries no score: `s` and `C` are both restricted to the resolved ones.
-    let resolution = p as f64 * f64::EPSILON * g_jj.diag().iter().map(|v| v.abs()).sum::<f64>();
+    let resolution = p as f64 * f64::EPSILON * v_jj.diag().iter().map(|v| v.abs()).sum::<f64>();
     if score_cov_evals.iter().any(|&e| e < -score_cov_tolerance.max(resolution)) {
         return Err(SmoothScoreTestRefusal::IndefiniteCurvature);
     }
@@ -716,6 +734,7 @@ mod tests {
     struct Fit {
         hessian: Array2<f64>,
         gram: Array2<f64>,
+        score_gram: Array2<f64>,
         working: WorkingModel,
     }
 
@@ -735,7 +754,7 @@ mod tests {
         let hessian = &gram + &design.penalty;
         let factor = hessian.cholesky(faer::Side::Lower).expect("H is positive definite");
         let working = working_at(design, y, &factor.solvevec(&wx.t().dot(y)));
-        Fit { hessian, gram, working }
+        Fit { hessian, score_gram: gram.clone(), gram, working }
     }
 
     fn test(design: &Design, fit: &Fit, scale: Scale) -> SmoothTestResult {
@@ -757,6 +776,7 @@ mod tests {
             working_moment: fit.working.moment.view(),
             penalized_hessian: &fit.hessian,
             weighted_gram: &fit.gram,
+            score_gram: &fit.score_gram,
             coeff_range: design.term.clone(),
             prior: EffectPrior::Penalties(structural_penalties),
             random_effects: &design.random_effects,
@@ -787,6 +807,29 @@ mod tests {
                 .collect();
             assert_uniform(&format!("{scale:?}"), p_values);
         }
+    }
+
+    /// Weights that are not inverse variances, as an expectile's are not: the
+    /// noise grows fivefold along `x2`, and with the rows' true score variance in
+    /// `V` the null law is still exact.
+    #[test]
+    fn a_score_variance_apart_from_the_weights_gives_a_uniform_p_value() {
+        let n = 120;
+        let design = design(n);
+        let sd = Array1::from_shape_fn(n, |i| (1.6 * ((i * 37) % n) as f64 / (n - 1) as f64).exp());
+        let scores = &design.x * &(&design.weights * &sd).insert_axis(ndarray::Axis(1));
+        let score_gram = scores.t().dot(&scores);
+        let mut rng = StdRng::seed_from_u64(0xe9);
+        let p_values: Vec<f64> = (0..2000)
+            .map(|_| {
+                let y = Array1::from_shape_fn(n, |i| {
+                    1.0 + 2.0 * design.x[[i, 1]] + sd[i] * standard_normal(&mut rng)
+                });
+                let fit = Fit { score_gram: score_gram.clone(), ..fit(&design, &y) };
+                test(&design, &fit, Scale::Known).p_value
+            })
+            .collect();
+        assert_uniform("score variance apart from the weights", p_values);
     }
 
     /// Another smooth's curve is not evidence for this one, however strongly the
@@ -1150,6 +1193,7 @@ mod tests {
             working_moment: working.moment.view(),
             penalized_hessian: &gram,
             weighted_gram: &gram,
+            score_gram: &gram,
             coeff_range: term,
             prior: EffectPrior::Independent,
             random_effects: &[],

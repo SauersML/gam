@@ -2829,6 +2829,7 @@ impl MultinomialSavedModel {
                 working_moment,
                 penalized_hessian: hessian,
                 weighted_gram: information,
+                score_gram: information,
                 coeff_range,
                 prior: EffectPrior::Penalties(structural_penalties),
                 // The saved model does not record which spans are random effects,

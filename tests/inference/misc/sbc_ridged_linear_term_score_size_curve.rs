@@ -47,6 +47,8 @@ enum Family {
     Gaussian,
     Binomial,
     Poisson,
+    /// The 0.9-expectile of a Gaussian response.
+    Expectile,
 }
 
 impl Family {
@@ -55,12 +57,13 @@ impl Family {
             Self::Gaussian => "gaussian",
             Self::Binomial => "binomial",
             Self::Poisson => "poisson",
+            Self::Expectile => "expectile(0.9)",
         }
     }
 
     fn draw(self, eta: f64, rng: &mut StdRng) -> f64 {
         match self {
-            Self::Gaussian => eta + Normal::new(0.0, 0.5).expect("normal").sample(rng),
+            Self::Gaussian | Self::Expectile => eta + Normal::new(0.0, 0.5).expect("normal").sample(rng),
             Self::Binomial => {
                 let p = 1.0 / (1.0 + (-eta).exp());
                 if Uniform::new(0.0, 1.0).expect("uniform").sample(rng) < p {
@@ -322,6 +325,14 @@ fn poisson_null_ridged_linear_term_size_is_within_monte_carlo_error() {
     assert_null_size_within_monte_carlo_error(Family::Poisson);
 }
 
+/// An expectile's weights are its loss's asymmetry. Taken for inverse variances
+/// they understate the score's variance by a third at this level, and a true null
+/// is rejected about twice as often as it should be.
+#[test]
+fn expectile_null_ridged_linear_term_size_is_within_monte_carlo_error() {
+    assert_null_size_within_monte_carlo_error(Family::Expectile);
+}
+
 /// Under a real slope the rejection rate at `α = 0.05` over
 /// `N_POWER_REPLICATIONS` seeded fits must clear the null band
 /// `α + 2·MCSE(α)`.
@@ -333,7 +344,7 @@ fn a_real_ridged_linear_slope_is_detected() {
     init_parallelism();
     let m = N_POWER_REPLICATIONS as f64;
     let null_band = ALPHA + 2.0 * (ALPHA * (1.0 - ALPHA) / m).sqrt();
-    for family in [Family::Gaussian, Family::Binomial, Family::Poisson] {
+    for family in [Family::Gaussian, Family::Binomial, Family::Poisson, Family::Expectile] {
         let rejections = (0..N_POWER_REPLICATIONS)
             .into_par_iter()
             .filter(|&rep| linear_row(family, &fit(family, rep, SLOPE), rep).1 <= ALPHA)

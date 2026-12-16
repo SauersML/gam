@@ -5058,6 +5058,7 @@ mod assembly_inner_status_gate_tests {
                 working_moment: hessian.dot(&*beta).view(),
                 penalized_hessian: &hessian,
                 weighted_gram: &gram,
+                score_gram: &gram,
                 coeff_range: 0..2,
                 prior: gam_terms::inference::smooth_score_test::EffectPrior::Independent,
                 random_effects: &[],

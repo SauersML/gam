@@ -20,7 +20,7 @@ use gam_report::{
     SmoothingForensicsRow,
 };
 use gam_solve::estimate::{
-    EstimationError, ParametricPValueUnavailable, PValueUnavailable, UnifiedFitResult,
+    EstimationError, PValueUnavailable, UnifiedFitResult,
 };
 use gam_terms::smooth::TermCollectionSpec;
 use ndarray::Array2;
@@ -1193,16 +1193,16 @@ pub struct SummaryParametricTermRow {
     /// [`gam_solve::estimate::ParametricTest`].
     pub test: &'static str,
     /// Why `p_value` is absent for a ridged linear term, serialized as its
-    /// label; see [`gam_solve::estimate::ParametricPValueUnavailable`].
+    /// label; see [`gam_solve::estimate::PValueUnavailable`].
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_parametric_pvalue_unavailable"
     )]
-    pub p_value_unavailable: Option<ParametricPValueUnavailable>,
+    pub p_value_unavailable: Option<PValueUnavailable>,
 }
 
 fn serialize_parametric_pvalue_unavailable<S: serde::Serializer>(
-    reason: &Option<ParametricPValueUnavailable>,
+    reason: &Option<PValueUnavailable>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match reason {

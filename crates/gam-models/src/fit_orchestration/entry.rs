@@ -3881,6 +3881,10 @@ fn publish_expectile_sandwich_covariance(
             format!("expectile sandwich covariance (tau={tau}): {reason}"),
         )
     };
+    // The weights are the loss's asymmetry, not inverse variances, so the working
+    // model alone gives the score tests a wrong variance: at `τ = 0.9` a true null
+    // slope would be rejected about 11% of the time at the 5% level.
+    let working_model = fit.artifacts.working_model.take();
     let Some(vb) = fit.covariance_conditional.clone() else {
         // The declination is also what stops every Hessian reconstruction
         // (summary, predict, sampling) from rebuilding the working-model `Vb`.
@@ -3934,17 +3938,24 @@ fn publish_expectile_sandwich_covariance(
         let score = weights[i] * residual[i];
         hc1 * score * score / (phi * phi) - weights[i] / phi
     });
-    let certified = gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&row_correction)
-        .map_err(invariant)?;
-    let middle = gam_linalg::matrix::xt_diag_x_signed(design, certified)
-        .map_err(invariant)?
-        .to_dense();
+    let row_gram = |rows: &Array1<f64>| {
+        gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(rows)
+            .and_then(|certified| gam_linalg::matrix::xt_diag_x_signed(design, certified))
+            .map(|gram| gram.to_dense())
+            .map_err(invariant)
+    };
+    let middle = row_gram(&row_correction)?;
     if middle.dim() != vb.dim() {
         return Err(invariant(format!(
             "design Gram is {:?} but the published covariance is {:?}",
             middle.dim(),
             vb.dim()
         )));
+    }
+    if let Some(mut working) = working_model {
+        let row_score = (&weights * &residual).mapv(|score| hc1 * score * score / phi);
+        working.score_gram = Some(row_gram(&row_score)?);
+        fit.artifacts.working_model = Some(working);
     }
     let mut correction = vb.dot(&middle).dot(&vb);
     gam_linalg::matrix::symmetrize_in_place(&mut correction);

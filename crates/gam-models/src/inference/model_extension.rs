@@ -534,6 +534,9 @@ fn insert_coefficient_into_saved_fit(
     if let Some(working) = fit.artifacts.working_model.as_mut() {
         working.moment = insert_array1(&working.moment, index, 0.0);
         working.gradient = insert_array1(&working.gradient, index, 0.0);
+        if let Some(gram) = working.score_gram.as_mut() {
+            *gram = insert_symmetric_array2(gram, index, 0.0)?;
+        }
     }
     if let Some(cov) = fit.covariance_corrected.as_mut() {
         *cov = insert_symmetric_array2(cov, index, variance)?;

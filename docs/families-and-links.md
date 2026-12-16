@@ -370,7 +370,7 @@ and to `phi * H^-1` when the working model is exact; the `phi * S_lambda` term
 keeps the penalty as a prior (a Bayesian band, as for every other family) and
 `n/(n - edf)` is the HC1 degrees-of-freedom correction. The same covariance
 feeds `predict(..., interval=...)` bands, `sample_posterior`, `summary()`
-standard errors and the CLI, and the smoothing-parameter uncertainty correction
+standard errors and the CLI, the p-values in `summary()` use the same meat, and the smoothing-parameter uncertainty correction
 is added on top of it. Under heteroscedastic noise the Gaussian working
 covariance under-covers badly in the tails (about 0.66 for a nominal-95% band
 at `tau = 0.95` where the noise is largest); the sandwich brings that to about
