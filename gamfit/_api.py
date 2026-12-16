@@ -2480,9 +2480,11 @@ def gaussian_reml_fit_positions(
 ) -> dict[str, Any]:
     """Fit closed-form Gaussian REML from 1D positions and an internal basis.
 
-    ``knots_or_centers`` may be ``None``, an ``int`` (basis size), or an
-    array; an omitted size takes the formula front door's default for the
-    same basis on ``t``. ``penalty`` may be ``None`` (the basis's canonical
+    ``knots_or_centers`` may be ``None``, an ``int`` or an array. The integer
+    ``K`` means what it means in a formula: ``K`` interior knots of a B-spline,
+    so ``K + degree + 1`` functions, open or periodic; or ``K`` Duchon centers.
+    ``None`` takes the formula front door's default for the same basis on
+    ``t``. ``penalty`` may be ``None`` (the basis's canonical
     single-λ penalty), its name, or an explicit matrix. The Rust engine
     resolves the basis, and the result carries the resolved
     ``knots_or_centers``, ``penalty``, ``basis_kind``, ``basis_order``,

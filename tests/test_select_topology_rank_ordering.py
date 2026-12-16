@@ -1,5 +1,8 @@
 import json
 
+import numpy as np
+
+import gamfit
 import gamfit._select_topology as st
 
 
@@ -7,6 +10,9 @@ def test_select_topology_reads_the_rust_ranking_and_its_fits(monkeypatch):
     """The candidate loop and the ranking are the Rust owner's (#2899 P10): Python
     marshals the candidates and the request, and reads the ranking back verbatim."""
     requests: list[dict[str, object]] = []
+    x = np.linspace(0.0, 1.0, 20)
+    table = {"x": x, "y": x + np.sin(40.0 * x)}
+    model_a, model_b = (gamfit.fit(table, f).dumps() for f in ("y ~ 1", "y ~ x"))
 
     class _Rust:
         def select_topology_table(
@@ -42,7 +48,7 @@ def test_select_topology_reads_the_rust_ranking_and_its_fits(monkeypatch):
                 "failed": [],
                 "warnings": [],
             }
-            return json.dumps(ranking), [("a", b"model-a"), ("b", b"model-b")], []
+            return json.dumps(ranking), [("a", model_a), ("b", model_b)], []
 
     monkeypatch.setattr(st, "_topology_rust", lambda: _Rust())
     candidates = [
@@ -70,5 +76,6 @@ def test_select_topology_reads_the_rust_ranking_and_its_fits(monkeypatch):
     ]
     assert result.rankings == [("b", -2.0), ("a", -1.0)]
     assert result.winner_name == "b"
-    assert result.winner_fit._model_bytes == b"model-b"
+    assert result.winner_fit is not None
+    assert result.winner_fit.dumps() == model_b
     assert set(result.fits or {}) == {"a", "b"}

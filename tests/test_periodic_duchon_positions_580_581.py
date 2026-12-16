@@ -130,16 +130,18 @@ def test_periodic_duchon_recovers_periodic_truth(period: float | None) -> None:
 
 
 def test_periodic_bspline_position_count_matches_cyclic_penalty() -> None:
-    """Count-based periodic B-spline position fits use K columns and KxK penalty.
+    """A periodic B-spline position fit and its cyclic penalty have one width.
 
-    ``knots_or_centers=K`` is the public position-API basis count. It must agree
-    with ``periodic_spline_curve_basis(..., n_knots=K)`` instead of expanding as
-    an open B-spline interior-knot count.
+    ``knots_or_centers=K`` is ``K`` interior knots, as in ``cyclic(x, knots=K)``
+    and ``bspline_basis(t, K, periodic=True)``: ``K + degree + 1`` cyclic
+    controls. ``periodic_spline_curve_basis`` counts the controls themselves, so
+    its penalty at that width is the one the fit takes.
     """
     rng = np.random.default_rng(0)
     t = np.linspace(0.0, 1.0, 40, endpoint=False)
     y = np.cos(2.0 * np.pi * t)[:, None] + 0.05 * rng.standard_normal((t.size, 1))
-    _, helper_penalty = gamfit.basis.periodic_spline_curve_basis(t, n_knots=12, degree=3)
+    width = 12 + 3 + 1
+    _, helper_penalty = gamfit.basis.periodic_spline_curve_basis(t, n_knots=width, degree=3)
 
     for penalty in (None, helper_penalty):
         out = gamfit.reml.gaussian_reml_fit_positions(
@@ -151,25 +153,23 @@ def test_periodic_bspline_position_count_matches_cyclic_penalty() -> None:
             period=1.0,
         )
         assert out.get("status") == "ok"
-        assert np.asarray(out["coefficients"]).shape == (12, 1)
+        assert np.asarray(out["coefficients"]).shape == (width, 1)
         assert np.asarray(out["fitted"]).shape == y.shape
-        assert np.asarray(out["penalty"]).shape == (12, 12)
+        assert np.asarray(out["penalty"]).shape == (width, width)
         assert np.all(np.isfinite(np.asarray(out["fitted"])))
 
 
 def test_periodic_bspline_position_fit_recovers_truth_issue_878() -> None:
-    """gam#878: periodic B-spline position fits must size the internal basis to
-    the public count K AND actually recover the periodic truth.
+    """gam#878: a periodic B-spline position fit must have one width for its basis
+    and its penalty AND recover the periodic truth.
 
     The bug expanded ``knots_or_centers=K`` through the *open* B-spline auto-knot
-    builder, giving an internal basis of size ``K + degree-wrap`` (e.g. 19 for
-    K=12) that never matched the ``K x K`` penalty it validated against — so the
-    helper rejected every penalty with ``penalty shape mismatch: expected 19x19,
-    got 16x16``. A shape-only assertion is not enough to pin the fix: a basis
-    whose size merely *happened* to agree could still mis-fit. This locks the
-    count alignment (across several K, auto- and explicit-penalty, and against
-    ``periodic_spline_curve_basis``) together with the recovered fit quality on a
-    clean two-harmonic periodic signal.
+    builder (19 functions for K=12) while the penalty had 16, so every fit was
+    rejected with ``penalty shape mismatch: expected 19x19, got 16x16``. A
+    shape-only assertion is not enough to pin the fix: a basis whose size merely
+    *happened* to agree could still mis-fit. This locks the width (across several
+    K, auto- and explicit-penalty, and against ``periodic_spline_curve_basis``)
+    together with the recovered fit quality on a clean two-harmonic signal.
     """
     rng = np.random.default_rng(0)
     t = np.linspace(0.0, 1.0, 60, endpoint=False)
@@ -177,8 +177,9 @@ def test_periodic_bspline_position_fit_recovers_truth_issue_878() -> None:
     y = truth + 0.05 * rng.standard_normal(t.size)
 
     for k in (8, 12, 16):
-        _, helper_penalty = gamfit.basis.periodic_spline_curve_basis(t, n_knots=k, degree=3)
-        assert np.asarray(helper_penalty).shape == (k, k)
+        width = k + 3 + 1
+        _, helper_penalty = gamfit.basis.periodic_spline_curve_basis(t, n_knots=width, degree=3)
+        assert np.asarray(helper_penalty).shape == (width, width)
         for penalty, name in ((None, "auto"), (np.asarray(helper_penalty), "explicit")):
             out = gamfit.reml.gaussian_reml_fit_positions(
                 t,
@@ -189,10 +190,8 @@ def test_periodic_bspline_position_fit_recovers_truth_issue_878() -> None:
                 period=1.0,
             )
             assert out.get("status") == "ok"
-            # Internal basis count == public K == cyclic penalty size: the
-            # phantom open-knot expansion would have desynced these.
-            assert np.asarray(out["coefficients"]).shape == (k, 1)
-            assert np.asarray(out["penalty"]).shape == (k, k)
+            assert np.asarray(out["coefficients"]).shape == (width, 1)
+            assert np.asarray(out["penalty"]).shape == (width, width)
             fit = np.asarray(out["fitted"], dtype=float).ravel()
             ss_res = float(np.sum((y - fit) ** 2))
             ss_tot = float(np.sum((y - y.mean()) ** 2))
