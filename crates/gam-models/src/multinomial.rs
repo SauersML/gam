@@ -4,8 +4,7 @@
 //! the inner-loop Newton solver for a multi-class GAM at fixed smoothing
 //! parameters λ, using the canonical multinomial-logit likelihood
 //! ([`MultinomialLogitLikelihood`]) and the existing dense block-Fisher
-//! assembly in [`gam_solve::pirls::dense_block_xtwx`] /
-//! `gam_solve::pirls::dense_block_xtwy`.
+//! assembly in [`gam_solve::pirls::dense_block_xtwx`].
 //!
 //! # What this module does
 //!
