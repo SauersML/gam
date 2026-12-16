@@ -27,6 +27,10 @@ pub(super) struct SearchProblem<'a> {
     /// The box ρ is searched in, which is also the box its certificate judges
     /// rails against (#2412, #2812).
     pub(super) domain: ResolvabilityDomain,
+    /// Where every term has lost its penalty. The criterion only rises below it, except along
+    /// a penalty whose energy still counts, so a second minimum is looked for here and not at
+    /// the edge of `domain`.
+    pub(super) least_penalized: Array1<f64>,
 }
 
 /// The certified Laplace optimum a search continues from under the #784
@@ -108,10 +112,13 @@ impl SearchProblem<'_> {
         if corrected || domain.lower.is_empty() {
             return Ok((certified, None));
         }
+        // The energy of a ridge that ended below that would hide every gain of the others.
+        let mut face = self.least_penalized.clone();
+        face.zip_mut_with(&certified.rho, |edge, &rho| *edge = edge.min(rho));
         probe_face_for_a_lower_basin(
             state,
             certified,
-            domain.lower.clone(),
+            face,
             |state, rho| state.compute_cost(rho),
             |state, start| {
                 let from_face = problem.clone().with_initial_rho(start);
