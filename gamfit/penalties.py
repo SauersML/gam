@@ -196,11 +196,11 @@ class BlockOrthogonalityPenalty(_BlockPenalty):
 
 @dataclass(frozen=True, eq=False)
 class IsometryPenalty(_BlockPenalty):
-    """Keeps distances: a unit step in ``t`` should move the decoder's output by one unit.
+    """Keeps distances up to one common scale.
 
-    ``weight / 2`` times the squared difference between ``J'J`` and the identity, summed over
-    the rows, for the Jacobian ``J`` of the decoder. It has no value without a decoder, so it
-    works in a fit but ``value_grad`` refuses it.
+    ``weight / 2`` times the squared difference between ``J'J / g`` and the identity, summed
+    over the rows, for the Jacobian ``J`` of the decoder and the mean ``g`` of the diagonal of
+    ``J'J`` over all rows. It has no value without a decoder, so ``value_grad`` refuses it.
     """
 
     kind = "isometry"

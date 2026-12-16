@@ -102,7 +102,7 @@ class PosteriorSamples:
         )
 
     @classmethod
-    def from_ffi_payload(cls, payload: Mapping[str, Any], *, model: Any = None) -> "PosteriorSamples":
+    def from_ffi_payload(cls, payload: Mapping[str, Any], *, model: Any) -> "PosteriorSamples":
         fields = dict(payload)
         return cls(
             coefficient_names=tuple(fields.pop("coefficient_names")),

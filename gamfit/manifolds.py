@@ -109,8 +109,11 @@ class Manifold:
         )
 
     def geodesic(self, p: Any, q: Any, t: Any) -> Any:
-        """The point on the way from ``p`` (``t = 0``) to ``q`` (``t = 1``)."""
-        return self.exp(p, t * self.log(p, q))
+        """The point on the way from ``p`` (``t = 0``) to ``q`` (``t = 1``).
+
+        ``t`` is one number, or an array with one number per row of ``p``.
+        """
+        return self.exp(p, (t[:, None] if np.ndim(t) else t) * self.log(p, q))
 
 
 class Euclidean(Manifold):

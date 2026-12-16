@@ -472,6 +472,8 @@ class Model:
         row_ids: list[str] | None,
     ) -> Any:
         """``columns`` as a table of the requested kind, led by the row identifiers."""
+        if id_column in columns:
+            raise ValueError(f"id_column {id_column!r} is also the name of an output column")
         return restore_output_table(
             {**({} if id_column is None or row_ids is None else {id_column: row_ids}), **columns},
             requested=return_type,

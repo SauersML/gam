@@ -149,6 +149,10 @@ def test_manifold_maps_take_one_point_or_rows() -> None:
     velocity = sphere.log(points[0], points[1])
     np.testing.assert_allclose(sphere.exp(points[0], velocity), points[1], atol=1e-10)
     np.testing.assert_allclose(sphere.geodesic(points, points[::-1], 1.0), points[::-1], atol=1e-10)
+    # Three rows in three dimensions: a number per row, not per axis.
+    way = sphere.geodesic(points[:3], points[1:], np.array([0.0, 0.5, 1.0]))
+    halfway = sphere.geodesic(points[1], points[2], 0.5)
+    np.testing.assert_allclose(way, [points[0], halfway, points[3]], atol=1e-10)
     with pytest.raises(ValueError, match="one point per row"):
         sphere.exp(points[None], points[None])
 
