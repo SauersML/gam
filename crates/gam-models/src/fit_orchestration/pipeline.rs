@@ -55,7 +55,7 @@ impl RequestFacts {
         match request {
             FitRequest::Standard(request) => {
                 if let Some(smooth) = request.spec.smooth_terms.first() {
-                    facts.smooth_columns = smooth.basis.structural_feature_cols();
+                    facts.smooth_columns = gam_terms::smooth::smooth_term_feature_cols(smooth);
                 }
             }
             FitRequest::BinomialLocationScale(request) => {
@@ -113,7 +113,7 @@ pub fn fit_formula_to_payload(
 /// saved model predicts through.
 ///
 /// For a caller that fits its own coefficients on a scalar model's design. No resolution
-/// loop grows a basis from this fit's response, and no cascade replaces the
+/// loop grows a basis from this fit's response, and no cascade route replaces the
 /// finite design. The rows of `dataset` are fitted as given
 /// ([`drop_zero_weight_rows`] is the caller's).
 pub fn fit_provisioned_standard_formula(
@@ -281,24 +281,13 @@ fn fit_expectile(
     config: &FitConfig,
     levels: Vec<f64>,
 ) -> Result<FormulaFitResult, WorkflowError> {
-    if config.frailty.is_active() {
-        return Err(WorkflowError::InvalidConfig {
-            reason: "expectile regression does not support frailty; use a survival/frailty-aware family instead"
-                .to_string(),
-        });
-    }
-    let noise_formula = match levels.as_slice() {
-        [_] => config.noise_formula.clone(),
-        _ => Some(expectile_noise_formula(formula, config)?),
-    };
-    let gaussian = FitConfig {
-        family: Some("gaussian".to_string()),
-        link: Some("identity".to_string()),
-        expectile_tau: None,
-        frailty: FrailtySpec::None,
-        noise_formula,
-        ..config.clone()
-    };
+    // The materializer below sees the inner Gaussian family, so the family the
+    // caller named is checked here.
+    let response = parse_formula(formula)?.response;
+    let survival = parse_surv_response(&response)?.is_some()
+        || parse_surv_interval_response(&response)?.is_some();
+    refuse_family_of_the_other_response(config, survival)?;
+    let gaussian = expectile_working_config(formula, config, &levels)?;
     let mat = materialize_resolved(formula, data, &gaussian, false)?;
     let result = match levels.as_slice() {
         [tau] => FitResult::Standard(fit_expectile_laws(mat.request, *tau)?),
@@ -333,8 +322,8 @@ fn fit_standard(
             GaussianStandardRoute::Iterative(design) => realized_design = design,
         }
     }
-    // A refusal by the cascade is the fit's error: the dense estimator never stands in for it
-    // silently.
+    // A refusal of the cascade is the fit's error: the dense estimator never stands
+    // in for it silently.
     if exact.is_none()
         && let Some(inputs) = cascade
     {

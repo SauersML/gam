@@ -2031,16 +2031,16 @@ mod gauged_ridge_tests {
     use super::*;
     use ndarray::array;
 
-    /// Two levels, each with a curvature penalty on its first coefficient, and a ridge on
-    /// the second ones, as `bs="sz"` has. In the gauge only `e₂` is free of both curvatures,
+    /// Two curvature penalties and a ridge beside them, as `bs="sz"` has for its levels and a
+    /// measure-jet smooth for its scales. In the gauge only `e₂` is free of both curvatures,
     /// and there the ridge charges what it did: `‖R^½ Z e₂‖² = 2`. A rebuild on the null
-    /// space of one level's curvature alone also charges the other level's.
-    #[test]
-    fn a_gauged_ridge_charges_no_level_s_curvature() {
+    /// space of one of the curvatures alone also charges the other's directions.
+    fn assert_gauged_ridge_charges_no_curvature(curvatures: [PenaltySource; 2]) {
+        let [first, second] = curvatures;
         let z = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
         let candidates = [
-            (array![1.0, 0.0, 0.0, 0.0], PenaltySource::Primary),
-            (array![0.0, 0.0, 1.0, 0.0], PenaltySource::Primary),
+            (array![1.0, 0.0, 0.0, 0.0], first),
+            (array![0.0, 0.0, 1.0, 0.0], second),
             (array![0.0, 1.0, 0.0, 1.0], PenaltySource::DoublePenaltyNullspace),
         ]
         .into_iter()
@@ -2060,6 +2060,17 @@ mod gauged_ridge_tests {
         for (got, want) in ridge.iter().zip(&expected) {
             assert!((got - want).abs() < 1e-12, "{ridge:?}");
         }
+    }
+
+    #[test]
+    fn a_gauged_ridge_charges_no_level_s_curvature() {
+        assert_gauged_ridge_charges_no_curvature([PenaltySource::Primary, PenaltySource::Primary]);
+    }
+
+    #[test]
+    fn a_gauged_ridge_charges_no_measure_jet_scale() {
+        let scale = |level| PenaltySource::MeasureJetScale { level };
+        assert_gauged_ridge_charges_no_curvature([scale(0), scale(1)]);
     }
 }
 

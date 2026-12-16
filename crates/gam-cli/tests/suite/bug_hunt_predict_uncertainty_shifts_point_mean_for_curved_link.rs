@@ -80,14 +80,14 @@ fn predict_uncertainty_does_not_shift_point_mean_for_curved_link() {
         .arg(train)
         .arg("y ~ s(x)")
         .arg("--family")
-        .arg("binomial-logit")
+        .arg("binomial")
         .arg("--out")
         .arg(model.path())
         .output()
         .expect("spawn gam fit");
     assert!(
         fit.status.success(),
-        "gam fit (binomial-logit) failed (exit {:?}).\nstderr tail: {}",
+        "gam fit (binomial) failed (exit {:?}).\nstderr tail: {}",
         fit.status.code(),
         String::from_utf8_lossy(&fit.stderr)
             .lines()

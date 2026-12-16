@@ -2,7 +2,7 @@
 //! whenever the user passes an explicit `--family` but leaves `link(type=...)`
 //! at its default. For example
 //!
-//!   gam fit gamma.csv "y ~ s(x)" --family gamma-log
+//!   gam fit gamma.csv "y ~ s(x)" --family gamma(log)
 //!
 //! prints on stderr:
 //!
@@ -19,7 +19,7 @@
 //! note must additionally require the family to be left at `auto`.
 //!
 //! This test fits a strictly-positive continuous response with an explicit
-//! `--family gamma-log` (default link) and asserts stderr does NOT contain the
+//! `--family gamma(log)` (default link) and asserts stderr does NOT contain the
 //! bogus "Inferred gaussian-identity family" note. Before the fix the note is
 //! emitted; after the fix it is not.
 //!
@@ -74,7 +74,7 @@ fn explicit_family_does_not_emit_wrong_inferred_family_note() {
         .arg(fixture)
         .arg("y ~ s(x)")
         .arg("--family")
-        .arg("gamma-log")
+        .arg("gamma(log)")
         .arg("--out")
         .arg(out.path())
         .output()
@@ -88,7 +88,7 @@ fn explicit_family_does_not_emit_wrong_inferred_family_note() {
     // names the wrong (gaussian) family for the actually-fitted Gamma model.
     assert!(
         !stderr.contains("Inferred gaussian-identity family"),
-        "explicit `--family gamma-log` emitted the bogus gaussian-identity \
+        "explicit `--family gamma(log)` emitted the bogus gaussian-identity \
          inference note; the note must be gated on the family actually being \
          auto-inferred (`--family auto`), not merely on the link being default.\n\
          stderr tail: {}",
@@ -98,7 +98,7 @@ fn explicit_family_does_not_emit_wrong_inferred_family_note() {
     // Sanity: the explicit-family fit itself must succeed through the CLI.
     assert!(
         output.status.success(),
-        "gam fit --family gamma-log failed (exit {:?}).\nstdout tail: {}\nstderr tail: {}",
+        "gam fit --family gamma(log) failed (exit {:?}).\nstdout tail: {}\nstderr tail: {}",
         output.status.code(),
         stdout.lines().rev().take(6).collect::<Vec<_>>().join("\n"),
         stderr.lines().rev().take(6).collect::<Vec<_>>().join("\n")

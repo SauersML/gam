@@ -5546,29 +5546,25 @@ fn structural_survival_fit_is_time_unit_invariant() {
                 })
                 .collect(),
         );
-        let event_competing = Array1::zeros(age_entry.len());
         let weights = Array1::ones(age_entry.len());
-        let eta_offset_entry = Array1::zeros(age_entry.len());
-        let eta_offset_exit = Array1::zeros(age_entry.len());
-        let derivative_offset_exit = Array1::zeros(age_entry.len());
-        let mut model = gam::families::survival::royston_parmar::working_model_from_time_covariateshared(
-            penalties,
-            gam::families::survival::SurvivalMonotonicityPenalty { tolerance: 0.0 },
-            gam::families::survival::SurvivalSpec::Net,
-            gam::families::survival::royston_parmar::RoystonParmarSharedTimeCovariateInputs {
+        let no_offset = Array1::zeros(age_entry.len());
+        let mut model = gam::families::survival::WorkingModelSurvival::from_time_and_covariates(
+            gam::families::survival::SurvivalTimeCovarInputs {
                 age_entry: age_entry.view(),
                 age_exit: age_exit.view(),
                 event_target: event_target.view(),
-                event_competing: event_competing.view(),
-                weights: weights.view(),
+                sampleweight: weights.view(),
                 time_entry: time_build.x_entry_time.to_dense(),
                 time_exit: time_build.x_exit_time.to_dense(),
                 time_derivative: time_build.x_derivative_time.to_dense(),
                 covariates: Arc::new(Array2::zeros((age_entry.len(), 0))),
-                eta_offset_entry: Some(eta_offset_entry.view()),
-                eta_offset_exit: Some(eta_offset_exit.view()),
-                derivative_offset_exit: Some(derivative_offset_exit.view()),
             },
+            gam::families::survival::SurvivalBaselineOffsets {
+                eta_entry: no_offset.view(),
+                eta_exit: no_offset.view(),
+                derivative_exit: no_offset.view(),
+            },
+            penalties,
         )
         .expect("construct structural survival model");
         model

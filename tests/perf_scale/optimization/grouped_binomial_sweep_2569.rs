@@ -50,7 +50,7 @@ fn assert_fits(seed: u64) {
         NAMES[8..].join(" + ")
     );
     let weighted =
-        FitConfig { weight_column: Some("w".to_string()), ..config("binomial-logit") };
+        FitConfig { weight_column: Some("w".to_string()), ..config("binomial") };
     if let Err(error) = fit_from_formula(&formula, &table(&columns), &weighted) {
         panic!("draw {seed:#x}: {error}");
     }

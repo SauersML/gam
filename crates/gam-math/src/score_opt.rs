@@ -2734,7 +2734,7 @@ impl<'a> AffineRemlProfile<'a> {
     /// `resolution_flat_region` retires a cell when its score range fits inside
     /// `2 * evaluation_error`, so a TIGHTER value range makes that verdict
     /// easier to reach — and a caller whose optimum lands in such a region gets
-    /// a refusal (`ResidualCascadeError::RemlOptimumResolutionFlat`) rather than
+    /// a refusal rather than
     /// a fit. Tightening could in principle trade a subdivision-budget refusal
     /// for a resolution-flat one.
     ///

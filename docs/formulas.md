@@ -245,7 +245,7 @@ size of the learned correction to the link.
 
 ## Survival terms
 
-`timewiggle(internal_knots=8)` lets the baseline hazard of a location-scale or
-marginal-slope model depart from a Weibull or Gompertz shape, and
+`timewiggle(internal_knots=8)` lets the baseline hazard of a marginal-slope
+model depart from a Weibull or Gompertz shape, and
 `survmodel(distribution=logistic)` sets the residual distribution of a
 location-scale model. See [Survival models](survival.md).

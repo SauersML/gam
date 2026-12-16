@@ -387,6 +387,14 @@
 - **A survival location-scale fit can search the length scale of a spatial term** (gam#3201). Its
   criterion now has the exact derivatives of the designs that move with the length scale.
 
+- **Each family has one name.** `bernoulli` is `binomial`, `survival` is `royston-parmar`, `softmax`
+  and `categorical` are `multinomial`, and a link goes in parentheses or in `link=`: `gamma(log)`, no longer `gamma-log`.
+  Nor does a link take a family's name (`--link binomial-probit`). The error names the accepted form.
+
+- **The benchmark runner reads every timing record of a length-scale search.** Single-block searches wrote
+  the trial's coordinates in front of the elapsed time, where the runner's pattern did not allow
+  them, so it dropped those records. Both searches now write one record format, and one summary.
+
 - **The gradient of the smoothing criterion no longer counts a penalized direction once too often.**
   With several penalties on the same coefficients, one form of the gradient used the assembled sum
   of the penalties. Beside a large smoothing parameter that sum loses weak directions, and each one
@@ -1201,8 +1209,8 @@
 
 - **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
   800 rows could end after 200 iterations without its certificate. When the signs of the residuals
-  cycle, a row's weight now always moves toward the side its residual asks for; it could step back
-  and forth between two weights for ever. Each search for the smoothing parameters then also starts
+  cycle, the weights of the rows in question now move by steps that shrink; one could step back and
+  forth between two values for ever. Each search for the smoothing parameters then also starts
   from the last one's result. Fits that do not cycle are unchanged.
 
 - **`warm_start_from` resumes on a table with zero-weight rows.** The model recorded the rows it was
@@ -1215,16 +1223,42 @@
   multinomial, event-history and response-geometry fits accepted the term and fitted it as if it
   were free. They now name it.
 
-- **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
-  these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
-  it out. A transformation fit already has a penalized monotone spline in log time beside its
+- **More settings a fit would ignore are refused.** Each of these fitted a different model than
+  asked: precision priors beside `bounded()` or a link wiggle; a family other than
+  `royston-parmar` beside a `Surv(...)` response; another family, or `firth`, beside
+  `slope_formula` or `z_column`; survival settings, `timewiggle(...)` or precision priors beside
+  `family="multinomial"`; `negative_binomial_theta` anywhere but in a standard negative-binomial
+  fit, also beside a `noise_formula`, which models that parameter; and a warm start on a route
+  that reads none.
+
+- **A survival setting the fit does not read is refused.** These were accepted and ignored: a
+  residual distribution (`survival_distribution` or `survmodel(distribution=...)`) outside a
+  location-scale fit, or beside a link; a baseline parameter its `baseline_target` does not have; a
+  `baseline_target` other than a Weibull in a Weibull fit; and a time basis in a Weibull fit or
+  beside `timewiggle(...)`.
+
+- **`timewiggle(...)` is a term of marginal-slope survival fits only.** It never moved a
+  transformation or Weibull fit: the likelihood read zero columns for it, while prediction read
+  the real ones. A saved model of these two kinds that carries one is refused when it is loaded. A
+  transformation fit already has a penalized monotone spline in log time beside its
   `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
-  `survival_likelihood="transformation"`. Location-scale and marginal-slope fits keep the term.
-  A saved model of these kinds that carries one is refused when it is loaded.
+  `survival_likelihood="transformation"`. In a location-scale fit the term did act: with a constant
+  scale it was the only way to estimate the time warp. But the saved model kept none of the term's
+  knots. That model is no longer offered: a location-scale fit estimates its warp when a
+  `noise_formula` lets the scale vary, and with a constant scale the warp is fixed at log time.
 
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
   moved after it was frozen, so a saved model re-centred the term on the rows being predicted.
+
+- **A large spatial fit keeps the `centers=` and `length_scale=` it was given.** Past the memory
+  budget of its default basis, a Gaussian fit of one `duchon(...)` or `matern(...)` smooth goes to
+  a multilevel approximation that reads neither, and both were dropped without a word. Such a
+  smooth now stays on the basis it names, and a fit that uses the approximation says so.
+
+- **Coefficient bounds hold when the response is constant.** A constant Gaussian response was
+  fitted by its intercept with every slope at zero, also where the formula excludes zero, as in
+  `linear(x, min=1, max=2)`.
 
 - **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
   `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival

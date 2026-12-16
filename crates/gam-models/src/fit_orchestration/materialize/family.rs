@@ -1,77 +1,52 @@
 use super::*;
 
-const FAMILY_NAMES_HELP: &str = "auto, gaussian, gaussian-identity, \
-binomial/bernoulli, binomial-logit/bernoulli-logit/logistic, \
-binomial-probit/bernoulli-probit/probit, \
-binomial-cloglog/bernoulli-cloglog/cloglog, latent-cloglog-binomial, \
-poisson, poisson-log, gamma, gamma-log, \
-inverse-gaussian, beta/beta-regression, \
-beta-logit/beta-regression-logit, tweedie, tweedie-log, \
-negative-binomial, negative-binomial-log, \
-student-t, royston-parmar, transformation-normal, multinomial; a scalar family also accepts \
-a parenthesized link argument, e.g. gamma(inverse)";
-
-/// Every scalar family head [`scalar_family_from_name`] resolves, in the
-/// spelling it accepts. Used to point an underscore spelling at its hyphen
-/// form; `every_listed_scalar_family_head_resolves` keeps it in sync with the
-/// resolver's match.
+/// Every scalar family name [`scalar_family_from_name`] resolves;
+/// `every_listed_scalar_family_head_resolves` keeps it in sync with the match. A
+/// link other than the family's default goes in parentheses or in `link=`.
 const SCALAR_FAMILY_HEADS: &[&str] = &[
     "gaussian",
-    "gaussian-identity",
     "binomial",
-    "bernoulli",
-    "binomial-logit",
-    "bernoulli-logit",
-    "logistic",
-    "binomial-probit",
-    "bernoulli-probit",
-    "probit",
-    "binomial-cloglog",
-    "bernoulli-cloglog",
-    "cloglog",
     "latent-cloglog-binomial",
     "poisson",
-    "poisson-log",
     "negative-binomial",
-    "negative-binomial-log",
     "beta",
-    "beta-regression",
-    "beta-logit",
-    "beta-regression-logit",
     "student-t",
     "gamma",
-    "gamma-log",
     "inverse-gaussian",
+    "tweedie",
     "royston-parmar",
     "transformation-normal",
-    "tweedie",
-    "tweedie-log",
 ];
 
-/// Family spellings that are not accepted, each with the one spelling that
-/// names the same family (SPEC R25: one spelling per behavior).
-const REMOVED_FAMILY_SPELLINGS: &[(&str, &str)] = &[
+/// Names other packages give these families, each with the one name it has here.
+const FAMILY_NAMES_ELSEWHERE: &[(&str, &str)] = &[
+    ("bernoulli", "binomial"),
     ("tw", "tweedie"),
     ("nb", "negative-binomial"),
     ("negbin", "negative-binomial"),
-    ("negbin-log", "negative-binomial-log"),
     ("t", "student-t"),
     ("inverse.gaussian", "inverse-gaussian"),
     ("inversegaussian", "inverse-gaussian"),
-    ("inv-gauss", "inverse-gaussian"),
     ("invgauss", "inverse-gaussian"),
-    ("inv-gaussian", "inverse-gaussian"),
 ];
 
-/// The accepted spelling for an unaccepted family head, if there is exactly
-/// one: a removed alias, or an underscore spelling of a hyphenated family.
-fn canonical_family_head(head: &str) -> Option<&'static str> {
+/// The accepted spelling of an unaccepted family name, if there is exactly one: a
+/// name from elsewhere, an underscore for a hyphen, or a link joined to its family
+/// (`gamma-log` for `gamma(log)`).
+fn canonical_family_head(head: &str) -> Option<String> {
     let spelling = head.replace('_', "-");
-    REMOVED_FAMILY_SPELLINGS
-        .iter()
-        .find(|(removed, _)| *removed == spelling)
-        .map(|(_, canonical)| *canonical)
-        .or_else(|| SCALAR_FAMILY_HEADS.iter().copied().find(|h| *h == spelling))
+    let family = |name: &str| {
+        FAMILY_NAMES_ELSEWHERE
+            .iter()
+            .find(|(elsewhere, _)| *elsewhere == name)
+            .map(|(_, here)| *here)
+            .or_else(|| SCALAR_FAMILY_HEADS.iter().copied().find(|here| *here == name))
+    };
+    family(&spelling).map(str::to_string).or_else(|| {
+        let (name, link) = spelling.rsplit_once('-')?;
+        LinkFunction::from_name(link)?;
+        Some(format!("{}({link})", family(name)?))
+    })
 }
 
 /// Project an ingest-layer [`ColumnKindTag`] (plus the column's level table)
@@ -198,9 +173,7 @@ fn apply_paren_link(
         reason
     })?;
     require_legal_link(&base_spec.response, link)?;
-    // A head that already pinned its own link (only reachable via the malformed
-    // double-spec `binomial-logit(probit)`) may not be re-pointed at a different
-    // link — mirror the `link(type=...)` pin-conflict guard.
+    // A family with one link of its own (`latent-cloglog-binomial`) takes no other.
     if base_pinned && base_spec.link.link_function() != link {
         return Err(WorkflowError::InvalidConfig {
             reason: format!(
@@ -260,7 +233,8 @@ pub struct FamilyNuisanceOverrides {
     pub beta_phi: Option<f64>,
 }
 
-/// Whether `name` is the family of a categorical response, which has its own driver.
+/// Whether `name` denotes the multinomial-logit family, whose vector response no
+/// scalar family fits.
 pub fn is_multinomial_family_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("multinomial")
 }
@@ -335,7 +309,7 @@ pub fn scalar_family_from_name(
     // A number in Tweedie's parentheses is its variance power, not a link, and wins
     // over a power supplied out of band (#2026).
     let (paren_link, tweedie_p_override): (Option<&str>, Option<f64>) =
-        if matches!(head_name, "tweedie" | "tweedie-log")
+        if head_name == "tweedie"
             && let Some(arg) = paren_link
         {
             let numeric = arg.strip_prefix("p=").unwrap_or(arg).trim();
@@ -346,7 +320,7 @@ pub fn scalar_family_from_name(
         } else {
             (paren_link, tweedie_power)
         };
-    if matches!(head_name, "tweedie" | "tweedie-log")
+    if head_name == "tweedie"
         && tweedie_p_override.is_none()
     {
         return Err(WorkflowError::InvalidConfig {
@@ -370,36 +344,28 @@ pub fn scalar_family_from_name(
         LikelihoodSpec::new(response, InverseLink::Standard(link))
     };
     use ResponseFamily::{Beta, Binomial, Gamma, Gaussian, InverseGaussian, Poisson, StudentT};
-    use StandardLink::{CLogLog, Identity, InverseSquared, Log, Logit, Probit};
+    use StandardLink::{Identity, InverseSquared, Log, Logit};
     let resolved = match head_name {
         "gaussian" => (standard(Gaussian, Identity), false),
         // The transformation-normal fit learns its transformation outside this spec.
-        "gaussian-identity" | "transformation-normal" => (standard(Gaussian, Identity), true),
-        "binomial" | "bernoulli" => (standard(Binomial, Logit), false),
-        "binomial-logit" | "bernoulli-logit" | "logistic" => (standard(Binomial, Logit), true),
-        "binomial-probit" | "bernoulli-probit" | "probit" => (standard(Binomial, Probit), true),
-        "binomial-cloglog" | "bernoulli-cloglog" | "cloglog" => (standard(Binomial, CLogLog), true),
+        "transformation-normal" => (standard(Gaussian, Identity), true),
+        "binomial" => (standard(Binomial, Logit), false),
         "latent-cloglog-binomial" => {
             let state = LatentCLogLogState::new(1.0)
                 .map_err(|err| format!("latent cloglog default state: {err}"))?;
             (LikelihoodSpec::new(Binomial, InverseLink::LatentCLogLog(state)), true)
         }
         "poisson" => (standard(Poisson, Log), false),
-        "poisson-log" => (standard(Poisson, Log), true),
         "negative-binomial" => (standard(negative_binomial()?, Log), false),
-        "negative-binomial-log" => (standard(negative_binomial()?, Log), true),
-        "beta" | "beta-regression" => (standard(Beta { phi: beta_phi }, Logit), false),
-        "beta-logit" | "beta-regression-logit" => (standard(Beta { phi: beta_phi }, Logit), true),
+        "beta" => (standard(Beta { phi: beta_phi }, Logit), false),
         // The optimizer replaces σ and ν with its data-derived seed before the first
         // evaluation.
         "student-t" => (standard(StudentT { sigma: 1.0, nu: 1.0 }, Identity), false),
         "gamma" => (standard(Gamma, Log), false),
-        "gamma-log" => (standard(Gamma, Log), true),
         "inverse-gaussian" => (standard(InverseGaussian, InverseSquared), false),
         "royston-parmar" => (LikelihoodSpec::royston_parmar(), true),
         "tweedie" => (standard(tweedie(), Log), false),
-        "tweedie-log" => (standard(tweedie(), Log), true),
-        "multinomial" => {
+        head if is_multinomial_family_name(head) => {
             // K − 1 linear predictors do not fit one `ResponseFamily` and one link.
             return Err(WorkflowError::InvalidConfig {
                 reason: format!(
@@ -417,7 +383,9 @@ pub fn scalar_family_from_name(
                 reason: match canonical_family_head(head) {
                     Some(canonical) => format!("unknown family `{head}`; use `{canonical}`"),
                     None => format!(
-                        "unknown family '{name}'; expected one of: {FAMILY_NAMES_HELP}"
+                        "unknown family '{name}'; expected auto, multinomial, or one of: {}; a \
+                         link goes in parentheses, e.g. gamma(inverse)",
+                        SCALAR_FAMILY_HEADS.join(", ")
                     ),
                 },
             }
@@ -489,10 +457,8 @@ pub fn resolve_family(
     y_kind: ResponseColumnKind,
     response_name: &str,
 ) -> Result<LikelihoodSpec, String> {
-    // `link_pinned = true` means the family name carried a specific link suffix
-    // (e.g. "binomial-probit"); `false` means the user only declared the response
-    // family (e.g. "binomial") and any link_choice may legally refine the link
-    // without being treated as a contradiction.
+    // `true` when the family names its link too (`binomial(probit)`). Without one, a
+    // `link_choice` may refine it.
     let explicit: Option<(LikelihoodSpec, bool)> = match family {
         Some(name) => Some(scalar_family_from_name(
             name,
@@ -562,8 +528,7 @@ pub fn resolve_family(
             } else {
                 require_legal_link(&explicit_spec.response, choice.link)?;
             }
-            // A family name that pinned its own link (e.g. "binomial-probit")
-            // may not be re-pointed at a different link by `link(type=...)`.
+            // `binomial(probit)` may not be re-pointed by `link(type=...)`.
             if *link_pinned && explicit_spec.link.link_function() != link.link_function() {
                 return Err(WorkflowError::InvalidConfig {
                     reason: format!(
@@ -665,7 +630,7 @@ mod tweedie_power_tests {
         assert_eq!(tweedie_p("tweedie(1.7)"), 1.7);
         assert_eq!(tweedie_p("tweedie(p=1.6)"), 1.6);
         assert_eq!(tweedie_p("Tweedie(1.25)"), 1.25);
-        assert_eq!(tweedie_p("tweedie-log(1.9)"), 1.9);
+        assert_eq!(tweedie_p("tweedie(1.9)"), 1.9);
     }
 
     /// `SCALAR_FAMILY_HEADS` feeds the underscore hint below; every entry must
@@ -707,9 +672,9 @@ mod tweedie_power_tests {
             ("poisson", theta, "negative_binomial_theta"),
             ("gaussian(log)", theta, "negative_binomial_theta"),
             ("tweedie(1.5)", theta, "negative_binomial_theta"),
-            ("gamma-log", phi, "beta_phi"),
+            ("gamma(log)", phi, "beta_phi"),
             ("negative-binomial", phi, "beta_phi"),
-            ("poisson-log", power, "tweedie_power"),
+            ("poisson(log)", power, "tweedie_power"),
             ("beta", power, "tweedie_power"),
         ] {
             let err = scalar_family_from_name(name, overrides)
@@ -761,15 +726,18 @@ mod tweedie_power_tests {
         ));
     }
 
-    /// SPEC R25: one spelling per family. The other spellings are refused
-    /// with an error that names the accepted one.
+    /// One spelling per family. The error for another names the accepted one.
     #[test]
-    fn removed_family_spellings_name_the_canonical_one() {
+    fn another_spelling_of_a_family_names_the_accepted_one() {
         for (raw, expected) in [
             ("tw(1.5)", "unknown family `tw`; use `tweedie`"),
             ("nb", "unknown family `nb`; use `negative-binomial`"),
             ("negbin", "unknown family `negbin`; use `negative-binomial`"),
-            ("NegBin-Log", "unknown family `negbin-log`; use `negative-binomial-log`"),
+            ("NegBin-Log", "unknown family `negbin-log`; use `negative-binomial(log)`"),
+            ("bernoulli", "unknown family `bernoulli`; use `binomial`"),
+            ("binomial-probit", "unknown family `binomial-probit`; use `binomial(probit)`"),
+            ("bernoulli_logit", "unknown family `bernoulli_logit`; use `binomial(logit)`"),
+            ("gamma-log", "unknown family `gamma-log`; use `gamma(log)`"),
             ("t", "unknown family `t`; use `student-t`"),
             ("student_t", "unknown family `student_t`; use `student-t`"),
             ("inverse.gaussian", "unknown family `inverse.gaussian`; use `inverse-gaussian`"),
@@ -833,7 +801,7 @@ mod tweedie_power_tests {
             ("binomial(loglog)", LinkFunction::LogLog),
             ("binomial(cauchit)", LinkFunction::Cauchit),
             ("Binomial(LogLog)", LinkFunction::LogLog),
-            ("bernoulli(cauchit)", LinkFunction::Cauchit),
+            ("binomial( cauchit )", LinkFunction::Cauchit),
         ] {
             let spec = resolve_family(
                 Some(raw),
