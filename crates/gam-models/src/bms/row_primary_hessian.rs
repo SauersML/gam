@@ -7507,10 +7507,11 @@ impl BernoulliMarginalSlopeFamily {
         let n_chunks = gam_solve::parallel_strategy::row_reduction_chunk_count(n, chunk_rows);
         let completed_chunks = AtomicUsize::new(0);
         let progress_step = (n_chunks / 10).max(1);
-        let acc = (0..n_chunks)
-            .into_par_iter()
-            .try_fold(
-                || BernoulliBlockHessianAccumulator::new(slices),
+        let acc = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+            n_chunks,
+            chunk_rows,
+            |mut chunks| chunks.try_fold(
+                BernoulliBlockHessianAccumulator::new(slices),
                 |mut acc, chunk_idx| -> Result<_, String> {
                     let start = chunk_idx * chunk_rows;
                     let end = (start + chunk_rows).min(n);
@@ -7643,14 +7644,13 @@ impl BernoulliMarginalSlopeFamily {
                     }
                     Ok(acc)
                 },
-            )
-            .try_reduce(
-                || BernoulliBlockHessianAccumulator::new(slices),
-                |mut left, right| -> Result<_, String> {
-                    left.add(&right);
-                    Ok(left)
-                },
-            )?;
+            ),
+            |mut left, right| {
+                left.add(&right);
+                Ok(left)
+            },
+        )?
+        .unwrap_or_else(|| BernoulliBlockHessianAccumulator::new(slices));
         let dense = acc.to_dense(slices);
         if log_exact_work(n) {
             log::debug!(
@@ -7747,9 +7747,10 @@ impl BernoulliMarginalSlopeFamily {
         let completed_chunks = AtomicUsize::new(0);
         let progress_step = (n_chunks / 10).max(1);
         let (log_likelihood, grad_marginal, grad_slope, grad_h, grad_w, hessian_acc) =
-            (0..n_chunks)
-                .into_par_iter()
-                .try_fold(make_acc, |mut acc, chunk_idx| -> Result<_, String> {
+            gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+                n_chunks,
+                chunk_rows,
+                |mut chunks| chunks.try_fold(make_acc(), |mut acc, chunk_idx| -> Result<_, String> {
                     let start = chunk_idx * chunk_rows;
                     let end = (start + chunk_rows).min(n);
                     let chunk_len = end - start;
@@ -7951,8 +7952,8 @@ impl BernoulliMarginalSlopeFamily {
                         }
                     }
                     Ok(acc)
-                })
-                .try_reduce(make_acc, |mut left, right| -> Result<_, String> {
+                }),
+                |mut left, right| {
                     left.0 += right.0;
                     left.1 += &right.1;
                     left.2 += &right.2;
@@ -7964,7 +7965,9 @@ impl BernoulliMarginalSlopeFamily {
                     }
                     left.5.add(&right.5);
                     Ok(left)
-                })?;
+                },
+            )?
+            .unwrap_or_else(make_acc);
 
         let mut gradient = Array1::<f64>::zeros(slices.total);
         gradient
@@ -8031,10 +8034,10 @@ impl BernoulliMarginalSlopeFamily {
         }
         let beta_h = self.score_beta(block_states)?;
         let beta_w = self.link_beta(block_states)?;
-        let total: Result<f64, String> = (0..n)
-            .into_par_iter()
-            .try_fold(
-                || 0.0,
+        let log_likelihood = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
+            n,
+            |mut rows| rows.try_fold(
+                0.0_f64,
                 |mut log_likelihood, row| -> Result<_, String> {
                     let row_ctx = Self::row_ctx(cache, row);
                     let slope = block_states[1].eta[row];
@@ -8051,12 +8054,10 @@ impl BernoulliMarginalSlopeFamily {
                     log_likelihood += self.weights[row] * log_cdf;
                     Ok(log_likelihood)
                 },
-            )
-            .try_reduce(
-                || 0.0,
-                |left, right| -> Result<_, String> { Ok(left + right) },
-            );
-        let log_likelihood = total?;
+            ),
+            |left, right| Ok(left + right),
+        )?
+        .unwrap_or(0.0);
         if log_exact_work(n) {
             log::debug!(
                 "[BMS exact-loglik] eval done n={} p={} source=cache elapsed={:.3}s",

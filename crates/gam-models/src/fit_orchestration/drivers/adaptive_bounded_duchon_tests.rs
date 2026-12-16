@@ -11,8 +11,8 @@
 // and the cross-crate `crate::` paths the fixture used are rewritten to their
 // carved homes (`gam_solve::`, `gam_terms::`, `gam_problem::`, `gam_linalg::`,
 // `gam_custom_family::`). Self-contained `#[cfg(test)] mod`, so it adds nothing
-// to the non-test build. Companion of `design_assembly_constraint_tests.rs` and
-// `matern_nfree_rekey_topology_tests.rs`.
+// to the non-test build. Companion of
+// `design_assembly_constraint_tests.rs`.
 #[cfg(test)]
 mod adaptive_bounded_duchon_tests {
     use super::test_support::SingleBlockExactJointDesignCacheTestExt;

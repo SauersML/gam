@@ -1,4 +1,5 @@
 pub mod bivariate_normal;
+pub mod branch_free;
 pub mod categorical;
 mod double_double;
 pub mod edm_row;
