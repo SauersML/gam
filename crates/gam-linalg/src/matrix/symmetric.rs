@@ -560,6 +560,7 @@ mod tests {
 
     #[test]
     fn raw_symmetric_gram_rejects_smallest_nonfinite_row_before_sparse_assembly() {
+        use faer::sparse::{SparseColMat, Triplet};
         let sparse = SparseColMat::try_new_from_triplets(
             3,
             1,

@@ -202,7 +202,7 @@ pub fn factorize_sparse_spd(
 pub fn factorize_sparse_spd_certified(
     h: &SparseColMat<usize, f64>,
 ) -> Result<SparseExactFactor, LinalgError> {
-    factorize_sparse_spd_strict(&canonicalize_sparse_symmetric_upper(h)?)
+    factorize_sparse_spd_strict(canonicalize_sparse_symmetric_upper(h)?.as_ref())
 }
 
 /// Strict SPD factorization of canonical symmetric-upper CSC storage.
