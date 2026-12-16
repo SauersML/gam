@@ -316,10 +316,6 @@ pub fn fit_shared_tangent_reml(
     //   so naive `.sum()` error lands directly in the reported dimension; the
     //   shared path sums the admitted traces with compensated addition.
     //
-    // Stating `mp` here is also what lets `collapsed_to_penalty_null_space` see
-    // a fit that kept none of the penalized directions its design offered — a
-    // state this route previously reported as an ordinary converged answer.
-    //
     // The per-block ceiling is `rank(S_j)·D`: shared smoothing applies each
     // penalty to the same column block in every one of the `D` outputs, so its
     // rank in the joint `p = n_coefficients·D` space is `D` copies of the local

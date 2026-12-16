@@ -95,7 +95,8 @@
 //! is linear in `u` up to a part without posterior spread, `a·β − b = c·u − t` with `c = a·G`,
 //! and stays as the wall `c·u ≥ t` ([`ConstrainedPosteriorCorrection::walls`]). The far side of
 //! a two-sided bound is the wall `−u_k ≥ −upper`. Without these walls the mean of a surface
-//! fitted to falling data lies outside its constraints.
+//! fitted to falling data lies outside its constraints. Neighbouring rows of a derivative bound
+//! ask nearly the same, so of many walls only those are kept that hold the moments.
 
 use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
@@ -119,7 +120,7 @@ use serde::{Deserialize, Serialize};
 mod boundary_mode;
 pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
 mod orthant_rule;
-use orthant_rule::{OrthantRule, truncated_moments};
+use orthant_rule::{OrthantRule, holding_walls, truncated_moments};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
 mod cone_laplace;
@@ -211,7 +212,7 @@ pub struct ConstrainedPosteriorCorrection {
     /// Indices, into the caller's constraint system, of the rows retained.
     pub rows: Vec<usize>,
     /// What the other rows the law reaches ask of the retained ones: `walls.a · u ≥ walls.b`,
-    /// beside `u ≥ 0`.
+    /// beside `u ≥ 0`. A row that these leave without a say in the moments is not among them.
     pub walls: LinearInequalityConstraints,
 }
 
@@ -1034,41 +1035,25 @@ impl ConstrainedPosteriorGeometry {
     }
 }
 
-/// A single low-discrepancy rule over the constraint-normal AND tangent
-/// coordinates of an inequality-truncated Gaussian, served one replicate lattice
-/// at a time.
+/// One low-discrepancy rule over the coordinates and the tangent of an inequality-truncated
+/// Gaussian, served a replicate lattice at a time (#2679). It integrates a nonlinear functional
+/// of `β` over that law.
 ///
-/// Why this exists (#2679). A consumer that integrates a nonlinear functional
-/// of `β` over this posterior has, until now, had two options, and both are
-/// wrong for a different reason:
+/// The moment-matched normal has an error no work removes, since the image of a truncated law
+/// is not normal, and it puts mass outside the constraints. A Gaussian tensor rule inside every
+/// node of the truncated cubature is exact and costs the product of both node counts at each
+/// evaluation point.
 ///
-/// * Integrate the moment-matched NORMAL. Its error is a FLOOR — the
-///   pushforward of a cone-truncated joint is not normal for `q > 1`, so
-///   matching two moments cannot be improved by any amount of extra work — and
-///   it puts a measurable fraction of its mass outside the cone.
-/// * Nest a Gaussian tensor rule inside every node of the truncated cubature.
-///   That is exact, and it costs `nodes × outer × inner` evaluations per
-///   evaluation point, which is not a production integration rule.
+/// This rule has dimension `q + tangent_dimension`. Its first `q` coordinates run the map, tilt
+/// and weights of the module's own cubature, so at equal node counts a replicate has the
+/// `u`-marginal of that replicate of the certified moments, bit for bit. The others carry
+/// standard normals for the tangent, without the accuracy a Gauss–Hermite tensor rule has on a
+/// smooth integrand.
 ///
-/// This is the third option: ONE rule in dimension `q + tangent_dimension`. The
-/// first `q` lattice coordinates run the same separation-of-variables map, tilt
-/// and weighting the module's own cubature uses — so the `u`-marginal of a
-/// replicate is bit-identical to that replicate of the certified moments at equal
-/// node counts — and the remaining coordinates carry standard normals for the
-/// tangent. The per-evaluation-point cost is the node count, with no factor of
-/// the cubature's node count in it.
-///
-/// The price is real and is the caller's to gate: a lattice rule on the smooth
-/// tangent block does not have the spectral accuracy of the Gauss-Hermite tensor
-/// rule it replaces, and a consumer must measure itself against a reference built
-/// from the DENSITY rather than from this rule. What the rule supplies for its
-/// consumer's own certificate is its replicates (#2917). Every replicate is the
-/// lattice under its own deterministic shift, and the Kronecker sequence is a
-/// prefix sequence, so a consumer extends each replicate from `N` to `2N` nodes by
-/// visiting `N..2N` alone and certifies its integrand on the spread of the
-/// replicate estimates at the node count it stopped at, as the module's own
-/// moments are certified. Comparing consecutive doublings of one lattice cannot
-/// see bias, which is why this module retired that rule.
+/// A consumer certifies its integrand on the spread of the replicates (#2917). Each is the
+/// lattice under a deterministic shift of its own and a prefix sequence, so it grows from `N`
+/// to `2N` nodes by visiting `N..2N` alone. Comparing consecutive doublings of one lattice
+/// cannot see its bias.
 pub struct ConstrainedPosteriorJointRule {
     rule: OrthantRule,
 }
@@ -1258,6 +1243,7 @@ pub fn constrained_posterior_correction(
         let walls = walls_on_face(&face, near, unconstrained_center, constraints)?;
         let normal_center = constraints.a.select(Axis(0), &face.rows).dot(unconstrained_center)
             - constraints.b.select(Axis(0), &face.rows);
+        let walls = holding_walls(&normal_center, walls, &face.w)?;
         let (mean, covariance) = truncated_moments(&normal_center, &walls, &face.w)?;
         let mut removed = &face.w - &covariance;
         gam_linalg::matrix::symmetrize_in_place(&mut removed);
@@ -2167,7 +2153,6 @@ mod tests {
             for off in &identity {
                 assert!(off.abs() <= ORTHANT_MOMENT_RELATIVE_TOLERANCE, "{identity}");
             }
-            assert!(correction.walls.b.len() >= points, "both sides: {}", correction.walls.b);
             for slope in &correction.walls.a {
                 assert!(slope.abs() < 3.0, "{points} points, slope {slope}: {:?}", correction.rows);
             }
@@ -2175,6 +2160,48 @@ mod tests {
             for (row, slack) in (constraints.a.dot(&mean) - &constraints.b).iter().enumerate() {
                 assert!(*slack > 0.0, "{points} points, row {row} is {slack} at {mean}");
             }
+        }
+    }
+
+    /// A bound at each of 20,000 directions is a round cone, `β₀ ≥ |(β₁, β₂)|`. A standard normal
+    /// draw inside it has a uniform cosine to the axis and an independent length, which gives the
+    /// moments in closed form, and a few of the rows are enough to hold them.
+    #[test]
+    fn a_bound_at_very_many_points_keeps_few_walls_and_the_moments_of_all() {
+        const ROWS: usize = 20_000;
+        let a = Array2::from_shape_fn((ROWS, 3), |(row, column)| {
+            let angle = 2.0 * std::f64::consts::PI * row as f64 / ROWS as f64;
+            [1.0, angle.cos(), angle.sin()][column]
+        });
+        let constraints = LinearInequalityConstraints::new(a, Array1::zeros(ROWS)).expect("a cone");
+        let covariance = Array2::<f64>::eye(3);
+        let center = Array1::<f64>::zeros(3);
+        let correction =
+            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                .expect("the moments of the cone")
+                .expect("binding rows");
+        let walls = correction.walls.b.len();
+        assert!((10..500).contains(&walls), "{walls} walls of {ROWS}");
+
+        let edge = std::f64::consts::FRAC_1_SQRT_2;
+        let along = 2.0 * (2.0 / std::f64::consts::PI).sqrt() * (1.0 + edge) / 2.0;
+        let along_square = 1.0 + edge + edge * edge;
+        let across_square = (3.0 - along_square) / 2.0;
+        let mean = correction.posterior_mean(&center);
+        let truncated = correction.apply_to_covariance(&covariance);
+        for (name, got, want) in [
+            ("mean along the axis", mean[0], along),
+            ("mean across", mean[1], 0.0),
+            ("mean across", mean[2], 0.0),
+            ("variance along the axis", truncated[[0, 0]], along_square - along * along),
+            ("variance across", truncated[[1, 1]], across_square),
+            ("variance across", truncated[[2, 2]], across_square),
+            ("covariance", truncated[[0, 1]], 0.0),
+        ] {
+            assert!(
+                (got - want).abs() < 10.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE,
+                "{name}: {got} against {want} with {walls} walls"
+            );
         }
     }
 
@@ -2691,13 +2718,11 @@ mod tests {
         (mean + sd * m1, variance * (m2 - m1 * m1))
     }
 
-    /// The defect: a row that is anti-parallel to an accepted one carries no new
-    /// constraint-normal DIRECTION and is still a constraint. It must survive as
-    /// the coordinate's upper limit rather than be dropped as redundant.
+    /// A row anti-parallel to an accepted one has no direction of its own and is still a
+    /// constraint: the far wall of its coordinate.
     ///
-    /// The fixture is the one measured on #2523 — `Σ = I`, `0 ≤ β₀ ≤ 2`, ambient
-    /// centre `0.6` — where both walls are within reach of a draw (`0.6` and `1.4`
-    /// standard deviations), so neither is discarded as statistically irrelevant.
+    /// With `Σ = I`, `0 ≤ β₀ ≤ 2` and the centre at `0.6`, a draw reaches both walls, at `0.6`
+    /// and `1.4` standard deviations.
     #[test]
     fn two_sided_coefficient_bound_keeps_its_far_wall_2523() {
         let columns = 3;
@@ -3098,21 +3123,13 @@ mod tests {
                  Simpson CDF is {recovered}"
             );
         }
-        // The span is bracketed rather than merely bounded below, because a
-        // degenerate rule can be increasing and interior and still useless, and
-        // a rule with the wrong scale can be wide.
+        // A degenerate rule can be increasing and interior and still useless, and one with the
+        // wrong scale can be wide, so the span is bracketed.
         //
-        // The bracket is derived, not chosen. Across a slab this far into a
-        // tail the Gaussian log-density is very nearly linear, with slope
-        // `(mean - x)/variance` — steepest at the near wall, shallowest at the
-        // far one. An exponential law of rate `λ` puts its 1%-99% span at
-        // `ln(99)/λ`, so the true span must sit between the values those two
-        // slopes give. At `mean = 12`, `variance = 1`, `upper = 2` that is
-        // `[ln(99)/12, ln(99)/10] = [0.3829, 0.4595]`, and the rule returns
-        // 0.4453. The first version of this assertion used `0.25 * upper`, a
-        // guess, and it was wrong in the direction that would have made the
-        // test reject a correct answer — the span is set by the density's
-        // steepness, not by the width of the box.
+        // This far into a tail the Gaussian log-density is nearly linear across the slab, with
+        // slope `(mean − x)/variance`, steepest at the near wall. An exponential law of rate
+        // `λ` puts its 1 % to 99 % span at `ln(99)/λ`, so the true span lies between the values
+        // of the two slopes: `[ln(99)/12, ln(99)/10] = [0.3829, 0.4595]` here.
         let first = scalar_truncated_quantile(mean, variance, upper, 0.01).expect("low");
         let last = scalar_truncated_quantile(mean, variance, upper, 0.99).expect("high");
         let span = last - first;
@@ -3187,28 +3204,18 @@ mod tests {
     }
 }
 
-/// Coverage gate for #2417.
+/// Coverage of four intervals of a constrained fit against a known truth (#2417). Each cell
+/// simulates from a constrained model, refits with the production solver, and counts how often
+/// a nominal 95 % interval holds the truth:
 ///
-/// The estimand is settled by COVERAGE against a known truth, not by the two
-/// fit paths agreeing: two paths agreeing on a wrong covariance is not
-/// progress. Each cell simulates from a known constrained model, refits with
-/// the production constrained-quadratic solver, and measures what fraction of
-/// nominal-95% intervals actually contain the truth under four procedures:
+/// * **full space** `Σ = φH⁻¹` around the constrained mode, without the active geometry;
+/// * **active face** `Z(ZᵀHZ)⁻¹Zᵀ` around the mode, as the blockwise path reports it and by its
+///   rule for a tight row (`scaled slack ≤ ACTIVE_SET_WORKING_FACE_TOL`);
+/// * **truncated** `Σ − G(W − Cov[u])Gᵀ` around the mode;
+/// * **truncated, mean-centred**, the same covariance around the posterior mean.
 ///
-/// * **full space** `Σ = φH⁻¹` centred at the constrained mode — what the PIRLS
-///   path reported before this change, with no reference to the active geometry;
-/// * **active face** `Z(ZᵀHZ)⁻¹Zᵀ` centred at the mode — what the blockwise path
-///   reports, reproduced here with the SAME tightness predicate it uses
-///   (`scaled slack ≤ ACTIVE_SET_WORKING_FACE_TOL`, `covariance.rs:1583-1592`);
-/// * **truncated** `Σ − G(W − Cov[u])Gᵀ` centred at the mode — what this module
-///   computes and what the fit now reports;
-/// * **truncated, mean-centred** — the same covariance around the truncated
-///   posterior MEAN rather than the mode. Not what the fit ships (moving the
-///   reported coefficients is out of scope for #2417); measured so the size of
-///   the mode-vs-mean effect is on the record rather than asserted.
-///
-/// Among procedures that reach nominal coverage, expected interval length is
-/// the tie-break.
+/// Of the procedures that reach the nominal coverage the one with the shorter intervals is
+/// better.
 #[cfg(test)]
 mod coverage_gate_tests {
     use super::*;

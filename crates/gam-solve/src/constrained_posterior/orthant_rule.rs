@@ -184,6 +184,48 @@ pub(super) fn truncated_moments(
     Ok((certified.mean, certified.covariance))
 }
 
+/// The walls among `candidates` that hold the moments of `N(mean, covariance)` on `u ≥ 0`: beside
+/// them, leaving out what lies outside the others moves none by more than
+/// [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
+///
+/// A rule's work grows with the square of its walls, and a bound on a derivative at each of
+/// 20,000 times has as many. The rule starts without any, takes up the ones that its nodes lie
+/// furthest outside of, and is made again; on one lattice while much is missing, then on all.
+pub(super) fn holding_walls(
+    mean: &Array1<f64>,
+    candidates: LinearInequalityConstraints,
+    covariance: &Array2<f64>,
+) -> Result<LinearInequalityConstraints, String> {
+    // As many walls as coordinates cost about what the coordinates do.
+    if candidates.b.len() <= mean.len() {
+        return Ok(candidates);
+    }
+    let deviations = (&candidates.a.dot(covariance) * &candidates.a).sum_axis(Axis(1)).mapv(f64::sqrt);
+    let standardized = LinearInequalityConstraints {
+        b: &candidates.b / &deviations,
+        a: &candidates.a / &deviations.insert_axis(Axis(1)),
+    };
+    let mut taken: Vec<usize> = Vec::new();
+    let mut replicates = 1;
+    loop {
+        let walls = LinearInequalityConstraints {
+            a: candidates.a.select(Axis(0), &taken),
+            b: candidates.b.select(Axis(0), &taken),
+        };
+        let rule = OrthantRule::new(mean, &walls, covariance)?;
+        let mut missing = rule.missing_walls(&standardized, covariance, replicates)?;
+        // Rounding can leave a node outside a wall that made it.
+        missing.retain(|row| !taken.contains(row));
+        if !missing.is_empty() {
+            taken.extend(missing);
+        } else if replicates < rule.replicates() {
+            replicates = rule.replicates();
+        } else {
+            return Ok(walls);
+        }
+    }
+}
+
 /// The interval on which every `value + step·z` of `rows` is non-negative.
 fn interval(rows: impl Iterator<Item = (f64, f64)>) -> (f64, f64) {
     rows.fold((f64::NEG_INFINITY, f64::INFINITY), |(low, high), (value, step)| {
@@ -1174,6 +1216,75 @@ impl OrthantRule {
             )
         });
         Ok(NodeBlock { log_weight, point, tangent })
+    }
+
+    /// Rows of `walls`, each in its own standard deviations, that between them exclude every node
+    /// outside `walls` on the first `replicates` lattices. None when those nodes move no moment by
+    /// more than [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
+    fn missing_walls(
+        &self,
+        walls: &LinearInequalityConstraints,
+        covariance: &Array2<f64>,
+        replicates: usize,
+    ) -> Result<Vec<usize>, String> {
+        let q = self.dimension();
+        let parts = (0..replicates)
+            .into_par_iter()
+            .map(|replicate| -> Result<_, String> {
+                let (mut all, mut inside) = (OrthantAccumulator::new(q), OrthantAccumulator::new(q));
+                let mut outside: Vec<(f64, usize, Array1<f64>)> = Vec::new();
+                self.for_each_block(replicate, 0, ORTHANT_MOMENT_INITIAL_POINTS, |mut block| {
+                    all.fold(&block);
+                    let mut furthest = vec![(0.0_f64, 0_usize); block.log_weight.len()];
+                    for first in (0..walls.b.len()).step_by(BLOCK_NODES) {
+                        let part = first..(first + BLOCK_NODES).min(walls.b.len());
+                        let value = walls.a.slice(s![part, ..]).dot(&block.point);
+                        for ((row, node), value) in value.indexed_iter() {
+                            let beyond = walls.b[first + row] - value;
+                            if beyond > furthest[node].0 {
+                                furthest[node] = (beyond, first + row);
+                            }
+                        }
+                    }
+                    for (node, &(beyond, row)) in furthest.iter().enumerate() {
+                        let log_weight = block.log_weight[node];
+                        if beyond > 0.0 && log_weight > f64::NEG_INFINITY {
+                            outside.push((log_weight, row, block.point.column(node).to_owned()));
+                            block.log_weight[node] = f64::NEG_INFINITY;
+                        }
+                    }
+                    inside.fold(&block);
+                    Ok(())
+                })?;
+                Ok((all, inside, outside))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let (mut all, mut inside) = (OrthantAccumulator::new(q), OrthantAccumulator::new(q));
+        let mut outside = Vec::new();
+        for (part, part_inside, part_outside) in parts {
+            all.absorb(&part);
+            inside.absorb(&part_inside);
+            outside.extend(part_outside);
+        }
+        if outside.is_empty() {
+            return Ok(Vec::new());
+        }
+        let deviations = covariance.diag().mapv(f64::sqrt).to_vec();
+        if let Ok(kept) = inside.moments() {
+            // The standard error of two estimates is half their difference.
+            let moved = 2.0 * replicate_error(&[all.moments()?, kept], &deviations);
+            if moved <= ORTHANT_MOMENT_RELATIVE_TOLERANCE {
+                return Ok(Vec::new());
+            }
+        }
+        outside.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let mut missing = Vec::new();
+        while !outside.is_empty() {
+            let (_, row, _) = outside.remove(0);
+            missing.push(row);
+            outside.retain(|(_, _, point)| walls.a.row(row).dot(point) >= walls.b[row]);
+        }
+        Ok(missing)
     }
 
     /// The refusal of a rule that does not reach its certificate within

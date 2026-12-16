@@ -298,13 +298,21 @@ pub(crate) fn free_basis_of_active_rows(
             beta.len()
         ))
     })?;
-    if face.active_idx.is_empty() {
+    free_basis_of_rows(&face.a_active)
+}
+
+/// Orthonormal basis of the directions that `rows`, each of norm one, leave free, or `None`
+/// without a row.
+pub(crate) fn free_basis_of_rows(
+    rows: &Array2<f64>,
+) -> Result<Option<Array2<f64>>, EstimationError> {
+    if rows.nrows() == 0 {
         return Ok(None);
     }
-    let (rank, free) = null_space_of_rows(&face.a_active).ok_or_else(|| {
+    let (rank, free) = null_space_of_rows(rows).ok_or_else(|| {
         EstimationError::RemlOptimizationFailed(format!(
             "the null space of {} active constraint rows could not be computed",
-            face.active_idx.len()
+            rows.nrows()
         ))
     })?;
     Ok((rank > 0).then_some(free))
@@ -1172,14 +1180,15 @@ pub fn independent_tight_rows(
             Ok(reduce(dense.a.view(), (dense.a.dot(&beta) - &dense.b).view()))
         }
         ConstraintSet::KhatriRaoCone(cone) => {
-            let values = cone
+            let slack = cone
                 .values(beta)
-                .map_err(EstimationError::ParameterConstraintViolation)?;
+                .map_err(EstimationError::ParameterConstraintViolation)?
+                - cone.all_bounds();
             let psi = cone.factor();
             let n = psi.nrows();
             let mut rows = Vec::new();
             for start in (0..cone.coupled_rows().len()).map(|slot| slot * n) {
-                let slot_rows = reduce(psi.view(), values.slice(s![start..start + n]));
+                let slot_rows = reduce(psi.view(), slack.slice(s![start..start + n]));
                 rows.extend(slot_rows.into_iter().map(|row| start + row));
             }
             Ok(rows)
@@ -2244,7 +2253,7 @@ fn solve_operator_metric_projection_dual_active_set(
             )));
         }
         // The conditioned face solve is itself a valid dual state (`β` is the exact
-        // equality-constrained minimizer and every multiplier is nonnegative), so the dual
+        // equality-constrained minimizer and no multiplier is materially negative), so the dual
         // iteration resumes from it. Every nonterminal scan contains an inactive separator, and
         // processing it records a transition or returns a typed refusal; the counters above
         // only measure the work.
@@ -4091,11 +4100,19 @@ mod tests {
         }
     }
 
+    /// Neither at a point nor at the zero step from it, whose bounds are the slacks there.
     #[test]
     fn a_slack_row_is_not_on_the_face() {
-        let set = dense_set(array![[1.0_f64, 0.0], [0.0, 1.0]]);
-        let rows = independent_tight_rows(&set, array![1.0, 0.0].view(), 1e-8).expect("reduce");
-        assert_eq!(rows, vec![1]);
+        let rows = array![[1.0_f64, 0.0], [0.0, 1.0]];
+        for (set, beta) in [
+            (dense_set(rows.clone()), array![1.0, 0.0]),
+            (cone_set(rows, vec![1]), array![0.0, 0.0, 1.0, 0.0]),
+        ] {
+            let tight = independent_tight_rows(&set, beta.view(), 1e-8).expect("reduce");
+            assert_eq!(tight, vec![1]);
+            let steps = set.shifted_to_delta(beta.view()).expect("the set of steps");
+            assert_eq!(rows_at_origin(&steps), vec![1]);
+        }
     }
 
     /// Slots of a cone have disjoint support, and ids run `slot·n + row`.

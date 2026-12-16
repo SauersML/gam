@@ -120,6 +120,9 @@
     of them than coefficients, and those left over were ignored, so a fit against the trend of
     the data could report a mean outside them.
     A coefficient with a bound of its own never rounds past it, which refused predictions.
+    A penalized coefficient of a covariate in large units, such as a base-pair position, counted
+    as lying on its bound at any distance below 1e-8, which could be several standard errors.
+    Its degree of freedom was then missing.
   - *Corrected standard errors* no longer fade with the number of smooths. With 10 independent
     smooths each was 25% too small, with 20 smooths 38%.
   - *The residual standard deviation* of a Gaussian fit without standard errors is that of the

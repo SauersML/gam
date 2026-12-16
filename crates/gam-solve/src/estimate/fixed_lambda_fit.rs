@@ -317,13 +317,19 @@ pub fn fit_nested_at_fitted_log_lambdas(
         let observations = inputs.weights.iter().filter(|weight| **weight > 0.0).count() as f64;
         let reparam = &result.reparam_result;
         let face = match &result.linear_constraints_transformed {
-            Some(rows) => super::active_face::ActiveFace::at_mode(
+            Some(rows) => crate::active_set::free_basis_of_active_rows(
                 result.beta_transformed.as_ref(),
                 rows,
-                &result.stabilizedhessian_transformed,
-                reparam.e_transformed.nrows(),
-                inputs.y.len(),
-            )?,
+            )?
+            .map(|free| {
+                super::active_face::ActiveFace::along(
+                    free,
+                    &result.stabilizedhessian_transformed,
+                    reparam.e_transformed.nrows(),
+                    inputs.y.len(),
+                )
+            })
+            .transpose()?,
             None => None,
         };
         let edf = match face {

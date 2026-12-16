@@ -274,10 +274,6 @@ pub(crate) fn optimize_external_design_with_specs(
         })
         .transpose()?;
     let accepted = constrained.as_ref().unwrap_or(&free);
-    let nearest = constraints
-        .as_ref()
-        .map(|constraints| NearestFeasible::to(accepted, constraints))
-        .transpose()?;
     let rows = crate::model_types::weighted_row_count(w);
     // The Gaussian deviance is the weighted residual sum of squares, so both are
     // exactly zero together.
@@ -298,6 +294,10 @@ pub(crate) fn optimize_external_design_with_specs(
     } else {
         Array2::zeros((0, 0))
     };
+    let nearest = constraints
+        .as_ref()
+        .map(|constraints| NearestFeasible::to(accepted, &penalized_hessian, constraints))
+        .transpose()?;
     let (dense, memory) = if opts.compute_inference {
         reserve_inference_memory(p)
     } else {
