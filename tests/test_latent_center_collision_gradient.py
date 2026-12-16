@@ -74,3 +74,15 @@ def test_a_latent_of_two_smooths_is_refused(terms: str) -> None:
     )
     with pytest.raises(ValueError, match="moves the points of one smooth .* has 2"):
         gamfit.fit(data.assign(w=1.0 + theta), f"y ~ {terms}", latents={"t": latent})
+
+
+@pytest.mark.parametrize("by", ["w", "g"])
+def test_a_latent_smooth_with_a_by_variable_is_refused(by: str) -> None:
+    # The gradient left out the factor `w`, or came from the curve of the first level alone.
+    data, theta, _ = _fixture()
+    data = data.assign(w=1.0 + theta, g=np.where(theta < 3.0, "a", "b"))
+    latent = gamfit.smooth.LatentCoord(
+        n=N, d=1, init=theta[:, None], aux_prior={"u": theta[:, None]}
+    )
+    with pytest.raises(ValueError, match="cannot have a by= variable"):
+        gamfit.fit(data, f"y ~ s(t, by={by}, bs='duchon')", latents={"t": latent})

@@ -702,6 +702,9 @@ pub(super) fn prepare_standard_latent_coord(
     )))
 }
 
+/// The columns that a smooth reads its points from. A `by=` variable multiplies the smooth or
+/// splits it into one for each level, and then the design does not move with its points as the
+/// basis does, so such a smooth has none.
 pub(super) fn smooth_basis_feature_cols_for_latent(
     basis: &gam_terms::smooth::SmoothBasisSpec,
 ) -> Option<Vec<usize>> {
@@ -719,13 +722,9 @@ pub(super) fn smooth_basis_feature_cols_for_latent(
         | gam_terms::smooth::SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
             Some(feature_cols.clone())
         }
-        gam_terms::smooth::SmoothBasisSpec::BySmooth { smooth, .. } => {
-            smooth_basis_feature_cols_for_latent(smooth)
-        }
-        gam_terms::smooth::SmoothBasisSpec::ByVariable { inner, .. }
-        | gam_terms::smooth::SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            smooth_basis_feature_cols_for_latent(inner)
-        }
-        gam_terms::smooth::SmoothBasisSpec::FactorSmooth { .. } => None,
+        gam_terms::smooth::SmoothBasisSpec::BySmooth { .. }
+        | gam_terms::smooth::SmoothBasisSpec::ByVariable { .. }
+        | gam_terms::smooth::SmoothBasisSpec::FactorSumToZero { .. }
+        | gam_terms::smooth::SmoothBasisSpec::FactorSmooth { .. } => None,
     }
 }

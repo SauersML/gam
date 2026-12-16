@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, overload
 from ._binding import extension_status
 from ._binding import rust_module as rust_module
 from ._calibrated_slope import CtnStage1 as CtnStage1
-from .errors import FormulaError
+from .errors import DataError, FormulaError
 from ._fit_request import fit_request, fit_table
 from ._model import Model
 from ._response_geometry import ResponseGeometryModel
@@ -719,9 +719,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
 
         return JointEventModel(rust_module().loads_joint_event_model(model_bytes))
     if kind != "gam":
-        from .errors import SchemaMismatchError
-
-        raise SchemaMismatchError(
+        raise DataError(
             f"this is a saved model of kind {kind!r}; gamfit.loads reads saved "
             "GAM, multinomial, response-geometry and joint event models"
         )

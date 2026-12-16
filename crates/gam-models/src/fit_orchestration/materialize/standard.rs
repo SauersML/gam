@@ -108,7 +108,8 @@ pub(crate) fn materialize_standard<'a>(
                     .is_some_and(|cols| cols == coord.feature_cols)
             })
             .ok_or_else(|| {
-                "latent-coordinate smooth term disappeared during formula materialization"
+                "the smooth of a latent cannot have a by= variable: the search moves the points \
+                 along the derivative of the smooth alone"
                     .to_string()
             })?;
         coord.term_index = gam_problem::SmoothTermIdx::new(resolved_idx);

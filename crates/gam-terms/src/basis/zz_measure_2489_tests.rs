@@ -23,7 +23,6 @@ use super::sphere_half_angle::{
 };
 use super::sphere_kernels::{wahba_sphere_kernel_derivative_dhav_kind, wahba_sphere_kernel_kind};
 use super::sphere_spec::SphereWahbaKernel;
-use ndarray::{Array2, array};
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
 

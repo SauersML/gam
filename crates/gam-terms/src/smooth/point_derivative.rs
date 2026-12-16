@@ -74,7 +74,9 @@ impl DesignPointDerivative {
         metadata: &BasisMetadata,
         points: ArrayView2<'_, f64>,
     ) -> Result<Self, BasisError> {
-        if let BasisMetadata::Pca { basis_matrix, .. } = metadata {
+        if let (BasisMetadata::Pca { basis_matrix, .. }, SmoothBasisSpec::Pca { .. }) =
+            (metadata, spec)
+        {
             let shape = (points.nrows(), basis_matrix.nrows(), basis_matrix.ncols());
             return Ok(Self {
                 partials: Array3::from_shape_fn(shape, |(_, axis, column)| {
@@ -152,6 +154,8 @@ impl DesignPointDerivative {
 }
 
 impl<'a> Realization<'a> {
+    /// `metadata` alone does not say what was built: that of a smooth with a `by=` variable is the
+    /// one of the basis inside it.
     fn new(spec: &SmoothBasisSpec, metadata: &'a BasisMetadata) -> Result<Self, BasisError> {
         // The order of a penalty plays no part in a design.
         let no_penalty = 0;
@@ -182,7 +186,7 @@ impl<'a> Realization<'a> {
                     knots,
                     identifiability_transform,
                 },
-                _,
+                SmoothBasisSpec::BSpline1D { .. },
             ) => {
                 let basis = CubicRegressionBasis::new(knots.clone())?;
                 (FixedBasis::CubicRegression(basis), 1.0, identifiability_transform)
@@ -196,7 +200,7 @@ impl<'a> Realization<'a> {
                     identifiability_transform,
                     ..
                 },
-                _,
+                SmoothBasisSpec::TensorBSpline { .. },
             ) => {
                 let margin = |axis: usize| {
                     let (knots, degree) = (&knots[axis], degrees[axis]);
@@ -229,7 +233,8 @@ impl<'a> Realization<'a> {
                     spectral_basis,
                     ..
                 },
-                _,
+                // A thin-plate smooth with few centers becomes a Duchon smooth.
+                SmoothBasisSpec::Duchon { .. } | SmoothBasisSpec::ThinPlate { .. },
             ) if aniso_log_scales.iter().flatten().all(|&eta| eta == 0.0) => {
                 let standardized =
                     |length| input_scale.to_standardized_units(length).standardized_value();
@@ -273,7 +278,7 @@ impl<'a> Realization<'a> {
                     input_scale,
                     aniso_log_scales,
                 },
-                _,
+                SmoothBasisSpec::Matern { .. },
             ) if periodic.iter().flatten().all(Option::is_none) => {
                 let stretch: Vec<f64> = match aniso_log_scales {
                     Some(etas) => etas.iter().map(|eta| eta.exp()).collect(),
@@ -516,6 +521,8 @@ mod tests {
             ("matern(x, z, centers=8, nu=0.5, length_scale=0.6)", "cone point"),
             ("sphere(lat, lon, centers=12, penalty_order=1)", "cone point"),
             ("s(x, z)", "not into this thin_plate smooth"),
+            ("s(x, bs=cr, by=w)", "not into this by_variable smooth"),
+            ("duchon(x, centers=9, by=w)", "not into this by_variable smooth"),
         ] {
             let spec = spec(term);
             let refused = derivative(&data, &spec, &build(&data, &spec).1);

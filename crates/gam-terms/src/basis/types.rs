@@ -920,7 +920,7 @@ pub(crate) use sphere_half_angle::{
 pub(crate) use sphere_kernels::{
     wahba_sphere_kernel_derivative_dhav_kind, wahba_sphere_kernel_hessian_exists_at_coincidence,
     wahba_sphere_kernel_kind, wahba_sphere_kernel_second_derivative_dhav_kind,
-    wahba_sphere_kernel_simd_kind, wahba_sphere_kernel_sobolev_derivative_dhav,
+    wahba_sphere_kernel_simd_kind,
 };
 
 pub(crate) use sphere_spectral::sobolev_s2_truncated_coefficients;

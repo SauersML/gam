@@ -1171,27 +1171,23 @@ fn competing_risks_cif<'py>(
         .iter()
         .map(|hazard| hazard.as_array().to_owned())
         .collect::<Vec<_>>();
-    let (cif, overall_survival) = detach_typed_py_result(
+    let result = detach_typed_py_result(
         py,
         "competing_risks_cif",
         move || {
-            let result = gam::families::survival::assemble_competing_risks_cif_from_endpoints(
+            gam::families::survival::assemble_competing_risks_cif_from_endpoints(
                 times.view(),
                 &cumulative_hazards,
             )
-            .map_err(|error| {
-                category_error(error.failure_category().error_category(), error.to_string())
-            })?;
-            let endpoints = result.cif.iter().map(|cif| cif.view()).collect::<Vec<_>>();
-            let cif = ndarray::stack(Axis(0), &endpoints)
-                .map_err(|error| DataError::new_err(error.to_string()))?;
-            Ok((cif, result.overall_survival))
         },
-        std::convert::identity,
+        |error| category_error(error.failure_category().error_category(), error.to_string()),
     )?;
+    let endpoints = result.cif.iter().map(|cif| cif.view()).collect::<Vec<_>>();
+    let cif = ndarray::stack(Axis(0), &endpoints)
+        .map_err(|error| DataError::new_err(error.to_string()))?;
     Ok((
         cif.into_pyarray(py).unbind(),
-        overall_survival.into_pyarray(py).unbind(),
+        result.overall_survival.into_pyarray(py).unbind(),
     ))
 }
 
