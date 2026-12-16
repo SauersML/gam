@@ -103,6 +103,8 @@
     `extras` are gone, and `dataclasses.asdict(summary)` gives a dict. `gam summary --json`
     writes every field, `null` or an empty list where it left the field out before, and the
     covariance as a list of rows in `covariance`, not in `covariance_n` and `covariance_flat`.
+  - `difference_smooth` returns a table of the kind the model was fitted on, or of any
+    `return_type` that `predict` knows. It gave pandas for all of them but `"list"`, which is gone.
   - `competing_risks_cif` takes a mapping from names to predictions only; the sequence with
     `endpoint_names=` is gone.
   - `summary()` of posterior draws is a `pandas.DataFrame` with the mean, the standard deviation

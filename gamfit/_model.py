@@ -11,7 +11,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Literal, Sequence, cast
+from typing import TYPE_CHECKING, Any, Iterator, Literal, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
@@ -92,24 +92,6 @@ class AffineDesign:
     def coefficient_slice(self) -> slice:
         """Half-open slice represented inside :attr:`coefficient_frame`."""
         return slice(self.coefficient_start, self.coefficient_stop)
-
-
-def _affine_design_from_payload(payload: Any) -> AffineDesign:
-    """Shape the Rust-owned affine payload without duplicating model math."""
-    return AffineDesign(
-        offset=payload["offset"],
-        matrix=payload["matrix"],
-        coefficients=payload["coefficients"],
-        coefficient_frame=cast(AffineCoefficientFrame, payload["coefficient_frame"]),
-        coefficient_start=int(payload["coefficient_start"]),
-        coefficient_stop=int(payload["coefficient_stop"]),
-        covariance_conditional=payload["covariance_conditional"],
-        covariance_smoothing_corrected=payload[
-            "covariance_smoothing_corrected"
-        ],
-        covariance_frequentist=payload["covariance_frequentist"],
-        eta_gradient=payload["eta_gradient"],
-    )
 
 
 class Model:
@@ -1001,8 +983,7 @@ class Model:
         representation and are rejected explicitly.
         """
         rows, _ = self._table(data)
-        payload = rust_module().affine_design_table(self._prediction_model, rows)
-        return _affine_design_from_payload(payload)
+        return AffineDesign(**rust_module().affine_design_table(self._prediction_model, rows))
 
     def difference_smooth(
         self,
@@ -1025,8 +1006,11 @@ class Model:
         The first row of ``data`` says where the other columns are held; one that
         it lacks is held at its first level, at zero, or in the middle of its
         training range.
+
+        The result has one row per point of ``view`` and pair of levels, as a table of the
+        kind the model was fitted on, or of ``return_type``.
         """
-        rows_out = rust_module().difference_smooth_rows(
+        rows = rust_module().difference_smooth_rows(
             self._prediction_model,
             view,
             group,
@@ -1040,13 +1024,8 @@ class Model:
             group_means,
             None if data is None else self._table(data)[0],
         )
-        if return_type == "list":
-            return rows_out
-        try:
-            import pandas as pd
-        except ImportError as exc:
-            raise ImportError("pandas is required for DataFrame output; install pandas or set return_type='list'") from exc
-        return pd.DataFrame(rows_out)
+        columns = {name: [row[name] for row in rows] for name in rows[0]}
+        return self._output_table(columns, "", return_type, None, None)
 
     def save(self, path: str | Path) -> None:
         """Serialise the fitted model to ``path``.
