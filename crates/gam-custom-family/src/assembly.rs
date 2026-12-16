@@ -1846,10 +1846,8 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
                     spec,
                     block_idx,
                     |x_dyn, _| {
-                        let w = certify_finite_working_weights(working_weights)?;
-                        let (xtwx, _) = weighted_normal_equations(x_dyn, w, None)?;
                         diagonal_design = Some(x_dyn.clone());
-                        Ok(xtwx)
+                        weighted_normal_equations(x_dyn, working_weights)
                     },
                 )?,
                 BlockWorkingSet::ExactNewton {
@@ -1907,7 +1905,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
                                         "missing dynamic design for block {block_idx} diagonal fixed-point correction"
                                     )
                                 })?;
-                        let wwork = certify_finite_working_weights(working_weights)?;
                         let n = x_dyn.nrows();
 
                         let mut d_eta = x_dyn.matrixvectormultiply(direction);
@@ -1947,7 +1944,7 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
                         let correction_mat = diagonal_block_hessian_drift(
                             x_dyn,
                             &dw,
-                            d_design.as_ref().map(|dx| (dx, wwork)),
+                            d_design.as_ref().map(|dx| (dx, working_weights)),
                         )?;
                         Ok(Some(DriftDerivResult::Dense(correction_mat)))
                     }
@@ -2469,11 +2466,7 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
             family.inner_joint_workspace_gradient_available(specs),
             None,
         )?
-        .1
-        .ok_or_else(|| CustomFamilyError::Optimization {
-            context: "constrained Laplace normalizer gradient",
-            reason: "the family publishes no joint likelihood gradient at the mode".to_string(),
-        })?,
+        .1,
     };
     let mut certified_score = score;
     if family.joint_jeffreys_term_required()
@@ -2753,14 +2746,12 @@ pub struct BlockwiseInnerResult {
     pub penalty_value: f64,
     pub cycles: usize,
     pub converged: bool,
-    /// The blockwise loop's terminal decision variables. Unlike `kkt_residual`
+    /// The solve's terminal decision variables. Unlike `kkt_residual`
     /// below, this is populated whether or not the solve converged — it is the
     /// diagnostic a non-convergence refusal needs, and it is NEVER an IFT input.
     pub terminal_convergence_state: Option<gam_problem::InnerConvergenceTerminalState>,
     /// Spec name of the block carrying the largest unresolved KKT residual when
-    /// the exact joint Newton route stopped without certifying, from its KKT
-    /// refusal report; `None` for a certified mode and for routes that build no
-    /// such report. The terminal `kkt_residual` is `None` off a converged
+    /// the solve stopped without certifying; `None` for a certified mode. The terminal `kkt_residual` is `None` off a converged
     /// iterate by design, so this is the only record of which block held the
     /// refusal (gam#2943).
     pub terminal_carrying_block: Option<String>,
@@ -2774,8 +2765,7 @@ pub struct BlockwiseInnerResult {
     pub joint_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     /// Projected KKT residual at the converged inner iterate, propagated to
     /// the unified evaluator's `InnerAssembly::kkt_residual` for the
-    /// outer REML/LAML scoring path. `None` when the solver path doesn't
-    /// produce a typed KKT diagnostic (blockwise NR fallback, eager-stop).
+    /// outer REML/LAML scoring path. `None` when the solve did not converge.
     pub kkt_residual: Option<ProjectedKktResidual>,
     /// Active linear-inequality constraint rows at the converged inner
     /// iterate. When `Some`, the unified evaluator builds the

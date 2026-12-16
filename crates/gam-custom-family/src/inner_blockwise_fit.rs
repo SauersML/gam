@@ -3,7 +3,6 @@
 //! `outer_objective.rs` by concern (#1145). Re-exported via
 //! `custom_family` so existing paths stay stable.
 
-use super::blockwise_solve::BlockWorkingSetUpdaterExt;
 use super::*;
 
 mod exact_joint_fit;
@@ -30,34 +29,6 @@ impl InnerFitProduct {
     }
 }
 
-/// Ownership boundary for the authoritative coupled exact-joint engine.
-///
-/// The outer driver owns route selection and common setup. Once it selects the
-/// exact-joint route, this carrier transfers the complete initialized inner
-/// state to that engine; the engine always returns a complete inner result and
-/// never falls through to the distinct coordinate/blockwise algorithm.
-struct ExactJointFitContext<'a, F> {
-    family: &'a F,
-    specs: &'a [ParameterBlockSpec],
-    block_log_lambdas: &'a [Array1<f64>],
-    options: &'a BlockwiseFitOptions,
-    states: Vec<ParameterBlockState>,
-    s_lambdas: Vec<Array2<f64>>,
-    penalty_roots: BlockPenaltyRoots,
-    joint_bundle: Option<&'a gam_problem::JointPenaltyBundle>,
-    inner_tol: f64,
-    inner_max_cycles: usize,
-    current_log_likelihood: f64,
-    cached_eval: Option<FamilyEvaluation>,
-    cached_joint_gradient: Option<Array1<f64>>,
-    cached_joint_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    cached_joint_hessian_source: Option<JointHessianSource>,
-    objective_state: crate::assembly::InnerObjectiveState,
-    joint_workspace_requested: bool,
-    joint_pcg_attempt: gam_linalg::pcg::PcgAttempt,
-    total_joint_n: usize,
-    product: InnerFitProduct,
-}
 pub(crate) struct ExactJointModeCurvatureCertificate {
     pub(crate) workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     pub(crate) minimum_whitened_eigenvalue: f64,
@@ -323,22 +294,16 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
         None
     };
     // Only the multipliers of the tight rows read the gradient.
-    let likelihood_gradient = match active_constraints {
+    let stationarity_rhs = match active_constraints {
         Some(_) => {
-            crate::joint_newton::load_joint_gradient_evaluation(
+            let (_, likelihood_gradient, _, _) = crate::joint_newton::load_joint_gradient_evaluation(
                 family,
                 specs,
                 options,
                 states,
                 false,
                 workspace.clone(),
-            )?
-            .1
-        }
-        None => None,
-    };
-    let stationarity_rhs = match likelihood_gradient {
-        Some(likelihood_gradient) if likelihood_gradient.len() == total_p => {
+            )?;
             let beta = flatten_state_betas(states, specs);
             let mut rhs = &likelihood_gradient
                 - &crate::covariance::apply_joint_block_penalty(
@@ -348,12 +313,12 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
                     0.0,
                     joint_bundle,
                 );
-            if let Some(score) = jeffreys_score.filter(|score| score.len() == total_p) {
+            if let Some(score) = jeffreys_score {
                 rhs += &score;
             }
             Some(rhs)
         }
-        _ => None,
+        None => None,
     };
     let hessian = assemble_true_joint_objective_hessian(
         likelihood_hessian,
@@ -609,9 +574,7 @@ fn block_newton_rhs_rounding_band(
 }
 
 /// Whether [`single_block_simplified_newton_corrections`] covers a solve: one block, no joint
-/// penalty, no Jeffreys term, and no Hessian-vector workspace. That is exactly the solve this
-/// file runs block by block; a workspace or a second block sends a coupled family to the joint
-/// Newton path, whose frozen-curvature re-solve is gam#2973's second slice.
+/// penalty, no Jeffreys term, and no Hessian-vector workspace.
 pub(crate) fn single_block_newton_region_probe_applies<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -630,11 +593,9 @@ pub(crate) fn single_block_newton_region_probe_applies<
 
 /// The Newton-region probe of a single-block coefficient solve at `predictor` (gam#2973).
 ///
-/// `Δ⁰` is the block's own update step at `x⁰` — the step this file's cycle takes before any
-/// trust-region truncation or line search — and `Δ̄¹` is the same update step at `x¹ = x⁰ + Δ⁰`
+/// `Δ⁰` is the block's Newton step at `x⁰` and `Δ̄¹` is the same step at `x¹ = x⁰ + Δ⁰`
 /// with the exact-Newton curvature frozen at `x⁰`, which is Deuflhard's simplified correction.
-/// Both go through [`ExactNewtonBlockUpdater`], so the penalty, the linear constraints and the
-/// stabilized solve are the ones the solver uses. A block that does not publish exact-Newton
+/// Both go through [`ExactNewtonBlockUpdater`]. A block that does not publish exact-Newton
 /// curvature has no frozen curvature to reuse and is refused.
 pub(crate) fn single_block_simplified_newton_corrections<
     F: CustomFamily + Clone + Send + Sync + 'static,
@@ -904,125 +865,15 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
     warm_start: Option<&ConstrainedWarmStart>,
     product: InnerFitProduct,
 ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-    // Inner-blockwise prelude waypoints. At large-scale n the cold-start
-    // path between function entry and the first PIRLS/JN cycle-summary
-    // log can run for many minutes (sometimes hours) silently while
-    // row-kernel workspace builds run. Emit a `[STAGE] PIRLS/inner`
-    // line at each transition so the next failed run pinpoints which
-    // named step holds time. Gated on large-scale n so small-fit
-    // tests stay quiet.
-    let inner_started = std::time::Instant::now();
     let mut states = buildblock_states(family, specs)?;
     refresh_all_block_etas(family, specs, &mut states)?;
     let total_joint_p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    let total_joint_n = joint_observation_count(&states);
-    const INNER_PRELUDE_LOG_MIN_N: usize = 100_000;
-    let prelude_log = total_joint_n >= INNER_PRELUDE_LOG_MIN_N;
-    if prelude_log {
-        log::debug!(
-            "[STAGE] PIRLS/inner step=buildblock_states+refresh_etas elapsed={:.3}s n={} p={} blocks={}",
-            inner_started.elapsed().as_secs_f64(),
-            total_joint_n,
-            total_joint_p,
-            specs.len(),
-        );
-    }
-    // An operator-served inner solve tries preconditioned CG within the dense
-    // route's cost before it materializes the Hessian (gam#2900).
-    let joint_pcg_attempt =
-        JointHessianWork::row_pullback(total_joint_n as u64, total_joint_p as u64)
-            .pcg_attempt(total_joint_p);
-    let has_workspace_source = family.inner_coefficient_hessian_hvp_available(specs);
-    // When the family declares its likelihood blocks UNCOUPLED
-    // (`∂²L/∂β_a∂β_b = 0` for every a ≠ b) the joint penalized objective is
-    // fully separable across blocks: the joint Hessian is exactly
-    // block-diagonal and each block carries only its own penalty. On a
-    // separable objective block-coordinate descent solves each block's
-    // (possibly inequality-constrained) subproblem to its own exact optimum —
-    // it IS the joint solve, and each block gets its OWN trust radius, its OWN
-    // active-set QP, and its OWN KKT certificate.
-    //
-    // Forcing the coupled joint-Newton onto such a problem instead couples two
-    // independent blocks under ONE shared trust radius and ONE concatenated
-    // KKT residual. That is actively harmful when the blocks differ sharply in
-    // conditioning — the competing-risks twin time-basis fit (#1025) is the
-    // canonical case: two cause-specific baselines share the same I-spline
-    // evaluated at the same event times, but one cause sits near its
-    // monotonicity-constraint boundary with an O(1e5) hazard-derivative
-    // gradient while the other is interior. The shared globalization cannot
-    // satisfy both blocks' KKT conditions at once; the joint residual stalls
-    // far above tolerance, the inner solve burns its whole cycle budget on
-    // every outer ρ-eval, and the fit only survives by falling through to the
-    // block-coordinate path anyway (which then converges in a handful of
-    // cycles). Route uncoupled multi-block specs straight to that exact
-    // separable path. Uncoupled families are routed to blockwise before a joint
-    // solve starts, so this stops the engine from attempting — and grinding on
-    // — a joint solve it was never required to run.
-    //
-    // Single-block families and genuinely coupled multi-block families are
-    // unaffected: the former never had cross-block coupling to begin with, the
-    // latter still take the joint path (their objective is NOT separable, so
-    // block-coordinate descent would drop the cross-block ∂²L/∂β_a∂β_b
-    // curvature).
-    //
-    // An armed joint Jeffreys term Φ = ½ log|I(β)| is a joint objective term
-    // that only the joint path carries: its score ∇Φ enters the joint Newton
-    // stationarity `∇L − Sβ + ∇Φ = 0`, while the block-coordinate cycle
-    // below iterates the bare `∇L − Sβ`. The outer value prices −Φ at the
-    // returned β, so a blockwise mode would be the unarmed stationary point
-    // and the envelope ρ-gradient would not be the derivative of the value
-    // (gam#3371). Whenever the family arms Φ and a joint Hessian exists, the
-    // joint path owns the solve, single-block and separable alike.
-    let blocks_separable = specs.len() >= 2 && family.likelihood_blocks_uncoupled();
-    let jeffreys_armed = family.joint_jeffreys_term_required();
-    let joint_engine_owns_the_solve = jeffreys_armed
-        || ((specs.len() >= 2 || has_workspace_source) && !blocks_separable);
-    let joint_workspace_requested = joint_engine_owns_the_solve && has_workspace_source;
-    // Row-measure consistency for the outer-score subsample (gam#1135 HT path).
-    //
-    // `BlockwiseFitOptions::outer_score_subsample` carries a per-row
-    // Horvitz–Thompson reweighting. The inner β-solve has several likelihood
-    // evaluators that must all agree on ONE row measure for the trust-region
-    // ratio `ρ = [F(β) − F(β+δ)] / [−g·δ − ½δᵀHδ]` to be valid:
-    //
-    //   * the coefficient line search, which ALWAYS evaluates
-    //     `log_likelihood_only_with_options` and so applies the subsample
-    //     whenever it is present in `options`;
-    //   * the joint Hessian, built via
-    //     `exact_newton_joint_hessian_workspace_with_options` (HT) when the
-    //     workspace path is engaged;
-    //   * the entry/reload base objective + gradient from
-    //     `load_joint_gradient_evaluation`, which only honours the subsample
-    //     through its workspace branch — guarded by
-    //     `inner_joint_workspace_gradient_available`. A family that does NOT
-    //     advertise that capability (e.g. GaussianLocationScale) falls through
-    //     to `family.evaluate` / `exact_newton_joint_gradient_evaluation`, which
-    //     ignore `options` and score the FULL data.
-    //
-    // When the base objective is full-data but the line search is HT, the
-    // trust-region numerator compares `F_full(β)` against `F_HT(β+δ)`. The two
-    // differ by a β-independent constant (the HT-vs-full log-likelihood gap), so
-    // `actual_reduction` stays pinned at that constant even as the step shrinks
-    // to machine ε — every attempt rejects, the radius collapses, and the inner
-    // solve exits non-converged. That cascades to "no candidate seeds passed
-    // outer startup validation" and the whole fit fails — the manifestation is a
-    // GaussianLocationScale fit with an outer-score subsample installed (manual
-    // or auto-installed at scale) that cannot complete its final inner refit.
-    //
-    // The subsample is an OUTER-score variance-reduction device, consumed by the
-    // outer ψ/ρ derivative path (`psi_hyper`); β̂(ρ) itself must stay the
-    // unbiased full-data optimum unless the family can run a FULLY HT-consistent
-    // inner solve. It can do so exactly when its entry ll+gradient also honour
-    // the subsample, i.e. `inner_joint_workspace_gradient_available` (BMS,
-    // survival marginal-slope) — there the line search, Hessian, and base
-    // objective are all HT and the contract is preserved. Otherwise (the
-    // GaussianLocationScale contract: "inner PIRLS never installs the option, so
-    // the inner solve continues to consume the exact full-data log-likelihood")
-    // the inner solve must run on full data; strip the subsample so the entry
-    // objective, gradient/Hessian, line search, and the trust-region
-    // row-measure bookkeeping all agree on the full-data measure.
-    let inner_consumes_subsample =
-        joint_workspace_requested && family.inner_joint_workspace_gradient_available(specs);
+    // The line search always applies `outer_score_subsample`, so the solve may see it
+    // only when its gradient and Hessian apply it too, which is what a workspace
+    // gradient does. Otherwise the trust region would compare the full-data objective
+    // with the reweighted one, a constant apart, and reject every step (gam#1135).
+    let inner_consumes_subsample = family.inner_coefficient_hessian_hvp_available(specs)
+        && family.inner_joint_workspace_gradient_available(specs);
     let stripped_subsample_options;
     let options = if !inner_consumes_subsample && options.outer_score_subsample.is_some() {
         let mut cleaned = options.clone();
@@ -1033,16 +884,6 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
         options
     };
     let inner_tol = options.inner_tol;
-    let inner_max_cycles_base = options.inner_max_cycles;
-    // Per-outer-call inner-cycle cap. The earlier "adaptive inner cycle
-    // cap" doubled this mid-loop on plateaus, but that turned out to be
-    // the wrong response to stalled descent (descent ratios pinned at
-    // ~0.999 paired with a sub-tolerance objective change is the
-    // no-descent signal, not a "give Newton more cycles" signal). The
-    // plateau-flat-objective convergence certificate in the inner-cycle
-    // body now handles that case directly, so the cap stays fixed at the
-    // baseline for the lifetime of this outer call.
-    let inner_max_cycles = inner_max_cycles_base.max(1);
     let joint_bundle: Option<&gam_problem::JointPenaltyBundle> = options.joint_penalties.as_deref();
     if let Some(bundle) = joint_bundle {
         for (i, spec) in bundle.specs().iter().enumerate() {
@@ -1057,31 +898,13 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
         assert_eq!(bundle.specs().len(), bundle.log_lambdas().len());
     }
     // The penalty as one function (#2954): every value, increment and curvature
-    // below reads these roots. Each block's roots depend only on that block's
-    // penalties, so they are formed on rayon workers; the coordinate-descent and
-    // line-search loops below stay strictly serial because each accepted block
-    // update changes the state seen by later blocks.
-    let s_lambdas_started = std::time::Instant::now();
+    // below reads these roots.
     let penalty_roots = BlockPenaltyRoots::new(specs, block_log_lambdas, joint_bundle)?;
     let s_lambdas = penalty_roots.s_lambdas().to_vec();
-    if prelude_log {
-        log::debug!(
-            "[STAGE] PIRLS/inner step=penalty roots elapsed={:.3}s blocks={} (since inner-start={:.3}s)",
-            s_lambdas_started.elapsed().as_secs_f64(),
-            specs.len(),
-            inner_started.elapsed().as_secs_f64(),
-        );
-    }
     let objective_state =
         crate::assembly::InnerObjectiveState::new(family, block_log_lambdas, joint_bundle);
-    // A cached mode that is refused ONLY because the augmentation strength moved
-    // is the coefficient-objective homotopy doing exactly what it exists to do,
-    // and it used to be the silent case that broke it (#2612): the ρ half is
-    // constant along that path, so before the strength joined the state the
-    // whole equality answered `true` at every waypoint and the corrector was
-    // skipped whenever the incoming mode happened to still read PSD. Saying so
-    // makes a homotopy that is tracking its branch distinguishable, in the run
-    // record, from one that is not.
+    // A mode refused only because the Jeffreys strength moved is the coefficient
+    // homotopy tracking its branch (#2612); the run record says so.
     if let Some(cached) = warm_start.and_then(|seed| seed.cached_inner.as_ref())
         && cached.objective_state.jeffreys_strength() != objective_state.jeffreys_strength()
     {
@@ -1093,7 +916,6 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
             objective_state.jeffreys_strength(),
         );
     }
-    let mut cached_active_sets: Vec<Option<Vec<usize>>> = vec![None; specs.len()];
     if let Some(seed) = warm_start
         && seed.block_beta.len() == states.len()
         && seed.active_sets.len() == states.len()
@@ -1117,105 +939,72 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
             for (state, beta_seed) in states.iter_mut().zip(&seed.block_beta) {
                 state.beta.assign(beta_seed);
             }
-            cached_active_sets = seed.active_sets.clone();
             refresh_all_block_etas(family, specs, &mut states)?;
             let local_ranges = block_param_ranges(specs);
             let block_constraints = collect_block_linear_constraints(family, &states, specs)?;
-            let joint_constraints = assemble_joint_linear_constraints(
+            let active_face = assemble_active_constraint_block(
                 &block_constraints,
+                &crate::blockwise_solve::widen_active_sets_to_tight_face(
+                    &block_constraints,
+                    &states,
+                    &seed.active_sets,
+                )?,
                 &local_ranges,
                 total_joint_p,
-            )?;
-            let mode_active_block = if joint_constraints.is_some() {
-                let tight_sets = crate::blockwise_solve::widen_active_sets_to_tight_face(
-                    &block_constraints,
-                    &states,
-                    &cached_active_sets,
-                )?;
-                assemble_active_constraint_block(
-                    &block_constraints,
-                    &tight_sets,
-                    &local_ranges,
-                    total_joint_p,
-                )
-            } else {
-                None
-            };
-            let mut cached_mode_acceptable = true;
-            let mut certified_workspace = None;
-            if has_workspace_source
-                || family.exact_newton_joint_hessian_with_specs(&states, specs)?.is_some()
-            {
-                match exact_joint_mode_curvature_certificate(
-                    family,
-                    &states,
-                    specs,
-                    options,
-                    &local_ranges,
-                    &s_lambdas,
-                    joint_bundle,
-                    total_joint_p,
-                    mode_active_block.as_ref(),
-                ) {
-                    Ok(certificate) => {
-                        cached_mode_acceptable = !certificate.has_resolvable_negative_curvature();
-                        let minimum_whitened_eigenvalue = certificate.minimum_whitened_eigenvalue;
-                        let numerical_floor = certificate.numerical_floor;
-                        certified_workspace = certificate.workspace;
-                        if !cached_mode_acceptable {
-                            log::debug!(
-                                "[PIRLS/joint-Newton warm-start] refused cached same-rho inner mode: fresh returned-mode curvature lambda_min={:.6e} < -floor={:.6e}; retaining beta only as an uncertified solver seed",
-                                minimum_whitened_eigenvalue,
-                                numerical_floor,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        cached_mode_acceptable = false;
-                        certified_workspace = None;
-                        log::debug!(
-                            "[PIRLS/joint-Newton warm-start] refused cached same-rho inner mode because fresh returned-mode curvature could not be certified ({error}); retaining beta only as an uncertified solver seed"
-                        );
-                    }
+            );
+            match exact_joint_mode_curvature_certificate(
+                family,
+                &states,
+                specs,
+                options,
+                &local_ranges,
+                &s_lambdas,
+                joint_bundle,
+                total_joint_p,
+                active_face.as_ref(),
+            ) {
+                Ok(certificate) if !certificate.has_resolvable_negative_curvature() => {
+                    return Ok(BlockwiseInnerResult {
+                        cone_normalizer: None,
+                        solved_inner_tol: cached.solved_inner_tol,
+                        block_states: states,
+                        terminal_working_sets: cached.terminal_working_sets.clone(),
+                        terminal_likelihood_score: cached.terminal_likelihood_score.clone(),
+                        active_sets: normalize_active_sets(seed.active_sets.clone()),
+                        log_likelihood: cached.log_likelihood,
+                        penalty_value: cached.penalty_value,
+                        cycles: cached.cycles,
+                        converged: cached.converged,
+                        terminal_convergence_state: None,
+                        terminal_carrying_block: None,
+                        block_logdet_h: if product.requires_laplace_artifacts() {
+                            cached.block_logdet_h
+                        } else {
+                            None
+                        },
+                        block_logdet_s: if product.requires_laplace_artifacts() {
+                            cached.block_logdet_s
+                        } else {
+                            None
+                        },
+                        s_lambdas,
+                        joint_workspace: certificate.workspace,
+                        kkt_residual: cached.kkt_residual.clone(),
+                        active_constraints: cached.active_constraints.clone(),
+                        // Equal to `cached.objective_state` by the guard above.
+                        objective_state,
+                    });
                 }
-            }
-            if cached_mode_acceptable {
-                log::debug!(
-                    "[PIRLS/joint-Newton warm-start] reused cached same-rho inner mode | cycles={} product={product:?} logdet_h={:?} logdet_s={:?}",
-                    cached.cycles,
-                    cached.block_logdet_h,
-                    cached.block_logdet_s,
-                );
-                return Ok(BlockwiseInnerResult {
-                    cone_normalizer: None,
-                    solved_inner_tol: cached.solved_inner_tol,
-                    block_states: states,
-                    terminal_working_sets: cached.terminal_working_sets.clone(),
-                    terminal_likelihood_score: cached.terminal_likelihood_score.clone(),
-                    active_sets: normalize_active_sets(cached_active_sets),
-                    log_likelihood: cached.log_likelihood,
-                    penalty_value: cached.penalty_value,
-                    cycles: cached.cycles,
-                    converged: cached.converged,
-                    terminal_convergence_state: None,
-                    terminal_carrying_block: None,
-                    block_logdet_h: if product.requires_laplace_artifacts() {
-                        cached.block_logdet_h
-                    } else {
-                        None
-                    },
-                    block_logdet_s: if product.requires_laplace_artifacts() {
-                        cached.block_logdet_s
-                    } else {
-                        None
-                    },
-                    s_lambdas,
-                    joint_workspace: certified_workspace,
-                    kkt_residual: cached.kkt_residual.clone(),
-                    active_constraints: cached.active_constraints.clone(),
-                    // Equal to `cached.objective_state` by the guard above.
-                    objective_state,
-                });
+                Ok(certificate) => log::debug!(
+                    "[joint-newton] cached mode refused: lambda_min={:.6e} < -floor={:.6e}; its \
+                     beta only seeds the solve",
+                    certificate.minimum_whitened_eigenvalue,
+                    certificate.numerical_floor,
+                ),
+                Err(error) => log::debug!(
+                    "[joint-newton] cached mode refused: its curvature could not be certified \
+                     ({error}); its beta only seeds the solve"
+                ),
             }
         }
         // Cold-start path: copy prior β where dimensions match
@@ -1228,1113 +1017,19 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
                 states[b].beta.assign(&beta_projected);
             }
         }
-        cached_active_sets = seed.active_sets.clone();
         refresh_all_block_etas(family, specs, &mut states)?;
     }
     seat_inner_start_inside_block_constraints(family, specs, &mut states)?;
-    // The spec-aware form is the one every coupled family implements: a family whose
-    // cross-block curvature needs the realized designs declares nothing else. A
-    // non-finite entry at the start is a fault of the declared derivative (gam#1088);
-    // one that emerges as the solve moves is a property of this rho and ends the solve
-    // by name.
-    let declared_joint_source = if has_workspace_source {
-        None
-    } else {
-        family
-            .exact_newton_joint_hessian_with_specs(&states, specs)?
-            .map(|hessian| {
-                let source = JointHessianSource::Dense(symmetrized_square_matrix(
-                    hessian,
-                    total_joint_p,
-                    "joint Newton declared Hessian shape mismatch",
-                )?);
-                joint_hessian_source_finite_check(&source)?;
-                Ok::<_, CustomFamilyError>(source)
-            })
-            .transpose()?
-    };
-    let has_joint_exacthessian = has_workspace_source || declared_joint_source.is_some();
-    let use_joint_newton = has_joint_exacthessian && joint_engine_owns_the_solve;
-    let load_joint_started = std::time::Instant::now();
-    if prelude_log {
-        log::debug!(
-            "[STAGE] PIRLS/inner step=load_joint_gradient_evaluation begin use_joint_newton={} joint_workspace_requested={} (since inner-start={:.3}s)",
-            use_joint_newton,
-            joint_workspace_requested,
-            inner_started.elapsed().as_secs_f64(),
-        );
-    }
-    let (current_log_likelihood, mut cached_eval, cached_joint_gradient, cached_joint_workspace) =
-        if use_joint_newton {
-            let (log_likelihood, gradient, eval, workspace) = load_joint_gradient_evaluation(
-                family,
-                specs,
-                options,
-                &states,
-                joint_workspace_requested,
-                None,
-            )?;
-            (log_likelihood, eval, gradient, workspace)
-        } else {
-            let eval = family.evaluate(&states)?;
-            let log_likelihood = eval.log_likelihood;
-            (log_likelihood, Some(eval), None, None)
-        };
-    if prelude_log {
-        log::debug!(
-            "[STAGE] PIRLS/inner step=load_joint_gradient_evaluation end elapsed={:.3}s log_likelihood={:.6e} has_gradient={} has_workspace={}",
-            load_joint_started.elapsed().as_secs_f64(),
-            current_log_likelihood,
-            cached_joint_gradient.is_some(),
-            cached_joint_workspace.is_some(),
-        );
-    }
-    // Validate the one authoritative curvature source at the inner-solve
-    // boundary. Workspace families must use that exact source here and in
-    // cycle 0; asking `family.evaluate` for block Hessians would assemble the
-    // same CTN rowwise-Kronecker Gram a second time at the same beta. Families
-    // without a workspace retain the generic block-Hessian guard.
-    let validate_started = std::time::Instant::now();
-    let cached_joint_hessian_source = if joint_workspace_requested {
-        let workspace = cached_joint_workspace.as_ref().ok_or_else(|| {
-            "joint Newton requested an exact Hessian workspace, but gradient loading retained none"
-                .to_string()
-        })?;
-        Some(
-            exact_newton_joint_hessian_source_from_workspace(
-                workspace,
-                total_joint_p,
-                MaterializationIntent::InnerSolve,
-                "joint Newton inner prevalidation Hessian source",
-            )?
-            .ok_or_else(|| {
-                "joint Newton exact Hessian workspace supplied no inner-solve curvature source"
-                    .to_string()
-            })?,
-        )
-    } else {
-        // Gradient-override families (e.g. Gaussian/Binomial location-scale,
-        // whose `exact_newton_joint_gradient_evaluation` serves the exact joint
-        // score) return no cached evaluation. Materialize it once so the
-        // non-workspace block-Hessian guard cannot be skipped (#2108 / #1820).
-        if cached_eval.is_none() {
-            cached_eval = Some(family.evaluate(&states)?);
-        }
-        if let Some(eval) = cached_eval.as_ref() {
-            validate_block_hessians_finite(eval)?;
-        }
-        declared_joint_source.filter(|_| use_joint_newton)
-    };
-    if prelude_log {
-        log::debug!(
-            "[STAGE] PIRLS/inner step=validate_block_hessians_finite elapsed={:.3}s checked={}",
-            validate_started.elapsed().as_secs_f64(),
-            cached_eval.is_some() || cached_joint_hessian_source.is_some(),
-        );
-    }
-    let penalty_started = std::time::Instant::now();
-    let mut current_penalty = penalty_roots.value_of_states(&states).value;
-    if prelude_log {
-        log::debug!(
-            "[STAGE] PIRLS/inner step=penalty value elapsed={:.3}s penalty={:.6e} (prelude_total={:.3}s)",
-            penalty_started.elapsed().as_secs_f64(),
-            current_penalty,
-            inner_started.elapsed().as_secs_f64(),
-        );
-    }
-    let mut lastobjective = -current_log_likelihood + current_penalty;
-    let mut converged = false;
-    let mut cycles_done = 0usize;
-    // The decision variables of the most recent completed cycle. Whatever cycle
-    // the loop exits on, this holds the numbers the convergence verdict was
-    // taken against, so a non-convergence refusal can name them instead of
-    // reporting only how many cycles ran.
-    let mut terminal_convergence_state: Option<gam_problem::InnerConvergenceTerminalState> = None;
-    // Pre-allocate per-block eta backup buffers to avoid O(n) allocation
-    // per block per cycle in the backtracking line search.
-    let mut eta_backups: Vec<Array1<f64>> =
-        states.iter().map(|s| Array1::zeros(s.eta.len())).collect();
-
-    // ── Joint Newton fast path ──
-    //
-    // When the family provides an exact joint Hessian (GAMLSS location-scale),
-    // solve the full (p_mu + p_ls) × (p_mu + p_ls) system in one Newton step
-    // per cycle instead of iterating between blocks. This converges quadratically
-    // (5-10 steps) instead of linearly (20-100+ blockwise cycles).
-    //
-    // Generic block-diagonal surrogate families may still fall back to
-    // blockwise iteration if the joint surrogate is unavailable. Families that
-    // advertise a real coupled joint Hessian must not: the blockwise loop only
-    // sees principal blocks, so it drops the cross-block curvature that makes
-    // the joint problem well conditioned near saturated optima.
-
-    // `last_residual_tol` mirrors the per-cycle KKT tolerance computed inside
-    // the joint-Newton loop (`inner_tol · (1 + max(‖∇L‖∞, ‖Sβ‖∞))`). It must
-    // live at function scope so both the post-converged exit block inside
-    // `if use_joint_newton` AND the post-block-fit IFT residual builder
-    // outside that branch can thread the same tolerance into the
-    // `ProjectedKktResidual::with_metadata(...)` builder. Seed at `inner_tol`
-    // so a path that skips the loop entirely (no joint-Newton, or zero
-    // cycles) still records a finite, non-NaN tolerance on the residual
-    // carrier rather than NaN.
-    let last_residual_tol: f64 = inner_tol;
-
-    if use_joint_newton {
-        return fit_exact_joint(ExactJointFitContext {
-            family,
-            specs,
-            block_log_lambdas,
-            options,
-            states,
-            s_lambdas,
-            penalty_roots,
-            joint_bundle,
-            inner_tol,
-            inner_max_cycles,
-            current_log_likelihood,
-            cached_eval,
-            cached_joint_gradient,
-            cached_joint_workspace,
-            cached_joint_hessian_source,
-            objective_state,
-            joint_workspace_requested,
-            joint_pcg_attempt,
-            total_joint_n,
-            product,
-        });
-    }
-
-    let mut cached_eval = match cached_eval {
-        Some(eval) => eval,
-        None => family.evaluate(&states)?,
-    };
-    lastobjective = -cached_eval.log_likelihood + current_penalty;
-
-    // Divergence-detection state for the blockwise loop.
-    //
-    // Some family parameterizations (e.g. BernoulliMarginalSlopeFamily with
-    // linkwiggle + scorewarp) carry a near-null direction in the joint
-    // Hessian when the link-deviation basis's empirical anchor — fixed at
-    // the rigid-pilot η₀ when the basis is constructed — drifts during
-    // PIRLS as the location/spatial blocks update η₀. The Newton step
-    // becomes dominated by that null direction and is clamped at
-    // MAX_NEWTON_STEP every cycle while β grows linearly along it; the
-    // log-likelihood stays frozen, only the penalty changes (slowly).
-    // Without an early-exit the loop runs to inner_max_cycles producing
-    // the same -loglik over and over, which at large scale (each cycle
-    // ~0.5s) burns ~50s per ρ-cost call and stacks up to a 2400s timeout.
-    //
-    // Detect the pattern and bail with `converged = false` so the cost
-    // call returns Err / +∞, BFGS κ-optim backs off the divergent ρ
-    // region, and the outer loop progresses instead of grinding.
-
-    // Per-block trust-region radius in the block's penalized-Hessian metric.
-    // Updated each cycle by `update_joint_trust_region_radius` (the same
-    // function the joint-Newton path uses) on a real model-vs-truth rho
-    // computed from each block's penalized quadratic. Using the curvature
-    // metric here avoids the same starvation mechanism fixed in the joint
-    // path: one near-null coordinate in a block must not raw-rescale every
-    // other coordinate in that block. The η-overflow safety half of the
-    // previous static `MAX_NEWTON_STEP = 20.0` is owned by the family's
-    // `max_feasible_step_size` barrier check, called by the line search below;
-    // this variable handles only the algorithmic trust-region half. The
-    // initial seed value is the family-declared safe step for a fresh fit; the
-    // function then adapts it freely (clamped to [1e-12, 1e6] by the function
-    // itself, same as the joint path).
-    const BLOCK_NEWTON_STEP_INITIAL: f64 = 20.0;
-    let mut block_max_step: Vec<f64> = vec![BLOCK_NEWTON_STEP_INITIAL; specs.len()];
-
-    let mut prev_log_likelihood_for_divergence_check = cached_eval.log_likelihood;
-    // Frozen-loglik streak rides the shared window discipline
-    // (loop_guard::FlatStreak, #968); the frozen-loglik predicate and the
-    // clamped-step side condition below stay local — they are policy about
-    // what counts as flat, which this loop rightly owns.
-    let mut frozen_loglik_streak =
-        gam_solve::loop_guard::FlatStreak::new(DIVERGENCE_FROZEN_LOGLIK_CYCLES);
-    // Coordinate descent visits each block in turn, so `max_proposed_step`
-    // (the per-cycle max across blocks) only fires the cap on cycles where
-    // the divergent block is the active one. On a near-null direction this
-    // produces an alternation pattern (e.g. cap, cap, small, cap, small,
-    // cap, …) and a strict "consecutive cycles where step is clamped"
-    // requirement resets the counter every time another block's smaller
-    // step dominates the per-cycle maximum. The frozen-loglik signal,
-    // however, is a property of the joint state — it stays true across
-    // every cycle of the alternation. Track frozen-loglik consecutively
-    // and require that `step_clamped` was observed AT LEAST ONCE inside
-    // the frozen run (rather than EVERY cycle).
-    let mut clamped_step_in_frozen_run: bool = false;
-    const DIVERGENCE_FROZEN_LOGLIK_CYCLES: usize = 8;
-
-    let is_dynamic = family.block_geometry_is_dynamic();
-    for cycle in 0..inner_max_cycles {
-        // Fires at the top of each blockwise coordinate cycle so we can count
-        // iterations from CI logs when a benchmark hangs inside the first
-        // outer-eval. Emitted at info-level: same rationale as the joint-Newton
-        // sibling above — silent-grind diagnosis without debug logs.
-        log::debug!(
-            "[PIRLS/blockwise coord] cycle {:>3}/{} | -loglik {:.6e} | penalty {:.6e} | objective {:.6e}",
-            cycle,
-            inner_max_cycles,
-            -cached_eval.log_likelihood,
-            current_penalty,
-            lastobjective,
-        );
-        let mut max_proposed_beta_step = 0.0_f64;
-        // The block update's own step BEFORE the trust-region truncation. It is
-        // zero exactly at a fixed point of the block map (the penalized score
-        // `rhs` vanishes under a positive-definite `H + S`), whereas the
-        // truncated step also goes to zero when the radius collapses, so only
-        // this one can stand in for stationarity when no residual is measured.
-        let mut max_untruncated_beta_step = 0.0_f64;
-        let mut max_accepted_beta_step = 0.0_f64;
-        let mut trust_boundary_hit_in_cycle = false;
-
-        let mut objective_cycle_prev = lastobjective;
-        // Reuse cached evaluation from end of previous cycle (or initial eval).
-        // For dynamic families, the end-of-cycle evaluation is also reused here
-        // instead of re-evaluating redundantly — the state hasn't changed since
-        // the last cycle's final evaluate.
-        let mut cycle_eval = std::mem::replace(
-            &mut cached_eval,
-            FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: Vec::new(),
-            },
-        );
-        if cycle_eval.blockworking_sets.len() != specs.len() {
-            return Err(CustomFamilyError::trial_point(format!(
-                "family returned {} block working sets, expected {}",
-                cycle_eval.blockworking_sets.len(),
-                specs.len()
-            )));
-        }
-        // Track whether any block was modified this cycle (for dynamic families,
-        // we only need to re-evaluate before block b if a previous block changed).
-        let mut any_block_modified = false;
-        for b in 0..specs.len() {
-            if is_dynamic && any_block_modified {
-                // Only re-evaluate if a previous block in this cycle actually
-                // modified coefficients. Skips the redundant evaluate for the
-                // first block (b=0) since cached_eval is still valid.
-                refresh_all_block_etas(family, specs, &mut states)?;
-                cycle_eval = family.evaluate(&states)?;
-                if cycle_eval.blockworking_sets.len() != specs.len() {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "family returned {} block working sets, expected {}",
-                        cycle_eval.blockworking_sets.len(),
-                        specs.len()
-                    )));
-                }
-            }
-
-            let spec = &specs[b];
-            let work = &cycle_eval.blockworking_sets[b];
-            let linear_constraints = family.block_linear_constraints(&states, b, spec)?;
-            let s_lambda = &s_lambdas[b];
-            let updater = work.updater();
-            let update = updater.compute_update_step(&BlockUpdateContext {
-                family,
-                states: &states,
-                spec,
-                block_idx: b,
-                s_lambda,
-                options,
-                linear_constraints: linear_constraints.as_ref(),
-                cached_active_set: cached_active_sets[b].as_deref(),
-            })?;
-            if let Some(active_set) = update.active_set {
-                cached_active_sets[b] = Some(active_set);
-            }
-            let beta_new_raw = update.beta_new_raw;
-            let beta_new = family.post_update_block_beta(&states, b, spec, beta_new_raw.clone())?;
-            reject_constrained_post_update_repair(
-                b,
-                spec,
-                &beta_new_raw,
-                &beta_new,
-                linear_constraints.as_ref(),
-            )?;
-            let beta_old = states[b].beta.clone();
-            let raw_delta = &beta_new - &beta_old;
-            max_untruncated_beta_step = raw_delta
-                .iter()
-                .copied()
-                .map(f64::abs)
-                .fold(max_untruncated_beta_step, f64::max);
-            // Per-block trust-region radius in the block's local
-            // penalized-Hessian metric. The cap is the current value of
-            // `block_max_step[b]`, updated below via
-            // `update_joint_trust_region_radius` once we know rho.
-            let block_cap = block_max_step[b];
-            let (delta, step_metric_norm) = truncate_block_step_to_metric_radius(
-                spec,
-                work,
-                s_lambda,
-                raw_delta,
-                block_cap,
-            )?;
-            let step_hit_trust_boundary =
-                joint_block_step_hit_trust_boundary(step_metric_norm, block_cap);
-            trust_boundary_hit_in_cycle |= step_hit_trust_boundary;
-            // Capture the objective at the start of this block update so
-            // we can compute the true `actual_reduction` once the line
-            // search has finished. `objective_cycle_prev` is the running
-            // total: it advances inside the line search whenever a trial
-            // is accepted, so we must snapshot it here.
-            let obj_before_block = objective_cycle_prev;
-            let old_block_penalty = penalty_roots.block_value(b, &beta_old);
-            let step_beta_inf = delta.iter().copied().map(f64::abs).fold(0.0, f64::max);
-            max_proposed_beta_step = max_proposed_beta_step.max(step_beta_inf);
-            log::trace!(
-                "[PIRLS/blockwise step] block={b} |delta|inf={step_beta_inf:.6e} \
-                 metric_norm={step_metric_norm:.6e} cap={block_cap:.6e} \
-                 hit_boundary={step_hit_trust_boundary} \
-                 block_s_lambda_frob={:.6e} joint_bundle={} obj_before={obj_before_block:.9e}",
-                s_lambda.iter().map(|v| v * v).sum::<f64>().sqrt(),
-                joint_bundle.map(|bundle| bundle.specs().len()).unwrap_or(0),
-            );
-            if step_beta_inf <= inner_tol {
-                continue;
-            }
-
-            // Damped update: require non-increasing penalized objective under dynamic geometry.
-            // Precompute X * delta once so line-search eta updates are O(n) not O(np).
-            // Reuse pre-allocated eta backup to avoid O(n) allocation per block per cycle.
-            let eta_checkpoint = BlockEtaCheckpoint::capture_reuse(&states[b], &mut eta_backups[b]);
-            let x_delta = if !is_dynamic {
-                Some(spec.solver_design().matrixvectormultiply(&delta))
-            } else {
-                None
-            };
-            let mut accepted = false;
-            // Barrier-aware step ceiling: families with natural log-barrier
-            // terms (e.g. log(h') in transformation-normal) report the maximum
-            // feasible step fraction so the line search never evaluates the
-            // likelihood outside its domain.
-            let barrier_ceiling = family
-                .max_feasible_step_size(&states, b, &delta)?
-                .unwrap_or(1.0);
-            // Reuse trial_beta_buf to avoid allocation per backtracking trial.
-            let mut trial_beta_buf = beta_old.clone();
-            let mut accepted_bt: usize = usize::MAX;
-            for bt in 0..8 {
-                let alpha = (0.5f64.powi(bt)).min(barrier_ceiling);
-                trial_beta_buf.assign(&beta_old);
-                trial_beta_buf.scaled_add(alpha, &delta);
-                let trial_beta =
-                    family.post_update_block_beta(&states, b, spec, trial_beta_buf.clone())?;
-                reject_constrained_post_update_repair(
-                    b,
-                    spec,
-                    &trial_beta_buf,
-                    &trial_beta,
-                    linear_constraints.as_ref(),
-                )?;
-                states[b].beta = trial_beta;
-                // Use precomputed X*delta when geometry is static and beta wasn't modified.
-                if let Some(ref xd) = x_delta {
-                    if states[b].beta == trial_beta_buf {
-                        eta_checkpoint.restore_eta_with_step(&mut states[b], alpha, xd);
-                    } else {
-                        refresh_single_block_eta(family, specs, &mut states, b)?;
-                    }
-                } else {
-                    refresh_single_block_eta(family, specs, &mut states, b)?;
-                }
-                let trial_block_penalty = penalty_roots.block_value(b, &states[b].beta);
-                let trial_penalty = current_penalty - old_block_penalty + trial_block_penalty;
-                // The early exit certifies that the accept test below would
-                // refuse the trial, so its slack is the accept test's own
-                // round-off slack at the incumbent, not an absolute number
-                // (the joint loop made the same change in `e2b49a23f`).
-                let blockwise_slack =
-                    joint_objective_roundoff_slack(objective_cycle_prev, objective_cycle_prev, 0.0);
-                let line_search_options = coefficient_line_search_options(
-                    options,
-                    objective_cycle_prev - trial_penalty + blockwise_slack,
-                );
-                let trial_ll =
-                    match family.log_likelihood_only_with_options(&states, &line_search_options) {
-                        Ok(value) => value,
-                        Err(reason) => {
-                            log::trace!(
-                                "[PIRLS/blockwise trial] block={b} bt={bt} alpha={alpha:.6e} \
-                                 LIKELIHOOD REFUSED: {reason}"
-                            );
-                            states[b].beta.assign(&beta_old);
-                            eta_checkpoint.restore_eta(&mut states[b]);
-                            continue;
-                        }
-                    };
-                let trialobjective = -trial_ll + trial_penalty;
-                log::trace!(
-                    "[PIRLS/blockwise trial] block={b} bt={bt} alpha={alpha:.6e} \
-                     -trial_ll={:.9e} trial_penalty={:.9e} trialobjective={:.9e} \
-                     prev={:.9e} margin={:.3e}",
-                    -trial_ll,
-                    trial_penalty,
-                    trialobjective,
-                    objective_cycle_prev,
-                    objective_cycle_prev + blockwise_slack - trialobjective,
-                );
-                if trialobjective.is_finite()
-                    && trialobjective
-                        <= objective_cycle_prev
-                            + joint_objective_roundoff_slack(
-                                objective_cycle_prev,
-                                trialobjective,
-                                0.0,
-                            )
-                {
-                    objective_cycle_prev = trialobjective;
-                    current_penalty = trial_penalty;
-                    accepted = true;
-                    accepted_bt = bt as usize;
-                    break;
-                }
-            }
-            // Trust-region update for this block, using the same
-            // `update_joint_trust_region_radius` strategy the
-            // joint-Newton path uses. Predicted reduction is computed
-            // from the per-block penalized quadratic model:
-            //
-            //   Q(β + αδ) ≈ Q(β) − α·rhs·δ + 0.5·α²·δ·H_pen·δ
-            //   predicted_reduction(α) = α·(rhs·δ) − 0.5·α²·(δ·H_pen·δ)
-            //
-            // where `rhs = score − S·β` is the penalized gradient (in
-            // maximize-direction) and `H_pen = H + S` is the penalized
-            // observed information.
-            // Actual reduction is the true penalized objective change
-            // measured by the line search; rho = actual / predicted is
-            // the standard model-vs-truth ratio that drives the same
-            // 0.25 / 0.75 grow-shrink rules `update_joint_trust_region_radius`
-            // already implements for the joint path.
-            let alpha_accepted = if accepted {
-                0.5_f64.powi(accepted_bt as i32)
-            } else {
-                0.0
-            };
-            let (rhs_block, hpen_delta_full): (Array1<f64>, Array1<f64>) = match work {
-                BlockWorkingSet::ExactNewton { gradient, .. } => {
-                    let rhs = gradient - &s_lambda.dot(&beta_old);
-                    let hpen = block_penalized_hessian_vector(
-                        spec,
-                        work,
-                        s_lambda,
-                        &delta,
-                    );
-                    (rhs, hpen)
-                }
-                BlockWorkingSet::Diagonal {
-                    working_response,
-                    working_weights,
-                } => {
-                    // IRLS local-quadratic gradient and Hessian:
-                    //   rhs = X^T W (z − Xβ) − Sβ
-                    //   H_pen δ = X^T W X δ + Sδ
-                    let solver_design = spec.solver_design();
-                    let xb = solver_design.matrixvectormultiply(&beta_old);
-                    let resid = working_response - &xb;
-                    let w_resid = &resid * working_weights;
-                    let mut rhs = solver_design.transpose_vector_multiply(&w_resid);
-                    rhs -= &s_lambda.dot(&beta_old);
-                    let hpen = block_penalized_hessian_vector(
-                        spec,
-                        work,
-                        s_lambda,
-                        &delta,
-                    );
-                    (rhs, hpen)
-                }
-                BlockWorkingSet::NaturalDiagonal { score, .. } => {
-                    let mut rhs = spec.solver_design().transpose_vector_multiply(score);
-                    rhs -= &s_lambda.dot(&beta_old);
-                    let hpen = block_penalized_hessian_vector(
-                        spec,
-                        work,
-                        s_lambda,
-                        &delta,
-                    );
-                    (rhs, hpen)
-                }
-            };
-            let rhs_dot_delta = rhs_block.dot(&delta);
-            let delta_dot_hpen = delta.dot(&hpen_delta_full);
-            let predicted_reduction = alpha_accepted * rhs_dot_delta
-                - 0.5 * alpha_accepted * alpha_accepted * delta_dot_hpen;
-            let actual_reduction = obj_before_block - objective_cycle_prev;
-            // What comparing the two block objectives accumulates, so the
-            // controller's ratio carries the rounding this evaluation can
-            // carry in both its numerator and denominator (gam#2977 S2,
-            // gam#3240). Only this block's
-            // penalty moved; the other blocks' penalty values enter through
-            // the objective magnitudes.
-            let old_block_penalty_value = penalty_roots.block_penalty_value(b, &beta_old);
-            let trial_block_penalty_value = penalty_roots.block_penalty_value(b, &states[b].beta);
-            let block_accumulation = ObjectiveAccumulation::between_endpoints(
-                spec.solver_design().nrows(),
-                old_block_penalty_value.depth,
-                [obj_before_block, objective_cycle_prev],
-                [
-                    old_block_penalty_value.magnitude,
-                    trial_block_penalty_value.magnitude,
-                ],
-                [0.0, 0.0],
-            );
-            let trust_update = update_joint_trust_region_radius(
-                block_max_step[b],
-                alpha_accepted * step_metric_norm,
-                actual_reduction,
-                predicted_reduction,
-                // Growth is judged on the step's own prediction, which leaves
-                // this route byte-identical (gam#2714).
-                predicted_reduction,
-                inner_tol * (1.0 + obj_before_block.abs()),
-                // The blockwise path takes ONE step per block per cycle rather
-                // than a backtracking ladder, so it has no shrink sequence to
-                // read a resolution off (gam#2612). `0.0` means "nothing
-                // measured"; the band is then the accumulation ceiling alone,
-                // and with nothing measured the residual flag cannot be
-                // consulted.
-                0.0,
-                block_accumulation.roundoff_ceiling(),
-                false,
-            );
-            // A KEPT STEP NEITHER SIDE OF THE RATIO CAN RESOLVE IS NEUTRAL, NOT
-            // REJECTED (gam#3289). On this path the line search above decides
-            // whether the step is kept; the controller only sizes the next
-            // region. It reads a prediction inside the `|f|·1e-14` floor as
-            // `rho = -inf`, and it calls a realized change neutral only while
-            // that change sits inside the same floor. A realized decrease above
-            // the floor but inside the evaluation's own rounding ceiling
-            // satisfies neither the neutral test nor the gam#2637 override, so
-            // the controller shrinks the region to half the kept step. Neither
-            // reading of that change supports the shrink. If it is rounding,
-            // the step is neutral and the region holds. If it is a genuine
-            // decrease, the override accepts it and the region again holds.
-            // Only a model that predicts ascent is evidence against the region,
-            // and this one predicted a non-negative decrease.
-            //
-            // Measured on a railed `bounded()` slope, whose latent logit walks
-            // toward the injective clamp at one unit per cycle while the
-            // objective contracts by `e^-1` per cycle. At cycle 30 the realized
-            // change was `5.400e-13` against a floor of `5.366e-13`. The radius
-            // went from `40` to `5e-6`, the next step hit it, and the
-            // frozen-likelihood divergence exit refused the fit three cycles
-            // before the clamp would have produced the exactly-zero accepted
-            // step that certifies it.
-            let kept_step_is_numerically_neutral = accepted
-                && !trust_update.accepted
-                && trust_update.rho == f64::NEG_INFINITY
-                && predicted_reduction.is_finite()
-                && predicted_reduction >= 0.0
-                && actual_reduction >= 0.0
-                && actual_reduction <= block_accumulation.roundoff_ceiling();
-            block_max_step[b] = if kept_step_is_numerically_neutral {
-                block_max_step[b]
-            } else {
-                trust_update.radius
-            };
-            if !accepted {
-                states[b].beta.assign(&beta_old);
-                eta_checkpoint.restore_eta(&mut states[b]);
-                if let BlockWorkingSet::ExactNewton { gradient, .. } = work {
-                    let raw_descent = gradient - &s_lambda.dot(&beta_old);
-                    let (descent_dir, descent_metric_norm) = truncate_block_step_to_metric_radius(
-                        spec,
-                        work,
-                        s_lambda,
-                        raw_descent,
-                        block_cap,
-                    )?;
-                    trust_boundary_hit_in_cycle |=
-                        joint_block_step_hit_trust_boundary(descent_metric_norm, block_cap);
-                    let dir_norm = descent_dir.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
-                    if dir_norm > inner_tol {
-                        // Precompute X * descent_dir once for incremental eta updates.
-                        let x_descent = if !is_dynamic {
-                            Some(spec.solver_design().matrixvectormultiply(&descent_dir))
-                        } else {
-                            None
-                        };
-                        let descent_barrier_ceiling = family
-                            .max_feasible_step_size(&states, b, &descent_dir)?
-                            .unwrap_or(1.0);
-                        for bt in 0..12 {
-                            let alpha = (0.5f64.powi(bt)).min(descent_barrier_ceiling);
-                            trial_beta_buf.assign(&beta_old);
-                            trial_beta_buf.scaled_add(alpha, &descent_dir);
-                            let trial_beta = family.post_update_block_beta(
-                                &states,
-                                b,
-                                spec,
-                                trial_beta_buf.clone(),
-                            )?;
-                            reject_constrained_post_update_repair(
-                                b,
-                                spec,
-                                &trial_beta_buf,
-                                &trial_beta,
-                                linear_constraints.as_ref(),
-                            )?;
-                            states[b].beta = trial_beta;
-                            if let Some(ref xd) = x_descent {
-                                if states[b].beta == trial_beta_buf {
-                                    eta_checkpoint.restore_eta_with_step(&mut states[b], alpha, xd);
-                                } else {
-                                    refresh_single_block_eta(family, specs, &mut states, b)?;
-                                }
-                            } else {
-                                refresh_single_block_eta(family, specs, &mut states, b)?;
-                            }
-                            let trial_block_penalty = penalty_roots.block_value(b, &states[b].beta);
-                            let trial_penalty =
-                                current_penalty - old_block_penalty + trial_block_penalty;
-                            let blockwise_slack = joint_objective_roundoff_slack(
-                                objective_cycle_prev,
-                                objective_cycle_prev,
-                                0.0,
-                            );
-                            let line_search_options = coefficient_line_search_options(
-                                options,
-                                objective_cycle_prev - trial_penalty + blockwise_slack,
-                            );
-                            let trial_ll = match family
-                                .log_likelihood_only_with_options(&states, &line_search_options)
-                            {
-                                Ok(value) => value,
-                                Err(_) => {
-                                    states[b].beta.assign(&beta_old);
-                                    eta_checkpoint.restore_eta(&mut states[b]);
-                                    continue;
-                                }
-                            };
-                            let trialobjective = -trial_ll + trial_penalty;
-                            if trialobjective.is_finite()
-                                && trialobjective
-                                    <= objective_cycle_prev
-                                        + joint_objective_roundoff_slack(
-                                            objective_cycle_prev,
-                                            trialobjective,
-                                            0.0,
-                                        )
-                            {
-                                objective_cycle_prev = trialobjective;
-                                current_penalty = trial_penalty;
-                                accepted = true;
-                                break;
-                            }
-                            states[b].beta.assign(&beta_old);
-                            eta_checkpoint.restore_eta(&mut states[b]);
-                        }
-                    }
-                }
-            }
-            if !accepted {
-                states[b].beta.assign(&beta_old);
-                eta_checkpoint.restore_eta(&mut states[b]);
-            } else {
-                let accepted_step = states[b]
-                    .beta
-                    .iter()
-                    .zip(beta_old.iter())
-                    .map(|(new, old)| (new - old).abs())
-                    .fold(0.0_f64, f64::max);
-                max_accepted_beta_step = max_accepted_beta_step.max(accepted_step);
-                any_block_modified = true;
-            }
-            // Recycle the checkpoint's buffer back into the pre-allocated pool.
-            eta_backups[b] = eta_checkpoint.into_buffer();
-        }
-
-        // For non-dynamic families, incremental eta updates within the block loop
-        // maintain correct etas. Only refresh from scratch for dynamic-geometry families
-        // where block interactions may require recomputation.
-        if is_dynamic {
-            refresh_all_block_etas(family, specs, &mut states)?;
-        }
-        cached_eval = family.evaluate(&states)?;
-        current_penalty = penalty_roots.value_of_states(&states).value;
-        let objective = -cached_eval.log_likelihood + current_penalty;
-        let objective_change = (objective - lastobjective).abs();
-        lastobjective = objective;
-        cycles_done = cycle + 1;
-
-        // Divergence guard (mirrors the joint-Newton sibling, gam#554): a
-        // non-finite objective / log-likelihood means a near-unidentified
-        // penalized block has propagated NaN mass through the coordinate
-        // descent. Every convergence and divergence-frozen exit below is a
-        // finite `<=` comparison that NaN silently defeats, so without this
-        // the loop grinds the full `inner_max_cycles` on every outer ρ-eval
-        // and startup seed. Break unconverged so the outer optimizer rejects
-        // this point immediately instead of burning the budget.
-        if !objective.is_finite() || !cached_eval.log_likelihood.is_finite() {
-            log::debug!(
-                "[PIRLS/blockwise convergence] cycle {:>3} | divergence guard: non-finite inner state (objective={:.3e}, -loglik={:.3e}); returning unconverged so the outer optimizer rejects this ρ evaluation instead of running to inner_max_cycles.",
-                cycle,
-                objective,
-                -cached_eval.log_likelihood,
-            );
-            converged = false;
-            break;
-        }
-
-        // Scale-aware tolerances — see the matching joint-Newton path
-        // above for the rationale. At large scale absolute step/residual
-        // tolerances against `inner_tol = 1e-6` keep this loop spinning
-        // long after the objective has gone flat.
-        let beta_inf = states
-            .iter()
-            .flat_map(|s| s.beta.iter().copied())
-            .map(f64::abs)
-            .fold(0.0_f64, f64::max);
-        let step_tol = inner_tol * (1.0 + beta_inf);
-        let objective_tol = inner_tol * (1.0 + objective.abs());
-        // The caller's tolerance is a convergence choice; the residual's own rounding band is a
-        // resolution, and the target is never below it, as on the joint path (#2812). Without
-        // it a residual inside the band cannot certify, so a mode at its root to rounding is
-        // reported unconverged: on the event-history slope surface at λ = 1.09e9 residuals of
-        // 2e-8..1.6e-7 stood against a target of 1.4e-8 and a penalty band of 1e-6, and every
-        // branch-continuation corrector there refused (gam#2973).
-        let stationarity_band = if has_joint_exacthessian {
-            let data_gradient_inf = cached_eval
-                .blockworking_sets
-                .iter()
-                .filter_map(|set| match set {
-                    BlockWorkingSet::ExactNewton { gradient, .. } => Some(
-                        gradient
-                            .iter()
-                            .fold(0.0_f64, |largest, value| largest.max(value.abs())),
-                    ),
-                    _ => None,
-                })
-                .fold(0.0_f64, f64::max);
-            let block_betas: Vec<&Array1<f64>> = states.iter().map(|state| &state.beta).collect();
-            Some(exact_joint_fit::joint_stationarity_rounding_band(
-                &s_lambdas,
-                &block_betas,
-                None,
-                data_gradient_inf,
-                total_joint_n,
-            ))
-        } else {
-            None
-        };
-        let residual_tol = stationarity_band.map_or(objective_tol, |band| objective_tol.max(band));
-        // The premise this used to skip the measurement on is true and the
-        // conclusion drawn from it was not (gam#2612).
-        //
-        // TRUE: for a single-block model the blockwise iteration IS the joint
-        // iteration, so block-conditional convergence implies joint
-        // convergence. The stall this guard was written against — the
-        // block-conditional and joint gradient formulations disagreeing by
-        // ~10× the tolerance and burning cycles on an already-converged
-        // solution — is a MULTI-block phenomenon: with one block the two
-        // formulations are the same function and cannot disagree.
-        //
-        // FALSE: that "block-conditional convergence implies joint
-        // convergence" licenses ASSUMING joint stationarity. `specs.len() >= 2`
-        // made this `true` unconditionally for one block, and the surrounding
-        // test is `max_accepted_step <= tol && objective_change <= tol` — both
-        // of which are EXACTLY ZERO when the line search accepts nothing. A
-        // solve that proposed a step of `1.038e1` against a step tolerance of
-        // `1.0e-11` and accepted none of it was certified as converged at cycle
-        // 0, and its zero iterate was published as the mode. "Nothing moved"
-        // and "nothing needed to move" are the same two numbers; only the
-        // residual tells them apart.
-        //
-        // So measure it for one block too. The premise says the answer must
-        // agree with the block-conditional verdict when that verdict is real,
-        // which is exactly why measuring costs nothing here.
-        let stationarity_residual = if has_joint_exacthessian {
-            exact_newton_joint_stationarity_inf_norm(
-                family,
-                specs,
-                &cached_eval,
-                &states,
-                &s_lambdas,
-            )?
-        } else {
-            None
-        };
-        // `true` only for a residual that was MEASURED and is within tolerance.
-        // A family with no exact joint curvature has no residual to measure, and
-        // an unmeasured residual is not a passed one.
-        let exact_joint_stationarity_ok =
-            stationarity_residual.is_some_and(|residual| residual <= residual_tol);
-        // A residual inside its own rounding band drives a step that is rounding too: the
-        // iterate is at its root to the arithmetic, so a step this cycle took from it is not a
-        // step it needed (the Newton-region test's rule, gam#2973).
-        let step_is_rounding = matches!(
-            (stationarity_residual, stationarity_band),
-            (Some(residual), Some(band)) if residual <= band
-        );
-        log::debug!(
-            "[PIRLS/blockwise convergence] cycle {:>3} | max_proposed_step={:.3e} (untruncated={:.3e}, tol={:.3e}) | max_accepted_step={:.3e} | obj_change={:.3e} (tol={:.3e}) | beta_inf={:.3e} | joint_stationarity_ok={}",
-            cycle,
-            max_proposed_beta_step,
-            max_untruncated_beta_step,
-            step_tol,
-            max_accepted_beta_step,
-            objective_change,
-            objective_tol,
-            beta_inf,
-            exact_joint_stationarity_ok,
-        );
-        // Record the verdict's inputs here, ahead of EVERY exit this cycle can
-        // take — the divergence early-exits below, the certified break, and
-        // running out of `inner_max_cycles` — so whatever survives the loop
-        // describes the cycle the loop actually left on rather than the one
-        // before it.
-        terminal_convergence_state = Some(gam_problem::InnerConvergenceTerminalState::Blockwise {
-            cycle,
-            max_accepted_step: max_accepted_beta_step,
-            max_proposed_step: max_untruncated_beta_step,
-            step_tol,
-            objective_change,
-            objective_tol,
-            joint_stationarity_ok: exact_joint_stationarity_ok,
-        });
-
-        // Divergence early-exit. See the rationale block at the top of
-        // this loop. We treat "log-likelihood unchanged + Newton step
-        // pinned at the trust-region cap" as a near-null direction
-        // signature and break out unconverged once it persists for
-        // DIVERGENCE_FROZEN_LOGLIK_CYCLES consecutive iterations. Tracking
-        // log-likelihood (not objective) is essential: when the null mode
-        // dominates, only the penalty drifts cycle-to-cycle, so
-        // `objective_change` stays above tol while -loglik is genuinely
-        // frozen.
-        let loglik_change_for_divergence_check =
-            (cached_eval.log_likelihood - prev_log_likelihood_for_divergence_check).abs();
-        let loglik_frozen_tol_for_divergence_check =
-            inner_tol * (1.0 + cached_eval.log_likelihood.abs());
-        let step_clamped_for_divergence_check = trust_boundary_hit_in_cycle;
-        let loglik_frozen =
-            loglik_change_for_divergence_check <= loglik_frozen_tol_for_divergence_check;
-        let frozen_verdict = frozen_loglik_streak.note(loglik_frozen);
-        if loglik_frozen {
-            if step_clamped_for_divergence_check {
-                clamped_step_in_frozen_run = true;
-            }
-        } else {
-            clamped_step_in_frozen_run = false;
-        }
-        prev_log_likelihood_for_divergence_check = cached_eval.log_likelihood;
-        if frozen_verdict == gam_solve::loop_guard::LoopVerdict::Plateaued
-            && clamped_step_in_frozen_run
-        {
-            log::debug!(
-                "[PIRLS/blockwise convergence] divergence early-exit at cycle {} | -loglik={:.6e} frozen for {} consecutive cycles | max_proposed_step={:.3e} (trust-boundary hit observed in frozen run) | step_tol={:.3e}; near-null Hessian direction detected — returning unconverged so the outer optimizer backs off this region instead of running to inner_max_cycles.",
-                cycle,
-                -cached_eval.log_likelihood,
-                frozen_loglik_streak.streak(),
-                max_proposed_beta_step,
-                step_tol,
-            );
-            converged = false;
-            break;
-        }
-
-        // NOTE: there is deliberately NO wall-clock-driven "adaptive
-        // early-exit" here — the same discipline the joint-Newton sibling loop
-        // documents above. A verdict that fires when a cycle's wall-clock falls
-        // below a fraction of a running EMA is non-deterministic: under CPU
-        // contention (a parallel sweep) the same fit accepts at a different
-        // iterate than it does run alone, and it accepts iterates up to 10×
-        // outside the real KKT/objective tolerance, biasing the REML/LAML
-        // criterion the inner residual feeds. Convergence is certified ONLY by
-        // the exact stationarity gate below.
-        if (max_accepted_beta_step <= step_tol || step_is_rounding)
-            && objective_change <= objective_tol
-        {
-            // "Nothing moved" is not a certificate. When the line search accepts
-            // no step, `max_accepted_beta_step` and `objective_change` are both
-            // exactly zero, so the conjunction above holds at ANY iterate (the
-            // gam#2612 finding). What certifies the iterate is either the joint
-            // residual, when one can be measured, or the untruncated block step:
-            // it vanishes exactly where the penalized score does. An UNMEASURED
-            // residual (`stationarity_residual == None`, a family with no exact
-            // joint curvature) certifies nothing by itself, and the truncated
-            // step is not a stand-in either, because a collapsed trust radius
-            // drives it to zero at a non-stationary point.
-            if exact_joint_stationarity_ok || max_untruncated_beta_step <= step_tol {
-                converged = true;
-            }
-            break;
-        }
-    }
-
-    assemble_inner_blockwise_result(
+    fit_exact_joint(
         family,
         specs,
-        states,
         block_log_lambdas,
         options,
-        s_lambdas,
+        states,
         &penalty_roots,
-        joint_bundle,
-        cached_active_sets,
-        &cached_eval,
-        converged,
-        cycles_done,
-        last_residual_tol,
-        terminal_convergence_state,
-        has_joint_exacthessian,
+        objective_state,
         product,
     )
-}
-
-/// Final result assembly for the blockwise fall-through path of
-/// [`inner_blockwise_fit`]. Computes the penalty value, the (converged-only)
-/// projected KKT residual for the IFT, the active-constraint block, and — only
-/// for a Laplace-ready product — the block log-dets, then moves `states`,
-/// `s_lambdas`, and `cached_active_sets` into the returned
-/// [`BlockwiseInnerResult`]. Every unconstrained converged result with exact
-/// joint curvature is re-certified at the coefficient vector being returned,
-/// independently of which product was requested; this includes modes minted by
-/// the blockwise fall-through path.
-fn assemble_inner_blockwise_result<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    mut states: Vec<ParameterBlockState>,
-    block_log_lambdas: &[Array1<f64>],
-    options: &BlockwiseFitOptions,
-    s_lambdas: Vec<Array2<f64>>,
-    penalty_roots: &BlockPenaltyRoots,
-    joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-    cached_active_sets: Vec<Option<Vec<usize>>>,
-    cached_eval: &FamilyEvaluation,
-    converged: bool,
-    cycles_done: usize,
-    last_residual_tol: f64,
-    terminal_convergence_state: Option<gam_problem::InnerConvergenceTerminalState>,
-    exact_joint_curvature_available: bool,
-    product: InnerFitProduct,
-) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-    let local_ranges = block_param_ranges(specs);
-    let local_total_p = local_ranges.last().map(|(_, end)| *end).unwrap_or(0);
-    let block_constraints = collect_block_linear_constraints(family, &states, specs)?;
-    let joint_constraints =
-        assemble_joint_linear_constraints(&block_constraints, &local_ranges, local_total_p)?;
-    let active_constraints = if joint_constraints.is_some() {
-        // Full numerically-tight face, not only the QP-recorded rows — see
-        // widen_active_sets_to_tight_face (gam#979).
-        let tight_sets = crate::blockwise_solve::widen_active_sets_to_tight_face(
-            &block_constraints,
-            &states,
-            &cached_active_sets,
-        )?;
-        assemble_active_constraint_block(
-            &block_constraints,
-            &tight_sets,
-            &local_ranges,
-            local_total_p,
-        )
-        .map(std::sync::Arc::new)
-    } else {
-        None
-    };
-    let mut certified_workspace = None;
-    if converged && exact_joint_curvature_available {
-        let certificate = exact_joint_mode_curvature_certificate(
-            family,
-            &states,
-            specs,
-            options,
-            &local_ranges,
-            &s_lambdas,
-            joint_bundle,
-            local_total_p,
-            active_constraints.as_deref(),
-        )?;
-        let has_negative_curvature = certificate.has_resolvable_negative_curvature();
-        let minimum_whitened_eigenvalue = certificate.minimum_whitened_eigenvalue;
-        let numerical_floor = certificate.numerical_floor;
-        certified_workspace = certificate.workspace;
-        if has_negative_curvature {
-            return Err(CustomFamilyError::trial_point(format!(
-                "blockwise tentative convergence rejected by fresh exact returned-mode curvature: lambda_min={:.6e} < -floor={:.6e}; an indefinite coefficient point cannot define a Laplace mode",
-                minimum_whitened_eigenvalue, numerical_floor,
-            )));
-        }
-        log::debug!(
-            "[PIRLS/blockwise mode certificate] returned beta certified from fresh exact curvature: lambda_min={:.6e}, floor={:.6e}",
-            minimum_whitened_eigenvalue,
-            numerical_floor,
-        );
-    }
-
-    // Reuse cached evaluation from the last cycle's end (or the initial eval if 0 cycles ran).
-    let penalty_value = penalty_roots.value_of_states(&states).value;
-
-    let (block_logdet_h, block_logdet_s) = if converged && product.requires_laplace_artifacts() {
-        let (h, s) = blockwise_logdet_terms_with_workspace(
-            family,
-            specs,
-            &mut states,
-            block_log_lambdas,
-            options,
-            certified_workspace.clone(),
-            None,
-            active_constraints.as_deref(),
-        )?;
-        (Some(h), Some(s))
-    } else {
-        (None, None)
-    };
-    let kkt_residual = if converged {
-        match exact_newton_joint_gradient_from_eval(cached_eval, specs, &states)? {
-            Some(gradient) => {
-                let active_set_rows_total: usize = cached_active_sets
-                    .iter()
-                    .map(|maybe| maybe.as_ref().map(|v| v.len()).unwrap_or(0))
-                    .sum();
-                let free_rank_at_cert = local_total_p.saturating_sub(active_set_rows_total);
-                exact_newton_joint_projected_kkt_residual_for_ift_from_gradient(
-                    &gradient,
-                    specs,
-                    &states,
-                    &s_lambdas,
-                    &block_constraints,
-                    joint_penalty_stationarity_score(options, specs, &states).as_ref(),
-                )?
-                .map(|r| r.with_metadata(last_residual_tol, free_rank_at_cert))
-            }
-            None => None,
-        }
-    } else {
-        // Inner did not converge; no caller should trust an IFT correction
-        // at a non-KKT iterate.
-        None
-    };
-
-    Ok(BlockwiseInnerResult {
-        cone_normalizer: None,
-        solved_inner_tol: options.inner_tol,
-        block_states: states,
-        terminal_working_sets: Some(cached_eval.blockworking_sets.clone()),
-        terminal_likelihood_score: None,
-        active_sets: normalize_active_sets(cached_active_sets),
-        log_likelihood: cached_eval.log_likelihood,
-        penalty_value,
-        cycles: cycles_done,
-        converged,
-        terminal_convergence_state,
-        // The blockwise route builds no KKT refusal report.
-        terminal_carrying_block: None,
-        block_logdet_h,
-        block_logdet_s,
-        s_lambdas,
-        joint_workspace: certified_workspace,
-        kkt_residual,
-        active_constraints,
-        objective_state: crate::assembly::InnerObjectiveState::new(
-            family,
-            block_log_lambdas,
-            joint_bundle,
-        ),
-    })
 }
 
 /// Borrowed derivative provider for joint models that wraps closures with

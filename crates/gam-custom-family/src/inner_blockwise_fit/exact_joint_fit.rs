@@ -1,9 +1,5 @@
-//! Authoritative coupled exact-joint inner engine.
-//!
-//! Route selection and common setup remain in the parent blockwise driver.
-//! Once selected, this engine owns the full trust-region/KKT lifecycle and
-//! returns a complete result; it cannot silently fall through to coordinate
-//! iteration after a failed exact-joint certificate.
+//! The inner solver: a trust-region Newton method on all coefficient blocks at
+//! once. The parent module prepares the start; every solve runs here.
 
 use super::*;
 use crate::face_model::FaceModel;
@@ -801,6 +797,73 @@ fn conjugate_gradient_step(
     Ok(Some(solution))
 }
 
+/// The likelihood curvature at `states`. The exact-Newton working sets of a separable
+/// likelihood already hold it, so such a family is not evaluated again.
+fn joint_hessian_source_at<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    states: &[ParameterBlockState],
+    ranges: &[(usize, usize)],
+    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
+    eval: Option<&FamilyEvaluation>,
+) -> Result<JointHessianSource, CustomFamilyError> {
+    let total_p = ranges.last().map_or(0, |range| range.1);
+    if let Some(workspace) = workspace {
+        return exact_newton_joint_hessian_source_from_workspace(
+            workspace,
+            total_p,
+            MaterializationIntent::InnerSolve,
+            "joint Newton inner exact-newton operator mismatch",
+        )?
+        .ok_or_else(|| {
+            CustomFamilyError::from(
+                "joint Newton exact Hessian workspace supplied no inner-solve curvature source"
+                    .to_string(),
+            )
+        });
+    }
+    let separable = specs.len() == 1 || family.likelihood_blocks_uncoupled();
+    let blocks = eval.filter(|_| separable).and_then(|eval| {
+        eval.blockworking_sets
+            .iter()
+            .map(|block| match block {
+                BlockWorkingSet::ExactNewton { hessian, .. } => Some(hessian),
+                BlockWorkingSet::Diagonal { .. } | BlockWorkingSet::NaturalDiagonal { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let hessian = match blocks {
+        Some(blocks) => {
+            let mut joint = Array2::<f64>::zeros((total_p, total_p));
+            for (block, &(start, end)) in blocks.into_iter().zip(ranges) {
+                let block = symmetrized_square_matrix(
+                    block.to_dense(),
+                    end - start,
+                    "joint Newton block Hessian shape mismatch",
+                )?;
+                joint
+                    .slice_mut(s![start..end, start..end])
+                    .assign(&block);
+            }
+            joint
+        }
+        None => symmetrized_square_matrix(
+            family
+                .exact_newton_joint_hessian_with_specs(states, specs)?
+                .ok_or_else(|| CustomFamilyError::UnsupportedConfiguration {
+                    reason: "a likelihood that couples its blocks must supply its joint Hessian \
+                             (`exact_newton_joint_hessian` with `has_explicit_joint_hessian`); \
+                             one that does not couple them must declare \
+                             `likelihood_blocks_uncoupled`"
+                        .to_string(),
+                })?,
+            total_p,
+            "joint Newton inner exact-newton Hessian shape mismatch",
+        )?,
+    };
+    Ok(JointHessianSource::Dense(hessian))
+}
+
 /// Name a solve that cannot reach a mode with the cycles it has left, from the ray
 /// its last step descends and the null modes of its curvature.
 fn stalled_reason(
@@ -874,48 +937,31 @@ fn stalled_reason(
 /// smallest radius. Where the curvature is indefinite that distance says nothing,
 /// and a falling `F` is the progress.
 pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
-    context: ExactJointFitContext<'_, F>,
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    block_log_lambdas: &[Array1<f64>],
+    options: &BlockwiseFitOptions,
+    mut states: Vec<ParameterBlockState>,
+    penalty_roots: &BlockPenaltyRoots,
+    objective_state: crate::assembly::InnerObjectiveState,
+    product: InnerFitProduct,
 ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
     use gam_problem::JointNewtonTerminalReason as Reason;
-    let ExactJointFitContext {
-        family,
-        specs,
-        block_log_lambdas,
-        options,
-        mut states,
-        s_lambdas,
-        penalty_roots,
-        joint_bundle,
-        inner_tol,
-        inner_max_cycles,
-        current_log_likelihood: mut log_likelihood,
-        cached_eval: mut eval,
-        cached_joint_gradient,
-        cached_joint_workspace: mut workspace,
-        cached_joint_hessian_source: mut hessian_source,
-        objective_state,
-        joint_workspace_requested,
-        joint_pcg_attempt,
-        total_joint_n,
-        product,
-    } = context;
+    let inner_tol = options.inner_tol;
+    let inner_max_cycles = options.inner_max_cycles.max(1);
+    let joint_bundle = options.joint_penalties.as_deref();
+    let s_lambdas = penalty_roots.s_lambdas().to_vec();
     let ranges = block_param_ranges(specs);
     let total_p = ranges.last().map_or(0, |range| range.1);
-    let require_gradient = |gradient: Option<Array1<f64>>| match gradient {
-        Some(gradient) if gradient.len() == total_p => Ok(gradient),
-        Some(gradient) => Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "exact joint Newton: the joint gradient has length {} for {total_p} coefficients",
-                gradient.len()
-            ),
-        }),
-        None => Err(CustomFamilyError::UnsupportedConfiguration {
-            reason: "exact joint Newton: the family supplies neither a workspace gradient, an \
-                     exact joint gradient evaluation, nor exact-Newton working sets"
-                .to_string(),
-        }),
-    };
-    let mut gradient = require_gradient(cached_joint_gradient)?;
+    let total_n = joint_observation_count(&states);
+    let use_workspace = family.inner_coefficient_hessian_hvp_available(specs);
+    // An operator-served solve tries preconditioned CG within the dense route's cost
+    // before it materializes the Hessian (gam#2900).
+    let pcg_attempt =
+        JointHessianWork::row_pullback(total_n as u64, total_p as u64).pcg_attempt(total_p);
+    let (mut log_likelihood, mut gradient, mut eval, mut workspace) =
+        load_joint_gradient_evaluation(family, specs, options, &states, use_workspace, None)?;
+    let mut hessian_source: Option<JointHessianSource> = None;
     let jeffreys_basis = if family.joint_jeffreys_term_required() {
         build_joint_jeffreys_subspace(family, specs, &ranges)?
     } else {
@@ -951,34 +997,16 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             .and_then(|set| extract_simple_lower_bounds(set, total_p).ok().flatten())
             .map(|bounds| bounds.lower_bounds);
         let beta = flatten_state_betas(&states, specs);
-        let source = match (hessian_source.take(), workspace.as_ref()) {
-            (Some(source), _) => source,
-            (None, Some(workspace)) if joint_workspace_requested => {
-                exact_newton_joint_hessian_source_from_workspace(
-                    workspace,
-                    total_p,
-                    MaterializationIntent::InnerSolve,
-                    "joint Newton inner exact-newton operator mismatch",
-                )?
-                .ok_or_else(|| {
-                    "joint Newton exact Hessian workspace supplied no inner-solve curvature source"
-                        .to_string()
-                })?
-            }
-            _ => {
-                let hessian = family
-                    .exact_newton_joint_hessian_with_specs(&states, specs)?
-                    .ok_or_else(|| CustomFamilyError::UnsupportedConfiguration {
-                        reason: "exact joint Newton: the family was routed to the coupled joint \
-                                 path but supplied no joint Hessian"
-                            .to_string(),
-                    })?;
-                JointHessianSource::Dense(symmetrized_square_matrix(
-                    hessian,
-                    total_p,
-                    "joint Newton inner exact-newton Hessian shape mismatch",
-                )?)
-            }
+        let source = match hessian_source.take() {
+            Some(source) => source,
+            None => joint_hessian_source_at(
+                family,
+                specs,
+                &states,
+                &ranges,
+                workspace.as_ref(),
+                eval.as_ref(),
+            )?,
         };
         if !joint_hessian_source_curvature_is_finite(&source) {
             if cycle == 0 {
@@ -1053,7 +1081,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 &block_betas,
                 joint_bundle,
                 gradient_inf,
-                total_joint_n,
+                total_n,
             )
         };
         let residual_tol = (inner_tol * (1.0 + stationarity_scale)).max(rounding_band);
@@ -1101,7 +1129,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     residual,
                     joint_pcg_forcing_floor(rounding_band, rhs.dot(&rhs).sqrt(), total_p),
                 ),
-                joint_pcg_attempt,
+                pcg_attempt,
                 &mut pcg_condition,
             )?
         } else {
@@ -1169,7 +1197,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 None,
                 workspace.as_ref(),
                 gradient_inf,
-                total_joint_n,
+                total_n,
                 &s_lambdas,
                 &states,
                 joint_bundle,
@@ -1342,7 +1370,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 let trial_offset = trial_penalty.value - trial_phi_value.phi;
                 let accumulation_to = |other: f64| {
                     ObjectiveAccumulation::between_endpoints(
-                        total_joint_n,
+                        total_n,
                         penalty_entries,
                         [objective, other],
                         [penalty.magnitude, trial_penalty.magnitude],
@@ -1358,7 +1386,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     specs,
                     &trial,
                     attempt,
-                    joint_workspace_requested,
+                    use_workspace,
                 ) {
                     Ok(Some((value, workspace))) => Ok((value, Some(workspace))),
                     Ok(None) => joint_line_search_log_likelihood(
@@ -1452,7 +1480,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 specs,
                 options,
                 &states,
-                joint_workspace_requested,
+                use_workspace,
                 trial_workspace,
             )?;
         log_likelihood = value;
@@ -1460,7 +1488,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         workspace = loaded_workspace;
         last_step = Some(AcceptedStep {
             from,
-            gradient: std::mem::replace(&mut gradient, require_gradient(loaded_gradient)?),
+            gradient: std::mem::replace(&mut gradient, loaded_gradient),
             decrease,
         });
     }
@@ -1520,16 +1548,13 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         }
         let active_rows: usize = active_sets.iter().flatten().map(Vec::len).sum();
         kkt_residual = Some(
-            require_projected_kkt_residual(
-                exact_newton_joint_kkt_residual_for_ift_from_cached_gradient(
-                    family,
-                    specs,
-                    &states,
-                    &s_lambdas,
-                    Some(&kkt_gradient),
-                    joint_score.as_ref(),
-                )?,
-                "joint-Newton converged exit",
+            exact_newton_joint_kkt_residual_for_ift(
+                &kkt_gradient,
+                specs,
+                &states,
+                &s_lambdas,
+                &block_constraints,
+                joint_score.as_ref(),
             )?
             .with_metadata(residual_tol, total_p.saturating_sub(active_rows)),
         );

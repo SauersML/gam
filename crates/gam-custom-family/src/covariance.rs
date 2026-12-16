@@ -448,177 +448,89 @@ pub fn projected_linear_constraint_stationarity_vector(
     .map(|(projected, _active)| projected)
 }
 
-pub(crate) fn exact_newton_joint_stationarity_inf_norm<F: CustomFamily + ?Sized>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    eval: &FamilyEvaluation,
-    states: &[ParameterBlockState],
-    s_lambdas: &[Array2<f64>],
-) -> Result<Option<f64>, CustomFamilyError> {
-    if eval.blockworking_sets.len() != states.len() || states.len() != s_lambdas.len() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: "exact-newton joint stationarity check: block dimension mismatch".to_string(),
-        });
-    }
-    if specs.len() != states.len() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: "exact-newton joint stationarity check: spec/state count mismatch".to_string(),
-        });
-    }
-
-    let block_constraints = collect_block_linear_constraints(family, states, specs)?;
-    let mut inf_norm = 0.0_f64;
-    for b in 0..states.len() {
-        let gradient = match &eval.blockworking_sets[b] {
-            // For exact-Newton families the block score is ∇ log L with respect
-            // to that block, while the penalized negative objective is
-            //
-            //   Q(beta, rho) = -log L(beta) + 0.5 beta^T P_mode(rho) beta,
-            //
-            // where `P_mode` includes the rho-independent stabilization ridge
-            // exactly when that ridge participates in the quadratic objective.
-            //
-            // The coupled first-order condition is therefore
-            //
-            //   ∇Q = -∇ log L + P beta = 0.
-            //
-            // So the exact penalized stationarity residual for block b is
-            //
-            //   r_b = P_mode,b * beta_b - gradient_b.
-            //
-            // For blocks with simple lower-bound constraints (e.g. I-spline
-            // monotone time coefficients, monotone wiggle coefficients) the
-            // residual on an active-bound coordinate is the KKT multiplier
-            // λ_j ≥ 0 rather than a convergence defect; the projection in
-            // `projected_stationarity_inf_norm` drops those entries so the
-            // inf-norm measures only the free-set residual that must be
-            // driven to zero. Using only coordinate step size or an
-            // unprojected norm can declare convergence too early OR fail to
-            // ever declare convergence at a constrained optimum.
-            BlockWorkingSet::ExactNewton { gradient, .. } => gradient,
-            _ => return Ok(None),
-        };
-        let residual = s_lambdas[b].dot(&states[b].beta) - gradient;
-        let block_inf = projected_stationarity_inf_norm(
-            &residual,
-            &states[b].beta,
-            block_constraints[b].as_ref(),
-        );
-        inf_norm = inf_norm.max(block_inf);
-    }
-    Ok(Some(inf_norm))
-}
-
+/// The joint log-likelihood score `∇ℓ` that per-block working sets hold.
+///
+/// A diagonal working set stores `z = η + (∂ℓ/∂η)/w`, so its block's score is
+/// `Xᵀ(w ⊙ (z − η))`.
 pub(crate) fn exact_newton_joint_gradient_from_eval(
-    eval: &FamilyEvaluation,
+    working_sets: &[BlockWorkingSet],
     specs: &[ParameterBlockSpec],
     states: &[ParameterBlockState],
-) -> Result<Option<Array1<f64>>, CustomFamilyError> {
-    if eval.blockworking_sets.len() != specs.len() {
+) -> Result<Array1<f64>, CustomFamilyError> {
+    if working_sets.len() != specs.len() || states.len() != specs.len() {
         return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "exact-newton joint gradient extraction: family returned {} block working sets, expected {}",
-            eval.blockworking_sets.len(),
-            specs.len()
-        ) });
-    }
-    if states.len() != specs.len() {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "exact-newton joint gradient extraction: state count {} does not match spec count {}",
+            "joint score ownership mismatch: working sets={}, specs={}, states={}",
+            working_sets.len(),
+            specs.len(),
             states.len(),
-            specs.len()
         ) });
     }
-    let total_p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    let mut gradient = Array1::<f64>::zeros(total_p);
+    let total: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
+    let mut score = Array1::<f64>::zeros(total);
     let mut offset = 0usize;
-    for ((spec, work), state) in specs
+    for (block_idx, ((work, spec), state)) in working_sets
         .iter()
-        .zip(eval.blockworking_sets.iter())
+        .zip(specs.iter())
         .zip(states.iter())
+        .enumerate()
     {
         let width = spec.design.ncols();
-        match work {
-            BlockWorkingSet::ExactNewton {
-                gradient: block_gradient,
-                ..
-            } => {
-                if block_gradient.len() != width {
+        let block_score = match work {
+            BlockWorkingSet::ExactNewton { gradient, .. } => {
+                if gradient.len() != width {
                     return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                        "exact-newton joint gradient extraction: block gradient length mismatch, got {}, expected {}",
-                        block_gradient.len(),
-                        width
+                        "joint score block {block_idx} has gradient length {}, expected {width}",
+                        gradient.len(),
                     ) });
                 }
-                gradient
-                    .slice_mut(ndarray::s![offset..offset + width])
-                    .assign(block_gradient);
+                gradient.clone()
             }
             BlockWorkingSet::Diagonal {
                 working_response,
                 working_weights,
             } => {
-                // Recover the per-block log-likelihood score from the IRLS
-                // working set.  By construction of the IRLS pseudo-response
-                //
-                //     z_i = η_i + (∂ℓ/∂η_i) / w_i,
-                //
-                // so the row score is `w_i (z_i − η_i)` and the
-                // coefficient-space score is
-                //
-                //     ∇_β_b log L = X_b^T (w ⊙ (z − η)).
-                //
-                // Without this branch the joint-Newton path is unable to
-                // assemble its RHS for families that emit Diagonal working
-                // sets alongside an exact joint Hessian (e.g. Gaussian
-                // location-scale): the inner fit returns non-converged, and
-                // the outer evaluator falls into the nonconverged-result
-                // branch and reports a zero outer gradient.
-                let n = working_response.len();
-                if working_weights.len() != n || state.eta.len() != n || spec.design.nrows() != n {
+                let design = spec.solver_design();
+                let n = design.nrows();
+                if working_response.len() != n || working_weights.len() != n || state.eta.len() != n
+                {
                     return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                        "exact-newton joint gradient extraction: diagonal working-set length mismatch (z={}, w={}, η={}, X_rows={})",
+                        "joint score block {block_idx} has z/w/eta lengths {}/{}/{}, expected {n}",
                         working_response.len(),
                         working_weights.len(),
                         state.eta.len(),
-                        spec.design.nrows()
                     ) });
                 }
-                let mut weighted = Array1::<f64>::zeros(n);
-                for i in 0..n {
-                    weighted[i] = working_weights[i] * (working_response[i] - state.eta[i]);
-                }
-                let block_gradient =
-                    <DesignMatrix as LinearOperator>::apply_transpose(&spec.design, &weighted);
-                if block_gradient.len() != width {
-                    return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                        "exact-newton joint gradient extraction: diagonal block transpose length mismatch, got {}, expected {}",
-                        block_gradient.len(),
-                        width
-                    ) });
-                }
-                gradient
-                    .slice_mut(ndarray::s![offset..offset + width])
-                    .assign(&block_gradient);
+                let weighted_score = Array1::from_iter(
+                    working_weights
+                        .iter()
+                        .zip(working_response.iter())
+                        .zip(state.eta.iter())
+                        .map(|((&weight, &response), &eta)| weight * (response - eta)),
+                );
+                <DesignMatrix as LinearOperator>::apply_transpose(design, &weighted_score)
             }
-            BlockWorkingSet::NaturalDiagonal { score, .. } => {
-                let n = score.len();
-                if state.eta.len() != n || spec.solver_design().nrows() != n {
+            BlockWorkingSet::NaturalDiagonal {
+                score: natural_score,
+                ..
+            } => {
+                let design = spec.solver_design();
+                if natural_score.len() != design.nrows() || state.eta.len() != design.nrows() {
                     return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                        "exact-newton joint gradient extraction: natural-diagonal length mismatch (score={}, η={}, X_rows={})",
-                        score.len(),
+                        "joint score block {block_idx} has natural-score/eta lengths {}/{}, expected {}",
+                        natural_score.len(),
                         state.eta.len(),
-                        spec.solver_design().nrows(),
+                        design.nrows(),
                     ) });
                 }
-                let block_gradient = spec.solver_design().transpose_vector_multiply(score);
-                gradient
-                    .slice_mut(ndarray::s![offset..offset + width])
-                    .assign(&block_gradient);
+                <DesignMatrix as LinearOperator>::apply_transpose(design, natural_score)
             }
-        }
+        };
+        score
+            .slice_mut(ndarray::s![offset..offset + width])
+            .assign(&block_score);
         offset += width;
     }
-    Ok(Some(gradient))
+    Ok(score)
 }
 
 pub(crate) fn exact_newton_joint_stationarity_inf_norm_from_gradient(
@@ -685,7 +597,7 @@ pub(crate) fn exact_newton_joint_stationarity_inf_norm_from_gradient(
         ) });
     }
 
-    // Same KKT projection as `exact_newton_joint_stationarity_inf_norm`:
+    // The KKT projection:
     // multipliers at active lower bounds are not convergence defects, so we
     // measure only the free-set residual. See `projected_stationarity_inf_norm`
     // for the tolerance choice and its parallel with `projected_gradient_norm`
@@ -901,66 +813,14 @@ pub(crate) fn exact_newton_joint_projected_stationarity_vector_from_gradient(
 /// that invariant visible at every call site — callers cannot forget to
 /// project, and `reml/unified.rs` cannot accidentally accept an unprojected
 /// vector.
-pub(crate) fn exact_newton_joint_kkt_residual_for_ift<F: CustomFamily + ?Sized>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-    s_lambdas: &[Array2<f64>],
-    joint_penalty_score: Option<&Array1<f64>>,
-) -> Result<Option<ProjectedKktResidual>, CustomFamilyError> {
-    let eval = family.evaluate(states)?;
-    let Some(gradient) = exact_newton_joint_gradient_from_eval(&eval, specs, states)? else {
-        return Ok(None);
-    };
-    let block_constraints = collect_block_linear_constraints(family, states, specs)?;
-    exact_newton_joint_projected_kkt_residual_for_ift_from_gradient(
-        &gradient,
-        specs,
-        states,
-        s_lambdas,
-        &block_constraints,
-        joint_penalty_score,
-    )
-}
-
-pub(crate) fn exact_newton_joint_kkt_residual_for_ift_from_cached_gradient<
-    F: CustomFamily + ?Sized,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-    s_lambdas: &[Array2<f64>],
-    cached_gradient: Option<&Array1<f64>>,
-    joint_penalty_score: Option<&Array1<f64>>,
-) -> Result<Option<ProjectedKktResidual>, CustomFamilyError> {
-    if let Some(gradient) = cached_gradient {
-        let block_constraints = collect_block_linear_constraints(family, states, specs)?;
-        return exact_newton_joint_projected_kkt_residual_for_ift_from_gradient(
-            gradient,
-            specs,
-            states,
-            s_lambdas,
-            &block_constraints,
-            joint_penalty_score,
-        );
-    }
-    exact_newton_joint_kkt_residual_for_ift(
-        family,
-        specs,
-        states,
-        s_lambdas,
-        joint_penalty_score,
-    )
-}
-
-pub(crate) fn exact_newton_joint_projected_kkt_residual_for_ift_from_gradient(
+pub(crate) fn exact_newton_joint_kkt_residual_for_ift(
     gradient: &Array1<f64>,
     specs: &[ParameterBlockSpec],
     states: &[ParameterBlockState],
     s_lambdas: &[Array2<f64>],
     block_constraints: &[Option<ConstraintSet>],
     joint_penalty_score: Option<&Array1<f64>>,
-) -> Result<Option<ProjectedKktResidual>, CustomFamilyError> {
+) -> Result<ProjectedKktResidual, CustomFamilyError> {
     let residual = exact_newton_joint_projected_stationarity_vector_from_gradient(
         gradient,
         states,
@@ -969,35 +829,12 @@ pub(crate) fn exact_newton_joint_projected_kkt_residual_for_ift_from_gradient(
         block_constraints,
         joint_penalty_score,
     )?;
-    if residual.iter().all(|v| v.is_finite()) {
-        Ok(Some(ProjectedKktResidual::from_active_projected(residual)))
-    } else {
-        // Surface this clearly: a non-finite projected residual reaches the
-        // unified evaluator as `kkt_residual = None`, which then makes the
-        // envelope-consistency tripwire fire with "no projected residual"
-        // as the suspected cause. Emit the count and magnitude so the
-        // failure is diagnosable from a single log line.
-        let nan_count = residual.iter().filter(|v| v.is_nan()).count();
-        let inf_count = residual.iter().filter(|v| v.is_infinite()).count();
-        let finite_max = residual
-            .iter()
-            .filter(|v| v.is_finite())
-            .copied()
-            .map(f64::abs)
-            .fold(0.0_f64, f64::max);
-        log::debug!(
-            "[exact-newton kkt-residual projection] dropping projected KKT residual to None: \
-             len={} nan_count={} inf_count={} finite_max={:.3e}. The unified evaluator will \
-             treat this convergent path as if no residual were available, which silently \
-             disables the IFT correction and can trip the envelope-gradient consistency check \
-             on near-singular H. Investigate which block produced the non-finite entry.",
-            residual.len(),
-            nan_count,
-            inf_count,
-            finite_max,
-        );
-        Ok(None)
+    if let Some((index, value)) = residual.indexed_iter().find(|(_, value)| !value.is_finite()) {
+        return Err(CustomFamilyError::NumericalFailure {
+            reason: format!("the projected KKT residual has {value} at coefficient {index}"),
+        });
     }
+    Ok(ProjectedKktResidual::from_active_projected(residual))
 }
 
 /// Add the exact per-block and joint penalties to an owned returned-beta
@@ -1217,9 +1054,7 @@ pub(crate) fn materialize_owned_terminal_unpenalized_hessian<
                     )));
                 }
                 with_block_geometry(family, states, spec, block_idx, |design, _| {
-                    let weights = certify_finite_working_weights(working_weights)?;
-                    let (xtwx, _) = weighted_normal_equations(design, weights, None)?;
-                    Ok(xtwx)
+                    weighted_normal_equations(design, working_weights)
                 })?
             }
             BlockWorkingSet::NaturalDiagonal {
@@ -1239,9 +1074,7 @@ pub(crate) fn materialize_owned_terminal_unpenalized_hessian<
                     )));
                 }
                 with_block_geometry(family, states, spec, block_idx, |design, _| {
-                    let curvature = certify_finite_working_weights(observed_curvature)?;
-                    let (xtwx, _) = weighted_normal_equations(design, curvature, None)?;
-                    Ok(xtwx)
+                    weighted_normal_equations(design, observed_curvature)
                 })?
             }
             BlockWorkingSet::ExactNewton { hessian, .. } => {
@@ -1366,87 +1199,6 @@ fn improper_penalty_null_posterior(
     ))
 }
 
-fn terminal_score_from_working_sets(
-    working_sets: &[BlockWorkingSet],
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-) -> Result<Array1<f64>, CustomFamilyError> {
-    if working_sets.len() != specs.len() || states.len() != specs.len() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "terminal score ownership mismatch: working sets={}, specs={}, states={}",
-            working_sets.len(),
-            specs.len(),
-            states.len(),
-        )));
-    }
-    let total: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-    let mut score = Array1::<f64>::zeros(total);
-    let mut offset = 0usize;
-    for (block_idx, ((work, spec), state)) in working_sets
-        .iter()
-        .zip(specs.iter())
-        .zip(states.iter())
-        .enumerate()
-    {
-        let width = spec.design.ncols();
-        let block_score = match work {
-            BlockWorkingSet::ExactNewton { gradient, .. } => {
-                if gradient.len() != width {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "terminal score block {block_idx} has gradient length {}, expected {width}",
-                        gradient.len(),
-                    )));
-                }
-                gradient.clone()
-            }
-            BlockWorkingSet::Diagonal {
-                working_response,
-                working_weights,
-            } => {
-                let design = spec.solver_design();
-                let n = design.nrows();
-                if working_response.len() != n || working_weights.len() != n || state.eta.len() != n
-                {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "terminal score block {block_idx} has z/w/eta lengths {}/{}/{}, expected {n}",
-                        working_response.len(),
-                        working_weights.len(),
-                        state.eta.len(),
-                    )));
-                }
-                let weighted_score = Array1::from_iter(
-                    working_weights
-                        .iter()
-                        .zip(working_response.iter())
-                        .zip(state.eta.iter())
-                        .map(|((&weight, &response), &eta)| weight * (response - eta)),
-                );
-                <DesignMatrix as LinearOperator>::apply_transpose(design, &weighted_score)
-            }
-            BlockWorkingSet::NaturalDiagonal {
-                score: natural_score,
-                ..
-            } => {
-                let design = spec.solver_design();
-                if natural_score.len() != design.nrows() || state.eta.len() != design.nrows() {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "terminal score block {block_idx} has natural-score/eta lengths {}/{}, expected {}",
-                        natural_score.len(),
-                        state.eta.len(),
-                        design.nrows(),
-                    )));
-                }
-                <DesignMatrix as LinearOperator>::apply_transpose(design, natural_score)
-            }
-        };
-        score
-            .slice_mut(ndarray::s![offset..offset + width])
-            .assign(&block_score);
-        offset += width;
-    }
-    Ok(score)
-}
-
 /// Check a candidate joint score against the block layout it must index.
 fn validated_joint_score(
     score: Array1<f64>,
@@ -1474,15 +1226,8 @@ fn validated_joint_score(
 /// score the inner solve carried out. The carried score therefore runs only
 /// where this function used to return an error.
 ///
-/// It is what makes the lookup total. A family with an analytic joint gradient
-/// produces no `FamilyEvaluation` at all, so `load_joint_gradient_evaluation`
-/// hands back a gradient and no evaluation and there are no working sets; and
-/// the joint workspace is retained only when the inner solve requested one,
-/// which a `use_joint_newton` family without a workspace source never does.
-/// Those two facts together left the score unreachable for exactly the
-/// families that compute it most directly — a converged, certified
-/// constrained mode discarded for want of a vector the solve had already
-/// computed (gam#2474).
+/// The carried score makes the lookup total: a family with an analytic joint gradient
+/// retains no working sets, and one without a workspace retains no workspace (gam#2474).
 fn terminal_likelihood_score(
     workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
     working_sets: Option<&[BlockWorkingSet]>,
@@ -1491,7 +1236,7 @@ fn terminal_likelihood_score(
     states: &[ParameterBlockState],
 ) -> Result<Array1<f64>, CustomFamilyError> {
     if let Some(working_sets) = working_sets {
-        return terminal_score_from_working_sets(working_sets, specs, states);
+        return exact_newton_joint_gradient_from_eval(working_sets, specs, states);
     }
     if let Some(evaluation) = workspace
         .map(|workspace| workspace.joint_gradient_evaluation())

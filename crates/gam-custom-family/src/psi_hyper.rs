@@ -3992,10 +3992,8 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             observed_curvature: working_weights,
             ..
         } => with_block_geometry(family, &inner.block_states, spec, b, |x_dyn, _| {
-            let w = certify_finite_working_weights(working_weights)?;
-            let (xtwx, _) = weighted_normal_equations(x_dyn, w, None)?;
             diagonal_design = Some(x_dyn.clone());
-            Ok(xtwx)
+            weighted_normal_equations(x_dyn, working_weights)
         })?,
         BlockWorkingSet::ExactNewton {
             gradient: _,
@@ -4054,7 +4052,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     let x_dyn = diagonal_design.as_ref().ok_or_else(|| {
                         format!("missing dynamic design for block {b} diagonal correction")
                     })?;
-                    let wwork = certify_finite_working_weights(working_weights)?;
                     let n = x_dyn.nrows();
 
                     let mut d_eta = x_dyn.matrixvectormultiply(direction);
@@ -4097,7 +4094,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     let correction_mat = diagonal_block_hessian_drift(
                         x_dyn,
                         &dw,
-                        d_design.as_ref().map(|dx| (dx, wwork)),
+                        d_design.as_ref().map(|dx| (dx, working_weights)),
                     )?;
                     Ok(Some(DriftDerivResult::Dense(correction_mat)))
                 }

@@ -2691,29 +2691,6 @@ pub(crate) fn logdet_intent_takes_dense_while_inner_solve_takes_operator() {
 }
 
 #[test]
-pub(crate) fn finite_working_weight_certificate_preserves_zero_tiny_and_signed_rows_bit_exactly() {
-    let weights = array![0.0, f64::from_bits(1), 1.0e-16, -1.0e-9, 0.25];
-    let certified = certify_finite_working_weights(&weights).expect("finite signed weights");
-    assert!(std::ptr::eq(certified, &weights));
-    for (actual, expected) in certified.iter().zip(weights.iter()) {
-        assert_eq!(actual.to_bits(), expected.to_bits());
-    }
-}
-
-#[test]
-pub(crate) fn finite_working_weight_certificate_rejects_nonfinite_rows_atomically() {
-    let nan = array![0.5, f64::NAN];
-    let err = certify_finite_working_weights(&nan).expect_err("NaN curvature must be rejected");
-    assert!(
-        err.to_string().contains("row 1"),
-        "error should name the row: {err}"
-    );
-
-    let inf = array![f64::INFINITY, 0.5];
-    certify_finite_working_weights(&inf).expect_err("infinite curvature must be rejected");
-}
-
-#[test]
 pub(crate) fn screened_outer_warm_start_reuses_any_matching_rho_dimension() {
     let rho_far = array![2.25, -0.5];
     let cache = Some(ConstrainedWarmStart {

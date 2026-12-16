@@ -1,5 +1,5 @@
-//! The inner block-coordinate solve: per-block updaters (diagonal / exact-Newton),
-//! weighted normal equations, linear-constraint + lower-bound assembly and active
+//! Per-block pieces of the inner solve: the exact-Newton block step, weighted
+//! normal equations, linear-constraint + lower-bound assembly and active
 //! sets, block penalty/metric helpers, the total-quadratic-penalty objective, and
 //! the SPD logdet / strict-solve / pseudo-inverse numeric kernels. Also the
 //! labeled-rho aggregation/pullback helpers that drive the outer eval.
@@ -464,32 +464,17 @@ pub(crate) fn refresh_single_block_eta<F: CustomFamily + Clone + Send + Sync + '
     Ok(())
 }
 
+/// `XᵀWX` for a finite signed `W`.
 pub(crate) fn weighted_normal_equations(
     x: &DesignMatrix,
     w: &Array1<f64>,
-    y_star: Option<&Array1<f64>>,
-) -> Result<(Array2<f64>, Option<Array1<f64>>), CustomFamilyError> {
-    let n = x.nrows();
-    if w.len() != n {
+) -> Result<Array2<f64>, CustomFamilyError> {
+    if w.len() != x.nrows() {
         return Err(CustomFamilyError::DimensionMismatch {
             reason: "weighted normal-equation dimension mismatch".to_string(),
         });
     }
-    if let Some(y) = y_star
-        && y.len() != n
-    {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: "weighted RHS dimension mismatch".to_string(),
-        });
-    }
-
-    let xtwx = x.xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(w)?)?;
-    let xtwy = if let Some(y) = y_star {
-        Some(x.compute_xtwy(w, y)?)
-    } else {
-        None
-    };
-    Ok((xtwx, xtwy))
+    Ok(x.xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(w)?)?)
 }
 
 /// Directional derivative of a diagonal working-set block's data Hessian
@@ -507,7 +492,7 @@ pub(crate) fn diagonal_block_hessian_drift(
     dw: &Array1<f64>,
     geometry: Option<(&Array2<f64>, &Array1<f64>)>,
 ) -> Result<Array2<f64>, CustomFamilyError> {
-    let (mut drift, _) = weighted_normal_equations(x, dw, None)?;
+    let mut drift = weighted_normal_equations(x, dw)?;
     let Some((dx, w)) = geometry else {
         return Ok(drift);
     };
@@ -1372,196 +1357,9 @@ pub(crate) struct BlockUpdateResult {
     pub(crate) active_set: Option<Vec<usize>>,
 }
 
-/// Certify a diagonal working-curvature vector without changing it.
-///
-/// Signed finite rows are valid for observed Hessians. Conditioning and local
-/// indefiniteness are handled after assembly by the shared matrix-level
-/// ridge/continuation policy; a row-wise floor or sign projection would alter
-/// the score, Hessian, and Laplace determinant into different models.
-pub(crate) fn certify_finite_working_weights(
-    working_weights: &Array1<f64>,
-) -> Result<&Array1<f64>, CustomFamilyError> {
-    if let Some((i, &wi)) = working_weights
-        .iter()
-        .enumerate()
-        .find(|&(_, &wi)| !wi.is_finite())
-    {
-        return Err(CustomFamilyError::trial_point(format!(
-            "invalid diagonal working weight at row {i}: {wi} (working curvature must be finite)"
-        )));
-    }
-    Ok(working_weights)
-}
-
-pub(crate) trait ParameterBlockUpdater {
-    fn compute_update_step(
-        &self,
-        ctx: &BlockUpdateContext<'_>,
-    ) -> Result<BlockUpdateResult, CustomFamilyError>;
-}
-
-pub(crate) struct DiagonalBlockUpdater<'a> {
-    pub(crate) working_response: &'a Array1<f64>,
-    pub(crate) working_weights: &'a Array1<f64>,
-}
-
-pub(crate) struct NaturalDiagonalBlockUpdater<'a> {
-    pub(crate) score: &'a Array1<f64>,
-    pub(crate) observed_curvature: &'a Array1<f64>,
-}
-
-impl ParameterBlockUpdater for NaturalDiagonalBlockUpdater<'_> {
-    fn compute_update_step(
-        &self,
-        ctx: &BlockUpdateContext<'_>,
-    ) -> Result<BlockUpdateResult, CustomFamilyError> {
-        let n = ctx.spec.solver_design().nrows();
-        if self.score.len() != n || self.observed_curvature.len() != n {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "family natural-diagonal working-set size mismatch on block {} ({}): score={}, curvature={}, rows={n}",
-                    ctx.block_idx,
-                    ctx.spec.name,
-                    self.score.len(),
-                    self.observed_curvature.len(),
-                ),
-            });
-        }
-        if let Some((row, value)) = self
-            .score
-            .iter()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(CustomFamilyError::trial_point(format!(
-                "invalid natural-coordinate score at row {row}: {value}"
-            )));
-        }
-        let curvature = certify_finite_working_weights(self.observed_curvature)?;
-        with_block_geometry(ctx.family, ctx.states, ctx.spec, ctx.block_idx, |design, _| {
-            let gradient = design.transpose_vector_multiply(self.score);
-            let hessian = design
-                .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(curvature)?)?;
-            ExactNewtonBlockUpdater {
-                gradient: &gradient,
-                hessian: &SymmetricMatrix::Dense(hessian),
-            }
-            .compute_update_step(ctx)
-        })
-    }
-}
-
-impl ParameterBlockUpdater for DiagonalBlockUpdater<'_> {
-    fn compute_update_step(
-        &self,
-        ctx: &BlockUpdateContext<'_>,
-    ) -> Result<BlockUpdateResult, CustomFamilyError> {
-        if self.working_response.len() != ctx.spec.design.nrows()
-            || self.working_weights.len() != ctx.spec.design.nrows()
-        {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "family diagonal working-set size mismatch on block {} ({})",
-                    ctx.block_idx, ctx.spec.name
-                ),
-            });
-        }
-
-        let working_weights =
-            certify_finite_working_weights(self.working_weights).map_err(|e| {
-                format!(
-                    "block {} ({}) diagonal solve: {e}",
-                    ctx.block_idx, ctx.spec.name
-                )
-            })?;
-
-        if let Some(constraints) = ctx.linear_constraints {
-            check_linear_feasibility(&ctx.states[ctx.block_idx].beta, constraints).map_err(
-                |e| {
-                    format!(
-                        "block {} ({}) constrained diagonal solve: {e}",
-                        ctx.block_idx, ctx.spec.name
-                    )
-                },
-            )?;
-            with_block_geometry(ctx.family, ctx.states, ctx.spec, ctx.block_idx, |x, off| {
-                let mut y_star = self.working_response.clone();
-                y_star -= off;
-                let (mut lhs, rhs_opt) =
-                    weighted_normal_equations(x, working_weights, Some(&y_star))?;
-                let rhs = rhs_opt.ok_or_else(|| {
-                    "missing weighted RHS in constrained diagonal solve".to_string()
-                })?;
-                lhs += ctx.s_lambda;
-                let lower_bounds = extract_simple_lower_bounds(constraints, lhs.ncols())?;
-                let (beta_constrained, active_set) = if let Some(bounds) = lower_bounds.as_ref() {
-                    solve_quadratic_with_simple_lower_bounds(
-                        &lhs,
-                        &rhs,
-                        &ctx.states[ctx.block_idx].beta,
-                        bounds,
-                        ctx.cached_active_set,
-                    )
-                } else {
-                    gam_solve::active_set::solve_quadratic_with_constraint_set(
-                        &lhs,
-                        &rhs,
-                        &ctx.states[ctx.block_idx].beta,
-                        constraints,
-                        ctx.cached_active_set,
-                    )
-                    .map_err(|error| CustomFamilyError::trial_point(error.to_string()))
-                }
-                .map_err(|e| {
-                    format!(
-                        "block {} ({}) constrained diagonal solve failed: {e}",
-                        ctx.block_idx, ctx.spec.name
-                    )
-                })?;
-                Ok(BlockUpdateResult {
-                    beta_new_raw: beta_constrained,
-                    active_set: normalize_active_set(active_set),
-                })
-            })
-        } else {
-            with_block_geometry(ctx.family, ctx.states, ctx.spec, ctx.block_idx, |x, off| {
-                // Fuse offset subtraction into the weighted RHS: wy[i] = w[i] * (z[i] - off[i]).
-                // This avoids an O(n) working_response clone.
-                let n = self.working_response.len();
-                let wy = Array1::from_shape_fn(n, |i| {
-                    (self.working_response[i] - off[i]) * working_weights[i]
-                });
-                let xtwy = x.transpose_vector_multiply(&wy);
-                let beta = x
-                    .solve_system_with_ridge_floor(
-                        working_weights,
-                        &xtwy,
-                        Some(ctx.s_lambda),
-                        ctx.options.ridge_floor,
-                    )
-                    .map_err(|_| "block solve failed after ridge retries".to_string())?;
-                Ok(BlockUpdateResult {
-                    beta_new_raw: beta,
-                    active_set: None,
-                })
-            })
-        }
-    }
-}
-
 pub(crate) struct ExactNewtonBlockUpdater<'a> {
     pub(crate) gradient: &'a Array1<f64>,
     pub(crate) hessian: &'a SymmetricMatrix,
-}
-
-impl ParameterBlockUpdater for ExactNewtonBlockUpdater<'_> {
-    fn compute_update_step(
-        &self,
-        ctx: &BlockUpdateContext<'_>,
-    ) -> Result<BlockUpdateResult, CustomFamilyError> {
-        self.solve_for_rhs(ctx, self.newton_rhs(ctx)?)
-            .map(|(_, step)| step)
-    }
 }
 
 impl ExactNewtonBlockUpdater<'_> {
@@ -1609,9 +1407,8 @@ impl ExactNewtonBlockUpdater<'_> {
         Ok((lhs_dense, step))
     }
 
-    /// The Newton update step at `ctx` ([`ParameterBlockUpdater::compute_update_step`], through
-    /// the same routine) beside its arithmetic resolution (gam#2973), for the right-hand side
-    /// `gradient − S_λβ` known to within `rhs_band` per coordinate.
+    /// The Newton step at `ctx` beside its arithmetic resolution (gam#2973), for the
+    /// right-hand side `gradient − S_λβ` known to within `rhs_band` per coordinate.
     ///
     /// The resolution is the largest Euclidean norm the step can take from that rounding alone:
     /// the solve's image of the band on the face the step ends on
@@ -1866,38 +1663,6 @@ fn newton_step_rounding_image(
         })
         .sum::<f64>()
         .sqrt())
-}
-
-/// Extension trait providing `updater()` on the relocated `gam_problem::BlockWorkingSet`.
-/// `BlockWorkingSet` now lives in gam-problem (a neutral crate), so this inherent-style
-/// method — which produces a `Box<dyn ParameterBlockUpdater>` (a gam-crate trait) — must be
-/// an extension trait rather than an inherent impl on the foreign type.
-pub(crate) trait BlockWorkingSetUpdaterExt {
-    fn updater(&self) -> Box<dyn ParameterBlockUpdater + '_>;
-}
-
-impl BlockWorkingSetUpdaterExt for BlockWorkingSet {
-    fn updater(&self) -> Box<dyn ParameterBlockUpdater + '_> {
-        match self {
-            BlockWorkingSet::Diagonal {
-                working_response,
-                working_weights,
-            } => Box::new(DiagonalBlockUpdater {
-                working_response,
-                working_weights,
-            }),
-            BlockWorkingSet::NaturalDiagonal {
-                score,
-                observed_curvature,
-            } => Box::new(NaturalDiagonalBlockUpdater {
-                score,
-                observed_curvature,
-            }),
-            BlockWorkingSet::ExactNewton { gradient, hessian } => {
-                Box::new(ExactNewtonBlockUpdater { gradient, hessian })
-            }
-        }
-    }
 }
 
 /// The QP entry gate: does `beta` satisfy `constraints` to the solver's
@@ -2389,120 +2154,6 @@ fn root_term_value(term: &PenaltyRootTerm, beta: ndarray::ArrayView1<'_, f64>) -
                 + squares),
     }
 }
-
-pub(crate) fn block_penalized_hessian_vector(
-    spec: &ParameterBlockSpec,
-    work: &BlockWorkingSet,
-    s_lambda: &Array2<f64>,
-    direction: &Array1<f64>,
-) -> Array1<f64> {
-    let mut hpen = match work {
-        BlockWorkingSet::ExactNewton { hessian, .. } => hessian.dot(direction),
-        BlockWorkingSet::Diagonal {
-            working_weights, ..
-        }
-        | BlockWorkingSet::NaturalDiagonal {
-            observed_curvature: working_weights,
-            ..
-        } => {
-            let solver_design = spec.solver_design();
-            let x_direction = solver_design.matrixvectormultiply(direction);
-            let wx_direction = &x_direction * working_weights;
-            solver_design.transpose_vector_multiply(&wx_direction)
-        }
-    };
-    hpen += &s_lambda.dot(direction);
-    hpen
-}
-
-pub(crate) fn symmetric_matrix_diagonal(matrix: &SymmetricMatrix) -> Array1<f64> {
-    match matrix {
-        SymmetricMatrix::Dense(mat) => mat.diag().to_owned(),
-        SymmetricMatrix::Sparse(mat) => {
-            let mut out = Array1::<f64>::zeros(mat.ncols());
-            let (symbolic, values) = mat.parts();
-            let col_ptr = symbolic.col_ptr();
-            let row_idx = symbolic.row_idx();
-            for col in 0..mat.ncols() {
-                for idx in col_ptr[col]..col_ptr[col + 1] {
-                    if row_idx[idx] == col {
-                        out[col] += values[idx];
-                    }
-                }
-            }
-            out
-        }
-    }
-}
-
-pub(crate) fn block_penalized_metric_diagonal(
-    spec: &ParameterBlockSpec,
-    work: &BlockWorkingSet,
-    s_lambda: &Array2<f64>,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    let mut diagonal = match work {
-        BlockWorkingSet::ExactNewton { hessian, .. } => symmetric_matrix_diagonal(hessian),
-        BlockWorkingSet::Diagonal {
-            working_weights, ..
-        }
-        | BlockWorkingSet::NaturalDiagonal {
-            observed_curvature: working_weights,
-            ..
-        } => spec.design.diag_gram(working_weights)?,
-    };
-    if diagonal.len() != s_lambda.nrows() || s_lambda.nrows() != s_lambda.ncols() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "block penalized metric diagonal shape mismatch: diag={}, S={}x{}",
-            diagonal.len(),
-            s_lambda.nrows(),
-            s_lambda.ncols()
-        )));
-    }
-    for j in 0..diagonal.len() {
-        diagonal[j] += s_lambda[[j, j]];
-    }
-    // The floor is the assembled diagonal's own resolution, so it is read after
-    // every penalty diagonal has been added and before any entry is used as a
-    // scale (#2469).
-    let floor = crate::covariance::joint_metric_resolution_floor(diagonal.view());
-    for j in 0..diagonal.len() {
-        diagonal[j] = positive_joint_diagonal_entry(diagonal[j], floor);
-    }
-    Ok(diagonal)
-}
-
-pub(crate) fn block_penalized_metric_norm(
-    spec: &ParameterBlockSpec,
-    work: &BlockWorkingSet,
-    s_lambda: &Array2<f64>,
-    direction: &Array1<f64>,
-) -> Result<f64, CustomFamilyError> {
-    let diagonal = block_penalized_metric_diagonal(spec, work, s_lambda)?;
-    if diagonal.len() != direction.len() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "block penalized metric direction length mismatch: direction={}, diag={}",
-            direction.len(),
-            diagonal.len()
-        )));
-    }
-    Ok(joint_trust_region_metric_step_norm(direction, &diagonal))
-}
-
-pub(crate) fn truncate_block_step_to_metric_radius(
-    spec: &ParameterBlockSpec,
-    work: &BlockWorkingSet,
-    s_lambda: &Array2<f64>,
-    delta: Array1<f64>,
-    radius: f64,
-) -> Result<(Array1<f64>, f64), CustomFamilyError> {
-    let norm = block_penalized_metric_norm(spec, work, s_lambda, &delta)?;
-    if norm.is_finite() && norm > radius && radius > 0.0 {
-        Ok((&delta * (radius / norm), radius))
-    } else {
-        Ok((delta, norm))
-    }
-}
-
 /// Locate the first non-finite entry in a Hessian and report it as a
 /// canonical "smooth-regularized logdet boundary" error. The same
 /// message is used at every site that refuses to factor or iterate on
@@ -2531,38 +2182,10 @@ pub(crate) fn smooth_regularized_logdet_hessian_finite_check(
     ) })
 }
 
-/// Validate that every exact-Newton block working set in a family
-/// evaluation has a finite Hessian. Returns Err on the first
-/// non-finite entry using the canonical smooth-regularized logdet
-/// boundary message, with the offending block index appended for
-/// diagnostics.
-///
-/// Exact-Newton Hessians are part of the mathematical contract: they
-/// are the family's analytic second derivative of the log-likelihood,
-/// so any non-finite entry means that derivative is invalid math.
-/// Catching it at the family-evaluation boundary lets the inner
-/// solver refuse to iterate on a poisoned Hessian, instead of
-/// silently "converging" because the gradient happens to be zero or
-/// the bad entries get hidden behind a downstream eigendecomposition
-/// fallback that the outer optimizer's flags may or may not invoke.
-pub(crate) fn validate_block_hessians_finite(eval: &FamilyEvaluation) -> Result<(), CustomFamilyError> {
-    for (b, ws) in eval.blockworking_sets.iter().enumerate() {
-        let BlockWorkingSet::ExactNewton { hessian, .. } = ws else {
-            continue;
-        };
-        exact_newton_hessian_finite_check(hessian, b)?;
-    }
-    Ok(())
-}
-
 /// Refuse a single exact-Newton block Hessian carrying a non-finite entry,
 /// using the canonical smooth-regularized logdet boundary message with the
-/// offending block index appended. Shared by the family-evaluation-boundary
-/// guard [`validate_block_hessians_finite`] and the per-block exact-Newton
-/// updater, so a `NaN`/`Inf` in the family's analytic second derivative is
-/// rejected at the same boundary with the same phrasing whether the block is
-/// constrained or unconstrained — a contract violation, not a solver
-/// contingency to be absorbed by a ridge or a no-op step (gam#1088).
+/// offending block index appended: such an entry is a contract violation, not a
+/// solver contingency to be absorbed by a ridge or a no-op step (gam#1088).
 pub(crate) fn exact_newton_hessian_finite_check(
     hessian: &SymmetricMatrix,
     block: usize,

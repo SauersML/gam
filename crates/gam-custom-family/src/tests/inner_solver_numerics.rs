@@ -1260,7 +1260,7 @@ pub(crate) fn outergradient_prefers_joint_exact_pathwhen_available() {
     );
     assert!(
         result.is_ok(),
-        "joint exact path should be preferred over blockwise fallback: {:?}",
+        "the coupled constrained solve should run: {:?}",
         result.err()
     );
 }
@@ -2745,19 +2745,22 @@ pub(crate) fn constrained_exact_newton_indefinite_hessian_uses_stabilized_delta_
     };
     let s_lambda = Array2::zeros((1, 1));
     let update = updater
-        .compute_update_step(&BlockUpdateContext {
-            family: &OneBlockConstrainedIndefiniteHessianFamily,
-            states: &states,
-            spec: &spec,
-            block_idx: 0,
-            s_lambda: &s_lambda,
-            options: &BlockwiseFitOptions::default(),
-            linear_constraints: Some(&constraints),
-            cached_active_set: None,
-        })
+        .update_step_with_resolution(
+            &BlockUpdateContext {
+                family: &OneBlockConstrainedIndefiniteHessianFamily,
+                states: &states,
+                spec: &spec,
+                block_idx: 0,
+                s_lambda: &s_lambda,
+                options: &BlockwiseFitOptions::default(),
+                linear_constraints: Some(&constraints),
+                cached_active_set: None,
+            },
+            &array![0.0],
+        )
         .expect("indefinite constrained exact-newton update should be stabilized");
-    assert_relative_eq!(update.beta_new_raw[0], 1.0, epsilon = 1e-12);
-    assert_eq!(update.active_set, Some(vec![0]));
+    assert_relative_eq!(update.0.beta_new_raw[0], 1.0, epsilon = 1e-12);
+    assert_eq!(update.0.active_set, Some(vec![0]));
 }
 
 #[test]
@@ -3107,9 +3110,8 @@ pub(crate) fn rank_reduce_preserves_full_rank_matrix() {
 /// gam#1088 fail-loudly contract, constrained arm. A `NaN` in an exact-Newton
 /// block Hessian is invalid math — the family's analytic second derivative
 /// violated its own contract — so the constrained block solve must refuse it at
-/// the same smooth-regularized logdet boundary the family-evaluation guard
-/// (`validate_block_hessians_finite`) and the coupled joint-Newton initial
-/// iterate enforce, NOT absorb it into a feasible no-op step. The former no-op
+/// the same smooth-regularized logdet boundary the joint-Newton initial
+/// iterate enforces, NOT absorb it into a feasible no-op step. The former no-op
 /// contract silently masked invalid curvature behind a zero update, which reads
 /// as a converged block on poisoned math; the current contract rejects it with
 /// the offending entry named, BEFORE the constrained subsystem solve turns it
@@ -3144,16 +3146,19 @@ pub(crate) fn constrained_exact_newton_nan_hessian_refuses_loudly_at_logdet_boun
     };
     let s_lambda = Array2::zeros((1, 1));
     let err = updater
-        .compute_update_step(&BlockUpdateContext {
-            family: &OneBlockConstrainedNaNHessianFamily,
-            states: &states,
-            spec: &spec,
-            block_idx: 0,
-            s_lambda: &s_lambda,
-            options: &BlockwiseFitOptions::default(),
-            linear_constraints: Some(&constraints),
-            cached_active_set: None,
-        })
+        .update_step_with_resolution(
+            &BlockUpdateContext {
+                family: &OneBlockConstrainedNaNHessianFamily,
+                states: &states,
+                spec: &spec,
+                block_idx: 0,
+                s_lambda: &s_lambda,
+                options: &BlockwiseFitOptions::default(),
+                linear_constraints: Some(&constraints),
+                cached_active_set: None,
+            },
+            &array![0.0],
+        )
         .expect_err("constrained exact-newton NaN Hessian must fail loudly, not no-op");
     assert!(
         err.to_string().contains("smooth-regularized logdet Hessian contains non-finite entry"),
@@ -3338,6 +3343,10 @@ impl CustomFamily for TwoBlockNaNHessianFamily {
             ],
         })
     }
+
+    fn likelihood_blocks_uncoupled(&self) -> bool {
+        true
+    }
 }
 
 /// Same two-block layout but with finite Hessians — the control group.
@@ -3365,10 +3374,14 @@ impl CustomFamily for TwoBlockFiniteHessianFamily {
             ],
         })
     }
+
+    fn likelihood_blocks_uncoupled(&self) -> bool {
+        true
+    }
 }
 
 /// Same NaN-Hessian family but with PseudoLaplace objective, which takes
-/// the strict-SPD path and skips the eigendecomposition in compute_update_step.
+/// the strict-SPD path and skips the eigendecomposition.
 #[derive(Clone)]
 pub(crate) struct TwoBlockNaNHessianPseudoLaplaceFamily;
 
@@ -3379,6 +3392,10 @@ impl CustomFamily for TwoBlockNaNHessianPseudoLaplaceFamily {
 
     fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
         ExactNewtonOuterObjective::StrictPseudoLaplace
+    }
+
+    fn likelihood_blocks_uncoupled(&self) -> bool {
+        true
     }
 }
 
@@ -3751,6 +3768,10 @@ impl CustomFamily for HeterogeneousEtaLengthFamily {
             ],
         })
     }
+
+    fn likelihood_blocks_uncoupled(&self) -> bool {
+        true
+    }
 }
 
 fn make_heterogeneous_eta_specs(n: usize) -> Vec<ParameterBlockSpec> {
@@ -3822,6 +3843,10 @@ pub(crate) fn uniform_eta_lengths_do_not_panic() {
                     },
                 ],
             })
+        }
+
+        fn likelihood_blocks_uncoupled(&self) -> bool {
+            true
         }
     }
     // Both blocks have n rows — no shape mismatch possible.
@@ -3951,6 +3976,10 @@ pub(crate) fn heterogeneous_eta_no_panic_when_all_blocks_converged() {
                 ],
             })
         }
+
+        fn likelihood_blocks_uncoupled(&self) -> bool {
+            true
+        }
     }
     let mut specs = make_heterogeneous_eta_specs(n);
     specs[0].initial_beta = Some(Array1::zeros(2));
@@ -4010,6 +4039,10 @@ pub(crate) fn heterogeneous_eta_completes_when_only_small_block_steps() {
                     },
                 ],
             })
+        }
+
+        fn likelihood_blocks_uncoupled(&self) -> bool {
+            true
         }
     }
     let mut specs = make_heterogeneous_eta_specs(n);
@@ -4276,7 +4309,7 @@ pub(crate) fn joint_stationarity_from_gradient_projects_coupled_linear_constrain
     )
     .expect("stationarity projection should succeed");
     assert_relative_eq!(projected, 0.0_f64, epsilon = 1e-10);
-    let kkt_residual = exact_newton_joint_projected_kkt_residual_for_ift_from_gradient(
+    let kkt_residual = exact_newton_joint_kkt_residual_for_ift(
         &gradient,
         std::slice::from_ref(&spec),
         &[state.clone()],
@@ -4284,8 +4317,7 @@ pub(crate) fn joint_stationarity_from_gradient_projects_coupled_linear_constrain
         &[Some(constraints.clone())],
         None,
     )
-    .expect("KKT residual assembly should succeed")
-    .expect("exact-gradient path should produce residual");
+    .expect("KKT residual assembly should succeed");
     assert_relative_eq!(kkt_residual.as_array()[0], 0.0_f64, epsilon = 1e-10);
     assert_relative_eq!(kkt_residual.as_array()[1], 0.0_f64, epsilon = 1e-10);
 
@@ -4375,7 +4407,7 @@ pub(crate) fn stationarity_projects_valid_lower_bound_multiplier_but_keeps_wrong
 }
 
 #[test]
-pub(crate) fn kkt_residual_uses_cached_joint_gradient_without_re_evaluating_family() {
+pub(crate) fn kkt_residual_is_the_penalized_score_of_the_given_gradient() {
     let spec = ParameterBlockSpec {
         name: "cached-gradient".to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
@@ -4400,16 +4432,15 @@ pub(crate) fn kkt_residual_uses_cached_joint_gradient_without_re_evaluating_fami
     let expected_residual = array![0.25, -0.5];
     let cached_gradient = s_lambda.dot(&state.beta) - &expected_residual;
 
-    let residual = exact_newton_joint_kkt_residual_for_ift_from_cached_gradient(
-        &OneBlockAlwaysErrorFamily,
+    let residual = exact_newton_joint_kkt_residual_for_ift(
+        &cached_gradient,
         std::slice::from_ref(&spec),
         std::slice::from_ref(&state),
         std::slice::from_ref(&s_lambda),
-        Some(&cached_gradient),
+        &[None],
         None,
     )
-    .expect("cached gradient path should not call family.evaluate()")
-    .expect("cached gradient should produce a KKT residual");
+    .expect("KKT residual assembly should succeed");
 
     assert_relative_eq!(
         residual.as_array()[0],
@@ -5554,114 +5585,6 @@ pub(crate) fn the_joint_norm_is_what_lets_a_well_modelled_boundary_step_grow_261
         "the per-block reading of the SAME step must not grow — this is the ratchet, and it is \
          why a multi-block joint solve could only ever shrink (gam#2612); got {:.3e}",
         per_block.radius
-    );
-}
-
-#[test]
-pub(crate) fn blockwise_trust_region_uses_penalized_metric_not_raw_coefficient_size() {
-    let spec = ParameterBlockSpec {
-        name: "single_block".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::<f64>::zeros((1, 3)),
-        )),
-        offset: Array1::zeros(1),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-    let h: Array2<f64> = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0e-10]];
-    let work = BlockWorkingSet::ExactNewton {
-        gradient: array![0.0, 0.0, 0.0],
-        hessian: SymmetricMatrix::Dense(h.clone()),
-    };
-    let s_lambda = Array2::<f64>::zeros((3, 3));
-    let raw_delta: Array1<f64> = array![2.0, -1.0, 2.0e5];
-    let raw_inf = raw_delta.iter().fold(0.0_f64, |m, v| {
-        let value: f64 = *v;
-        m.max(value.abs())
-    });
-    let radius = 20.0_f64;
-
-    let raw_inf_scaled = &raw_delta * (radius / raw_inf);
-    assert!(
-        raw_inf_scaled[0].abs() < 1.0e-3,
-        "the old raw coefficient cap would starve ordinary coordinates inside the block"
-    );
-
-    let (metric_delta, metric_norm) = truncate_block_step_to_metric_radius(
-        &spec,
-        &work,
-        &s_lambda,
-        raw_delta,
-        radius,
-    )
-    .expect("block metric truncation should succeed");
-    assert!(
-        metric_norm < radius,
-        "the near-null coordinate is large in beta-space but small in the block's penalized-Hessian metric"
-    );
-    assert!(
-        (metric_delta[0] - 2.0).abs() < 1.0e-12
-            && (metric_delta[1] + 1.0).abs() < 1.0e-12
-            && (metric_delta[2] - 2.0e5).abs() < 1.0e-6,
-        "blockwise trust regions must size steps in objective curvature units, not raw coefficient units"
-    );
-}
-
-#[test]
-pub(crate) fn blockwise_trust_region_never_reverts_to_raw_beta_norm_on_indefinite_curvature() {
-    let spec = ParameterBlockSpec {
-        name: "single_block".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::<f64>::zeros((1, 3)),
-        )),
-        offset: Array1::zeros(1),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-    let h: Array2<f64> = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0e-8]];
-    let work = BlockWorkingSet::ExactNewton {
-        gradient: array![0.0, 0.0, 0.0],
-        hessian: SymmetricMatrix::Dense(h),
-    };
-    let s_lambda = Array2::<f64>::zeros((3, 3));
-    let raw_delta: Array1<f64> = array![2.0, -1.0, 2.0e5];
-    let radius = 20.0_f64;
-
-    let old_quadratic = raw_delta.dot(&array![2.0, -1.0, -2.0e-3]);
-    assert!(
-        old_quadratic < 0.0,
-        "fixture must hit the historical non-SPD branch"
-    );
-
-    let (metric_delta, metric_norm) = truncate_block_step_to_metric_radius(
-        &spec,
-        &work,
-        &s_lambda,
-        raw_delta,
-        radius,
-    )
-    .expect("block metric truncation should succeed");
-    assert!(
-        metric_norm < radius,
-        "indefinite curvature must still use the positive penalized diagonal metric, not raw beta length"
-    );
-    assert!(
-        (metric_delta[0] - 2.0).abs() < 1.0e-12
-            && (metric_delta[1] + 1.0).abs() < 1.0e-12
-            && (metric_delta[2] - 2.0e5).abs() < 1.0e-6,
-        "non-SPD local curvature must not resurrect coefficient-space trust-region scaling"
     );
 }
 

@@ -196,7 +196,7 @@ pub(crate) fn joint_hessian_source_curvature_is_finite(source: &JointHessianSour
 /// Loud contract-boundary variant of [`joint_hessian_source_curvature_is_finite`].
 /// Where the boolean probe answers "does the joint curvature carry a non-finite
 /// entry", this returns the canonical smooth-regularized logdet-boundary error
-/// (the same phrasing `validate_block_hessians_finite` emits for a per-block
+/// (the same phrasing `exact_newton_hessian_finite_check` emits for a per-block
 /// exact-Newton Hessian) locating the first offending entry. It is used at the
 /// initial-iterate (cycle 0) boundary: a non-finite entry in the family's
 /// analytic joint curvature *at the starting β* is a contract violation against
@@ -1817,9 +1817,7 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
                 observed_curvature: working_weights,
                 ..
             } => with_block_geometry(family, states, spec, b, |x_dyn, _| {
-                let w = certify_finite_working_weights(working_weights)?;
-                let (xtwx, _) = weighted_normal_equations(x_dyn, w, None)?;
-                Ok(xtwx)
+                weighted_normal_equations(x_dyn, working_weights)
             })?,
             BlockWorkingSet::ExactNewton {
                 gradient: _,
@@ -1871,59 +1869,6 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
         )?;
     }
     Ok((logdet_h_total, logdet_s_total))
-}
-
-/// Snapshot of a single block's eta for line-search rollback.
-///
-/// Created from a specific block's state; can only restore to or update
-/// that same block.  There is no shared buffer across blocks, so
-/// cross-block length confusion is structurally impossible.
-pub(crate) struct BlockEtaCheckpoint {
-    pub(crate) saved: Array1<f64>,
-}
-
-impl BlockEtaCheckpoint {
-    /// Capture the current eta of `state`.
-    pub(crate) fn capture(state: &ParameterBlockState) -> Self {
-        Self {
-            saved: state.eta.clone(),
-        }
-    }
-
-    /// Capture into a pre-allocated buffer, returning the filled checkpoint.
-    /// The buffer is taken (O(1) move) and filled with eta's data (O(n) copy).
-    pub(crate) fn capture_reuse(state: &ParameterBlockState, buf: &mut Array1<f64>) -> Self {
-        if buf.len() == state.eta.len() {
-            buf.assign(&state.eta);
-            Self {
-                saved: std::mem::take(buf),
-            }
-        } else {
-            Self::capture(state)
-        }
-    }
-
-    /// Return the internal buffer for recycling.
-    pub(crate) fn into_buffer(self) -> Array1<f64> {
-        self.saved
-    }
-
-    /// Restore: `state.eta = saved`.
-    pub(crate) fn restore_eta(&self, state: &mut ParameterBlockState) {
-        state.eta.assign(&self.saved);
-    }
-
-    /// Incremental update: `state.eta = saved + alpha * direction`.
-    pub(crate) fn restore_eta_with_step(
-        &self,
-        state: &mut ParameterBlockState,
-        alpha: f64,
-        direction: &Array1<f64>,
-    ) {
-        // In-place: eta = eta_backup + alpha * xd (zero allocations).
-        state.eta.assign(&self.saved);
-        state.eta.scaled_add(alpha, direction);
-    }
 }
 
 /// Classification of which branch of the trust-region radius policy
@@ -4695,7 +4640,7 @@ pub(crate) fn coefficient_line_search_options(
 
 pub(crate) type JointGradientLoad = (
     f64,
-    Option<Array1<f64>>,
+    Array1<f64>,
     Option<FamilyEvaluation>,
     Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
 );
@@ -4720,6 +4665,19 @@ pub(crate) fn load_joint_gradient_evaluation<F: CustomFamily + Clone + Send + Sy
         ),
         None => None,
     };
+    let total_p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
+    let sized = |gradient: Array1<f64>| {
+        if gradient.len() == total_p {
+            Ok(gradient)
+        } else {
+            Err(CustomFamilyError::DimensionMismatch {
+                reason: format!(
+                    "the joint gradient has length {} for {total_p} coefficients",
+                    gradient.len()
+                ),
+            })
+        }
+    };
     if family.inner_joint_workspace_gradient_available(specs) {
         let workspace_ref = workspace.as_ref().ok_or_else(|| {
             "family advertises inner joint workspace gradients, but no workspace was retained"
@@ -4731,36 +4689,22 @@ pub(crate) fn load_joint_gradient_evaluation<F: CustomFamily + Clone + Send + Sy
         })?;
         return Ok((
             joint_eval.log_likelihood,
-            Some(joint_eval.gradient),
+            sized(joint_eval.gradient)?,
             None,
-            Some(Arc::clone(workspace_ref)),
+            workspace,
         ));
     }
     if let Some(joint_eval) = family.exact_newton_joint_gradient_evaluation(states, specs)? {
         return Ok((
             joint_eval.log_likelihood,
-            Some(joint_eval.gradient),
+            sized(joint_eval.gradient)?,
             None,
             workspace,
         ));
     }
     let eval = family.evaluate(states)?;
-    let log_likelihood = eval.log_likelihood;
-    let gradient = exact_newton_joint_gradient_from_eval(&eval, specs, states)?;
-    Ok((log_likelihood, gradient, Some(eval), workspace))
-}
-
-pub(crate) fn require_projected_kkt_residual(
-    residual: Option<ProjectedKktResidual>,
-    context: &str,
-) -> Result<ProjectedKktResidual, CustomFamilyError> {
-    match residual {
-        Some(residual) => Ok(residual),
-        None => Err(CustomFamilyError::UnsupportedConfiguration { reason: format!(
-            "{context}: converged joint-Newton exact inner solve did not produce a projected KKT \
-             residual; refusing to assemble REML/LAML derivatives without the IFT correction input"
-        ) }),
-    }
+    let gradient = exact_newton_joint_gradient_from_eval(&eval.blockworking_sets, specs, states)?;
+    Ok((eval.log_likelihood, gradient, Some(eval), workspace))
 }
 
 #[cfg(test)]

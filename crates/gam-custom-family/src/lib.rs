@@ -10,7 +10,7 @@
 //!   `gam-model-api`. They are re-exported through the prelude below so the prior
 //!   flat-namespace `crate::*` API is unchanged.
 //! - `psi_design`       — ψ design-derivative operators (now in `gam-model-api`).
-//! - `blockwise_solve`  — the inner block-coordinate solve + numeric kernels.
+//! - `blockwise_solve`  — per-block penalties, constraints and numeric kernels.
 //! - `joint_newton`     — joint (cross-block) Newton + trust region + PCG + KKT.
 //! - `outer_objective`  — the outer (ρ) objective and inner-fit driver.
 //! - `assembly`, `inner_blockwise_fit`, `joint_derivatives`, `warm_start`
