@@ -2720,7 +2720,7 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
     }
 }
 
-const PREDICTED_TERMS: [&str; 45] = [
+const PREDICTED_TERMS: [&str; 48] = [
     "s(x) + g",
     "x + s(x) + s(z)",
     "s(x, double_penalty=true)",
@@ -2762,6 +2762,9 @@ const PREDICTED_TERMS: [&str; 45] = [
     "sphere(x, z, radians=true)",
     "sphere(x, z, radians=true, method=harmonic)",
     "pca(x, z, basis=[[1, 0.5], [-2, 1]])",
+    "x + pca(x, z, basis=[[1, 0.5], [-2, 1]])",
+    "s(x) + pca(x, z, basis=[[1, 0.5], [-2, 1]])",
+    "g + pca(x, z, by=g, basis=[[1, 0.5], [-2, 1]])",
     "s(z, by=x)",
     "s(x) + x:z",
     "s(x) + s(x, by=z)",

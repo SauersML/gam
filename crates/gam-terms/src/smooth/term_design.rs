@@ -1235,13 +1235,7 @@ fn place_in_collection(
         }
     };
     let transform = collection_gauge.as_ref().map(|gauge| &gauge.chart.coefficient_transform);
-    // A factor smooth's metadata describes the curve of one level, and `T` acts on all levels at
-    // once. The gauge keeps it.
-    let metadata = if matches!(local.metadata, BasisMetadata::FactorSmooth { .. }) {
-        local.metadata
-    } else {
-        with_identifiability_transform(&local.metadata, transform)?
-    };
+    let metadata = with_identifiability_transform(&local.metadata, transform)?;
     let (active_penalties, dropped_penalties) = match demand {
         SmoothPenaltyDemand::Realize => penalties_in_collection_chart(
             termspec,
@@ -1928,7 +1922,9 @@ fn smooth_requires_parametric_orthogonality(basis: &SmoothBasisSpec) -> bool {
     }
 }
 
-/// `metadata` with `transform` composed onto the chart it already has.
+/// `metadata` with `transform` composed onto the chart it already has. A kind without a slot
+/// stays as it is: the metadata of a factor smooth describes the curve of one level, for
+/// example. The gauge of the placed term keeps `T` for every kind, and a replay reads it there.
 fn with_identifiability_transform(
     metadata: &BasisMetadata,
     transform: Option<&Array2<f64>>,
@@ -1993,30 +1989,24 @@ pub(super) fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Arr
     }
 }
 
-/// Refuses a chart on the columns of a smooth whose metadata could not hold it: without the
-/// chart the coefficients lose their meaning (#978).
+/// Refuses a chart on the columns of a Matérn smooth with a constant of its own.
+///
+/// Its chart `Z` acts on the kernel columns `K` alone, and the constant follows it: `[K·Z | 1]`.
+/// A chart on those columns composes with `Z` only when no constant is appended. Otherwise the
+/// composition fails on its shape, or fits the shape of `Z` by accident and is taken for it,
+/// with a penalty one column wider than the design (#3632). A term with `identifiability=none`
+/// shares nothing with other terms and gets no chart.
 fn refuse_chart_without_place(metadata: &BasisMetadata) -> Result<(), BasisError> {
-    match metadata {
-        // A Matérn chart `Z` acts on the kernel columns `K` alone, and the constant follows it:
-        // `[K·Z | 1]`. A chart on those columns composes with `Z` only when no constant is
-        // appended. Otherwise the composition fails on its shape, or fits the shape of `Z` by
-        // accident and is taken for it, with a penalty one column wider than the design (#3632).
-        // A term with `identifiability=none` shares nothing with other terms and gets no chart.
-        BasisMetadata::Matern { include_intercept: true, .. } => crate::bail_invalid_basis!(
+    if let BasisMetadata::Matern { include_intercept: true, .. } = metadata {
+        crate::bail_invalid_basis!(
             "matern include_intercept=true appends a constant column after the kernel \
              chart, but this term collection transforms the term's realized columns to \
              center the term against the model's constant. The Matérn chart acts on the \
              kernel columns alone, so it cannot carry that transform. The model's \
              intercept already spans the constant; drop include_intercept=true"
-        ),
-        BasisMetadata::FactorSmooth { .. } => crate::bail_invalid_basis!(
-            "the metadata of a factor smooth cannot hold a chart over all of its levels"
-        ),
-        BasisMetadata::Pca { .. } => crate::bail_invalid_basis!(
-            "PCA bases do not expose a composable identifiability transform"
-        ),
-        _ => Ok(()),
+        );
     }
+    Ok(())
 }
 
 // `pub` so the #1601-orphaned design-assembly constraint regression guards
