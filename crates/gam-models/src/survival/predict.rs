@@ -47,6 +47,7 @@ mod fitted_rows;
 mod latent_window;
 mod location_scale;
 mod log_hazard;
+mod scaled_index;
 mod surface;
 use bands::*;
 use location_scale::LocationScaleModel;
@@ -744,8 +745,9 @@ fn survival_family<'a>(
 ///   one index, so the band is the image under that map of the index's central
 ///   interval, the index carried at its posterior mean and standard deviation
 ///   from the same rule.
-/// - A location-scale band is the certified pair of quantiles of `S` over the
-///   nodes of the coefficient law.
+/// - A location-scale band inverts the law of the two linear predictors behind
+///   its index. Under a cone-truncated posterior or with a wiggle it is the
+///   certified pair of quantiles of `S` over the nodes of the coefficient law.
 /// - A transformation or Weibull cell's `log H` is linear in the coefficients
 ///   and `S = exp(−H)` is decreasing in it. Under a normal posterior the band is
 ///   the image of its Gaussian interval; under a cone-truncated one it is the

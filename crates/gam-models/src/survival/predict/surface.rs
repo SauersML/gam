@@ -453,6 +453,76 @@ pub(super) fn posterior_mean(
     Ok(result)
 }
 
+/// The posterior of one cell: moments of the survival `S` and the index `η`, the mean of the event
+/// density `f = −dS/dt`, and the central interval of `S`, its mean twice when no band was asked for.
+#[derive(Clone, Copy)]
+pub(super) struct CellPosterior {
+    pub(super) survival: PosteriorMoment,
+    pub(super) density: f64,
+    pub(super) eta: PosteriorMoment,
+    pub(super) band: (f64, f64),
+}
+
+impl CellPosterior {
+    /// At the time origin `S = 1` and `η` has no value whatever the coefficients.
+    fn origin() -> Self {
+        Self {
+            survival: PosteriorMoment::point(1.0),
+            density: 0.0,
+            eta: PosteriorMoment::EMPTY,
+            band: (1.0, 1.0),
+        }
+    }
+}
+
+/// The posterior moments of a family whose cells each have a law of few dimensions.
+///
+/// `chunk` prepares a range of rows. `cell(chunk, row, time, band_level)` integrates one cell, at the
+/// column `time` of the reported grid, or at the row's own exit time without one.
+pub(super) fn integrate_cells<C, T: Sync>(
+    plugin: &SurvivalPredictResult,
+    reported: &ReportedTimes<T>,
+    band_level: Option<f64>,
+    chunk: impl Fn(Range<usize>) -> Result<C, SurvivalPredictError> + Sync,
+    cell: impl Fn(&C, usize, Option<usize>, Option<f64>) -> Result<CellPosterior, SurvivalPredictError>
+    + Sync,
+) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
+    let (rows, columns) = plugin.survival.dim();
+    let own_exit = matches!(reported, ReportedTimes::OwnExit);
+    let parts = map_row_chunks(rows, ROW_CHUNK.div_ceil(columns), |range| {
+        let count = range.len();
+        let chunk = chunk(range)?;
+        (0..count)
+            .map(|row| {
+                let own = cell(&chunk, row, None, band_level.filter(|_| own_exit))?;
+                let cells = reported
+                    .cells()
+                    .iter()
+                    .map(|time| match time {
+                        None => Ok(CellPosterior::origin()),
+                        Some(_) if own_exit => Ok(own),
+                        Some(time) => cell(&chunk, row, Some(time.column()), band_level),
+                    })
+                    .collect::<Result<Vec<_>, SurvivalPredictError>>()?;
+                Ok((own.eta, cells))
+            })
+            .collect::<Result<Vec<_>, SurvivalPredictError>>()
+    })?;
+    let mut moments = SurvivalPosteriorMoments::zeros(rows, columns);
+    moments.hazard_mean.assign(&plugin.hazard);
+    let mut band = Array2::from_elem((rows, columns), (1.0, 1.0));
+    for (row, (eta, cells)) in parts.into_iter().flat_map(|(_, part)| part).enumerate() {
+        moments.eta[row] = eta;
+        for (column, cell) in cells.into_iter().enumerate() {
+            moments.survival[[row, column]] = cell.survival;
+            moments.density_mean[[row, column]] = cell.density;
+            band[[row, column]] = cell.band;
+        }
+    }
+    moments.survival_band = band_level.map(|_| band);
+    Ok(moments)
+}
+
 /// The posterior moments of a family whose cells are evaluated at every node of `law`.
 ///
 /// `chunk` prepares a range of rows and `tables` a block of coefficient nodes on it.

@@ -1433,6 +1433,102 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
     }
 }
 
+/// A location-scale survival far in its tail is the average over the coefficients' whole law. At an
+/// index of eight most of it comes from coefficients many deviations from the estimate, which a
+/// sample of nodes never holds.
+#[test]
+fn location_scale_survival_far_in_its_tail_is_the_posterior_mean_3560() {
+    // `log T = 0.4x + 0.5·ε`: a constant scale has no time warp, so the posterior has no cone.
+    let mut rng = Lcg3038(0x3560);
+    let records = (0..80)
+        .map(|_| {
+            let x = rng.normal();
+            let event_time = (0.4 * x + 0.5 * rng.normal()).exp();
+            let censor = (3.0 * rng.unit()).exp();
+            record(event_time.min(censor), u8::from(event_time <= censor), x)
+        })
+        .collect();
+    let (model, col_map, headers) = fitted_model(
+        records,
+        "Surv(time, event) ~ x",
+        &crate::fit_orchestration::FitConfig {
+            survival_likelihood: Some("location-scale".to_string()),
+            survival_distribution: "gaussian".to_string(),
+            ..Default::default()
+        },
+    );
+    let frame = ndarray::array![[1.0, 0.0, -2.0], [1.0, 0.0, 0.5]];
+    let zeros = Array1::<f64>::zeros(frame.nrows());
+    let times = [1.0, 6.0, 30.0, 100.0];
+    let published = predict_survival(
+        SurvivalPredictRequest {
+            model: &model,
+            data: frame.view(),
+            col_map: &col_map,
+            training_headers: Some(&headers),
+            primary_offset: &zeros,
+            noise_offset: &zeros,
+            time_grid: Some(&times),
+            with_uncertainty: true,
+            estimand: SurvivalPredictEstimand::PosteriorMean,
+        },
+        InferenceCovarianceMode::Conditional,
+    )
+    .expect("the posterior-mean surfaces of a normal law");
+    let plugin = published.survival_plugin.as_ref().expect("plug-in survival");
+    let spread = published.survival_se.as_ref().expect("survival SE");
+
+    let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+    let covariance = fit.beta_covariance().expect("conditional covariance");
+    let first = |role: BlockRole| {
+        let before = fit.blocks.iter().take_while(|block| block.role != role);
+        before.map(|block| block.beta.len()).sum::<usize>()
+    };
+    let (location, scale) = (first(BlockRole::Threshold), first(BlockRole::Scale));
+    let close = |found: f64, expected: f64, what: String| {
+        assert!((found - expected).abs() <= 1e-6 * expected, "{what}: {found:e}, not {expected:e}");
+    };
+    let mut furthest = 0.0_f64;
+    for (row, x) in [-2.0, 0.5].into_iter().enumerate() {
+        // `u = log t − m(x)` and the log scale `s`, with `S = Φ(−e^{−s}u)` and `f = φ(e^{−s}u)e^{−s}/t`.
+        let mut gradients = Array2::<f64>::zeros((2, fit.beta.len()));
+        gradients[[0, location]] = -1.0;
+        gradients[[0, location + 1]] = -x;
+        gradients[[1, scale]] = 1.0;
+        let mean = gradients.dot(&fit.beta);
+        let joint = gradients.dot(covariance).dot(&gradients.t());
+        let along = joint[[0, 1]] / joint[[1, 1]].sqrt();
+        let across = (joint[[0, 0]] - along * along).sqrt();
+        for (column, time) in times.into_iter().enumerate() {
+            let index = |d: f64, z: f64| {
+                let inverse_scale = (-mean[1] - joint[[1, 1]].sqrt() * d).exp();
+                (inverse_scale * (mean[0] + f64::ln(time) + along * d + across * z), inverse_scale)
+            };
+            furthest = furthest.max(index(0.0, 0.0).0);
+            let step = 0.125;
+            let average = |of: &dyn Fn(f64, f64) -> f64| -> f64 {
+                let axis = || (-96..=96).map(|node| step * f64::from(node));
+                axis()
+                    .flat_map(|d| axis().map(move |z| (d, z)))
+                    .map(|(d, z)| {
+                        let (index, inverse_scale) = index(d, z);
+                        step * step * normal_pdf(d) * normal_pdf(z) * of(index, inverse_scale)
+                    })
+                    .sum()
+            };
+            let at = |what: &str| format!("{what} at x = {x}, t = {time}");
+            let survival = average(&|index, _| probit_survival(index));
+            let density = average(&|index, inverse_scale| normal_pdf(index) * inverse_scale / time);
+            let variance = average(&|index, _| (probit_survival(index) - survival).powi(2));
+            close(plugin[[row, column]], probit_survival(index(0.0, 0.0).0), at("the plug-in"));
+            close(published.survival[[row, column]], survival, at("the survival"));
+            close(published.hazard[[row, column]], density / survival, at("the hazard"));
+            close(spread[[row, column]].powi(2), variance, at("the variance"));
+        }
+    }
+    assert!(furthest > 7.0, "the fixture must reach a deep tail, not only an index of {furthest}");
+}
+
 /// gam#3575: a Royston-Parmar fit whose monotone baseline has a flat segment pins coefficients on
 /// their bound. Its posterior-mean surfaces integrate the truncated law: a strictly positive survival
 /// SE, and moments matching draws of the same law by an unrelated sampler. The rule this replaced

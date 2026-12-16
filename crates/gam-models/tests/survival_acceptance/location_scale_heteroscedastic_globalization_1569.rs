@@ -558,7 +558,7 @@ fn a_warped_fit_recovers_the_level_of_a_lognormal_truth() {
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .unwrap_or_else(|error| panic!("survival prediction: {error}"));
     let level = (0..n)
