@@ -224,9 +224,13 @@ impl Information {
             .dot(&free)
             .eigh(Side::Lower)
             .map_err(undecided)?;
+        // The computed free directions lean into the data's by this much, so along a direction
+        // the penalty leaves free it still shows the square of the lean.
+        let weakest = data.singular_values[..data.rank].last().copied().unwrap_or(f64::INFINITY);
+        let lean = data.band / weakest;
         let band = resolved_eigenvalue_band(
             &curvatures.to_vec(),
-            symmetric_spectrum_rounding_band_at_dim(width, &[size]),
+            symmetric_spectrum_rounding_band_at_dim(width, &[size]) + lean * lean * size,
         );
         let null: Vec<usize> =
             (0..curvatures.len()).filter(|&index| curvatures[index] <= band).collect();
@@ -234,10 +238,9 @@ impl Information {
             .iter()
             .filter(|&&curvature| curvature > band)
             .fold(f64::INFINITY, |softest, &curvature| softest.min(curvature));
-        let weakest = data.singular_values[..data.rank].last().copied().unwrap_or(f64::INFINITY);
         Ok(Relations {
             basis: free.dot(&directions.select(Axis(1), &null)),
-            resolution: (band / softest).max(data.band / weakest),
+            resolution: (band / softest).max(lean),
         })
     }
 
