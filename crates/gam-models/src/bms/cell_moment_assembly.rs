@@ -935,7 +935,7 @@ impl BernoulliMarginalSlopeFamily {
                 grids,
                 top_k,
                 bandwidth,
-                mixture,
+                floor,
                 train_row_mixtures,
             } => {
                 hash.mix_byte(0x12);
@@ -943,10 +943,7 @@ impl BernoulliMarginalSlopeFamily {
                 for &col in feature_cols {
                     hash.mix_usize(col);
                 }
-                match input_scales {
-                    Some(scales) => hash.mix_f64s(scales.iter()),
-                    None => hash.mix_byte(0xff),
-                }
+                hash.mix_f64s(input_scales.iter());
                 hash.mix_usize(centers.len());
                 for center in centers {
                     hash.mix_f64s(center.iter());
@@ -957,9 +954,7 @@ impl BernoulliMarginalSlopeFamily {
                 }
                 hash.mix_usize(*top_k);
                 hash.mix_f64(*bandwidth);
-                for b in format!("{mixture:?}").bytes() {
-                    hash.mix_byte(b);
-                }
+                hash.mix_f64(*floor);
                 hash.mix_usize(train_row_mixtures.len());
                 for row in train_row_mixtures.iter() {
                     hash.mix_usize(row.len());

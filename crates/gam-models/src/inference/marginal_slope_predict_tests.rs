@@ -269,6 +269,10 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
             nodes: vec![-0.4, 0.6, 2.4],
             weights: vec![0.20, 0.35, 0.45],
         },
+        EmpiricalZGrid {
+            nodes: vec![-1.0, 1.0],
+            weights: vec![0.5, 0.5],
+        },
     ];
     let predictor = BernoulliMarginalSlopePredictor {
         beta_marginal: array![0.2],
@@ -280,12 +284,12 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
         latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
         latent_measure: LatentMeasureKind::LocalEmpirical {
             feature_cols: vec![0],
-            input_scales: None,
+            input_scales: vec![1.0],
             centers: vec![vec![-1.0], vec![1.0]],
             grids: grids.clone(),
             top_k: 1,
             bandwidth: 0.25,
-            mixture: crate::bms::LocalLawMixture::default(),
+            floor: 0.25,
             train_row_mixtures: std::sync::Arc::new(Vec::new()),
         },
         baseline_marginal: 0.0,
@@ -316,8 +320,14 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
         .predict_eta_and_time_tangent(&input, &Array1::ones(2), &Array1::zeros(2))
         .expect("local empirical q tangent");
 
-    for (row, grid) in grids.iter().enumerate() {
-        let expected_intercept = empirical_intercept(0.2, 0.9, 1.0, &grid.nodes, &grid.weights)
+    // Each row sits on its own centre, eight bandwidths from the other: its law is
+    // that centre's at weight 1 and the pooled one at the floor 0.25, over 1.25.
+    for (row, grid) in grids[..2].iter().enumerate() {
+        let nodes = [&grid.nodes[..], &grids[2].nodes].concat();
+        let own = grid.weights.iter().map(|w| w / 1.25);
+        let pooled = grids[2].weights.iter().map(|w| 0.25 * w / 1.25);
+        let weights: Vec<f64> = own.chain(pooled).collect();
+        let expected_intercept = empirical_intercept(0.2, 0.9, 1.0, &nodes, &weights)
             .expect("expected empirical intercept");
         assert!((eta[row] - expected_intercept).abs() <= 1e-10);
         assert!((chain_eta[row] - eta[row]).abs() <= 1e-12);

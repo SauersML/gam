@@ -383,18 +383,14 @@ pub struct ClosedFormAnchorResidual {
     /// Nodes of the estimated law.
     pub nodes: usize,
     /// `P(Σ_k λ_k χ²_1 > residual_energy)`: the residual energy's upper tail under
-    /// an exactly Gaussian score, `0` below the subnormal range. `None` in a payload
-    /// written before it was recorded, whose decision was the sign of `excess_kl`.
-    #[serde(default)]
-    pub null_p_value: Option<f64>,
+    /// an exactly Gaussian score, `0` below the subnormal range.
+    pub null_p_value: f64,
     /// The relative error bound on `null_p_value`
-    /// ([`crate::probability::TailProbability::relative_error`]); `1` or more where
-    /// the tail is not resolved, as below the subnormal range.
-    #[serde(default)]
-    pub null_p_value_relative_error: Option<f64>,
+    /// ([`crate::probability::TailProbability::relative_error`]); `1` where the tail
+    /// is not resolved, as below the subnormal range.
+    pub null_p_value_relative_error: f64,
     /// `(Σλ)²/Σλ²`, the null law's effective number of modes.
-    #[serde(default)]
-    pub null_modes: Option<f64>,
+    pub null_modes: f64,
     /// The decision, `closed_form_kept_by_null_tail`: the closed form was kept.
     pub closed_form_chosen: bool,
 }
@@ -819,7 +815,7 @@ impl ClosedFormAnchorResidual {
                     weights.len()
                 )
             })?;
-            (tail.probability, tail.relative_error, kept)
+            (tail.probability, tail.relative_error.min(1.0), kept)
         };
         Ok(Self {
             excess_kl,
@@ -828,9 +824,9 @@ impl ClosedFormAnchorResidual {
             effective_n,
             anchors,
             nodes,
-            null_p_value: Some(null_p_value),
-            null_p_value_relative_error: Some(relative_error),
-            null_modes: Some(if sum_sq > 0.0 { sum * sum / sum_sq } else { 0.0 }),
+            null_p_value,
+            null_p_value_relative_error: relative_error,
+            null_modes: if sum_sq > 0.0 { sum * sum / sum_sq } else { 0.0 },
             closed_form_chosen,
         })
     }
@@ -839,20 +835,17 @@ impl ClosedFormAnchorResidual {
         format!(
             "D̂ = Σ w (r² − 2·se²)/π(1−π) = {:.4e} (Σ w r²/π(1−π) = {:.4e}, Σ w se²/π(1−π) = \
              {:.4e}) over {} anchors, n_eff = {:.1}, estimated law of {} nodes; P(Σ w r²/π(1−π) \
-             beyond an exactly Gaussian score's) = {} (relative error {}) over {} null modes, \
-             against {}: {}",
+             beyond an exactly Gaussian score's) = {:.3e} (relative error {:.1e}) over {:.2} null \
+             modes, against {}: {}",
             self.excess_kl,
             self.residual_energy,
             self.noise_energy,
             self.anchors,
             self.effective_n,
             self.nodes,
-            self.null_p_value
-                .map_or_else(|| "not recorded".to_string(), |p| format!("{p:.3e}")),
-            self.null_p_value_relative_error
-                .map_or_else(|| "not recorded".to_string(), |e| format!("{e:.1e}")),
-            self.null_modes
-                .map_or_else(|| "unrecorded".to_string(), |m| format!("{m:.2}")),
+            self.null_p_value,
+            self.null_p_value_relative_error,
+            self.null_modes,
             CLOSED_FORM_CERTIFICATE_ALPHA,
             if self.closed_form_chosen {
                 "the closed form is kept"
@@ -975,7 +968,6 @@ pub enum LatentLawConsumed {
         certificate: Option<MovingLawCertificate>,
         /// Why no certificate was taken: the anchor is one the certificate does
         /// not evaluate. `arm` is then the arm the default fits first.
-        #[serde(default)]
         uncertified: Option<String>,
     },
     /// `latent_measure = "global-empirical"`: the pooled law of the score,
@@ -1009,7 +1001,6 @@ pub enum LatentLawConsumed {
         /// with neither.
         residual: Option<ClosedFormAnchorResidual>,
         /// Why the excess anchoring loss of a failing declaration was not measured.
-        #[serde(default)]
         uncertified: Option<String>,
     },
 }
@@ -1260,48 +1251,18 @@ pub enum LatentMeasureKind {
     },
     LocalEmpirical {
         feature_cols: Vec<usize>,
-        #[serde(default)]
-        input_scales: Option<Vec<f64>>,
+        input_scales: Vec<f64>,
         centers: Vec<Vec<f64>>,
+        /// One law per centre, then the pooled law.
         grids: Vec<EmpiricalZGrid>,
         top_k: usize,
+        /// The kernel width and the pooled law's weight of
+        /// `estimated_latent_law::LocalLawResolution`.
         bandwidth: f64,
-        /// How a row's mixture weights are formed from its centre distances.
-        /// Absent on laws saved before gam#2926, which keep the meaning they
-        /// were fitted under.
-        #[serde(default)]
-        mixture: LocalLawMixture,
+        floor: f64,
         #[serde(skip)]
         train_row_mixtures: Arc<Vec<Vec<(usize, f64)>>>,
     },
-}
-
-/// How a row's local-law mixture weights are formed from its distances to the
-/// context centres (gam#2926). Every row's weights come from one function,
-/// `estimated_latent_law::local_empirical_mixture_for_point`, at fit and at
-/// prediction alike.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LocalLawMixture {
-    /// The `top_k` nearest centres with Gaussian kernel weights, renormalised:
-    /// the meaning a saved local law has always had (the fit-time builder that
-    /// once minted one, removed after bd1c5ac5c5, used `top_k = 4` and
-    /// `bandwidth = 1.0`). A row's law jumps where the ranking at rank `top_k`
-    /// swaps, because a centre enters or leaves the mixture with a nonzero
-    /// weight.
-    #[default]
-    NearestNormalized,
-    /// Kernel weights `K(d) = exp(−d²/2h²)` of the `top_k` nearest centres less
-    /// the `(top_k + 1)`-th centre's value, so a centre's weight reaches zero
-    /// exactly where it leaves the top `top_k`, plus the pooled law — the grid
-    /// after the context grids — at the weight `floor` in units of `K(0) = 1`,
-    /// renormalised. The floor keeps the normaliser positive where the
-    /// `top_k + 1` nearest centres tie, so the law is continuous in the
-    /// covariates everywhere. New fits mint it with `top_k = 4`, and with the
-    /// bandwidth in the scaled covariates and the floor that minimise the
-    /// cross-fitted CRPS of the score
-    /// (`local_law_resolution::select_local_law_resolution`, gam#3610).
-    VanishingAtTruncation { floor: f64 },
 }
 
 /// How the flexible row algebra integrates a row over its latent law — the one
@@ -1351,7 +1312,7 @@ impl LatentMeasureKind {
                 grids,
                 top_k,
                 bandwidth,
-                mixture,
+                floor,
                 ..
             } => {
                 if feature_cols.is_empty() {
@@ -1364,21 +1325,15 @@ impl LatentMeasureKind {
                         "{context} local empirical latent measure needs centers"
                     ));
                 }
-                let pooled_grids =
-                    usize::from(matches!(mixture, LocalLawMixture::VanishingAtTruncation { .. }));
-                if grids.len() != centers.len() + pooled_grids {
+                if grids.len() != centers.len() + 1 {
                     return Err(format!(
-                        "{context} local empirical latent measure center/grid length mismatch: \
-                         centers={}, grids={}, expected {} (a floored mixture carries the pooled \
-                         law after the context grids)",
+                        "{context} local empirical latent measure needs one grid per center and \
+                         the pooled grid after them: centers={}, grids={}",
                         centers.len(),
-                        grids.len(),
-                        centers.len() + pooled_grids
+                        grids.len()
                     ));
                 }
-                if let LocalLawMixture::VanishingAtTruncation { floor } = mixture
-                    && !(floor.is_finite() && *floor > 0.0)
-                {
+                if !(floor.is_finite() && *floor > 0.0) {
                     return Err(format!(
                         "{context} local empirical latent measure pooled floor must be finite \
                          and positive, got {floor}"
@@ -1395,20 +1350,18 @@ impl LatentMeasureKind {
                         "{context} local empirical latent measure bandwidth must be finite and positive, got {bandwidth}"
                     ));
                 }
-                if let Some(scales) = input_scales.as_ref() {
-                    if scales.len() != feature_cols.len() {
+                if input_scales.len() != feature_cols.len() {
+                    return Err(format!(
+                        "{context} local empirical latent measure input scale dimension mismatch: scales={}, features={}",
+                        input_scales.len(),
+                        feature_cols.len()
+                    ));
+                }
+                for (scale_idx, scale) in input_scales.iter().enumerate() {
+                    if !(scale.is_finite() && *scale > 0.0) {
                         return Err(format!(
-                            "{context} local empirical latent measure input scale dimension mismatch: scales={}, features={}",
-                            scales.len(),
-                            feature_cols.len()
+                            "{context} local empirical latent measure input scale {scale_idx} must be finite and positive, got {scale}"
                         ));
-                    }
-                    for (scale_idx, scale) in scales.iter().enumerate() {
-                        if !(scale.is_finite() && *scale > 0.0) {
-                            return Err(format!(
-                                "{context} local empirical latent measure input scale {scale_idx} must be finite and positive, got {scale}"
-                            ));
-                        }
                     }
                 }
                 for (center_idx, center) in centers.iter().enumerate() {
@@ -1496,7 +1449,7 @@ impl LatentMeasureKind {
             grids,
             top_k,
             bandwidth,
-            mixture,
+            floor,
             ..
         } = self
         else {
@@ -1510,13 +1463,17 @@ impl LatentMeasureKind {
                 conditioning.ncols()
             ));
         }
+        let resolution = estimated_latent_law::LocalLawResolution {
+            bandwidth: *bandwidth,
+            floor: *floor,
+        };
         let train_row_mixtures = conditioning
             .rows()
             .into_iter()
             .map(|row| {
                 let point = row.to_vec();
                 estimated_latent_law::local_empirical_mixture_for_point(
-                    &point, centers, *top_k, *bandwidth, *mixture,
+                    &point, centers, *top_k, resolution,
                 )
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -1527,7 +1484,7 @@ impl LatentMeasureKind {
             grids: grids.clone(),
             top_k: *top_k,
             bandwidth: *bandwidth,
-            mixture: *mixture,
+            floor: *floor,
             train_row_mixtures: Arc::new(train_row_mixtures),
         })
     }
@@ -2123,14 +2080,6 @@ pub struct LatentZConditionalCalibration {
     /// and never reads their uncertainty. Verified rather than assumed -- the
     /// only production consumer of this matrix is the Murphy-Topel assembly in
     /// `block_specs.rs`, which runs at fit.
-    ///
-    /// `#[serde(default)]` so a model saved before gam#2484 -- carrying the two
-    /// retired per-stage blocks and no joint -- still deserializes on the
-    /// predict path. An empty default is NOT a silent zero: it is refused at the
-    /// single point of consumption (see
-    /// [`Self::generated_regressor_correction`]), because a covariance that
-    /// quietly vanishes is exactly the failure this issue exists to prevent.
-    #[serde(default)]
     pub theta1_cov: Array2<f64>,
 }
 
@@ -2500,20 +2449,14 @@ impl LatentZConditionalCalibration {
                 vb.ncols()
             ));
         }
-        // gam#2484: refuse an absent or ill-shaped first-stage covariance rather
-        // than multiplying by it. This fires for a payload written before the
-        // joint covariance existed (`theta1_cov` defaults to `0×0` there); such
-        // a model cannot supply the term, and silently contributing nothing
-        // would understate the interval by exactly the amount the correction
-        // exists to add.
+        // gam#2484: an ill-shaped first-stage covariance is refused, because leaving
+        // the term out would understate the interval by exactly the amount the
+        // correction exists to add.
         let dim_theta1 = self.theta1_dim();
         if self.theta1_cov.nrows() != dim_theta1 || self.theta1_cov.ncols() != dim_theta1 {
             return Err(format!(
                 "generated_regressor_correction: the first-stage covariance is {}×{} but \
-                 theta1 has dimension {dim_theta1}. A calibration deserialized from a payload \
-                 written before gam#2484 carries no joint first-stage covariance, and one \
-                 written before gam#3030 omits the constant variance stage; refit rather \
-                 than publishing an uncorrected interval.",
+                 theta1 has dimension {dim_theta1}",
                 self.theta1_cov.nrows(),
                 self.theta1_cov.ncols()
             ));

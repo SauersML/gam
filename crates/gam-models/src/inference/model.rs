@@ -108,7 +108,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // fit, and neither carried `½ tr(V″ V_θ)`. A v40 document of a constrained fit carries a `C`
 // under one of those readings and no mixture, so it is a different wire shape at the same
 // field names and must not be read as this one.
-pub const MODEL_PAYLOAD_VERSION: u32 = 41;
+// v42 stores a local latent law's pooled `floor` beside its `bandwidth` in place of the
+// tagged `mixture` rule, whose other rule no fit has written since gam#2926.
+pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
 /// Coefficient parameterization of a saved transformation-normal (CTN) fit.
 ///

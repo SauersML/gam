@@ -2044,7 +2044,7 @@ pub(crate) fn finite_law_in_standard_units(
             grids,
             top_k,
             bandwidth,
-            mixture,
+            floor,
             train_row_mixtures,
         } => LatentMeasureKind::LocalEmpirical {
             feature_cols,
@@ -2053,7 +2053,7 @@ pub(crate) fn finite_law_in_standard_units(
             grids: grids.iter().map(standardize).collect::<Result<_, _>>()?,
             top_k,
             bandwidth,
-            mixture,
+            floor,
             train_row_mixtures,
         },
     };

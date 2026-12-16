@@ -599,12 +599,12 @@ fn the_shapes_with_no_channel_are_still_withheld_and_say_which_2484() {
     // A per-row local-empirical measure, which only a deserialized model has.
     let local = LatentMeasureKind::LocalEmpirical {
         feature_cols: vec![0],
-        input_scales: None,
+        input_scales: vec![1.0],
         centers: vec![vec![0.0], vec![1.0]],
-        grids: vec![build.grid.clone(), build.grid.clone()],
+        grids: vec![build.grid.clone(); 3],
         top_k: 1,
         bandwidth: 1.0,
-        mixture: crate::bms::LocalLawMixture::default(),
+        floor: 0.05,
         train_row_mixtures: std::sync::Arc::new(Vec::new()),
     };
     assert_unavailable_because(
