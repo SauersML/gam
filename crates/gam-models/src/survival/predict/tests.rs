@@ -1247,13 +1247,47 @@ fn cone_rejection_draws(
     let active = inverse_root.dot(&inverse_root.t()).dot(&gauge.t_full.t()).dot(&factor);
     let cone = constrained.constraints.a.dot(&active);
     let slack = constrained.constraints.a.dot(unconstrained) - &constrained.constraints.b;
+    // For any `λ ≥ 0` the cone `Cz + s ≥ 0` lies in the half-space `(Cᵀλ)·z ≥ −λ·s`, so normal draws
+    // from that half-space, rejected outside the cone, have the same law. Draws from the whole space
+    // would hardly ever reach a cone out in its tail. Hildreth's iteration finds the deepest one.
+    let mut multipliers = Array1::<f64>::zeros(cone.nrows());
+    let mut normal = Array1::<f64>::zeros(cone.ncols());
+    for i in (0..cone.nrows()).cycle().take(1000 * cone.nrows()) {
+        let row = cone.row(i);
+        let square = row.dot(&row);
+        if square > 0.0 {
+            let step = (-(row.dot(&normal) + slack[i]) / square).max(-multipliers[i]);
+            multipliers[i] += step;
+            normal.scaled_add(step, &row);
+        }
+    }
+    let length = normal.dot(&normal).sqrt();
+    let depth = if length > 0.0 { -multipliers.dot(&slack) / length } else { 0.0 };
     (0..16_u64)
         .into_par_iter()
         .flat_map_iter(|chunk| {
             let mut rng = Lcg3038(seed ^ ((chunk + 1) << 32));
             let mut kept = Vec::new();
+            let mut proposals = 0_u32;
             while kept.len() < 250 {
-                let z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
+                proposals += 1;
+                assert!(
+                    proposals < 4_000_000,
+                    "{} draws inside the cone, whose half-space is {depth} deep",
+                    kept.len()
+                );
+                let mut z = Array1::from_shape_fn(factor.ncols(), |_| rng.normal());
+                if depth > 0.0 {
+                    // Marsaglia's exact draw of a normal beyond `depth`.
+                    let beyond = loop {
+                        let value = (depth * depth - 2.0 * rng.unit().ln()).sqrt();
+                        if rng.unit() * value <= depth {
+                            break value;
+                        }
+                    };
+                    let along = z.dot(&normal) / length;
+                    z.scaled_add((beyond - along) / length, &normal);
+                }
                 if (&slack + &cone.dot(&z)).iter().all(|&value| value >= 0.0) {
                     let draw =
                         saved_model_with_survival_coefficients(model, &(&center + &factor.dot(&z)))
