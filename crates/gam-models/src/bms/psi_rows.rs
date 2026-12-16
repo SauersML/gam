@@ -12,6 +12,7 @@ use super::joint_rows::fold_rows;
 use super::*;
 use crate::custom_family::CustomFamilyBlockPsiDerivative;
 use gam_custom_family::PsiDesignMap;
+use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
 
 /// The design derivative behind one ψ.
 pub(super) struct PsiAxisSpec {
@@ -710,18 +711,20 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     /// [`Self::rigid_psi_hessian_all_beta_axes`] for every ψ axis at once, contracted on
-    /// the two information slots instead of materialized. For ψ axis `i`, with `T_i[a]`
-    /// the matrix the sweep builds, `kernel_contractions[[a, b]] = ⟨T_i[a], K_b⟩` and
-    /// `mixed_contractions[a] = ⟨T_i[a], W_i⟩` for symmetric `K_b` and `W_i`.
+    /// the two information slots. For ψ axis `i`, with `T_i[a]` the matrix that pass
+    /// returns, `⟨T_i[a], K_b⟩` in the entry `[a, b]` and `⟨T_i[a], W_i⟩` in the entry `a`,
+    /// for symmetric `K_b` and `W_i`.
     ///
-    /// A row adds `w·(T4·u·x⊗x⊗x + T3·(xu⊗x⊗x + x⊗xu⊗x + x⊗x⊗xu))`, and the tensor entry
-    /// of an index triple reads its sorted primaries. Splitting `x` by primary,
-    /// contracting the last two slots with a symmetric `M` gives
-    /// `x_a·(u·Σ T4[pa,pc,pd;β]·s[pc,pd] + 2·Σ_q T3[pa,β,q]·r[q]) + xu_a·Σ T3[β,pc,pd]·s[pc,pd]`,
-    /// with `s[pc,pd] = x_pcᵀ M x_pd`, `r[q] = xuᵀ M x_q`, and `β` the primary the ψ
-    /// loading enters. The kernel products `K_b·x_q` are shared by every ψ axis, so a
-    /// row costs `O(p³)` once and `O(p²)` per ψ axis, where the sweep pays `O(p³)` per
-    /// ψ axis (gam#979).
+    /// A ψ that moves the surface `β` adds, from a row of weight `w` with the step
+    /// `u = ∂x·β`, for a symmetric `M`,
+    ///
+    /// ```text
+    /// w·x_a·(u·Σ T4[pa, β, c, d]·s[c, d] + 2·Σ_q T3[pa, β, q]·r[q]) + w·∂x_a·Σ T3[β, c, d]·s[c, d]
+    /// ```
+    ///
+    /// where `pa` is the primary of `a`, `s[c, d] = x_cᵀ·M·x_d` and `r[q] = ∂xᵀ·M·x_q` over
+    /// the row's parts `x_0` and `x_1` in the two surfaces. Every ψ shares the products
+    /// `K_b·x_q`, so a block of rows costs two matrix products for each `K_b` (gam#979).
     pub(super) fn rigid_psi_hessian_all_beta_axes_contractions(
         &self,
         states: &[ParameterBlockState],
@@ -731,201 +734,119 @@ impl BernoulliMarginalSlopeFamily {
         kernels: &[Array2<f64>],
         mixed_weights: &[Array2<f64>],
     ) -> Result<Vec<(Array2<f64>, Array1<f64>)>, String> {
-        let p = cache.slices.total;
-        let pm = cache.slices.marginal.len();
-        let n = self.y.len();
-        let k = axes.len();
-        if kernels.len() != p || kernels.iter().any(|kernel| kernel.dim() != (p, p)) {
+        let slices = &cache.slices;
+        let p = slices.total;
+        if (kernels.len(), mixed_weights.len()) != (p, axes.len())
+            || kernels.iter().chain(mixed_weights).any(|matrix| matrix.dim() != (p, p))
+        {
             return Err(format!(
-                "rigid psi axis contractions need {p} kernels of shape ({p}, {p}), got {}",
-                kernels.len()
-            ));
-        }
-        if mixed_weights.len() != k || mixed_weights.iter().any(|weight| weight.dim() != (p, p)) {
-            return Err(format!(
-                "rigid psi axis contractions need {k} mixed weights of shape ({p}, {p}), got {}",
+                "rigid psi axis contractions need {p} kernels and {} mixed weights of shape ({p}, {p}), got {} and {}",
+                axes.len(),
+                kernels.len(),
                 mixed_weights.len()
             ));
         }
-        let mut weights = vec![0.0; n];
-        for row in cache.outer_weighted_rows_cached(options, n).iter() {
-            weights[row.index] += row.weight;
-        }
-        let kernels: Vec<ndarray::CowArray<'_, f64, ndarray::Ix2>> =
-            kernels.iter().map(|kernel| kernel.as_standard_layout()).collect();
-        let mixed_weights: Vec<ndarray::CowArray<'_, f64, ndarray::Ix2>> = mixed_weights
-            .iter()
-            .map(|weight| weight.as_standard_layout())
-            .collect();
-        let dot = |left: &[f64], right: &[f64]| -> f64 {
-            left.iter().zip(right).map(|(&l, &r)| l * r).sum()
+        let row_dots = |left: ArrayView2<'_, f64>, right: ArrayView2<'_, f64>| {
+            (&left * &right).sum_axis(ndarray::Axis(1))
         };
-        let stride = p * p + p;
-        let totals = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            n,
-            |range| -> Result<Vec<f64>, String> {
-                let mut acc = vec![0.0; k * stride];
-                let xm = self
-                    .marginal_design
-                    .try_row_chunk(range.clone())
-                    .map_err(|e| e.to_string())?;
-                let xg = self
-                    .slope_design
-                    .try_row_chunk(range.clone())
-                    .map_err(|e| e.to_string())?;
-                let xpsi = axes
+        let weighted_rows = cache.outer_weighted_rows_cached(options, self.y.len());
+        fold_rows(
+            weighted_rows.len(),
+            1,
+            || vec![(Array2::<f64>::zeros((p, p)), Array1::<f64>::zeros(p)); axes.len()],
+            |positions, sums| {
+                let rows = &weighted_rows[positions];
+                let surfaces = self.surface_rows(&row_indices(rows))?;
+                let moved = axes
                     .iter()
-                    .map(|axis| axis.psi_map.row_chunk(range.clone()).map_err(|e| e.to_string()))
+                    .map(|axis| {
+                        let design =
+                            psi_design_rows([(&axis.psi_map, 1.0)], rows, axis.psi_map.ncols())?;
+                        let steps = design.dot(&states[axis.block_idx].beta);
+                        Ok((axis.block_idx, design, steps))
+                    })
                     .collect::<Result<Vec<_>, String>>()?;
-                let mut x = vec![0.0; p];
-                // `kernel_x[2·b·p + q·p + c] = (K_b·x_q)[c]`.
-                let mut kernel_x = vec![0.0; 2 * p * p];
-                // `quadratic[j·p + b]` holds `s[0,0]`, `s[0,1]`, `s[1,1]` against `K_b`.
-                let mut quadratic = vec![0.0; 3 * p];
-                let mut weight_x = vec![0.0; 2 * p];
-                let mut along_x = vec![0.0; 2 * p];
-                let mut along_xu = vec![0.0; p];
-                for row in range.clone() {
-                    let weight = weights[row];
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    let local_row = row - range.start;
-                    for (a, slot) in x.iter_mut().enumerate() {
-                        *slot = if a < pm {
-                            xm[[local_row, a]]
-                        } else {
-                            xg[[local_row, a - pm]]
+                let tensors = rows
+                    .iter()
+                    .map(|row| {
+                        let thirds = self.surface_thirds(row.index, states, cache)?;
+                        Ok((thirds, self.surface_fourths(row.index, states, cache)?))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                // `M·x_q` for both `q`, with `s[0, 0]`, `s[0, 1]` and `s[1, 1]`.
+                let project = |matrix: &Array2<f64>| {
+                    let products = [0, 1].map(|q| {
+                        fast_ab(&surfaces[q], &matrix.slice(s![slices.surface(q), ..]))
+                    });
+                    let quadratics = [(0, 0), (1, 0), (1, 1)].map(|(q, other)| {
+                        let product = products[q].slice(s![.., slices.surface(other)]);
+                        row_dots(product, surfaces[other].view())
+                    });
+                    (products, quadratics)
+                };
+                // What multiplies `x_0`, `x_1` and `∂x` in every row.
+                let trace = |(block, design, steps): &(usize, Array2<f64>, Array1<f64>),
+                             (products, quadratics): &([Array2<f64>; 2], [Array1<f64>; 3])| {
+                    let block = *block;
+                    let crossed = products.each_ref().map(|product| {
+                        row_dots(product.slice(s![.., slices.surface(block)]), design.view())
+                    });
+                    let mut loads: [Array1<f64>; 3] =
+                        std::array::from_fn(|_| Array1::zeros(rows.len()));
+                    for (local, (row, (thirds, fourths))) in rows.iter().zip(&tensors).enumerate() {
+                        let quadratic = |entry: &dyn Fn(usize, usize) -> f64| {
+                            entry(0, 0) * quadratics[0][local]
+                                + 2.0 * entry(0, 1) * quadratics[1][local]
+                                + entry(1, 1) * quadratics[2][local]
                         };
+                        for primary in 0..2 {
+                            let along_step = quadratic(&|c, d| fourths[primary + c][[d, block]]);
+                            let along_design = thirds[primary][[block, 0]] * crossed[0][local]
+                                + thirds[primary][[block, 1]] * crossed[1][local];
+                            loads[primary][local] =
+                                row.weight * (steps[local] * along_step + 2.0 * along_design);
+                        }
+                        loads[2][local] = row.weight * quadratic(&|c, d| thirds[block][[c, d]]);
                     }
-                    let t3 = self.surface_thirds(row, states, cache)?;
-                    let t4 = self.surface_fourths(row, states, cache)?;
-                    let k3 = |i: usize, j: usize, l: usize| t3[i][[j, l]];
-                    let k4 = |i: usize, j: usize, l: usize, psi_primary: usize| {
-                        t4[i + j][[l, psi_primary]]
-                    };
-                    for (b, kernel) in kernels.iter().enumerate() {
-                        let kernel = kernel.as_slice().expect("standard-layout kernel");
-                        let (kx0, kx1) = kernel_x[2 * b * p..2 * (b + 1) * p].split_at_mut(p);
-                        for c in 0..p {
-                            let kernel_row = &kernel[c * p..(c + 1) * p];
-                            kx0[c] = dot(&kernel_row[..pm], &x[..pm]);
-                            kx1[c] = dot(&kernel_row[pm..], &x[pm..]);
-                        }
-                        quadratic[b] = dot(&x[..pm], &kx0[..pm]);
-                        quadratic[p + b] = dot(&x[..pm], &kx1[..pm]);
-                        quadratic[2 * p + b] = dot(&x[pm..], &kx1[pm..]);
-                    }
-                    for (i, axis) in axes.iter().enumerate() {
-                        let psi_primary = axis.block_idx;
-                        let offset = if psi_primary == 0 { 0 } else { pm };
-                        let psi_row = xpsi[i].row(local_row);
-                        let u = psi_row.dot(&states[axis.block_idx].beta);
-                        let psi_row = psi_row.as_standard_layout();
-                        let loadings = psi_row.as_slice().expect("standard-layout psi row");
-                        let width = loadings.len();
-                        let base = i * stride;
-                        let (kernel_acc, mixed_acc) = acc[base..base + stride].split_at_mut(p * p);
-                        // `C[a, b] += w·(x_a·along_x[pa][b] + xu_a·along_xu[b])`.
-                        for b in 0..p {
-                            let start = 2 * b * p;
-                            let r0 = dot(loadings, &kernel_x[start + offset..start + offset + width]);
-                            let r1 = dot(
-                                loadings,
-                                &kernel_x[start + p + offset..start + p + offset + width],
-                            );
-                            let (s00, s01, s11) =
-                                (quadratic[b], quadratic[p + b], quadratic[2 * p + b]);
-                            for pa in 0..2 {
-                                along_x[pa * p + b] = u
-                                    * (k4(pa, 0, 0, psi_primary) * s00
-                                        + 2.0 * k4(pa, 0, 1, psi_primary) * s01
-                                        + k4(pa, 1, 1, psi_primary) * s11)
-                                    + 2.0
-                                        * (k3(pa, psi_primary, 0) * r0
-                                            + k3(pa, psi_primary, 1) * r1);
-                            }
-                            along_xu[b] = k3(psi_primary, 0, 0) * s00
-                                + 2.0 * k3(psi_primary, 0, 1) * s01
-                                + k3(psi_primary, 1, 1) * s11;
-                        }
-                        for a in 0..p {
-                            let scale = weight * x[a];
-                            if scale == 0.0 {
-                                continue;
-                            }
-                            let pa = usize::from(a >= pm);
-                            for (dst, &value) in kernel_acc[a * p..(a + 1) * p]
-                                .iter_mut()
-                                .zip(&along_x[pa * p..(pa + 1) * p])
-                            {
-                                *dst += scale * value;
-                            }
-                        }
-                        for (local, &loading) in loadings.iter().enumerate() {
-                            let scale = weight * loading;
-                            if scale == 0.0 {
-                                continue;
-                            }
-                            let a = offset + local;
-                            for (dst, &value) in
-                                kernel_acc[a * p..(a + 1) * p].iter_mut().zip(&along_xu)
-                            {
-                                *dst += scale * value;
-                            }
-                        }
-                        // The same contraction against `W_i`.
-                        let weight_matrix = mixed_weights[i]
-                            .as_slice()
-                            .expect("standard-layout mixed weight");
-                        for c in 0..p {
-                            let weight_row = &weight_matrix[c * p..(c + 1) * p];
-                            weight_x[c] = dot(&weight_row[..pm], &x[..pm]);
-                            weight_x[p + c] = dot(&weight_row[pm..], &x[pm..]);
-                        }
-                        let s00 = dot(&x[..pm], &weight_x[..pm]);
-                        let s01 = dot(&x[..pm], &weight_x[p..p + pm]);
-                        let s11 = dot(&x[pm..], &weight_x[p + pm..]);
-                        let r0 = dot(loadings, &weight_x[offset..offset + width]);
-                        let r1 = dot(loadings, &weight_x[p + offset..p + offset + width]);
-                        let mixed_x = |pa: usize| {
-                            u * (k4(pa, 0, 0, psi_primary) * s00
-                                + 2.0 * k4(pa, 0, 1, psi_primary) * s01
-                                + k4(pa, 1, 1, psi_primary) * s11)
-                                + 2.0 * (k3(pa, psi_primary, 0) * r0 + k3(pa, psi_primary, 1) * r1)
-                        };
-                        let mixed_along_x = [mixed_x(0), mixed_x(1)];
-                        let mixed_along_xu = k3(psi_primary, 0, 0) * s00
-                            + 2.0 * k3(psi_primary, 0, 1) * s01
-                            + k3(psi_primary, 1, 1) * s11;
-                        for (a, dst) in mixed_acc.iter_mut().enumerate() {
-                            *dst += weight * x[a] * mixed_along_x[usize::from(a >= pm)];
-                        }
-                        for (local, &loading) in loadings.iter().enumerate() {
-                            mixed_acc[offset + local] += weight * loading * mixed_along_xu;
+                    loads
+                };
+                let mut kernel_loads =
+                    vec![[(); 3].map(|()| Array2::<f64>::zeros((rows.len(), p))); axes.len()];
+                for (b, kernel) in kernels.iter().enumerate() {
+                    let projected = project(kernel);
+                    for (moved, loads) in moved.iter().zip(&mut kernel_loads) {
+                        for (loads, load) in loads.iter_mut().zip(trace(moved, &projected)) {
+                            loads.column_mut(b).assign(&load);
                         }
                     }
                 }
-                Ok(acc)
-            },
-            |mut left, right| -> Result<Vec<f64>, String> {
-                for (sum, value) in left.iter_mut().zip(&right) {
-                    *sum += value;
+                for (((sum, moved), loads), weight) in
+                    sums.iter_mut().zip(&moved).zip(&kernel_loads).zip(mixed_weights)
+                {
+                    let mixed_loads = trace(moved, &project(weight));
+                    let designs = [
+                        (0, surfaces[0].view()),
+                        (1, surfaces[1].view()),
+                        (moved.0, moved.1.view()),
+                    ];
+                    for ((block, design), (load, mixed)) in
+                        designs.into_iter().zip(loads.iter().zip(&mixed_loads))
+                    {
+                        let range = slices.surface(block);
+                        let mut kernel_sum = sum.0.slice_mut(s![range.clone(), ..]);
+                        kernel_sum += &fast_atb(&design, load);
+                        let mut mixed_sum = sum.1.slice_mut(s![range]);
+                        mixed_sum += &design.t().dot(mixed);
+                    }
                 }
-                Ok(left)
+                Ok(())
             },
-        )?
-        .unwrap_or_else(|| vec![0.0; k * stride]);
-        (0..k)
-            .map(|i| {
-                let base = i * stride;
-                let kernel_contractions =
-                    Array2::from_shape_vec((p, p), totals[base..base + p * p].to_vec())
-                        .map_err(|e| e.to_string())?;
-                let mixed_contractions =
-                    Array1::from_vec(totals[base + p * p..base + stride].to_vec());
-                Ok((kernel_contractions, mixed_contractions))
-            })
-            .collect()
+            |left, right| {
+                for (left, right) in left.iter_mut().zip(right) {
+                    left.0 += &right.0;
+                    left.1 += &right.1;
+                }
+            },
+        )
     }
 }
