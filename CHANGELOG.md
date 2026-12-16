@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A survival marginal-slope fit on several scores follows a law whose shape moves** (gam#2949).
+  Where the third moment of a score still changes with the covariates after its mean and variance
+  are taken out, the default used to name the score and anchor on one pooled shape. The joint law
+  of the scores now has node weights that move with the covariates, and the cross-fitted
+  certificate chooses between it and the simpler laws. The model saves and predicts as before.
 - **An event-history fit no longer diverges at a high Gauss-Hermite order** (gam#4594). The filter
   carries the latent density between nodes as a polynomial in its logarithm, whose error grows like
   `exp(x²/2)` towards the edge of the grid and is then exponentiated. At order 33 ordinary cohorts

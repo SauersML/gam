@@ -376,7 +376,7 @@ impl ScoreCovarianceField {
 /// Affine evaluation `coeffs·[1 | a]`, clamped to the training range of that
 /// linear predictor. A length-1 coefficient vector is the constant stage.
 #[inline]
-fn clamped_affine(coeffs: &[f64], range: &[f64; 2], a_row: ArrayView1<'_, f64>) -> f64 {
+pub(crate) fn clamped_affine(coeffs: &[f64], range: &[f64; 2], a_row: ArrayView1<'_, f64>) -> f64 {
     let mut acc = coeffs[0];
     for (coefficient, &value) in coeffs[1..].iter().zip(a_row.iter()) {
         acc += coefficient * value;
