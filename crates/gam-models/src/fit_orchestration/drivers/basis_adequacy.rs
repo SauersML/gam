@@ -401,17 +401,23 @@ fn radial_enrichment(covariates: ArrayView2<'_, f64>, centers: usize) -> Option<
         return None;
     }
     let (nullspace_order, power) = gam_terms::basis::duchon_cubic_default(dimension);
+    // Only the columns are read, so no operator penalty is built: each would
+    // search all rows for its collocation points. The centers are chosen here
+    // because the spec-chart builder would otherwise choose them twice.
+    let centers = gam_terms::basis::select_centers_by_strategy(
+        covariates,
+        &CenterStrategy::EqualMass { num_centers: centers },
+    )
+    .ok()?;
     let spec = gam_terms::basis::DuchonBasisSpec {
-        center_strategy: CenterStrategy::EqualMass {
-            num_centers: centers,
-        },
+        center_strategy: CenterStrategy::UserProvided(centers),
         periodic: None,
         length_scale: None,
         power,
         nullspace_order,
         identifiability: SpatialIdentifiability::None,
         aniso_log_scales: None,
-        operator_penalties: Default::default(),
+        operator_penalties: gam_terms::basis::DuchonOperatorPenaltySpec::all_disabled(),
         boundary: gam_terms::basis::OneDimensionalBoundary::Open,
         radial_reparam: None,
     };

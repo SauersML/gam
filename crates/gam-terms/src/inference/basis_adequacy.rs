@@ -251,7 +251,9 @@
 //! EDF-vs-capacity evidence and reports both.
 
 use faer::Side;
-use gam_linalg::faer_ndarray::strict_symmetric_eigh;
+use gam_linalg::faer_ndarray::{
+    fast_ab, fast_ata, fast_atv, fast_xt_diag_x, fast_xt_diag_y, strict_symmetric_eigh,
+};
 use gam_linalg::roundoff::SymmetricAssembly;
 use gam_math::probability::{chi_square_sf, fisher_snedecor_sf};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
@@ -712,7 +714,6 @@ pub fn conditional_basis_adequacy_test(
     null_fit: &CanonicalNullFit,
 ) -> Result<BasisAdequacyResult, ConditionalTestRefusal> {
     use gam_linalg::faer_ndarray::FaerCholesky;
-    const ROW_BLOCK: usize = 4096;
     let m = design.nrows();
     let p = design.ncols();
     let q = enrichment.ncols();
@@ -738,19 +739,7 @@ pub fn conditional_basis_adequacy_test(
     let r = geometry.basis.ncols();
 
     // `L = Z̃K`, `m × r`: no wider than the enrichment the caller already holds.
-    let mut basis_rows = Array2::<f64>::zeros((m, r));
-    let mut start = 0usize;
-    while start < m {
-        let stop = (start + ROW_BLOCK).min(m);
-        let mut residualized = enrichment.slice(ndarray::s![start..stop, ..]).to_owned();
-        residualized -= &design
-            .slice(ndarray::s![start..stop, ..])
-            .dot(&geometry.coefficient_shift);
-        basis_rows
-            .slice_mut(ndarray::s![start..stop, ..])
-            .assign(&residualized.dot(&geometry.basis));
-        start = stop;
-    }
+    let basis_rows = fast_ab(&geometry.residualized, &geometry.basis);
     let whitened = &null_fit.whitened;
     let third = &null_fit.third;
     let fourth = &null_fit.fourth;
@@ -770,11 +759,7 @@ pub fn conditional_basis_adequacy_test(
 
     // `D₁ − D₂ = Lᵀ diag(W₂∘h − W₁∘H(W₁∘h)) L`.
     let diagonal_weight = &(fourth * &leverage) - &(third * &smoothed_skew);
-    let mut weighted_rows = basis_rows.clone();
-    for (mut row, &weight) in weighted_rows.rows_mut().into_iter().zip(diagonal_weight.iter()) {
-        row.iter_mut().for_each(|value| *value *= weight);
-    }
-    let mut curvature = basis_rows.t().dot(&weighted_rows);
+    let mut curvature = fast_xt_diag_x(&basis_rows, &diagonal_weight);
 
     // `D₃ = Σ_{j,k} M_jkᵀ M_jk`, `M_jk = Σ_n W₁ₙ x̄ₙⱼ x̄ₙₖ Lₙ`, and the kurtosis
     // cross term `k₂ = 2 Σ_j ‖Lᵀ diag(W₁∘x̄_j) L‖²_F`, together in one sweep
@@ -784,22 +769,14 @@ pub fn conditional_basis_adequacy_test(
     let mut kurtosis_cross = 0.0_f64;
     let columns = whitened.ncols();
     for j in 0..columns {
-        let mut scaled = basis_rows.clone();
-        for (mut row, (&skew, &value)) in scaled
-            .rows_mut()
-            .into_iter()
-            .zip(third.iter().zip(whitened.column(j).iter()))
-        {
-            let factor = skew * value;
-            row.iter_mut().for_each(|entry| *entry *= factor);
-        }
-        let skew_gram = basis_rows.t().dot(&scaled);
+        let factor = third * &whitened.column(j);
+        let skew_gram = fast_xt_diag_x(&basis_rows, &factor);
         kurtosis_cross += 2.0 * skew_gram.iter().map(|value| value * value).sum::<f64>();
         // Rows `k ≥ j` of `M_j = X̄[:, j..]ᵀ (diag(W₁∘x̄_j) L)`; the `k > j`
         // blocks stand for both `(j, k)` and `(k, j)`.
-        let pair = whitened.slice(ndarray::s![.., j..]).t().dot(&scaled);
+        let pair = fast_xt_diag_y(&whitened.slice(ndarray::s![.., j..]), &factor, &basis_rows);
         let diagonal = pair.row(0).to_owned();
-        coupling += &(2.0 * pair.t().dot(&pair));
+        coupling += &(2.0 * fast_ata(&pair));
         for a in 0..r {
             for b in 0..r {
                 coupling[(a, b)] -= diagonal[a] * diagonal[b];
@@ -862,8 +839,8 @@ pub enum ConditionalTestRefusal {
 /// The whitened geometry of an enrichment against a fitted design: everything
 /// both tests in this module share before they choose a reference law.
 struct EnrichmentGeometry {
-    /// `C = G⁻(XᵀW_H Z)` (`p × q`), so `Z̃ = Z − X·C`.
-    coefficient_shift: Array2<f64>,
+    /// `Z̃ = Z − X·C` (`m × q`), with `C = G⁻(XᵀW_H Z)`.
+    residualized: Array2<f64>,
     /// `K` (`q × r`): the estimable directions, whitened so that
     /// `Kᵀ Z̃ᵀ W_F Z̃ K = I`. `L = Z̃K` is the orthonormal-in-`W_F` score basis.
     basis: Array2<f64>,
@@ -885,54 +862,22 @@ fn enrichment_geometry(
     score: ArrayView1<'_, f64>,
     design_gram: &DesignGramFactor,
 ) -> Option<EnrichmentGeometry> {
-    let m = design.nrows();
     let p = design.ncols();
     let q = enrichment.ncols();
-    // Row-blocked first pass: `X_SᵀW_H Z` (the projection's right-hand side) and
-    // `E = ZᵀW_F Z`, the enrichment's own UNPROJECTED Gram. Blocked for the same
-    // reason the second pass is — a second `m × q` array is 37 MB at
-    // `m = 50_000, q = 92`, and a diagnostic may not be the peak-memory term of
-    // the fit it is diagnosing.
+    if hessian_weights.iter().any(|value| !value.is_finite())
+        || score_weights.iter().any(|value| !(value.is_finite() && *value >= 0.0))
+    {
+        return None;
+    }
+    // `X_SᵀW_H Z`, the projection's right-hand side, and `E = ZᵀW_F Z`, the
+    // enrichment's own UNPROJECTED Gram.
     //
     // `E` is the denominator of the geometric estimability test: a direction is
     // kept when it retains a numerically resolvable fraction of ITS OWN energy,
     // not when it clears some bar shared with the rest of the enrichment.
-    // Accumulating the whole Gram rather than its diagonal costs one more
-    // `O(m·q²)` product on top of the two the second pass already runs — a third
-    // more of the report's dominant term, which the caller's row cap bounds
-    // independently of `n`.
-    const ROW_BLOCK: usize = 4096;
-    let mut cross = Array2::<f64>::zeros((p, q));
-    let mut raw_information = Array2::<f64>::zeros((q, q));
-    let mut start = 0usize;
-    while start < m {
-        let stop = (start + ROW_BLOCK).min(m);
-        let block = enrichment.slice(ndarray::s![start..stop, ..]);
-        let mut hessian_weighted = block.to_owned();
-        let mut fisher_weighted = block.to_owned();
-        for local in 0..(stop - start) {
-            let curvature = hessian_weights[start + local];
-            let fisher = score_weights[start + local];
-            if !curvature.is_finite() || !(fisher.is_finite() && fisher >= 0.0) {
-                return None;
-            }
-            hessian_weighted
-                .row_mut(local)
-                .iter_mut()
-                .for_each(|value| *value *= curvature);
-            fisher_weighted
-                .row_mut(local)
-                .iter_mut()
-                .for_each(|value| *value *= fisher);
-        }
-        raw_information += &block.t().dot(&fisher_weighted);
-        cross += &design
-            .slice(ndarray::s![start..stop, ..])
-            .t()
-            .dot(&hessian_weighted);
-        start = stop;
-    }
-    // A cheap refusal before the second pass: an enrichment with no weighted
+    let cross = fast_xt_diag_y(&design, &hessian_weights, &enrichment);
+    let raw_information = fast_xt_diag_x(&enrichment, &score_weights);
+    // A cheap refusal before the projection: an enrichment with no weighted
     // energy anywhere carries nothing to test, whatever the projection does to
     // it.
     let energy_scale = (0..q).fold(0.0_f64, |widest, column| {
@@ -954,8 +899,7 @@ fn enrichment_geometry(
         return None;
     }
 
-    // `U = Z̃ᵀ s` and `V = Z̃ᵀ W_F Z̃`, accumulated together in row blocks so the
-    // residualized enrichment never has to exist as a second `m × q` array.
+    // `U = Z̃ᵀ s` and `V = Z̃ᵀ W_F Z̃`.
     //
     // The score MUST be contracted against `Z̃`, not `Z`. `Zᵀs = Z̃ᵀs + (X·C)ᵀs`
     // and the fit solves the PENALIZED score equation `Xᵀs = S_λβ̂`, so the
@@ -963,43 +907,15 @@ fn enrichment_geometry(
     // exists to remove, re-entering through the numerator after the projection
     // took it out of the denominator. It also breaks the `Z → Z + X·A`
     // invariance, since `C → C + A`. Both failures are pinned as tests.
-    let mut information = Array2::<f64>::zeros((q, q));
-    let mut u = Array1::<f64>::zeros(q);
-    let mut start = 0usize;
-    while start < m {
-        let stop = (start + ROW_BLOCK).min(m);
-        let rows = stop - start;
-        let mut residualized = enrichment.slice(ndarray::s![start..stop, ..]).to_owned();
-        residualized -= &design
-            .slice(ndarray::s![start..stop, ..])
-            .dot(&coefficient_shift);
-        u += &residualized
-            .t()
-            .dot(&score.slice(ndarray::s![start..stop]));
-        let mut weighted = residualized.clone();
-        for local in 0..rows {
-            let weight = score_weights[start + local];
-            if !(weight.is_finite() && weight >= 0.0) {
-                return None;
-            }
-            weighted
-                .row_mut(local)
-                .iter_mut()
-                .for_each(|value| *value *= weight);
-        }
-        information += &residualized.t().dot(&weighted);
-        start = stop;
-    }
+    let mut residualized = fast_ab(&design, &coefficient_shift);
+    residualized.zip_mut_with(&enrichment, |value, raw| *value = raw - *value);
+    let u = fast_atv(&residualized, &score);
+    let information = fast_xt_diag_x(&residualized, &score_weights);
     if information.iter().any(|value| !value.is_finite())
         || u.iter().any(|value| !value.is_finite())
     {
         return None;
     }
-    // Symmetrize the accumulated Gram: the block sum is symmetric in exact
-    // arithmetic, and `strict_symmetric_eigh` refuses anything that is not
-    // symmetric on the nose rather than silently repairing it.
-    let symmetric = 0.5 * (&information + &information.t());
-
     // `V` is the covariance the score statistic actually pseudo-inverts. Its
     // numerical rank must therefore be decided against ITS OWN leading
     // eigenvalue: the ordinary backward-error bound for a `q × q` symmetric
@@ -1009,7 +925,7 @@ fn enrichment_geometry(
     // larger than the fine tail, so that version still plateaued at about 32
     // d.f. while the alternative grew from 60 to 156 columns.
     let (information_values, information_vectors) =
-        strict_symmetric_eigh(&symmetric, SymmetricAssembly::Mirrored, Side::Lower).ok()?;
+        strict_symmetric_eigh(&information, SymmetricAssembly::Mirrored, Side::Lower).ok()?;
     let information_max = information_values.iter().cloned().fold(0.0_f64, f64::max);
     if !(information_max > 0.0) {
         return None;
@@ -1039,8 +955,7 @@ fn enrichment_geometry(
     // using only `V`'s relative rank would promote roundoff when the enrichment
     // lies entirely in `span(X)`, because roundoff would then be `V`'s largest
     // direction as well.
-    let symmetric_energy = 0.5 * (&raw_information + &raw_information.t());
-    let retained = whitening.t().dot(&symmetric_energy).dot(&whitening);
+    let retained = whitening.t().dot(&raw_information).dot(&whitening);
     let retained = 0.5 * (&retained + &retained.t());
     if retained.iter().any(|value| !value.is_finite()) {
         return None;
@@ -1084,7 +999,7 @@ fn enrichment_geometry(
         return None;
     }
     Some(EnrichmentGeometry {
-        coefficient_shift,
+        residualized,
         basis,
         projected,
     })
@@ -1157,15 +1072,7 @@ pub fn weighted_gram(
     if m == 0 || design.ncols() == 0 || weights.len() != m {
         return None;
     }
-    let mut weighted = design.to_owned();
-    for row in 0..m {
-        let weight = weights[row];
-        if !weight.is_finite() {
-            return None;
-        }
-        weighted.row_mut(row).iter_mut().for_each(|v| *v *= weight);
-    }
-    let gram = design.t().dot(&weighted);
+    let gram = fast_xt_diag_x(&design, &weights);
     gram.iter().all(|value| value.is_finite()).then_some(gram)
 }
 
