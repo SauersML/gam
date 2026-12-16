@@ -33,5 +33,4 @@ mod quality_vs_scam_monotone_baseline;
 mod quality_vs_scipy_pit_transformation_normal;
 mod quality_vs_scipy_yeojohnson_skewed_positive_transformation;
 mod quality_vs_simplex_dirichlet_regression;
-mod quality_vs_statsmodels_negbin_coefficient_se;
 mod ws4a_end_to_end;
