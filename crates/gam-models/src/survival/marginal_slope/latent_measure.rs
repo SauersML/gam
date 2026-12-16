@@ -38,9 +38,8 @@ use super::*;
 
 use crate::bms::{
     EmpiricalLatentMeasureSupport, LatentLawConsumed, LatentMeasureCalibration, LatentMeasureKind,
-    LatentMeasureSpec, LatentZConditionalCalibration, MovingLawArm, build_latent_measure_decision,
-    empirical_measure_sensitivity::EmpiricalZGridBuild,
-    estimated_latent_law,
+    LatentMeasureSpec, LatentZConditionalCalibration, build_latent_measure_decision,
+    empirical_measure_sensitivity::EmpiricalZGridBuild, estimated_latent_law,
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
 
@@ -70,9 +69,9 @@ pub(crate) struct SurvivalLatentScoreCalibration {
     /// with several it is taken on their joint law, and these are what a re-solve
     /// persists per score.
     pub(crate) certificate_laws: Vec<Option<crate::bms::EmpiricalZGrid>>,
-    /// With one score whose law moves on the span, the moving-law certificate's
-    /// candidates (gam#2926), taken at the converged fit; `None` otherwise.
-    pub(crate) moving_law: Option<Box<crate::bms::moving_law_rule::MovingLawCandidates>>,
+    /// Where some score's law moves on the span, the arms of the moving-law
+    /// certificate, taken at the converged fit; `None` otherwise.
+    pub(crate) moving_law: Option<MovingLawArms>,
     /// How the primary score's law was compressed from its calibrated residual; `None` for a law
     /// no first stage moves.
     pub(crate) primary_build: Option<EmpiricalZGridBuild>,
@@ -307,8 +306,7 @@ pub(crate) struct ResolvedLatentScoreCalibration {
     pub(crate) per_score_measure: Vec<LatentMeasureKind>,
     pub(crate) per_score_consumed: Vec<LatentLawConsumed>,
     pub(crate) per_score_certificate_law: Vec<Option<crate::bms::EmpiricalZGrid>>,
-    /// The moving-law certificate's candidates of a single moving score.
-    pub(crate) moving_law: Option<Box<crate::bms::moving_law_rule::MovingLawCandidates>>,
+    pub(crate) moving_law: Option<MovingLawArms>,
     pub(crate) primary_build: Option<EmpiricalZGridBuild>,
     pub(crate) raw_scores: Array2<f64>,
     pub(crate) calibrated_scores: Array2<f64>,
@@ -337,6 +335,7 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
     let mut consumed = Vec::with_capacity(k);
     let mut certificate_laws = Vec::with_capacity(k);
     let mut moving_law = None;
+    let mut joint_evidence = None;
     let mut primary_build = None;
     let mut calibrated_scores = scores.clone();
     for col in 0..k {
@@ -350,47 +349,15 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
             support,
             "survival-marginal-slope",
         )?;
-        // The moving-law certificate covers ONE score: with several, the anchor
-        // reads the drive `rᵀz`, whose law is the joint law, and the arms are
-        // not scored on a scalar axis here (gam#2949). The arm the gate FITTED
-        // is still the law this column's own conditional evidence chose, and
-        // the joint law transports it exactly unless it is a LOCAL law:
-        //
-        //   * a location-scale arm's calibration is applied to the score below,
-        //     BEFORE any downstream consumer — the joint law included — sees
-        //     it, so the moving mean and variance are divided out and what the
-        //     joint law compresses is the standardised residual, whose law does
-        //     not move. The map travels with the law
-        //     (`SurvivalJointLatentLaw::score_calibrations`) so prediction reads
-        //     a new score on the same axis;
-        //   * a pooled or location-scale-empirical arm is a finite law of that
-        //     same residual, which the joint law's own compression carries.
-        //
-        // Only the LOCAL arm — the gate's finding that the column's SHAPE moves
-        // on the span — has nothing that `μ + L(a)·ε` can follow, and that
-        // column alone still sends every column back to the closed form. The
-        // certificate itself is not taken at `K ≥ 2`, and the label says so
-        // through `uncertified`, the field that exists for an anchor the
-        // certificate does not evaluate.
-        if k >= 2 && decision.moving_law.take().is_some() {
-            if matches!(decision.kind, LatentMeasureKind::LocalEmpirical { .. }) {
-                decision.kind = LatentMeasureKind::StandardNormal;
-                decision.calibration = LatentMeasureCalibration::None;
-                decision.empirical_build = None;
-            } else if let LatentLawConsumed::EstimatedMovingLaw {
-                arm, uncertified, ..
-            } = &mut decision.consumed
+        // The certificate is taken on the fit's anchor: with one score on that
+        // score's arms, with several on the joint arms built below (gam#2949).
+        if let Some(candidates) = decision.moving_law.take() {
+            if k == 1 {
+                moving_law = Some(MovingLawArms::One(candidates));
+            } else if let LatentLawConsumed::EstimatedMovingLaw { evidence, .. } = &decision.consumed
             {
-                *uncertified = Some(format!(
-                    "the cross-fitted moving-law certificate scores the arms of ONE score's own \
-                     axis; with K={k} scores the anchor reads the drive rᵀz on the joint latent \
-                     law, so the {} arm this column's conditional evidence chose is fitted and \
-                     carried without being scored against the other arms (gam#2949)",
-                    arm.label(),
-                ));
+                joint_evidence.get_or_insert_with(|| evidence.clone());
             }
-        } else if decision.moving_law.is_some() {
-            moving_law = decision.moving_law.take();
         }
         if support == EmpiricalLatentMeasureSupport::StandardNormalOnly
             && !matches!(decision.kind, LatentMeasureKind::StandardNormal)
@@ -439,7 +406,38 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
         consumed.push(decision.consumed);
         certificate_laws.push(decision.certificate_law);
     }
-    if k >= 2 {
+    if let Some(evidence) = joint_evidence {
+        let (Some(span), Some(context), LatentMeasureSpec::Auto { grid_size }) =
+            (conditioning.as_ref(), local_context, policy.latent_measure)
+        else {
+            return Err(
+                "survival marginal-slope: a score's law was found to move without the span, the \
+                 context or the default policy it is estimated under"
+                    .to_string(),
+            );
+        };
+        let finite =
+            measures.iter().any(|measure| !matches!(measure, LatentMeasureKind::StandardNormal));
+        let candidates = JointMovingLawCandidates::build(
+            scores,
+            &calibrated_scores,
+            &calibrations,
+            finite,
+            weights,
+            span.view(),
+            context.features,
+            grid_size,
+            policy,
+            evidence,
+        )
+        .map_err(|error| error.to_string())?;
+        let choice = candidates.choice(candidates.fitted_arm(), None);
+        calibrations = choice.calibrations;
+        measures = choice.measures;
+        consumed = vec![choice.consumed; k];
+        certificate_laws = vec![None; k];
+        moving_law = Some(MovingLawArms::Joint(Box::new(candidates)));
+    } else if k >= 2 {
         route_multi_score_latent_laws(&mut measures, &mut consumed, &mut certificate_laws);
     }
     Ok(ResolvedLatentScoreCalibration {
@@ -455,22 +453,12 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
     })
 }
 
-/// Settle what a fit on `K ≥ 2` scores anchors on, from each column's decision.
+/// Settle what a fit on `K ≥ 2` scores none of whose laws moves anchors on, from each
+/// column's decision.
 ///
 /// With several scores the anchor reads the law of the drive `rᵀz`, and any
 /// column that is not the standard normal sends the fit to the joint latent law
-/// (gam#2929), which transports one pooled residual law by `μ + L(a)·ε`.
-///
-/// That transport follows a moving MEAN and covariance — a location-scale arm's
-/// map is divided out of the score before the law is built, and travels with the
-/// law so prediction reads a new score on the same axis (gam#2949) — but not a
-/// moving SHAPE. So a column whose fitted arm is the LOCAL one has nothing to
-/// anchor on yet: every column keeps the closed form, labelled
-/// `gaussian-uncertified` and naming that score. No default fit reaches the
-/// joint law's refusal of a local law.
-///
-/// Otherwise, when some column departs, the fit anchors on the joint law for all
-/// columns. A column the adequacy screen passed is then not anchored on its
+/// (gam#2929). A column the adequacy screen passed is then not anchored on its
 /// closed form, so it is relabelled `estimated-global`, and no column carries a
 /// closed-form certificate law. When every column passes, the closed form is
 /// provisional, and the converged fit certifies it on the joint law.
@@ -502,73 +490,11 @@ fn route_multi_score_latent_laws(
         }
         certificate_laws[0] = certificate_laws[failing].clone();
     }
-    let evidence_of = |decision: &LatentLawConsumed| match decision {
-        LatentLawConsumed::EstimatedGaussianAdequate { evidence, .. }
-        | LatentLawConsumed::EstimatedGlobalByResidual { evidence, .. }
-        | LatentLawConsumed::GaussianUncertified { evidence, .. }
-        | LatentLawConsumed::EstimatedGlobal { evidence }
-        | LatentLawConsumed::EstimatedMovingLaw { evidence, .. }
-        | LatentLawConsumed::ConditionalLocationScale { evidence, .. }
-        | LatentLawConsumed::DeclaredGaussian { evidence, .. } => Some(evidence.clone()),
-        LatentLawConsumed::RequestedGlobalEmpirical | LatentLawConsumed::DeclaredFiniteLaw { .. } => {
-            None
-        }
-    };
-    let k = measures.len();
-    // Only a column whose fitted arm is LOCAL is beyond the joint law's transport
-    // (gam#2949): a location-scale arm is divided out of the score first, and a
-    // pooled or residual finite law is a law of that residual.
-    if let Some(moving) = consumed.iter().position(|decision| {
-        matches!(
-            decision,
-            LatentLawConsumed::EstimatedMovingLaw {
-                arm: MovingLawArm::Local,
-                ..
-            }
-        )
-    }) {
-        let moving_summary = evidence_of(&consumed[moving])
-            .map(|evidence| evidence.summary())
-            .unwrap_or_default();
-        let missing = format!(
-            "the conditional law of score column {moving} moves in SHAPE on the marginal-index \
-             span ({moving_summary}), and with K={k} scores the joint latent law transports one \
-             pooled residual law by μ + L(a)·ε, which follows a moving mean and covariance but \
-             not a moving shape (gam#2949)"
-        );
-        log::debug!(
-            "[survival-marginal-slope latent-z] every score column keeps the closed form, \
-             uncertified: {missing} (gam#2926)"
-        );
-        for col in 0..k {
-            measures[col] = LatentMeasureKind::StandardNormal;
-            certificate_laws[col] = None;
-            // One policy governs every column, so a local law sits only beside
-            // other automatic decisions, and each of those carries its evidence.
-            let Some(evidence) = evidence_of(&consumed[col]) else {
-                continue;
-            };
-            let adequacy = match &consumed[col] {
-                LatentLawConsumed::EstimatedGaussianAdequate { adequacy, .. } => {
-                    Some(adequacy.clone())
-                }
-                LatentLawConsumed::GaussianUncertified { adequacy, .. } => adequacy.clone(),
-                _ => None,
-            };
-            consumed[col] = LatentLawConsumed::GaussianUncertified {
-                evidence,
-                adequacy,
-                certificate: None,
-                missing: missing.clone(),
-            };
-        }
-        return;
-    }
     if measures
         .iter()
         .any(|measure| !matches!(measure, LatentMeasureKind::StandardNormal))
     {
-        for col in 0..k {
+        for col in 0..measures.len() {
             if let LatentLawConsumed::EstimatedGaussianAdequate { evidence, .. } = &consumed[col] {
                 consumed[col] = LatentLawConsumed::EstimatedGlobal {
                     evidence: evidence.clone(),
@@ -623,7 +549,7 @@ fn calibration_label(calibration: &LatentMeasureCalibration) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bms::{LatentZCheckMode, LatentZNormalizationMode};
+    use crate::bms::{LatentZCheckMode, LatentZNormalizationMode, MovingLawArm};
     use gam_linalg::matrix::DenseDesignMatrix;
 
     /// Deterministic standard normals (Box–Muller over splitmix64).
@@ -1106,17 +1032,14 @@ mod tests {
         }
     }
 
-    /// With `K = 2` scores the default never reaches the joint law's refusal of a
-    /// local law. A column whose law moves in location and scale carries its
-    /// fitted arm onto the joint law, which transports it once the map is divided
-    /// out (gam#2949, 7e641c78b9): the arm is recorded, uncertified at `K ≥ 2`
-    /// and naming the issue, and no column is sent back to the closed form, which
-    /// only a LOCAL arm still forces. A column that departs without moving
+    /// With `K = 2` scores, one whose law moves puts the fit on one of the joint
+    /// moving-law arms, with every column under that one record and the certificate
+    /// due at the converged fit (gam#2949). A column that departs without moving
     /// sends the fit to the joint law, and the column the screen passed is then
     /// labelled by the law the fit anchors on, not by a closed form it never
-    /// consumes (gam#2926, gam#2929, gam#2949).
+    /// consumes (gam#2926, gam#2929).
     #[test]
-    fn multi_score_default_routes_around_the_joint_law_refusal() {
+    fn multi_score_default_anchors_every_column_on_one_law() {
         let n = 4000;
         let (first, weights, design, zeta) = shifted_fixture(n, 0.6);
         let x: Vec<f64> = design_column(&design, 1);
@@ -1138,43 +1061,28 @@ mod tests {
             Some(&context),
             EmpiricalLatentMeasureSupport::Available,
         )
-        .expect("a moving column at K = 2 carries its arm rather than refusing");
-        let LatentLawConsumed::EstimatedMovingLaw { arm, uncertified, .. } =
-            &routed.per_score_consumed[0]
-        else {
-            panic!(
-                "the moving column must carry its fitted arm; got {:?}",
-                routed.per_score_consumed[0]
-            )
-        };
-        assert!(
-            !matches!(arm, MovingLawArm::Local),
-            "the shifted fixture moves in location, not shape; got the {} arm",
-            arm.label()
-        );
-        let missing = uncertified
-            .as_deref()
-            .expect("a K = 2 arm is carried without the one-score certificate");
-        assert!(
-            missing.contains("gam#2949"),
-            "the record must name the transport issue; got {missing}"
-        );
-        assert!(routed.per_score_certificate_law[0].is_none());
-        for col in 0..2 {
+        .expect("a moving column at K = 2");
+        assert!(matches!(routed.moving_law, Some(MovingLawArms::Joint(_))));
+        for (col, record) in routed.per_score_consumed.iter().enumerate() {
             assert!(
-                !matches!(
-                    routed.per_score_consumed[col],
-                    LatentLawConsumed::GaussianUncertified { .. }
+                matches!(
+                    record,
+                    LatentLawConsumed::EstimatedMovingLaw {
+                        arm: MovingLawArm::LocationScaleGaussian,
+                        certificate: None,
+                        uncertified: None,
+                        ..
+                    }
                 ),
-                "column {col}: only a LOCAL arm sends the columns back to the closed form; \
-                 got {:?}",
-                routed.per_score_consumed[col]
+                "column {col}: the shifted fixture moves in location with a Gaussian residual; \
+                 got {record:?}"
             );
         }
-        assert!(
-            joint_latent_law_measure_refusal(2, &routed.per_score_measure).is_none(),
-            "the routed decision must not reach the joint law's refusal"
-        );
+        assert!(matches!(
+            routed.per_score[..],
+            [LatentMeasureCalibration::ConditionalLocationScale(_), LatentMeasureCalibration::None]
+        ));
+        assert!(routed.per_score_certificate_law.iter().all(Option::is_none));
 
         let skewed = standardized(
             gaussians(n, 0x2926_5C)
@@ -1212,7 +1120,6 @@ mod tests {
             joint.per_score_consumed[0]
         );
         assert!(joint.per_score_certificate_law.iter().all(Option::is_none));
-        assert!(joint_latent_law_measure_refusal(2, &joint.per_score_measure).is_none());
     }
 
     fn design_column(design: &DesignMatrix, col: usize) -> Vec<f64> {

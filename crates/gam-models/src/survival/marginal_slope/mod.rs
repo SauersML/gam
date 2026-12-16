@@ -139,6 +139,7 @@ mod joint_eval;
 mod joint_latent_law;
 mod joint_workspace;
 mod latent_measure;
+mod moving_law;
 mod slope_layout;
 mod primary_geometry;
 #[cfg(test)]
@@ -169,6 +170,7 @@ pub(crate) use joint_eval::*;
 pub use joint_latent_law::*;
 pub(crate) use joint_workspace::*;
 pub(crate) use latent_measure::*;
+pub(crate) use moving_law::*;
 pub(crate) use slope_layout::*;
 pub(crate) use primary_geometry::*;
 pub(crate) use row_composition::*;

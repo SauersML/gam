@@ -3,10 +3,7 @@
 //! every solve of it is built from.
 
 use super::*;
-use crate::bms::{
-    DeviationPrepared, EmpiricalZGrid, LatentLawConsumed, LatentMeasureCalibration,
-    LatentMeasureKind, empirical_measure_sensitivity::EmpiricalZGridBuild,
-};
+use crate::bms::{DeviationPrepared, EmpiricalZGrid, LatentMeasureCalibration, LatentMeasureKind};
 use crate::fit_orchestration::FitFailure;
 use crate::fit_orchestration::drivers::{
     joint_rho_resolvability_domain, penalized_block_rho_domain,
@@ -14,16 +11,6 @@ use crate::fit_orchestration::drivers::{
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::latent_law_compression::{CompressedLaw, DesignPoint};
 use crate::survival::lognormal_kernel::{FrailtyIdentification, frailty_identification};
-
-/// The latent law a certificate chose for a re-solve (gam#2926): each score's
-/// calibration and law, and the label the re-solved fit records.
-pub(super) struct ChosenLatentLaw {
-    pub(super) calibrations: Vec<LatentMeasureCalibration>,
-    pub(super) measures: Vec<LatentMeasureKind>,
-    /// [`SurvivalLatentScoreCalibration::primary_build`] of the chosen law.
-    pub(super) primary_build: Option<EmpiricalZGridBuild>,
-    pub(super) consumed: LatentLawConsumed,
-}
 
 /// The scores' axis in the fit and the law the kernel reads them on.
 pub(super) struct FitLatentLaw {
@@ -52,7 +39,7 @@ impl FitLatentLaw {
         spec: &mut SurvivalMarginalSlopeTermSpec,
         policy_normalizations: &[LatentZNormalization],
         marginal_design: &TermCollectionDesign,
-        chosen: Option<ChosenLatentLaw>,
+        chosen: Option<LatentLawChoice>,
     ) -> Result<Self, FitFailure> {
         let mut calibration = match chosen {
             Some(chosen) => chosen_calibration(spec, marginal_design, chosen)?,
@@ -84,13 +71,11 @@ impl FitLatentLaw {
                 .per_score_measure
                 .iter()
                 .any(|measure| !matches!(measure, LatentMeasureKind::StandardNormal));
+        if let Some(arms) = calibration.moving_law.as_mut() {
+            arms.set_standard_units(&score_units);
+        }
         let mut fit_units = vec![(0.0, 1.0); score_count];
         if score_count == 1 || anchors_on_joint_law {
-            if score_count == 1
-                && let Some(candidates) = calibration.moving_law.as_mut()
-            {
-                candidates.set_standard_units(score_units[0].0, score_units[0].1);
-            }
             for col in 0..score_count {
                 let measure = std::mem::replace(
                     &mut calibration.per_score_measure[col],
@@ -145,12 +130,6 @@ impl FitLatentLaw {
             law: None,
         };
         if anchors_on_joint_law {
-            let calibration = &resolved.calibration;
-            if let Some(reason) =
-                joint_latent_law_measure_refusal(score_count, &calibration.per_score_measure)
-            {
-                return Err(SurvivalMarginalSlopeError::UnsupportedConfiguration { reason }.into());
-            }
             let (persisted, runtime) = resolved.joint_law(spec)?;
             resolved.law = Some(Arc::new(SurvivalLatentLaw::from_joint(
                 resolved.calibration.primary_measure().clone(),
@@ -203,7 +182,7 @@ impl FitLatentLaw {
 fn chosen_calibration(
     spec: &mut SurvivalMarginalSlopeTermSpec,
     marginal_design: &TermCollectionDesign,
-    chosen: ChosenLatentLaw,
+    chosen: LatentLawChoice,
 ) -> Result<SurvivalLatentScoreCalibration, FitFailure> {
     let absorber_active = spec
         .score_influence_jacobian
@@ -458,7 +437,7 @@ impl SurvivalFitProblem {
         mut spec: SurvivalMarginalSlopeTermSpec,
         kappa_options: &SpatialLengthScaleOptimizationOptions,
         compression_design: &[DesignPoint],
-        chosen_law: Option<ChosenLatentLaw>,
+        chosen_law: Option<LatentLawChoice>,
     ) -> Result<(Self, [Array1<f64>; 3]), FitFailure> {
         validate_spec(&spec).map_err(FitFailure::input)?;
         if spec.base_link != InverseLink::Standard(StandardLink::Probit) {

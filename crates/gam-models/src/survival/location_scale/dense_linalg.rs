@@ -178,8 +178,8 @@ pub(crate) fn weighted_crossprod_dense_stable(
 ///
 /// `fast_xt_diag_x_with_parallelism` is one of the two routines the
 /// `Mirrored` documentation names as producing a bitwise-symmetric result, and
-/// it earns that: it accumulates the LOWER TRIANGLE ONLY
-/// (`CrossprodStructure::SymmetricLower`) and mirrors it once into the upper.
+/// it earns that: it accumulates the LOWER TRIANGLE ONLY and mirrors it once
+/// into the upper.
 /// One rounded value per off-diagonal pair, which is what the declaration
 /// asserts.
 ///

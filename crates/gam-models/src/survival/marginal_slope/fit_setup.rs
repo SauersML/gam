@@ -515,6 +515,7 @@ pub(crate) fn combine_slope_surface_designs(
     let mut dropped_penaltyinfo = Vec::new();
     let mut linear_ranges = Vec::new();
     let mut random_effect_ranges = Vec::new();
+    let mut exchangeable_ranges = Vec::new();
     let mut random_effect_levels = Vec::new();
     let mut combined = designs[0].clone();
     combined.smooth.term_designs.clear();
@@ -558,6 +559,9 @@ pub(crate) fn combine_slope_surface_designs(
                 )
             },
         ));
+        exchangeable_ranges.extend(
+            design.exchangeable_ranges.iter().map(|range| (range.start + offset)..(range.end + offset)),
+        );
         random_effect_levels.extend(design.random_effect_levels.iter().cloned());
         offset += width;
     }
@@ -572,6 +576,7 @@ pub(crate) fn combine_slope_surface_designs(
     combined.intercept_range = 0..0;
     combined.linear_ranges = linear_ranges;
     combined.random_effect_ranges = random_effect_ranges;
+    combined.exchangeable_ranges = exchangeable_ranges;
     combined.random_effect_levels = random_effect_levels;
     let topology = SlopeTopology::per_score(ranges, combined.design.ncols())?;
     Ok((combined, concatenate_term_specs(specs), topology))
@@ -967,6 +972,7 @@ pub(crate) fn tensorize_slope_design_over_time(
     tensored.dropped_penaltyinfo = Vec::new();
     tensored.linear_ranges = Vec::new();
     tensored.random_effect_ranges = Vec::new();
+    tensored.exchangeable_ranges = Vec::new();
     tensored.intercept_range = 0..0;
     Ok((tensored, Some(follow_up)))
 }
