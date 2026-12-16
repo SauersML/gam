@@ -1,5 +1,25 @@
 ## Unreleased
 
+- **A default smooth keeps growing when a smoothing parameter ends at its limit** (gam#3993). Such
+  a fit recorded no error for its criterion, so it was never compared with a larger basis and
+  stayed at its first, coarse one. `te(x, z)` on data of `x * sin(z)` could miss most of the
+  surface, and one row far from all others could leave a whole curve nearly straight.
+
+- **Fits of yes/no and count data no longer search twice for the same curve** (gam#784, gam#4595).
+  Where few rows make the posterior skewed, the smoothing search used to be repeated under a
+  corrected criterion. That second search now runs only if the correction moves the curve by more
+  than 2 % of its posterior variance. Otherwise the correction is added once to the reported
+  criterion.
+
+- **A yes/no fit no longer stops at a row whose fitted probability is nearly zero.** With `link=log`
+  a row at a linear predictor of -326 has a probability of 1e-142, and its derivatives were formed
+  through the cube of its inverse variance, which overflows. They are now divided without that cube.
+
+- **One routine now evaluates every spline of one covariate, which corrects two results.** A cyclic
+  smooth fitted on data too large to hold its design in memory predicted a shifted curve. A knot
+  repeated at the right end of the data gave zeros there. A covariate
+  with a single value is now refused.
+
 - **Default smooths are refitted with a larger basis only when the fit in hand gives a reason.** A
   model whose first basis was already large enough used to be fitted up to four more times, each time
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
@@ -457,17 +477,6 @@
   double the knots of all covariates at once, which multiplies its coefficients by four each time.
   Each covariate is now refined alone first, and all of them together only when none helps alone
   and the residuals still show structure.
-
-- **A default smooth keeps growing when its first basis is far too small** (gam#3993). The best
-  smoothing parameter of such a basis can sit at the edge of its range, and the comparison with a
-  larger basis was then skipped. One row with a covariate value far from all others could leave
-  the whole curve nearly straight.
-
-- **A default smooth grows also when a smoothing parameter runs to its limit.** The basis of a
-  default smooth grows while the criterion certifies that a larger one is better. A fit whose
-  penalty was best at infinity recorded no error bound for its criterion, so it was never compared
-  and stayed at its first, coarse basis: `te(x, z)` on data of `x * sin(z)` could miss most of the
-  surface, without a warning.
 
 - **A population effect beside random curves has the right standard error.** In
   `y ~ x + s(x, g, bs="re")` and `y ~ s(x) + fs(x, g)` the average of the groups' lines or curves

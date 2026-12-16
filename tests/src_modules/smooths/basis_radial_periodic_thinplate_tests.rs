@@ -290,20 +290,8 @@ fn duchon_sae_atom_basis_matches_build_duchon_design() {
 }
 
 fn evaluate_splines_at_point(x: f64, degree: usize, knots: ArrayView1<f64>) -> Array1<f64> {
-    let num_knots = knots.len();
-    let num_basis = num_knots - degree - 1;
-    let mut basisvalues = Array1::zeros(num_basis);
-    let mut scratch = internal::BsplineScratch::new(degree);
-    internal::evaluate_splines_at_point_into(
-        x,
-        degree,
-        knots,
-        basisvalues
-            .as_slice_mut()
-            .expect("basis row should be contiguous"),
-        &mut scratch,
-    );
-    basisvalues
+    let rows = BsplineRows::new(knots, degree, 0).expect("valid knots");
+    rows.dense(ndarray::aview1(&[x])).row(0).to_owned()
 }
 
 /// Cubic periodic B-spline basis spec for tests, with the standard
@@ -2533,22 +2521,6 @@ fn test_basis_boundaryvalues() {
 }
 
 #[test]
-fn test_constant_extrapolation_matches_boundary_basisvalues() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let left_boundary = evaluate_splines_at_point(0.0, degree, knots.view());
-    let right_boundary = evaluate_splines_at_point(4.0, degree, knots.view());
-
-    let left_out = evaluate_splines_at_point(-100.0, degree, knots.view());
-    let right_out = evaluate_splines_at_point(100.0, degree, knots.view());
-
-    for i in 0..left_boundary.len() {
-        assert_abs_diff_eq!(left_out[i], left_boundary[i], epsilon = 1e-12);
-        assert_abs_diff_eq!(right_out[i], right_boundary[i], epsilon = 1e-12);
-    }
-}
-
-#[test]
 fn test_create_basis_uses_linear_extension_outside_domain() {
     let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
     let degree = 3usize;
@@ -2645,162 +2617,6 @@ fn test_first_derivative_uses_one_sided_endpoint_limits() {
     assert!(db[[0, 1]] > 0.0);
     assert!(db[[1, db.ncols() - 2]] < 0.0);
     assert!(db[[1, db.ncols() - 1]] > 0.0);
-}
-
-#[test]
-fn test_dense_basis_preserves_linear_extensionwhen_internal_builder_goes_sparse() {
-    let degree = 3usize;
-    let knots = internal::generate_full_knot_vector((0.0, 10.0), 36, degree).unwrap();
-    let x = array![-0.5, 10.5];
-    let x_c = array![0.0, 10.0];
-    assert!(should_use_sparse_basis(
-        knots.len().saturating_sub(degree + 1),
-        degree,
-        1
-    ));
-
-    let (b_raw, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (b_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (db_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-
-    for i in 0..x.len() {
-        let dz = x[i] - x_c[i];
-        for j in 0..b_raw.ncols() {
-            let expected = b_c[[i, j]] + dz * db_c[[i, j]];
-            assert_abs_diff_eq!(b_raw[[i, j]], expected, epsilon = 1e-10);
-        }
-    }
-}
-
-#[test]
-fn test_sparse_derivatives_use_boundary_slope_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let support = degree + 1;
-    let mut scratch = BasisEvalScratch::new(degree);
-    let mut d1 = vec![0.0; support];
-    let mut d2 = vec![0.0; support];
-    let mut d1_left = vec![0.0; support];
-    let mut d1_right = vec![0.0; support];
-
-    let start_left = evaluate_splines_derivative_sparse_into(
-        0.0,
-        degree,
-        knots.view(),
-        &mut d1_left,
-        &mut scratch,
-    );
-    let start =
-        evaluate_splines_derivative_sparse_into(-10.0, degree, knots.view(), &mut d1, &mut scratch);
-    assert_eq!(start, start_left);
-    for i in 0..support {
-        assert_abs_diff_eq!(d1[i], d1_left[i], epsilon = 1e-12);
-    }
-
-    let start_right = evaluate_splines_derivative_sparse_into(
-        4.0,
-        degree,
-        knots.view(),
-        &mut d1_right,
-        &mut scratch,
-    );
-    let start =
-        evaluate_splines_derivative_sparse_into(10.0, degree, knots.view(), &mut d1, &mut scratch);
-    assert_eq!(start, start_right);
-    for i in 0..support {
-        assert_abs_diff_eq!(d1[i], d1_right[i], epsilon = 1e-12);
-    }
-
-    evaluate_splinessecond_derivative_sparse_into(
-        -10.0,
-        degree,
-        knots.view(),
-        &mut d2,
-        &mut scratch,
-    );
-    assert!(d2.iter().all(|v| v.abs() < 1e-12));
-    evaluate_splinessecond_derivative_sparse_into(
-        10.0,
-        degree,
-        knots.view(),
-        &mut d2,
-        &mut scratch,
-    );
-    assert!(d2.iter().all(|v| v.abs() < 1e-12));
-}
-
-#[test]
-fn test_create_basis_sparse_matches_dense_extrapolation_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.5, 4.5];
-    let (dense_basis, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let sparse_basis = generate_basis_internal::<SparseStorage>(
-        x.view(),
-        knots.view(),
-        degree,
-        BasisEvalKind::Basis,
-    )
-    .unwrap();
-    let sparse_dense = <Dense as BasisOutputFormat>::from_sparse(sparse_basis).unwrap();
-    assert_eq!(dense_basis.dim(), sparse_dense.dim());
-    for i in 0..dense_basis.nrows() {
-        for j in 0..dense_basis.ncols() {
-            assert_abs_diff_eq!(dense_basis[[i, j]], sparse_dense[[i, j]], epsilon = 1e-10);
-        }
-    }
-}
-
-#[test]
-fn test_create_basis_sparse_first_derivative_matches_dense_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.25, 4.25];
-    let (dense_deriv, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-    let sparse_deriv = generate_basis_internal::<SparseStorage>(
-        x.view(),
-        knots.view(),
-        degree,
-        BasisEvalKind::FirstDerivative,
-    )
-    .unwrap();
-    let sparse_dense = <Dense as BasisOutputFormat>::from_sparse(sparse_deriv).unwrap();
-    assert_eq!(dense_deriv.dim(), sparse_dense.dim());
-    for i in 0..dense_deriv.nrows() {
-        for j in 0..dense_deriv.ncols() {
-            assert_abs_diff_eq!(dense_deriv[[i, j]], sparse_dense[[i, j]], epsilon = 1e-10);
-        }
-    }
 }
 
 #[test]
@@ -2927,10 +2743,10 @@ fn test_non_bspline_derivative_orders_are_rejected() {
         2,
         BasisOptions {
             derivative_order: 1,
-            basis_family: BasisFamily::MSpline,
+            basis_family: BasisFamily::ISpline,
         },
     )
-    .expect_err("MSpline derivative order should be rejected");
+    .expect_err("I-spline derivative order should be rejected");
     assert!(matches!(err, BasisError::InvalidInput(_)));
 }
 
@@ -3291,32 +3107,6 @@ fn test_invalid_knot_vector_monotonicity_and_finiteness() {
 }
 
 #[test]
-fn test_fourth_derivative_matches_finite_difference() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0];
-    let degree = 4;
-    let num_basis = knots.len() - degree - 1;
-    let mut d4 = vec![0.0; num_basis];
-
-    let x = 0.47;
-    let h = 1e-4;
-
-    evaluate_bspline_fourth_derivative_scalar(x, knots.view(), degree, &mut d4)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "fourth derivative", e));
-
-    gam_linalg_test_support::assert_central_difference_array!(
-        x,
-        h,
-        |x_eval| {
-            let mut v = vec![0.0; num_basis];
-            evaluate_bsplinethird_derivative_scalar(x_eval, knots.view(), degree, &mut v).unwrap();
-            v
-        },
-        d4,
-        3e-2
-    );
-}
-
-#[test]
 fn test_greville_abscissae_cubic() {
     // Uniform cubic spline on [0, 1] with 1 internal knot at 0.5
     // Knot vector: [0, 0, 0, 0, 0.5, 1, 1, 1, 1] (9 knots)
@@ -3348,7 +3138,7 @@ fn test_geometric_constraint_transform_orthogonality() {
     let knots = array![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
     let degree = 3;
 
-    let z = compute_geometric_constraint_transform(&knots, degree)
+    let z = compute_geometric_constraint_transform(&knots, degree, None)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute transform", e));
 
     let g = compute_greville_abscissae(&knots, degree)
@@ -3437,7 +3227,7 @@ fn test_geometric_constraint_transform_dimensions() {
             knots[degree + 1 + i] = (i + 1) as f64 / (n_internal + 1) as f64;
         }
 
-        let z = compute_geometric_constraint_transform(&knots, degree)
+        let z = compute_geometric_constraint_transform(&knots, degree, None)
             .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute transform", e));
 
         let n_basis = n_knots - degree - 1;

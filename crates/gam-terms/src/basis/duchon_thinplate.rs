@@ -3144,10 +3144,6 @@ pub fn apply_sum_to_zero_constraint(
     weights: Option<ArrayView1<f64>>,
 ) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
     let n = basis_matrix.nrows();
-    let k = basis_matrix.ncols();
-    if k < 2 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: k });
-    }
 
     // c = B^T w (weighted constraint) or B^T 1 (unweighted constraint)
     let constraintvector = match weights {
@@ -3164,201 +3160,38 @@ pub fn apply_sum_to_zero_constraint(
     };
     let c = basis_matrix.t().dot(&constraintvector); // shape k
 
-    // Orthonormal basis for nullspace of c^T from a pivoted QR of the k×1
-    // constraint matrix.
-    let mut c_mat = Array2::<f64>::zeros((k, 1));
-    c_mat.column_mut(0).assign(&c);
-    let (z, rank) = rrqr_nullspace_basis(&c_mat).map_err(BasisError::LinalgError)?;
-    if rank >= k {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "apply_sum_to_zero_constraint",
-            cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: c.iter().map(|v| v * v).sum::<f64>().sqrt(),
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-    if rank == 0 {
-        // Already orthogonal to the intercept constraint; keep full basis unchanged.
-        return Ok((basis_matrix.to_owned(), Array2::eye(k)));
-    }
-
-    let gauge = gam_problem::Gauge::sum_to_zero(z);
-    let constrained = gauge.restrict_design(&basis_matrix);
-    let z = gauge.block_transform(0);
-    Ok((constrained, z))
+    let z = sum_to_zero_transform(&c)?;
+    Ok((fast_ab(&basis_matrix, &z), z))
 }
 
-/// Build a sum-to-zero reparametrization for a sparse basis.
+/// Orthonormal basis `Z` of the coefficients `β` with `crossᵀβ = 0`.
 ///
-/// Returns `(B_c, Z)` where `Z` is an **orthonormal** basis for `null(c^T)`
-/// with `c = B^T w` (the weighted column sums of `B`), and
-/// `B_c = B Z` is the constrained design matrix.
-///
-/// Because `Z` has orthonormal columns, `Z Zᵀ` is the canonical
-/// orthogonal projector onto `null(cᵀ)` — i.e. it is idempotent and
-/// `cᵀ Z Zᵀ = 0`, so any vector projected by `Z Zᵀ` still satisfies the
-/// sum-to-zero constraint. The previous "drop the pivot column" trick
-/// produced a valid null-space basis but with non-orthogonal, non-unit
-/// columns, breaking the projector identities downstream code may rely on.
-///
-/// `Z` is dense `(k × (k-1))`; consequently `B_c = B Z` is returned as a
-/// dense matrix even when `B` is sparse. Callers that previously relied on
-/// the constrained basis being sparse should wrap the result in
-/// `DenseDesignMatrix`.
-pub(crate) fn apply_sum_to_zero_constraint_sparse(
-    basis_matrix: &SparseColMat<usize, f64>,
-    weights: Option<ArrayView1<f64>>,
-) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
-    let n = basis_matrix.nrows();
-    let k = basis_matrix.ncols();
-    if k < 2 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: k });
+/// With `cross = Bᵀw` these are the smooths `Bβ` whose `w`-weighted sum over the
+/// observations is zero, and `ZZᵀ` is the orthogonal projector onto them.
+pub(crate) fn sum_to_zero_transform(cross: &Array1<f64>) -> Result<Array2<f64>, BasisError> {
+    if cross.len() < 2 {
+        return Err(BasisError::InsufficientColumnsForConstraint { found: cross.len() });
     }
-
-    let constraint_weights = match weights {
-        Some(w) => {
-            if w.len() != n {
-                return Err(BasisError::WeightsDimensionMismatch {
-                    expected: n,
-                    found: w.len(),
-                });
-            }
-            w.to_owned()
-        }
-        None => Array1::<f64>::ones(n),
-    };
-
-    // c = Bᵀ w (k-vector of weighted column sums) computed directly from the
-    // CSC storage.
-    let mut c = Array1::<f64>::zeros(k);
-    let (symbolic, values) = basis_matrix.parts();
-    let col_ptr = symbolic.col_ptr();
-    let row_idx = symbolic.row_idx();
-    for col in 0..k {
-        let mut sum = 0.0;
-        for idx in col_ptr[col]..col_ptr[col + 1] {
-            sum += values[idx] * constraint_weights[row_idx[idx]];
-        }
-        c[col] = sum;
-    }
-
-    // Orthonormal basis for null(cᵀ) via a column-pivoted QR of the k×1
-    // constraint matrix — exactly the same construction used by the dense
-    // path `apply_sum_to_zero_constraint`. This guarantees ZᵀZ = I and hence
-    // that ZZᵀ is the canonical orthogonal projector onto null(cᵀ).
-    let mut c_mat = Array2::<f64>::zeros((k, 1));
-    c_mat.column_mut(0).assign(&c);
-    let (z, rank) = rrqr_nullspace_basis(&c_mat).map_err(BasisError::LinalgError)?;
-    if rank >= k {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "apply_sum_to_zero_constraint_sparse",
-            cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: c.iter().map(|v| v * v).sum::<f64>().sqrt(),
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-    if rank == 0 {
-        // Constraint is numerically zero (e.g. weights produced cᵀ ≈ 0):
-        // the basis already lies in null(cᵀ), so the constrained basis is
-        // the dense materialization of B with Z = I.
-        let mut dense_b = Array2::<f64>::zeros((n, k));
-        for col in 0..k {
-            for idx in col_ptr[col]..col_ptr[col + 1] {
-                dense_b[[row_idx[idx], col]] = values[idx];
-            }
-        }
-        return Ok((dense_b, Array2::eye(k)));
-    }
-
-    // Constrained basis B_c = B Z. Iterate columns of Z and apply B as a
-    // sparse-times-dense-vector product per column. Result is dense
-    // `(n × (k-1))` since Z is dense.
-    let kc = z.ncols();
-    let mut constrained = Array2::<f64>::zeros((n, kc));
-    for out_col in 0..kc {
-        let z_col = z.column(out_col);
-        let mut dst = constrained.column_mut(out_col);
-        for src_col in 0..k {
-            let coeff = z_col[src_col];
-            if coeff == 0.0 {
-                continue;
-            }
-            for idx in col_ptr[src_col]..col_ptr[src_col + 1] {
-                dst[row_idx[idx]] += coeff * values[idx];
-            }
-        }
-    }
-
-    Ok((constrained, z))
+    constraint_nullspace(&cross.view().insert_axis(Axis(1)), "sum_to_zero_transform")
 }
 
-/// Reparameterizes a basis matrix so its columns are orthogonal (with optional weights)
-/// to a supplied constraint matrix.
-///
-/// Let:
-/// - `B` be the raw basis (`n x k`)
-/// - `C` be the constraint matrix (`n x q`)
-/// - `W` be diagonal weights (`n x n`), or identity when `weights=None`
-///
-/// We seek a transformed basis `B_c = B K` (`n x k_c`) such that:
-///   `B_c^T W C = 0`.
-///
-/// Expanding:
-///   `B_c^T W C = (B K)^T W C = K^T (B^T W C)`.
-///
-/// So it is enough to choose columns of `K` in `null((B^T W C)^T)`.
-/// This implementation computes:
-///   `M = B^T W C` (`k x q`)
-/// and extracts a basis for `null(M^T)` via column-pivoted Householder QR.
-///
-/// The result enforces orthogonality by construction while retaining the largest possible
-/// smooth subspace under the given constraints.
-pub(crate) fn applyweighted_orthogonality_constraint(
-    basis_matrix: ArrayView2<f64>,
-    constraint_matrix: ArrayView2<f64>,
-    weights: Option<ArrayView1<f64>>,
-) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
-    let n = basis_matrix.nrows();
-    let k = basis_matrix.ncols();
-    if constraint_matrix.nrows() != n {
-        return Err(BasisError::ConstraintMatrixRowMismatch {
-            basisrows: n,
-            constraintrows: constraint_matrix.nrows(),
+/// Orthonormal basis of the coefficients `β` with `crossᵀβ = 0`, an error when
+/// only zero is left.
+pub(crate) fn constraint_nullspace(
+    cross: &ArrayView2<'_, f64>,
+    site: &'static str,
+) -> Result<Array2<f64>, BasisError> {
+    let (nullspace, rank) = rrqr_nullspace_basis(cross).map_err(BasisError::LinalgError)?;
+    if nullspace.ncols() == 0 {
+        return Err(BasisError::ConstraintNullspaceCollapsed {
+            site,
+            cross_rank: rank,
+            coeff_dim: cross.nrows(),
+            cross_frobenius: cross.iter().map(|v| v * v).sum::<f64>().sqrt(),
+            gram_spectrum: "not computed (the constraints leave no coefficient free)".to_string(),
         });
     }
-    if k == 0 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: 0 });
-    }
-    let q = constraint_matrix.ncols();
-    if q == 0 {
-        return Ok((basis_matrix.to_owned(), Array2::eye(k)));
-    }
-
-    // Form W*C by row scaling because W is diagonal.
-    let mut weighted_constraints = constraint_matrix.to_owned();
-    if let Some(w) = weights {
-        if w.len() != n {
-            return Err(BasisError::WeightsDimensionMismatch {
-                expected: n,
-                found: w.len(),
-            });
-        }
-        for (mut row, &weight) in weighted_constraints.axis_iter_mut(Axis(0)).zip(w.iter()) {
-            row *= weight;
-        }
-    }
-
-    // M = B^T W C. Its transpose M^T has nullspace directions in coefficient space
-    // that produce basis columns orthogonal to C under the W-inner product.
-    let constraint_cross = basis_matrix.t().dot(&weighted_constraints); // k×q
-    let gram = fast_ata(&basis_matrix);
-    let transform = orthogonality_transform_from_cross_and_gram(&constraint_cross, &gram)?;
-    let basis_orthonormal = fast_ab(&basis_matrix, &transform);
-    Ok((basis_orthonormal, transform))
+    Ok(nullspace)
 }
 
 /// Compute Greville abscissae for a B-spline basis.
@@ -3434,85 +3267,33 @@ pub(crate) fn compute_greville_abscissae(
     Ok(g)
 }
 
-/// Compute the constraint transform Z using Greville abscissae (geometric constraints).
+/// Orthonormal basis `Z` of the spline coefficients with no constant and no
+/// linear part, from the knots alone.
 ///
-/// This creates a transform that removes constant and linear trends from spline
-/// coefficients based purely on knot geometry, without reference to observed data.
-/// This makes Z constant w.r.t. model parameters β, ensuring dZ/dβ = 0 exactly,
-/// which enables exact analytic gradients.
-///
-/// # Mathematical Background
-/// For B-splines, a linear function f(x) = a + bx has coefficients c_j = a + b·G_j
-/// where G_j are the Greville abscissae. Therefore, constraining the coefficient
-/// vector θ to satisfy:
-///   - Σ θ_j = 0  (orthogonal to constants)
-///   - Σ θ_j·G_j = 0  (orthogonal to linear in Greville coordinates)
-/// removes the ability to represent any linear function.
-///
-/// # Arguments
-/// * `knot_vector` - Full knot vector
-/// * `degree` - B-spline degree
-///
-/// # Returns
-/// The k × (k-2) transform Z mapping constrained coefficients to raw ones.
-/// No penalty is formed here: callers restrict the basis's own function-space
-/// roughness candidates through Z (`restrict_penalty_candidates`).
+/// `a + bx` has coefficients `a + b·G_j` at the Greville abscissae `G`, so `Zᵀ1 = 0`
+/// and `ZᵀG = 0`. With a chart `β = T·θ` the same two conditions are put on `θ`.
 pub(crate) fn compute_geometric_constraint_transform(
     knot_vector: &Array1<f64>,
     degree: usize,
+    chart: Option<&Array2<f64>>,
 ) -> Result<Array2<f64>, BasisError> {
-    // 1. Compute Greville abscissae
-    let g = compute_greville_abscissae(knot_vector, degree)?;
-    let k = g.len();
-
+    let greville = compute_greville_abscissae(knot_vector, degree)?;
+    let k = greville.len();
     if k < 3 {
         return Err(BasisError::InsufficientColumnsForConstraint { found: k });
     }
-
-    // 2. Build constraint matrix C_geom (2 × k)
-    // Row 0: all ones (intercept constraint)
-    // Row 1: Greville abscissae (linear constraint)
-    let mut c_geom = Array2::<f64>::zeros((2, k));
-    for j in 0..k {
-        c_geom[[0, j]] = 1.0;
-        c_geom[[1, j]] = g[j];
-    }
-
-    // 3. Standardize linear row for numerical conditioning. The abscissae spread
-    // above their rounding band (`compute_greville_abscissae` refuses less), so the
-    // centered values are not all zero and their stable norm is positive even when
-    // the squares underflow.
-    let g_mean = g.mean().unwrap_or(0.0);
-    let g_std = stable_euclidean_norm(g.iter().map(|&x| x - g_mean)) / (k as f64).sqrt();
-    for j in 0..k {
-        c_geom[[1, j]] = (c_geom[[1, j]] - g_mean) / g_std;
-    }
-
-    // 4. Column-pivoted QR on C_geom^T; the trailing Q columns span null(C_geom).
-    let (z, rank) = rrqr_nullspace_basis(&c_geom.t()).map_err(BasisError::LinalgError)?;
-    if rank >= k {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "compute_geometric_constraint_transform",
-            cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: f64::NAN,
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-
-    if z.ncols() == 0 {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "compute_geometric_constraint_transform",
-            cross_rank: 0,
-            coeff_dim: k,
-            cross_frobenius: f64::NAN,
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-
-    Ok(z)
+    // The abscissae spread above their rounding band
+    // (`compute_greville_abscissae` refuses less), so the deviation is positive.
+    let mean = greville.sum() / k as f64;
+    let deviation = stable_euclidean_norm(greville.iter().map(|&x| x - mean)) / (k as f64).sqrt();
+    let cross = Array2::from_shape_fn((k, 2), |(row, column)| {
+        if column == 0 { 1.0 } else { (greville[row] - mean) / deviation }
+    });
+    let cross = match chart {
+        Some(chart) => fast_atb(chart, &cross),
+        None => cross,
+    };
+    constraint_nullspace(&cross.view(), "compute_geometric_constraint_transform")
 }
 
 /// Result of auto-deriving a clamped B-spline knot vector from 1-D data.
@@ -4603,5 +4384,5 @@ mod range_floor_psi_jet_tests {
 }
 
 #[cfg(test)]
-mod sum_to_zero_sparse_projector_idempotence_tests;
+mod sum_to_zero_projector_idempotence_tests;
 
