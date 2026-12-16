@@ -1464,7 +1464,9 @@ mod required_covariance_tests {
             .iter()
             .zip(log_lambdas)
             .enumerate()
-            .map(|(block, (spec, rho))| crate::blockwise_solve::block_s_lambda(block, spec, rho))
+            .map(|(block, (spec, rho))| {
+                crate::blockwise_solve::block_penalty_roots(block, spec, rho).map(|(s, _)| s)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         compute_joint_posterior(
             family,

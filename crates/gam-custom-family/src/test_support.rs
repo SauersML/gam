@@ -85,11 +85,6 @@ pub(crate) fn outerobjectivegradienthessian_labeled<
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     let physical_rho = expand_labeled_log_lambdas(rho, layout)?;
-    // gam#1587: build the per-eval joint penalty bundle from the current outer ρ
-    // (each joint spec's λ pulled from its tied outer coordinate) and attach it
-    // to the inner-solve options so BOTH the inner β̂ AND the outer evaluator
-    // (penalty coords / logdet / operator) see the full-width centered penalty.
-    // No joint specs ⇒ `options` is passed through untouched (byte-identical).
     let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
     let options = labeled_options.as_ref();
     let base = outerobjectivegradienthessian_internal(
@@ -103,7 +98,6 @@ pub(crate) fn outerobjectivegradienthessian_labeled<
         eval_mode,
     )?;
     pullback_labeled_outer_eval(base, rho, layout, rho_prior, eval_mode)
-        .map_err(CustomFamilyError::from)
 }
 
 /// A certified mode at `block_states` under the penalties `s_lambdas`, with `gradient = ∇F`.

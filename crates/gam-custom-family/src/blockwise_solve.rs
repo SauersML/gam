@@ -6,9 +6,7 @@
 
 use super::*;
 
-/// Convert one already-semantic log-smoothing vector to physical strengths.
-/// This is the only custom-family conversion seam: it rejects the first bad
-/// coordinate and never clamps or floors either representation.
+/// `exp` of each log-strength. One that does not give a finite strength is an error.
 pub(crate) fn exact_lambdas_from_log_strengths(
     log_strengths: &Array1<f64>,
     label: &str,
@@ -37,9 +35,7 @@ pub(crate) fn aggregate_labeled_hessian(
     hessian: &Array2<f64>,
     layout: &PenaltyLabelLayout,
 ) -> Result<Array2<f64>, CustomFamilyError> {
-    // gam#1587: the evaluator Hessian indexes the per-block physical coords
-    // followed by the appended joint coords. Build the unified physical→outer map
-    // over both ranges (joint always maps to a concrete outer coord).
+    // The blocks' penalties come first and the joint ones after them (gam#1587).
     let n_joint = layout.joint_specs.len();
     let expected = layout.physical_count() + n_joint;
     if hessian.nrows() != expected || hessian.ncols() != expected {
@@ -141,16 +137,7 @@ pub(crate) fn pullback_labeled_outer_eval(
     if eval_mode == EvalMode::ValueOnly {
         result.gradient = Array1::<f64>::zeros(layout.initial_rho.len());
     } else {
-        let raw = result.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-        let raw_len = result.gradient.len();
-        let raw_head: Vec<f64> = result.gradient.iter().take(6).copied().collect();
         result.gradient = aggregate_labeled_gradient(&result.gradient, layout)?;
-        log::trace!(
-            "[LABELED-EVAL] mode={eval_mode:?} rho0={:.4} |g_physical|={raw:.6e} len={raw_len} \
-             head={raw_head:?} |g_outer|={:.6e}",
-            rho[0],
-            result.gradient.iter().map(|g| g * g).sum::<f64>().sqrt(),
-        );
     }
     if eval_mode == EvalMode::ValueGradientHessian {
         result.outer_hessian = match result.outer_hessian {
@@ -167,10 +154,7 @@ pub(crate) fn pullback_labeled_outer_eval(
     add_labeled_rho_prior_to_outer_eval(result, rho, rho_prior, eval_mode)
 }
 
-/// Attach the joint penalties selected by one labeled rho vector to an inner
-/// problem. Per-block penalties already travel through `physical_rho`; joint
-/// penalties need this full-width bundle so coefficient correction and endpoint
-/// criterion assembly see exactly the same objective.
+/// `options` with the joint penalties at the strengths `rho` gives them.
 pub(crate) fn labeled_options_for_rho<'a>(
     options: &'a BlockwiseFitOptions,
     specs: &[ParameterBlockSpec],
@@ -230,9 +214,7 @@ pub(crate) fn correct_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'stat
     Ok((inner, warm_start))
 }
 
-/// Complete the endpoint criterion in `eval_mode` from a continuation-owned mode.
-/// The mode is consumed, so it cannot accidentally be paired with a different
-/// endpoint after the call.
+/// The criterion at `rho` in `eval_mode`, at a mode solved there.
 pub(crate) fn outerobjective_from_coefficient_mode_labeled<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -258,7 +240,6 @@ pub(crate) fn outerobjective_from_coefficient_mode_labeled<
         eval_mode,
     )?;
     pullback_labeled_outer_eval(base, rho, layout, rho_prior, eval_mode)
-        .map_err(CustomFamilyError::from)
 }
 
 pub(crate) fn split_log_lambdas(
@@ -809,15 +790,6 @@ fn penalty_structure(
         | PenaltyMatrix::Diagonal(_)
         | PenaltyMatrix::KroneckerFactored { .. } => (penalty.to_dense(), 0..width),
     }
-}
-
-/// The curvature half of [`block_penalty_roots`].
-pub(crate) fn block_s_lambda(
-    b: usize,
-    spec: &ParameterBlockSpec,
-    log_lambdas: &Array1<f64>,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    block_penalty_roots(b, spec, log_lambdas).map(|(s_lambda, _)| s_lambda)
 }
 
 /// `½λ‖Rβ‖²` for one term, with its accumulation, by the error model at

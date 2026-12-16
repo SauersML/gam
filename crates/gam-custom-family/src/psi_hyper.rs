@@ -158,20 +158,14 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
 /// The pseudo-determinant of each block's penalty, which its value and every derivative in
 /// ρ and ψ read, from the eigenspace of the assembled matrix (#192, #318, #2954).
 fn penalty_logdet_blocks(
-    specs: &[ParameterBlockSpec],
-    per_block: &[Array1<f64>],
+    s_lambdas: &[Array2<f64>],
 ) -> Result<Vec<PenaltyPseudologdet>, CustomFamilyError> {
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-    (0..specs.len())
-        .into_par_iter()
-        .map(|b| {
-            let s_lambda = crate::blockwise_solve::block_s_lambda(b, &specs[b], &per_block[b])?;
-            PenaltyPseudologdet::from_assembled(s_lambda, None)
-                .map_err(CustomFamilyError::trial_point)
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .collect()
+    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+    s_lambdas
+        .par_iter()
+        .map(|s_lambda| PenaltyPseudologdet::from_assembled(s_lambda.clone(), None))
+        .collect::<Result<_, String>>()
+        .map_err(CustomFamilyError::trial_point)
 }
 
 fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send + Sync + 'static>(
@@ -323,7 +317,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             &hyper_layout,
             &per_block,
             include_logdet_s
-                .then(|| penalty_logdet_blocks(specs, &per_block))
+                .then(|| penalty_logdet_blocks(&inner.s_lambdas))
                 .transpose()?,
             jeffreys
                 .as_ref()
@@ -947,7 +941,7 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         &hyper_layout,
         &per_block,
         include_logdet_s
-            .then(|| penalty_logdet_blocks(specs, &per_block))
+            .then(|| penalty_logdet_blocks(&inner.s_lambdas))
             .transpose()?,
         None,
         false,
