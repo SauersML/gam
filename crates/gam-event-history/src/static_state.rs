@@ -541,7 +541,6 @@ mod tests {
             time_scale: 1.0,
             gh: &gh,
             continuation_gap: 0.0,
-            designs: None,
             log_normaliser: None,
         };
         spells(&inputs, &vec![true; count])
@@ -849,7 +848,7 @@ mod tests {
         let rates = [seed(0.0, 3), seed(0.0, 3)];
         let inputs = SubjectInputs {
             nodes: &nodes, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0, gh: &gh,
-            continuation_gap: 0.0, designs: None, log_normaliser: None,
+            continuation_gap: 0.0, log_normaliser: None,
         };
         let statistics = Statistics::whole(&inputs, &[true]);
         let grid = statistics.place(&inputs).unwrap();
@@ -927,7 +926,7 @@ mod tests {
         let rates = [Bound::exact(0.0), Bound::exact(0.0)];
         let inputs = SubjectInputs {
             nodes: subject, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0, gh: &gh,
-            continuation_gap: 0.0, designs: None, log_normaliser: None,
+            continuation_gap: 0.0, log_normaliser: None,
         };
         let filtered = crate::marginal::filter_nodes(&inputs, &[true], false).unwrap();
         let smallest: Vec<f64> = filtered.iter().map(|node| node.log_alpha.iter()

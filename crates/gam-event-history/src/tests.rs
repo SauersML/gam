@@ -17,8 +17,8 @@ use super::family::{
 use super::forecast::{ForecastRequest, FutureSegment, PopulationForecastRequest, SpellPit, pit_uniform_distance};
 use super::posterior::PosteriorDraws;
 use super::predictor::EventHistoryPredictor;
-use super::marginal::{Evaluation, SubjectInputs, subject_marginal};
-use super::scalar::{OneSeed, Rows, TwoSeed};
+use super::marginal::{Coefficients, Evaluation, SubjectInputs, SubjectOutput, subject_marginal};
+use super::scalar::{Jet, OneSeed, Rows, TwoSeed};
 use super::window::WindowSpec;
 use super::preserve::{ReferenceGrid, ReferenceStrata, killing_masks, stratum_normalisers};
 use gam_runtime::test_support::install_diagnostic_logger;
@@ -289,7 +289,6 @@ fn single_node_marginal_matches_numerical_integration() {
         time_scale: 1.0,
         gh: &gh,
         continuation_gap: 0.0,
-        designs: None,
         log_normaliser: None,
     };
     let out = subject_marginal(&inputs, Evaluation::Value).expect("marginal");
@@ -327,7 +326,6 @@ fn two_node_marginal_matches_brute_force_double_integral() {
         time_scale: 1.0,
         gh: &gh,
         continuation_gap: 0.0,
-        designs: None,
         log_normaliser: None,
     };
     let out = subject_marginal(&inputs, Evaluation::Value).expect("marginal");
@@ -379,10 +377,9 @@ fn zero_loadings_reduce_to_the_poisson_likelihood() {
         time_scale: 1.0,
         gh: &gh,
         continuation_gap: 0.0,
-        designs: None,
         log_normaliser: None,
     };
-    let out = subject_marginal(&inputs, with_derivatives()).expect("marginal");
+    let out = node_derivatives(&inputs).expect("marginal");
     let mut expected = 0.0;
     for n in 0..3 {
         for d in 0..2 {
@@ -398,9 +395,9 @@ fn zero_loadings_reduce_to_the_poisson_likelihood() {
             // The smoothed marginal drops tail mass below the density noise
             // floor (1e-11 of the peak), which is the agreement limit here.
             assert!(
-                (out.gradient[n * 2 + d] - score).abs() < 1e-9,
+                (out.gradient[d * 3 + n] - score).abs() < 1e-9,
                 "gradient {} vs score {score}",
-                out.gradient[n * 2 + d]
+                out.gradient[d * 3 + n]
             );
         }
     }
@@ -415,7 +412,10 @@ fn zero_loadings_reduce_to_the_poisson_likelihood() {
     }
 }
 
-fn finite_difference_subject() -> (SubjectNodes, Vec<f64>, Vec<f64>, Vec<f64>) {
+/// Four nodes and two marks with two loadings each and two rates: the subject,
+/// and its node log-intensities mark by mark, its loadings and its rates in one
+/// vector.
+fn finite_difference_subject() -> (SubjectNodes, Vec<f64>) {
     let nodes = subject(
         &[0.0, 0.4, 1.1, 1.6],
         &[0.3, 0.0, 0.5, 0.2],
@@ -426,54 +426,51 @@ fn finite_difference_subject() -> (SubjectNodes, Vec<f64>, Vec<f64>, Vec<f64>) {
             vec![1.0, 0.0],
         ],
     );
-    let eta0 = vec![0.2, -0.1, 0.4, 0.0, -0.3, 0.5, 0.1, 0.2];
-    let loadings = vec![0.8, -0.4, 0.3, 0.6];
-    let rates = vec![0.82, 1.65];
-    (nodes, eta0, loadings, rates)
+    let eta0 = [0.2, 0.4, -0.3, 0.1, -0.1, 0.0, 0.5, 0.2];
+    let loadings = [0.8, -0.4, 0.3, 0.6];
+    let rates = [0.82, 1.65];
+    (nodes, [&eta0[..], &loadings, &rates].concat())
 }
 
-/// The derivative pass at the default quadrature tolerance, the accuracy a
-/// fit certifies its grid to.
-fn with_derivatives() -> Evaluation {
-    Evaluation::Derivatives {
-        tolerance: EventHistorySpec::new(Vec::new()).quadrature_tolerance,
-    }
+/// A subject's marginal with its derivatives in the node log-intensities
+/// themselves, mark by mark, then the loadings and the rates, at the default
+/// quadrature tolerance, the accuracy a fit certifies its grid to.
+fn node_derivatives<S: Jet>(inputs: &SubjectInputs<'_, S>) -> Result<SubjectOutput<S>, super::cohort::EventHistoryError> {
+    let identity = Array2::eye(inputs.nodes.len());
+    let one = inputs.eta0[0].constant_like(1.0);
+    let zero = inputs.eta0[0].constant_like(0.0);
+    let coefficients = Coefficients {
+        designs: &vec![identity.view(); inputs.nodes.counts.ncols()],
+        charts: &vec![Some([one, zero]); inputs.rates.len()],
+        normaliser_slopes: None,
+    };
+    let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
+    subject_marginal(inputs, Evaluation::Derivatives { tolerance, coefficients })
 }
 
-fn evaluate_at(
-    nodes: &SubjectNodes,
-    gh: &GaussHermite,
-    theta: &[f64],
-) -> super::marginal::SubjectOutput<f64> {
+/// [`node_derivatives`] of a two-mark, two-atom subject at `theta`, laid out as
+/// those derivatives are.
+fn evaluate_at<S: Jet>(nodes: &SubjectNodes, gh: &GaussHermite, theta: &[S]) -> SubjectOutput<S> {
     let n = nodes.len();
-    let (marks, atoms) = (2, 2);
-    let eta0 = &theta[0..n * marks];
-    let loadings = &theta[n * marks..n * marks + marks * atoms];
-    let rates = &theta[n * marks + marks * atoms..];
-    subject_marginal(
-        &SubjectInputs {
-            nodes,
-            eta0,
-            loadings,
-            rates,
-            time_scale: 1.0,
-            gh,
-            continuation_gap: 0.0,
-            designs: None,
-            log_normaliser: None,
-        },
-        with_derivatives(),
-    )
+    let eta0: Vec<S> = (0..2 * n).map(|at| theta[(at % 2) * n + at / 2].clone()).collect();
+    let (loadings, rates) = theta[2 * n..].split_at(4);
+    node_derivatives(&SubjectInputs {
+        nodes,
+        eta0: &eta0,
+        loadings,
+        rates,
+        time_scale: 1.0,
+        gh,
+        continuation_gap: 0.0,
+        log_normaliser: None,
+    })
     .expect("marginal")
 }
 
 #[test]
 fn gradient_and_hessian_match_central_differences() {
     let gh = GaussHermite::new(31).expect("rule");
-    let (nodes, eta0, loadings, rates) = finite_difference_subject();
-    let mut theta = eta0.clone();
-    theta.extend(loadings.iter());
-    theta.extend(rates.iter());
+    let (nodes, theta) = finite_difference_subject();
     let p = theta.len();
     let base = evaluate_at(&nodes, &gh, &theta);
     let h = 1e-4;
@@ -508,10 +505,7 @@ fn gradient_and_hessian_match_central_differences() {
 #[test]
 fn directional_duals_match_finite_differences_of_the_hessian() {
     let gh = GaussHermite::new(21).expect("rule");
-    let (nodes, eta0, loadings, rates) = finite_difference_subject();
-    let mut theta = eta0.clone();
-    theta.extend(loadings.iter());
-    theta.extend(rates.iter());
+    let (nodes, theta) = finite_difference_subject();
     let p = theta.len();
     let u: Vec<f64> = (0..p)
         .map(|i| 0.3 * ((i as f64) * 0.7).sin() + 0.1)
@@ -519,34 +513,9 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
     let v: Vec<f64> = (0..p)
         .map(|i| 0.2 * ((i as f64) * 1.3).cos() - 0.05)
         .collect();
-    let seed = |theta: &[f64], u: &[f64], v: &[f64]| -> Vec<TwoSeed> {
-        theta
-            .iter()
-            .zip(u.iter().zip(v.iter()))
-            .map(|(&x, (&du, &dv))| TwoSeed::seeded(x, du, dv))
-            .collect()
-    };
-    let n = nodes.len();
-    let (marks, atoms) = (2, 2);
-    let evaluate_two = |theta: &[f64]| {
-        let jets = seed(theta, &u, &v);
-        subject_marginal(
-            &SubjectInputs {
-                nodes: &nodes,
-                eta0: &jets[0..n * marks],
-                loadings: &jets[n * marks..n * marks + marks * atoms],
-                rates: &jets[n * marks + marks * atoms..],
-                time_scale: 1.0,
-                gh: &gh,
-                continuation_gap: 0.0,
-                designs: None,
-                log_normaliser: None,
-            },
-            with_derivatives(),
-        )
-        .expect("marginal")
-    };
-    let two = evaluate_two(&theta);
+    let jets: Vec<TwoSeed> =
+        (0..p).map(|q| TwoSeed::seeded(theta[q], u[q], v[q])).collect();
+    let two = evaluate_at(&nodes, &gh, &jets);
     let h = 1e-4;
     let shifted = |s: f64, dir: &[f64]| -> Vec<f64> {
         theta
@@ -567,27 +536,8 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
     }
     // Mixed second derivative: difference of the u-directional derivative along v.
     let one_at = |theta: &[f64]| -> Vec<OneSeed> {
-        let jets: Vec<OneSeed> = theta
-            .iter()
-            .zip(u.iter())
-            .map(|(&x, &du)| OneSeed::seeded(x, du, 0.0))
-            .collect();
-        let out = subject_marginal(
-            &SubjectInputs {
-                nodes: &nodes,
-                eta0: &jets[0..n * marks],
-                loadings: &jets[n * marks..n * marks + marks * atoms],
-                rates: &jets[n * marks + marks * atoms..],
-                time_scale: 1.0,
-                gh: &gh,
-                continuation_gap: 0.0,
-                designs: None,
-                log_normaliser: None,
-            },
-            with_derivatives(),
-        )
-        .expect("marginal");
-        out.hessian
+        let jets: Vec<OneSeed> = (0..p).map(|q| OneSeed::seeded(theta[q], u[q], 0.0)).collect();
+        evaluate_at(&nodes, &gh, &jets).hessian
     };
     let plus_v = one_at(&shifted(h, &v));
     let minus_v = one_at(&shifted(-h, &v));
@@ -1833,21 +1783,13 @@ fn lagrange_basis_keeps_its_derivative_within_roundoff_of_a_node() {
 }
 
 #[test]
-fn transition_preserves_small_correlation_and_log_rate_derivatives() {
+fn transition_preserves_a_small_correlation() {
     for k in [40.0_f64, 100.0, 700.0] {
         let transition = AtomTransition::new(&OneSeed::seeded(k, 1.0, 0.0));
         let expected_phi = (-k).exp();
         assert_eq!(transition.phi.value(), expected_phi);
         assert_eq!(transition.phi.eps(), -expected_phi);
-        assert!((transition.dphi.value() / (-k * expected_phi) - 1.0).abs() < 1.0e-13);
-        assert!((transition.dphi.eps() / ((k - 1.0) * expected_phi) - 1.0).abs() < 1.0e-13);
-        assert!((transition.d2phi.value() / (k * (k - 1.0) * expected_phi) - 1.0).abs() < 1.0e-13);
     }
-    // The correlation underflows before its log-rate derivatives do.
-    let transition = AtomTransition::new(&750.0);
-    assert_eq!(transition.phi, 0.0);
-    assert!(transition.dphi < 0.0);
-    assert!(transition.d2phi > 0.0);
 }
 
 #[test]
@@ -1869,18 +1811,9 @@ fn transition_at_an_overflowed_rate_is_finite_with_zero_sensitivity() {
     let transition = AtomTransition::new(&kappa);
     assert_eq!(transition.phi.value(), 0.0);
     assert_eq!(transition.innovation.value(), 1.0);
-    for value in [
-        &transition.phi,
-        &transition.innovation,
-        &transition.dphi,
-        &transition.d2phi,
-    ] {
-        assert!(value.value().is_finite() && value.eps().is_finite());
+    for value in [&transition.phi, &transition.innovation] {
         assert_eq!(value.eps(), 0.0);
     }
-    let plain = AtomTransition::new(&f64::INFINITY);
-    assert_eq!(plain.dphi, 0.0);
-    assert_eq!(plain.d2phi, 0.0);
 }
 
 /// The 80-subject loaded cohort the cost and diagnostic tests share.
@@ -1948,10 +1881,9 @@ fn the_louis_output_is_finite_for_every_subject_at_order_21() {
             time_scale: cohort.time_scale(),
             gh: family.gauss_hermite(),
             continuation_gap: 0.0,
-            designs: None,
             log_normaliser: None,
         };
-        let out = subject_marginal(&inputs, with_derivatives())
+        let out = node_derivatives(&inputs)
             .unwrap_or_else(|error| panic!("subject {s}: {error}"));
         assert!(
             out.loglik.is_finite() && out.gradient.iter().chain(&out.hessian).all(|x| x.is_finite()),
@@ -2276,7 +2208,6 @@ fn a_long_chain_converges_to_the_dense_integral_as_the_order_grows_4594() {
                     time_scale: 1.0,
                     gh: &GaussHermite::new(order).expect("rule"),
                     continuation_gap: 0.0,
-                    designs: None,
                     log_normaliser: None,
                 };
                 let loglik = subject_marginal(&inputs, Evaluation::Value).expect("marginal").loglik;
@@ -2335,7 +2266,6 @@ fn two_atoms_on_one_mark_are_one_atom_of_their_joint_loading_4594() {
             time_scale: 1.0,
             gh: &GaussHermite::new(order).expect("rule"),
             continuation_gap: 0.0,
-            designs: None,
             log_normaliser: None,
         };
         subject_marginal(&inputs, Evaluation::Value).expect("marginal").loglik
@@ -2396,7 +2326,6 @@ fn the_curvature_at_zero_loading_is_exact_at_every_order_4594() {
                 time_scale: 1.0,
                 gh: &GaussHermite::new(order).expect("rule"),
                 continuation_gap: 0.0,
-                designs: None,
                 log_normaliser: None,
             };
             let loglik = subject_marginal(&inputs, Evaluation::Value).expect("marginal").loglik;
@@ -2432,7 +2361,6 @@ fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
                 time_scale: 1.0,
                 gh: &gh,
                 continuation_gap: 0.0,
-                designs: None,
                 log_normaliser: None,
             };
             subject_marginal(&inputs, Evaluation::Value).expect("value").loglik
@@ -2446,7 +2374,6 @@ fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
             time_scale: 1.0,
             gh: &gh,
             continuation_gap: 0.0,
-            designs: None,
             log_normaliser: None,
         };
         let dual = subject_marginal(&inputs, Evaluation::Value).expect("dual").loglik;

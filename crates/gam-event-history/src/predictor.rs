@@ -362,7 +362,7 @@ fn uncentred_state(document: &PredictorDocument, block_offsets: &[usize], coeffi
         mark_betas: (0..marks)
             .map(|d| Array1::from(coefficients[block_offsets[d]..block_offsets[d + 1]].to_vec()))
             .collect(),
-        rates: atom_rates_of(document.rate_band, &document.held_rates, loadings.len(), &Array1::from(latent.to_vec())),
+        rates: atom_rates_of(document.rate_band, &document.held_rates, loadings.len(), latent),
         loadings,
         centring: None,
     }

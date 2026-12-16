@@ -124,7 +124,6 @@ impl Intensities {
             time_scale: model.document.time_scale,
             gh,
             continuation_gap: 0.0,
-            designs: None,
             log_normaliser: self.log_normaliser.as_ref().map(|values| &values[rows]),
         }
     }

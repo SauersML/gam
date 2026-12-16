@@ -1,21 +1,11 @@
-//! Total derivatives of the reference-normalised likelihood.
+//! The computed log-likelihood at any jet of the coefficients, and what a
+//! reference population's normaliser adds to its derivatives.
 use super::*;
-use crate::scalar::{TANGENT_WIDTH, TRACE_WIDTH, Trace};
-use gam_problem::custom_family::ExactNewtonJointHessianWorkspace;
-use gam_problem::EvalMode;
+use crate::scalar::TANGENT_WIDTH;
 use std::ops::Range;
 
-/// One block pair of [`EventHistoryFamily::coordinate_hessian`]: the value,
-/// the gradient along the column block and the row-major second-derivative
-/// block between the row and column blocks.
-struct BlockPair<S> {
-    value: S,
-    gradient: Vec<S>,
-    block: Vec<S>,
-}
-
 impl EventHistoryFamily {
-    /// The reference population's normalisers at a coefficient state, with the
+    /// The reference population's normalisers at a coefficient vector, with the
     /// family's own typed-refusal relay around them.
     ///
     /// The evaluation itself is `super::reference_normalisers`, which reads the
@@ -24,11 +14,8 @@ impl EventHistoryFamily {
     /// stays here is the relay: a `ReferenceStep` refusal is kept typed on the
     /// family, because the custom-family engine sees it only as text.
     fn reference_values<S: Jet>(
-        &self, beta: &[S], loadings: &[S], rates: &[S],
+        &self, tables: &ReferenceTables, beta: &[S],
     ) -> Result<crate::preserve::Normalisers<S>, EventHistoryError> {
-        let tables = self.reference.as_ref().ok_or_else(|| EventHistoryError::InvalidInput {
-            reason: "this family has no reference population".to_string(),
-        })?;
         let offsets = self.block_offsets();
         let shape = crate::family::ReferenceLawShape {
             block_offsets: &offsets,
@@ -37,7 +24,9 @@ impl EventHistoryFamily {
             time_scale: self.time_scale,
             gh: &self.gh,
         };
-        match crate::family::reference_normalisers(tables, &shape, beta, loadings, rates) {
+        let latent = &beta[offsets[self.marks()]..];
+        let loadings = &latent[..self.marks() * self.atoms];
+        match crate::family::reference_normalisers(tables, &shape, beta, loadings, &self.atom_rates(latent)) {
             Err(refusal @ EventHistoryError::ReferenceStep { .. }) => {
                 if let Ok(mut slot) = self.reference_refusal.lock() {
                     *slot = Some(refusal.clone());
@@ -55,56 +44,67 @@ impl EventHistoryFamily {
             reason: "reference centring requires reference tables".to_string(),
         })?;
         let beta: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-        let latent = Array1::from(beta[self.block_offsets()[self.marks()]..].to_vec());
-        let loadings = &latent.as_slice().expect("a vector is contiguous")[..self.marks() * self.atoms];
-        let values = self.reference_values(&beta, loadings, &self.atom_rates(&latent))?;
+        let values = self.reference_values(tables, &beta)?;
         Ok(crate::family::reference_law(tables, &beta, values))
     }
 
-    /// The reference law is evaluated with the same jet as the subject
-    /// likelihood, before interpolation. Grid adaptation is differentiated too.
+    /// The reference population whose normaliser centres the factors, if any.
+    fn centring(&self) -> Option<&ReferenceTables> {
+        self.reference.as_deref().filter(|_| self.atoms > 0)
+    }
+
+    /// `log M` on the reference grid at a coefficient vector, checked against
+    /// the training nodes it is carried to.
+    fn log_normaliser<S: Jet>(&self, tables: &ReferenceTables, beta: &[S]) -> Result<Vec<S>, EventHistoryError> {
+        let held = self.reference_values(tables, beta)?.log_normaliser;
+        tables.check_carry(held.len(), self.marks(), self.nodes.total_nodes)?;
+        Ok(held)
+    }
+
+    /// The population log-intensities of the node rows `rows`, with the
+    /// derivatives `beta` carries around the predictors the states hold.
+    fn node_predictors<S: JetField>(
+        &self, states: &[ParameterBlockState], beta: &[S], rows: Range<usize>,
+    ) -> Vec<S> {
+        let offsets = self.block_offsets();
+        let mut eta0 = Vec::with_capacity(rows.len() * self.marks());
+        for row in rows {
+            for d in 0..self.marks() {
+                // Every channel of the running sum is nonzero or +0 (a sum
+                // is −0 only when both addends are), so the signed zero a
+                // zero design entry adds is the identity: skipping it is exact.
+                let mut eta = beta[0].constant_like(0.0);
+                for (j, x) in self.designs[d].row(row).iter().enumerate() {
+                    if *x != 0.0 {
+                        eta = eta.add(&beta[offsets[d] + j].scale(*x));
+                    }
+                }
+                eta0.push(eta.with_value(states[d].eta[row]));
+            }
+        }
+        eta0
+    }
+
+    /// The computed log-likelihood at a coefficient vector. The reference law is
+    /// evaluated with the same jet as the subject likelihood, before
+    /// interpolation, and grid adaptation is differentiated too.
     pub(super) fn path_value<S: Jet + Send + Sync>(
         &self, states: &[ParameterBlockState], beta: &[S],
     ) -> Result<S, EventHistoryError> {
         let marks = self.marks();
-        let offsets = self.block_offsets();
-        let latent_offset = offsets[marks];
-        let loadings = &beta[latent_offset..latent_offset + marks * self.atoms];
-        let rates: Vec<S> = self.free_rate_slots().iter().enumerate().map(|(k, slot)| {
-            match slot {
-                Some(slot) => rate_from_chart(self.rate_band, &beta[latent_offset + slot]),
-                None => beta[0].constant_like(self.held_rates[k]
-                    .expect("a non-free atom rate has a held value")),
-            }
-        }).collect();
-        let normalisers = if let (Some(tables), true) = (self.reference.as_ref(), self.atoms > 0) {
-            let values = self.reference_values(beta, loadings, &rates)?;
-            tables.check_carry(values.log_normaliser.len(), marks, self.nodes.total_nodes)?;
-            Some((tables, values.log_normaliser))
-        } else { None };
+        let latent = &beta[self.block_offsets()[marks]..];
+        let rates = self.atom_rates(latent);
+        let normaliser = match self.centring() {
+            Some(tables) => Some((tables, self.log_normaliser(tables, beta)?)),
+            None => None,
+        };
         let results: Result<Vec<S>, EventHistoryError> = self.nodes.subjects.par_iter().map(|subject| {
-            let first = subject.first_row;
-            let held = normalisers.as_ref().map(|(tables, held)|
-                tables.carry_rows(held, marks, first..first + subject.len()));
-            let mut eta0 = Vec::with_capacity(subject.len() * marks);
-            for row in first..first + subject.len() {
-                for d in 0..marks {
-                    // Every channel of the running sum is nonzero or +0 (a sum
-                    // is −0 only when both addends are), so the signed zero a
-                    // zero design entry adds is the identity: skipping it is exact.
-                    let mut eta = beta[0].constant_like(0.0);
-                    for (j, x) in self.designs[d].row(row).iter().enumerate() {
-                        if *x != 0.0 {
-                            eta = eta.add(&beta[offsets[d] + j].scale(*x));
-                        }
-                    }
-                    eta0.push(eta.with_value(states[d].eta[row]));
-                }
-            }
+            let rows = subject.first_row..subject.first_row + subject.len();
+            let held = normaliser.as_ref().map(|(tables, held)| tables.carry_rows(held, marks, rows.clone()));
             let inputs = SubjectInputs {
-                nodes: subject, eta0: &eta0, loadings, rates: &rates,
+                nodes: subject, eta0: &self.node_predictors(states, beta, rows),
+                loadings: &latent[..marks * self.atoms], rates: &rates,
                 time_scale: self.time_scale, gh: &self.gh, continuation_gap: 0.0,
-                designs: None,
                 log_normaliser: held.as_deref(),
             };
             subject_marginal(&inputs, Evaluation::Value).map(|result| result.loglik)
@@ -112,300 +112,148 @@ impl EventHistoryFamily {
         Ok(pairwise_sum(&results?, &beta[0].constant_like(0.0)))
     }
 
-    /// The value, the gradient along `coordinates` and the row-major Hessian
-    /// over them of the computed log-likelihood, every entry carrying the
-    /// directions `beta` is seeded with.
+    /// The log-likelihood and its Louis Hessian over the coefficients
+    /// (row-major), every entry carrying the directions `beta` is seeded with.
     ///
-    /// One path evaluation over `Rows<Rows<S, TANGENT_WIDTH>, TANGENT_WIDTH>`
-    /// returns the block of second derivatives between one block of
-    /// `TANGENT_WIDTH` coordinates and another, with the gradient along the
-    /// second. The lower triangle of blocks costs `b(b + 1)/2` path evaluations
-    /// over `b = ⌈m / TANGENT_WIDTH⌉` blocks of `m` coordinates, where seeding
-    /// one coordinate pair per evaluation cost `m(m + 1)/2` (#2965). Each entry
-    /// is still the exact derivative of the same computed value, with reference
-    /// evolution and grid placement included.
-    pub(super) fn coordinate_hessian<S: Jet + Send + Sync>(
-        &self, states: &[ParameterBlockState], beta: &[S], coordinates: &[usize],
-    ) -> Result<(S, Vec<S>, Vec<S>), EventHistoryError> {
-        let width = coordinates.len();
-        if width == 0 {
-            return Ok((self.path_value(states, beta)?, Vec::new(), Vec::new()));
-        }
-        let zero = beta[0].constant_like(0.0);
-        let mut value = zero.clone();
-        let mut gradient = vec![zero.clone(); width];
-        let mut hessian = vec![zero; width * width];
-        let blocks: Vec<Range<usize>> = (0..width).step_by(TANGENT_WIDTH)
-            .map(|start| start..(start + TANGENT_WIDTH).min(width))
+    /// One sweep per subject gives both. A reference population's `log M` is a
+    /// function of every coefficient, so its slopes at the subject's nodes are
+    /// part of the slopes of the node log-intensities, and its second
+    /// derivatives enter once for the whole cohort, against the posterior mean
+    /// scores gathered on the reference grid.
+    pub(super) fn louis_joint<S: Jet + Send + Sync>(
+        &self, states: &[ParameterBlockState], beta: &[S],
+    ) -> Result<(S, Vec<S>), EventHistoryError> {
+        let marks = self.marks();
+        let total = beta.len();
+        let latent = &beta[self.block_offsets()[marks]..];
+        let rates = self.atom_rates(latent);
+        let charts: Vec<Option<[S; 2]>> = self.free_rate_slots().iter()
+            .map(|slot| slot.map(|slot| rate_chart_derivatives(self.rate_band, &latent[slot])))
             .collect();
-        // The block pairs are independent path evaluations, run together so
-        // one pair's serial reference evolution overlaps the others' work.
-        let pairs: Vec<(Range<usize>, Range<usize>)> = blocks.iter().enumerate()
-            .flat_map(|(a, rows)| blocks[..=a].iter().map(move |columns| (rows.clone(), columns.clone())))
-            .collect();
-        let results: Vec<Result<BlockPair<S>, EventHistoryError>> = pairs.par_iter()
-            .map(|(rows, columns)| self.block_pair(states, beta, coordinates, rows.clone(), columns.clone()))
-            .collect();
-        for ((rows, columns), result) in pairs.iter().zip(results) {
-            let result = result?;
-            for (l, j) in columns.clone().enumerate() {
-                gradient[j] = result.gradient[l].clone();
-            }
-            for (k, i) in rows.clone().enumerate() {
-                // Within a diagonal block only `j ≤ i` is read, so each
-                // mirrored pair comes from one channel.
-                for (l, j) in columns.clone().take_while(|&j| j <= i).enumerate() {
-                    let entry = &result.block[k * columns.len() + l];
-                    hessian[i * width + j] = entry.clone();
-                    hessian[j * width + i] = entry.clone();
-                }
-            }
-            value = result.value;
-        }
-        Ok((value, gradient, hessian))
-    }
-
-    /// One block pair of [`Self::coordinate_hessian`] on the narrowest jet
-    /// widths holding it. Only the last block is shorter than
-    /// `TANGENT_WIDTH`, so a pair is (full, full), (short, full) or
-    /// (short, short); a short block runs on the narrowest of 1, 2 and 4 that
-    /// holds it. A channel seeded with no coordinate is identically zero, each
-    /// level of `Rows<Rows<S, C>, R>` costs `1 + W` channels, and any width
-    /// gives the same entries bit for bit ([`TANGENT_WIDTH`]).
-    fn block_pair<S: Jet + Send + Sync>(
-        &self, states: &[ParameterBlockState], beta: &[S], coordinates: &[usize],
-        rows: Range<usize>, columns: Range<usize>,
-    ) -> Result<BlockPair<S>, EventHistoryError> {
-        const FULL: usize = TANGENT_WIDTH;
-        let args = (states, beta, coordinates, rows.clone(), columns.clone());
-        match (rows.len(), columns.len() == FULL) {
-            (1, true) => self.block_pair_at::<S, 1, FULL>(args),
-            (2, true) => self.block_pair_at::<S, 2, FULL>(args),
-            (3 | 4, true) => self.block_pair_at::<S, 4, FULL>(args),
-            (_, true) => self.block_pair_at::<S, FULL, FULL>(args),
-            (1, false) => self.block_pair_at::<S, 1, 1>(args),
-            (2, false) => self.block_pair_at::<S, 2, 2>(args),
-            (3 | 4, false) => self.block_pair_at::<S, 4, 4>(args),
-            (_, false) => self.block_pair_at::<S, FULL, FULL>(args),
-        }
-    }
-
-    /// [`Self::block_pair`] over `Rows<Rows<S, C>, R>`: the outer level
-    /// carries the `rows` coordinates, the inner level the `columns`.
-    fn block_pair_at<S: Jet + Send + Sync, const R: usize, const C: usize>(
-        &self,
-        (states, beta, coordinates, rows, columns): (
-            &[ParameterBlockState], &[S], &[usize], Range<usize>, Range<usize>),
-    ) -> Result<BlockPair<S>, EventHistoryError> {
-        fn tangents<const W: usize>(coordinates: &[usize], block: &Range<usize>, q: usize) -> [f64; W] {
-            std::array::from_fn(|k| f64::from(coordinates[block.clone()].get(k) == Some(&q)))
-        }
-        let seeded: Vec<Rows<Rows<S, C>, R>> = beta.iter().enumerate()
-            .map(|(q, coefficient)| Rows::seed(
-                Rows::seed(coefficient.clone(), tangents::<C>(coordinates, &columns, q)),
-                tangents::<R>(coordinates, &rows, q)))
-            .collect();
-        let result = self.path_value(states, &seeded)?;
-        Ok(BlockPair {
-            gradient: result.base.rows[..columns.len()].to_vec(),
-            block: result.rows[..rows.len()].iter()
-                .flat_map(|row| row.rows[..columns.len()].iter().cloned())
-                .collect(),
-            value: result.base.base,
-        })
-    }
-
-    /// The value, the gradient and `H v` of the computed log-likelihood along
-    /// one direction `v`. One path evaluation over
-    /// `Rows<Rows<f64, 1>, TANGENT_WIDTH>` per block of coefficients: the inner
-    /// level carries `v`, the outer level the block's coordinates, and the
-    /// mixed channel is `∂(∇ℓ · v)/∂θ_q`. A product costs `⌈p / TANGENT_WIDTH⌉`
-    /// evaluations, where a dense Hessian costs `b(b + 1)/2` over the same
-    /// `b = ⌈p / TANGENT_WIDTH⌉` blocks (#2965).
-    pub(super) fn hessian_vector_product(
-        &self, states: &[ParameterBlockState], v: &[f64],
-    ) -> Result<(f64, Vec<f64>, Vec<f64>), EventHistoryError> {
-        let values: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-        let total = values.len();
-        if v.len() != total || v.iter().any(|x| !x.is_finite()) {
-            return Err(EventHistoryError::InvalidInput {
-                reason: "invalid event-history Hessian-vector direction".to_string(),
+        let slopes = match self.centring() {
+            Some(tables) => Some((tables, self.log_normaliser_slopes(tables, beta)?)),
+            None => None,
+        };
+        let subjects: Vec<_> = self.nodes.subjects.par_iter().map(|subject| {
+            let rows = subject.first_row..subject.first_row + subject.len();
+            let designs: Vec<ArrayView2<'_, f64>> =
+                self.designs.iter().map(|design| design.slice(s![rows.clone(), ..])).collect();
+            // `log M` at the subject's nodes, and its slope in every coefficient.
+            let held: Option<(Vec<S>, Vec<S>)> = slopes.as_ref().map(|(tables, sweeps)| {
+                let sweeps: Vec<Vec<Rows<S, TANGENT_WIDTH>>> =
+                    sweeps.iter().map(|held| tables.carry_rows(held, marks, rows.clone())).collect();
+                (
+                    sweeps[0].iter().map(|value| value.base.clone()).collect(),
+                    (0..rows.len() * marks)
+                        .flat_map(|at| (0..total).map(move |q| (at, q)))
+                        .map(|(at, q)| sweeps[q / TANGENT_WIDTH][at].rows[q % TANGENT_WIDTH].clone())
+                        .collect(),
+                )
             });
-        }
-        let mut value = 0.0;
-        let mut gradient = vec![0.0; total];
-        let mut product = vec![0.0; total];
-        // Independent block evaluations, run together as in
-        // [`Self::coordinate_hessian`].
-        let starts: Vec<usize> = (0..total).step_by(TANGENT_WIDTH).collect();
-        let results: Vec<Result<Rows<Rows<f64, 1>, TANGENT_WIDTH>, EventHistoryError>> =
-            starts.par_iter().map(|&start| {
-                let seeded: Vec<Rows<Rows<f64, 1>, TANGENT_WIDTH>> = values.iter().zip(v).enumerate()
-                    .map(|(q, (coefficient, along))| Rows::seed(
-                        Rows::seed(*coefficient, [*along]),
-                        std::array::from_fn(|k| f64::from(q == start + k))))
-                    .collect();
-                self.path_value(states, &seeded)
-            }).collect();
-        for (&start, result) in starts.iter().zip(results) {
-            let result = result?;
-            for k in 0..TANGENT_WIDTH.min(total - start) {
-                gradient[start + k] = result.rows[k].base;
-                product[start + k] = result.rows[k].rows[0];
+            let inputs = SubjectInputs {
+                nodes: subject, eta0: &self.node_predictors(states, beta, rows),
+                loadings: &latent[..marks * self.atoms], rates: &rates,
+                time_scale: self.time_scale, gh: &self.gh, continuation_gap: 0.0,
+                log_normaliser: held.as_ref().map(|(values, _)| values.as_slice()),
+            };
+            let coefficients = Coefficients {
+                designs: &designs, charts: &charts,
+                normaliser_slopes: held.as_ref().map(|(_, slopes)| slopes.as_slice()),
+            };
+            subject_marginal(&inputs, Evaluation::Derivatives { tolerance: self.quadrature_tolerance, coefficients })
+        }).collect::<Result<_, EventHistoryError>>()?;
+        let zero = beta[0].constant_like(0.0);
+        let mut hessian = match slopes.as_ref() {
+            Some((tables, sweeps)) => {
+                let mut weights = vec![zero.clone(); sweeps[0].len()];
+                for (subject, output) in self.nodes.subjects.iter().zip(&subjects) {
+                    tables.gather_rows(&output.scores, marks, subject.first_row, &mut weights);
+                }
+                self.normaliser_curvature(tables, beta, &weights)?
             }
-            value = result.base.base;
+            None => vec![zero.clone(); total * total],
+        };
+        for output in &subjects {
+            hessian.iter_mut().zip(&output.hessian).for_each(|(sum, entry)| *sum = sum.add(entry));
         }
-        Ok((value, gradient, product))
+        let values: Vec<S> = subjects.into_iter().map(|output| output.loglik).collect();
+        Ok((pairwise_sum(&values, &zero), hessian))
     }
 
-    /// `trace(Fᵀ (D_β H[u_i] + D²_β H[d_a, d_b]) F)` of the negative
-    /// log-likelihood Hessian `H` for each `u_i`, column `i` of `second_modes`,
-    /// at `(a, b) = pairs[i]` over the columns of `directions` (gam#2922).
+    /// `log M` on the reference grid with its slopes in the coefficients,
+    /// `TANGENT_WIDTH` consecutive ones to a sweep.
+    fn log_normaliser_slopes<S: Jet + Send + Sync>(
+        &self, tables: &ReferenceTables, beta: &[S],
+    ) -> Result<Vec<Vec<Rows<S, TANGENT_WIDTH>>>, EventHistoryError> {
+        let starts: Vec<usize> = (0..beta.len()).step_by(TANGENT_WIDTH).collect();
+        starts.par_iter().map(|&start| {
+            let seeded: Vec<_> = beta.iter().enumerate()
+                .map(|(q, coefficient)| Rows::seed(coefficient.clone(), unit_tangents(start, q)))
+                .collect();
+            self.log_normaliser(tables, &seeded)
+        }).collect()
+    }
+
+    /// The Hessian of `−Σ_g w_g log M_g` in the coefficients, row-major, for
+    /// weights `w` held on the reference grid.
     ///
-    /// The trace is `Σ_c f_cᵀ (·) f_c` over the columns `f_c` of `F`. One path
-    /// evaluation over [`Trace`] sums the terms of `TRACE_WIDTH` columns: its
-    /// second channel is `Σ_c f_cᵀ ∇²ℓ f_c`, and the hyper-dual seed
-    /// `β + ε d_a + δ d_b + εδ u_i` makes the `εδ` coefficient of that
-    /// `Σ_c f_cᵀ (D²∇²ℓ[d_a, d_b] + D∇²ℓ[u_i]) f_c`. The drift it replaces costs a
-    /// full block sweep of `TwoSeed` and one of `OneSeed` (#3322). The value
-    /// is the exact derivative of the same computed path.
-    pub(super) fn second_correction_traces(
-        &self, states: &[ParameterBlockState], factor: &Array2<f64>, second_modes: &Array2<f64>,
-        directions: &Array2<f64>, pairs: &[(usize, usize)],
-    ) -> Result<Vec<f64>, String> {
-        self.validate_states(states)?;
-        let values: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-        let total = values.len();
-        if factor.nrows() != total || second_modes.nrows() != total || directions.nrows() != total
-            || second_modes.ncols() != pairs.len()
-            || pairs.iter().any(|&(a, b)| a >= directions.ncols() || b >= directions.ncols())
-        {
-            return Err("event-history second correction traces: inconsistent shapes".to_string());
-        }
-        if [factor, second_modes, directions].iter().any(|m| m.iter().any(|x| !x.is_finite())) {
-            return Err("event-history second correction traces: non-finite input".to_string());
-        }
-        let columns = factor.ncols();
-        let jobs: Vec<(usize, usize)> = (0..pairs.len())
-            .flat_map(|i| (0..columns).step_by(TRACE_WIDTH).map(move |start| (i, start)))
+    /// One evaluation of the reference law over `Rows<Rows<S, W>, W>` returns
+    /// the block of second derivatives between two blocks of coefficients, so
+    /// the lower triangle takes `b(b + 1)/2` of them over
+    /// `b = ⌈p / TANGENT_WIDTH⌉` blocks. A last block shorter than
+    /// `TANGENT_WIDTH` runs against itself on the narrowest jet that holds it.
+    fn normaliser_curvature<S: Jet + Send + Sync>(
+        &self, tables: &ReferenceTables, beta: &[S], weights: &[S],
+    ) -> Result<Vec<S>, EventHistoryError> {
+        let total = beta.len();
+        let pairs: Vec<(usize, usize)> = (0..total).step_by(TANGENT_WIDTH)
+            .flat_map(|row| (0..=row).step_by(TANGENT_WIDTH).map(move |column| (row, column)))
             .collect();
-        let terms: Vec<Result<f64, EventHistoryError>> = jobs.par_iter().map(|&(i, start)| {
-            let (a, b) = pairs[i];
-            let seeded: Vec<Trace<TwoSeed, TRACE_WIDTH>> = (0..total).map(|q| {
-                let coefficient = Rows {
-                    base: Rows { base: values[q], rows: [directions[[q, a]]] },
-                    rows: [Rows { base: directions[[q, b]], rows: [second_modes[[q, i]]] }],
-                };
-                Trace::seed(coefficient, std::array::from_fn(|k| factor.get([q, start + k]).copied().unwrap_or(0.0)))
-            }).collect();
-            Ok(self.path_value(states, &seeded)?.second.eps_del())
-        }).collect();
-        let mut traces = vec![0.0; pairs.len()];
-        for (&(i, _), term) in jobs.iter().zip(terms) {
-            traces[i] -= term?;
+        let blocks: Vec<Result<Vec<(usize, usize, S)>, EventHistoryError>> = pairs.par_iter()
+            .map(|&(row, column)| match total - column {
+                1 => self.normaliser_block::<S, 1>(tables, beta, weights, row, column),
+                2 => self.normaliser_block::<S, 2>(tables, beta, weights, row, column),
+                3 | 4 => self.normaliser_block::<S, 4>(tables, beta, weights, row, column),
+                _ => self.normaliser_block::<S, TANGENT_WIDTH>(tables, beta, weights, row, column),
+            })
+            .collect();
+        let mut hessian = vec![beta[0].constant_like(0.0); total * total];
+        for block in blocks {
+            for (q, r, entry) in block? {
+                hessian[r * total + q] = entry.clone();
+                hessian[q * total + r] = entry;
+            }
         }
-        Ok(traces)
+        Ok(hessian)
     }
 
-    /// Value, gradient and Hessian of the computed log-likelihood, seeded
-    /// along `u` and `v`.
-    pub(super) fn computed_joint<S: Directional>(
-        &self, states: &[ParameterBlockState], u: Option<&Array1<f64>>, v: Option<&Array1<f64>>,
-    ) -> Result<(S, Vec<S>, Vec<S>), String> {
-        let values: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-        let beta: Vec<S> = values.iter().enumerate().map(|(q, value)|
-            S::seeded(*value, u.map_or(0.0, |x| x[q]), v.map_or(0.0, |x| x[q]))).collect();
-        let coordinates: Vec<usize> = (0..values.len()).collect();
-        Ok(self.coordinate_hessian(states, &beta, &coordinates)?)
-    }
-
-    /// Whether the coefficient derivatives come from the computed path: a
-    /// reference law differentiated through its evolution, or a static atom
-    /// beside a dynamic one. The Louis sweep of `subject_marginal` covers
-    /// all-static atoms, whose nodes share one whole-history grid, and neither
-    /// of those.
-    pub(super) fn differentiates_the_computed_path(&self) -> bool {
-        let any_static = self.held_rates.contains(&Some(0.0));
-        let all_static = self.held_rates.iter().all(|rate| *rate == Some(0.0));
-        self.atoms > 0 && (self.reference.is_some() || (any_static && !all_static))
-    }
-}
-
-/// The coefficient-Hessian workspace of a family whose derivatives come from
-/// the computed path, at one state (#2965).
-///
-/// Every Hessian source query, the inner solve's Newton direction included,
-/// returns the block sweep's dense Hessian, which the family caches on the
-/// state: at the widths these models have, streaming `H v` costs the inner
-/// solve more cycles than it saves. A consumer that does not query the
-/// preference streams `H v` from [`EventHistoryFamily::hessian_vector_product`].
-pub(super) struct ComputedHessianWorkspace {
-    family: EventHistoryFamily,
-    states: Vec<ParameterBlockState>,
-    gradient: std::sync::OnceLock<Result<(f64, Array1<f64>), String>>,
-}
-
-impl ComputedHessianWorkspace {
-    pub(super) fn new(family: EventHistoryFamily, states: Vec<ParameterBlockState>) -> Self {
-        Self { family, states, gradient: std::sync::OnceLock::new() }
-    }
-
-    /// The value and exact gradient at the workspace's state, formed once.
-    fn value_and_gradient(&self) -> Result<(f64, Array1<f64>), String> {
-        self.gradient.get_or_init(|| {
-            let value = self.family.log_likelihood(&self.states)?;
-            Ok((value, Array1::from(self.family.exact_gradient(&self.states)?)))
-        }).clone()
+    /// The entries `(q, r ≤ q)` of [`Self::normaliser_curvature`] in the block of
+    /// `W` coefficients from `row` against the `W` from `column`.
+    fn normaliser_block<S: Jet + Send + Sync, const W: usize>(
+        &self, tables: &ReferenceTables, beta: &[S], weights: &[S], row: usize, column: usize,
+    ) -> Result<Vec<(usize, usize, S)>, EventHistoryError> {
+        let seeded: Vec<Rows<Rows<S, W>, W>> = beta.iter().enumerate()
+            .map(|(q, coefficient)| {
+                Rows::seed(Rows::seed(coefficient.clone(), unit_tangents(column, q)), unit_tangents(row, q))
+            })
+            .collect();
+        let held = self.log_normaliser(tables, &seeded)?;
+        Ok((row..(row + W).min(beta.len()))
+            .flat_map(|q| (column..(column + W).min(q + 1)).map(move |r| (q, r)))
+            .map(|(q, r)| {
+                let entry = weights.iter().zip(&held).fold(beta[0].constant_like(0.0), |sum, (weight, log_m)| {
+                    sum.sub(&weight.mul(&log_m.rows[q - row].rows[r - column]))
+                });
+                (q, r, entry)
+            })
+            .collect())
     }
 }
 
-impl ExactNewtonJointHessianWorkspace for ComputedHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
-    fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
-        Ok(Some(self.family.joint_evaluation(&self.states)?.hessian.clone()))
-    }
-
-    fn joint_log_likelihood_evaluation(&self) -> Result<Option<f64>, String> {
-        Ok(Some(self.value_and_gradient()?.0))
-    }
-
-    fn joint_gradient_evaluation(&self) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        let (log_likelihood, gradient) = self.value_and_gradient()?;
-        Ok(Some(ExactNewtonJointGradientEvaluation { log_likelihood, gradient }))
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, arr: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        let (_, _, product) = self.family.hessian_vector_product(&self.states, &arr.to_vec())?;
-        Ok(Some(Array1::from_iter(product.into_iter().map(|x| -x))))
-    }
-
-    fn directional_derivative(&self, d_beta_flat: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
-        Ok(Some(self.family.directional_hessian(&self.states, d_beta_flat)?))
-    }
-
-    fn second_directional_derivative(
-        &self, arr: &Array1<f64>, arr2: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(Some(self.family.second_directional_hessian(&self.states, arr, arr2)?))
-    }
-
-    fn projected_second_correction_traces(
-        &self, factor: &Array2<f64>, second_modes: &Array2<f64>, directions: &Array2<f64>,
-        pairs: &[(usize, usize)],
-    ) -> Result<Option<Array1<f64>>, String> {
-        self.family.clear_reference_refusal();
-        Ok(Some(Array1::from(self.family.second_correction_traces(
-            &self.states, factor, second_modes, directions, pairs)?)))
-    }
+/// The tangents of coefficient `q` in a sweep over the `W` coefficients from
+/// `start`.
+pub(super) fn unit_tangents<const W: usize>(start: usize, q: usize) -> [f64; W] {
+    std::array::from_fn(|k| f64::from(q == start + k))
 }
 
 #[cfg(test)]
@@ -629,7 +477,8 @@ mod tests {
             eprintln!("event {event_time}: AD={curvature}, finite={finite}, target={expected}");
             assert!((curvature - finite).abs() < 2e-5);
             assert!((curvature - expected).abs() < 1e-4, "{curvature} vs {expected}");
-            assert_eq!(loading_curvature(&family, &states).unwrap()[[0, 0]], curvature);
+            let louis = loading_curvature(&family, &states).unwrap()[[0, 0]];
+            assert!((louis - expected).abs() < 1e-4, "{louis} vs {expected}");
             curvatures.push(curvature);
         }
         assert!(curvatures.iter().all(|c| (c - curvatures[0]).abs() < 1e-12));
@@ -744,9 +593,9 @@ mod tests {
         }
     }
 
-    /// The Louis Hessian against the block sweep of one fixture at Gauss-Hermite
-    /// orders 9, 17 and 33, entry by entry (#2965). The Louis Hessian
-    /// approximates the exact marginal's curvature, and the block sweep
+    /// The Louis Hessian against the nested jet of the computed value for one
+    /// fixture at Gauss-Hermite orders 9, 17 and 33, entry by entry (#2965). The
+    /// Louis Hessian approximates the exact marginal's curvature, and the jet
     /// differentiates the computed value, grid placement included. Both tend to
     /// the exact marginal's curvature as the Gauss-Hermite order resolves, so at
     /// order 17 they differ by at most the two routes' quadrature errors there
@@ -773,7 +622,7 @@ mod tests {
     /// gap itself. An unresolved or growing step gives no estimate, and every
     /// compared entry must be material against its bar. Every order's signed
     /// values are printed before anything is asserted.
-    fn louis_matches_the_block_sweep_2965(
+    fn louis_matches_the_computed_curvature_2965(
         label: &str, fixture: impl Fn(usize) -> (EventHistoryFamily, Vec<ParameterBlockState>),
     ) {
         use crate::test_support::Bound;
@@ -798,14 +647,11 @@ mod tests {
         let mut computed = Vec::new();
         for order in orders {
             let (family, states) = fixture(order);
-            assert!(!family.differentiates_the_computed_path(), "{label}: the fixture takes the Louis sweep");
-            let (_, _, sweep) = family.evaluate_generic::<Bound>(&states, None, None).unwrap();
-            let (_, _, block) = family.computed_joint::<Bound>(&states, None, None).unwrap();
-            louis.push(sweep);
-            computed.push(block);
+            louis.push(family.evaluate_generic::<Bound>(&states, None, None).unwrap().1);
+            computed.push(pair_replay::<Bound>(&family, &states, None, None).2);
         }
         let entries: Vec<_> = (0..louis[0].len()).map(|k| {
-            let routes = [("Louis", refinement(&louis, k)), ("block", refinement(&computed, k))];
+            let routes = [("Louis", refinement(&louis, k)), ("jet", refinement(&computed, k))];
             let rounding = louis[1][k].rounding() + computed[1][k].rounding();
             let bar = routes[0].1.error + routes[1].1.error + rounding;
             let gap = (louis[1][k].value - computed[1][k].value).abs();
@@ -814,7 +660,7 @@ mod tests {
         for (k, (routes, rounding, bar, gap)) in entries.iter().enumerate() {
             for (n, order) in orders.iter().enumerate() {
                 eprintln!(
-                    "{label} entry {k} order {order}: louis {:e} block {:e} louis - block {:e} rounding [{:e}, {:e}]",
+                    "{label} entry {k} order {order}: louis {:e} jet {:e} louis - jet {:e} rounding [{:e}, {:e}]",
                     louis[n][k].value, computed[n][k].value, louis[n][k].value - computed[n][k].value,
                     louis[n][k].rounding(), computed[n][k].rounding()
                 );
@@ -836,12 +682,12 @@ mod tests {
                 assert!(step.ratio < 1.0, "{label} entry {k}: the {route} refinement step did not shrink ({:e} then {:e})", step.first, step.second);
             }
             assert!(computed[1][k].value.abs() > *bar, "{label} entry {k} is not material against its bar {bar:e}");
-            assert!(gap <= bar, "{label} entry {k}: Louis {} against the block sweep {} at order 17 differs by {gap:e}, above its refinement bar {bar:e}",
+            assert!(gap <= bar, "{label} entry {k}: Louis {} against the computed curvature {} at order 17 differs by {gap:e}, above its refinement bar {bar:e}",
                 louis[1][k].value, computed[1][k].value);
         }
     }
 
-    /// All-static atoms take the Louis sweep (#2965): every node shares one
+    /// The Louis sweep over all-static atoms (#2965): every node shares one
     /// whole-history grid, so the carried score is never moved.
     ///
     /// The fixture's size is set by `Bound`'s growth, fixed before any run at
@@ -852,7 +698,7 @@ mod tests {
     /// bound was measured at 4.5e-13, 1.1e-12, 2.25e-12,
     /// 4.8e-12 and 9.8e-12 over five nodes. That is the tracker's looseness,
     /// not either route's error. At the nineteen nodes of nine Legendre points a
-    /// cell, the block route's bound (1.7e-5 at entry 0) exceeded
+    /// cell, the jet route's bound (1.7e-5 at entry 0) exceeded
     /// its first refinement step (3.4e-6). The subject here has seven nodes,
     /// three points in each of its two cells and the event, which puts the
     /// bound about `2^12` lower. The node count is printed. The hazards are
@@ -861,22 +707,20 @@ mod tests {
     /// 9 the Louis entry 0 is −0.30562673725264494 at seven nodes and
     /// −0.3056267372526445 at nineteen.
     #[test]
-    fn all_static_atoms_take_the_louis_sweep_within_the_quadrature_refinement_2965() {
-        let (mixed, _) = recurrent_family(0.5, vec![Some(0.0), Some(0.7)], 9);
-        assert!(mixed.differentiates_the_computed_path(), "a static atom beside a dynamic one keeps the computed path");
+    fn the_louis_sweep_of_static_atoms_is_within_the_quadrature_refinement_2965() {
         let fixture = |order| {
             let (family, mut states) = recurrent_family_on(0.5, vec![Some(0.0), Some(0.0)], order, 3);
             states[1].beta = array![1.2, 0.6];
             (family, states)
         };
         eprintln!("all static: {} nodes", fixture(9).0.nodes.total_nodes);
-        louis_matches_the_block_sweep_2965("all static", fixture);
+        louis_matches_the_computed_curvature_2965("all static", fixture);
     }
 
     /// Four subjects on one once-only mark, a reference law on 24 equal steps,
     /// `columns` cosine time columns in the mark block, and a near-static held
-    /// atom: a reference-centred fixture of any width.
-    fn wide_reference_family(columns: usize) -> (EventHistoryFamily, Vec<ParameterBlockState>) {
+    /// atom: a reference-centred fixture of any width at Gauss-Hermite `order`.
+    fn wide_reference_family(columns: usize, order: usize) -> (EventHistoryFamily, Vec<ParameterBlockState>) {
         let subjects: Vec<SubjectHistory> = (0..4).map(|i| {
             let exit = 6.0 - 0.75 * i as f64;
             SubjectHistory {
@@ -928,7 +772,7 @@ mod tests {
             ParameterBlockState { beta, eta },
             ParameterBlockState { beta: array![0.9], eta: Array1::zeros(nodes.total_nodes) },
         ];
-        let family = EventHistoryFamily::new(nodes.clone(), vec![Arc::new(design)], 1, 9, 1.0, vec![Some(1e-8)],
+        let family = EventHistoryFamily::new(nodes.clone(), vec![Arc::new(design)], 1, order, 1.0, vec![Some(1e-8)],
             EventHistorySpec::new(Vec::new()).quadrature_tolerance)
             .unwrap().with_reference(Some(Arc::new(tables)));
         (family, states)
@@ -937,9 +781,8 @@ mod tests {
     /// One path evaluation seeded with one coefficient direction per level:
     /// `outer` on the outer level, `inner` on the inner, over the directions `u`
     /// and `v` carries. Every channel of `Rows` is formed from the same operands
-    /// in the same order at any width, so this is, bit for bit, the channel a
-    /// block sweep or a Hessian-vector product forms for the same pair of
-    /// coordinates. The comparisons against it need no bar.
+    /// in the same order at any width, so a gradient sweep of any width returns
+    /// its first derivatives bit for bit.
     fn pair_channel<S: Directional>(
         family: &EventHistoryFamily, states: &[ParameterBlockState],
         u: Option<&Array1<f64>>, v: Option<&Array1<f64>>, outer: usize, inner: usize,
@@ -952,9 +795,8 @@ mod tests {
         family.path_value(states, &seeded).unwrap()
     }
 
-    /// The coefficient-pair replay the block sweeps replaced (#2965): one path
-    /// evaluation per coefficient pair `j ≤ i`, `i` outer and `j` inner, which
-    /// is the orientation `coordinate_hessian` reads in its lower triangle.
+    /// Value, gradient and Hessian of the computed log-likelihood, one path
+    /// evaluation per coefficient pair `j ≤ i`, `i` outer and `j` inner (#2965).
     fn pair_replay<S: Directional>(
         family: &EventHistoryFamily, states: &[ParameterBlockState],
         u: Option<&Array1<f64>>, v: Option<&Array1<f64>>,
@@ -978,121 +820,50 @@ mod tests {
             hessian.into_iter().map(|entry| entry.expect("every pair is replayed")).collect())
     }
 
-    /// Block sweeps return the pair replay's value, gradient and Hessian, and
-    /// the Hessian's first and second directional derivatives, bit for bit
-    /// (#2965). Seventeen coefficients make three blocks, the last holding one
-    /// coefficient, so a partial block and every off-diagonal block pair are
-    /// read. Every compared Hessian entry is nonzero, so equality tests the
-    /// seeding and the read-back rather than two zeros.
+    /// With a reference population, the Hessian and its first and second
+    /// directional derivatives are the computed value's to the quadrature error
+    /// of the two, and the gradient is the computed value's bit for bit (#2965).
+    ///
+    /// The Louis sweep carries the slopes of `log M`, and the reference law's own
+    /// second derivatives enter against the posterior mean scores; a dropped
+    /// term, a sign slip or a misplaced block moves an entry by the size of one
+    /// of its parts. Seventeen coefficients make three blocks, the last holding
+    /// one coefficient. Orders 9 and 17 give each route its own refinement step,
+    /// and where the error at least halves from rung to rung the step bounds the
+    /// error left at order 17.
     #[test]
-    fn block_sweeps_reproduce_the_pair_replay_2965() {
-        let (family, states) = wide_reference_family(16);
-        let total = family.total_width();
-        assert_eq!(total, 17);
-        let u = Array1::from_iter((0..total).map(|q| 1.0 / (q + 1) as f64));
-        let v = Array1::from_iter((0..total).map(|q| if q % 2 == 0 { 0.5 } else { -0.25 }));
-        let (value, gradient, hessian) = family.computed_joint::<f64>(&states, None, None).unwrap();
-        let (oracle_value, oracle_gradient, oracle_hessian) = pair_replay::<f64>(&family, &states, None, None);
-        assert_eq!(value, oracle_value);
-        assert_eq!(gradient, oracle_gradient);
-        assert_eq!(hessian, oracle_hessian);
-        assert!(oracle_hessian.iter().all(|entry| *entry != 0.0), "every Hessian entry must be material");
-
-        let (_, _, first) = family.computed_joint::<OneSeed>(&states, Some(&u), None).unwrap();
-        let (_, _, oracle_first) = pair_replay::<OneSeed>(&family, &states, Some(&u), None);
-        let first: Vec<f64> = first.iter().map(Directional::eps).collect();
-        let oracle_first: Vec<f64> = oracle_first.iter().map(Directional::eps).collect();
-        assert_eq!(first, oracle_first);
-        assert!(oracle_first.iter().all(|entry| *entry != 0.0), "every first directional derivative entry must be material");
-
-        let (_, _, second) = family.computed_joint::<TwoSeed>(&states, Some(&u), Some(&v)).unwrap();
-        let (_, _, oracle_second) = pair_replay::<TwoSeed>(&family, &states, Some(&u), Some(&v));
-        let second: Vec<f64> = second.iter().map(Directional::eps_del).collect();
-        let oracle_second: Vec<f64> = oracle_second.iter().map(Directional::eps_del).collect();
-        assert_eq!(second, oracle_second);
-        assert!(oracle_second.iter().all(|entry| *entry != 0.0), "every second directional derivative entry must be material");
-    }
-
-    /// The workspace's representations are the block sweep's, bit for bit
-    /// (#2965). The dense matrix a factorising consumer takes is the negated
-    /// pair replay. The matrix-free product along each unit direction `e_j` is
-    /// the negated pair channel (outer `q`, inner `j`) in every row `q`, which
-    /// is the orientation its outer block level carries. The gradient and value
-    /// are the joint evaluation's. A sign slip between representations would
-    /// break an equality.
-    #[test]
-    fn the_computed_workspace_streams_the_block_sweep_curvature_2965() {
-        use gam_problem::custom_family::{JointHessianSourcePreference, MaterializationIntent};
-        let (family, states) = wide_reference_family(16);
-        let total = family.total_width();
-        assert!(family.differentiates_the_computed_path());
-        let workspace = ComputedHessianWorkspace::new(family.clone(), states.clone());
-        let joint = family.joint_evaluation(&states).unwrap();
-        let dense = workspace.hessian_dense().unwrap().expect("a dense Hessian for factorising consumers");
-        let (_, _, oracle) = pair_replay::<f64>(&family, &states, None, None);
-        for q in 0..total {
-            for r in 0..total {
-                assert_eq!(dense[[q, r]], -oracle[q * total + r], "dense [{q}, {r}] against the negated pair replay");
-            }
-        }
-        assert!(oracle.iter().all(|entry| *entry != 0.0), "every Hessian entry must be material");
-        for j in 0..total {
-            let mut unit = Array1::zeros(total);
-            unit[j] = 1.0;
-            let product = workspace.hessian_matvec(&unit).unwrap().expect("a Hessian-vector product");
-            for q in 0..total {
-                let channel = pair_channel::<f64>(&family, &states, None, None, q, j).rows[0].rows[0];
-                assert_eq!(product[q], -channel, "H e_{j} [{q}] against the pair channel (outer {q}, inner {j})");
-            }
-        }
-        let evaluation = workspace.joint_gradient_evaluation().unwrap().expect("a gradient");
-        for q in 0..total {
-            assert_eq!(evaluation.gradient[q], joint.gradient[q], "gradient [{q}]");
-        }
-        assert_eq!(evaluation.log_likelihood, joint.log_likelihood);
-        // The Newton direction takes the dense block sweep, the preference
-        // measured faster at p = 17 (static atom, fixed λ). An
-        // operator preference is measured again before it replaces this one.
-        assert_eq!(
-            workspace.hessian_source_preference_for_intent(MaterializationIntent::InnerSolve),
-            JointHessianSourcePreference::Dense
-        );
-    }
-
-    /// The row-kernel traces are `trace(Fᵀ (D_β H[u_i] + D²_β H[d_a, d_b]) F)`
-    /// of the drifts the workspace materialises (#3322). Both are exact
-    /// derivatives of the same computed path and differ only in where the
-    /// contraction with `F` happens, so they agree to rounding: a relative
-    /// `1e-9` of the absolute contraction `Σ_c |f_c|ᵀ |C| |f_c|` leaves four
-    /// orders of magnitude above the `~10⁴ ε` a path's accumulated rounding
-    /// reaches, and a dropped term, a sign slip or a swapped seed moves a trace
-    /// by the size of one of its parts.
-    #[test]
-    fn the_second_correction_traces_contract_the_materialised_drifts_3322() {
-        let (family, states) = wide_reference_family(4);
-        let total = family.total_width();
-        assert!(family.differentiates_the_computed_path());
-        let workspace = ComputedHessianWorkspace::new(family.clone(), states.clone());
-        let column = |scale: f64, shift: usize| -> Array1<f64> {
-            Array1::from_iter((0..total).map(|q| scale * (((q + shift) % 5) as f64 - 1.5)))
+    fn a_reference_population_enters_the_louis_hessian_2965() {
+        type Parts = [Vec<f64>; 3];
+        let read = |order: usize| -> (Parts, Parts) {
+            let (family, states) = wide_reference_family(16, order);
+            let total = family.total_width();
+            assert_eq!(total, 17);
+            let u = Array1::from_iter((0..total).map(|q| 1.0 / (q + 1) as f64));
+            let v = Array1::from_iter((0..total).map(|q| if q % 2 == 0 { 0.5 } else { -0.25 }));
+            let (value, hessian) = family.evaluate_generic::<f64>(&states, None, None).unwrap();
+            let (computed_value, computed_gradient, computed) = pair_replay::<f64>(&family, &states, None, None);
+            assert!((value - computed_value).abs() <= 1e-12 * value.abs(), "{value} vs {computed_value}");
+            assert_eq!(family.exact_gradient(&states).unwrap(), computed_gradient);
+            let first = family.evaluate_generic::<OneSeed>(&states, Some(&u), None).unwrap().1;
+            let computed_first = pair_replay::<OneSeed>(&family, &states, Some(&u), None).2;
+            let second = family.evaluate_generic::<TwoSeed>(&states, Some(&u), Some(&v)).unwrap().1;
+            let computed_second = pair_replay::<TwoSeed>(&family, &states, Some(&u), Some(&v)).2;
+            let one = |jets: &[OneSeed]| -> Vec<f64> { jets.iter().map(Directional::eps).collect() };
+            let two = |jets: &[TwoSeed]| -> Vec<f64> { jets.iter().map(Directional::eps_del).collect() };
+            ([hessian, one(&first), two(&second)], [computed, one(&computed_first), two(&computed_second)])
         };
-        let factor = Array2::from_shape_fn((total, 3), |(q, c)| 0.3 * ((q * (c + 2)) % 7) as f64 - 0.8);
-        let directions = ndarray::stack(ndarray::Axis(1), &[column(0.4, 0).view(), column(-0.25, 2).view()]).unwrap();
-        let pairs = [(0, 0), (1, 0), (1, 1)];
-        let second_modes = ndarray::stack(ndarray::Axis(1),
-            &[column(0.7, 1).view(), column(0.2, 3).view(), column(-0.5, 4).view()]).unwrap();
-        let traces = workspace.projected_second_correction_traces(&factor, &second_modes, &directions, &pairs)
-            .unwrap().expect("the computed path has a row kernel");
-        for (i, &(a, b)) in pairs.iter().enumerate() {
-            let drift = family.directional_hessian(&states, &second_modes.column(i).to_owned()).unwrap()
-                + family.second_directional_hessian(&states,
-                    &directions.column(a).to_owned(), &directions.column(b).to_owned()).unwrap();
-            let oracle = (factor.t().dot(&drift).dot(&factor)).diag().sum();
-            let magnitude = (factor.mapv(f64::abs).t().dot(&drift.mapv(f64::abs)).dot(&factor.mapv(f64::abs)))
-                .diag().sum();
-            assert!(oracle.abs() > 1e-3 * magnitude, "trace {i} must be material");
-            assert!((traces[i] - oracle).abs() <= 1e-9 * magnitude,
-                "trace {i}: {} against the materialised {oracle}", traces[i]);
+        let (coarse, coarse_computed) = read(9);
+        let (louis, computed) = read(17);
+        for (part, label) in ["the Hessian", "its derivative along u", "its derivative along u and v"].iter().enumerate() {
+            let largest = |values: &[f64]| values.iter().fold(0.0_f64, |max, x| max.max(x.abs()));
+            let apart = |a: &[f64], b: &[f64]| largest(&a.iter().zip(b).map(|(x, y)| x - y).collect::<Vec<_>>());
+            let scale = largest(&computed[part]);
+            let steps = apart(&coarse[part], &louis[part]) + apart(&coarse_computed[part], &computed[part]);
+            let gap = apart(&louis[part], &computed[part]);
+            eprintln!("{label}: largest entry {scale:.3e}, gap at order 9 {:.3e}, at order 17 {gap:.3e}, refinement steps {steps:.3e}",
+                apart(&coarse[part], &coarse_computed[part]));
+            assert!(gap <= steps + 1e-10 * scale, "{label}: the routes are {gap:e} apart at order 17, their steps {steps:e}");
+            assert!(gap <= 1e-4 * scale, "{label}: the routes are {gap:e} apart against a largest entry of {scale:e}");
         }
     }
 }

@@ -680,10 +680,6 @@ pub(crate) struct AtomTransition<S> {
     pub phi: S,
     /// `q = 1 − φ²`, the innovation variance.
     pub innovation: S,
-    /// `dφ/dρ = −κ φ` with `ρ = ln rate`.
-    pub dphi: S,
-    /// `d²φ/dρ² = κ φ (κ − 1)`.
-    pub d2phi: S,
 }
 
 impl<S: JetField> AtomTransition<S> {
@@ -693,8 +689,6 @@ impl<S: JetField> AtomTransition<S> {
             return Self {
                 phi: kappa.constant_like(0.0),
                 innovation: kappa.constant_like(1.0),
-                dphi: kappa.constant_like(0.0),
-                d2phi: kappa.constant_like(0.0),
             };
         }
         let e = (-k).exp();
@@ -703,33 +697,7 @@ impl<S: JetField> AtomTransition<S> {
         // even though its value and derivatives remain representable.
         let phi = kappa.compose_unary([e, -e, e, -e, e]);
         let innovation = one_minus_phi.mul(&add_real(&phi, 1.0));
-        // Keep k*exp(-k) and k²*exp(-k) representable even after exp(-k)
-        // underflows. Their derivative stacks follow from Leibniz's rule.
-        let (p1, p2) = if k <= 1.0 {
-            (k * e, k * k * e)
-        } else {
-            ((k.ln() - k).exp(), (2.0 * k.ln() - k).exp())
-        };
-        let dphi = kappa.compose_unary([
-            -p1,
-            p1 - e,
-            2.0 * e - p1,
-            p1 - 3.0 * e,
-            4.0 * e - p1,
-        ]);
-        let d2phi = kappa.compose_unary([
-            p2 - p1,
-            -p2 + 3.0 * p1 - e,
-            p2 - 5.0 * p1 + 4.0 * e,
-            -p2 + 7.0 * p1 - 9.0 * e,
-            p2 - 9.0 * p1 + 16.0 * e,
-        ]);
-        Self {
-            phi,
-            innovation,
-            dphi,
-            d2phi,
-        }
+        Self { phi, innovation }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Marginal likelihood of one subject's event history over its latent chain,
 //! with its gradient and Hessian in the coefficient space the subject sees:
 //! the per-mark coefficients `β_d` (through the design rows of its nodes),
-//! the loadings `a`, and the log-rates `ρ`.
+//! the loadings `a`, and the coefficients of the fitted rates.
 //!
 //! The log-intensity of mark `d` at a node is
 //!
@@ -82,10 +82,6 @@ pub(crate) struct SubjectInputs<'a, S> {
     /// Elapsed time between a supplied filtered state and the first node;
     /// zero unless [`forward_filter`] continues from an earlier state.
     pub continuation_gap: f64,
-    /// Per mark, the design rows of this subject's nodes (`n × p_d`), so the
-    /// derivatives come out in coefficient space. `None` uses the identity:
-    /// the node log-intensities themselves are the parameters.
-    pub designs: Option<&'a [ArrayView2<'a, f64>]>,
     /// The risk-set normaliser `log M_d(t)` at every node, index
     /// `n * marks + d`. `None` centres on the stationary prior instead, the
     /// constant `½|a_d|²` (see `super::preserve`).
@@ -113,21 +109,37 @@ impl<S: JetField> SubjectInputs<'_, S> {
     }
 }
 
-/// Marginal log-likelihood and its derivatives in the subject-local parameter
-/// vector `[β_0 | … | β_{D−1} | a (marks × atoms) | ν (atoms)]`.
+/// The coefficients a subject's derivatives are taken in: every mark's block in
+/// mark order, then the loadings (`marks × atoms`), then the fitted rates in
+/// atom order.
+pub(crate) struct Coefficients<'a, S> {
+    /// Per mark, the design rows of this subject's nodes (`n × p_d`).
+    pub designs: &'a [ArrayView2<'a, f64>],
+    /// Per atom, the first and second derivative of its rate `ν` in the rate's
+    /// coefficient; `None` where the rate is held.
+    pub charts: &'a [Option<[S; 2]>],
+    /// `∂ log M_d/∂θ_q` at every node, index `(n * marks + d) * total + q` over
+    /// all `total` coefficients; given with [`SubjectInputs::log_normaliser`].
+    pub normaliser_slopes: Option<&'a [S]>,
+}
+
+/// Marginal log-likelihood and its derivatives in [`Coefficients`]; the
+/// derivatives are empty when they were not requested.
 pub(crate) struct SubjectOutput<S> {
     pub loglik: S,
-    /// The Fisher-identity gradient `E[∂L_c/∂θ | y]`; empty when derivatives
-    /// were not requested.
+    /// The Fisher-identity gradient `E[∂L_c/∂θ | y]`.
     pub gradient: Vec<S>,
-    /// Row-major `P × P` log-likelihood Hessian; empty when derivatives were
-    /// not requested.
+    /// Row-major `P × P` log-likelihood Hessian. Under a reference
+    /// population's normaliser it lacks `−Σ_{n,d} E[s_{nd} | y] ∂²log M_{nd}`,
+    /// which [`Self::scores`] and the reference law give.
     pub hessian: Vec<S>,
+    /// The posterior mean `E[y − w e^η | y]` of every node's score in the
+    /// log-intensity, index `n * marks + d`.
+    pub scores: Vec<S>,
 }
 
 /// What [`subject_marginal`] evaluates.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Evaluation {
+pub(crate) enum Evaluation<'a, S> {
     /// The marginal log-likelihood alone.
     Value,
     /// The log-likelihood with its Fisher gradient and Louis Hessian. Both
@@ -136,8 +148,28 @@ pub(crate) enum Evaluation {
     /// to (`super::family::EventHistorySpec::quadrature_tolerance`): the
     /// derivative pass inherits the forward pass's certificate instead of
     /// silently dropping mass ([`smoothed_marginal`]).
-    Derivatives { tolerance: f64 },
+    Derivatives { tolerance: f64, coefficients: Coefficients<'a, S> },
 }
+
+/// A coefficient's part in one basis function of a node's log-intensity: a
+/// design entry, or a number that moves with the coefficients.
+enum Slope<S> {
+    Known(f64),
+    Moving(S),
+}
+
+impl<S: JetField> Slope<S> {
+    fn times(&self, value: &S) -> S {
+        match self {
+            Self::Known(slope) => value.scale(*slope),
+            Self::Moving(slope) => value.mul(slope),
+        }
+    }
+}
+
+/// The slopes of one node's log-intensity in one mark: coefficient, basis
+/// function, slope.
+type Slopes<S> = Vec<(usize, usize, Slope<S>)>;
 
 /// The share of its peak above which a density that reached its grid through
 /// `operators` forward kernels is resolved to `tolerance`: the noise in its
@@ -195,9 +227,7 @@ pub(crate) fn log_intensity<S: JetField>(
 /// A rate whose `κ = ν · gap / T` is not positive would make the innovation
 /// variance zero and the transition a singular Gaussian; the fit keeps `ν`
 /// inside the band its breakpoints resolve, so reaching it is a numerical failure
-/// to report, not a limit to take. The transition's own derivative fields
-/// are in the log-rate, the coordinate in which the gap scores stay bounded
-/// as a gap shrinks; the marginal converts them to `ν` at the end.
+/// to report, not a limit to take.
 pub(crate) fn transitions_across<S: JetField>(
     rates: &[S],
     gap: f64,
@@ -244,28 +274,23 @@ impl<S: JetField> GapPolynomial<S> {
         self.present[a * 5 + b] = true;
     }
 
-    fn get(&self, a: usize, b: usize) -> &S {
-        &self.c[a * 5 + b]
+    /// The terms ever set: the powers of `z` and `u`, and the coefficient.
+    fn terms(&self) -> impl Iterator<Item = (usize, usize, &S)> {
+        self.c
+            .iter()
+            .zip(&self.present)
+            .enumerate()
+            .filter(|(_, (_, present))| **present)
+            .map(|(at, (coefficient, _))| (at / 5, at % 5, coefficient))
     }
 
-    /// Whether the coefficient of `z^a u^b` is structurally absent.
-    fn absent(&self, a: usize, b: usize) -> bool {
-        !self.present[a * 5 + b]
-    }
-
-    /// The terms of degree at most two in each variable, at `(z, u)`.
+    /// The value at `(z, u)` of a polynomial of degree at most two in each.
     fn quadratic(&self, z: &S, u: &S) -> S {
         let powers = |x: &S| [x.constant_like(1.0), x.clone(), square(x)];
         let (z, u) = (powers(z), powers(u));
-        let mut value = self.c[0].constant_like(0.0);
-        for (a, z) in z.iter().enumerate() {
-            for (b, u) in u.iter().enumerate() {
-                if !self.absent(a, b) {
-                    value = value.add(&self.get(a, b).mul(z).mul(u));
-                }
-            }
-        }
-        value
+        self.terms().fold(z[0].constant_like(0.0), |sum, (a, b, coefficient)| {
+            sum.add(&coefficient.mul(&z[a]).mul(&u[b]))
+        })
     }
 
     fn scaled(&self, factor: &S) -> Self {
@@ -292,75 +317,60 @@ impl<S: JetField> GapPolynomial<S> {
         }
     }
 
-    /// Product, exact when the total degree stays at most four per variable.
+    /// The product, whose degree must stay at most four in each variable.
     fn mul(&self, other: &Self) -> Self {
-        let zero = self.c[0].constant_like(0.0);
-        let mut out = Self {
-            c: vec![zero; 25],
-            present: vec![false; 25],
-        };
-        for a in 0..5 {
-            for b in 0..5 {
-                if self.absent(a, b) {
-                    continue;
-                }
-                let x = self.get(a, b);
-                for a2 in 0..5 - a {
-                    for b2 in 0..5 - b {
-                        if other.absent(a2, b2) {
-                            continue;
-                        }
-                        let y = other.get(a2, b2);
-                        let idx = (a + a2) * 5 + (b + b2);
-                        out.c[idx] = out.c[idx].add(&x.mul(y));
-                        out.present[idx] = true;
-                    }
-                }
+        let mut out = Self::zero(&self.c[0]);
+        for (a, b, x) in self.terms() {
+            for (a2, b2, y) in other.terms() {
+                let sum = out.c[(a + a2) * 5 + b + b2].add(&x.mul(y));
+                out.set(a + a2, b + b2, sum);
             }
         }
         out
     }
 }
 
-/// The score `t = ∂ ln p(z'|z) / ∂ρ` of one atom across one gap and its own
-/// derivative `∂t/∂ρ`, as polynomials in the start state `z` and the
-/// standardised innovation `u = (z' − φz)/√(1 − φ²)`.
+/// The score `t = ∂ ln p(z'|z) / ∂θ` of one atom across one gap in the
+/// coefficient `θ` of its rate, and `∂t/∂θ`, as polynomials in the start state
+/// `z` and the standardised innovation `u = (z' − φz)/√(1 − φ²)`. `gap` is the
+/// elapsed time in units of the time scale, so `φ = e^{−ν gap}`, and `chart`
+/// holds `ν'(θ)` and `ν''(θ)`.
 ///
 /// In these coordinates every coefficient stays bounded as the gap shrinks
-/// (`κ → 0`, `φ → 1`, `q → 0`): each is a product of a `1/q` power with the
-/// matching power of `dφ/dρ = −κφ ∝ q`, and products lose no precision. The
+/// (`φ → 1`, `q → 0`): each is a product of a `1/q` power with the matching
+/// power of `dφ/dθ = −gap ν' φ ∝ q`, and products lose no precision. The
 /// monomial expansion in `(z, z')` carries coefficients of order `1/q²` that
 /// cancel to `O(1)` and destroy the quadrature moments in floating point. Where
-/// the state does not move, `κ = 0` whatever the rate and both are zero.
+/// the state does not move across the gap both are zero.
 fn gap_score_polynomials<S: JetField>(
     transition: &AtomTransition<S>,
-    like: &S,
+    gap: f64,
+    chart: &[S; 2],
 ) -> (GapPolynomial<S>, GapPolynomial<S>) {
     let phi = &transition.phi;
     let v = &transition.innovation;
     if v.value() == 0.0 {
-        return (GapPolynomial::zero(like), GapPolynomial::zero(like));
+        return (GapPolynomial::zero(phi), GapPolynomial::zero(phi));
     }
+    let along = chart[0].scale(-gap);
+    let dphi = phi.mul(&along);
+    let d2phi = phi.mul(&square(&along).add(&chart[1].scale(-gap)));
     let inv_v = recip(v);
     let inv_root_v = sqrt(&inv_v);
     let inv_v2 = square(&inv_v);
     let phi2 = square(phi);
     // dL/dφ = (φ/v)(1 − u²) + z u / √v
-    let mut dl = GapPolynomial::zero(like);
+    let mut dl = GapPolynomial::zero(phi);
     dl.set(0, 0, phi.mul(&inv_v));
     dl.set(0, 2, phi.mul(&inv_v).neg());
     dl.set(1, 1, inv_root_v.clone());
     // d²L/dφ² = (1+φ²)/v² − z²/v + 4φ z u / v^{3/2} − (1+3φ²) u²/v²
-    let mut d2l = GapPolynomial::zero(like);
+    let mut d2l = GapPolynomial::zero(phi);
     d2l.set(0, 0, add_real(&phi2, 1.0).mul(&inv_v2));
     d2l.set(2, 0, inv_v.neg());
     d2l.set(1, 1, phi.mul(&inv_v).mul(&inv_root_v).scale(4.0));
     d2l.set(0, 2, add_real(&phi2.scale(3.0), 1.0).mul(&inv_v2).neg());
-    let t = dl.scaled(&transition.dphi);
-    let dt = d2l
-        .scaled(&square(&transition.dphi))
-        .add(&dl.scaled(&transition.d2phi));
-    (t, dt)
+    (dl.scaled(&dphi), d2l.scaled(&square(&dphi)).add(&dl.scaled(&d2phi)))
 }
 
 /// Pairwise (tree) sum of `terms`: rounding error grows like `log₂ n`
@@ -860,32 +870,11 @@ fn total_evidence<S: JetField>(evidence: &[S]) -> Result<S, EventHistoryError> {
     }
 }
 
-/// Coefficient layout of one subject's local parameter vector.
-struct Layout {
-    /// Offset of mark `d`'s coefficient block.
-    offsets: Vec<usize>,
-    atoms: usize,
-    /// Offset of the loading slots.
-    a0: usize,
-    /// Offset of the log-rate slots.
-    rho0: usize,
-    total: usize,
-}
-
-impl Layout {
-    fn a(&self, d: usize, k: usize) -> usize {
-        self.a0 + d * self.atoms + k
-    }
-    fn rho(&self, k: usize) -> usize {
-        self.rho0 + k
-    }
-}
-
 /// Evaluate one subject's marginal log-likelihood and, when requested, its
 /// Fisher gradient and Louis Hessian in coefficient space.
 pub(crate) fn subject_marginal<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
-    evaluation: Evaluation,
+    evaluation: Evaluation<'_, S>,
 ) -> Result<SubjectOutput<S>, EventHistoryError> {
     let nodes = inputs.nodes;
     let n_nodes = nodes.len();
@@ -901,72 +890,117 @@ pub(crate) fn subject_marginal<S: Jet>(
             "subject marginal received mismatched parameter slices",
         ));
     }
-    if let Some(designs) = inputs.designs
-        && (designs.len() != marks || designs.iter().any(|d| d.nrows() != n_nodes))
-    {
-        return Err(numerical(
-            "subject marginal received design rows of the wrong shape",
-        ));
-    }
-    let like = &inputs.eta0[0];
-    let zero = like.constant_like(0.0);
+    let zero = inputs.eta0[0].constant_like(0.0);
     // ---- forward filter ------------------------------------------------
     let compensated = vec![true; marks];
-    let Evaluation::Derivatives { tolerance } = evaluation else {
+    let Evaluation::Derivatives { tolerance, coefficients } = evaluation else {
         let (loglik, _) = filter_to_end(inputs, None, &compensated)?;
-        return Ok(SubjectOutput { loglik, gradient: Vec::new(), hessian: Vec::new() });
+        return Ok(SubjectOutput { loglik, gradient: Vec::new(), hessian: Vec::new(), scores: Vec::new() });
     };
+    let Coefficients { designs, charts, normaliser_slopes } = coefficients;
+    let loading_start: usize = designs.iter().map(|design| design.ncols()).sum();
+    let rate_start = loading_start + marks * atoms;
+    let total = rate_start + charts.iter().flatten().count();
+    if designs.len() != marks
+        || designs.iter().any(|design| design.nrows() != n_nodes)
+        || charts.len() != atoms
+        || normaliser_slopes.map(<[S]>::len) != inputs.log_normaliser.map(|_| n_nodes * marks * total)
+    {
+        return Err(numerical("subject marginal received coefficients of the wrong shape"));
+    }
     let filtered = filter_nodes(inputs, &compensated, true)?;
     let evidence: Vec<S> = filtered.iter().map(|node| node.log_evidence()).collect();
     let loglik = total_evidence(&evidence)?;
-
-    // ---- layout ------------------------------------------------------------
-    // With designs, the coefficients are the per-mark blocks in mark order.
-    // Without, the parameters are the node log-intensities themselves, laid
-    // out exactly as `eta0` is: node-major, `n * marks + d`.
-    let mut offsets = Vec::with_capacity(marks);
-    let mut acc = 0usize;
-    match inputs.designs {
-        Some(designs) => {
-            for design in designs {
-                offsets.push(acc);
-                acc += design.ncols();
-            }
-        }
-        None => {
-            offsets.extend(0..marks);
-            acc = n_nodes * marks;
-        }
-    }
-    let layout = Layout {
-        offsets,
-        atoms,
-        a0: acc,
-        rho0: acc + marks * atoms,
-        total: acc + marks * atoms + atoms,
-    };
-    let p_total = layout.total;
-    // Design row `x_{n,d,·}` as (coefficient, value) pairs.
-    let design_row = |n: usize, d: usize| -> Vec<(usize, f64)> {
-        match inputs.designs {
-            Some(designs) => designs[d]
-                .row(n)
-                .iter()
-                .enumerate()
-                .filter(|(_, x)| **x != 0.0)
-                .map(|(j, x)| (layout.offsets[d] + j, *x))
-                .collect(),
-            None => vec![(n * marks + d, 1.0)],
-        }
-    };
 
     // ---- backward pass: smoother residual and innovation moments ----------
     // Static atoms put every node on the one whole-history grid of
     // `static_state::filter`, with no gap between nodes to score.
     let is_static = crate::static_state::is_static(inputs.rates);
-    let n_gaps = n_nodes.saturating_sub(1);
-    let smoothed_chain =
-        backward_smoother(inputs, &filtered, &compensated, !is_static, tolerance)?;
+    let rated: Vec<(usize, usize, &[S; 2])> = charts
+        .iter()
+        .enumerate()
+        .filter_map(|(k, chart)| chart.as_ref().map(|chart| (k, chart)))
+        .enumerate()
+        .map(|(i, (k, chart))| (k, rate_start + i, chart))
+        .collect();
+    let rated_atoms: Vec<usize> = rated.iter().map(|(k, _, _)| *k).collect();
+    let smoothed_chain = backward_smoother(inputs, &filtered, &compensated, &rated_atoms, tolerance)?;
+
+    // ---- the complete-data score of a node -------------------------------
+    // The complete-data node term is `y η − w e^η` with
+    // `η = η⁰ − log M_d + a_d · z`, so with `s = y − w e^η` and `c = w e^η`
+    //   ∂L/∂θ_q = s ∂η/∂θ_q,
+    //   ∂²L/∂θ_q∂θ_r = −c ∂η/∂θ_q ∂η/∂θ_r + s ∂²η/∂θ_q∂θ_r.
+    // Every slope of `η` is `x_{q,c} ψ_c(z)` over the basis `ψ_0 = 1` and
+    // `ψ_{k+1} = ζ_{dk}`, the derivative of `η` in the loading `a_{dk}`.
+    //
+    // Which centring is in force decides the slopes and the second derivative.
+    // Under the stationary prior's `log M_d = ½|a_d|²`, `ζ_{dk} = z_k − a_{dk}`
+    // and `∂²η/∂a_{dk}∂a_{dj} = −δ_{kj}`. Under a reference population's
+    // normaliser (`super::preserve`), `log M_d` is a function of every
+    // coefficient that does not read the state: `ζ_{dk} = z_k`, every slope
+    // takes `−∂log M_d/∂θ_q` in the constant function, and the term
+    // `−s ∂²log M_d` needs only the posterior mean of `s`, which is returned
+    // in `scores` for the caller to contract with the reference law's own
+    // second derivatives.
+    let prior_centred = inputs.log_normaliser.is_none();
+    let basis = atoms + 1;
+    let slopes_at = |n: usize, d: usize| -> Slopes<S> {
+        let start: usize = designs[..d].iter().map(|design| design.ncols()).sum();
+        let row = designs[d].row(n);
+        let mut slopes: Slopes<S> = match normaliser_slopes {
+            None => row
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| **x != 0.0)
+                .map(|(j, x)| (start + j, 0, Slope::Known(*x)))
+                .collect(),
+            Some(along) => along[(n * marks + d) * total..][..total]
+                .iter()
+                .enumerate()
+                .map(|(q, shift)| {
+                    let x = q.checked_sub(start).and_then(|j| row.get(j)).copied().unwrap_or(0.0);
+                    (q, 0, Slope::Moving(add_real(&shift.neg(), x)))
+                })
+                .collect(),
+        };
+        slopes.extend((0..atoms).map(|k| (loading_start + d * atoms + k, k + 1, Slope::Known(1.0))));
+        slopes
+    };
+    // `values · ψ_c` for mark `d` at every point of a grid.
+    let on_basis = |values: &[S], grid: &Grid<S>, d: usize, c: usize| -> Vec<S> {
+        let Some(k) = c.checked_sub(1) else { return values.to_vec() };
+        let a = &inputs.loadings[d * atoms + k];
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let z = grid.coordinate(i, k);
+                if prior_centred { value.mul(&z.sub(a)) } else { value.mul(z) }
+            })
+            .collect()
+    };
+    // `s_d ψ_c` per mark and basis function at every point of a grid.
+    let scores_on = |grid: &Grid<S>, likelihood: &NodeLikelihood<S>| -> Vec<Vec<Vec<S>>> {
+        let of_mark = |d: usize| &likelihood.score[d * grid.size()..(d + 1) * grid.size()];
+        (0..marks)
+            .map(|d| (0..basis).map(|c| on_basis(of_mark(d), grid, d, c)).collect())
+            .collect()
+    };
+    // The node's score in every coefficient, added to a function per
+    // coefficient on a grid of `size` points.
+    let absorb = |target: &mut [S], slopes: &[Slopes<S>], scores: &[Vec<Vec<S>>], size: usize| {
+        for (slopes, scores) in slopes.iter().zip(scores) {
+            for (q, c, slope) in slopes {
+                for (to, score) in target[q * size..(q + 1) * size].iter_mut().zip(&scores[*c]) {
+                    *to = to.add(&slope.times(score));
+                }
+            }
+        }
+    };
+    let dot = |a: &[S], b: &[S]| -> S {
+        a.iter().zip(b).fold(zero.clone(), |sum, (x, y)| sum.add(&x.mul(y)))
+    };
 
     // ---- forward sweep: Fisher mean and Louis second moment ---------------
     // `carried[q * size + i]` is `C_m(z_i)[q]`, the conditional expectation
@@ -978,421 +1012,182 @@ pub(crate) fn subject_marginal<S: Jet>(
     // `carried_smoothed`; `carried` is what moves to the next node, because
     // `C_{m+1} = F[α_m C_m] / p̂_{m+1}` needs its operand beside `α_m`, and
     // the forward operator then evaluates it on both of node `m+1`'s grids.
-    // Neither is ever interpolated without the filtered envelope. `mean` is `E[g | y]`
-    // and `second` is `E[g gᵀ | y]`, both in coefficient space; `curvature`
-    // is `E[∂²L_c | y]`, accumulated as each term is met.
+    // Neither is ever interpolated without the filtered envelope.
     //
-    // The complete-data node term is `y η − w e^η` with
-    // `η = η⁰ − log M_d + a_d · z`, so with the centred coordinate
-    // `ζ_{dk} = ∂η/∂a_{dk}`:
-    //   ∂L/∂η⁰ = s,  ∂L/∂a_{dk} = s ζ_{dk},
-    //   ∂²L/∂η⁰² = −c,  ∂²L/∂η⁰∂a_{dk} = −c ζ_{dk},
-    //   ∂²L/∂a_{dk}∂a_{dj} = −c ζ_{dk} ζ_{dj} + s ∂²η/∂a_{dk}∂a_{dj},
-    // with `s = y − w e^η` the score and `c = w e^η` the curvature in `η`.
-    //
-    // Which centring is in force decides both. Under the stationary prior's
-    // `log M_d = ½|a_d|²` the derivative is `ζ_{dk} = z_k − a_{dk}` and the
-    // second derivative is `−δ_{kj}`, the curvature of that shift. Under a
-    // supplied risk-set normaliser (`super::preserve`) the normaliser is held
-    // as data over the solve, so `ζ_{dk} = z_k` and the second derivative
-    // vanishes. Holding it costs no consistency: `log M` is predictable, so
-    // its own score contribution `−Σ_events ∂log M + ∫ R λ ∂log M` has
-    // expectation zero by the compensator identity, and the estimating
-    // equation the held normaliser defines is unbiased.
-    let prior_centred = inputs.log_normaliser.is_none();
-    let mut mean = vec![zero.clone(); p_total];
-    let mut second = vec![zero.clone(); p_total * p_total];
-    let mut curvature = vec![zero.clone(); p_total * p_total];
-    // Louis' identity is `E[∂²L_c | y] + Var[∂L_c | y]`. Without atoms there
-    // is no latent state to be uncertain about: the complete-data likelihood
-    // *is* the observed one, its score has no posterior spread, and the
-    // variance term is identically zero. Everything that forms it — the
-    // carried second moments, the same-node block over every ordered pair of
-    // marks, and the subtraction of the mean's outer product — is then
-    // arithmetic whose answer is known, and it is the part that grows with
-    // the square of the mark count. The expected curvature and the mean are
-    // still needed, and still formed.
+    // `mean` is `E[g | y]`. `hessian` collects `E[∂²L_c + g gᵀ | y]` up to its
+    // antisymmetric part: with `v` the score of node `m`, the products
+    // `C vᵀ + v Cᵀ + v vᵀ` are the symmetric part of `v (2C + v)ᵀ`, which one
+    // contraction forms.
+    let mut mean = vec![zero.clone(); total];
+    let mut hessian = vec![zero.clone(); total * total];
+    let mut scores = Vec::with_capacity(n_nodes * marks);
+    // Without atoms there is no latent state to be uncertain about: the
+    // complete-data likelihood *is* the observed one and its score has no
+    // posterior spread, so only the expected curvature and the mean are formed.
     let latent_variance = atoms > 0;
-    let mut carried: Vec<S> = if latent_variance {
-        vec![zero.clone(); p_total * filtered[0].grid.size()]
-    } else {
-        Vec::new()
-    };
-    let mut carried_smoothed: Option<Vec<S>> = smoothed_chain.grids[0]
-        .as_ref()
-        .filter(|_| latent_variance)
-        .map(|grid| vec![zero.clone(); p_total * grid.size()]);
-    // `ζ_{dk}(i) = ∂η_d/∂a_{dk}` per mark and atom at every point of a grid.
-    let centred_on = |grid: &Grid<S>| -> Vec<Vec<Vec<S>>> {
-        (0..marks)
-            .map(|d| {
-                (0..atoms)
-                    .map(|k| {
-                        let a = &inputs.loadings[d * atoms + k];
-                        (0..grid.size())
-                            .map(|i| {
-                                let z = grid.coordinate(i, k);
-                                if prior_centred { z.sub(a) } else { z.clone() }
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect()
-    };
-    // Powers `z_k^a`, `a ≤ 4`, of each atom's coordinate at every point of a grid.
-    let powers_on = |grid: &Grid<S>| -> Vec<Vec<Vec<S>>> {
-        (0..atoms)
-            .map(|k| {
-                (0..=4usize)
-                    .map(|a| {
-                        (0..grid.size())
-                            .map(|i| {
-                                let z = grid.coordinate(i, k);
-                                let mut v = like.constant_like(1.0);
-                                for _ in 0..a {
-                                    v = v.mul(z);
-                                }
-                                v
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect()
-    };
-    // Node `d`'s functions join a carried vector on `grid`: `s_d x` in every
-    // design slot and `s_d ζ_{dk}` in every loading slot.
-    let absorb = |target: &mut [S], rows: &[Vec<(usize, f64)>], likelihood: &NodeLikelihood<S>,
-                  centred: &[Vec<Vec<S>>], size: usize| {
-        for d in 0..marks {
-            let scores = &likelihood.score[d * size..(d + 1) * size];
-            for &(col, x) in &rows[d] {
-                let row = &mut target[col * size..(col + 1) * size];
-                for i in 0..size {
-                    row[i] = row[i].add(&scores[i].scale(x));
-                }
-            }
-            for k in 0..atoms {
-                let col = layout.a(d, k);
-                let row = &mut target[col * size..(col + 1) * size];
-                for i in 0..size {
-                    row[i] = row[i].add(&scores[i].mul(&centred[d][k][i]));
-                }
-            }
-        }
-    };
-    // Reused by every node and mark: the grid's size is `order^atoms`, the
-    // same at every node, so this is one allocation rather than one per mark
-    // per node of a vector as wide as the grid.
-    let mut weighted: Vec<S> = vec![zero.clone(); filtered[0].grid.size()];
+    let nothing_on = |size: usize| vec![zero.clone(); if latent_variance { total * size } else { 0 }];
+    let mut carried: Vec<S> = nothing_on(filtered[0].grid.size());
+    let mut carried_smoothed: Option<Vec<S>> =
+        smoothed_chain.grids[0].as_ref().map(|grid| nothing_on(grid.size()));
     for m in 0..n_nodes {
         let grid = smoothed_chain.grid(m, &filtered);
         let size = grid.size();
-        let smoothed = &smoothed_chain.marginals[m];
         // `W(i) = w_i s(i)`: the smoothed probability of grid point `i`.
-        let w: Vec<S> = (0..size)
-            .map(|i| grid.weights[i].mul(&smoothed[i]))
-            .collect();
-        let rows: Vec<Vec<(usize, f64)>> = (0..marks).map(|d| design_row(m, d)).collect();
-        let centred = centred_on(grid);
+        let w: Vec<S> =
+            grid.weights.iter().zip(&smoothed_chain.marginals[m]).map(|(w, density)| w.mul(density)).collect();
         // The node's score and curvature in every mark's `η`, formed once
         // with the node factor itself, on the smoothed grid.
         let own_likelihood =
             smoothed_chain.grids[m].as_ref().map(|grid| inputs.node_likelihood(grid, m, &compensated, true));
         let node = own_likelihood.as_ref().unwrap_or(&filtered[m].likelihood);
-        let contracted: &[S] = carried_smoothed.as_deref().unwrap_or(&carried);
-        let scores: Vec<&[S]> = (0..marks)
-            .map(|d| &node.score[d * size..(d + 1) * size])
+        let slopes: Vec<Slopes<S>> = (0..marks).map(|d| slopes_at(m, d)).collect();
+        let node_scores = scores_on(grid, node);
+        let mut own = nothing_on(size);
+        if latent_variance {
+            absorb(&mut own, &slopes, &node_scores, size);
+        }
+        // `2 C_m + v_m`.
+        let pairing: Vec<S> = own
+            .iter()
+            .zip(carried_smoothed.as_ref().unwrap_or(&carried))
+            .map(|(own, before)| own.add(&before.scale(2.0)))
             .collect();
-        // The three passes below must not overlap: the carried vector holds
-        // the functions of nodes strictly before `m` (plus the gaps before
-        // it) while every node function of `m` is contracted against it, and
-        // only then does it absorb them. Absorbing mark `d` before mark `d'`
-        // is contracted would count the same-node pair twice — once through
-        // the carry and once through the same-node block below.
-        let ws_all: Vec<Vec<S>> = (0..marks)
-            .map(|d| (0..size).map(|i| w[i].mul(&scores[d][i])).collect())
-            .collect();
-        // ---- pass 1: this node's functions against everything carried ------
         for d in 0..marks {
-            let ws = &ws_all[d];
-            // B[q] = Σ_i W s_d C[q];  A_k[q] = Σ_i W s_d ζ_{dk} C[q]
-            let mut b = vec![zero.clone(); if latent_variance { p_total } else { 0 }];
-            let mut a_k = vec![vec![zero.clone(); p_total]; atoms];
+            // `E[s ψ_c]`, and `E[s ψ_c (2C + v)_r] + E[∂²L/∂η∂η ψ_c ∂η/∂θ_r]`
+            // for every coefficient `r`.
+            let weighted: Vec<Vec<S>> = node_scores[d]
+                .iter()
+                .map(|function| w.iter().zip(function).map(|(w, value)| w.mul(value)).collect())
+                .collect();
+            let means: Vec<S> =
+                weighted.iter().map(|function| function.iter().fold(zero.clone(), |sum, x| sum.add(x))).collect();
+            let mut against = vec![zero.clone(); basis * total];
             if latent_variance {
-                // `W s_d C[q]` is formed once per grid point and reused for the
-                // atom contractions, which is the same arithmetic in the same
-                // order with the product taken once instead of once per atom.
-                for q in 0..p_total {
-                    let row = &contracted[q * size..(q + 1) * size];
-                    let mut acc = zero.clone();
-                    for i in 0..size {
-                        weighted[i] = ws[i].mul(&row[i]);
-                        acc = acc.add(&weighted[i]);
-                    }
-                    b[q] = acc;
-                    for k in 0..atoms {
-                        let mut acc = zero.clone();
-                        for i in 0..size {
-                            acc = acc.add(&weighted[i].mul(&centred[d][k][i]));
-                        }
-                        a_k[k][q] = acc;
-                    }
+                for (entry, slot) in against.iter_mut().enumerate() {
+                    let r = entry % total;
+                    *slot = dot(&weighted[entry / total], &pairing[r * size..(r + 1) * size]);
                 }
             }
-            // E[C v_dᵀ] and its transpose.
-            if latent_variance {
-                for q in 0..p_total {
-                    for &(col, x) in &rows[d] {
-                        let value = b[q].scale(x);
-                        second[q * p_total + col] = second[q * p_total + col].add(&value);
-                        second[col * p_total + q] = second[col * p_total + q].add(&value);
-                    }
-                    for k in 0..atoms {
-                        let col = layout.a(d, k);
-                        second[q * p_total + col] = second[q * p_total + col].add(&a_k[k][q]);
-                        second[col * p_total + q] = second[col * p_total + q].add(&a_k[k][q]);
-                    }
-                }
-            }
-            // Mean of the node function.
-            let s_mean = ws.iter().fold(zero.clone(), |acc, v| acc.add(v));
-            for &(col, x) in &rows[d] {
-                mean[col] = mean[col].add(&s_mean.scale(x));
-            }
-            for k in 0..atoms {
-                let mut acc = zero.clone();
-                for i in 0..size {
-                    acc = acc.add(&ws[i].mul(&centred[d][k][i]));
-                }
-                mean[layout.a(d, k)] = mean[layout.a(d, k)].add(&acc);
-            }
-            // Expected curvature of the node term.
-            let mut ec = zero.clone();
-            let mut ecz = vec![zero.clone(); atoms];
-            let mut eczz = vec![zero.clone(); atoms * atoms];
+            let mut expected = vec![zero.clone(); basis * basis];
             if node.informative[d] {
-                for i in 0..size {
-                    let wc = w[i].mul(&node.curvature[d * size + i]);
-                    ec = ec.add(&wc);
-                    for k in 0..atoms {
-                        let wcz = wc.mul(&centred[d][k][i]);
-                        ecz[k] = ecz[k].add(&wcz);
-                        for j in 0..atoms {
-                            eczz[k * atoms + j] =
-                                eczz[k * atoms + j].add(&wcz.mul(&centred[d][j][i]));
-                        }
+                let curvature: Vec<S> =
+                    w.iter().zip(&node.curvature[d * size..(d + 1) * size]).map(|(w, c)| w.mul(c)).collect();
+                for c in 0..basis {
+                    let along = on_basis(&curvature, grid, d, c);
+                    for c2 in 0..=c {
+                        let value = on_basis(&along, grid, d, c2).iter().fold(zero.clone(), |sum, x| sum.add(x));
+                        expected[c2 * basis + c] = value.clone();
+                        expected[c * basis + c2] = value;
                     }
                 }
             }
             if prior_centred {
-                for k in 0..atoms {
-                    // −s δ_{kj}: the curvature of the stationary prior's
-                    // shift. A held risk-set normaliser has none.
-                    eczz[k * atoms + k] = eczz[k * atoms + k].add(&s_mean);
+                for c in 1..basis {
+                    expected[c * basis + c] = expected[c * basis + c].add(&means[0]);
                 }
             }
-            for &(c1, x1) in &rows[d] {
-                // Design entries scale one at a time: each is exact data, and
-                // their product would be a rounded factor.
-                let ec1 = ec.scale(x1);
-                for &(c2, x2) in &rows[d] {
-                    curvature[c1 * p_total + c2] =
-                        curvature[c1 * p_total + c2].sub(&ec1.scale(x2));
-                }
-                for k in 0..atoms {
-                    let c2 = layout.a(d, k);
-                    let value = ecz[k].scale(x1);
-                    curvature[c1 * p_total + c2] = curvature[c1 * p_total + c2].sub(&value);
-                    curvature[c2 * p_total + c1] = curvature[c2 * p_total + c1].sub(&value);
+            for (r, c2, slope) in &slopes[d] {
+                for c in 0..basis {
+                    let slot = &mut against[c * total + r];
+                    *slot = slot.sub(&slope.times(&expected[c * basis + c2]));
                 }
             }
-            for k in 0..atoms {
-                for j in 0..atoms {
-                    let (c1, c2) = (layout.a(d, k), layout.a(d, j));
-                    curvature[c1 * p_total + c2] =
-                        curvature[c1 * p_total + c2].sub(&eczz[k * atoms + j]);
+            for (q, c, slope) in &slopes[d] {
+                mean[*q] = mean[*q].add(&slope.times(&means[*c]));
+                for (entry, value) in hessian[q * total..(q + 1) * total].iter_mut().zip(&against[c * total..]) {
+                    *entry = entry.add(&slope.times(value));
                 }
             }
+            scores.push(means[0].clone());
         }
-        // ---- pass 2: the same-node block, every ordered pair of marks -------
-        for d in 0..if latent_variance { marks } else { 0 } {
-            let ws = &ws_all[d];
-            for d2 in 0..marks {
-                let mut m00 = zero.clone();
-                let mut m0k = vec![zero.clone(); atoms];
-                let mut mk0 = vec![zero.clone(); atoms];
-                let mut mkj = vec![zero.clone(); atoms * atoms];
-                for i in 0..size {
-                    let ss = ws[i].mul(&scores[d2][i]);
-                    m00 = m00.add(&ss);
-                    for k in 0..atoms {
-                        m0k[k] = m0k[k].add(&ss.mul(&centred[d2][k][i]));
-                        let ssz = ss.mul(&centred[d][k][i]);
-                        mk0[k] = mk0[k].add(&ssz);
-                        for j in 0..atoms {
-                            mkj[k * atoms + j] =
-                                mkj[k * atoms + j].add(&ssz.mul(&centred[d2][j][i]));
-                        }
-                    }
-                }
-                for &(c1, x1) in &rows[d] {
-                    let m001 = m00.scale(x1);
-                    for &(c2, x2) in &rows[d2] {
-                        second[c1 * p_total + c2] =
-                            second[c1 * p_total + c2].add(&m001.scale(x2));
-                    }
-                    for k in 0..atoms {
-                        let c2 = layout.a(d2, k);
-                        second[c1 * p_total + c2] =
-                            second[c1 * p_total + c2].add(&m0k[k].scale(x1));
-                    }
-                }
-                for k in 0..atoms {
-                    let c1 = layout.a(d, k);
-                    for &(c2, x2) in &rows[d2] {
-                        second[c1 * p_total + c2] =
-                            second[c1 * p_total + c2].add(&mk0[k].scale(x2));
-                    }
-                    for j in 0..atoms {
-                        let c2 = layout.a(d2, j);
-                        second[c1 * p_total + c2] =
-                            second[c1 * p_total + c2].add(&mkj[k * atoms + j]);
-                    }
-                }
+        // The node's functions join the carried vectors.
+        match carried_smoothed.as_mut() {
+            Some(on_smoothed) => {
+                on_smoothed.iter_mut().zip(&own).for_each(|(to, own)| *to = to.add(own));
+                let filtered_grid = &filtered[m].grid;
+                absorb(&mut carried, &slopes, &scores_on(filtered_grid, &filtered[m].likelihood), filtered_grid.size());
             }
+            None => carried.iter_mut().zip(&own).for_each(|(to, own)| *to = to.add(own)),
         }
-        // ---- pass 3: the node's functions join the carried vectors ---------
-        if latent_variance {
-            match carried_smoothed.as_mut() {
-                Some(on_smoothed) => {
-                    absorb(on_smoothed, &rows, node, &centred, size);
-                    let filtered_grid = &filtered[m].grid;
-                    absorb(&mut carried, &rows, &filtered[m].likelihood,
-                        &centred_on(filtered_grid), filtered_grid.size());
-                }
-                None => absorb(&mut carried, &rows, node, &centred, size),
-            }
-        }
-        if m == n_gaps {
-            break;
-        }
-        // The gap carries the latent moments across it and scores its own
-        // rate. Without atoms there is neither: nothing is carried, no rate
-        // is a coefficient, and the whole section is a step over a state that
-        // does not exist. A static atom has no rate to score, and its state
-        // does not move: on the one whole-history grid `z_{m+1} = z_m`, so
+        // The gap carries the latent moments across it and scores the fitted
+        // rates. Without atoms there is neither. Static atoms do not move: on
+        // the one whole-history grid `z_{m+1} = z_m`, so
         // `E[C_m(z_m) | z_{m+1} = z]` is `C_m(z)` itself.
-        if !latent_variance || is_static {
+        if m + 1 == n_nodes || !latent_variance || is_static {
             continue;
         }
         // ---- gap m: (m, m+1) ------------------------------------------------
         let next = &filtered[m + 1];
         let transitions = &next.transitions;
-        let backward_moments = &smoothed_chain.innovation_moments[m];
-        let polys: Vec<(GapPolynomial<S>, GapPolynomial<S>)> = (0..atoms)
-            .map(|k| gap_score_polynomials(&transitions[k], like))
+        let moments = &smoothed_chain.innovation_moments[m];
+        let gap = nodes.gaps[m] / inputs.time_scale;
+        let polys: Vec<(GapPolynomial<S>, GapPolynomial<S>)> =
+            rated.iter().map(|(k, _, chart)| gap_score_polynomials(&transitions[*k], gap, chart)).collect();
+        // Powers `z_k^a`, `a ≤ 4`, of the start coordinate of each atom with a
+        // fitted rate on node m's smoothed grid, where the gap's expectations
+        // are taken.
+        let powers: Vec<Vec<Vec<S>>> = rated_atoms
+            .iter()
+            .map(|&k| {
+                let mut powers = vec![vec![zero.constant_like(1.0); size]];
+                for a in 0..4 {
+                    powers.push((0..size).map(|i| powers[a][i].mul(grid.coordinate(i, k))).collect());
+                }
+                powers
+            })
             .collect();
-        let unit = |k: usize, b: u8| -> Vec<u8> {
-            let mut e = vec![0u8; atoms];
-            e[k] = b;
-            e
+        let exponents = |innovations: &[(usize, usize)]| -> Vec<u8> {
+            let mut exponents = vec![0u8; atoms];
+            for &(atom, power) in innovations {
+                exponents[atom] = power as u8;
+            }
+            exponents
         };
-        // Powers of the start coordinate of each atom on node m's smoothed
-        // grid, where the gap's expectations are taken.
-        let powers = powers_on(grid);
-        let contracted: &[S] = carried_smoothed.as_deref().unwrap_or(&carried);
-        // Σ_{a,b} c[a][b] z_k^a E[u_k^b | z, data] on grid m.
-        let start_function = |k: usize, poly: &GapPolynomial<S>, max_degree: usize| -> Vec<S> {
+        // Σ_{a,b} c[a][b] z_k^a E[u_k^b | z, data] on grid m, weighted.
+        let start_function = |i: usize, poly: &GapPolynomial<S>| -> Vec<S> {
             let mut out = vec![zero.clone(); size];
-            for a in 0..=max_degree {
-                for b in 0..=max_degree {
-                    if poly.absent(a, b) {
-                        continue;
-                    }
-                    let coefficient = poly.get(a, b);
-                    let moment = &backward_moments[&unit(k, b as u8)];
-                    for i in 0..size {
-                        out[i] = out[i].add(&coefficient.mul(&powers[k][a][i]).mul(&moment[i]));
-                    }
+            for (a, b, coefficient) in poly.terms() {
+                let moment = &moments[&exponents(&[(rated_atoms[i], b)])];
+                for (g, slot) in out.iter_mut().enumerate() {
+                    *slot = slot.add(&coefficient.mul(&powers[i][a][g]).mul(&moment[g]));
                 }
             }
-            out
+            out.iter().zip(&w).map(|(value, w)| w.mul(value)).collect()
         };
-        for k in 0..atoms {
-            let (t, dt) = &polys[k];
-            let tk = start_function(k, t, 2);
-            let dtk = start_function(k, dt, 2);
-            let ttk = start_function(k, &t.mul(t), 4);
-            let rho = layout.rho(k);
-            let mut e_t = zero.clone();
-            let mut e_dt = zero.clone();
-            let mut e_tt = zero.clone();
-            for i in 0..size {
-                e_t = e_t.add(&w[i].mul(&tk[i]));
-                e_dt = e_dt.add(&w[i].mul(&dtk[i]));
-                e_tt = e_tt.add(&w[i].mul(&ttk[i]));
-            }
-            mean[rho] = mean[rho].add(&e_t);
-            curvature[rho * p_total + rho] = curvature[rho * p_total + rho].add(&e_dt);
-            second[rho * p_total + rho] = second[rho * p_total + rho].add(&e_tt);
+        let contracted = carried_smoothed.as_ref().unwrap_or(&carried);
+        for (i, (k, slot, _)) in rated.iter().enumerate() {
+            let (t, dt) = &polys[i];
+            let score = start_function(i, t);
+            mean[*slot] = score.iter().fold(mean[*slot].clone(), |sum, x| sum.add(x));
+            hessian[slot * total + slot] = start_function(i, &dt.add(&t.mul(t)))
+                .iter()
+                .fold(hessian[slot * total + slot].clone(), |sum, x| sum.add(x));
             // E[C_m t_k]: the gap score against everything carried so far
             // (nodes ≤ m and gaps < m), by the Markov property through z_m.
-            for q in 0..p_total {
-                let row = &contracted[q * size..(q + 1) * size];
-                let mut acc = zero.clone();
-                for i in 0..size {
-                    acc = acc.add(&w[i].mul(&tk[i]).mul(&row[i]));
-                }
-                second[q * p_total + rho] = second[q * p_total + rho].add(&acc);
-                second[rho * p_total + q] = second[rho * p_total + q].add(&acc);
+            for r in 0..total {
+                let value = dot(&score, &contracted[r * size..(r + 1) * size]);
+                hessian[slot * total + r] = hessian[slot * total + r].add(&value.scale(2.0));
             }
-        }
-        // Cross-atom same-gap products E[t_k t_j].
-        for k in 0..atoms {
-            for j in (k + 1)..atoms {
-                let (tk, _) = &polys[k];
-                let (tj, _) = &polys[j];
+            // E[t_k t_j] for the other fitted rates of the same gap.
+            for (i2, (j, slot2, _)) in rated.iter().enumerate().skip(i + 1) {
                 let mut value = zero.clone();
-                for a in 0..=2usize {
-                    for b in 0..=2usize {
-                        if tk.absent(a, b) {
-                            continue;
-                        }
-                        let ck = tk.get(a, b);
-                        for a2 in 0..=2usize {
-                            for b2 in 0..=2usize {
-                                if tj.absent(a2, b2) {
-                                    continue;
-                                }
-                                let cj = tj.get(a2, b2);
-                                let mut e = vec![0u8; atoms];
-                                e[k] = b as u8;
-                                e[j] = b2 as u8;
-                                let moment = &backward_moments[&e];
-                                let coefficient = ck.mul(cj);
-                                for i in 0..size {
-                                    value = value.add(
-                                        &w[i]
-                                            .mul(&coefficient)
-                                            .mul(&powers[k][a][i])
-                                            .mul(&powers[j][a2][i])
-                                            .mul(&moment[i]),
-                                    );
-                                }
-                            }
+                for (a, b, ck) in t.terms() {
+                    for (a2, b2, cj) in polys[i2].0.terms() {
+                        let moment = &moments[&exponents(&[(*k, b), (*j, b2)])];
+                        let coefficient = ck.mul(cj);
+                        for g in 0..size {
+                            value = value.add(
+                                &w[g].mul(&coefficient).mul(&powers[i][a][g]).mul(&powers[i2][a2][g]).mul(&moment[g]),
+                            );
                         }
                     }
                 }
-                let (rk, rj) = (layout.rho(k), layout.rho(j));
-                second[rk * p_total + rj] = second[rk * p_total + rj].add(&value);
-                second[rj * p_total + rk] = second[rj * p_total + rk].add(&value);
+                hessian[slot * total + slot2] = hessian[slot * total + slot2].add(&value.scale(2.0));
             }
         }
         // ---- propagate the carried vector to node m+1's grids ------------------
         // C_{m+1}(z') = E[C_m(z) | z', y_{≤m}], plus the gap score's own
-        // expectation E[t_g | z', y_{≤m}] in its log-rate slot, both under the
+        // expectation E[t_g | z', y_{≤m}] in its rate's slot, both under the
         // forward kernel's normalised inner weights at every target point: the
         // carried functions through their Lagrange interpolant on the SOURCE
         // grid, the gap polynomial exactly at the inner points. Every weight is
@@ -1424,146 +1219,59 @@ pub(crate) fn subject_marginal<S: Jet>(
         // m+1's smoothed grid is a grid of its own, and the kernel, whose
         // inner rule collapses onto `z = z'/φ` at `q = 0`, carries the
         // functions to it.
-        let zero_gap = transitions.iter().all(|t| t.innovation.value() == 0.0);
-        let propagate = |source_grid: &Grid<S>,
-                         source_density: &SplitDensity<S>,
-                         source_values: &[S],
-                         target: &Grid<S>|
-         -> Vec<S> {
-            let source_size = source_grid.size();
-            let kernel =
-                ForwardKernel::new(inputs.gh, source_grid, source_density, target, transitions);
-            let target_size = target.size();
-            let mut propagated = vec![zero.clone(); p_total * target_size];
+        let propagate = |from: &Grid<S>, density: &SplitDensity<S>, values: &[S], target: &Grid<S>| -> Vec<S> {
+            let kernel = ForwardKernel::new(inputs.gh, from, density, target, transitions);
+            let mut propagated = nothing_on(target.size());
             for (j, row) in kernel.rows().enumerate() {
                 let transfer = row.transfer();
-                for q in 0..p_total {
-                    let carried_q = &source_values[q * source_size..(q + 1) * source_size];
-                    propagated[q * target_size + j] = transfer
-                        .iter()
-                        .zip(carried_q.iter())
-                        .fold(zero.clone(), |acc, (t, c)| acc.add(&t.mul(c)));
+                for (q, values) in values.chunks_exact(from.size()).enumerate() {
+                    propagated[q * target.size() + j] = dot(&transfer, values);
                 }
-                for k in 0..atoms {
+                for ((k, slot, _), (t, _)) in rated.iter().zip(&polys) {
                     let expected = row
                         .weights
                         .iter()
-                        .zip(kernel.innovations(j, k))
-                        .fold(zero.clone(), |acc, (w, (u, z))| acc.add(&w.mul(&polys[k].0.quadratic(&z, &u))));
-                    let slot = layout.rho(k) * target_size + j;
-                    propagated[slot] = propagated[slot].add(&expected);
+                        .zip(kernel.innovations(j, *k))
+                        .fold(zero.clone(), |sum, (w, (u, z))| sum.add(&w.mul(&t.quadratic(&z, &u))));
+                    let to = &mut propagated[slot * target.size() + j];
+                    *to = to.add(&expected);
                 }
             }
             propagated
         };
-        let filtered_source = &filtered[m];
-        // Node m's smoothed grid with the FILTERED density read on it: the
-        // smooth half at this grid's points, the node factor unchanged.
-        let smoothed_source = smoothed_chain.grids[m]
-            .as_ref()
-            .zip(smoothed_chain.predicted[m].as_ref())
-            .map(|(grid, smooth)| {
-                (
-                    grid,
-                    SplitDensity {
-                        smooth: smooth.clone(),
-                        factor: filtered_source.density.factor.clone(),
-                    },
-                )
-            });
-        // The carrier moves from the smoothed grid where the node has one and
-        // the carrier is on it, and from the filtered grid otherwise.
-        let next_smoothed = smoothed_chain.grids[m + 1].as_ref().map(|target| {
-            match (smoothed_source.as_ref(), carried_smoothed.as_deref()) {
-                (Some((grid, density)), Some(values)) => propagate(grid, density, values, target),
-                _ => propagate(
-                    &filtered_source.grid,
-                    &filtered_source.density,
-                    &carried,
-                    target,
-                ),
+        let source = &filtered[m];
+        carried_smoothed = smoothed_chain.grids[m + 1].as_ref().map(|target| {
+            match (carried_smoothed.as_ref(), smoothed_chain.predicted[m].as_ref()) {
+                (Some(values), Some(smooth)) => {
+                    let density = SplitDensity { smooth: smooth.clone(), factor: source.density.factor.clone() };
+                    propagate(grid, &density, values, target)
+                }
+                _ => propagate(&source.grid, &source.density, &carried, target),
             }
         });
-        carried_smoothed = next_smoothed;
-        if !zero_gap {
-            carried = propagate(
-                &filtered_source.grid,
-                &filtered_source.density,
-                &carried,
-                &next.grid,
-            );
+        if transitions.iter().any(|t| t.innovation.value() != 0.0) {
+            carried = propagate(&source.grid, &source.density, &carried, &next.grid);
         }
     }
 
     // ---- assemble ----------------------------------------------------------
-    let mut hessian = vec![zero.clone(); p_total * p_total];
-    for q in 0..p_total {
-        for r in q..p_total {
-            let (value, mirror) = if latent_variance {
-                (
-                    curvature[q * p_total + r]
-                        .add(&second[q * p_total + r])
-                        .sub(&mean[q].mul(&mean[r])),
-                    curvature[r * p_total + q]
-                        .add(&second[r * p_total + q])
-                        .sub(&mean[r].mul(&mean[q])),
-                )
-            } else {
-                (
-                    curvature[q * p_total + r].clone(),
-                    curvature[r * p_total + q].clone(),
-                )
-            };
-            let symmetric = value.add(&mirror).scale(0.5);
-            hessian[q * p_total + r] = symmetric.clone();
-            hessian[r * p_total + q] = symmetric;
+    for q in 0..total {
+        for r in q..total {
+            let mut value = hessian[q * total + r].add(&hessian[r * total + q]).scale(0.5);
+            if latent_variance {
+                value = value.sub(&mean[q].mul(&mean[r]));
+            }
+            hessian[r * total + q] = value.clone();
+            hessian[q * total + r] = value;
         }
     }
-    // ---- the rate slots, from the log-rate to the rate ---------------------
-    // The gap scores are derivatives in `ρ = ln ν`, the coordinate in which
-    // they stay bounded across a short gap. The coefficient is `ν`, so with
-    // `dρ/dν = 1/ν` and `d²ρ/dν² = −1/ν²`:
-    //   ∂ℓ/∂ν = ∂ℓ/∂ρ / ν,
-    //   ∂²ℓ/∂ν² = (∂²ℓ/∂ρ² − ∂ℓ/∂ρ) / ν²,   ∂²ℓ/∂ν∂x = ∂²ℓ/∂ρ∂x / ν.
-    // The factors are jets, so every derivative channel of the conversion
-    // is carried along with the value. A static atom's rate is held at zero
-    // with no gap score, so its slots stay zero and `evaluate_generic` drops
-    // them; converting them would form `0 · ∞`.
-    let converted = if is_static { 0 } else { atoms };
-    let inverse_rates: Vec<S> = inputs.rates[..converted].iter().map(recip).collect();
-    let rate_gradients: Vec<S> = (0..converted).map(|k| mean[layout.rho(k)].clone()).collect();
-    for k in 0..converted {
-        let rho_k = layout.rho(k);
-        let inv_k = &inverse_rates[k];
-        for j in 0..converted {
-            let rho_j = layout.rho(j);
-            let inv_j = &inverse_rates[j];
-            let raw = hessian[rho_k * p_total + rho_j].clone();
-            let converted = if k == j {
-                raw.sub(&rate_gradients[k]).mul(inv_k).mul(inv_k)
-            } else {
-                raw.mul(inv_k).mul(inv_j)
-            };
-            hessian[rho_k * p_total + rho_j] = converted;
-        }
-        for q in 0..layout.rho0 {
-            let value = hessian[rho_k * p_total + q].mul(inv_k);
-            hessian[rho_k * p_total + q] = value.clone();
-            hessian[q * p_total + rho_k] = value;
-        }
-        mean[rho_k] = rate_gradients[k].mul(inv_k);
-    }
-    Ok(SubjectOutput {
-        loglik,
-        gradient: mean,
-        hessian,
-    })
+    Ok(SubjectOutput { loglik, gradient: mean, hessian, scores })
 }
 
 /// What the backward pass yields: the grid every node's smoothed marginal
 /// lives on, that marginal (normalised to a probability), and the smoothed
-/// innovation moments of every gap when they were asked for, on the grid of
-/// the gap's start node.
+/// innovation moments every gap's rate scores need, on the grid of the gap's
+/// start node.
 struct Smoothed<S> {
     /// A node's own smoothed grid, or `None` where the smoothed marginal
     /// lives on the node's filtered grid: the last node, whose smoothed
@@ -1670,8 +1378,9 @@ fn smoothed_marginal<S: JetField>(
 /// after an event, so it is never interpolated as a value: its logarithm
 /// is interpolated (relative accuracy), and what is carried backward is
 /// `log β_n = log E[lik_{n+1} β_{n+1} / c_{n+1} | z_n]`, a bounded smooth
-/// function, plus — with `derivatives` — the smoothed innovation moments
-/// `E[Π_k u_k^{e_k} | z_n, data]` of every gap, which the gap scores need.
+/// function, plus the smoothed innovation moments
+/// `E[Π_k u_k^{e_k} | z_n, data]` of every gap over the atoms `rated`, whose
+/// gap scores the caller forms.
 /// Kernel rows are streamed and reduced to those moments; no `S × S`
 /// allocation is formed.
 ///
@@ -1697,13 +1406,12 @@ fn backward_smoother<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     filtered: &[Arc<FilteredNode<S>>],
     compensated: &[bool],
-    derivatives: bool,
+    rated: &[usize],
     tolerance: f64,
 ) -> Result<Smoothed<S>, EventHistoryError> {
     let n_nodes = filtered.len();
     let last = &filtered[n_nodes - 1];
     if crate::static_state::is_static(inputs.rates) {
-        if derivatives { return Err(numerical("static frailties have no innovation scores")); }
         return Ok(Smoothed { grids: vec![None; n_nodes], predicted: vec![None; n_nodes],
             marginals: vec![last.alpha.clone(); n_nodes], innovation_moments: Vec::new() });
     }
@@ -1729,21 +1437,19 @@ fn backward_smoother<S: Jet>(
         filter_operators.push(through);
     }
     let mut innovation_exponents: Vec<Vec<u8>> = Vec::new();
-    if derivatives {
-        for k in 0..atoms {
-            for b in 0..=4u8 {
-                let mut e = vec![0u8; atoms];
-                e[k] = b;
-                innovation_exponents.push(e);
-            }
-            for j in (k + 1)..atoms {
-                for b in 1..=2u8 {
-                    for b2 in 1..=2u8 {
-                        let mut e = vec![0u8; atoms];
-                        e[k] = b;
-                        e[j] = b2;
-                        innovation_exponents.push(e);
-                    }
+    for (i, &k) in rated.iter().enumerate() {
+        for b in 0..=4u8 {
+            let mut e = vec![0u8; atoms];
+            e[k] = b;
+            innovation_exponents.push(e);
+        }
+        for &j in &rated[i + 1..] {
+            for b in 1..=2u8 {
+                for b2 in 1..=2u8 {
+                    let mut e = vec![0u8; atoms];
+                    e[k] = b;
+                    e[j] = b2;
+                    innovation_exponents.push(e);
                 }
             }
         }
@@ -1819,7 +1525,7 @@ fn backward_smoother<S: Jet>(
         for i in 0..size {
             let terms = kernel.terms(&grid.state(i), &factor, &log_beta[n + 1]);
             let log_total = log_sum_exp(&terms);
-            if derivatives {
+            if !moments.is_empty() {
                 let weights: Vec<S> = terms
                     .iter()
                     .map(|term| exp(&term.sub(&log_total)))
@@ -1873,7 +1579,7 @@ pub(crate) fn latent_state_moments(
     }
     let compensated = vec![true; marks];
     let filtered = filter_nodes(inputs, &compensated, false)?;
-    let smoothed = backward_smoother(inputs, &filtered, &compensated, false, tolerance)?;
+    let smoothed = backward_smoother(inputs, &filtered, &compensated, &[], tolerance)?;
     Ok(smoothed
         .marginals
         .iter()
@@ -2166,23 +1872,25 @@ mod tests {
     #[test]
     fn transition_polynomials_are_exact_scores_of_the_log_density() {
         // Finite differences are permitted in tests: the gap polynomial must
-        // equal the derivative of the log transition density in log-rate.
+        // equal the derivative of the log transition density in the rate's
+        // coefficient, here `ν = e^θ`.
         let z = 0.4;
         let zp = -0.2;
         let gap = 0.6;
-        let log_density = |rho: f64| {
-            let phi = (-(rho.exp() * gap)).exp();
+        let log_density = |theta: f64| {
+            let phi = (-(theta.exp() * gap)).exp();
             let v = 1.0 - phi * phi;
             -0.5 * (2.0 * std::f64::consts::PI * v).ln() - (zp - phi * z).powi(2) / (2.0 * v)
         };
-        let rho = -0.3;
+        let theta = -0.3;
         let h = 1e-5;
-        let fd1 = (log_density(rho + h) - log_density(rho - h)) / (2.0 * h);
+        let fd1 = (log_density(theta + h) - log_density(theta - h)) / (2.0 * h);
         let fd2 =
-            (log_density(rho + h) - 2.0 * log_density(rho) + log_density(rho - h)) / (h * h);
-        let kappa = rho.exp() * gap;
+            (log_density(theta + h) - 2.0 * log_density(theta) + log_density(theta - h)) / (h * h);
+        let rate = theta.exp();
+        let kappa = rate * gap;
         let transition = AtomTransition::new(&kappa);
-        let (t, dt) = gap_score_polynomials(&transition, &0.0);
+        let (t, dt) = gap_score_polynomials(&transition, gap, &[rate, rate]);
         let phi = (-kappa).exp();
         let u = (zp - phi * z) / (1.0 - phi * phi).sqrt();
         let evaluate = |c: &[f64]| -> f64 {
@@ -2206,16 +1914,15 @@ mod tests {
         );
     }
 
-    /// The Louis sweep and the computed path's block sweep read one grid at
+    /// The Louis sweep and a nested jet of the computed value read one grid at
     /// every node (#2965). `subject_marginal` places a subject's grids through
-    /// `filter_nodes`: the Louis sweep with derivatives at the scalar, the block
-    /// sweep without them at its nested jet. The tests comparing the two routes
-    /// take the grids' positions and weights as the rule both evaluate, so a
-    /// route that placed its own grid would owe their rounding. For static and
-    /// dynamic atoms at two orders, every node's positions and weights must be
-    /// the same doubles.
+    /// `filter_nodes`, with derivatives at the scalar for the one and without
+    /// them for the other. The tests comparing the two take the grids' positions
+    /// and weights as the rule both evaluate, so a route that placed its own grid
+    /// would owe their rounding. For static and dynamic atoms at two orders,
+    /// every node's positions and weights must be the same doubles.
     #[test]
-    fn louis_and_block_sweeps_read_bit_identical_grids_2965() {
+    fn the_louis_sweep_and_a_jet_read_bit_identical_grids_2965() {
         use crate::scalar::{Rows, TANGENT_WIDTH};
         use ndarray::Array2;
         type Block = Rows<Rows<f64, TANGENT_WIDTH>, TANGENT_WIDTH>;
@@ -2237,8 +1944,6 @@ mod tests {
             counts: Array2::from_shape_fn((n_nodes, 1), |(n, _)| events[n]),
             covariate_rows: vec![0; n_nodes],
         };
-        let design = Array2::from_shape_fn((n_nodes, 2), |(n, j)| if j == 0 { 1.0 } else { times[n] });
-        let views = [design.view()];
         let beta = [-0.4, 0.3];
         let loadings = [0.8, 0.5];
         // Coordinate `q` of `[β | a]` seeded on both levels of the block jet;
@@ -2259,18 +1964,18 @@ mod tests {
                 let gh = GaussHermite::new(order).unwrap();
                 let louis_inputs = SubjectInputs {
                     nodes: &nodes, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0,
-                    gh: &gh, continuation_gap: 0.0, designs: Some(&views[..]), log_normaliser: None,
+                    gh: &gh, continuation_gap: 0.0, log_normaliser: None,
                 };
                 let block_inputs = SubjectInputs {
                     nodes: &nodes, eta0: &block_eta0, loadings: &block_loadings, rates: &block_rates,
-                    time_scale: 1.0, gh: &gh, continuation_gap: 0.0, designs: None, log_normaliser: None,
+                    time_scale: 1.0, gh: &gh, continuation_gap: 0.0, log_normaliser: None,
                 };
                 let louis = filter_nodes(&louis_inputs, &[true], true).unwrap();
                 let block = filter_nodes(&block_inputs, &[true], false).unwrap();
                 for (n, (l, b)) in louis.iter().zip(&block).enumerate() {
                     let (l, b) = (grid_bits(&l.grid), grid_bits(&b.grid));
                     compared += l.len();
-                    assert_eq!(l, b, "rates {rates:?}, order {order}, node {n}: the Louis and block sweeps read different grids");
+                    assert_eq!(l, b, "rates {rates:?}, order {order}, node {n}: the Louis sweep and the jet read different grids");
                 }
             }
         }
@@ -2407,7 +2112,7 @@ mod tests {
             let gh = GaussHermite::new(order).unwrap();
             let inputs = SubjectInputs {
                 nodes: &nodes, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0,
-                gh: &gh, continuation_gap: 0.0, designs: None, log_normaliser: None,
+                gh: &gh, continuation_gap: 0.0, log_normaliser: None,
             };
             let moments = latent_state_moments(&inputs, default_quadrature_tolerance()).unwrap();
             measured.push((
