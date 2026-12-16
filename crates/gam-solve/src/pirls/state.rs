@@ -426,9 +426,9 @@ pub struct PirlsResult {
     // `exported_laplace_curvature`, which also carries the inertia certificate of
     // the observed Hessian at β̂.
     // #1868: the length-`n` row fields are `ArcArray1` (reference-counted
-    // ndarray, O(1) clone) so the n-free κ-trial skip path can SHARE the
-    // once-built frozen row bundle across every trial instead of
-    // re-materialising these placeholders per callback. On the exact path they
+    // ndarray, O(1) clone) so the criterion-only ρ path can share the
+    // once-built row bundle across trials instead of re-materialising these
+    // placeholders per callback. On the exact path they
     // are built owned and moved into the shared representation via
     // `.into_shared()` (O(1) — no element copy). `ArcArray1` is an `ArrayBase`,
     // so reads (indexing, iteration, `.dot`, `&a - &b`, `.len`, `.view`) work
