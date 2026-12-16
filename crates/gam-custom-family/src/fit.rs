@@ -302,18 +302,16 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         && family.exact_newton_joint_hessian_beta_dependent())
         && !pre_fit_declares_linear_constraints(family, raw_specs)
         && label_layout.supports_direct_physical_efs();
-    let mut domain = resolvability_rho_domain_and_limit_faces(
+    let domain = resolvability_rho_domain_and_limit_faces(
         specs,
         &label_layout,
         label_layout.strengths(),
         options.rho_lower_bound,
+        parameters.as_ref(),
     )?;
     // The upper bound is the most smoothed point of the domain: every penalized term sits on
     // its penalty null space there, so the mode the continuation starts from is unique. The
     // family's own parameters stay where they start.
-    if let Some(parameters) = &parameters {
-        domain.append(parameters);
-    }
     let mut rho_anchor = domain.upper.clone();
     rho_anchor
         .slice_mut(s![label_layout.strengths()..])

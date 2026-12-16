@@ -265,9 +265,11 @@ pub struct OuterParameterDomain {
     pub upper: Array1<f64>,
     /// Whether a lower bound stands for a limit model, where a search may end.
     pub lower_is_limit: Vec<bool>,
-    /// `ln` of the likelihood's curvature in the predictor at `start`. The smoothing strengths are
-    /// resolvable against that curvature, and the design alone does not show it.
-    pub log_curvature: f64,
+    /// `ln` of the smallest and of the largest curvature that the likelihood has in the predictor at
+    /// a point where a search can end. A smoothing strength is resolvable against that curvature,
+    /// which the design alone does not show. Its range reaches from the unpenalized fit at the
+    /// smallest to the null-space fit at the largest.
+    pub log_curvature: (f64, f64),
 }
 
 /// A family whose outer searches run as independent members of a parallel

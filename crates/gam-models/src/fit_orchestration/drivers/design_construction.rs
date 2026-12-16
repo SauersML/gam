@@ -2896,6 +2896,11 @@ fn certify_bounded_edf_interval(
 /// whatever `φ` is, the chosen coefficients leave at most the residual `rss` of that model. The
 /// criterion is stationary near `φ = RSS/(n − edf)`, which is at most `rss/(n − p)`. The lower
 /// bound is the rounding of the response, where the fit is exact.
+///
+/// No coefficients, bounded or not, leave less than the least squares on all columns do. So a
+/// search ends at no smaller dispersion than that residual over `n`, and with the upper bound this
+/// is the range in which a penalty has to reach both of its limit models. With wide bounds the
+/// centres lie far from the data, and measured there a penalty could not switch a smooth off.
 fn bounded_log_dispersion_domain(
     y: ArrayView1<'_, f64>,
     weights: ArrayView1<'_, f64>,
@@ -2931,12 +2936,23 @@ fn bounded_log_dispersion_domain(
     let start = (rss / rows).ln();
     // A fit keeps at least one residual degree of freedom.
     let free = (rows - design.ncols() as f64).max(1.0);
+    let upper = (rss / free).ln();
+    let roots = weights.mapv(f64::sqrt);
+    let mut unexplained = &residual * &roots;
+    let columns = design * &roots.insert_axis(ndarray::Axis(1));
+    if let Some(basis) = gam_solve::penalty_invariance::orthonormalize_columns(&columns) {
+        // The second pass removes what rounding leaves of the first.
+        for _ in 0..2 {
+            unexplained -= &basis.dot(&basis.t().dot(&unexplained));
+        }
+    }
+    let least = unexplained.dot(&unexplained).max(rounding);
     Ok(Some(gam_problem::custom_family::OuterParameterDomain {
         start: array![start],
         lower: array![(rounding / rows).ln()],
-        upper: array![(rss / free).ln()],
+        upper: array![upper],
         lower_is_limit: vec![true],
-        log_curvature: -start,
+        log_curvature: (-upper, -(least / rows).ln()),
     }))
 }
 

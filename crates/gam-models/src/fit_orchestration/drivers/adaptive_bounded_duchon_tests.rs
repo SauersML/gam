@@ -960,22 +960,30 @@ mod adaptive_bounded_duchon_tests {
     /// dispersion follows the square of the unit and the effective degrees of freedom stay. The
     /// criterion changes by `(n − 1) ln(unit)`: `n` from the rows, less one for the intercept,
     /// which has no penalty and so no prior that moves with it.
+    ///
+    /// Without a signal in `z` the smooth is switched off, whatever the bounds. At the middle of
+    /// the wide ones the mean square of the residual is some `4·10⁸` times that of the noise. A
+    /// range of the strengths measured there ends where the smooth still has most of its freedom.
     #[test]
-    fn a_bounded_gaussian_fit_does_not_depend_on_the_units_of_its_response() {
+    fn a_bounded_gaussian_fit_does_not_depend_on_units_or_on_the_width_of_its_bounds() {
         let n = 120usize;
         let step = 0.5 * (5.0_f64.sqrt() - 1.0);
         let data = Array2::from_shape_fn((n, 2), |(i, j)| {
             let along = (i as f64 + 0.5) / n as f64;
             2.0 * if j == 0 { (i as f64 * step).fract() } else { along } - 1.0
         });
-        let y = Array1::from_shape_fn(n, |i| {
-            2.0 * data[[i, 0]] + (4.0 * data[[i, 1]]).sin() + 0.2 * (37.0 * i as f64).sin()
-        });
+        let response = |signal: f64| {
+            Array1::from_shape_fn(n, |i| {
+                2.0 * data[[i, 0]]
+                    + signal * (4.0 * data[[i, 1]]).sin()
+                    + 0.2 * (37.0 * i as f64).sin()
+            })
+        };
         for prior in [
             BoundedCoefficientPriorSpec::Shrinkage,
             BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 },
         ] {
-            let fit = |unit: f64| {
+            let fit = |signal: f64, top: f64, unit: f64| {
                 let spec = TermCollectionSpec {
                     linear_terms: vec![LinearTermSpec {
                         name: "x".to_string(),
@@ -985,7 +993,7 @@ mod adaptive_bounded_duchon_tests {
                         double_penalty: false,
                         coefficient_geometry: LinearCoefficientGeometry::Bounded {
                             min: 0.0,
-                            max: 3.0 * unit,
+                            max: top * unit,
                             prior: prior.clone(),
                         },
                         coefficient_min: None,
@@ -1018,7 +1026,7 @@ mod adaptive_bounded_duchon_tests {
                 };
                 fit_term_collection_forspec(
                     data.view(),
-                    (&y * unit).view(),
+                    (response(signal) * unit).view(),
                     Array1::ones(n).view(),
                     Array1::zeros(n).view(),
                     &spec,
@@ -1028,7 +1036,7 @@ mod adaptive_bounded_duchon_tests {
                 .expect("a bounded Gaussian fit")
                 .fit
             };
-            let (plain, scaled) = (fit(1.0), fit(1.0e6));
+            let (plain, scaled) = (fit(1.0, 3.0, 1.0), fit(1.0, 3.0, 1.0e6));
             let sigma = scaled.standard_deviation / plain.standard_deviation / 1.0e6;
             assert!((sigma - 1.0).abs() < 1e-4, "the dispersion does not follow the unit: {sigma}");
             assert!(
@@ -1041,6 +1049,11 @@ mod adaptive_bounded_duchon_tests {
             let expected = (n - 1) as f64 * 1.0e6_f64.ln();
             let change = fit_score(&scaled) - fit_score(&plain) - expected;
             assert!(change.abs() < 1e-3, "the criterion is off by {change}");
+            for top in [4.0, 1.0e4] {
+                // The intercept and the slope are what is left.
+                let edf = edf(&fit(0.0, top, 1.0));
+                assert!(edf < 2.1, "bounds of (0, {top}) leave {edf} degrees of freedom");
+            }
         }
     }
 

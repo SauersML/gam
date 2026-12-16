@@ -3858,7 +3858,7 @@ impl OuterParameters<GaussianOfUnknownDispersion> for GaussianOfUnknownDispersio
             lower: array![self.log_dispersion - 20.0],
             upper: array![self.log_dispersion + 20.0],
             lower_is_limit: vec![false],
-            log_curvature: -self.log_dispersion,
+            log_curvature: (-self.log_dispersion - 20.0, -self.log_dispersion + 20.0),
         }
     }
 
