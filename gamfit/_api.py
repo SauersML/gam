@@ -129,7 +129,7 @@ def fit(
     offset: str | None = None,
     weights: str | None = None,
     transformation_normal: bool | None = None,
-    transformation_normal_stage1: Model | CtnStage1 | Mapping[str, Any] | None = None,
+    transformation_normal_stage1: Model | CtnStage1 | None = None,
     survival_likelihood: str | None = None,
     survival_time_anchor: float | None = None,
     baseline_target: str | None = None,

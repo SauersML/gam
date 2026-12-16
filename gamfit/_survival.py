@@ -179,21 +179,12 @@ class SurvivalPrediction:
             self._at("survival", self.survival_upper, times),
         )
 
-    def risk_score_at(self, horizon: float) -> Any:
-        """The cumulative hazard of every row at ``horizon``, one number per row.
-
-        A larger value means earlier expected failure, which is the order
-        :meth:`concordance` expects of a risk score.
-        """
-        return self.cumulative_hazard_at(horizon)[:, 0]
-
     def concordance(
         self,
         event_times: Any,
         events: Any,
         *,
         risk_score: Any | None = None,
-        horizon: Any | None = None,
     ) -> float:
         """Harrell's concordance index (C-index) for this prediction.
 
@@ -202,12 +193,6 @@ class SurvivalPrediction:
         comparable subject pairs, the fraction the model ranks correctly
         (ties counted as one half). ``0.5`` is chance, ``1.0`` is perfect
         discrimination. Computed by the Rust ``survival_concordance`` routine.
-
-        The risk score defaults to the per-row cumulative hazard at
-        ``horizon`` (the largest observed event time when ``horizon`` is
-        ``None``) via :meth:`risk_score_at`; higher risk means earlier
-        expected failure. Pass an explicit ``risk_score`` to score an
-        arbitrary linear predictor or other risk surrogate instead.
 
         Parameters
         ----------
@@ -218,12 +203,10 @@ class SurvivalPrediction:
             Event indicator per row (``1`` = observed failure, ``0`` =
             censored).
         risk_score : array-like of float, optional
-            Explicit per-row risk score (higher = higher risk). When
-            ``None`` (default) the cumulative hazard at ``horizon`` is used.
-        horizon : float, optional
-            Evaluation time for the default cumulative-hazard risk score.
-            Ignored when ``risk_score`` is supplied. Defaults to the maximum
-            observed ``event_times``.
+            One number per row; a larger one means an earlier expected failure.
+            The default is the cumulative hazard at the largest of
+            ``event_times``. For another time ``t`` pass
+            ``prediction.cumulative_hazard_at(t)``.
 
         Returns
         -------
@@ -239,7 +222,7 @@ class SurvivalPrediction:
         """
         event_times = np.asarray(event_times, dtype=float).reshape(-1)
         if risk_score is None:
-            risk_score = self.risk_score_at(event_times.max() if horizon is None else horizon)
+            risk_score = self.cumulative_hazard_at(event_times.max())
         return rust_module().survival_concordance(
             event_times.tolist(),
             np.asarray(risk_score, dtype=float).reshape(-1).tolist(),

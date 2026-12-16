@@ -32,6 +32,13 @@ impl CtnStage1Document {
             self.weight_column.as_deref(),
             self.offset_column.as_deref(),
         )?;
+        if self.fold_column.is_some() && (self.folds.is_some() || self.seed.is_some()) {
+            return Err(
+                "ctn_stage1: folds and seed make folds from group_column; fold_column already \
+                 names them, so drop one or the other"
+                    .to_string(),
+            );
+        }
         recipe.fold_column = self.fold_column;
         recipe.group_column = self.group_column;
         if let Some(folds) = self.folds {

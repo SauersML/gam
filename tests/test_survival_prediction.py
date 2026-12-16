@@ -112,6 +112,8 @@ def test_concordance_scores_the_risk_order() -> None:
     assert curves.concordance([5.0, 15.0, 25.0], events) == 1.0
     assert curves.concordance([25.0, 15.0, 5.0], events) == 0.0
     assert curves.concordance([5.0, 15.0, 25.0], events, risk_score=np.ones(3)) == 0.5
+    early = curves.cumulative_hazard_at(10.0)
+    assert curves.concordance([5.0, 15.0, 25.0], events, risk_score=early) == 1.0
     assert np.isnan(curves.concordance([5.0, 15.0, 25.0], np.zeros(3)))
 
 

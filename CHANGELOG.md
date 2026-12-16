@@ -31,14 +31,20 @@
     `*_latent` functions are gone; `gaussian_reml_optimize_latent` stays.
   - **Penalties.** `value`, `value_grad` and `hvp` work on arrays of the three libraries.
     `CompositePenalty` is `PenaltySum`, which `+` makes. `IsometryPenalty` is gone: no fit could
-    use it, since it needs the derivatives of a decoder that a fit does not have.
+    use it, since it needs the derivatives of a decoder that a fit does not have. `penalties=`
+    takes these classes and no raw descriptions.
   - **Response geometry.** `predict(include_tangent=)` is gone; predictions are points of the space.
+    Fixed: a fit ignored fourteen options that it cannot use, such as `negative_binomial_theta`; it
+    refuses all of them now.
   - **Diagnostics.** `diagnose` and `plot` take no `y=`: they read the response of the model. For a
     binomial model of proportions `diagnose` reported classification scores, with every response
     above one half as a positive case; it reports the regression scores now.
   - **Survival curves.** `survival_at`, `hazard_at` and `cumulative_hazard_at` give arrays. Their
     `*_at_chunks` iterators and `write_survival_at_csv` read curves that the prediction already
-    held in memory, and are gone.
+    held in memory, and are gone. `concordance(horizon=)` and `risk_score_at` are gone too:
+    `concordance(times, events, risk_score=pred.cumulative_hazard_at(t))` does the same.
+  - **Score recipes.** `transformation_normal_stage1=` takes a `CtnStage1` or a fitted model, and no
+    mapping. `folds` and `seed` were ignored beside `fold_column`; the pair is refused now.
   - **Manifolds.** `gamfit.geometry` is gone; `gamfit.manifolds` has every manifold once, with
     `Product(...)` for products and cylinders. All of them have `distance`, and torch and JAX can
     differentiate `exp` on `Poincare` too. `Poincare.project` is gone. `Poincare.distance` and

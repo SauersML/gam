@@ -12,16 +12,13 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import Any, TypedDict
 
 from ._binding import rust_module
-from ._calibrated_slope import normalize_ctn_stage1
+from ._calibrated_slope import CtnStage1
 from .errors import FormulaError
 from ._model import Model
 from ._tables import normalize_table
-
-if TYPE_CHECKING:
-    from ._calibrated_slope import CtnStage1
 
 
 class ScalarFitOptions(TypedDict, total=False):
@@ -32,7 +29,7 @@ class ScalarFitOptions(TypedDict, total=False):
     offset: str | None
     weights: str | None
     transformation_normal: bool | None
-    transformation_normal_stage1: Model | CtnStage1 | Mapping[str, Any] | None
+    transformation_normal_stage1: Model | CtnStage1 | None
     survival_likelihood: str | None
     survival_time_anchor: float | None
     baseline_target: str | None
@@ -97,8 +94,13 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
         if name == "transformation_normal_stage1":
             if isinstance(value, Model):
                 document["frozen_ctn"] = value.dumps().decode("utf-8")
+            elif isinstance(value, CtnStage1):
+                document["ctn_stage1"] = jsonable(value)
             else:
-                document["ctn_stage1"] = normalize_ctn_stage1(value).native_document()
+                raise TypeError(
+                    f"{name} takes a gamfit.CtnStage1 or a fitted Model, not a "
+                    f"{type(value).__name__}"
+                )
             continue
         document[_DOCUMENT_NAMES.get(name, name)] = _ENCODERS.get(name, jsonable)(value)
     for name, value in (options.get("config") or {}).items():
@@ -214,8 +216,6 @@ def penalty_documents(penalties: Sequence[Any]) -> list[dict[str, Any]]:
     for index, penalty in enumerate(penalties):
         if isinstance(penalty, Penalty):
             out.extend(part.to_rust_descriptor() for part in penalty._parts())
-        elif isinstance(penalty, Mapping):
-            out.append(jsonable(penalty))
         else:
             # A smooth describes a formula term and has its own argument.
             raise TypeError(

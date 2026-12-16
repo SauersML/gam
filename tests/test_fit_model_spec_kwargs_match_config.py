@@ -84,6 +84,15 @@ def test_fit_lists_every_request_option_once() -> None:
     assert sorted(keywords) == sorted([*FitOptions.__annotations__, *OUTSIDE_THE_REQUEST])
 
 
+def test_the_score_recipe_takes_folds_from_one_place() -> None:
+    data = {"y": [0.0, 1.0] * 4, "z": [0.1 * i for i in range(8)], "fold": [0, 1] * 4}
+    recipe = gamfit.CtnStage1("z", "1", fold_column="fold", folds=2)
+    with pytest.raises(ValueError, match="folds and seed .* fold_column"):
+        gamfit.fit(data, "y ~ 1", slope_formula="1", transformation_normal_stage1=recipe)
+    with pytest.raises(TypeError, match=r"takes a gamfit\.CtnStage1 or a fitted Model, not a dict"):
+        _payload(transformation_normal_stage1={"response": "z", "covariates": "1"})
+
+
 def test_an_unknown_option_is_refused_by_name() -> None:
     with pytest.raises(TypeError, match=r"unexpected keyword argument 'wieghts'"):
         gamfit.validate_formula({"x": [0.0], "y": [0.0]}, "y ~ x", wieghts="w")

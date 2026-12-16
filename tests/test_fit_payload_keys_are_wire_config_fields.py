@@ -111,7 +111,7 @@ def _fully_populated_payload() -> dict[str, typing.Any]:
         "flexible_link": True,
         "precision_hyperpriors": {"block": {"shape": 2.0, "rate": 1.0}},
         "latents": {"u": gamfit.smooth.LatentCoord(d=2)},
-        "penalties": [{"kind": "ard", "target": "u"}],
+        "penalties": [gamfit.penalties.ARDPenalty(target="u")],
         "smooths": {"x": _bspline_descriptor()},
         "residual_columns": ["r"],
     }
