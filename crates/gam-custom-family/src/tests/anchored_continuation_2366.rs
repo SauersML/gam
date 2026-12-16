@@ -545,6 +545,7 @@ fn double_well_options() -> BlockwiseFitOptions {
         persistent_warm_start_store: None,
         cache_mirror_sessions: Vec::new(),
         joint_penalties: None,
+        soft_line: None,
     }
 }
 
@@ -2412,4 +2413,118 @@ fn an_uncontinued_published_mode_is_probed_past_its_saddle_3173() {
         kept.incumbent_mode_excess, None,
         "a mode published without a selection names no excess"
     );
+}
+
+/// The tilted double well over enough rows that the criterion is resolved to 1e-5. The family reads
+/// its coefficient alone.
+fn double_well_over_rows(initial_beta: f64) -> ParameterBlockSpec {
+    let rows = 50_000;
+    ParameterBlockSpec {
+        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
+            Array2::<f64>::ones((rows, 1)),
+        )),
+        offset: Array1::zeros(rows),
+        ..double_well_spec(initial_beta)
+    }
+}
+
+/// `−ln ∫ e^{−f(β; ρ)} dβ + ½ln 2π`, which the Laplace value `f(β̂) + ½ln f″(β̂)` stands for.
+fn double_well_marginal(rho: f64) -> f64 {
+    let step = 1e-3;
+    let integral: f64 = (-6_000..=6_000)
+        .map(|k| (-double_well_penalized_objective_3173(rho, f64::from(k) * step)).exp())
+        .sum::<f64>()
+        * step;
+    0.5 * std::f64::consts::TAU.ln() - integral.ln()
+}
+
+/// On a line the exact-joint evaluator prices the marginal likelihood itself, from whichever well
+/// it starts, up to the fold of the shallow one and past it, where the Laplace criterion of that
+/// well falls and jumps. Its gradient is that of its value, a value alone and an upgraded one
+/// agree with it, and the evaluator of searches over smoothing parameters alone says the same.
+#[test]
+fn an_averaged_evaluation_prices_the_marginal_likelihood_from_either_well() {
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let laplace_options = double_well_options();
+    let options = BlockwiseFitOptions {
+        soft_line: Some(Arc::default()),
+        ..laplace_options.clone()
+    };
+    let layout = || Arc::new(test_design_hyper_layout(vec![Vec::new()]));
+    let evaluate = |seed: f64, options: &BlockwiseFitOptions, rho: f64, mode: EvalMode| {
+        evaluate_custom_family_joint_hyper_best_mode_shared(
+            &family,
+            &[double_well_over_rows(seed)],
+            options,
+            &array![rho],
+            layout(),
+            &[None],
+            mode,
+        )
+        .expect("a mode from this seed")
+    };
+    let marginal_of = |laplace: &CustomFamilyJointHyperModeSelection, rho: f64| {
+        let beta = laplace.result.warm_start.block_beta_view(0).expect("one coefficient")[0];
+        let curvature: f64 = 12.0 * beta * beta - 4.0 + rho.exp();
+        let convention = laplace.result.objective
+            - double_well_penalized_objective_3173(rho, beta)
+            - 0.5 * curvature.ln();
+        (double_well_marginal(rho) + convention, beta)
+    };
+
+    let mut worst_laplace = 0.0_f64;
+    for rho in [0.0, 0.5, 0.9, 0.97, 1.2] {
+        let (exact, _) = marginal_of(&evaluate(-2.0, &laplace_options, rho, EvalMode::ValueOnly), rho);
+        for seed in [-2.0, 2.0] {
+            let laplace = evaluate(seed, &laplace_options, rho, EvalMode::ValueOnly).result.objective;
+            worst_laplace = worst_laplace.max((laplace - exact).abs());
+            let value = evaluate(seed, &options, rho, EvalMode::ValueOnly);
+            let averaged = value.result.objective;
+            assert!(
+                (averaged - exact).abs() < 1e-3,
+                "rho={rho}, seed {seed}: the average {averaged}, the integral {exact}"
+            );
+            let whole = evaluate(seed, &options, rho, EvalMode::ValueAndGradient);
+            assert!((whole.result.objective - averaged).abs() < 1e-8);
+            let upgraded = upgrade_custom_family_joint_hyper_mode_shared(
+                &family,
+                &[double_well_over_rows(seed)],
+                &options,
+                &array![rho],
+                layout(),
+                value,
+                EvalMode::ValueAndGradient,
+            )
+            .expect("the value's own mode");
+            assert_eq!(upgraded.result.objective.to_bits(), averaged.to_bits());
+            assert!((&upgraded.result.gradient - &whole.result.gradient)[0].abs() < 1e-7);
+            let step = 1e-3;
+            let slope = (evaluate(seed, &options, rho + step, EvalMode::ValueOnly).result.objective
+                - evaluate(seed, &options, rho - step, EvalMode::ValueOnly).result.objective)
+                / (2.0 * step);
+            assert!(
+                (whole.result.gradient[0] - slope).abs() < 1e-4,
+                "rho={rho}, seed {seed}: the gradient {}, the difference {slope}",
+                whole.result.gradient[0]
+            );
+        }
+    }
+    assert!(worst_laplace > 0.1, "the Laplace criterion is off by {worst_laplace} at most");
+
+    let specs = [double_well_over_rows(-2.0)];
+    let labels = penalty_label_layout_with_joint(&specs, vec![1], Vec::new()).expect("one penalty");
+    let on_branch = evaluate_on_branch(
+        &family,
+        &specs,
+        &options,
+        &labels,
+        &array![0.9],
+        ModeStarts { incumbent: None, fixed: &[] },
+        &gam_problem::RhoPrior::Flat,
+        EvalMode::ValueAndGradient,
+    )
+    .expect("a mode from the deep seed");
+    let joint = evaluate(-2.0, &options, 0.9, EvalMode::ValueAndGradient).result;
+    assert!((on_branch.objective - joint.objective).abs() < 1e-7);
+    assert!((on_branch.gradient[0] - joint.gradient[0]).abs() < 1e-6);
 }

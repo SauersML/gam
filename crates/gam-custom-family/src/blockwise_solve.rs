@@ -207,12 +207,15 @@ pub(crate) fn labeled_options_for_rho<'a>(
     }
     let total_compiled: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
     let joint_log_lambdas = layout.joint_log_lambdas(rho);
-    let bundle = gam_problem::JointPenaltyBundle::from_validated_geometry(
+    let mut bundle = gam_problem::JointPenaltyBundle::from_validated_geometry(
         std::sync::Arc::clone(&layout.joint_specs),
         std::sync::Arc::clone(&layout.joint_roots),
         joint_log_lambdas,
         total_compiled,
     )?;
+    if let Some(held) = options.joint_penalties.as_deref().and_then(|bundle| bundle.held()) {
+        bundle = bundle.holding(held.clone())?;
+    }
     let mut owned = options.clone();
     owned.joint_penalties = Some(std::sync::Arc::new(bundle));
     Ok(std::borrow::Cow::Owned(owned))

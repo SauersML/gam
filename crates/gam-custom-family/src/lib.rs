@@ -202,6 +202,7 @@ pub(crate) use penalty_labels::*;
 // gam-models via the facade glob).
 pub use self::psi_design::*;
 pub use psi_hyper::*;
+pub use soft_line::end_of_search_stands;
 pub use warm_start::*;
 
 #[cfg(test)]

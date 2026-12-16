@@ -161,7 +161,7 @@ pub use identifiability_audit::{
 pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};
 pub use joint_penalty::{
     HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
-    structural_penalty_root,
+    SearchedLine, SoftLine, structural_penalty_root,
 };
 pub use linear_constraints::LinearInequalityConstraints;
 pub use log_strength::{

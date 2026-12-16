@@ -70,6 +70,22 @@ impl PenalizedObjective {
     }
 }
 
+/// The Jeffreys term `Φ` at `states`, its strength included; zero where the family has none.
+pub(crate) fn jeffreys_value_at<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    states: &[ParameterBlockState],
+) -> Result<JointJeffreysValue, CustomFamilyError> {
+    if !family.joint_jeffreys_term_required() {
+        return Ok(JointJeffreysValue::default());
+    }
+    let ranges = block_param_ranges(specs);
+    match build_joint_jeffreys_subspace(family, specs, &ranges)? {
+        Some(z_joint) => custom_family_joint_jeffreys_value(family, states, specs, &ranges, &z_joint),
+        None => Ok(JointJeffreysValue::default()),
+    }
+}
+
 /// The penalized objective the inner solve minimizes, at `inner`'s mode: `f = −ℓ + ½βᵀS_λβ − Φ`,
 /// with the Jeffreys term `Φ` (its strength included) where the family requires it. `roots` are
 /// the evaluation's penalty roots at its θ (#2954), whose value is the solve's `½βᵀS_λβ`.
@@ -79,21 +95,7 @@ pub(crate) fn penalized_objective_at_mode<F: CustomFamily + Clone + Send + Sync 
     roots: &BlockPenaltyRoots,
     inner: &BlockwiseInnerResult,
 ) -> Result<PenalizedObjective, CustomFamilyError> {
-    let jeffreys = if family.joint_jeffreys_term_required() {
-        let ranges = block_param_ranges(specs);
-        match build_joint_jeffreys_subspace(family, specs, &ranges)? {
-            Some(z_joint) => custom_family_joint_jeffreys_value(
-                family,
-                &inner.block_states,
-                specs,
-                &ranges,
-                &z_joint,
-            )?,
-            None => JointJeffreysValue::default(),
-        }
-    } else {
-        JointJeffreysValue::default()
-    };
+    let jeffreys = jeffreys_value_at(family, specs, &inner.block_states)?;
     let value = checked_penalizedobjective(
         inner.log_likelihood,
         inner.penalty_value,

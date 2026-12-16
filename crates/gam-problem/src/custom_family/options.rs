@@ -556,6 +556,9 @@ pub struct BlockwiseFitOptions {
     /// `ParameterBlockSpec.penalties`. The per-block path is unchanged.
     /// `None` preserves legacy behaviour for every existing caller.
     pub joint_penalties: Option<Arc<crate::JointPenaltyBundle>>,
+    /// Average the criterion over the softest direction of the coefficients, along the line this
+    /// search keeps. `None` leaves the Laplace criterion at the published mode.
+    pub soft_line: Option<Arc<crate::SearchedLine>>,
 }
 
 /// Default maximum coefficient cycles for a custom-family fit.
@@ -640,6 +643,7 @@ impl Default for BlockwiseFitOptions {
             persistent_warm_start_store: None,
             cache_mirror_sessions: Vec::new(),
             joint_penalties: None,
+            soft_line: None,
         }
     }
 }

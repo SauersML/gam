@@ -3163,7 +3163,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         // fit unconditionally. Where the family DOES expose an analytic Hessian
         // the requirement is unchanged and still binds, saddle escape included.
         .with_require_measured_psd(need_outer_hessian)
-        .with_disable_fixed_point(multi_block_beta_dependent || prices_cone_normalizer)
+        .with_disable_fixed_point(
+            multi_block_beta_dependent || prices_cone_normalizer || options.soft_line.is_some(),
+        )
         .with_tolerance(options.outer_tol)
         .with_max_iter(options.outer_max_iter)
         .with_initial_rho(rho0.clone())
@@ -3232,6 +3234,11 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // remaining certified strategies. If none reaches stationarity, the outer
     // result below is returned as nonconvergence with checkpoint evidence;
     // no fit or posterior approximation is assembled from the trial state.
+    // A search that averages its criterion does so along its own line.
+    let options_of = |outer: &CustomOuterState| BlockwiseFitOptions {
+        soft_line: outer.soft_line.clone(),
+        ..outer_options.clone()
+    };
     let eval_outer = |family: &F,
                       outer: &mut CustomOuterState,
                       rho: &Array1<f64>,
@@ -3265,7 +3272,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             return match evaluate_on_branch(
                 family,
                 specs,
-                &outer_options,
+                &options_of(outer),
                 &label_layout,
                 rho,
                 starts,
@@ -3361,7 +3368,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         let eval_result = match evaluate_on_branch(
             family,
             specs,
-            &outer_options,
+            &options_of(outer),
             &label_layout,
             rho,
             starts,
@@ -3486,21 +3493,24 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // One complete outer search from `problem`'s seeds, with its own objective
     // state, stall pulse and accepted-step counter (#2349, #2668). A parallel
     // multistart runs one per seed (gnomon#2359).
-    let run_outer =
+    let search_once =
         |family: &F,
          problem: &OuterProblem,
          force_cold: Arc<AtomicBool>,
-         accepted_steps: Arc<AtomicUsize>|
+         accepted_steps: Arc<AtomicUsize>,
+         warm_cache: Option<ConstrainedWarmStart>,
+         soft_line: Option<Arc<gam_problem::SearchedLine>>|
          -> (
             Result<gam_solve::rho_optimizer::CertifiedOuterResult, EstimationError>,
             CustomOuterState,
         ) {
             let mut obj = problem.build_objective_with_eval_order(
         CustomOuterState::new_with_cold_signal(
-            initial_warm_cache.clone(),
+            warm_cache,
             force_cold,
             accepted_steps,
         )
+        .with_soft_line(soft_line)
         .with_outer_derivative_pilot(family.outer_derivative_pilot_schedule())
         .with_fixed_starts(fixed_starts.clone()),
         |outer: &mut CustomOuterState, rho: &Array1<f64>| {
@@ -3528,7 +3538,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             match evaluate_on_branch(
                 family,
                 specs,
-                &outer_options,
+                &options_of(outer),
                 &label_layout,
                 rho,
                 starts,
@@ -3676,6 +3686,54 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     .with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
             let outer_result = problem.run_certified(&mut obj, "custom family");
             (outer_result, obj.state)
+        };
+    // A criterion averaged along a line is searched again from the end of the search until its line
+    // has settled. Each search of a multistart settles its own.
+    let run_outer =
+        |family: &F,
+         problem: &OuterProblem,
+         force_cold: Arc<AtomicBool>,
+         accepted_steps: Arc<AtomicUsize>| {
+            let line = outer_options.soft_line.is_some().then(|| Arc::new(gam_problem::SearchedLine::default()));
+            let mut problem = problem.clone();
+            let mut warm_cache = initial_warm_cache.clone();
+            loop {
+                let (found, state) = search_once(
+                    family,
+                    &problem,
+                    Arc::clone(&force_cold),
+                    Arc::clone(&accepted_steps),
+                    warm_cache,
+                    line.clone(),
+                );
+                let (Some(line), Ok(certified)) = (line.as_deref(), found.as_ref()) else {
+                    return (found, state);
+                };
+                let rho = certified.rho().clone();
+                line.renew();
+                let renewed = evaluate_on_branch(
+                    family,
+                    specs,
+                    &options_of(&state),
+                    &label_layout,
+                    &rho,
+                    state.mode_starts_for(&rho),
+                    &rho_prior,
+                    EvalMode::ValueOnly,
+                )
+                .map(|renewed| renewed.objective - certified.final_value());
+                match renewed {
+                    Ok(change) if crate::end_of_search_stands(line, change, n_obs) => {
+                        return (found, state);
+                    }
+                    Ok(_) => {}
+                    Err(refusal) => {
+                        return (Err(EstimationError::CustomFamily(refusal.into_trial_point())), state);
+                    }
+                }
+                problem = problem.with_initial_rho(rho);
+                warm_cache = state.warm_cache;
+            }
         };
 
     // A family that declares starts beside the fit's own searches each one in its

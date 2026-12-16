@@ -2992,6 +2992,12 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
     Ok(())
 }
 
+/// Whether this is a fit held at one place of a line. A family's own batched gradient does not
+/// know that penalty.
+fn holds_a_direction(options: &BlockwiseFitOptions) -> bool {
+    options.joint_penalties.as_deref().is_some_and(|bundle| bundle.held().is_some())
+}
+
 fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -3227,6 +3233,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         };
         let mut batched_gradient_override: Option<Array1<f64>> = None;
         if !has_configured_rho_prior
+            && !holds_a_direction(options)
             && batched_gradient_contract_allows_override
             && inner_kkt_residual_is_negligible
             && (eval_mode == EvalMode::ValueAndGradient
@@ -3710,6 +3717,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     );
     let mut batched_gradient_override: Option<Array1<f64>> = None;
     if !has_configured_rho_prior
+        && !holds_a_direction(options)
         && batched_gradient_contract_allows_override
         && (eval_mode == EvalMode::ValueAndGradient || eval_mode == EvalMode::ValueGradientHessian)
     {
@@ -4316,6 +4324,8 @@ pub struct CustomFamilyJointHyperModeSelection {
     pub selected_candidate: usize,
     pub screened_objectives: Vec<Option<f64>>,
     pub rejected_candidates: Vec<Option<String>>,
+    /// The coefficients of the certified modes that were not selected.
+    pub(crate) rivals: Vec<Array1<f64>>,
     /// Exact owned coefficient mode that produced `result`.
     ///
     /// Crate-internal finalization consumes this directly so a fixed-hyper fit
@@ -4486,8 +4496,9 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     let penalty_counts = validate_blockspecs(specs)?;
     let has_psi_derivatives = !hyper_layout.is_empty();
     // The penalty roots at this θ, for comparing candidates' penalized objectives (#2954,
-    // gam#3173). One candidate is its own selection.
-    let roots = if candidates.len() > 1 {
+    // gam#3173) and for the objective along the softest direction. One candidate is its own
+    // selection.
+    let roots = if candidates.len() > 1 || options.soft_line.is_some() {
         let per_block = split_log_lambdas(rho_current, &penalty_counts)?;
         Some(BlockPenaltyRoots::new(
             specs,
@@ -4649,28 +4660,47 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
         );
     }
 
+    let mut screened_winner = screened_results[selected_candidate]
+        .take()
+        .expect("ranked candidate retains its screened result");
+    let rivals: Vec<Array1<f64>> = screened_results
+        .iter()
+        .flatten()
+        .map(|rival| flatten_state_betas(&rival.inner.block_states, specs))
+        .collect();
+    let (eval_options, _) =
+        derivative_quality_options_and_warm_start(options, None, has_psi_derivatives);
+    let price_average = |evaluation: &mut OuterObjectiveEvalResult| match roots.as_ref() {
+        Some(roots) => average_joint_hyper_evaluation(
+            family,
+            specs,
+            &eval_options,
+            &penalty_counts,
+            rho_current,
+            &hyper_layout,
+            roots,
+            &rivals,
+            evaluation,
+            eval_mode,
+        ),
+        None => Ok(()),
+    };
     if matches!(eval_mode, EvalMode::ValueOnly) {
-        let owned = outer_eval_result_into_joint_hyper_owned_result(
-            screened_results[selected_candidate]
-                .take()
-                .expect("ranked candidate retains its screened result"),
-        );
+        price_average(&mut screened_winner)?;
+        screened_objectives[selected_candidate] = Some(screened_winner.objective);
+        let owned = outer_eval_result_into_joint_hyper_owned_result(screened_winner);
         return Ok(CustomFamilyJointHyperModeSelection {
             result: owned.result,
             selected_candidate,
             screened_objectives,
             rejected_candidates,
+            rivals,
             mode: owned.mode,
         });
     }
 
-    let screened_winner = screened_results[selected_candidate]
-        .take()
-        .expect("ranked candidate retains its screened result");
     let screened_objective = screened_winner.objective;
     let selected_inner = screened_winner.inner;
-    let (eval_options, _) =
-        derivative_quality_options_and_warm_start(options, None, has_psi_derivatives);
     let mut derivative_eval = evaluate_custom_family_hyper_internal_shared(
         family,
         specs,
@@ -4695,6 +4725,8 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
         selected_candidate,
     )?;
     derivative_eval.criterion_components[0] += derivative_eval.objective - derivative_objective;
+    price_average(&mut derivative_eval)?;
+    screened_objectives[selected_candidate] = Some(derivative_eval.objective);
     validate_requested_best_mode_derivatives(
         &derivative_eval,
         eval_mode,
@@ -4707,8 +4739,47 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
         selected_candidate,
         screened_objectives,
         rejected_candidates,
+        rivals,
         mode: owned.mode,
     })
+}
+
+/// [`crate::soft_line::average_evaluation`] for the exact-joint evaluator: a held fit is this
+/// evaluation with one more penalty.
+fn average_joint_hyper_evaluation<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    penalty_counts: &[usize],
+    rho: &Array1<f64>,
+    hyper_layout: &SharedCustomFamilyHyperLayout,
+    roots: &BlockPenaltyRoots,
+    rivals: &[Array1<f64>],
+    evaluation: &mut OuterObjectiveEvalResult,
+    eval_mode: EvalMode,
+) -> Result<(), CustomFamilyError> {
+    crate::soft_line::average_evaluation(
+        family,
+        specs,
+        options,
+        roots,
+        rivals,
+        evaluation,
+        |held_options, start| {
+            evaluate_custom_family_hyper_internal_shared(
+                family,
+                specs,
+                held_options,
+                penalty_counts,
+                rho,
+                Arc::clone(hyper_layout),
+                Some(start),
+                gam_problem::RhoPrior::Flat,
+                eval_mode,
+                None,
+            )
+        },
+    )
 }
 
 /// Upgrade a value-only coefficient-mode selection at the identical hyperpoint
@@ -4739,6 +4810,7 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
         selected_candidate,
         screened_objectives,
         rejected_candidates,
+        rivals,
         mode,
     } = selection;
     let CustomFamilyOwnedMode {
@@ -4798,6 +4870,22 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
     .map_err(|error| CustomFamilyError::UnsupportedConfiguration {
         reason: format!("owned coefficient mode failed requested derivative assembly: {error}"),
     })?;
+    if options.soft_line.is_some() {
+        let per_block = split_log_lambdas(rho_current, &penalty_counts)?;
+        let roots = BlockPenaltyRoots::new(specs, &per_block, options.joint_penalties.as_deref())?;
+        average_joint_hyper_evaluation(
+            family,
+            specs,
+            &eval_options,
+            &penalty_counts,
+            rho_current,
+            &hyper_layout,
+            &roots,
+            &rivals,
+            &mut derivative_eval,
+            eval_mode,
+        )?;
+    }
     let derivative_objective = derivative_eval.objective;
     derivative_eval.objective = canonicalize_screened_objective(
         screened_result.objective,
@@ -4817,6 +4905,7 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
         selected_candidate,
         screened_objectives,
         rejected_candidates,
+        rivals,
         mode: owned.mode,
     })
 }

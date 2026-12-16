@@ -5979,33 +5979,6 @@ where
         .sum::<usize>()
         .max(1);
 
-    let problem = exact_joint_outer_problem(
-        &theta0,
-        &lower,
-        &upper,
-        rho_dim,
-        psi_dim,
-        theta_dim,
-        if analytic_joint_gradient_available {
-            Derivative::Analytic
-        } else {
-            Derivative::Unavailable
-        },
-        if analytic_outer_hessian_available {
-            DeclaredHessianForm::Either
-        } else {
-            DeclaredHessianForm::Unavailable
-        },
-        disable_fixed_point,
-        kappa_options.rel_tol,
-        kappa_options.max_outer_iter.max(1),
-        // n-scaled profiled-criterion calibration for every family (#1053 /
-        // #1066 / #1069 iso-κ non-convergence cure).
-        Some((n_total, joint_p_cols)),
-    )?;
-    let problem =
-        crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
-
     // Helper: collect specs and designs from cache into owned Vecs for closure calls.
     fn collect_specs(cache: &ExactJointDesignCache<'_>) -> Vec<TermCollectionSpec> {
         cache.specs().into_iter().cloned().collect()
@@ -6014,183 +5987,127 @@ where
         cache.designs().into_iter().cloned().collect()
     }
 
-    let result = {
-        let eval_outer = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
-                          theta: &Array1<f64>,
-                          order: OuterEvalOrder|
-         -> Result<OuterEval, EstimationError> {
-            // A memoized answer publishes none of the evidence its evaluation did, so a
-            // certificate listening for it (armed capture) is answered by evaluating again: the
-            // terminal certificate of this route read an empty window, derived no standard and
-            // judged every BMS spatial fit against the solver's 1e-4 band (gam#3331).
-            if !gam_solve::estimate::outer_eval_capture::certificate_parts_capture_enabled()
-                && let Some((cost, grad, hess)) = ctx.cache.memoized_eval(theta)
-                && ctx.terminal_mode_matches(theta, cost)
-            {
-                let cached_satisfies_order = match order {
-                    OuterEvalOrder::Value => true,
-                    OuterEvalOrder::ValueAndGradient => grad.len() == theta.len(),
-                    OuterEvalOrder::ValueGradientHessian => {
-                        grad.len() == theta.len() && hess.is_analytic()
-                    }
-                };
-                if cached_satisfies_order {
-                    if !cost.is_finite() {
-                        return Ok(OuterEval::infeasible(theta.len()));
-                    }
-                    // Symmetric with the non-finite-cost guard above: a non-finite
-                    // gradient marks this θ as infeasible just as a non-finite cost
-                    // does (e.g. degenerate tied / zero-gap survival times drive the
-                    // analytic exact-joint gradient channel to NaN/Inf). Return the
-                    // bounded infeasible sentinel so the outer optimizer rejects the
-                    // step and shrinks its trust region — instead of hard-failing the
-                    // entire REML fit and handing the driver an unbroken stream of
-                    // objective failures whose recovery path deepens once per outer
-                    // step until the worker stack overflows (the survival
-                    // location-scale path is the one that routes through this analytic
-                    // gradient, which is why it crashed where the cost-only paths only
-                    // stall).
-                    if grad.iter().any(|v| !v.is_finite()) {
-                        return Ok(OuterEval::infeasible(theta.len()));
-                    }
-                    return Ok(OuterEval {
-                        cost,
-                        gradient: grad,
-                        hessian: hess,
-                        inner_beta_hint: None,
-                    });
-                }
-            }
-            ctx.ensure_theta(theta)?;
-            let design_revision = Some(ctx.cache.design_revision());
-            let specs = collect_specs(&ctx.cache);
-            let designs = collect_designs(&ctx.cache);
-            // Clamp the requested order against the realized outer
-            // derivative policy. The capability-aware
-            // `analytic_outer_hessian_available` already encodes the
-            // policy gate; re-checking through `order_for_evaluation`
-            // here keeps the per-eval branch in lockstep with the
-            // top-of-function declaration so the optimizer and the
-            // evaluator never disagree on what was requested.
-            let clamped = outer_derivative_policy.order_for_evaluation(order);
-            let value_only = matches!(clamped, OuterEvalOrder::Value);
-            let need_hessian = matches!(clamped, OuterEvalOrder::ValueGradientHessian)
-                && analytic_outer_hessian_available;
-            let eval_mode = if value_only {
-                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly
-            } else if need_hessian {
-                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueGradientHessian
+    let soft_line = walk_signals.as_ref().and_then(|signals| signals.soft_line.clone());
+    let mut start = theta0.clone();
+    let result = loop {
+        let problem = exact_joint_outer_problem(
+            &start,
+            &lower,
+            &upper,
+            rho_dim,
+            psi_dim,
+            theta_dim,
+            if analytic_joint_gradient_available {
+                Derivative::Analytic
             } else {
-                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueAndGradient
-            };
-            let owned_value_mode = if value_only {
-                None
+                Derivative::Unavailable
+            },
+            if analytic_outer_hessian_available {
+                DeclaredHessianForm::Either
             } else {
-                ctx.take_terminal_mode(theta)
-            };
-            let t0 = std::time::Instant::now();
-            let result = (*exact_fn_cell.borrow_mut())(
-                theta,
-                &specs,
-                &designs,
-                eval_mode,
-                owned_value_mode,
-            );
-            let elapsed_s = t0.elapsed().as_secs_f64();
-            kphase_eval_calls.set(kphase_eval_calls.get() + 1);
-            kphase_eval_total_s.set(kphase_eval_total_s.get() + elapsed_s);
-            let (theta_norm, log_kappa_norm) = kphase_log_norms(theta);
-            log::debug!(
-                "[KAPPA-PHASE] phase=eval_outer call={} order={:?} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
-                kphase_eval_calls.get(),
-                order,
-                design_revision,
-                theta_norm,
-                log_kappa_norm,
-                elapsed_s,
-            );
-            match result {
-                Ok(ExactJointEvaluation {
-                    objective: cost,
-                    gradient: grad,
-                    hessian: hess,
-                    mode,
-                }) => {
-                    ctx.install_terminal_mode(theta, cost, mode);
-                    if value_only {
-                        ctx.cache.store_cost_only(theta, cost);
-                    } else {
-                        ctx.cache.store_eval((cost, grad.clone(), hess.clone()));
-                    }
-                    if !cost.is_finite() {
-                        return Ok(OuterEval::infeasible(theta.len()));
-                    }
-                    // Symmetric with the non-finite-cost guard above: a non-finite
-                    // gradient marks this θ as infeasible just as a non-finite cost
-                    // does (e.g. degenerate tied / zero-gap survival times drive the
-                    // analytic exact-joint gradient channel to NaN/Inf). Return the
-                    // bounded infeasible sentinel so the outer optimizer rejects the
-                    // step and shrinks its trust region — instead of hard-failing the
-                    // entire REML fit and handing the driver an unbroken stream of
-                    // objective failures whose recovery path deepens once per outer
-                    // step until the worker stack overflows (the survival
-                    // location-scale path is the one that routes through this analytic
-                    // gradient, which is why it crashed where the cost-only paths only
-                    // stall).
-                    if grad.iter().any(|v| !v.is_finite()) {
-                        return Ok(OuterEval::infeasible(theta.len()));
-                    }
-                    Ok(OuterEval {
-                        cost,
-                        gradient: grad,
-                        hessian: hess,
-                        inner_beta_hint: None,
-                    })
-                }
-                // A refusal from the exact-joint evaluator is a refusal AT
-                // THIS theta -- the same class the sibling `SpatialJointContext`
-                // objective in this file already retreats from via
-                // `is_recoverable_trial_point_error`. Reported as
-                // `RemlOptimizationFailed`, `is_trial_point_infeasible`
-                // answered false and `into_objective_error` graded it Fatal,
-                // aborting the fit instead of the trial (#2627).
-                Err(err) => Err(err.into_trial_error("n-block exact-joint spatial evaluation failed")),
-            }
-        };
+                DeclaredHessianForm::Unavailable
+            },
+            disable_fixed_point,
+            kappa_options.rel_tol,
+            kappa_options.max_outer_iter.max(1),
+            // n-scaled profiled-criterion calibration for every family (#1053 /
+            // #1066 / #1069 iso-κ non-convergence cure).
+            Some((n_total, joint_p_cols)),
+        )?;
+        let problem =
+            crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
 
-        let obj = problem.build_objective_with_eval_order(
-            &mut state,
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                if let Some(cost) = ctx.cache.memoized_cost(theta)
+        let certified = {
+            let seed_inner_beta = &mut seed_inner_beta_fn;
+            let eval_outer = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
+                              theta: &Array1<f64>,
+                              order: OuterEvalOrder|
+             -> Result<OuterEval, EstimationError> {
+                // A memoized answer publishes none of the evidence its evaluation did, so a
+                // certificate listening for it (armed capture) is answered by evaluating again: the
+                // terminal certificate of this route read an empty window, derived no standard and
+                // judged every BMS spatial fit against the solver's 1e-4 band (gam#3331).
+                if !gam_solve::estimate::outer_eval_capture::certificate_parts_capture_enabled()
+                    && let Some((cost, grad, hess)) = ctx.cache.memoized_eval(theta)
                     && ctx.terminal_mode_matches(theta, cost)
                 {
-                    return Ok(cost);
+                    let cached_satisfies_order = match order {
+                        OuterEvalOrder::Value => true,
+                        OuterEvalOrder::ValueAndGradient => grad.len() == theta.len(),
+                        OuterEvalOrder::ValueGradientHessian => {
+                            grad.len() == theta.len() && hess.is_analytic()
+                        }
+                    };
+                    if cached_satisfies_order {
+                        if !cost.is_finite() {
+                            return Ok(OuterEval::infeasible(theta.len()));
+                        }
+                        // Symmetric with the non-finite-cost guard above: a non-finite
+                        // gradient marks this θ as infeasible just as a non-finite cost
+                        // does (e.g. degenerate tied / zero-gap survival times drive the
+                        // analytic exact-joint gradient channel to NaN/Inf). Return the
+                        // bounded infeasible sentinel so the outer optimizer rejects the
+                        // step and shrinks its trust region — instead of hard-failing the
+                        // entire REML fit and handing the driver an unbroken stream of
+                        // objective failures whose recovery path deepens once per outer
+                        // step until the worker stack overflows (the survival
+                        // location-scale path is the one that routes through this analytic
+                        // gradient, which is why it crashed where the cost-only paths only
+                        // stall).
+                        if grad.iter().any(|v| !v.is_finite()) {
+                            return Ok(OuterEval::infeasible(theta.len()));
+                        }
+                        return Ok(OuterEval {
+                            cost,
+                            gradient: grad,
+                            hessian: hess,
+                            inner_beta_hint: None,
+                        });
+                    }
                 }
                 ctx.ensure_theta(theta)?;
                 let design_revision = Some(ctx.cache.design_revision());
                 let specs = collect_specs(&ctx.cache);
                 let designs = collect_designs(&ctx.cache);
-                // Cost-only line-search probe: pass `ValueOnly` so the closure
-                // skips gradient and Hessian assembly. This is the principled
-                // fix for the N-block joint optimization V+G-per-probe waste —
-                // gradient construction (≈ 6.5·10⁹ FLOPs per CTN step at
-                // n=320 000, n_grid=293, p_resp=32, p_cov=23) is now paid only
-                // when the outer evaluator actually requests it.
+                // Clamp the requested order against the realized outer
+                // derivative policy. The capability-aware
+                // `analytic_outer_hessian_available` already encodes the
+                // policy gate; re-checking through `order_for_evaluation`
+                // here keeps the per-eval branch in lockstep with the
+                // top-of-function declaration so the optimizer and the
+                // evaluator never disagree on what was requested.
+                let clamped = outer_derivative_policy.order_for_evaluation(order);
+                let value_only = matches!(clamped, OuterEvalOrder::Value);
+                let need_hessian = matches!(clamped, OuterEvalOrder::ValueGradientHessian)
+                    && analytic_outer_hessian_available;
+                let eval_mode = if value_only {
+                    gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly
+                } else if need_hessian {
+                    gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueGradientHessian
+                } else {
+                    gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueAndGradient
+                };
+                let owned_value_mode = if value_only {
+                    None
+                } else {
+                    ctx.take_terminal_mode(theta)
+                };
                 let t0 = std::time::Instant::now();
                 let result = (*exact_fn_cell.borrow_mut())(
                     theta,
                     &specs,
                     &designs,
-                    gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly,
-                    None,
+                    eval_mode,
+                    owned_value_mode,
                 );
                 let elapsed_s = t0.elapsed().as_secs_f64();
-                kphase_cost_calls.set(kphase_cost_calls.get() + 1);
-                kphase_cost_total_s.set(kphase_cost_total_s.get() + elapsed_s);
+                kphase_eval_calls.set(kphase_eval_calls.get() + 1);
+                kphase_eval_total_s.set(kphase_eval_total_s.get() + elapsed_s);
                 let (theta_norm, log_kappa_norm) = kphase_log_norms(theta);
                 log::debug!(
-                    "[KAPPA-PHASE] phase=cost call={} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
-                    kphase_cost_calls.get(),
+                    "[KAPPA-PHASE] phase=eval_outer call={} order={:?} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
+                    kphase_eval_calls.get(),
+                    order,
                     design_revision,
                     theta_norm,
                     log_kappa_norm,
@@ -6199,121 +6116,237 @@ where
                 match result {
                     Ok(ExactJointEvaluation {
                         objective: cost,
+                        gradient: grad,
+                        hessian: hess,
                         mode,
-                        ..
                     }) => {
                         ctx.install_terminal_mode(theta, cost, mode);
-                        // Don't `store_eval`: that path is only valid when the
-                        // closure produced a real gradient. The next outer-eval
-                        // call will recompute (V, ∇V) at this θ if needed; the
-                        // memoized_cost path covers the common case where the
-                        // line search returns to an accepted iterate.
-                        ctx.cache.store_cost_only(theta, cost);
-                        Ok(cost)
+                        if value_only {
+                            ctx.cache.store_cost_only(theta, cost);
+                        } else {
+                            ctx.cache.store_eval((cost, grad.clone(), hess.clone()));
+                        }
+                        if !cost.is_finite() {
+                            return Ok(OuterEval::infeasible(theta.len()));
+                        }
+                        // Symmetric with the non-finite-cost guard above: a non-finite
+                        // gradient marks this θ as infeasible just as a non-finite cost
+                        // does (e.g. degenerate tied / zero-gap survival times drive the
+                        // analytic exact-joint gradient channel to NaN/Inf). Return the
+                        // bounded infeasible sentinel so the outer optimizer rejects the
+                        // step and shrinks its trust region — instead of hard-failing the
+                        // entire REML fit and handing the driver an unbroken stream of
+                        // objective failures whose recovery path deepens once per outer
+                        // step until the worker stack overflows (the survival
+                        // location-scale path is the one that routes through this analytic
+                        // gradient, which is why it crashed where the cost-only paths only
+                        // stall).
+                        if grad.iter().any(|v| !v.is_finite()) {
+                            return Ok(OuterEval::infeasible(theta.len()));
+                        }
+                        Ok(OuterEval {
+                            cost,
+                            gradient: grad,
+                            hessian: hess,
+                            inner_beta_hint: None,
+                        })
                     }
-                    Err(err) => Err(err.into_trial_error(
-                        "n-block exact-joint spatial cost evaluation failed",
-                    )),
+                    // A refusal from the exact-joint evaluator is a refusal AT
+                    // THIS theta -- the same class the sibling `SpatialJointContext`
+                    // objective in this file already retreats from via
+                    // `is_recoverable_trial_point_error`. Reported as
+                    // `RemlOptimizationFailed`, `is_trial_point_infeasible`
+                    // answered false and `into_objective_error` graded it Fatal,
+                    // aborting the fit instead of the trial (#2627).
+                    Err(err) => Err(err.into_trial_error("n-block exact-joint spatial evaluation failed")),
                 }
-            },
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                // Search's legacy derivative bridge is first-order. The
-                // order-aware hook below owns the terminal curvature request.
-                eval_outer(ctx, theta, OuterEvalOrder::ValueAndGradient)
-            },
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
-             theta: &Array1<f64>,
-             order: OuterEvalOrder| { eval_outer(ctx, theta, order) },
-            walk_signals
-                .as_ref()
-                .map(|signals| signals.reset_counter::<&mut NBlockExactJointState<'_, Mode>>()),
-            Some(
+            };
+
+            let obj = problem.build_objective_with_eval_order(
+                &mut state,
                 |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
+                    if let Some(cost) = ctx.cache.memoized_cost(theta)
+                        && ctx.terminal_mode_matches(theta, cost)
+                    {
+                        return Ok(cost);
+                    }
                     ctx.ensure_theta(theta)?;
                     let design_revision = Some(ctx.cache.design_revision());
                     let specs = collect_specs(&ctx.cache);
                     let designs = collect_designs(&ctx.cache);
+                    // Cost-only line-search probe: pass `ValueOnly` so the closure
+                    // skips gradient and Hessian assembly. This is the principled
+                    // fix for the N-block joint optimization V+G-per-probe waste —
+                    // gradient construction (≈ 6.5·10⁹ FLOPs per CTN step at
+                    // n=320 000, n_grid=293, p_resp=32, p_cov=23) is now paid only
+                    // when the outer evaluator actually requests it.
                     let t0 = std::time::Instant::now();
-                    let eval_result = (*exact_efs_fn_cell.borrow_mut())(
+                    let result = (*exact_fn_cell.borrow_mut())(
                         theta,
                         &specs,
                         &designs,
+                        gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly,
+                        None,
                     );
                     let elapsed_s = t0.elapsed().as_secs_f64();
-                    kphase_efs_calls.set(kphase_efs_calls.get() + 1);
-                    kphase_efs_total_s.set(kphase_efs_total_s.get() + elapsed_s);
+                    kphase_cost_calls.set(kphase_cost_calls.get() + 1);
+                    kphase_cost_total_s.set(kphase_cost_total_s.get() + elapsed_s);
                     let (theta_norm, log_kappa_norm) = kphase_log_norms(theta);
                     log::debug!(
-                        "[KAPPA-PHASE] phase=efs call={} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
-                        kphase_efs_calls.get(),
+                        "[KAPPA-PHASE] phase=cost call={} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
+                        kphase_cost_calls.get(),
                         design_revision,
                         theta_norm,
                         log_kappa_norm,
                         elapsed_s,
                     );
-                    let ExactJointEfsEvaluation { evaluation, mode } =
-                        eval_result.map_err(|err| {
-                            err.into_trial_error("n-block exact-joint spatial EFS evaluation failed")
-                        })?;
-                    // An EFS solve can select a different coefficient mode at
-                    // the same theta.  Revoke any derivative memo assembled
-                    // from the previous mode before installing this carrier;
-                    // a later analytic certification must then re-evaluate and
-                    // replace both the derivative payload and the owned mode
-                    // atomically.
-                    ctx.cache.invalidate_objective_memo();
-                    ctx.cache.store_cost_only(theta, evaluation.cost);
-                    ctx.install_terminal_mode(theta, evaluation.cost, mode);
-                    Ok(evaluation)
+                    match result {
+                        Ok(ExactJointEvaluation {
+                            objective: cost,
+                            mode,
+                            ..
+                        }) => {
+                            ctx.install_terminal_mode(theta, cost, mode);
+                            // Don't `store_eval`: that path is only valid when the
+                            // closure produced a real gradient. The next outer-eval
+                            // call will recompute (V, ∇V) at this θ if needed; the
+                            // memoized_cost path covers the common case where the
+                            // line search returns to an accepted iterate.
+                            ctx.cache.store_cost_only(theta, cost);
+                            Ok(cost)
+                        }
+                        Err(err) => Err(err.into_trial_error(
+                            "n-block exact-joint spatial cost evaluation failed",
+                        )),
+                    }
                 },
-            ),
-        );
-        let mut obj = obj
-            .with_seed_inner_state(
-                move |_: &mut &mut NBlockExactJointState<'_, Mode>, beta: &Array1<f64>| {
-                    (seed_inner_beta_fn)(beta)
+                |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
+                    // Search's legacy derivative bridge is first-order. The
+                    // order-aware hook below owns the terminal curvature request.
+                    eval_outer(ctx, theta, OuterEvalOrder::ValueAndGradient)
                 },
-            )
-            // Declare the terminal evaluation order, which is what makes this
-            // objective OWN its terminal coefficient mode.
-            //
-            // `ClosureObjective::owns_terminal_coefficient_mode()` is exactly
-            // `terminal_eval_order.is_some()`. Without this call it answered
-            // false, so `finalize_outer_result` fell through to `eval_efs` and
-            // the terminal owner became the Fellner-Schall mode installed by the
-            // EFS closure -- which has just invalidated the derivative memo.
-            // Certification then missed the memo on BOTH its value lane and its
-            // derivative lane and ran two fresh inner solves, warm-started off
-            // whatever preceded them. Three coefficient modes at one theta, and
-            // the published projected-gradient norm belonged to none of the
-            // states any other consumer reads.
-            //
-            // Mode discrimination was never the gap -- every memo read is already
-            // ANDed with `terminal_mode_matches`, which compares theta AND the
-            // mode objective bitwise, so a stale-mode memo cannot be served. What
-            // was missing is the declaration that routes finalization through
-            // `eval_outer`, where `install_terminal_mode` and `store_eval` sit
-            // together as the atomic pair the EFS closure's comment promises.
-            //
-            // The order must match what certification requests or the memo is
-            // missed anyway: `certify_outer_optimality_at_terminal_fidelity` asks
-            // for `ValueGradientHessian` iff the capability reports an analytic
-            // Hessian, and this problem declares `DeclaredHessianForm::Either`
-            // from the same `analytic_outer_hessian_available` flag.
-            //
-            // The `reset_fn` above only advances the walk-reset counter. `reset()`
-            // fires AFTER finalization, so a reset that dropped the memo would
-            // re-open the hole this closes.
-            .with_terminal_eval_order(if analytic_outer_hessian_available {
-                OuterEvalOrder::ValueGradientHessian
-            } else {
-                OuterEvalOrder::ValueAndGradient
-            });
+                |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
+                 theta: &Array1<f64>,
+                 order: OuterEvalOrder| { eval_outer(ctx, theta, order) },
+                walk_signals
+                    .as_ref()
+                    .map(|signals| signals.reset_counter::<&mut NBlockExactJointState<'_, Mode>>()),
+                Some(
+                    |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
+                        ctx.ensure_theta(theta)?;
+                        let design_revision = Some(ctx.cache.design_revision());
+                        let specs = collect_specs(&ctx.cache);
+                        let designs = collect_designs(&ctx.cache);
+                        let t0 = std::time::Instant::now();
+                        let eval_result = (*exact_efs_fn_cell.borrow_mut())(
+                            theta,
+                            &specs,
+                            &designs,
+                        );
+                        let elapsed_s = t0.elapsed().as_secs_f64();
+                        kphase_efs_calls.set(kphase_efs_calls.get() + 1);
+                        kphase_efs_total_s.set(kphase_efs_total_s.get() + elapsed_s);
+                        let (theta_norm, log_kappa_norm) = kphase_log_norms(theta);
+                        log::debug!(
+                            "[KAPPA-PHASE] phase=efs call={} design_revision={:?} theta_norm={:.4e} log_kappa_norm={:.4e} elapsed_s={:.4}",
+                            kphase_efs_calls.get(),
+                            design_revision,
+                            theta_norm,
+                            log_kappa_norm,
+                            elapsed_s,
+                        );
+                        let ExactJointEfsEvaluation { evaluation, mode } =
+                            eval_result.map_err(|err| {
+                                err.into_trial_error("n-block exact-joint spatial EFS evaluation failed")
+                            })?;
+                        // An EFS solve can select a different coefficient mode at
+                        // the same theta.  Revoke any derivative memo assembled
+                        // from the previous mode before installing this carrier;
+                        // a later analytic certification must then re-evaluate and
+                        // replace both the derivative payload and the owned mode
+                        // atomically.
+                        ctx.cache.invalidate_objective_memo();
+                        ctx.cache.store_cost_only(theta, evaluation.cost);
+                        ctx.install_terminal_mode(theta, evaluation.cost, mode);
+                        Ok(evaluation)
+                    },
+                ),
+            );
+            let mut obj = obj
+                .with_seed_inner_state(
+                    move |_: &mut &mut NBlockExactJointState<'_, Mode>, beta: &Array1<f64>| {
+                        (seed_inner_beta)(beta)
+                    },
+                )
+                // Declare the terminal evaluation order, which is what makes this
+                // objective OWN its terminal coefficient mode.
+                //
+                // `ClosureObjective::owns_terminal_coefficient_mode()` is exactly
+                // `terminal_eval_order.is_some()`. Without this call it answered
+                // false, so `finalize_outer_result` fell through to `eval_efs` and
+                // the terminal owner became the Fellner-Schall mode installed by the
+                // EFS closure -- which has just invalidated the derivative memo.
+                // Certification then missed the memo on BOTH its value lane and its
+                // derivative lane and ran two fresh inner solves, warm-started off
+                // whatever preceded them. Three coefficient modes at one theta, and
+                // the published projected-gradient norm belonged to none of the
+                // states any other consumer reads.
+                //
+                // Mode discrimination was never the gap -- every memo read is already
+                // ANDed with `terminal_mode_matches`, which compares theta AND the
+                // mode objective bitwise, so a stale-mode memo cannot be served. What
+                // was missing is the declaration that routes finalization through
+                // `eval_outer`, where `install_terminal_mode` and `store_eval` sit
+                // together as the atomic pair the EFS closure's comment promises.
+                //
+                // The order must match what certification requests or the memo is
+                // missed anyway: `certify_outer_optimality_at_terminal_fidelity` asks
+                // for `ValueGradientHessian` iff the capability reports an analytic
+                // Hessian, and this problem declares `DeclaredHessianForm::Either`
+                // from the same `analytic_outer_hessian_available` flag.
+                //
+                // The `reset_fn` above only advances the walk-reset counter. `reset()`
+                // fires AFTER finalization, so a reset that dropped the memo would
+                // re-open the hole this closes.
+                .with_terminal_eval_order(if analytic_outer_hessian_available {
+                    OuterEvalOrder::ValueGradientHessian
+                } else {
+                    OuterEvalOrder::ValueAndGradient
+                });
 
-        // The outer search's verdict stays typed: a search whose every seed was
-        // refused is not the same failure as one that started and stalled.
-        problem.run_certified(&mut obj, "n-block exact-joint spatial")?
-    }; // obj dropped here, releasing mutable borrow on state
+            // The outer search's verdict stays typed: a search whose every seed was
+            // refused is not the same failure as one that started and stalled.
+            problem.run_certified(&mut obj, "n-block exact-joint spatial")?
+        }; // obj dropped here, releasing mutable borrow on state
+
+        let Some(line) = soft_line.as_deref() else {
+            break certified;
+        };
+        // The end of the search is priced once more, along the line of the coefficients found
+        // there. The certified evaluation stays the terminal one if that says the same.
+        let theta = certified.rho().clone();
+        let terminal_mode = state.terminal_mode.take();
+        state.ensure_theta(&theta)?;
+        line.renew();
+        let renewed = (*exact_fn_cell.borrow_mut())(
+            &theta,
+            &collect_specs(&state.cache),
+            &collect_designs(&state.cache),
+            gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly,
+            None,
+        )
+        .map_err(|error| error.into_trial_error("the end of the search along a new line"))?;
+        if gam_custom_family::end_of_search_stands(
+            line,
+            renewed.objective - certified.final_value(),
+            n_total,
+        ) {
+            state.terminal_mode = terminal_mode;
+            break certified;
+        }
+        state.cache.invalidate_objective_memo();
+        start = theta;
+    };
 
     // ── κ-optimization scaling summary ──
     //

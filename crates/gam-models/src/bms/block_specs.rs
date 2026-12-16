@@ -2307,7 +2307,11 @@ fn inner_fit(
     // verdict (#2954) is taken only where curvature is in hand. Disabling it
     // left the certificate a first-order band, on which gnomon#2359's ρ = −2
     // seed certified a saddle at 128.32 with descent left.
-    crate::custom_family::fit_custom_family(family, blocks, options).map_err(FitFailure::from)
+    let options = BlockwiseFitOptions {
+        soft_line: Some(Arc::default()),
+        ..options.clone()
+    };
+    crate::custom_family::fit_custom_family(family, blocks, &options).map_err(FitFailure::from)
 }
 
 fn inner_fit_from_certified_outer(
@@ -3322,7 +3326,11 @@ fn fit_bernoulli_marginal_slope_terms_under(
         &extra_rho0,
     );
     let final_sigma_cell = std::cell::Cell::new(initial_sigma);
-    let walk_signals = crate::exact_mode_branch::OuterWalkSignals::default();
+    let soft_line = Arc::new(gam_problem::SearchedLine::default());
+    let walk_signals = crate::exact_mode_branch::OuterWalkSignals {
+        soft_line: Some(Arc::clone(&soft_line)),
+        ..Default::default()
+    };
     let exact_mode_branch = RefCell::new(ExactCoefficientModeBranch::new(walk_signals.clone()));
     let runaway_error = RefCell::new(None::<String>);
     // Outer ρ-cache β-seed staging slot. On a cache hit the spatial-joint
@@ -3794,7 +3802,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
             };
             let tolerance_options =
                 joint_hyper_options_for_outer_tolerance(options, exact_spatial_outer_tol);
-            let eval_options = crate::outer_subsample::exact_outer_options(&tolerance_options);
+            let mut eval_options = crate::outer_subsample::exact_outer_options(&tolerance_options);
+            eval_options.soft_line = Some(Arc::clone(&soft_line));
             // At the θ of a value-only evaluation (a line search's accepted
             // step) the driver hands over that evaluation's converged mode.
             // Derivatives are assembled on it: re-solving from the anchor

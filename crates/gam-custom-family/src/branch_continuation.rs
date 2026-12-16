@@ -598,6 +598,9 @@ fn certified_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
 /// is below its own Laplace correction, one more start past its saddle is solved
 /// ([`fold_crossing_seed`]), and its mode replaces the published one only when its `f` is
 /// resolvably below it, which re-prices the criterion there.
+///
+/// Where the options carry a line, the criterion at the published mode then gives way to the
+/// average along it ([`crate::soft_line`]).
 pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -687,6 +690,8 @@ pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static
     let mut incumbent_mode_excess: Option<f64> = None;
     // The incumbent's own penalized objective, where a selection priced it.
     let mut incumbent_penalized: Option<PenalizedObjective> = None;
+    // The coefficients of every certified mode, for the average.
+    let mut solutions: Vec<Array1<f64>> = Vec::new();
     let published = if rivals.is_empty() {
         match incumbent {
             Ok(inner) => inner,
@@ -725,6 +730,11 @@ pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static
                 Err(error) => return Err(error),
             }
         }
+        solutions.extend(
+            candidates
+                .iter()
+                .map(|candidate| flatten_state_betas(&candidate.inner.block_states, specs)),
+        );
         let Some(selection) = select_lowest_penalized(candidates) else {
             return Err(incumbent_refusal.unwrap_or_else(|| {
                 CustomFamilyError::trial_point(format!(
@@ -781,6 +791,8 @@ pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static
     {
         match direct(Some(&seed)) {
             Ok(crossed) => {
+                solutions.push(flatten_state_betas(&result.inner.block_states, specs));
+                solutions.push(flatten_state_betas(&crossed.block_states, specs));
                 let roots = penalty_roots()?;
                 let published_f =
                     penalized_objective_at_mode(family, specs, &roots, &result.inner)?;
@@ -821,6 +833,38 @@ pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static
             ),
             Err(error) => return Err(error),
         }
+    }
+    if options.soft_line.is_some() {
+        crate::soft_line::average_evaluation(
+            family,
+            specs,
+            labeled_options.as_ref(),
+            &penalty_roots()?,
+            &solutions,
+            &mut result,
+            |held_options, start| {
+                let tightened = criterion_inner_solve_options(family, held_options, 0);
+                let (inner, _) = correct_labeled_laplace_mode(
+                    family,
+                    specs,
+                    tightened.as_ref().unwrap_or(held_options),
+                    layout,
+                    rho,
+                    Some(start),
+                )?;
+                let inner = certified_mode(family, specs, held_options, layout, inner)?;
+                outerobjective_from_coefficient_mode_labeled(
+                    family,
+                    specs,
+                    held_options,
+                    layout,
+                    rho,
+                    rho_prior,
+                    inner,
+                    eval_mode,
+                )
+            },
+        )?;
     }
     result.incumbent_mode_excess = incumbent_mode_excess;
     Ok(result)

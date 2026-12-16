@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub struct OuterWalkSignals {
     pub(crate) accepted_steps: Arc<AtomicUsize>,
     pub(crate) walk_resets: Arc<AtomicUsize>,
+    /// The line this search's criterion is averaged along, for an evaluator that averages. The
+    /// driver then searches again until the line has settled.
+    pub(crate) soft_line: Option<Arc<gam_problem::SearchedLine>>,
 }
 
 impl OuterWalkSignals {

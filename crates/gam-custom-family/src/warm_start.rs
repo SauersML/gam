@@ -1383,6 +1383,8 @@ impl CustomFamilyWarmStart {
 }
 
 pub(crate) struct CustomOuterState {
+    /// The line this search's criterion is averaged along, for a fit that averages.
+    pub(crate) soft_line: Option<Arc<gam_problem::SearchedLine>>,
     /// Inner mode of the incumbent outer iterate, the seed of every search
     /// evaluation. Only an accepted iterate replaces it (#2668). When every trial
     /// wrote its own mode here, the next trial started from wherever the last one
@@ -1527,6 +1529,7 @@ impl CustomOuterState {
     ) -> Self {
         let accepted_steps_adopted = accepted_step_signal.load(Ordering::Relaxed);
         Self {
+            soft_line: None,
             warm_cache: warm_start.clone(),
             reset_warm_cache: warm_start,
             terminal_mode: None,
@@ -1546,6 +1549,11 @@ impl CustomOuterState {
             last_incumbent_mode_excess: None,
             fixed_starts: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_soft_line(mut self, line: Option<Arc<gam_problem::SearchedLine>>) -> Self {
+        self.soft_line = line;
+        self
     }
 
     /// Install the fit's fixed starts (gam#3173).

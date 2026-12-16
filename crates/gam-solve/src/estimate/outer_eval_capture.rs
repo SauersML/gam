@@ -703,7 +703,7 @@ pub(crate) fn take_certificate_evidence() -> CertificateEvidence {
 /// What the armed capture holds right now, without disarming it: the evidence
 /// the evaluation that just finished published, for a cache that must hand it
 /// back when it answers the same evaluation later. `None` when disarmed.
-pub(crate) fn peek_certificate_evidence() -> Option<CertificateEvidence> {
+pub fn peek_certificate_evidence() -> Option<CertificateEvidence> {
     CERTIFICATE_EVIDENCE.with(|slot| slot.borrow().clone())
 }
 
@@ -711,7 +711,7 @@ pub(crate) fn peek_certificate_evidence() -> Option<CertificateEvidence> {
 /// the window holds (no-op when disarmed). A cache that answers an evaluation
 /// without re-running it calls this, so the certificate reading the answer
 /// stands on the evidence that evaluation published and not on an empty window.
-pub(crate) fn republish_certificate_evidence(evidence: &CertificateEvidence) {
+pub fn republish_certificate_evidence(evidence: &CertificateEvidence) {
     CERTIFICATE_EVIDENCE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             *state = evidence.clone();
@@ -757,7 +757,7 @@ pub(crate) fn record_certificate_inner_factor(factor: InnerFactorCondition) {
 /// missing. That is a structural guarantee and not a default: a route that
 /// splices nothing publishes nothing, and `outer_objective_band` charges zero,
 /// which is the exact error of an absent correction.
-pub(crate) fn record_certificate_quadrature(charge: QuadratureCharge) {
+pub fn record_certificate_quadrature(charge: QuadratureCharge) {
     CERTIFICATE_EVIDENCE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             state.quadrature = Some(charge);

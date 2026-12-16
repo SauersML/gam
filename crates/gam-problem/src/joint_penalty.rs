@@ -455,6 +455,65 @@ pub struct HeldDirection {
     pub place: f64,
 }
 
+/// The line `vᵀβ = c` a criterion is averaged along, with the strength of the quadratic that holds
+/// a fit at each of its places.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoftLine {
+    /// `v`, over the concatenated coefficients, of length one.
+    pub direction: Array1<f64>,
+    /// `τ`.
+    pub strength: f64,
+}
+
+/// The line of one outer search. The average is one function of the smoothing parameters only
+/// while its line stays the same, so the first evaluation chooses it and the others keep it. The
+/// average does not depend on the line, but the Laplace approximation of each fit on it does: when
+/// a search has ended, [`Self::renew`] lets the next evaluation take the line anew, and
+/// [`Self::settles`] says whether the end of the search stands.
+#[derive(Debug, Default)]
+pub struct SearchedLine {
+    state: std::sync::Mutex<LineState>,
+}
+
+#[derive(Debug, Default)]
+struct LineState {
+    line: Option<SoftLine>,
+    renewing: bool,
+    /// How far the criterion moved with the line before the present one.
+    last_change: Option<f64>,
+}
+
+impl SearchedLine {
+    fn state(&self) -> std::sync::MutexGuard<'_, LineState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The line to average along, if one is chosen, and whether this evaluation is to replace it.
+    pub fn current(&self) -> (Option<SoftLine>, bool) {
+        let state = self.state();
+        (state.line.clone(), state.renewing)
+    }
+
+    pub fn keep(&self, line: SoftLine) {
+        let mut state = self.state();
+        state.line = Some(line);
+        state.renewing = false;
+    }
+
+    pub fn renew(&self) {
+        self.state().renewing = true;
+    }
+
+    /// Whether a search ends for good where a new line moved the criterion by `change`: when that
+    /// is within `tolerance`, or no longer at most half of the change before. In the second case
+    /// more searches do not bring it down, and it is what the approximation is off by.
+    pub fn settles(&self, change: f64, tolerance: f64) -> bool {
+        let change = change.abs();
+        let before = self.state().last_change.replace(change);
+        change <= tolerance || before.is_some_and(|before| change > 0.5 * before)
+    }
+}
+
 /// Per-evaluation bundle of cross-block penalties paired with their current
 /// log-smoothing parameters.
 ///
@@ -997,6 +1056,23 @@ mod tests {
         let error = JointPenaltyBundle::new(specs, vec![0.0, crate::LOG_STRENGTH_MAX + 1.0], 4)
             .expect_err("one invalid coordinate refuses the whole bundle");
         assert!(error.contains("joint penalty 1 current log-precision"));
+    }
+
+    #[test]
+    fn a_search_ends_where_its_line_agrees_or_no_longer_improves() {
+        let line = SearchedLine::default();
+        assert_eq!(line.current(), (None, false));
+        let chosen = SoftLine { direction: Array1::ones(1), strength: 2.0 };
+        line.keep(chosen.clone());
+        line.renew();
+        assert_eq!(line.current(), (Some(chosen.clone()), true));
+        line.keep(chosen.clone());
+        assert_eq!(line.current(), (Some(chosen), false));
+
+        assert!(!line.settles(-0.4, 1e-3), "a first change above the tolerance");
+        assert!(!line.settles(0.1, 1e-3), "a quarter of the change before");
+        assert!(line.settles(0.06, 1e-3), "more than half of the change before");
+        assert!(SearchedLine::default().settles(-1e-3, 1e-3), "a change within the tolerance");
     }
 
     #[test]

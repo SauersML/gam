@@ -82,7 +82,8 @@ impl Toy {
             strength: STRENGTH,
         };
         let known = [-0.5, 0.5].map(|x| self.solve([x, 0.0]).0[0]);
-        line.average(0.0, 0.3, [known[0].min(known[1]), known[0].max(known[1])], RESOLUTION, |held, start: Option<&[f64; 2]>| {
+        let reach = [known[0].min(known[1]), known[0].max(known[1])];
+        let averaged = average_along(&line, 0.0, 0.3, reach, RESOLUTION, |held, start: Option<&[f64; 2]>| {
             assert_eq!(held.direction, array![0.6, 0.8]);
             let start = start.copied().unwrap_or([held.place, 0.0]);
             let cost = |shift: [f64; 2]| {
@@ -117,7 +118,8 @@ impl Toy {
                 start: point,
             })
         })
-        .expect("the toy has a fit at every place")
+        .expect("the toy has a fit at every place");
+        (averaged.criterion, averaged.coefficients)
     }
 }
 
@@ -196,7 +198,8 @@ fn a_place_without_a_fit_refuses_the_point() {
         start: (),
     };
     let average = |fit_at: &dyn Fn(f64) -> Result<HeldFit<()>, CustomFamilyError>| {
-        line.average(0.0, 1.0, [0.0; 2], RESOLUTION, |held, _| fit_at(held.place))
+        average_along(&line, 0.0, 1.0, [0.0; 2], RESOLUTION, |held, _| fit_at(held.place))
+            .map(|averaged| (averaged.criterion, averaged.coefficients))
     };
     let (whole, mean) = average(&|place| Ok(fit(place, 1))).expect("a fit everywhere");
     assert!(whole.cost.abs() < RESOLUTION && whole.hessian.is_none() && mean[0].abs() < 1e-12);
