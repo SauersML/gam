@@ -5048,17 +5048,28 @@ mod refit_seed_2902_tests {
         .expect("the refit");
         let half = s![..n / 2, ..];
         let fitted_rows = refit.design.design.to_dense().slice(half).to_owned();
-        let replay_gap = |spec: &TermCollectionSpec| {
+        let largest = |values: ndarray::ArrayD<f64>| {
+            values.iter().fold(0.0_f64, |top, value| top.max(value.abs()))
+        };
+        // The largest gap in the design, and in the predictions against the fitted values.
+        let replay_gaps = |spec: &TermCollectionSpec| {
             let rebuilt = build_term_collection_design(frame.slice(half), spec)
                 .expect("rebuild on half of the rows")
                 .design
                 .to_dense();
-            (&rebuilt - &fitted_rows).iter().fold(0.0_f64, |top, gap| top.max(gap.abs()))
+            let gap = &rebuilt - &fitted_rows;
+            let predicted = gap.dot(&refit.fit.beta);
+            (largest(gap.into_dyn()), largest(predicted.into_dyn()))
         };
-        let (shipped, stale) = (replay_gap(&refit.resolvedspec), replay_gap(&moved));
-        eprintln!("[refit spec] replay gap: shipped {shipped:.3e}, stale {stale:.3e}");
-        assert!(shipped <= 1e-9, "the shipped spec replays another design: {shipped:.3e}");
-        assert!(stale > 1e-4, "the moved spec must be stale for this test to mean anything");
+        let (design, predicted) = replay_gaps(&refit.resolvedspec);
+        let (stale_design, stale_predicted) = replay_gaps(&moved);
+        eprintln!(
+            "[refit spec] largest gap in the design {design:.3e} (stale {stale_design:.3e}), \
+             in the predictions {predicted:.3e} (stale {stale_predicted:.3e})"
+        );
+        assert!(design <= 1e-9, "the shipped spec replays another design: {design:.3e}");
+        assert!(predicted <= 1e-9, "a training row is not predicted as fitted: {predicted:.3e}");
+        assert!(stale_design > 1e-4, "the moved spec must be stale for this test to mean anything");
     }
 
     /// #2902 row 9: a refit seeded from a converged fit starts the outer search at
