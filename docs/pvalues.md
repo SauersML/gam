@@ -58,10 +58,11 @@ nor their fitted smoothing parameters can move `s`, however strongly the
 covariates are correlated. A true random effect is the exception: `group(g)`,
 the curves of `fs(x, g)` and the slopes of `s(x, g, bs="re")`. It keeps its
 fitted prior, which adds its variance to `C`, so a covariate that is constant
-within groups is judged against the variation between groups. The test also counts
-how precisely the fit knows that variation: a slope between ten balanced groups has
-the `t` test of the ten group means, on eight degrees of freedom. Where the
-variation is fitted at zero, nothing is corrected. A multinomial
+within groups is judged against the variation between groups. In a model with one
+formula the test also counts how precisely the fit knows that variation: a slope
+between ten balanced groups has the `t` test of the ten group means, on eight degrees
+of freedom. Nothing is corrected where the variation is fitted at zero, nor in a model
+with a second formula, so with few groups the p-value can be too small there. A multinomial
 model does not record which terms are random, so there such a covariate has no
 p-value.
 

@@ -102,8 +102,8 @@
   `group(g)`, the slope or curve of such a covariate took the fitted variance between the groups as
   known. By calculation, that rejects 8% of true nulls at the 5% level with ten balanced groups.
   The test now counts how precisely the fit knows that variance; for a slope in a balanced design it
-  is the `t` test of the group means. Where the variance between groups is fitted at zero nothing is
-  corrected.
+  is the `t` test of the group means. Nothing is corrected where the variance between groups is
+  fitted at zero, nor in a model with a second formula, such as a location-scale model.
 
 - **A smooth without its second penalty has a p-value.** `s(x, double_penalty=false)` and a thin plate
   smooth with one penalty had none in the summary (`unpenalized_direction`, which is gone). The
