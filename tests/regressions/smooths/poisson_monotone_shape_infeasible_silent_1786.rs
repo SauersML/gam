@@ -42,7 +42,7 @@
 use crate::common::config;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
 use ndarray::Array2;
 use std::io::Write;

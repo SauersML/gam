@@ -83,7 +83,7 @@ fn by_factor_smooth_loads_its_by_column_and_recovers_per_level_curves() {
             .map(|&(x, g)| [format!("{x:.10}"), "0.0".to_string(), g.to_string()]),
     );
 
-    cli_predict(&model_path, &predict_path, &out_path);
+    cli_predict(&model_path, &predict_path, &[], &out_path);
 
     let preds = read_prediction_means(&out_path);
     assert_eq!(preds.len(), 2, "expected one prediction per probe");

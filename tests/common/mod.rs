@@ -1,6 +1,7 @@
 //! Fixtures the whole suite shares: datasets and CSV files from columns, fits
 //! through the library and the `gam` binary, and predictions at new points.
 
+pub(crate) mod coverage;
 #[path = "misc/smooth_truth_scoring.rs"]
 pub(crate) mod smooth_truth_scoring;
 
@@ -98,9 +99,9 @@ pub(crate) fn cli_fit(data: &Path, formula: &str, options: &[&str], model: &Path
     assert!(model.is_file(), "gam fit `{formula}` wrote no model");
 }
 
-/// `gam predict <model> <rows> --out <out>`, which must succeed.
-pub(crate) fn cli_predict(model: &Path, rows: &Path, out: &Path) {
+/// `gam predict <model> <rows> <options> --out <out>`, which must succeed.
+pub(crate) fn cli_predict(model: &Path, rows: &Path, options: &[&str], out: &Path) {
     let mut command = Command::new(gam::gam_binary!());
-    command.arg("predict").arg(model).arg(rows).arg("--out").arg(out);
-    run_or_panic(command, "gam predict");
+    command.arg("predict").arg(model).arg(rows).args(options).arg("--out").arg(out);
+    run_or_panic(command, &format!("gam predict {options:?}"));
 }

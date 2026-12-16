@@ -25,7 +25,7 @@ use gam::data::EncodedDataset;
 use gam::faer_ndarray::FaerEigh;
 use gam::smooth::{TermCollectionSpec, build_term_collection_design};
 use gam::test_support::reference::rmse;
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitResult, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use std::f64::consts::PI;

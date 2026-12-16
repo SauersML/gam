@@ -28,7 +28,7 @@
 //! The assertion mirrors exactly what the generate CLI composes.
 
 use crate::common::{config, dataset, fit_standard};
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::generative::NoiseModel;
 use gam::init_parallelism;
 

@@ -19,33 +19,12 @@
 //! (`FittedModel::axis_clip_to_training_ranges` clamping linear-term columns).
 //! Once the clamp skips linear-term columns, both pass.
 
-use crate::common::{cli_fit, read_column};
-use gam::test_support::cli_harness::{run_or_panic, write_predict_csv_rows};
-use std::path::Path;
-use std::process::Command;
+use crate::common::{cli_fit, cli_predict, read_column, write_csv};
 
 const SLOPE: f64 = 1.25;
 const INTERCEPT: f64 = 0.5;
 const TRAIN_LO: f64 = -2.0;
 const TRAIN_HI: f64 = 2.0;
-
-fn write_training_csv(path: &Path) {
-    // A tiny deterministic zig-zag residual keeps Var(β) non-degenerate without
-    // an RNG dependency: the fit is still essentially the line y = 0.5 + 1.25x
-    // but the posterior covariance of (β0, β1) is non-trivial.
-    let mut writer = csv::Writer::from_path(path).expect("create training csv");
-    writer.write_record(["x", "y"]).expect("write header");
-    let n = 81usize;
-    for i in 0..n {
-        let x = TRAIN_LO + (TRAIN_HI - TRAIN_LO) * (i as f64) / ((n - 1) as f64);
-        let wobble = if i % 2 == 0 { 0.02 } else { -0.02 };
-        let y = INTERCEPT + SLOPE * x + wobble;
-        writer
-            .write_record([format!("{x:.12}"), format!("{y:.12}")])
-            .expect("write training row");
-    }
-    writer.flush().expect("flush training csv");
-}
 
 #[test]
 fn linear_term_prediction_se_grows_outside_training_range() {
@@ -55,7 +34,14 @@ fn linear_term_prediction_se_grows_outside_training_range() {
     let model_path = dir.path().join("model.json");
     let out_path = dir.path().join("pred_out.csv");
 
-    write_training_csv(&train_path);
+    // A small zig-zag around the line gives Var(β) without a generator.
+    let x: Vec<f64> =
+        (0..81).map(|i| TRAIN_LO + (TRAIN_HI - TRAIN_LO) * f64::from(i) / 80.0).collect();
+    let line = |(i, x): (usize, &f64)| {
+        INTERCEPT + SLOPE * x + if i % 2 == 0 { 0.02 } else { -0.02 }
+    };
+    let y: Vec<f64> = x.iter().enumerate().map(line).collect();
+    write_csv(&train_path, &[("x", &x), ("y", &y)]);
 
     // Symmetric probes marching outward from the training centroid (0.0).
     // Index 0 is the boundary; each subsequent probe is strictly farther out.
@@ -64,25 +50,11 @@ fn linear_term_prediction_se_grows_outside_training_range() {
     let mut probes = Vec::new();
     probes.extend_from_slice(&probes_pos);
     probes.extend_from_slice(&probes_neg);
-    write_predict_csv_rows(
-        &predict_path,
-        ["x", "y"],
-        probes
-            .iter()
-            .map(|&x| [format!("{x:.12}"), "0.0".to_string()]),
-    );
+    write_csv(&predict_path, &[("x", &probes), ("y", &[0.0; 10])]);
 
     cli_fit(&train_path, "y ~ x", &["--family", "gaussian"], &model_path);
 
-    let mut predict_cmd = Command::new(gam::gam_binary!());
-    predict_cmd
-        .arg("predict")
-        .arg(&model_path)
-        .arg(&predict_path)
-        .arg("--uncertainty")
-        .arg("--out")
-        .arg(&out_path);
-    run_or_panic(predict_cmd, "gam predict --uncertainty");
+    cli_predict(&model_path, &predict_path, &["--uncertainty"], &out_path);
 
     let se = read_column(&out_path, "posterior_mean_standard_error");
     let mean = read_column(&out_path, "posterior_mean");

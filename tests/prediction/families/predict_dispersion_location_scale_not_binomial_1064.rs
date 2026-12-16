@@ -93,7 +93,7 @@ fn dispersion_location_scale_predict_is_gamma_scale_not_binomial() {
         xs.iter().map(|x| [format!("{x:.10}")]),
     );
 
-    cli_predict(&model_path, &predict_path, &out_path);
+    cli_predict(&model_path, &predict_path, &[], &out_path);
 
     let means = read_prediction_means(&out_path);
     assert_eq!(

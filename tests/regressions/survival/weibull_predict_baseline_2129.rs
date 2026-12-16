@@ -93,7 +93,7 @@ impl Case {
     fn run(&self, formula: &str, options: &[&str]) -> (PathBuf, PathBuf) {
         let path = |name: &str| self.dir.path().join(name);
         cli_fit(&path("train.csv"), formula, options, &path("model.json"));
-        cli_predict(&path("model.json"), &path("grid.csv"), &path("pred.csv"));
+        cli_predict(&path("model.json"), &path("grid.csv"), &[], &path("pred.csv"));
         (path("model.json"), path("pred.csv"))
     }
 

@@ -22,7 +22,7 @@
 
 use crate::common::{config, fit_standard};
 use super::beta_generative_noise_ignores_estimated_phi::encode;
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::init_parallelism;
 
 // ----- deterministic sampling primitives (no external RNG crate) -----

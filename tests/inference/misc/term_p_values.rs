@@ -1,0 +1,590 @@
+//! The p-values a summary reports for its terms: uniform when the term does
+//! nothing, small when it does something. A test that rejects too rarely fails
+//! as much as one that rejects too often.
+
+use crate::common::coverage::{Interval, assert_coverage};
+use crate::common::{config, dataset, fit_standard};
+use csv::StringRecord;
+use gam::data::EncodedDataset;
+use gam::families::multinomial::{
+    MultinomialFitRequest, MultinomialSmoothContrast, fit_penalized_multinomial_formula,
+};
+use gam::terms::inference::smooth_test::SmoothTestResult;
+use gam::test_support::calibration::CalibrationRng;
+use gam::test_support::rng::Distributions;
+use gam::{
+    FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
+    init_parallelism,
+};
+use gam_inference::skovgaard::{ScalarSkovgaardInput, scalar_skovgaard_r_star};
+use gam_math::probability::student_t_two_sided_probability;
+use gam_math::special::logistic;
+use gam_solve::estimate::{
+    ParametricTest, SummaryBlockOffset, parametric_term_summary_rows, smooth_term_summary_rows,
+};
+use gam_terms::inference::random_effect_test::RandomEffectTestOutcome;
+use ndarray::{Array1, Array2, Axis};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand_distr::{Beta, Distribution, Gamma, Normal, Poisson, Uniform};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use std::f64::consts::TAU;
+
+const ALPHAS: [f64; 3] = [0.10, 0.05, 0.01];
+
+fn rejection_rate(p_values: &[f64], alpha: f64) -> f64 {
+    p_values.iter().filter(|&&p| p <= alpha).count() as f64 / p_values.len() as f64
+}
+
+fn standard_error(alpha: f64, n: usize) -> f64 {
+    (alpha * (1.0 - alpha) / n as f64).sqrt()
+}
+
+/// The largest distance between the distribution of `values` and U(0, 1), and
+/// its p-value from the Kolmogorov law.
+fn uniformity(values: &[f64]) -> (f64, f64) {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let m = sorted.len() as f64;
+    let gap = |(i, &p): (usize, &f64)| ((i as f64 + 1.0) / m - p).max(p - i as f64 / m);
+    let distance = sorted.iter().enumerate().map(gap).fold(0.0, f64::max);
+    let term = |k: i32| {
+        let size = (-2.0 * f64::from(k * k) * m * distance * distance).exp();
+        if k % 2 == 1 { size } else { -size }
+    };
+    (distance, (2.0 * (1..=100).map(term).sum::<f64>()).clamp(0.0, 1.0))
+}
+
+/// Hold the rejection rate at each level to `errors` Monte-Carlo standard errors
+/// and the whole sample to a Kolmogorov–Smirnov test at `level`.
+fn assert_uniform(what: &str, p_values: &[f64], errors: f64, level: f64) {
+    let mut failures = Vec::new();
+    for alpha in ALPHAS {
+        let rate = rejection_rate(p_values, alpha);
+        let band = errors * standard_error(alpha, p_values.len());
+        if (rate - alpha).abs() > band {
+            failures.push(format!("rejects {rate:.4} at level {alpha}, allowed ± {band:.4}"));
+        }
+    }
+    let (distance, p) = uniformity(p_values);
+    if p < level {
+        failures.push(format!("distance {distance:.4} from uniform, p = {p:.2e}"));
+    }
+    assert!(failures.is_empty(), "{what}:\n{}", failures.join("\n"));
+}
+
+/// `value` for each replication, on the wide stacks the fits need.
+fn replicate<T: Send>(n: u64, value: impl Fn(u64) -> T + Send + Sync) -> Vec<T> {
+    init_parallelism();
+    (0..n).into_par_iter().map(value).collect()
+}
+
+/// The effect must be found in more than a null test's 40 fits could.
+fn assert_power(what: &str, p_value: impl Fn(u64) -> f64 + Send + Sync) {
+    let power = rejection_rate(&replicate(40, p_value), 0.05);
+    let null = 0.05 + 2.0 * standard_error(0.05, 40);
+    assert!(power > null, "{what}: found in {power} of the fits, not above {null}");
+}
+
+fn assert_probability(what: &str, p: f64) -> f64 {
+    assert!((0.0..=1.0).contains(&p), "{what}: p-value {p}");
+    p
+}
+
+fn columns<const K: usize>(names: [&str; K], rows: &[[f64; K]]) -> EncodedDataset {
+    let columns: Vec<Vec<f64>> =
+        (0..K).map(|j| rows.iter().map(|row| row[j]).collect()).collect();
+    let named: Vec<(&str, &[f64])> =
+        names.into_iter().zip(columns.iter().map(Vec::as_slice)).collect();
+    dataset(&named)
+}
+
+fn unit(rng: &mut StdRng) -> f64 {
+    Uniform::new(0.0, 1.0).expect("uniform").sample(rng)
+}
+
+fn normal(sd: f64, rng: &mut StdRng) -> f64 {
+    Normal::new(0.0, sd).expect("normal").sample(rng)
+}
+
+fn gamma(shape: f64, mean: f64, rng: &mut StdRng) -> f64 {
+    Gamma::new(shape, mean / shape).expect("gamma").sample(rng)
+}
+
+fn poisson(mean: f64, rng: &mut StdRng) -> f64 {
+    Poisson::new(mean).expect("poisson").sample(rng)
+}
+
+fn bernoulli(p: f64, rng: &mut StdRng) -> f64 {
+    if unit(rng) < p { 1.0 } else { 0.0 }
+}
+
+/// `s(x2)` in `y ~ s(x1) + s(x2)`, with `y` drawn from the signal of `x1` alone.
+/// The family changes the working weights, the scale and the reference law of the
+/// score test.
+fn assert_null_smooth_is_uniform(family: &str, index: u64, draw: fn(f64, &mut StdRng) -> f64) {
+    const FITS: u64 = 200;
+    let p_value = |rep: u64| {
+        let mut rng = StdRng::seed_from_u64(0x5A17_3051_0000 + 1_000_000 * index + rep);
+        let rows: Vec<[f64; 3]> = (0..200)
+            .map(|_| {
+                let (x1, x2) = (unit(&mut rng), unit(&mut rng));
+                [x1, x2, draw((TAU * x1).sin(), &mut rng)]
+            })
+            .collect();
+        let data = columns(["x1", "x2", "y"], &rows);
+        let fit = match fit_from_formula("y ~ s(x1) + s(x2)", &data, &config(family)) {
+            Ok(FitResult::Standard(fit)) => fit,
+            Ok(_) => panic!("{family} {rep}: not the standard fit"),
+            Err(error) => return Err(format!("{error:?}")),
+        };
+        let rows = smooth_term_summary_rows(&fit.design, &fit.fit, SummaryBlockOffset::default());
+        let row = rows.iter().find(|row| row.name.contains("x2")).expect("row of the null term");
+        let (edf, ref_df) = (row.edf, row.ref_df);
+        assert!(ref_df >= 1.0 && ref_df.is_finite(), "{family} {rep}: {ref_df} df at edf {edf}");
+        Ok(assert_probability(family, row.pvalue.expect("p-value")))
+    };
+    let (p_values, refused): (Vec<_>, Vec<_>) =
+        replicate(FITS, p_value).into_iter().partition(Result::is_ok);
+    // A refused fit has no p-value. Many of them would leave a selected sample.
+    assert!(20 * refused.len() as u64 <= FITS, "{family}: {} refused, {refused:?}", refused.len());
+    let p_values: Vec<f64> = p_values.into_iter().flatten().collect();
+    assert_uniform(family, &p_values, 3.0, 0.001);
+}
+
+#[test]
+fn gaussian_null_smooth_wald_size_is_within_monte_carlo_error() {
+    assert_null_smooth_is_uniform("gaussian", 0, |f, rng| f + normal(0.5, rng));
+}
+
+#[test]
+fn poisson_null_smooth_wald_size_is_within_monte_carlo_error() {
+    assert_null_smooth_is_uniform("poisson", 1, |f, rng| poisson((0.5 + 0.5 * f).exp(), rng));
+}
+
+#[test]
+fn binomial_null_smooth_wald_size_is_within_monte_carlo_error() {
+    assert_null_smooth_is_uniform("binomial", 2, |f, rng| bernoulli(logistic(f), rng));
+}
+
+#[test]
+fn gamma_null_smooth_wald_size_is_within_monte_carlo_error() {
+    assert_null_smooth_is_uniform("gamma", 3, |f, rng| gamma(3.0, (1.0 + 0.5 * f).exp(), rng));
+}
+
+#[test]
+fn negative_binomial_null_smooth_wald_size_is_within_monte_carlo_error() {
+    assert_null_smooth_is_uniform("negative-binomial", 4, |f, rng| {
+        let rate = gamma(2.0, (1.0 + 0.5 * f).exp(), rng);
+        poisson(rate.max(1e-12), rng)
+    });
+}
+
+/// Dispersion 1 and power 1.5: a Poisson number of jumps, each Gamma of shape 1.
+#[test]
+fn tweedie_null_smooth_wald_size_is_within_monte_carlo_error() {
+    assert_null_smooth_is_uniform("tweedie(p=1.5)", 5, |f, rng| {
+        let root = (0.25 + 0.25 * f).exp();
+        let jumps = poisson(2.0 * root, rng);
+        if jumps > 0.0 { gamma(jumps, 0.5 * root * jumps, rng) } else { 0.0 }
+    });
+}
+
+#[test]
+fn beta_null_smooth_wald_size_is_within_monte_carlo_error() {
+    assert_null_smooth_is_uniform("beta", 6, |f, rng| {
+        let mean = logistic(0.5 * f);
+        let y = Beta::new(10.0 * mean, 10.0 * (1.0 - mean)).expect("beta").sample(rng);
+        y.clamp(1e-6, 1.0 - 1e-6)
+    });
+}
+
+/// A group effect in `y ~ s(x1) + group(g)`. No effect puts its variance on the
+/// boundary of its range, where a Wald or likelihood-ratio test is not
+/// calibrated; the row has the score test of that variance.
+struct GroupCase {
+    family: &'static str,
+    noise_formula: Option<&'static str>,
+    index: u64,
+    draw: fn(f64, f64, &mut StdRng) -> f64,
+}
+
+const GROUP_CASES: [GroupCase; 4] = [
+    GroupCase {
+        family: "gaussian",
+        noise_formula: None,
+        index: 0,
+        draw: |eta, _, rng| eta + normal(0.5, rng),
+    },
+    GroupCase {
+        family: "binomial",
+        noise_formula: None,
+        index: 1,
+        draw: |eta, _, rng| bernoulli(logistic(eta), rng),
+    },
+    GroupCase {
+        family: "poisson",
+        noise_formula: None,
+        index: 2,
+        draw: |eta, _, rng| poisson((0.3 + 0.5 * eta).exp(), rng),
+    },
+    GroupCase {
+        family: "gaussian",
+        noise_formula: Some("s(x1)"),
+        index: 3,
+        draw: |eta, x1, rng| eta + normal(0.3 * x1.exp(), rng),
+    },
+];
+
+impl GroupCase {
+    /// The p-value of 20 groups of unequal size whose effects have spread `sd`.
+    fn p_value(&self, rep: u64, sd: f64) -> f64 {
+        const GROUPS: usize = 20;
+        let what = format!("{} with noise formula {:?}, {rep}", self.family, self.noise_formula);
+        let mut rng = StdRng::seed_from_u64(0x2E_5EED_0000 + 1_000_000 * self.index + rep);
+        let mut effects = [0.0; GROUPS];
+        if sd > 0.0 {
+            effects = effects.map(|_| normal(sd, &mut rng));
+        }
+        let rows: Vec<[f64; 3]> = (0..200)
+            .map(|row| {
+                let (x1, share) = (unit(&mut rng), unit(&mut rng));
+                let drawn = ((share * share * GROUPS as f64) as usize).min(GROUPS - 1);
+                let group = if row < GROUPS { row } else { drawn };
+                let eta = (TAU * x1).sin() + effects[group];
+                [x1, group as f64, (self.draw)(eta, x1, &mut rng)]
+            })
+            .collect();
+        let noise_formula = self.noise_formula.map(str::to_string);
+        let config = FitConfig { noise_formula, ..config(self.family) };
+        let data = columns(["x1", "g", "y"], &rows);
+        let fit = fit_from_formula("y ~ s(x1) + group(g)", &data, &config)
+            .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        let offset = SummaryBlockOffset::default();
+        let rows = match (self.noise_formula, &fit) {
+            (Some(_), FitResult::GaussianLocationScale(fit)) => {
+                smooth_term_summary_rows(&fit.fit.mean_design, &fit.fit.fit, offset)
+            }
+            (None, FitResult::Standard(fit)) => {
+                smooth_term_summary_rows(&fit.design, &fit.fit, offset)
+            }
+            _ => panic!("{what}: unexpected kind of fit"),
+        };
+        let row = rows.iter().find(|row| row.name == "g").expect("row of the group term");
+        let ref_df = row.ref_df;
+        assert!(ref_df > 0.0 && ref_df <= GROUPS as f64, "{what}: {ref_df} df");
+        let reason = row.pvalue_unavailable.map(|reason| reason.label());
+        let p = row.pvalue.unwrap_or_else(|| panic!("{what}: no p-value, {reason:?}"));
+        assert_probability(&what, p)
+    }
+
+    fn assert_uniform(&self) {
+        let p_values = replicate(200, |rep| self.p_value(rep, 0.0));
+        assert_uniform(self.family, &p_values, 2.0, 0.01);
+    }
+}
+
+#[test]
+fn gaussian_null_random_effect_size_is_within_monte_carlo_error() {
+    GROUP_CASES[0].assert_uniform();
+}
+
+#[test]
+fn binomial_null_random_effect_size_is_within_monte_carlo_error() {
+    GROUP_CASES[1].assert_uniform();
+}
+
+#[test]
+fn poisson_null_random_effect_size_is_within_monte_carlo_error() {
+    GROUP_CASES[2].assert_uniform();
+}
+
+#[test]
+fn gaussian_location_scale_null_random_effect_size_is_within_monte_carlo_error() {
+    GROUP_CASES[3].assert_uniform();
+}
+
+#[test]
+fn a_real_group_effect_is_detected() {
+    for case in &GROUP_CASES {
+        assert_power(case.family, |rep| case.p_value(rep, 1.0));
+    }
+}
+
+/// `x2` in `y ~ s(x1) + x2`. A linear term has a ridge of its own, and under the
+/// null that ridge often shrinks both the slope and its standard error to
+/// nothing, so a Wald test gave p = 1 (#3573). The row has the score test.
+struct LinearCase {
+    family: &'static str,
+    index: u64,
+    draw: fn(f64, &mut StdRng) -> f64,
+}
+
+const LINEAR_CASES: [LinearCase; 3] = [
+    LinearCase { family: "gaussian", index: 0, draw: |eta, rng| eta + normal(0.5, rng) },
+    LinearCase { family: "binomial", index: 1, draw: |eta, rng| bernoulli(logistic(eta), rng) },
+    LinearCase {
+        family: "poisson",
+        index: 2,
+        draw: |eta, rng| poisson((0.3 + 0.5 * eta).exp(), rng),
+    },
+];
+
+impl LinearCase {
+    fn fit(&self, rep: u64, slope: f64) -> (StandardFitResult, Array1<f64>) {
+        let mut rng = StdRng::seed_from_u64(0x35_73_0000 + 1_000_000 * self.index + rep);
+        let rows: Vec<[f64; 3]> = (0..200)
+            .map(|_| {
+                let (x1, x2) = (unit(&mut rng), normal(1.0, &mut rng));
+                [x1, x2, (self.draw)((TAU * x1).sin() + slope * x2, &mut rng)]
+            })
+            .collect();
+        let data = columns(["x1", "x2", "y"], &rows);
+        let fit = fit_standard("y ~ s(x1) + x2", &data, &config(self.family));
+        (fit, rows.iter().map(|row| row[2]).collect())
+    }
+
+    /// The statistic and p-value of the slope.
+    fn row(&self, fit: &StandardFitResult) -> (f64, f64) {
+        let offset = SummaryBlockOffset::default();
+        let rows = parametric_term_summary_rows(&fit.design, &fit.resolvedspec, &fit.fit, offset);
+        let row = rows.iter().find(|row| row.name == "x2").expect("row of the linear term");
+        assert_eq!(row.test, ParametricTest::VarianceComponentScore, "{}", self.family);
+        let reason = row.pvalue_unavailable.map(|reason| reason.label());
+        let p = row.pvalue.unwrap_or_else(|| panic!("{}: no p-value, {reason:?}", self.family));
+        (row.statistic.expect("statistic"), assert_probability(self.family, p))
+    }
+
+    fn p_value(&self, rep: u64, slope: f64) -> f64 {
+        self.row(&self.fit(rep, slope).0).1
+    }
+
+    fn assert_uniform(&self) {
+        let p_values = replicate(200, |rep| self.p_value(rep, 0.0));
+        assert_uniform(self.family, &p_values, 2.0, 0.01);
+    }
+}
+
+#[test]
+fn gaussian_null_ridged_linear_term_size_is_within_monte_carlo_error() {
+    LINEAR_CASES[0].assert_uniform();
+}
+
+#[test]
+fn binomial_null_ridged_linear_term_size_is_within_monte_carlo_error() {
+    LINEAR_CASES[1].assert_uniform();
+}
+
+#[test]
+fn poisson_null_ridged_linear_term_size_is_within_monte_carlo_error() {
+    LINEAR_CASES[2].assert_uniform();
+}
+
+#[test]
+fn a_real_ridged_linear_slope_is_detected() {
+    for case in &LINEAR_CASES {
+        assert_power(case.family, |rep| case.p_value(rep, 0.3));
+    }
+}
+
+/// What `basis`, which is orthonormal, leaves of `column`. The second pass keeps
+/// it orthogonal to rounding.
+fn residual(basis: &[Array1<f64>], column: &Array1<f64>) -> Array1<f64> {
+    let mut left = column.clone();
+    for q in basis.iter().chain(basis) {
+        left.scaled_add(-q.dot(&left), q);
+    }
+    left
+}
+
+/// The t statistic and residual df of column `tested` in the least-squares fit of
+/// `y` on `x`.
+fn partial_t(x: &Array2<f64>, y: &Array1<f64>, tested: usize) -> (f64, f64) {
+    let norm = |v: &Array1<f64>| v.dot(v).sqrt();
+    let mut basis: Vec<Array1<f64>> = Vec::new();
+    for (_, column) in x.axis_iter(Axis(1)).enumerate().filter(|(j, _)| *j != tested) {
+        let column = column.to_owned();
+        let left = residual(&basis, &column);
+        let size = norm(&left);
+        // Only rounding is left of a column that the others span.
+        if size > (x.nrows() as f64).sqrt() * f64::EPSILON * norm(&column) {
+            basis.push(left / size);
+        }
+    }
+    let left = residual(&basis, &x.column(tested).to_owned());
+    let direction = &left / norm(&left);
+    let along = direction.dot(y);
+    basis.push(direction);
+    let df = (x.nrows() - basis.len()) as f64;
+    (along / (norm(&residual(&basis, y)) / df.sqrt()), df)
+}
+
+/// For a Gaussian response the score test of one slope is exactly the partial t
+/// test of the same regression without penalties.
+#[test]
+fn gaussian_ridged_linear_score_test_is_the_unpenalized_partial_f_test() {
+    // Both are orthogonal projections of a design conditioned below 1e6.
+    const TOLERANCE: f64 = 1e-8;
+    init_parallelism();
+    for (rep, slope) in (0..5).flat_map(|rep| [(rep, 0.0), (rep, 0.15)]) {
+        let (fit, y) = LINEAR_CASES[0].fit(rep, slope);
+        let (statistic, p) = LINEAR_CASES[0].row(&fit);
+        let mut ranges = fit.design.linear_ranges.iter();
+        let (_, range) = ranges.find(|(name, _)| name == "x2").expect("x2 columns");
+        let (t, df) = partial_t(&fit.design.design.to_dense(), &y, range.start);
+        let mut records = fit.fit.artifacts.linear_term_tests.iter();
+        let record = records.find(|record| record.term == "x2").expect("score test of x2");
+        let RandomEffectTestOutcome::Tested(test) = &record.outcome else {
+            panic!("{rep}: {:?}", record.outcome);
+        };
+        assert_eq!(test.residual_df, Some(df), "{rep}");
+        assert!(
+            (statistic - t).abs() <= TOLERANCE * t.abs().max(1.0),
+            "{rep}, slope {slope}: score {statistic}, partial t {t}"
+        );
+        let exact = student_t_two_sided_probability(t, df);
+        // An error of δ in t moves the tail by at most a factor (1 + t²)δ.
+        let tolerance = test.p_value_relative_error + (1.0 + t * t) * TOLERANCE;
+        assert!(
+            (p - exact).abs() <= tolerance * exact,
+            "{rep}, slope {slope}: p-value {p:e}, exact {exact:e}"
+        );
+    }
+}
+
+/// The three rows of `s(x)` for labels drawn from the log-odds `eta`: the first
+/// and second class against the last, and all classes at once. Two classes have
+/// one row.
+fn multinomial_rows(
+    seed: u64,
+    labels: &[&str],
+    eta: impl Fn(f64) -> Vec<f64>,
+) -> Vec<SmoothTestResult> {
+    const TERM: &str = "s(x, bs='tps', k=8)";
+    let mut rng = CalibrationRng::new(0x3569_0000 ^ seed);
+    let rows = (0..300)
+        .map(|_| {
+            let x = rng.unit();
+            let weights: Vec<f64> = eta(x).into_iter().map(f64::exp).collect();
+            let mut left = rng.unit() * weights.iter().sum::<f64>();
+            let below = weights.iter().position(|weight| {
+                left -= weight;
+                left < 0.0
+            });
+            let label = labels[below.unwrap_or(labels.len() - 1)];
+            StringRecord::from(vec![x.to_string(), label.to_string()])
+        })
+        .collect();
+    let data = encode_recordswith_inferred_schema(vec!["x".to_string(), "y".to_string()], rows)
+        .expect("encode labels");
+    let config = FitConfig::default();
+    let model = fit_penalized_multinomial_formula(&MultinomialFitRequest {
+        init_lambda: 1.0,
+        max_iter: usize::MAX,
+        tol: 1e-8,
+        ..MultinomialFitRequest::new(&data, &format!("y ~ {TERM}"), &config)
+    })
+    .expect("multinomial fit");
+    let mut sorted = labels.to_vec();
+    sorted.sort_unstable();
+    assert_eq!(model.class_levels, sorted);
+    let class = |label: &&str| MultinomialSmoothContrast::Class(label.to_string());
+    let mut contrasts: Vec<_> = sorted[..labels.len() - 1].iter().map(class).collect();
+    if labels.len() > 2 {
+        contrasts.push(MultinomialSmoothContrast::Joint);
+    }
+    let table = model.smooth_significance().expect("significance table");
+    let test = |contrast| {
+        let row = table.iter().find(|row| row.contrast == contrast && row.term_label == TERM);
+        let row = row.unwrap_or_else(|| panic!("no row for {contrast:?}"));
+        row.test.clone().unwrap_or_else(|reason| panic!("{contrast:?}: {}", reason.label()))
+    };
+    contrasts.into_iter().map(test).collect()
+}
+
+/// The p-values of 400 fits, by row.
+fn multinomial_p_values(
+    seed: u64,
+    labels: &[&str],
+    eta: impl Fn(f64) -> Vec<f64> + Send + Sync,
+) -> Vec<Vec<f64>> {
+    let fits = replicate(400, |rep| multinomial_rows(seed ^ rep, labels, &eta));
+    (0..fits[0].len()).map(|row| fits.iter().map(|rows| rows[row].p_value).collect()).collect()
+}
+
+fn assert_uniform_in_both_tails(what: &str, p_values: &[f64]) {
+    assert_uniform(what, p_values, 3.0, 0.01);
+    let flipped: Vec<f64> = p_values.iter().map(|p| 1.0 - p).collect();
+    assert_uniform(&format!("{what}, upper tail"), &flipped, 3.0, 0.01);
+}
+
+#[test]
+fn multinomial_binary_smooth_score_row_is_two_tailed_calibrated_under_the_null() {
+    let rows = multinomial_p_values(0, &["hi", "lo"], |_| vec![0.0; 2]);
+    assert_uniform_in_both_tails("two classes", &rows[0]);
+}
+
+#[test]
+fn multinomial_three_class_smooth_score_rows_are_calibrated_under_the_global_null() {
+    let rows = multinomial_p_values(1 << 32, &["a", "b", "c"], |_| vec![0.0; 3]);
+    for (what, row) in ["class a", "class b", "all classes"].iter().zip(&rows) {
+        assert_uniform_in_both_tails(what, row);
+    }
+}
+
+/// `x` moves only class `b`, so the row of `a` against `c` is a null, although
+/// the penalty couples it to `b`.
+#[test]
+fn multinomial_class_row_is_calibrated_when_only_another_class_moves() {
+    let eta = |x: f64| vec![0.0, 1.5 * (TAU * x).sin(), 0.0];
+    let rows = multinomial_p_values(2 << 32, &["a", "b", "c"], eta);
+    let power = [1, 2].map(|row| rejection_rate(&rows[row], 0.05));
+    assert!(power.iter().all(|&power| power >= 0.5), "class b and joint power {power:?}");
+    assert_uniform_in_both_tails("class a", &rows[0]);
+}
+
+/// Other names for the same classes make another class the reference. The joint
+/// row is a property of the fitted distribution, so it stays.
+#[test]
+fn multinomial_joint_row_is_invariant_to_the_reference_class() {
+    let eta = |x: f64| vec![0.0, 0.375 * (TAU * x).sin(), 0.0];
+    let drifts = replicate(8, |rep| {
+        let [first, second] = [["a", "b", "c"], ["b", "c", "a"]]
+            .map(|labels| multinomial_rows((3 << 32) ^ rep, &labels, eta).remove(2));
+        let drift = |a: f64, b: f64| (a - b).abs() / a.abs().max(1.0);
+        [drift(first.statistic, second.statistic), drift(first.ref_df, second.ref_df)]
+    });
+    assert!(drifts.iter().flatten().all(|&drift| drift <= 1e-3), "{drifts:?}");
+}
+
+/// The corrected p-value of `mean = null` for eight exponential times, against
+/// the exact null. The likelihood in the mean is not in canonical form, so the
+/// correction moves the plain root, which rejects too often at this size.
+#[test]
+fn skovgaard_rstar_corrected_pvalue_is_calibrated_under_the_null() {
+    const NULL: f64 = 1.3;
+    let mut largest_move = 0.0_f64;
+    assert_coverage("corrected root", 0x1891_5C_07_A0_00, 4000, |rng| {
+        let times: [f64; 8] = std::array::from_fn(|_| -rng.unit().ln() * NULL);
+        let n = times.len() as f64;
+        let mean = times.iter().sum::<f64>() / n;
+        let information = n / (mean * mean);
+        let score = |time: f64| (time / mean - 1.0) / mean;
+        let gain = |time: f64| (NULL / mean).ln() + time / NULL - time / mean;
+        let input = ScalarSkovgaardInput {
+            theta_hat: mean,
+            theta_null: NULL,
+            lr_statistic: 2.0 * n * ((NULL / mean).ln() + mean / NULL - 1.0),
+            observed_info: information,
+            expected_info: information,
+            loglik_covariance: n * (1.0 / NULL - 1.0 / mean),
+            empirical_info: times.iter().map(|&time| score(time).powi(2)).sum(),
+            empirical_loglik_covariance: times.iter().map(|&t| score(t) * gain(t)).sum(),
+        };
+        let result = scalar_skovgaard_r_star(&input).expect("a correction for a continuous sample");
+        largest_move = largest_move.max((result.r_star - result.r).abs());
+        let kept = |alpha: f64| Interval { lower: alpha, upper: 1.0, claim: 1.0 - alpha };
+        (result.p_value_corrected, ALPHAS.map(kept).to_vec())
+    });
+    assert!(largest_move > 1e-6, "the correction never moved the root");
+}

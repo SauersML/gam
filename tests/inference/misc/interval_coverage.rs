@@ -1,0 +1,401 @@
+//! Coverage of the intervals a prediction reports, for the mean and for a new
+//! observation (#1870, #1871, #1875, #1878, #1891).
+
+use crate::common::coverage::{
+    Interval, LEVELS, assert_coverage, grid, interior_row, pick, smooth, wave,
+};
+use crate::common::{
+    cli_fit, cli_predict, config, dataset, fit_standard, read_column, write_csv,
+};
+use csv::StringRecord;
+use gam::families::multinomial::{
+    MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
+    predict_multinomial_formula_with_intervals, predict_multinomial_formula_with_intervals_in_mode,
+};
+use gam::test_support::calibration::{CalibrationRng, standard_normal_quantile};
+use gam::test_support::rng::Distributions;
+use gam::{FitConfig, StandardFitResult, encode_recordswith_inferred_schema};
+use gam_math::special::logistic;
+use gam_predict::{
+    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
+};
+use ndarray::Array1;
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    Mean,
+    NewObservation,
+}
+
+/// The intervals at training row `row`, one for each level.
+fn intervals(
+    fit: &StandardFitResult,
+    row: usize,
+    levels: &[f64],
+    mode: InferenceCovarianceMode,
+    target: Target,
+) -> Vec<Interval> {
+    let family = fit.fit.likelihood_family.clone().expect("likelihood family");
+    let offset = Array1::zeros(fit.design.design.nrows());
+    let at_level = |&level: &f64| {
+        let options = PredictUncertaintyOptions {
+            confidence_level: level,
+            covariance_mode: mode,
+            includeobservation_interval: target == Target::NewObservation,
+            ..PredictUncertaintyOptions::default()
+        };
+        let result = predict_gamwith_uncertainty(
+            fit.design.design.clone(),
+            fit.fit.beta.view(),
+            offset.view(),
+            family.clone(),
+            &fit.fit,
+            &options,
+        )
+        .expect("prediction");
+        if target == Target::Mean {
+            let (lower, upper) = (result.mean_lower[row], result.mean_upper[row]);
+            return Interval { lower, upper, claim: level };
+        }
+        let at = |values: Option<Array1<f64>>| values.expect("predictive interval")[row];
+        Interval {
+            lower: at(result.observation_lower),
+            upper: at(result.observation_upper),
+            claim: at(result.observation_content),
+        }
+    };
+    levels.iter().map(at_level).collect()
+}
+
+/// Two smooths, because one alone takes the spline scan and not the dense path.
+fn assert_gaussian_coverage(
+    seed: u64,
+    design_seed: u64,
+    mode: InferenceCovarianceMode,
+    target: Target,
+) {
+    const NOISE: f64 = 0.30;
+    let mut design = CalibrationRng::new(design_seed);
+    let mut column = || -> Vec<f64> { (0..160).map(|_| design.unit()).collect() };
+    let (x1, x2) = (column(), column());
+    let inner = |x: f64| 0.1 < x && x < 0.9;
+    let interior: Vec<usize> = (0..160).filter(|&i| inner(x1[i]) && inner(x2[i])).collect();
+    assert_coverage(&format!("{target:?}, {mode:?} covariance"), seed, 120, |rng| {
+        let first = smooth(rng, -1.0..1.0, 0.6..1.4, 0.6..1.4);
+        let second = wave(rng, 0.6..1.4, 0.6..1.4);
+        let mean: Vec<f64> = x1.iter().zip(&x2).map(|(&a, &b)| first(a) + second(b)).collect();
+        let y: Vec<f64> = mean.iter().map(|mean| mean + NOISE * rng.normal()).collect();
+        let data = dataset(&[("x1", &x1), ("x2", &x2), ("y", &y)]);
+        let fit = fit_standard("y ~ s(x1) + s(x2)", &data, &config("gaussian"));
+        let row = interior[pick(rng, interior.len())];
+        let intervals = intervals(&fit, row, &LEVELS, mode, target);
+        for (interval, level) in intervals.iter().zip(LEVELS) {
+            assert!((interval.claim - level).abs() <= 1e-12, "{interval:?} at level {level}");
+        }
+        let noise = if target == Target::Mean { 0.0 } else { NOISE * rng.normal() };
+        (mean[row] + noise, intervals)
+    });
+}
+
+/// The conditional band ignores that the smoothing parameters are estimated
+/// (#1870); the corrected one is what users get (#1871).
+#[test]
+fn gaussian_mean_band_covers_truth_under_both_covariance_modes() {
+    for mode in [
+        InferenceCovarianceMode::Conditional,
+        InferenceCovarianceMode::SmoothingCorrected,
+    ] {
+        assert_gaussian_coverage(0x1891_C0_7A_9E_5D, 0x1891_DE_517_C0, mode, Target::Mean);
+    }
+}
+
+#[test]
+fn gaussian_predictive_interval_covers_new_observation_at_nominal() {
+    let mode = InferenceCovarianceMode::SmoothingCorrected;
+    assert_gaussian_coverage(0x1891_9E_D1_C7_10, 0x1891_DE_517_B1, mode, Target::NewObservation);
+}
+
+/// `y ~ s(x)` on a grid, with a mean `inverse_link(eta(x))`.
+struct Case {
+    family: &'static str,
+    target: Target,
+    seed: u64,
+    rows: usize,
+    replications: usize,
+    center: Range<f64>,
+    amplitude: Range<f64>,
+    frequency: Range<f64>,
+    inverse_link: fn(f64) -> f64,
+    draw: fn(f64, &mut CalibrationRng) -> f64,
+    levels: &'static [f64],
+}
+
+fn bernoulli(p: f64, rng: &mut CalibrationRng) -> f64 {
+    if rng.unit() < p { 1.0 } else { 0.0 }
+}
+
+const POISSON: Case = Case {
+    family: "poisson",
+    target: Target::NewObservation,
+    seed: 0x1891_A0_15_50_FF,
+    rows: 240,
+    replications: 120,
+    center: 1.1..2.1,
+    amplitude: 0.45..0.9,
+    frequency: 0.7..1.4,
+    inverse_link: f64::exp,
+    draw: |mu, rng| rng.poisson(mu) as f64,
+    levels: &LEVELS,
+};
+
+impl Case {
+    fn assert_coverage(self) {
+        let x = grid(self.rows);
+        let what = format!("{}, {:?}", self.family, self.target);
+        assert_coverage(&what, self.seed, self.replications, |rng| {
+            let (center, amplitude) = (self.center.clone(), self.amplitude.clone());
+            let eta = smooth(rng, center, amplitude, self.frequency.clone());
+            let mean: Vec<f64> = x.iter().map(|&x| (self.inverse_link)(eta(x))).collect();
+            let y: Vec<f64> = mean.iter().map(|&mean| (self.draw)(mean, rng)).collect();
+            let data = dataset(&[("x", &x), ("y", &y)]);
+            let fit = fit_standard("y ~ s(x)", &data, &config(self.family));
+            let row = interior_row(rng, self.rows);
+            let truth = match self.target {
+                Target::Mean => mean[row],
+                Target::NewObservation => (self.draw)(mean[row], rng),
+            };
+            let mode = InferenceCovarianceMode::SmoothingCorrected;
+            (truth, intervals(&fit, row, self.levels, mode, self.target))
+        });
+    }
+}
+
+#[test]
+fn poisson_glm_mean_band_covers_truth_at_nominal() {
+    Case {
+        target: Target::Mean,
+        seed: 0x1891_B0_15_50_A0,
+        rows: 250,
+        replications: 150,
+        amplitude: 0.4..1.0,
+        frequency: 0.7..1.5,
+        ..POISSON
+    }
+    .assert_coverage();
+}
+
+#[test]
+fn binomial_glm_response_band_covers_truth_at_nominal() {
+    Case {
+        family: "binomial",
+        target: Target::Mean,
+        seed: 0x1891_B1_C0DE_A11,
+        rows: 250,
+        replications: 150,
+        center: -0.6..0.6,
+        amplitude: 0.7..1.6,
+        frequency: 0.7..1.5,
+        inverse_link: logistic,
+        draw: bernoulli,
+        ..POISSON
+    }
+    .assert_coverage();
+}
+
+// A symmetric band has the right width and still misses in each tail of a skewed
+// response (#817, #1193, #1194). The ends of a discrete band are atoms, so it
+// holds more than its level; it is held to the content it reports.
+
+/// Means of 1 to 20, where the counts are coarse.
+#[test]
+fn poisson_predictive_interval_covers_new_observation_at_nominal() {
+    POISSON.assert_coverage();
+}
+
+#[test]
+fn negative_binomial_predictive_interval_covers_new_observation_at_nominal() {
+    Case {
+        family: "negative-binomial",
+        seed: 0x1891_DB_D1_59_A0,
+        center: 1.2..2.1,
+        amplitude: 0.4..0.8,
+        draw: |mu, rng| {
+            let rate = rng.gamma(6.0, mu / 6.0);
+            rng.poisson(rate) as f64
+        },
+        ..POISSON
+    }
+    .assert_coverage();
+}
+
+#[test]
+fn gamma_predictive_interval_covers_new_observation_at_nominal() {
+    Case {
+        family: "gamma",
+        seed: 0x1891_6A_33A_C0,
+        center: 0.6..1.6,
+        amplitude: 0.35..0.7,
+        draw: |mu, rng| rng.gamma(4.0, mu / 4.0),
+        ..POISSON
+    }
+    .assert_coverage();
+}
+
+#[test]
+fn beta_predictive_interval_covers_new_observation_at_nominal() {
+    Case {
+        family: "beta",
+        seed: 0x1891_BE_7A_C0DE,
+        center: -0.5..0.5,
+        inverse_link: logistic,
+        draw: |mu, rng| rng.beta(12.0 * mu, 12.0 * (1.0 - mu)),
+        ..POISSON
+    }
+    .assert_coverage();
+}
+
+#[test]
+fn tweedie_predictive_interval_covers_new_observation_at_nominal() {
+    Case {
+        family: "tweedie(p=1.5)",
+        seed: 0x1891_7E_ED1E_00,
+        center: 0.7..1.6,
+        amplitude: 0.35..0.7,
+        draw: |mu, rng| rng.tweedie(mu, 1.5, 0.6),
+        ..POISSON
+    }
+    .assert_coverage();
+}
+
+/// From level 0.8 up every set here is `{0, 1}`, which cannot miss. At these
+/// levels most are a single class, which can.
+#[test]
+fn binomial_predictive_interval_covers_new_observation_at_nominal() {
+    Case {
+        family: "binomial",
+        seed: 0x1891_B1_00_C0DE,
+        center: -0.6..0.6,
+        inverse_link: logistic,
+        draw: bernoulli,
+        levels: &[0.2, 0.35, 0.5],
+        ..POISSON
+    }
+    .assert_coverage();
+}
+
+/// A log-σ smooth that is flattened (#1561) gives intervals that are too short
+/// where the noise is large. Only a saved model predicts with a noise formula, so
+/// this goes through the CLI.
+#[test]
+fn location_scale_predictive_interval_covers_new_observation_at_nominal() {
+    let folder = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| folder.path().join(name);
+    let (train, model, out) = (path("train.csv"), path("model.gam"), path("predicted.csv"));
+    let x = grid(120);
+    let z = |level: f64| standard_normal_quantile(0.5 + level / 2.0);
+    assert_coverage("location-scale", 0x1891_1_0C5_CA1E, 40, |rng| {
+        let mean = smooth(rng, -0.5..0.5, 0.8..1.6, 0.7..1.5);
+        let log_sigma = smooth(rng, -1.4..-0.8, 0.4..0.8, 0.7..1.5);
+        let observe = |x: f64, rng: &mut CalibrationRng| {
+            mean(x) + log_sigma(x).exp() * rng.normal()
+        };
+        let y: Vec<f64> = x.iter().map(|&x| observe(x, rng)).collect();
+        write_csv(&train, &[("x", &x), ("y", &y)]);
+        let options = ["--predict-noise", "s(x)", "--family", "gaussian"];
+        cli_fit(&train, "y ~ s(x)", &options, &model);
+        cli_predict(&model, &train, &["--uncertainty", "--level", "0.95"], &out);
+
+        let row = interior_row(rng, x.len());
+        let at = |column: &str| read_column(&out, column)[row];
+        let center = at("posterior_mean");
+        let width = at("posterior_mean_upper") - at("posterior_mean_lower");
+        let sigma = at("noise_scale");
+        assert!(sigma > 0.0, "noise scale {sigma}");
+        let spread = (width / (2.0 * z(0.95))).hypot(sigma);
+        let interval = |level: f64| {
+            let half = z(level) * spread;
+            Interval { lower: center - half, upper: center + half, claim: level }
+        };
+        (observe(x[row], rng), LEVELS.map(interval).to_vec())
+    });
+}
+
+/// A two-class fit to 240 labels with a smooth log-odds, and that log-odds.
+fn two_class_fit(
+    rng: &mut CalibrationRng,
+) -> (MultinomialSavedModel, impl Fn(f64) -> f64 + use<>) {
+    let eta = smooth(rng, -0.3..0.3, 0.5..1.0, 0.7..1.4);
+    let row = |x: f64| {
+        let label = if rng.unit() < logistic(eta(x)) { "hi" } else { "lo" };
+        StringRecord::from(vec![x.to_string(), label.to_string()])
+    };
+    let rows = grid(240).into_iter().map(row).collect();
+    let data = encode_recordswith_inferred_schema(vec!["x".to_string(), "y".to_string()], rows)
+        .expect("encode labels");
+    let config = FitConfig::default();
+    let model = fit_penalized_multinomial_formula(&MultinomialFitRequest {
+        init_lambda: 1.0,
+        max_iter: usize::MAX,
+        tol: 1e-8,
+        ..MultinomialFitRequest::new(&data, "y ~ s(x, bs='tps', k=8)", &config)
+    })
+    .expect("multinomial fit");
+    (model, eta)
+}
+
+#[test]
+fn multinomial_mean_prediction_interval_covers_true_probability_at_nominal() {
+    let x = grid(240);
+    assert_coverage("multinomial", 0x1891_A17_1_C0DE, 80, |rng| {
+        let (model, eta) = two_class_fit(rng);
+        let class = model.class_levels.iter().position(|c| c == "hi").expect("class");
+        let x = x[interior_row(rng, x.len())];
+        let point = dataset(&[("x", &[x])]);
+        let interval = |level: f64| {
+            let band = predict_multinomial_formula_with_intervals(&model, &point, level)
+                .expect("multinomial intervals");
+            let (lower, upper) = (band.mean_lower[[0, class]], band.mean_upper[[0, class]]);
+            Interval { lower, upper, claim: level }
+        };
+        (logistic(eta(x)), LEVELS.map(interval).to_vec())
+    });
+}
+
+/// A hit count cannot tell a band that carries the uncertainty of the smoothing
+/// parameters from one that covers by accident. The corrected band must be wider
+/// at most points, contain the conditional one, and be the default (#2612).
+#[test]
+fn multinomial_conditional_band_is_narrower_than_the_corrected_band() {
+    use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
+    let (model, _) = two_class_fit(&mut CalibrationRng::new(0x1891_A17_1_C0DE ^ 0x2612));
+    assert!(model.smoothing_correction_flat.is_some(), "the fit kept no correction");
+    let points = dataset(&[("x", &grid(21))]);
+    let band = |mode| {
+        predict_multinomial_formula_with_intervals_in_mode(&model, &points, 0.95, mode)
+            .expect("multinomial intervals")
+    };
+    let (conditional, corrected) = (band(Conditional), band(SmoothingCorrected));
+    let default = predict_multinomial_formula_with_intervals(&model, &points, 0.95)
+        .expect("multinomial intervals");
+    assert_eq!(conditional.covariance_source, Conditional);
+    assert_eq!(corrected.covariance_source, SmoothingCorrected);
+    assert_eq!(default.covariance_source, SmoothingCorrected);
+
+    let mut wider = 0;
+    for (at, &narrow) in conditional.standard_error.indexed_iter() {
+        let wide = corrected.standard_error[at];
+        assert!(wide >= narrow - 1e-15, "{at:?}: {wide} against {narrow}");
+        wider += usize::from(wide > narrow);
+        let inner = [conditional.mean_lower[at], conditional.mean_upper[at]];
+        let outer = [corrected.mean_lower[at], corrected.mean_upper[at]];
+        assert!(
+            outer[0] <= inner[0] + 1e-12 && inner[1] <= outer[1] + 1e-12,
+            "{at:?}: {outer:?} does not contain {inner:?}"
+        );
+        // The ends come from the log-odds, so none is clamped to 0 or 1.
+        assert!(outer[0] > 0.0 && outer[1] < 1.0 && inner[0] <= inner[1], "{at:?}: {outer:?}");
+        assert!(inner[0] > 0.0 && inner[1] < 1.0 && outer[0] <= outer[1], "{at:?}: {inner:?}");
+    }
+    assert!(2 * wider > conditional.standard_error.len(), "wider at only {wider} points");
+}

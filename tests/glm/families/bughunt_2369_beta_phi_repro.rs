@@ -2,7 +2,7 @@
 //! a pure-parametric `y ~ x` with no smooth and no penalty.
 
 use crate::common::{config, dataset};
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitResult, fit_from_formula, init_parallelism};
 
 use gam_math::special::logistic;

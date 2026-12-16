@@ -26,7 +26,7 @@
 //! deterministic TestRng so the test is reproducible with no Python.
 
 use crate::common::{dataset, fit_standard};
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::FitConfig;
 
 /// Build the issue's gamma/log DGP at `seed`, returning the encoded dataset.

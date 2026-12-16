@@ -16,7 +16,7 @@
 //! Tsang gamma → beta sampler).
 
 use crate::common::{config, dataset, fit_standard};
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::init_parallelism;
 
 use gam_math::special::logistic;

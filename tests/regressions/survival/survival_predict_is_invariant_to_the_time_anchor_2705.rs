@@ -210,7 +210,7 @@ fn fit_at_anchor(
     let cli_data_path = dir.join(format!("predict_{tag}.csv"));
     let cli_output_path = dir.join(format!("prediction_{tag}.csv"));
     write_cli_predict_rows(&cli_data_path);
-    cli_predict(&model_path, &cli_data_path, &cli_output_path);
+    cli_predict(&model_path, &cli_data_path, &[], &cli_output_path);
     let cli_surface = read_cli_survival(&cli_output_path);
 
     (result.survival, cli_surface, beta)

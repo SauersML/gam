@@ -130,8 +130,8 @@ fn pole_and_equator_spread(radians: bool, pole_lat_rad: f64) -> (f64, f64) {
 
     cli_fit(&train_path, formula, &["--family", "gaussian"], &model_path);
 
-    cli_predict(&model_path, &pole_path, &pole_out);
-    cli_predict(&model_path, &equator_path, &equator_out);
+    cli_predict(&model_path, &pole_path, &[], &pole_out);
+    cli_predict(&model_path, &equator_path, &[], &equator_out);
 
     let pole = read_prediction_means(&pole_out);
     let equator = read_prediction_means(&equator_out);

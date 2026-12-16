@@ -9,10 +9,8 @@
 //! uncertainty-bearing field maps to a registered target. The audit GATES
 //! themselves are standing integration binaries so a single miscompiled gate
 //! cannot take down the whole grouped `quality` binary:
-//!   * the credible-band / predictive gates: `tests/sbc_*.rs`, including the
-//!     parameterized per-family predictive-interval sweep
-//!     `tests/sbc_family_predictive_interval_coverage.rs` (Poisson, Negative-
-//!     Binomial, Gamma, Beta, Tweedie, Binomial);
+//!   * the credible-band / predictive gates: `tests/inference/misc/interval_coverage.rs`
+//!     and `tests/survival/survival/survival_interval_coverage.rs`;
 //!   * conformal intervals: `tests/misc/predict/full_conformal_predict_route_quality.rs`;
 //!   * the ALO/LOO predictive SE (#1869): `tests/quality/families/quality_vs_loo_psis_gaussian_smooth.rs`,
 //!     `quality_vs_brute_force_loo_binomial_logit.rs`, `quality_vs_brute_force_loo_poisson_log.rs`,

@@ -54,7 +54,7 @@ fn constrained_fit(n: usize, scale: f64, mode_tolerance: f64, controls: &[&str])
         &path("probe.csv"),
         &[("x", &[0.0, 0.8, 0.5, 0.5]), ("x2", &[0.4, 0.4, 0.0, 1.0]), ("y", &[0.0; 4])],
     );
-    cli_predict(&path("model.json"), &path("probe.csv"), &path("pred.csv"));
+    cli_predict(&path("model.json"), &path("probe.csv"), &[], &path("pred.csv"));
     let mean = read_column(&path("pred.csv"), "posterior_mean");
     assert_eq!(mean.len(), 4);
     let slope = (mean[1] - mean[0]) / 0.8;

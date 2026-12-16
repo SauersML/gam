@@ -31,7 +31,7 @@
 //! `beta_phi_smooth_plus_parametric`.
 
 use crate::common::{config, dataset, fit_standard};
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::init_parallelism;
 
 const N: usize = 800;

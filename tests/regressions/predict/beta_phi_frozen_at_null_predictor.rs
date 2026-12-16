@@ -38,7 +38,7 @@
 use crate::common::{config, fit_standard};
 use crate::regressions::misc::beta_generative_noise_ignores_estimated_phi::encode;
 use crate::regressions::misc::beta_phi_reported_at_fitted_eta::predict_eta;
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::init_parallelism;
 
 // ----- deterministic sampling primitives (no external RNG crate) -----

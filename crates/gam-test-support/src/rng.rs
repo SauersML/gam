@@ -1,10 +1,10 @@
 //! The seeded generator test data is drawn from.
 
+use crate::calibration::CalibrationRng;
 use gam_linalg::utils::splitmix64;
 use std::f64::consts::TAU;
 
-/// SplitMix64 with the distributions the tests need. One seed gives the same
-/// data on every platform.
+/// SplitMix64. One seed gives the same data on every platform.
 #[derive(Clone, Debug)]
 pub struct TestRng {
     state: u64,
@@ -29,14 +29,23 @@ impl TestRng {
         let radius = (-2.0 * self.unit().ln()).sqrt();
         radius * (TAU * self.unit()).cos()
     }
+}
+
+/// The distributions the tests need, from any source of uniforms and normals.
+pub trait Distributions {
+    /// Uniform on the open interval (0, 1).
+    fn unit(&mut self) -> f64;
+
+    /// Standard normal.
+    fn normal(&mut self) -> f64;
 
     /// Exponential with mean 1.
-    pub fn exponential(&mut self) -> f64 {
+    fn exponential(&mut self) -> f64 {
         -(1.0 - self.unit()).ln()
     }
 
     /// Poisson by Knuth's product of uniforms, so for small rates only.
-    pub fn poisson(&mut self, rate: f64) -> u64 {
+    fn poisson(&mut self, rate: f64) -> u64 {
         let floor = (-rate).exp();
         let mut product = self.unit();
         let mut count = 0;
@@ -48,7 +57,7 @@ impl TestRng {
     }
 
     /// Gamma(shape, scale) by Marsaglia–Tsang.
-    pub fn gamma(&mut self, shape: f64, scale: f64) -> f64 {
+    fn gamma(&mut self, shape: f64, scale: f64) -> f64 {
         if shape < 1.0 {
             let boosted = self.gamma(shape + 1.0, scale);
             return boosted * self.unit().powf(1.0 / shape);
@@ -64,14 +73,14 @@ impl TestRng {
         }
     }
 
-    pub fn beta(&mut self, a: f64, b: f64) -> f64 {
+    fn beta(&mut self, a: f64, b: f64) -> f64 {
         let (left, right) = (self.gamma(a, 1.0), self.gamma(b, 1.0));
         left / (left + right)
     }
 
     /// Tweedie with mean `mu`, power `p` in (1, 2) and dispersion `phi`: a
     /// Poisson number of Gamma jumps.
-    pub fn tweedie(&mut self, mu: f64, p: f64, phi: f64) -> f64 {
+    fn tweedie(&mut self, mu: f64, p: f64, phi: f64) -> f64 {
         let jumps = self.poisson(mu.powf(2.0 - p) / (phi * (2.0 - p)));
         let shape = (2.0 - p) / (p - 1.0);
         let scale = phi * (p - 1.0) * mu.powf(p - 1.0);
@@ -79,9 +88,29 @@ impl TestRng {
     }
 }
 
+impl Distributions for TestRng {
+    fn unit(&mut self) -> f64 {
+        TestRng::unit(self)
+    }
+
+    fn normal(&mut self) -> f64 {
+        TestRng::normal(self)
+    }
+}
+
+impl Distributions for CalibrationRng {
+    fn unit(&mut self) -> f64 {
+        self.uniform_open01()
+    }
+
+    fn normal(&mut self) -> f64 {
+        self.standard_normal()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::TestRng;
+    use super::{Distributions, TestRng};
 
     fn mean_and_variance(seed: u64, mut draw: impl FnMut(&mut TestRng) -> f64) -> (f64, f64) {
         const N: usize = 40_000;

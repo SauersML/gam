@@ -18,7 +18,7 @@
 //!     the next recycled-SE (#1875) from shipping unaudited.
 //!
 //! The registry deliberately lists surfaces that are gated by *other* files too
-//! (the six standing `tests/sbc_*.rs` gates, the conformal route quality test):
+//! (the interval-coverage tests, the conformal route quality test):
 //! the registry is the single index of what is audited and by which gate, not a
 //! second copy of those gates.
 
@@ -58,7 +58,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             },
             mode: AuditMode::CoverageSweep,
             guards: &[1870],
-            audited_by: "sbc_gaussian_mean_band_covariance_modes (Conditional arm)",
+            audited_by: "interval_coverage::gaussian_mean_band_covers_truth_under_both_covariance_modes",
         },
         CalibrationTarget {
             name: "eta_credible_band_smoothing_corrected",
@@ -67,8 +67,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             },
             mode: AuditMode::CoverageSweep,
             guards: &[1871],
-            audited_by: "sbc_gaussian_mean_band_covariance_modes (Preferred arm) \
-                         + sbc_gaussian_smooth_band_coverage",
+            audited_by: "interval_coverage::gaussian_mean_band_covers_truth_under_both_covariance_modes",
         },
         CalibrationTarget {
             name: "mean_credible_band_conditional",
@@ -77,8 +76,9 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             },
             mode: AuditMode::CoverageSweep,
             guards: &[1870, 1878],
-            audited_by: "sbc_gaussian_mean_band_covariance_modes (Conditional arm) \
-                         + sbc_glm_binomial_band_coverage + sbc_glm_poisson_band_coverage",
+            audited_by: "interval_coverage::gaussian_mean_band_covers_truth_under_both_covariance_modes \
+                         + binomial_glm_response_band_covers_truth_at_nominal \
+                         + poisson_glm_mean_band_covers_truth_at_nominal",
         },
         CalibrationTarget {
             name: "mean_credible_band_smoothing_corrected",
@@ -87,15 +87,14 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             },
             mode: AuditMode::CoverageSweep,
             guards: &[1871],
-            audited_by: "sbc_gaussian_smooth_band_coverage \
-                         + sbc_gaussian_mean_band_covariance_modes (Preferred arm)",
+            audited_by: "interval_coverage::gaussian_mean_band_covers_truth_under_both_covariance_modes",
         },
         // ---- Predictive (observation) intervals, per response family -----
         // `family_observation_band` (gam-predict lib.rs:2041) emits a predictive
         // interval Var(μ̂)+Var(Y|μ) for each family below. Gaussian is gated
         // (in-process + location-scale + conformal); the non-Gaussian families
         // are gated by the parameterized per-family predictive-interval sweep
-        // `sbc_family_predictive_interval_coverage`, which draws a genuinely NEW
+        // `interval_coverage`, which draws a genuinely NEW
         // family response and checks the skew-correct observation band covers it
         // (#817/#1193/#1194 skew + #1875/#1878 composition). `royston_parmar`
         // returns (None,None) (lib.rs:2261): it exposes NO predictive interval
@@ -106,56 +105,50 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             kind: SurfaceKind::PredictiveInterval,
             mode: AuditMode::CoverageSweep,
             guards: &[1875, 1878],
-            audited_by: "sbc_gaussian_predictive_interval_coverage \
-                         + sbc_location_scale_predictive_coverage",
+            audited_by: "interval_coverage::gaussian_predictive_interval_covers_new_observation_at_nominal \
+                         + location_scale_predictive_interval_covers_new_observation_at_nominal",
         },
         CalibrationTarget {
             name: "predictive_interval_poisson",
             kind: SurfaceKind::PredictiveInterval,
             mode: AuditMode::CoverageSweep,
             guards: &[1875, 817],
-            audited_by: "sbc_family_predictive_interval_coverage \
-                         (poisson_predictive_interval_covers_new_observation_at_nominal)",
+            audited_by: "interval_coverage::poisson_predictive_interval_covers_new_observation_at_nominal",
         },
         CalibrationTarget {
             name: "predictive_interval_negative_binomial",
             kind: SurfaceKind::PredictiveInterval,
             mode: AuditMode::CoverageSweep,
             guards: &[1875, 1193],
-            audited_by: "sbc_family_predictive_interval_coverage \
-                         (negative_binomial_predictive_interval_covers_new_observation_at_nominal)",
+            audited_by: "interval_coverage::negative_binomial_predictive_interval_covers_new_observation_at_nominal",
         },
         CalibrationTarget {
             name: "predictive_interval_tweedie",
             kind: SurfaceKind::PredictiveInterval,
             mode: AuditMode::CoverageSweep,
             guards: &[1875, 817],
-            audited_by: "sbc_family_predictive_interval_coverage \
-                         (tweedie_predictive_interval_covers_new_observation_at_nominal)",
+            audited_by: "interval_coverage::tweedie_predictive_interval_covers_new_observation_at_nominal",
         },
         CalibrationTarget {
             name: "predictive_interval_gamma",
             kind: SurfaceKind::PredictiveInterval,
             mode: AuditMode::CoverageSweep,
             guards: &[1875, 817],
-            audited_by: "sbc_family_predictive_interval_coverage \
-                         (gamma_predictive_interval_covers_new_observation_at_nominal)",
+            audited_by: "interval_coverage::gamma_predictive_interval_covers_new_observation_at_nominal",
         },
         CalibrationTarget {
             name: "predictive_interval_beta",
             kind: SurfaceKind::PredictiveInterval,
             mode: AuditMode::CoverageSweep,
             guards: &[1875, 1194],
-            audited_by: "sbc_family_predictive_interval_coverage \
-                         (beta_predictive_interval_covers_new_observation_at_nominal)",
+            audited_by: "interval_coverage::beta_predictive_interval_covers_new_observation_at_nominal",
         },
         CalibrationTarget {
             name: "predictive_interval_binomial",
             kind: SurfaceKind::PredictiveInterval,
             mode: AuditMode::CoverageSweep,
             guards: &[1875],
-            audited_by: "sbc_family_predictive_interval_coverage \
-                         (binomial_predictive_interval_covers_new_observation_at_nominal)",
+            audited_by: "interval_coverage::binomial_predictive_interval_covers_new_observation_at_nominal",
         },
         // Heteroscedastic location-scale predictive interval (#1561).
         CalibrationTarget {
@@ -163,7 +156,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             kind: SurfaceKind::PredictiveInterval,
             mode: AuditMode::CoverageSweep,
             guards: &[1561],
-            audited_by: "sbc_location_scale_predictive_coverage",
+            audited_by: "interval_coverage::location_scale_predictive_interval_covers_new_observation_at_nominal",
         },
         // Survival S(t|x) band (CLI-level mean_lower/mean_upper columns).
         CalibrationTarget {
@@ -173,7 +166,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             },
             mode: AuditMode::CoverageSweep,
             guards: &[1869, 1870, 1871],
-            audited_by: "sbc_survival_probability_band_coverage",
+            audited_by: "survival_interval_coverage::survival_probability_band_covers_truth_at_nominal",
         },
         // `SurvivalPredictResult::survival_se`/`eta_se` (#1891 follow-up): a
         // SEPARATE code path from `survival_probability_band` above — the
@@ -188,9 +181,8 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             },
             mode: AuditMode::CoverageSweep,
             guards: &[1891],
-            audited_by: "sbc_survival_prediction_se_coverage \
-                         (survival_posterior_mean_se_covers_true_survival_probability_at_nominal \
-                         + survival_location_scale_delta_method_se_covers_true_survival_probability_at_nominal)",
+            audited_by: "survival_interval_coverage::survival_posterior_mean_se_covers_true_survival_probability_at_nominal \
+                         + survival_location_scale_delta_method_se_covers_true_survival_probability_at_nominal",
         },
         // ---- Coefficient Wald/delta intervals -----------------------------
         CalibrationTarget {
@@ -237,8 +229,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             kind: SurfaceKind::TestPValue,
             mode: AuditMode::TestSizeCurve,
             guards: &[1872, 939],
-            audited_by: "sbc_skovgaard_rstar_size_curve \
-                         (skovgaard_rstar_corrected_pvalue_is_not_oversized_under_the_null) \
+            audited_by: "term_p_values::skovgaard_rstar_corrected_pvalue_is_calibrated_under_the_null \
                          + bug_hunt_smooth_significance_ref_df_floor_and_null_fpr_test",
         },
         // Summary smooth-term p-value (the variance-component score test) +
@@ -251,7 +242,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             mode: AuditMode::TestSizeCurve,
             guards: &[1873],
             audited_by: "bug_hunt_smooth_significance_ref_df_floor_and_null_fpr_test \
-                         + sbc_wood_smooth_test_family_size_curve",
+                         + term_p_values",
         },
         // Multinomial smooth-term score test (#1891 follow-up, #3569): the
         // shared variance-component score primitive evaluated at the softmax
@@ -263,11 +254,10 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             kind: SurfaceKind::TestPValue,
             mode: AuditMode::TestSizeCurve,
             guards: &[1891, 3569],
-            audited_by: "sbc_multinomial_smooth_significance_size_curve \
-                         (multinomial_binary_smooth_score_row_is_two_tailed_calibrated_under_the_null \
+            audited_by: "term_p_values::multinomial_binary_smooth_score_row_is_two_tailed_calibrated_under_the_null \
                          + multinomial_three_class_smooth_score_rows_are_calibrated_under_the_global_null \
                          + multinomial_class_row_is_calibrated_when_only_another_class_moves \
-                         + multinomial_joint_row_is_invariant_to_the_reference_class)",
+                         + multinomial_joint_row_is_invariant_to_the_reference_class",
         },
         // ---- Posterior surfaces ------------------------------------------
         // The ρ-posterior (smoothing-hyperparameter) adequacy diagnostic is a posterior
@@ -307,8 +297,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             },
             mode: AuditMode::CoverageSweep,
             guards: &[1891, 2612],
-            audited_by: "sbc_multinomial_prediction_interval_coverage \
-                         (multinomial_mean_prediction_interval_covers_true_probability_at_nominal)",
+            audited_by: "interval_coverage::multinomial_mean_prediction_interval_covers_true_probability_at_nominal",
         },
         CalibrationTarget {
             name: "multinomial_mean_prediction_interval_conditional",
@@ -317,8 +306,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             },
             mode: AuditMode::CoverageSweep,
             guards: &[1891, 2612],
-            audited_by: "sbc_multinomial_prediction_interval_coverage \
-                         (multinomial_conditional_band_is_narrower_than_the_corrected_band)",
+            audited_by: "interval_coverage::multinomial_conditional_band_is_narrower_than_the_corrected_band",
         },
     ]
 }

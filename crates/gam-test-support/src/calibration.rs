@@ -1201,7 +1201,7 @@ mod tests {
                 },
                 mode: AuditMode::CoverageSweep,
                 guards: &[1870, 1871],
-                audited_by: "sbc_gaussian_smooth_band_coverage",
+                audited_by: "interval_coverage",
             },
             CalibrationTarget {
                 name: "rho_posterior_adequacy",
