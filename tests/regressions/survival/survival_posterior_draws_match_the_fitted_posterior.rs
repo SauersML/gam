@@ -31,9 +31,9 @@ struct Row {
     x: f64,
 }
 
-/// Left-truncated, right-censored Weibull times whose rate depends on `x` and on
-/// the offset.
-fn rows(n: usize) -> Vec<Row> {
+/// Right-censored Weibull times whose rate depends on `x` and on the offset,
+/// observed from time zero or from a delayed entry.
+fn rows(n: usize, delayed_entry: bool) -> Vec<Row> {
     let mut state: u64 = 0x5EED_0F5E_7E57;
     let mut uniform = || {
         state = state
@@ -45,7 +45,7 @@ fn rows(n: usize) -> Vec<Row> {
         .map(|i| {
             let x = 2.0 * uniform() - 1.0;
             let offset = 0.8 * uniform();
-            let entry = 0.2 + uniform();
+            let entry = if delayed_entry { 0.2 + uniform() } else { 0.0 };
             let shape = 1.4;
             let rate = 0.4 * (0.5 * x + offset).exp();
             // The time to event given survival to entry.
@@ -90,7 +90,7 @@ fn fit(formula: &str, likelihood: &str, dataset: &EncodedDataset) -> FittedModel
 #[test]
 fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
     init_parallelism();
-    let rows = rows(60);
+    let rows = rows(60, true);
     let dataset = encode(&rows);
     let model = fit("Surv(entry, exit, event) ~ 1", "weibull", &dataset);
     let anchor = model
@@ -98,8 +98,8 @@ fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
         .survival_time_anchor
         .expect("a saved survival fit carries its anchor");
     assert!(
-        rows.iter().any(|r| r.entry > anchor) && anchor > 0.2,
-        "the anchor {anchor} must lie inside the entry times"
+        anchor.ln().abs() > 0.1,
+        "at the anchor {anchor} an uncentred time basis would go unnoticed"
     );
 
     // Moments of the shape k and the intercept α.
@@ -187,7 +187,7 @@ fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
 #[test]
 fn royston_parmar_draws_stay_in_the_fitted_cone() {
     init_parallelism();
-    let dataset = encode(&rows(300));
+    let dataset = encode(&rows(300, true));
     let model = fit("Surv(entry, exit, event) ~ x", "transformation", &dataset);
     let fit = model.unified().expect("a saved fit").clone();
     let covariates = 2; // the intercept and x
@@ -231,7 +231,7 @@ fn royston_parmar_draws_stay_in_the_fitted_cone() {
 #[test]
 fn competing_risks_draws_stay_in_the_fitted_cone() {
     init_parallelism();
-    let mut rows = rows(300);
+    let mut rows = rows(300, false);
     for (i, row) in rows.iter_mut().enumerate() {
         if row.event > 0.0 && i % 3 == 0 {
             row.event = 2.0;

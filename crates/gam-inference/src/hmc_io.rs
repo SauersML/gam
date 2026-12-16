@@ -361,7 +361,7 @@ mod tests {
     use crate::sample::PosteriorSampler;
     use gam_linalg::matrix::DesignMatrix;
     use gam_solve::model_types::InferenceCovarianceMode;
-    use ndarray::{Array1, Array2, Axis, array};
+    use ndarray::{Array1, Array2, array};
 
     /// The diagnostic along the eigenpairs of an assembled Hessian.
     fn laplace_directional_cubic_diagnostic(
