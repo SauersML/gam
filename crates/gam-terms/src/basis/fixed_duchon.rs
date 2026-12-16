@@ -2,8 +2,8 @@
 //!
 //! A formula smooth rotates its kernel columns into a chart of the data it is fitted on and stores
 //! that chart with the model (`BasisMetadata::Duchon::radial_reparam`). Here the columns are
-//! `Φ(t) = [α·K(t, C)·Z, P(t)]` and depend on the centers alone, so the design, its derivatives and
-//! the penalty describe one function whatever rows they are asked at.
+//! `Φ(t) = [α·K(t, C)·Z, P(t − origin)]` and depend on the centers alone, so the design, its
+//! derivatives and the penalty describe one function whatever rows they are asked at.
 
 use super::*;
 use rayon::prelude::*;
@@ -18,6 +18,9 @@ pub struct FixedDuchonBasis {
     z: Array2<f64>,
     /// The exponents of each free monomial, one per axis.
     monomials: Vec<Vec<usize>>,
+    /// Where the monomials are centered, as in a formula smooth: at the mean of the centers, or at
+    /// zero when an axis is closed.
+    origin: Array1<f64>,
 }
 
 enum Kernel {
@@ -157,6 +160,12 @@ impl FixedDuchonBasis {
                 on_all_axes
             })
             .collect();
+        let origin = match kernel {
+            Kernel::PerAxis { .. } => Array1::zeros(closed.len()),
+            Kernel::Power { .. } | Kernel::Blended { .. } => {
+                centers.sum_axis(Axis(0)) / centers.nrows() as f64
+            }
+        };
         Self {
             centers,
             closed,
@@ -164,6 +173,7 @@ impl FixedDuchonBasis {
             kernel,
             z,
             monomials,
+            origin,
         }
     }
 
@@ -289,11 +299,12 @@ impl FixedDuchonBasis {
                         0.0,
                         &mut kernel_block,
                     );
+                    let centered = &point - &self.origin;
                     for (exponents, mut partials) in
                         self.monomials.iter().zip(polynomials.rows_mut())
                     {
                         for (axes, partial) in axes.iter().zip(&mut partials) {
-                            *partial = monomial_partial(exponents, point, axes);
+                            *partial = monomial_partial(exponents, centered.view(), axes);
                         }
                     }
                     Ok::<(), BasisError>(())

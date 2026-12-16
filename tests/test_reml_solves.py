@@ -15,10 +15,10 @@ from gamfit import reml
 ROWS = 48
 
 
-def _design(phase: float = 0.0, *, constant: bool = True) -> Any:
+def _design(phase: float = 0.0) -> Any:
     t = np.arange(ROWS) / ROWS
-    columns = [t - 0.5, np.sin(4.0 * t + phase), np.cos(9.0 * t + 0.3 + phase)]
-    return np.stack([np.ones(ROWS)] * constant + columns, axis=1)
+    columns = [np.ones(ROWS), t - 0.5, np.sin(4.0 * t + phase), np.cos(9.0 * t + 0.3 + phase)]
+    return np.stack(columns, axis=1)
 
 
 def _response(columns: int = 1) -> Any:
@@ -35,10 +35,12 @@ PENALTY = np.array(
 WEIGHTS = 1.0 + 0.3 * np.sin(np.arange(ROWS))
 GATE = np.where(np.arange(ROWS) % 7 == 3, 0.0, 0.8 + 0.4 * np.cos(0.5 * np.arange(ROWS)))
 ONE = {"x": _design(), "y": _response(2), "penalty": PENALTY, "weights": WEIGHTS}
+#: What the first design cannot express.
+FAST = np.sin(np.outer(np.arange(ROWS) / ROWS, [14.0, 19.0, 25.0]))
 BLOCKS = {
-    "designs": [_design(), _design(1.1, constant=False)],
+    "designs": [_design(), FAST],
     "penalties": [PENALTY, np.diag([0.5, 1.0, 2.0])],
-    "y": _response(),
+    "y": _response() + FAST @ [[0.4], [-0.3], [0.2]],
     "weights": WEIGHTS,
 }
 OUTPUTS = ("lambda", "coefficients", "fitted", "reml_score", "edf")
@@ -100,6 +102,9 @@ def test_a_state_differentiates_every_output_by_every_input(
             if name in ("penalty", "penalties"):
                 # A penalty stays symmetric and keeps its null space.
                 direction = block @ (direction + direction.T) @ block
+            elif name == "by":
+                # A row of gate zero is not there; any other gate would bring it in.
+                direction *= block != 0.0
             shifted = []
             for sign in (1.0, -1.0):
                 moved = list(blocks)
@@ -231,8 +236,8 @@ def test_the_inputs_are_whatever_numpy_reads_as_numbers() -> None:
 @pytest.mark.parametrize(
     ("change", "error", "match"),
     [
-        ({"x": np.array([["a"]])}, TypeError, "argument 'x': expected real numbers"),
-        ({"x": _design() * 1j}, TypeError, "argument 'x': expected real numbers"),
+        ({"x": np.array([["a"]])}, TypeError, "expected real numbers, got an array of dtype <U1"),
+        ({"x": _design() * 1j}, TypeError, "expected real numbers, got an array of dtype complex"),
         ({"x": np.ones((2, 2, 2))}, ValueError, "x must be a matrix or a vector"),
         ({"x": np.ones((0, 4))}, ValueError, "x cannot be empty"),
         ({"y": np.where(np.arange(ROWS) == 5, np.nan, 1.0)}, ValueError, r"y\[5, 0\] must be fin"),
