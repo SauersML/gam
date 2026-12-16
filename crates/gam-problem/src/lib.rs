@@ -50,9 +50,6 @@ mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
 pub mod riemannian_retraction;
-// `ρ`-posterior certificate/escalation DATA types contract-downed (#1521) so
-// gam-solve can store/return them without a back-edge into gam-inference; the
-// computation stays UP in the monolith `inference::rho_posterior`.
 pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
@@ -64,9 +61,6 @@ pub mod schedule;
 // OTHER non-finite float structurally, naming its path (#2601).
 pub mod serde_extended_real;
 pub mod serde_finite;
-// #1521 contract-downs: pure-data carriers + caller-supplied sampler/verdict
-// traits so gam-solve can call up-tier work (NUTS sampling, topology verdicts)
-// without a back-edge into gam-inference/gam-sae; computation stays UP.
 pub mod laplace_sampler_contract;
 #[cfg(test)]
 mod projected_factor_cache_tests;

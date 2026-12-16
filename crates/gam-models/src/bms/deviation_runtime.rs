@@ -63,7 +63,7 @@ pub enum DeviationRuntimeError {
     NumericalFailure { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     DeviationRuntimeError {
         InvalidInput,
         DimensionMismatch,

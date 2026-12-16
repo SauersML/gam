@@ -5742,7 +5742,7 @@ impl SurvivalLocationScaleFamily {
                 // `(−log S)⁽⁵⁾ = −(log(1 − F))⁽⁵⁾`: the survival tower of the
                 // Bernoulli tail kernel, continued one step.
                 let neglog_survival_fifth = |eta: f64| {
-                    match gam_model_kernels::bernoulli_link::bernoulli_natural_log_fifth_derivatives(
+                    match crate::bernoulli_link::bernoulli_natural_log_fifth_derivatives(
                         eta,
                         inverse_link,
                     ) {

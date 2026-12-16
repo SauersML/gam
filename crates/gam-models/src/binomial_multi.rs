@@ -60,7 +60,7 @@ use crate::penalized_vector_glm::{
     PenalizedVectorGlmInputs, VectorGlmSolve, fit_penalized_vector_glm,
 };
 use crate::vector_response::{VectorLikelihood, validate_vector_likelihood_inputs};
-use gam_model_kernels::bernoulli_link::{
+use crate::bernoulli_link::{
     bernoulli_natural_jet, bernoulli_natural_observation,
 };
 use gam_problem::{FixedLambdaSolverStage, SeparableCellMeasure};

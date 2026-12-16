@@ -3802,23 +3802,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gam-model-kernels"
-version = "0.3.157"
-dependencies = [
- "gam-linalg",
- "gam-math",
- "gam-problem",
- "gam-runtime",
- "gam-solve",
- "gam-workspace-hack",
- "libm",
- "ndarray 0.17.2",
- "opt",
- "smallvec",
- "wide 1.5.0",
-]
-
-[[package]]
 name = "gam-models"
 version = "0.3.157"
 dependencies = [
@@ -3835,7 +3818,6 @@ dependencies = [
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
- "gam-model-kernels",
  "gam-predict",
  "gam-problem",
  "gam-row-macros",
@@ -3858,6 +3840,7 @@ dependencies = [
  "statrs 0.19.0",
  "tempfile",
  "thiserror 2.0.19",
+ "wide 1.5.0",
 ]
 
 [[package]]
@@ -3871,7 +3854,6 @@ dependencies = [
  "gam-inference",
  "gam-linalg",
  "gam-math",
- "gam-model-kernels",
  "gam-models",
  "gam-problem",
  "gam-runtime",

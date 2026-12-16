@@ -10,17 +10,10 @@ use ndarray::Array1;
 use std::ops::Range;
 use std::sync::Arc;
 
-// Moved to `gam-problem` (#1521 CustomFamily-cone inversion): the neutral,
-// dependency-free outer-objective + exact-derivative-order capability enums now
-// live in `crate::family_options` and are re-exported here so every
-// `custom_family::ExactNewtonOuterObjective` / `ExactOuterDerivativeOrder` path
-// keeps resolving byte-for-byte.
 pub use crate::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
 
-// The block-spec consistency validator is neutral (no `CustomFamily`
-// dependency), so it lives in `gam-problem`. Coefficient damping
-// deliberately has no model-level default: the custom-family solver derives
-// any transient shift from the current curvature and must converge the
+// Coefficient damping has no model-level default: the custom-family solver
+// derives any transient shift from the current curvature and must converge the
 // undamped score equation.
 pub use crate::validate_blockspec_consistency;
 

@@ -31,7 +31,7 @@ pub enum CubicCellKernelError {
     InsufficientMoments { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     CubicCellKernelError {
         InvalidInterval,
         InvalidCellShape,
@@ -2747,9 +2747,6 @@ fn non_affine_ladder_rules() -> &'static [(Vec<f64>, Vec<f64>)] {
     })
 }
 
-/// Nodes and weights of the `n`-point Gauss-Legendre rule on `[-1, 1]`;
-/// the canonical implementation lives in `gam-math` (previously
-/// triplicated across gam-terms / gam-model-kernels / gam-models).
 use gam_math::special::gauss_legendre as gauss_legendre_rule;
 
 /// Two-rule agreement certificate for the progressive ladder. `true` when

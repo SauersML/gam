@@ -28,7 +28,7 @@ pub enum ScaleDesignError {
     RowMaterializationFailed { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     ScaleDesignError {
         InvalidWeights,
         IncompatibleDimensions,

@@ -35,7 +35,7 @@ pub enum SurvivalMarginalSlopeError {
     UnsupportedConfiguration { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     SurvivalMarginalSlopeError {
         InvalidInput,
         IncompatibleDimensions,

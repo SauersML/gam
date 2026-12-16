@@ -2,12 +2,8 @@
 //!
 //! Family-agnostic helper that solves a single penalized WLS system
 //! `(XᵀWX + Σ λ_k S_k + ridge) β = Xᵀ W (target_eta − offset)` through the
-//! design operator's ridge-floored solve. Carved out of the gamlss family
-//! stack under #1521 because it carries no gamlss-specific type — its inputs are
-//! the lower-tier [`DesignMatrix`] / [`PenaltyMatrix`] primitives — and is
-//! consumed across families (gamlss block warm starts and the
-//! transformation-normal warm start). Error text is emitted as `String`
-//! verbatim, byte-identical to the previous `GamlssError`-coerced output.
+//! design operator's ridge-floored solve. Shared by the gamlss
+//! block warm starts and the transformation-normal warm start.
 
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::PenaltyMatrix;

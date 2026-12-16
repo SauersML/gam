@@ -21,7 +21,6 @@ gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-math = { path = "../gam-math", version = "=0.3.157" }
 gam-row-macros = { path = "../gam-row-macros", version = "=0.3.157" }
 opt.workspace = true
-gam-model-kernels = { path = "../gam-model-kernels", version = "=0.3.157" }
 gam-problem = { path = "../gam-problem", version = "=0.3.157" }
 gam-runtime = { path = "../gam-runtime", version = "=0.3.157" }
 gam-solve = { path = "../gam-solve", version = "=0.3.157" }
@@ -37,6 +36,7 @@ serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 smallvec = "1"
 statrs = "0.19.0"
 thiserror = "2.0.18"
+wide = "1.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cudarc.workspace = true

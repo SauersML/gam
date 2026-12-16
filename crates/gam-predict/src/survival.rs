@@ -12,18 +12,18 @@ use crate::interval_policy::ResponseIndex;
 /// (x_time_exit) is handled externally and is not part of this predictor.
 ///
 /// Both the inverse σ-link and the guarded q0 product are the canonical
-/// `gam_model_kernels::sigma_link` kernels shared with the fit engine: exact
+/// `gam_models::sigma_link` kernels shared with the fit engine: exact
 /// wherever the mathematical value is representable in `f64`, saturating only
 /// at the representability boundary itself.
 #[inline]
 fn survival_inverse_sigma_from_eta_log_sigma(eta_log_sigma: f64) -> f64 {
-    gam_model_kernels::sigma_link::exp_sigma_inverse_from_eta_scalar(eta_log_sigma)
+    gam_models::sigma_link::exp_sigma_inverse_from_eta_scalar(eta_log_sigma)
 }
 
 #[inline]
 fn survival_q0_and_inverse_sigma(eta_threshold: f64, eta_log_sigma: f64) -> (f64, f64) {
     (
-        gam_model_kernels::sigma_link::survival_q0_from_eta(eta_threshold, eta_log_sigma),
+        gam_models::sigma_link::survival_q0_from_eta(eta_threshold, eta_log_sigma),
         survival_inverse_sigma_from_eta_log_sigma(eta_log_sigma),
     )
 }

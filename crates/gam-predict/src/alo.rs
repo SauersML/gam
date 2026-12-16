@@ -2508,9 +2508,9 @@ fn compute_saved_location_scale_survival_alo(
     };
 
     let inv_sigma_entry =
-        eta_log_sigma_entry.mapv(gam_model_kernels::sigma_link::exp_sigma_inverse_from_eta_scalar);
+        eta_log_sigma_entry.mapv(gam_models::sigma_link::exp_sigma_inverse_from_eta_scalar);
     let inv_sigma_exit =
-        eta_log_sigma_exit.mapv(gam_model_kernels::sigma_link::exp_sigma_inverse_from_eta_scalar);
+        eta_log_sigma_exit.mapv(gam_models::sigma_link::exp_sigma_inverse_from_eta_scalar);
     let q_base_entry = -&eta_threshold_entry * &inv_sigma_entry;
     let q_base_exit = -&eta_threshold_exit * &inv_sigma_exit;
     let link_wiggle = runtime.link_wiggle.as_ref();
