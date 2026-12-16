@@ -490,6 +490,11 @@
   long step took it below zero, which no logit or Poisson weight can reach. The check now moves the
   logarithm of the weight.
 
+- **A learned link may predict some rows with near certainty.** With a sinh-arcsinh,
+  beta-logistic or blended link, a row whose predicted variance was below about 1e-81 made the
+  search for the link's shape and the smoothing parameters end with "Outer Hessian contains
+  non-finite entries". Such a row adds nothing to the fit and is now counted that way.
+
 - **Fits with many zeros or a flexible link are no longer refused for one distant integration node.**
   The correction for a skewed posterior looks at points far from the best fit. At a linear predictor
   beyond 700, a log link had no curvature there, and a beta-logistic or sinh-arcsinh link divided by
