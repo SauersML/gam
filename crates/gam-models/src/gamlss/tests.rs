@@ -4208,8 +4208,9 @@ impl Zz2155Problem {
             .map_err(|e| format!("wiggle design: {e}"))?;
         let mut curvature = Array1::<f64>::zeros(n);
         for row in 0..n {
-            let (_, m2, _) = base_family
-                .neglog_q_derivatives(base_family.y[row], base_family.weights[row], working_q[row])
+            let (y, weight) = (base_family.y[row], base_family.weights[row]);
+            let [_, m2, ..] = base_family
+                .loss_derivatives(y, weight, working_q[row], false)
                 .map_err(|e| format!("row curvature: {e}"))?;
             curvature[row] = if m2.is_finite() && m2 > 0.0 { m2 } else { 0.0 };
         }

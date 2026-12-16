@@ -75,31 +75,3 @@ pub(crate) fn gaussian_pack_wiggle_joint_symmetrichessian(
     mirror_upper_to_lower(&mut out);
     out
 }
-
-pub(crate) fn binomial_pack_mean_wiggle_joint_score(
-    score_eta: &Array1<f64>,
-    score_w: &Array1<f64>,
-) -> Array1<f64> {
-    let p_eta = score_eta.len();
-    let pw = score_w.len();
-    let mut out = Array1::<f64>::zeros(p_eta + pw);
-    out.slice_mut(s![0..p_eta]).assign(score_eta);
-    out.slice_mut(s![p_eta..p_eta + pw]).assign(score_w);
-    out
-}
-
-pub(crate) fn binomial_pack_mean_wiggle_joint_symmetrichessian(
-    h_eta_eta: &Array2<f64>,
-    h_eta_w: &Array2<f64>,
-    h_ww: &Array2<f64>,
-) -> Array2<f64> {
-    let p_eta = h_eta_eta.nrows();
-    let pw = h_ww.nrows();
-    let total = p_eta + pw;
-    let mut out = Array2::<f64>::zeros((total, total));
-    out.slice_mut(s![0..p_eta, 0..p_eta]).assign(h_eta_eta);
-    out.slice_mut(s![0..p_eta, p_eta..total]).assign(h_eta_w);
-    out.slice_mut(s![p_eta..total, p_eta..total]).assign(h_ww);
-    mirror_upper_to_lower(&mut out);
-    out
-}

@@ -1252,14 +1252,10 @@ pub(crate) fn binomial_mean_wiggle_hessian_operators_match_dense_derivatives() {
         .exact_newton_joint_hessian_workspace(&states, &specs)
         .expect("workspace")
         .expect("workspace available");
-    let h_columns = Array2::from_shape_fn((total, total), |(i, j)| if i == j { 1.0 } else { 0.0 });
-    let op_h = gam_problem::HyperOperator::mul_mat(
-        family
-            .bmw_static_hessian_operator(&states, Arc::new(x_eta.clone()))
-            .expect("static op")
-            .as_ref(),
-        &h_columns,
-    );
+    let op_h = workspace
+        .hessian_dense()
+        .expect("static H operator")
+        .expect("static H operator available");
     assert_close_matrix(&op_h, &dense_h, 1e-10, "static H operator");
     let hv = workspace
         .hessian_matvec(&dir_u)

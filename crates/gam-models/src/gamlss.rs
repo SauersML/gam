@@ -27,7 +27,7 @@
 //!                   exact-Newton Hessian workspaces.
 //!
 //! Pre-existing leaf concerns keep their own modules: `dispersion_family`,
-//! `binomial_q_derivs`, `binomial_q_coeffs`, `validation`,
+//! `binomial_q_derivs`, `validation`,
 //! `weighted_design_products`, `row_linalg`, and `joint_packing`.
 
 use gam_terms::basis::BasisOptions;
@@ -129,11 +129,6 @@ use binomial_q_derivs::{
     binomial_neglog_q_derivatives_dispatch, binomial_neglog_q_fourth_derivative_dispatch,
 };
 
-mod binomial_q_coeffs;
-use binomial_q_coeffs::{
-    hessian_coeff_fromobjective_q_terms, mean_wiggle_directional_coefficients,
-    mean_wiggle_second_directional_coefficients,
-};
 mod validation;
 use validation::{
     minimum_monotone_wiggle_knot_count, validate_binomial_location_scale_termspec,
@@ -160,7 +155,6 @@ use row_linalg::scale_matrix_rows;
 
 mod joint_packing;
 use joint_packing::{
-    binomial_pack_mean_wiggle_joint_score, binomial_pack_mean_wiggle_joint_symmetrichessian,
     gaussian_pack_joint_score, gaussian_pack_joint_symmetrichessian,
     gaussian_pack_wiggle_joint_score, gaussian_pack_wiggle_joint_symmetrichessian,
 };
