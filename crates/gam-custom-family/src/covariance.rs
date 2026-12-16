@@ -17,34 +17,30 @@ pub(crate) fn joint_observation_count(states: &[ParameterBlockState]) -> usize {
         .unwrap_or(0)
 }
 
-pub(crate) fn apply_joint_block_penalty(
+/// The gradient of the whole penalty at the coefficients `beta`.
+pub(crate) fn joint_penalty_gradient(
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
-    vector: &Array1<f64>,
-    diagonal_ridge: f64,
+    beta: &Array1<f64>,
     joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
 ) -> Array1<f64> {
-    let mut out = Array1::<f64>::zeros(vector.len());
-    apply_joint_block_penalty_into(
-        ranges,
-        s_lambdas,
-        vector,
-        diagonal_ridge,
-        &mut out,
-        joint_full_width,
-    );
+    let mut out = Array1::<f64>::zeros(beta.len());
+    apply_joint_penalty_curvature_into(ranges, s_lambdas, beta, 0.0, &mut out, joint_full_width);
+    if let Some(bundle) = joint_full_width {
+        bundle.add_pull_into(&mut out);
+    }
     out
 }
 
-/// In-place variant of [`apply_joint_block_penalty`]. Caller supplies the
-/// output buffer to eliminate per-call allocation.
+/// The Hessian of the whole penalty, plus the ridge, times `vector`. Caller
+/// supplies the output buffer to eliminate per-call allocation.
 ///
 /// Uses `fast_av_view_into` to write directly into the per-block slice of
 /// `out`, avoiding the per-block intermediate `Array1` from `fast_av`. At
 /// large scale this is invoked inside the PCG matvec closure (called
 /// once per CG iter, hundreds-to-thousands of times per outer iter per
 /// the perf-scout report).
-pub(crate) fn apply_joint_block_penalty_into(
+pub(crate) fn apply_joint_penalty_curvature_into(
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
     vector: &Array1<f64>,
@@ -69,7 +65,7 @@ pub(crate) fn apply_joint_block_penalty_into(
         if let Some(bundle) = joint_full_width
             && !bundle.is_empty()
         {
-            bundle.add_apply_into(vector.view(), out);
+            bundle.add_curvature_into(vector.view(), out);
         }
         return;
     }
@@ -87,7 +83,7 @@ pub(crate) fn apply_joint_block_penalty_into(
         if let Some(bundle) = joint_full_width
             && !bundle.is_empty()
         {
-            bundle.add_apply_into(vector.view(), out);
+            bundle.add_curvature_into(vector.view(), out);
         }
         return;
     }
@@ -140,7 +136,7 @@ pub(crate) fn apply_joint_block_penalty_into(
     if let Some(bundle) = joint_full_width
         && !bundle.is_empty()
     {
-        bundle.add_apply_into(vector.view(), out);
+        bundle.add_curvature_into(vector.view(), out);
     }
 }
 
@@ -846,7 +842,8 @@ pub(crate) fn joint_penalty_stationarity_score(
         offset += width;
     }
     let mut score = Array1::<f64>::zeros(total_p);
-    bundle.add_apply_into(beta.view(), &mut score);
+    bundle.add_curvature_into(beta.view(), &mut score);
+    bundle.add_pull_into(&mut score);
     Some(score)
 }
 

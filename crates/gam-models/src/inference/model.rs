@@ -2188,6 +2188,9 @@ impl SavedBaselineTimeWiggleRuntime {
 }
 
 impl SavedCompiledFlexBlock {
+    /// The contract every evaluation below relies on. It walks the whole span table,
+    /// so it runs once where a block enters: when a model is loaded or saved and when
+    /// a predictor is built, never per evaluated value.
     pub(crate) fn validate_exact_replay_contract(&self) -> Result<(), FittedModelError> {
         if self.kernel.is_empty() {
             return Err(FittedModelError::SchemaMismatch {
@@ -2386,7 +2389,6 @@ impl SavedCompiledFlexBlock {
         values: &Array1<f64>,
         derivative_order: usize,
     ) -> Result<Array2<f64>, FittedModelError> {
-        self.validate_exact_replay_contract()?;
         let (left_ep, right_ep) = self.support_interval()?;
         let mut out = Array2::<f64>::zeros((values.len(), self.basis_dim));
         for (row_idx, &value) in values.iter().enumerate() {
@@ -2437,11 +2439,6 @@ impl SavedCompiledFlexBlock {
             }
         }
         Ok(out)
-    }
-
-    pub fn breakpoints(&self) -> Result<Vec<f64>, FittedModelError> {
-        self.validate_exact_replay_contract()?;
-        Ok(self.breakpoints.clone())
     }
 
     /// The span holding `value`; an interior breakpoint belongs to the span on
@@ -2528,7 +2525,6 @@ impl SavedCompiledFlexBlock {
         basis_idx: usize,
         value: f64,
     ) -> Result<crate::cubic_cell_kernel::LocalSpanCubic, FittedModelError> {
-        self.validate_exact_replay_contract()?;
         if basis_idx >= self.basis_dim {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
@@ -2567,7 +2563,6 @@ impl SavedCompiledFlexBlock {
         beta: ArrayView1<'_, f64>,
         value: f64,
     ) -> Result<crate::cubic_cell_kernel::LocalSpanCubic, FittedModelError> {
-        self.validate_exact_replay_contract()?;
         if beta.len() != self.basis_dim {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
@@ -2609,8 +2604,7 @@ impl SavedCompiledFlexBlock {
     }
 
     fn support_interval(&self) -> Result<(f64, f64), FittedModelError> {
-        let points = self.breakpoints()?;
-        match (points.first(), points.last()) {
+        match (self.breakpoints.first(), self.breakpoints.last()) {
             (Some(&left), Some(&right)) => Ok((left, right)),
             _ => Err(FittedModelError::MissingField {
                 reason: "saved anchored deviation runtime is missing support breakpoints"
@@ -4448,8 +4442,8 @@ impl FittedModel {
     /// covering scale.
     const MEASURE_JET_COVERAGE_FLOOR: f64 = 0.05;
 
-    /// V∞ §5 producer: per-row measure-jet extrapolation variance on the η
-    /// scale for a prediction batch (`docs/measure_jet_v_infinity.md`).
+    /// Per-row measure-jet extrapolation variance on the η scale for a
+    /// prediction batch.
     ///
     /// For every frozen measure-jet term in `resolved_termspec` this prices
     /// the off-support ignorance of the fitted multiscale spectrum at each

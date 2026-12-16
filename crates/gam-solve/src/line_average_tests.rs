@@ -122,10 +122,11 @@ fn a_part_behind_a_ridge_counts_once_it_is_known() {
     };
     let exact = (-(2.0 * (2.0 * PI).sqrt()).ln(), 6.0, 37.0);
     for resolution in RESOLUTIONS {
-        let reach = [0.0, 12.0];
-        let named = Line::Whole { centre: 0.0, scale: 1.0, reach };
-        let got = average(named, resolution, pair).expect("the pair has an average");
-        assert_matches("a named second part", resolution, &got, exact);
+        for (centre, reach) in [(0.0, [0.0, 12.0]), (0.0, [8.0, 12.0]), (12.0, [0.0, 4.0])] {
+            let named = Line::Whole { centre, scale: 1.0, reach };
+            let got = average(named, resolution, pair).expect("the pair has an average");
+            assert_matches(&format!("from {centre} over {reach:?}"), resolution, &got, exact);
+        }
         // Steps of 12 and 6 meet both parts; the finer ones put several points on the ridge.
         for scale in [6.0, 12.0] {
             let got = average(whole(0.0, scale), resolution, pair).expect("the pair has an average");

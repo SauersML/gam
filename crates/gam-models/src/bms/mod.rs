@@ -10,7 +10,7 @@ use crate::custom_family::{
 };
 use crate::exact_mode_branch::ExactCoefficientModeBranch;
 use crate::fit_orchestration::drivers::{
-    ExactJointEfsEvaluation, ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
+    ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
     build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
 };
@@ -4559,7 +4559,6 @@ mod stacked_first_stage_sandwich_2484_tests {
 mod anchor_law_2926_tests;
 pub(crate) mod axis_direction_search;
 pub(crate) mod cell_moment_assembly;
-mod calibration_cells;
 #[cfg(test)]
 mod closed_form_certificate_2926_tests;
 #[cfg(test)]
@@ -4570,6 +4569,7 @@ mod first_stage_variance_stage_tests;
 mod empirical_intercept_solve_tests;
 #[cfg(test)]
 mod empirical_measure_2484_tests;
+mod empirical_flex_row;
 pub(crate) mod empirical_measure_sensitivity;
 #[cfg(test)]
 mod empirical_grid_sampling_3452_tests;

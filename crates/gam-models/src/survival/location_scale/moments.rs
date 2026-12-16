@@ -326,11 +326,11 @@ impl SurvivalResponseRowWiggle<'_> {
         }
         let q0 = survival_q0_from_eta(x[1], x[2]);
         let q0_arr = Array1::from_vec(vec![q0]);
-        let basis = survival_wiggle_basis_with_options(
+        let basis = monotone_wiggle_basis_with_derivative_order(
             q0_arr.view(),
             self.knots,
             self.degree,
-            BasisOptions::value(),
+            0,
         )?;
         if basis.ncols() != cond_mean.len() {
             return Err(SurvivalLocationScaleError::DimensionMismatch {

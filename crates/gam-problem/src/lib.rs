@@ -154,7 +154,7 @@ pub use identifiability_audit::{
 };
 pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};
 pub use joint_penalty::{
-    JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
+    HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
     structural_penalty_root,
 };
 pub use linear_constraints::LinearInequalityConstraints;
