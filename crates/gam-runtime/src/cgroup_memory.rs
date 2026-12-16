@@ -83,8 +83,8 @@ fn memory_of(membership: &str, mounts: &str) -> Option<CgroupMemory> {
 
 /// One group's own limit; `None` when it has none, which version 2 spells `max`.
 fn limit_of(group: &Path, files: &Files) -> Option<CgroupMemory> {
-    let read = |file: &str| std::fs::read_to_string(group.join(file)).ok();
-    let number = |file: &str| read(file)?.trim().parse::<u64>().ok();
+    let read = |file: &str| -> Option<String> { std::fs::read_to_string(group.join(file)).ok() };
+    let number = |file: &str| -> Option<u64> { read(file)?.trim().parse().ok() };
     let limit_bytes = number(files.limit)?;
     let used = number(files.used).unwrap_or(0);
     let inactive = read("memory.stat")
