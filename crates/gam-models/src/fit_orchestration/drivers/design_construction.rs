@@ -2994,11 +2994,6 @@ fn fit_bounded_term_collection_with_design(
     family: LikelihoodSpec,
     options: &FitOptions,
 ) -> Result<FittedTermCollection, EstimationError> {
-    if !options.rho_prior.is_unset() {
-        crate::bail_invalid_estim!(
-            "precision_hyperpriors is not supported with bounded() terms, whose fit does not read them"
-        );
-    }
     let conditioning_cols: Vec<usize> = spec
         .linear_terms
         .iter()

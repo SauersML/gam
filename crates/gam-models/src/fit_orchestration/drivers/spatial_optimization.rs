@@ -7878,14 +7878,6 @@ fn spatial_kappa_incumbent(
                     && !constant_curvature_length_scale_is_fixed(&resolvedspec, term_idx)
             })
             .collect();
-    if !(free_curvature_terms.is_empty() && pinned_kappa_free_range_terms.is_empty())
-        && !options.rho_prior.is_unset()
-    {
-        crate::bail_invalid_estim!(
-            "precision_hyperpriors is not supported while curv() estimates its curvature or length \
-             scale, since that search does not read them; set kappa= and length_scale="
-        );
-    }
     for &term_idx in &free_curvature_terms {
         validate_constant_curvature_profile_inputs(
             &resolvedspec,

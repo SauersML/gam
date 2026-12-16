@@ -136,13 +136,6 @@ fn fit_standard_base(
 ) -> Result<StandardBaseFit, gam_solve::estimate::EstimationError> {
     let family = &request.family;
     let options = &request.options;
-    if request.wiggle.is_some() && !request.penalty_block_gamma_priors.is_empty() {
-        return Err(gam_solve::estimate::EstimationError::InvalidInput(
-            "precision_hyperpriors is not supported with a flexible link, whose joint fit does not \
-             read them"
-                .to_string(),
-        ));
-    }
     if let Some(latent_coord) = request.latent_coord.as_ref() {
         if !request.coefficient_groups.is_empty() || !request.penalty_block_gamma_priors.is_empty()
         {
@@ -162,7 +155,9 @@ fn fit_standard_base(
             family.clone(),
             options,
         )
-    } else if !request.coefficient_groups.is_empty() {
+    } else if !request.coefficient_groups.is_empty()
+        || !request.penalty_block_gamma_priors.is_empty()
+    {
         let fitted = fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
             request.data.view(),
             request.y.view(),
@@ -187,25 +182,6 @@ fn fit_standard_base(
             },
         )
     } else {
-        let mut options = options.clone();
-        let mut realized_design = realized_design;
-        if !request.penalty_block_gamma_priors.is_empty() {
-            // The labels of the priors name the penalties of the design.
-            let design = match realized_design {
-                Some(design) => design,
-                None => gam_terms::smooth::build_term_collection_design_with_policy(
-                    request.data.view(),
-                    &request.spec,
-                    &options.resource_policy,
-                )?,
-            };
-            options.rho_prior =
-                gam_terms::smooth::penalty_priors::realize_keyed_penalty_block_gamma_priors(
-                    &design,
-                    &request.penalty_block_gamma_priors,
-                )?;
-            realized_design = Some(design);
-        }
         fit_term_collectionwith_spatial_length_scale_optimization_on_design(
             request.data.view(),
             request.y.as_ref().clone(),
@@ -213,7 +189,7 @@ fn fit_standard_base(
             request.offset.as_ref().clone(),
             &request.spec,
             family.clone(),
-            &options,
+            options,
             &request.kappa_options,
             realized_design,
         )

@@ -136,10 +136,10 @@ pub struct ConeNormalizerTerm {
 pub struct ProfiledConeScale {
     /// `g/φ̂`, the KKT gradient the term was priced on.
     pub gradient: Array1<f64>,
-    /// `M/φ̂` on the vectors a pair's second drift is read on, `δ̄` first, and on `R = Λ⁻¹Aᵀ`.
-    pub precision_on_loads: Array2<f64>,
+    /// `(M/φ̂)δ̄` and `(M/φ̂)R`, `R = Λ⁻¹Aᵀ`.
+    pub precision_on_mean: Array1<f64>,
     pub precision_on_normals: Array2<f64>,
-    /// `p − tr(Λ⁻¹M/φ̂)`.
+    /// `tr(Λ⁻¹AᵀT̃A) = p − tr(Λ⁻¹M/φ̂)`.
     ///
     /// The criterion's log-determinant is taken on `Λ̃ = M + φ̂AᵀT̃A`, so its own gradient trace
     /// prices `½tr(Λ̃⁻¹Ṁ_k)` and misses the scale channel of the determinant entirely. The
@@ -207,7 +207,7 @@ impl ConeNormalizerTerm {
                 .map(|(left, right)| left * right)
                 .sum();
             ProfiledConeScale {
-                precision_on_loads: scaled_precision.dot(&laplace.pair_loads()),
+                precision_on_mean: scaled_precision.dot(laplace.mean_offset()),
                 precision_on_normals: scaled_precision.dot(laplace.normal_solves()),
                 trace_deficit: beta.len() as f64 - kept,
                 gradient: scaled_gradient,
