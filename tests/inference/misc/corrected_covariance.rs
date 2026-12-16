@@ -1,7 +1,7 @@
 //! Every kind of fit that chooses smoothing parameters publishes the covariance corrected
 //! for their error, which intervals use by default.
 
-use crate::common::covariance::assert_corrected;
+use crate::common::covariance::{assert_corrected, assert_covariance};
 use crate::common::{config, dataset, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
 use gam::solver::estimate::UnifiedFitResult;
@@ -49,6 +49,24 @@ fn group_intercepts_have_a_corrected_covariance_below_and_above_the_sparse_thres
         let noise = 1.0 / (size as f64).sqrt();
         assert!(rmse < 1.2 * noise, "{groups} groups: the means are off by {rmse}, not {noise}");
     }
+}
+
+/// The response is exact, so the smoothing parameter goes to its bound. A parameter that is not
+/// free has no error to pass on (#2490).
+#[test]
+fn an_exact_response_has_a_covariance_2490() {
+    let x: Vec<f64> = grid(160).iter().map(|t| 6.0 * t - 3.0).collect();
+    let wave: Vec<f64> = x.iter().map(|x| (1.7 * x).sin()).collect();
+    let y: Vec<f64> = x.iter().zip(&wave).map(|(x, w)| 0.8 - 1.1 * x + 0.55 * w).collect();
+    let data = dataset(&[("x", &x), ("wave", &wave), ("y", &y)]);
+    let formula = "y ~ linear(x, double_penalty=false) + linear(wave)";
+    let fit = fit_standard(formula, &data, &config("gaussian")).fit;
+    assert_covariance(&fit);
+    let correction = fit.smoothing_correction_first_order().expect("the correction");
+    let certificate = fit.convergence_evidence().outer_certificate();
+    let at_bound = certificate.is_some_and(|found| found.lambdas_railed.contains(&0));
+    let is_zero = correction.iter().all(|&v| v == 0.0);
+    assert_eq!(is_zero, at_bound, "{correction} at {:?}", fit.log_lambdas);
 }
 
 fn survival(formula: &str, data: &EncodedDataset, config: &FitConfig) -> UnifiedFitResult {

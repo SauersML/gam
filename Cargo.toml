@@ -73,7 +73,6 @@ cudarc = { version = "0.19.8", default-features = false, features = ["std", "dri
 warnings = "deny"
 
 [dependencies]
-clap = { version = "4.6.1", features = ["derive"] }
 rayon = "1.12.0"
 rand = "0.10.1"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
@@ -123,9 +122,6 @@ wide = "1.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cudarc.workspace = true
-
-[dependencies.general-mcmc]
-workspace = true
 
 [dev-dependencies]
 gam-workspace-hack = { path = "crates/gam-workspace-hack" }

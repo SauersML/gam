@@ -3,7 +3,7 @@ mod residual_cascade;
 mod penalty_candidates;
 mod no_production_finite_differences;
 mod owed_1440;
-mod owed_cli_categorical_roles;
 mod quality_workflow_classifier_test;
 mod row_chunk_target_bytes_single_source_2704;
 mod thread_count_reproducibility;
+mod categorical_columns;
