@@ -410,7 +410,8 @@ fn extract_constrained_penalties(
             }
             // No other source participates in the S_c / P pairing extracted
             // here; enumerated (not `_`) so a new source must be classified.
-            PenaltySource::OperatorMass
+            PenaltySource::MeasureJetScale { .. }
+            | PenaltySource::OperatorMass
             | PenaltySource::OperatorTension
             | PenaltySource::OperatorStiffness
             | PenaltySource::OperatorThirdOrder

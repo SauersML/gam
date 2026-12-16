@@ -2311,13 +2311,11 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
 
     // Match the value-side Duchon penalty exactly. q=0 mass remains the
     // collocation Gram; q∈{1,2} uses the continuous closed-form Lebesgue
-    // penalty whenever the UV+IR+precondition predicate holds, independent of
-    // the polynomial nullspace order. Polynomial columns are zero-padded in
-    // the closed-form block because they are the unpenalized Duchon nullspace.
-    // The closed-form block takes the same isotropic metric `aniso` as the
-    // collocation operators above, because the value does:
-    // `duchon_operator_penalty_candidates` hands `operator_penalty_candidates_closed_form`
-    // `aniso_log_scales = None`. Differentiating it at the spec's η instead
+    // penalty wherever `DuchonPairKernel` admits the order. Polynomial columns
+    // are zero-padded in the closed-form block because they are the unpenalized
+    // Duchon nullspace. That block takes the same isotropic metric `aniso` as
+    // the collocation operators above, because the value does: `DuchonPairKernel`
+    // knows no other. Differentiating it at the spec's η instead
     // differentiated a block the design never carries (gam#2735).
     let kappa = duchon_inverse_length_scale(length_scale, "sphere Duchon operator penalty")?;
 
@@ -2386,24 +2384,14 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
             second_derivs.push(norm_psi_psi);
         }
     } else if tension_active {
-        let (mut s1, mut s1_psi, mut s1_psi_psi) =
-            gram_and_psi_derivatives_from_operator(&d1, &d1_psi, &d1_psi_psi);
-        if duchon_closed_form_operator_penalty_converges(1, p_order, s_order as f64, d) {
-            let (cf_s, cf_s_psi, cf_s_psi_psi) = closed_form_psi_derivatives_in_total_basis(
-                centers,
-                1,
-                p_order,
-                s_order,
-                kappa,
-                aniso,
-                Some(&z_kernel),
-                poly_cols,
-                identifiability_transform,
-            )?;
-            s1 = amp2 * cf_s;
-            s1_psi = amp2 * cf_s_psi;
-            s1_psi_psi = amp2 * cf_s_psi_psi;
-        }
+        let (s1, s1_psi, s1_psi_psi) =
+            match DuchonPairKernel::new(1, d, p_order, s_order, kappa) {
+                Some(kernel) => kernel
+                    .penalties::<3>(centers, &z_kernel, poly_cols, identifiability_transform)
+                    .map(|block| amp2 * block)
+                    .into(),
+                None => gram_and_psi_derivatives_from_operator(&d1, &d1_psi, &d1_psi_psi),
+            };
         let (s1_norm, s1_norm_psi, s1_norm_psi_psi, c1) =
             normalize_penaltywith_psi_derivatives(&s1, &s1_psi, &s1_psi_psi);
         candidates.push(PenaltyCandidate {
@@ -2420,24 +2408,14 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
         second_derivs.push(s1_norm_psi_psi);
     }
     if stiffness_active {
-        let (mut s2, mut s2_psi, mut s2_psi_psi) =
-            gram_and_psi_derivatives_from_operator(&d2, &d2_psi, &d2_psi_psi);
-        if duchon_closed_form_operator_penalty_converges(2, p_order, s_order as f64, d) {
-            let (cf_s, cf_s_psi, cf_s_psi_psi) = closed_form_psi_derivatives_in_total_basis(
-                centers,
-                2,
-                p_order,
-                s_order,
-                kappa,
-                aniso,
-                Some(&z_kernel),
-                poly_cols,
-                identifiability_transform,
-            )?;
-            s2 = amp2 * cf_s;
-            s2_psi = amp2 * cf_s_psi;
-            s2_psi_psi = amp2 * cf_s_psi_psi;
-        }
+        let (s2, s2_psi, s2_psi_psi) =
+            match DuchonPairKernel::new(2, d, p_order, s_order, kappa) {
+                Some(kernel) => kernel
+                    .penalties::<3>(centers, &z_kernel, poly_cols, identifiability_transform)
+                    .map(|block| amp2 * block)
+                    .into(),
+                None => gram_and_psi_derivatives_from_operator(&d2, &d2_psi, &d2_psi_psi),
+            };
         let (s2_norm, s2_norm_psi, s2_norm_psi_psi, c2) =
             normalize_penaltywith_psi_derivatives(&s2, &s2_psi, &s2_psi_psi);
         candidates.push(PenaltyCandidate {

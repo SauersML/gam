@@ -1,40 +1,12 @@
 //! What an I-spline basis does OUTSIDE its knot range, as a declared policy
 //! rather than as a convention each consumer re-derives.
 //!
-//! # Why this is a module and not a comment
-//!
-//! An I-spline value basis and its M-spline derivative are two readouts of one
+//! An I-spline value and its M-spline derivative are two readouts of one
 //! function, and every consumer needs both: the value enters `η` and the
-//! derivative enters a Jacobian, a hazard, or a density. Inside the knot range
-//! the two agree because they are built from the same Cox–de Boor recursion.
-//! OUTSIDE it they agree only if someone made them, because the two are
-//! produced by different code paths — `create_ispline_dense` holds `I_k`
-//! constant past the boundary knots, while the clamped B-spline first-derivative
-//! basis it is a cumulative sum of returns the *boundary slope*, since a clamped
-//! B-spline VALUE extends linearly (`apply_linear_extension_from_first_derivative`).
-//!
-//! That mismatch has been found and repaired three times, in three places, each
-//! time as a separate defect:
-//!
-//! * gam#1348 — the open-knot B-spline derivative did not match a finite
-//!   difference of the constant-extended value;
-//! * gam#2695 — the survival link warp's `m1 = 1 + Σ βw_j·I'_j(q₀)` picked up a
-//!   slope the flat warp value does not have, and the joint-Newton RHS asserted
-//!   a first-order change the objective does not make. Fixed by zeroing
-//!   `create_ispline_derivative_dense`'s exterior;
-//! * gam#2600 — the CTN transformation's whole exterior was a readout of the
-//!   `1e-8` monotonicity floor, because `I_k` saturated and `M_k` was zero.
-//!   Fixed by continuing BOTH affinely, in the CTN chart;
-//! * gam#2705 (this module) — the Royston-Parmar baseline still hand-rolled the
-//!   cumulative sum from a clamped B-spline derivative and so never received
-//!   gam#2695's repair, publishing a FLAT `Λ(t)` next to a NONZERO `h(t)` past
-//!   the training support. Two statements that cannot both describe one model.
-//!
-//! Four repairs of one defect is a missing abstraction, not four bugs. This
-//! module is that abstraction: [`ISplineBoundary`] names the two coherent
-//! conventions, [`ispline_value_and_first_derivative`] produces the value and
-//! the derivative together under ONE of them, and a consumer that wants only a
-//! value still says which convention it is in.
+//! derivative enters a Jacobian, a hazard, or a density. Outside the knot range
+//! they describe one function only under one convention, so
+//! [`ispline_value_and_first_derivative`] produces both together under a named
+//! [`ISplineBoundary`] (gam#1348, gam#2600, gam#2695, gam#2705).
 //!
 //! # The two conventions, and when each is right
 //!
