@@ -49,11 +49,6 @@ pub use term_design::{
     term_collection_has_global_intercept, term_collection_has_nonzero_anchor,
 };
 
-// Spec→spec freezer relocated DOWN from gam-models `fit_orchestration/drivers/
-// spatial_optimization.rs` (#1521). `freeze_term_collection_from_design` is the
-// single canonical model-save freezer; its helper `freeze_smooth_basis_from_metadata`
-// stays private. A legal gam-terms resident (pure gam-terms/gam-problem types) and
-// a shared home the future family sub-crates can call without depending on gam-models.
 mod adaptive_resolution;
 pub use adaptive_resolution::{
     AdaptiveResolution, adaptive_refinement_can_nest, adaptive_resolution_of,
