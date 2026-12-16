@@ -488,9 +488,8 @@ disease_cif = cif.cif[0]              # (n_rows, 4)
 joint_survival = cif.overall_survival # (n_rows, 4)
 ```
 
-`cif.cif` is an endpoint-ordered sequence of `(n_rows, n_times)` arrays.
-Endpoint names are taken from the mapping keys, or supplied via
-`endpoint_names=` when passing a sequence.
+`cif.cif` has shape `(n_endpoints, n_rows, n_times)`, in the order of
+`cif.endpoint_names`, the keys of the mapping.
 
 ## Fitted affine design
 

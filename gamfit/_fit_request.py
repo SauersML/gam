@@ -201,7 +201,7 @@ def penalty_documents(penalties: Sequence[Any]) -> list[dict[str, Any]]:
         elif isinstance(penalty, Mapping):
             out.append(jsonable(penalty))
         else:
-            # A smooth describes a formula term and has its own argument (#315).
+            # A smooth describes a formula term and has its own argument.
             raise TypeError(
                 f"penalties[{index}] is a {type(penalty).__name__}, not a penalty from "
                 "gamfit.penalties; a smooth goes into smooths={<symbol>: ...}"

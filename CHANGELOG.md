@@ -99,6 +99,8 @@
     `extras` are gone, and `dataclasses.asdict(summary)` gives a dict. `gam summary --json`
     writes every field, `null` or an empty list where it left the field out before, and the
     covariance as a list of rows in `covariance`, not in `covariance_n` and `covariance_flat`.
+  - `competing_risks_cif` takes a mapping from names to predictions only; the sequence with
+    `endpoint_names=` is gone.
   - `summary()` of posterior draws is a `pandas.DataFrame` with the mean, the standard deviation
     and the interval of each coefficient. Everything else that it held is on the draws.
   - A multinomial model draws new classes with `sample_replicates`, as other models draw new

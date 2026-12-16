@@ -44,7 +44,7 @@ pub(crate) fn survival_prediction_into_py(
 ) -> PyResult<PyObject> {
     // The event probability is `1 - survival_prob`, published by name because
     // an ambiguous `mean` column makes fixed-time scoring easy to invert. Both
-    // estimands are named too, as `gam predict` publishes them (#2670).
+    // estimands are named too, as `gam predict` publishes them.
     let survival_prob = at_last_time(&result.survival);
     let mut columns = BTreeMap::from([
         ("failure_prob", survival_prob.mapv(|s| (1.0 - s).clamp(0.0, 1.0))),
@@ -75,7 +75,7 @@ pub(crate) fn survival_prediction_into_py(
     ] {
         out.set_item(key, surface.map(|surface| surface.into_pyarray(py)))?;
     }
-    // What the engine used, never an echo of the request (#2296).
+    // What the engine used, never an echo of the request.
     out.set_item(
         "covariance_source",
         result.covariance_source.map(|source| source.as_str()),
@@ -180,7 +180,7 @@ impl CompetingRisksTable {
     }
 
     /// `η̂ ± z·se` for each cause. The bands of the surfaces come from their
-    /// posterior laws and are published as the library returns them (gam#3560).
+    /// posterior laws and are published as the library returns them.
     fn eta_band(
         result: &CompetingRisksPredictResult,
         level: f64,
@@ -242,7 +242,7 @@ impl CompetingRisksTable {
             result.covariance_source.map(|source| source.as_str()),
         )?;
         // The cumulative incidence has no derived central interval, so under an
-        // interval request the library's reason is published instead (gam#3560).
+        // interval request the library's reason is published instead.
         out.set_item("cif_band_refusal", bands.map(|bands| bands.cif_refusal.reason()))?;
         out.set_item("rmst_tau", rmst_tau)?;
         out.set_item("endpoint_names", PyTuple::new(py, &result.endpoint_names)?)?;

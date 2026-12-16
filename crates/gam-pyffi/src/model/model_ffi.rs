@@ -62,15 +62,14 @@ struct PredictionPayload {
     point_column: &'static str,
     /// The point columns of a joint expectile fit, one per level in increasing order.
     point_columns: Option<Vec<String>>,
-    /// The conformal construction that made the interval (#942).
+    /// The conformal construction that made the interval.
     interval_method: Option<String>,
     /// The covariance behind a model-based interval.
     covariance_source: Option<String>,
-    /// The covariance a posterior-mean point integrates (#2296): conditional on curved
+    /// The covariance a posterior-mean point integrates: conditional on curved
     /// links, whatever the band uses. `None` for a plug-in point.
     point_covariance_source: Option<String>,
-    /// What a posterior-mean point is conditional on when the fit withheld its covariance
-    /// (gam#2985): `PointCovarianceProvenance::explain`.
+    /// What a posterior-mean point is conditional on when the fit withheld its covariance.
     point_covariance_note: Option<String>,
 }
 
@@ -79,9 +78,8 @@ fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     let info = PyDict::new(py);
     info.set_item("version", env!("CARGO_PKG_VERSION"))?;
     // The version is shared by every commit between releases, so the commit
-    // and the saved-model payload version are what tell two engines apart
-    // (gam#3007, gam#3157). Both identity keys are None for a build that had no
-    // gam git tree to read.
+    // and the version of saved models tell two engines apart. The commit is
+    // None for a build without a git tree.
     info.set_item("commit", gam_build_identity::COMMIT)?;
     info.set_item("dirty", gam_build_identity::DIRTY)?;
     info.set_item(
@@ -467,7 +465,7 @@ fn transformation_score_table<'py>(
 
 /// The declared conditional latent law's standardized residual
 /// `ζ = (z − m(a))/√v(a)` of a saved marginal-slope model on new rows, through
-/// the map its fit applied (gam#3016). `None` when the fit consumed no
+/// the map its fit applied. `None` when the fit consumed no
 /// conditional law. The frame needs the score and the conditioning covariates,
 /// not a survival model's time columns.
 #[pyfunction]
@@ -518,7 +516,7 @@ fn residuals_table<'py>(
     Ok(residuals.into_pyarray(py).unbind())
 }
 
-/// Distribution-free conformal prediction intervals (issue #310 family path).
+/// Distribution-free conformal prediction intervals.
 ///
 /// Runs the standard model-based predictor on `rows`, then replaces
 /// the response-scale `mean_lower` / `mean_upper` with the split-conformal
@@ -559,27 +557,7 @@ fn competing_risks_cif<'py>(
     py: Python<'py>,
     times: PyReadonlyArray1<'py, f64>,
     cumulative_hazards: Vec<PyReadonlyArray2<'py, f64>>,
-    endpoint_names: Vec<String>,
 ) -> PyResult<(Py<PyArray3<f64>>, Py<PyArray2<f64>>)> {
-    let Some(first) = cumulative_hazards.first() else {
-        return Err(py_value_error(
-            "competing_risks_cif requires at least one endpoint prediction".to_string(),
-        ));
-    };
-    if endpoint_names.len() != cumulative_hazards.len() {
-        return Err(py_value_error(
-            "endpoint_names must match the number of endpoint predictions".to_string(),
-        ));
-    }
-    if endpoint_names.iter().collect::<BTreeSet<_>>().len() != endpoint_names.len() {
-        return Err(py_value_error("endpoint_names must be unique".to_string()));
-    }
-    let shape = first.as_array().dim();
-    if cumulative_hazards.iter().any(|hazard| hazard.as_array().dim() != shape) {
-        return Err(py_value_error(
-            "all endpoint predictions must return the same (n_rows, n_times) shape".to_string(),
-        ));
-    }
     let times = times.as_array().to_owned();
     let cumulative_hazards = cumulative_hazards
         .iter()
@@ -696,7 +674,7 @@ fn affine_design_table(
 }
 
 const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
-    // Estimand-explicit schema (#2785): the plug-in pair, the posterior
+    // Estimand-explicit schema: the plug-in pair, the posterior
     // estimand, then its uncertainty columns, in the order the docs list them.
     "linear_predictor_plugin",
     "mean_plugin",
@@ -721,9 +699,7 @@ const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
     // the credible mean interval so the standard schema stays stable when off.
     "observation_lower",
     "observation_upper",
-    // Issue #365: location-scale / GAMLSS families emit the fitted per-row
-    // distribution scale (e.g. Gaussian σ) so the learned `noise_formula`
-    // function is retrievable from Python; ordered after the mean columns.
+    // The fitted scale of each row (e.g. Gaussian σ) of a location-scale model.
     "noise_scale",
 ];
 

@@ -49,8 +49,7 @@ def build_info() -> dict[str, Any]:
     ``model_payload_version`` tell two engines apart. The crate ``version``
     below is the static release line, which every commit between releases
     shares. ``gamfit.__version__`` also names the commit when the build was
-    stamped by ``scripts/gamfit_version.py``, as ``./build.sh maturin`` does
-    (gam#3157).
+    stamped by ``scripts/gamfit_version.py``, as ``./build.sh maturin`` does.
 
     Returns
     -------
@@ -335,7 +334,7 @@ def fit(
         ``"gamma"``, ``"beta"``, ``"negative-binomial"`` or ``"tweedie"``
         the noise formula models that family's own overdispersion channel
         (Gamma shape, Beta φ, NB θ, Tweedie 1/φ), giving a full dispersion
-        GAMLSS (#913). Corresponds to the ``--predict-noise`` CLI path
+        GAMLSS. Corresponds to the ``--predict-noise`` CLI path
         (``FitConfig.noise_formula``).
     noise_offset:
         Name of a column supplying a fixed additive offset on the log-scale

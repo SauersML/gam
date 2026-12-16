@@ -126,16 +126,14 @@ def test_competing_risks_refuse_endpoints_that_do_not_fit_together() -> None:
     one, two = _constant_hazard([0.1], [0.0, 1.0]), _constant_hazard([0.1, 0.2], [0.0, 1.0])
     cif = gamfit.competing_risks_cif
     for times in ([0.0, 1.0, 1.0], [-1.0, 1.0]):
-        with pytest.raises(ValueError, match="time grid"):
-            cif([one], times=times)
-    with pytest.raises(ValueError, match=r"same \(n_rows, n_times\) shape"):
-        cif([one, two], times=[0.0, 1.0])
-    with pytest.raises(ValueError, match="endpoint_names must match"):
-        cif([one, one], times=[0.0, 1.0], endpoint_names=["a"])
-    with pytest.raises(ValueError, match="endpoint_names must be unique"):
-        cif([one, one], times=[0.0, 1.0], endpoint_names=["a", "a"])
+        with pytest.raises(gamfit.errors.DataError, match="time grid"):
+            cif({"a": one}, times=times)
+    with pytest.raises(gamfit.errors.DataError, match="same rows and times"):
+        cif({"a": one, "b": two}, times=[0.0, 1.0])
+    with pytest.raises(gamfit.errors.DataError, match="at least one endpoint"):
+        cif({}, times=[0.0, 1.0])
     with pytest.raises(TypeError, match="SurvivalPrediction"):
-        cif([object()], times=[0.0, 1.0])
+        cif({"a": object()}, times=[0.0, 1.0])
 
 
 def test_concordance_scores_the_risk_order() -> None:

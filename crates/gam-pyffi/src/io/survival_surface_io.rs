@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 
 use crate::{DetachOnPool, py_value_error};
 
-/// Every real time has a survival value, `t < 0` and `t = +inf` included (gam#965); NaN has none.
+/// Every real time has a survival value, `t < 0` and `t = +inf` included; NaN has none.
 fn require_query_times(times: ArrayView1<'_, f64>) -> PyResult<()> {
     if times.is_empty() {
         return Err(py_value_error(

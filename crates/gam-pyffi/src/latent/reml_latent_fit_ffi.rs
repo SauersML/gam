@@ -126,9 +126,7 @@ fn smooth_significance(
     })
 }
 
-/// #2774 on-demand per-smooth basis-adequacy report: `basis_dim`,
-/// `nullspace_dim`, `enrichment_dim`, `enrichment_rank`, `statistic`,
-/// `p_value`, `provenance`.
+/// Whether the basis of each smooth is large enough, measured on the training rows.
 ///
 /// Unlike `summary_json` (a pure read of what the FIT measured and persisted),
 /// this recomputes the report, which means refitting at the model's frozen spec
@@ -273,11 +271,13 @@ fn difference_smooth_rows(
         group_means,
         template,
     };
-    detach_to_py(py, "difference_smooth_rows", move || difference_smooth_impl(&model, request))
+    detach_to_py(py, "difference_smooth_rows", move || {
+        gam_predict::partial_effect::difference_smooth(&model, request)
+    })
 }
 
-/// Marshalling for [`gam::inference::shared_precision::shared_precision_updates`]
-/// (#3523): `request_json` is `{"models": [key per model], "groups": [...]}`.
+/// [`gam::inference::shared_precision::shared_precision_updates`] of
+/// `{"models": [key per model], "groups": [...]}`.
 #[pyfunction]
 fn cross_fit_shared_precision_groups_json(
     py: Python<'_>,

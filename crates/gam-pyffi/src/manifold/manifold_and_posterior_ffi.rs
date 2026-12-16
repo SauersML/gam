@@ -16,50 +16,7 @@ fn posterior_predict_impl(
     Ok((matrices.eta, matrices.mean))
 }
 
-fn difference_smooth_impl(
-    model: &FittedModel,
-    request: gam::inference::difference_smooth::DifferenceSmoothRequest,
-) -> Result<Vec<gam::inference::difference_smooth::DifferenceSmoothRow>, String> {
-    let fit = fit_result_from_saved_model_for_prediction(&model)?;
-    // The band prices its SEs off the covariance the fit publishes, as
-    // `summary()` and `partial_dependence` do (#2779); a fit whose correction
-    // is typed unavailable reports the conditional band under that label. The
-    // band's critical value reads the same fit-owned reference law as
-    // `predict()` intervals: Student-t on n - edf for an estimated dispersion.
-    let selected_covariance = gam::inference::effects::select_published_covariance(&fit)
-        .map_err(|error| error.to_string())?;
-    let payload = model.payload();
-    let schema = payload
-        .data_schema
-        .as_ref()
-        .ok_or_else(|| "difference_smooth requires a saved model schema".to_string())?;
-    let training_feature_ranges = payload
-        .training_feature_ranges
-        .as_deref()
-        .ok_or_else(|| "difference_smooth requires saved training feature ranges".to_string())?;
-    let termspec = payload.resolved_termspec.as_ref().ok_or_else(|| {
-        "difference_smooth requires a saved resolved term specification".to_string()
-    })?;
-    gam::inference::difference_smooth::difference_smooth_report(
-        gam::inference::difference_smooth::DifferenceSmoothInputs {
-            schema,
-            training_feature_ranges,
-            termspec,
-            beta: fit.beta.view(),
-            covariance: selected_covariance.matrix,
-            covariance_source: selected_covariance.source,
-            reference: gam::inference::interval_reference::IntervalReference::of_fit(&fit)
-                .map_err(|error| error.to_string())?,
-        },
-        request,
-        |values| {
-            let rows = EncodedDataset::new(schema.columns.clone(), values);
-            gam_predict::partial_effect::standard_mean_design(model, rows)
-        },
-    )
-}
-
-/// One term's #2774 basis-adequacy row, JSON-serialized for the on-demand
+/// One term's basis-adequacy row, JSON-serialized for the on-demand
 /// (data-carrying) report.
 #[derive(Serialize)]
 struct BasisAdequacyRowPayload {
@@ -85,7 +42,7 @@ struct BasisAdequacyPayload {
     basis_checks: Vec<BasisAdequacyRowPayload>,
 }
 
-/// #2774 on-demand basis-adequacy report for a saved model, recomputed from the
+/// The basis-adequacy report for a saved model, recomputed from the
 /// training rows.
 ///
 /// `summary()` reports what the fit MEASURED and persisted; this entry
@@ -261,13 +218,7 @@ mod prediction_column_tests {
 
     #[test]
     fn ordered_prediction_columns_places_noise_scale_after_mean_columns() {
-        // Issue #365 (secondary defect): the fitted location-scale `noise_scale`
-        // must be a first-class prediction column reachable from Python and
-        // ordered with the other model outputs, not appended arbitrarily after
-        // user/id columns. A location-scale prediction emits the standard mean
-        // columns plus `noise_scale`; the ordered schema must interleave it
-        // right after `mean_upper` (the last preferred mean column) and keep any
-        // non-preferred extras behind the preferred block.
+        // `noise_scale` comes right after the mean columns, before columns with no fixed place.
         let columns: BTreeMap<String, Vec<f64>> = [
             ("mean_upper", 2.0),
             ("noise_scale", 0.7),
@@ -347,14 +298,11 @@ fn predict_competing_risks_survival_result(
         primary_offset: &primary_offset,
         noise_offset: &noise_offset,
         time_grid: time_grid_slice,
-        // Issue #342: uncertainty is requested iff the user passed
-        // `interval=`. The inner kernel keeps its own boolean knob — that
-        // is an internal cost-control, not a public API flag.
         with_uncertainty: options.interval.is_some(),
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     // An interval request also asks the library for the central posterior
-    // bands of the surfaces whose law it can invert (gam#3560).
+    // bands of the surfaces whose law it can invert.
     Ok(match options.interval {
         Some(level) => predict_competing_risks_with_band(request, covariance_mode, level)?,
         None => predict_competing_risks_survival(request, covariance_mode)?,
@@ -395,15 +343,12 @@ fn predict_survival_result(
         primary_offset: &primary_offset,
         noise_offset: &noise_offset,
         time_grid: time_grid_slice,
-        // Issue #342: uncertainty is requested iff the user passed
-        // `interval=`. The inner kernel keeps its own boolean knob — that
-        // is an internal cost-control, not a public API flag.
         with_uncertainty: options.interval.is_some(),
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     let covariance_mode = survival_band_covariance_mode(model, options)?;
     // An interval request also asks for the central interval of the posterior
-    // law of `S`, which is not `mean ± z·se` (gam#3560).
+    // law of `S`, which is not `mean ± z·se`.
     Ok(match options.interval {
         Some(level) => predict_survival_with_band(request, covariance_mode, level)?,
         None => predict_survival(request, covariance_mode)?,
@@ -415,7 +360,7 @@ fn predict_survival_result(
 /// cannot supply it), else the definition the saved fit publishes, the same
 /// resolution `gam predict` applies. The engine reads it for the band only;
 /// the posterior-mean point is always the conditional-posterior mean, so
-/// `interval=` never moves it (#2296, #3421).
+/// `interval=` never moves it.
 fn survival_band_covariance_mode(
     model: &FittedModel,
     options: &PyPredictOptions,

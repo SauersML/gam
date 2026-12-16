@@ -126,7 +126,7 @@ def __getattr__(name: str) -> _ModuleType | str:
         # ``importlib.metadata`` is the largest single cost of ``import gamfit``
         # after numpy, and a fit never needs it.
         # A gamfit that is not an installed distribution has no version to
-        # report, so the lookup raises instead of inventing one (gam#3157).
+        # report, so the lookup raises instead of inventing one.
         from importlib import metadata
 
         version = metadata.version("gamfit")

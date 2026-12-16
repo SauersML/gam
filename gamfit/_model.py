@@ -182,10 +182,7 @@ class Model:
             ``posterior_mean_lower``, and ``posterior_mean_upper`` columns
             alongside ``linear_predictor_plugin`` / ``mean_plugin`` /
             ``posterior_mean``. On survival models it
-            also produces per-cell hazard / survival SEs. Issue #342
-            collapsed the previous overlapping ``with_uncertainty`` boolean
-            into this single flag (use ``interval=0.95`` for the SE-only
-            case).
+            also produces per-cell hazard / survival SEs.
 
             Pass ``interval="conformal"`` for a distribution-free conformal
             band at ``conformal_level`` coverage in ``posterior_mean_lower`` /
@@ -195,7 +192,7 @@ class Model:
             built on the labeled rows plus the candidate test row: every
             labeled row is used for both fitting and calibration. A
             Gaussian-identity model gets the set of the fit that re-selects the
-            smoothing strength by REML on the augmented rows (#942 Layer 3), so
+            smoothing strength by REML on the augmented rows, so
             the finite-sample ``conformal_level`` coverage theorem holds; it
             costs one Cholesky per test point plus a cold REML refit at each
             finite endpoint. A Bernoulli-logit model with one selected strength
@@ -324,7 +321,7 @@ class Model:
               (``d probit(mean) / dz``, NaN where ``mean`` rounds to 0 or 1).
               Both come from the posterior nodes that integrate ``mean``.
             * Transformation-normal: a 1-D ``ndarray`` of the response-scale
-              conditional mean ``E[Y|x]`` (issue #1612), a covariate-only
+              conditional mean ``E[Y|x]``, a covariate-only
               quantity that does not require the outcome column.
             * Survival models: :class:`SurvivalPrediction`.
             * Competing-risks models: :class:`CompetingRisksPrediction`.
@@ -346,7 +343,7 @@ class Model:
         curved inverse link, ``posterior_mean`` generally differs from
         ``mean_plugin`` by Jensen's term. The names intentionally expose that
         distinction instead of presenting two different estimands as a generic
-        ``linear_predictor`` / ``mean`` pair (#2785).
+        ``linear_predictor`` / ``mean`` pair.
         """
         rows, table_kind = self._table(data)
         row_ids = identifiers(data, id_column)
@@ -669,7 +666,7 @@ class Model:
         return terms
 
     def basis_check(self, data: Any) -> list[dict[str, Any]]:
-        r"""Per-smooth basis-adequacy report: is each smooth's basis big enough (#2774)?
+        r"""Per-smooth basis-adequacy report: is each smooth's basis big enough?
 
         A converged, ``certified`` fit says nothing about whether the basis it
         was given can represent the function it was asked to model. Both a
@@ -784,7 +781,7 @@ class Model:
         weights: Sequence[float] | NDArray[np.float64] | None = None,
         deriv_var: str | None = None,
     ) -> dict[str, Any]:
-        """A functional of the fitted mean ``m`` without the bias of the penalty (#1055).
+        """A functional of the fitted mean ``m`` without the bias of the penalty.
 
         One step along the functional's Riesz representer removes the bias to
         first order, which makes the estimate Neyman-orthogonal. For Gaussian
@@ -990,7 +987,7 @@ class Model:
         design, and the coefficient frame is ``"full"``. For a link-wiggle
         fit, ``offset`` is the model row offset and ``matrix`` is the joint
         ``[X, B(warp_index)]`` design, with the warp basis evaluated at its
-        exact fitted index (including the frozen #2141 shift); its frame is
+        exact fitted index (including the frozen shift); its frame is
         ``"link_wiggle_joint"``.
 
         In both cases, ``offset + matrix @ coefficients`` reproduces the fitted

@@ -53,7 +53,7 @@ class CompetingRisksPrediction:
     cif_se: Any | None
     # Under an interval request the cumulative incidence carries no band: its
     # law depends on every cause's whole curve and no central interval is
-    # derived for it, so the Rust core publishes the reason instead (gam#3560).
+    # derived for it, so the Rust core publishes the reason instead.
     cif_band_refusal: str | None
     overall_survival: Any
     overall_survival_se: Any | None
@@ -84,38 +84,29 @@ class CompetingRisksCIF:
 
 
 def competing_risks_cif(
-    predictions: Mapping[str, SurvivalPrediction] | Sequence[SurvivalPrediction],
-    *,
-    times: Any,
-    endpoint_names: Sequence[str] | None = None,
+    predictions: Mapping[str, SurvivalPrediction], *, times: Any
 ) -> CompetingRisksCIF:
-    """Assemble competing-risks CIFs from cause-specific survival predictions."""
-    if isinstance(predictions, Mapping):
-        names = tuple(predictions)
-        predictions = tuple(predictions.values())
-    else:
-        names = tuple(f"endpoint_{index + 1}" for index in range(len(predictions)))
-    if endpoint_names is not None:
-        names = tuple(endpoint_names)
-    for name, prediction in zip(names, predictions):
+    """Assemble the cumulative incidence of each named endpoint at ``times``.
+
+    ``predictions`` maps a name to the prediction of that endpoint's own model. All must be
+    for the same rows.
+    """
+    for name, prediction in predictions.items():
         if not isinstance(prediction, SurvivalPrediction):
             raise TypeError(
-                "competing_risks_cif expects SurvivalPrediction objects; "
-                f"{name} has type {type(prediction).__name__}"
+                f"{name!r} must be a SurvivalPrediction, not {type(prediction).__name__}"
             )
     times = _query_times(times)
     cumulative_hazard = tuple(
-        prediction.cumulative_hazard_at(times) for prediction in predictions
+        prediction.cumulative_hazard_at(times) for prediction in predictions.values()
     )
-    cif, overall_survival = rust_module().competing_risks_cif(
-        times, cumulative_hazard, names
-    )
+    cif, overall_survival = rust_module().competing_risks_cif(times, cumulative_hazard)
     return CompetingRisksCIF(
         times=times,
         cif=cif,
         overall_survival=overall_survival,
         cumulative_hazard=cumulative_hazard,
-        endpoint_names=names,
+        endpoint_names=tuple(predictions),
     )
 
 
@@ -150,7 +141,7 @@ class SurvivalPrediction:
     survival_upper: Any | None = None
     survival_se: Any | None = None
     eta_se: Any | None = None
-    #: The covariance behind them (#2296): ``"conditional"`` or
+    #: The covariance behind them: ``"conditional"`` or
     #: ``"smoothing-corrected"``.
     covariance_source: str | None = None
     id_column: str | None = None

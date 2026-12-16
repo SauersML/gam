@@ -146,7 +146,7 @@ class PosteriorSamples:
         (``posterior_mean``, ``posterior_mean_lower``,
         ``posterior_mean_upper``), each a 1-D array of length ``n_rows``.
         The response-scale vocabulary is ``Model.predict``'s estimand-explicit
-        schema (#2785) — the draw average is the posterior mean of the
+        schema — the draw average is the posterior mean of the
         response — and no engine-internal ``eta`` key is exposed.
         """
         bands: dict[str, Any] = self._predict(

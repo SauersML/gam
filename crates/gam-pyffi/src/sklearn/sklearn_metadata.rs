@@ -1,11 +1,5 @@
-//! scikit-learn estimator metadata helpers.
-//!
-//! Self-contained seam extracted from the pyffi monolith (issue #780): the
-//! formula rewrite `sklearn_resolved_formula` and the `#[pyfunction]` that
-//! consumes it (`sklearn_fit_metadata`), which resolves the fit formula,
-//! response/target name, and feature-name list for the sklearn-compatible
-//! estimator wrapper. The response column comes from the formula DSL's own
-//! `formula_response_column`, the same authority the CLI fit uses.
+//! What the scikit-learn estimators ask about a formula: the one that they fit, its response
+//! and its features.
 
 use gam::solver::fit_orchestration::formula_columns;
 use gam::terms::inference::formula_dsl::{

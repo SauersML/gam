@@ -65,7 +65,7 @@ class Summary:
           it is undefined;
         - the fit has a raw criterion but no penalty null-space metadata, so
           the normalizer cannot be formed and no score comparable across fits
-          exists (#2627).
+          exists.
     raw_reml_score : float or None
         Raw outer-loop REML / LAML cost before the null-space normalizer.
         ``None`` exactly when the fit has no criterion at all.
@@ -81,7 +81,7 @@ class Summary:
     edf_total : float or None
         Total effective degrees of freedom across all blocks.
     edf_rank_bound : list of mapping
-        Each penalty block's rank-bound status (#2901): ``{"Certified": ...}`` when
+        Each penalty block's rank-bound status: ``{"Certified": ...}`` when
         the block's trace is certified to lie in ``[0, rank]``;
         ``{"Uncertified": {"smallest_pivot": ..., "band": ...}}`` (rank bound not
         certified) when the factorization of the data curvature against the
@@ -175,14 +175,14 @@ class Summary:
 
         This ``p_value`` needs only the saved model. For the **second-order-accurate**, Bartlett-corrected
         likelihood-ratio p-value (the exact Lawley factor auto-applied whenever the
-        family carries closed-form cumulant jets, #939/#1063) call
+        family carries closed-form cumulant jets) call
         :meth:`Model.smooth_significance(data) <gamfit.Model.smooth_significance>`,
         which runs the per-term constrained refits the saved-model summary cannot.
     covariance_kind : str or None
         ``"smoothing-corrected"`` or ``"conditional"`` depending on which
         posterior covariance variant was returned. The kind, the ``std_error``
         column, and ``covariance`` always come from the SAME covariance
-        definition (#2296); see ``coefficient_se_source``.
+        definition; see ``coefficient_se_source``.
     covariance : numpy.ndarray or None
         The ``(p, p)`` float64 coefficient covariance matrix, in coefficient
         order.
@@ -191,7 +191,7 @@ class Summary:
     deployment_extensions : list of dict
         Post-fit deployment extensions attached via :meth:`Model.extend_with_group`.
     basis_checks : list of dict
-        Per-smooth basis-adequacy evidence (#2774) measured at fit time: one
+        Per-smooth basis-adequacy evidence measured at fit time: one
         record per smooth term with ``name``, ``term_idx``, ``basis_dim`` (the
         realized ``k'``), ``nullspace_dim``, ``edf``, ``enrichment_dim``,
         ``enrichment_rank``, ``statistic``, ``p_value`` and ``provenance``. A
@@ -211,7 +211,7 @@ class Summary:
         gate applies. It makes no claim that the basis those iterations
         converged on is rich enough to represent the function it was asked to
         model, that the family is right, or that the fitted adjustment removes
-        the confounding it was given (#2774). :attr:`basis_checks` answers the
+        the confounding it was given. :attr:`basis_checks` answers the
         first of those; nothing here answers any of them.
 
         ``certified`` is the
@@ -221,7 +221,7 @@ class Summary:
         coefficient solve; ``outer_cost_evals`` and ``inner_pirls_solves``
         count the outer criterion evaluations and full-data inner solves of the
         whole fit (seeding, screening and every restart included), which is
-        the fit's real outer work (#3951);
+        the fit's real outer work;
         ``outer`` is ``None`` when no smoothing coordinate was optimized (there
         is no outer stationarity equation, which is *not* the same as a zero
         gradient), else a mapping carrying ``kind``, ``gradient_norm``,
