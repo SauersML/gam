@@ -25,7 +25,7 @@ formula-level configuration terms (`link(...)`, `linkwiggle(...)`,
 
 ### Column names that are not identifiers
 
-A column whose name is not a plain identifier — it has a space, a dot, a
+A column whose name is not a plain identifier — it has a space, a
 hyphen, a leading digit, or non-ASCII letters — is written in backticks,
 anywhere a column name is accepted, the response included:
 
