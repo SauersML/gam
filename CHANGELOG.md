@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
+  start for all causes, where the marginal likelihood can have no value, and were then refused.
+
+- **Survival marginal-slope fits are refused as "not identified" on the fitted model only.** The check
+  also refused smoothing parameters that the search only passed through, most often its first point,
+  so fits whose optimum passes the check easily were never reached. Of 40 simulated fits with two
+  event types and 300 or 3,000 people, 2 were accepted before and 12 are now. Most of the others
+  stop before their search begins.
+
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
