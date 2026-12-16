@@ -674,10 +674,10 @@ fn sample_standard(
 /// posterior `summary()` and `predict(se=True)` publish for every family.
 ///
 /// The draws target `π(β | ρ̂, y)`, whose Laplace covariance is the published
-/// conditional `Vb`. The published corrected `V_c` integrates
-/// over `ρ` — first-order `Vb + J V_ρ Jᵀ`, or the sigma-point cubature
-/// `E_ρ[φH⁻¹] + Cov_ρ[β̂(ρ)]`, which can sit below `Vb` in directions where
-/// the curvature grows with `λ`. Every draw is mapped through the linear
+/// conditional `Vb`. The published corrected `V_c` integrates over `ρ`, to first
+/// order `Vb + J V_ρ Jᵀ` or as an average over each smoothing parameter, which can
+/// sit below `Vb` in directions where the curvature grows with `λ`. Every draw is
+/// mapped through the linear
 /// optimal-transport map between the two Gaussians,
 ///
 /// ```text
@@ -878,8 +878,14 @@ fn sample_standard_truncated(
          inequality-truncated posterior identity; refit with the current schema"
             .to_string()
     })?;
-    let mode = constrained.mode.clone();
-    let center = constrained.unconstrained_center()?.clone();
+    // In the units of the solve, whose tolerance the feasible start answers to.
+    let unit = constrained.coefficient_unit();
+    let mode = &constrained.mode / unit;
+    let center = constrained.unconstrained_center()? / unit;
+    let constraints = gam_problem::LinearInequalityConstraints {
+        a: constrained.constraints.a.clone(),
+        b: &constrained.constraints.b / unit,
+    };
     let p = mode.len();
     if p == 0 {
         return Err(
@@ -899,20 +905,21 @@ fn sample_standard_truncated(
     let penalized_hessian =
         explicit_fit_hessian_for_whitening(&fit, p, "saved standard constrained model")?;
     let sqrt_cov_scale =
-        sampling_sqrt_covariance_scale(&fit, "standard constrained-coefficient posterior")?;
+        sampling_sqrt_covariance_scale(&fit, "standard constrained-coefficient posterior")? / unit;
 
-    // Diagnosed in the active frame the chains move in: a rectangular gauge can
-    // add deterministic raw coordinates, whose zero variance has no R-hat.
-    let mut result = sample_truncated_gaussian_posterior(
+    let mut draws = sample_truncated_gaussian_posterior(
         &center,
         &mode,
         penalized_hessian,
         sqrt_cov_scale,
-        &constrained.constraints,
+        &constraints,
         cfg.n_samples,
         chain_stream_seed(cfg.seed, 0, 0x7290_C047_5D6E_B14Du64),
-    )?
-    .into_result(PosteriorSampler::TruncatedLaplaceHmc);
+    )?;
+    draws.chains *= unit;
+    // Diagnosed in the active frame the chains move in: a rectangular gauge can
+    // add deterministic raw coordinates, whose zero variance has no R-hat.
+    let mut result = draws.into_result(PosteriorSampler::TruncatedLaplaceHmc);
 
     // Public draws use the saved/raw coefficient order. The persisted
     // inequalities and precision live in the gauge's active frame, so sample

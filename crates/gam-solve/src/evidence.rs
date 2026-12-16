@@ -8,7 +8,7 @@ use gam_runtime::fingerprint::Fingerprinter;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use serde::{Deserialize, Serialize};
 
-use crate::priority_selection::{PriorityCandidate, rank_priority_candidates};
+use crate::rho_optimizer::criterion_statistical_resolution;
 use gam_linalg::faer_ndarray::FaerEigh;
 
 /// Convergence controls for stacking retained topology predictive densities.
@@ -248,17 +248,19 @@ impl StackingProblem {
         Ok((gradient, certificate, centered_objective))
     }
 
-    fn centered_objective(&self, weights: ArrayView1<'_, f64>) -> Option<f64> {
-        let n = self.scaled_density.nrows();
-        let mut objective = 0.0_f64;
-        for row in 0..n {
-            let mixture = self.scaled_density.row(row).dot(&weights);
-            if !(mixture.is_finite() && mixture > 0.0) {
-                return None;
-            }
-            objective += mixture.ln() / n as f64;
-        }
-        objective.is_finite().then_some(objective)
+    /// Whether `candidate` is a step forward from weights with this `objective`
+    /// and KKT `residual`: the objective rises, or its change is rounding and the
+    /// residual halves. Next to the optimum the objective is flat to second
+    /// order, so rounding hides its rise before the residual is within tolerance.
+    fn improves(&self, candidate: ArrayView1<'_, f64>, objective: f64, residual: f64) -> bool {
+        let Ok((_, certificate, value)) = self.evaluate(candidate) else {
+            return false;
+        };
+        // No mixture exceeds one, so `−objective` is the mean `|log mixture|`.
+        let (n, k) = self.scaled_density.dim();
+        let band = gam_linalg::roundoff::accumulation_growth(n + k) * (1.0 - objective);
+        value > objective
+            || (value >= objective - band && certificate.residual() <= 0.5 * residual)
     }
 }
 
@@ -382,9 +384,12 @@ fn solve_stacking_weights_impl(
             .max_by(|left, right| left.1.total_cmp(right.1))
             .map(|(index, _)| index)
             .expect("stacking has at least one candidate");
-        let candidate = stacking_newton_step(&problem, weights.view(), gradient.view(), objective)
+        let improves = |candidate: ArrayView1<'_, f64>| {
+            problem.improves(candidate, objective, certificate.residual())
+        };
+        let candidate = stacking_newton_step(&problem, weights.view(), gradient.view(), &improves)
             .or_else(|| {
-                stacking_vertex_step(&problem, weights.view(), max_gradient_col, objective)
+                stacking_vertex_step(&problem, weights.view(), max_gradient_col, &improves)
             })
             .ok_or_else(|| StackingError::NumericalFailure {
                 message: "positive KKT gap remained but neither the analytic Newton direction nor the exact vertex line solve produced a representable ascent step".to_string(),
@@ -408,7 +413,7 @@ fn stacking_newton_step(
     problem: &StackingProblem,
     weights: ArrayView1<'_, f64>,
     gradient: ArrayView1<'_, f64>,
-    objective: f64,
+    improves: &dyn Fn(ArrayView1<'_, f64>) -> bool,
 ) -> Option<Array1<f64>> {
     let active: Vec<usize> = weights
         .iter()
@@ -500,10 +505,7 @@ fn stacking_newton_step(
         let mass = candidate.sum();
         if mass.is_finite() && mass > 0.0 {
             candidate.mapv_inplace(|value| value / mass);
-            if problem
-                .centered_objective(candidate.view())
-                .is_some_and(|value| value > objective)
-            {
+            if improves(candidate.view()) {
                 return Some(candidate);
             }
         }
@@ -520,7 +522,7 @@ fn stacking_vertex_step(
     problem: &StackingProblem,
     weights: ArrayView1<'_, f64>,
     vertex: usize,
-    objective: f64,
+    improves: &dyn Fn(ArrayView1<'_, f64>) -> bool,
 ) -> Option<Array1<f64>> {
     let derivative = |step: f64| -> f64 {
         let mut value = 0.0_f64;
@@ -557,10 +559,7 @@ fn stacking_vertex_step(
     loop {
         let mut candidate = weights.mapv(|weight| (1.0 - step) * weight);
         candidate[vertex] += step;
-        if problem
-            .centered_objective(candidate.view())
-            .is_some_and(|value| value > objective)
-        {
+        if improves(candidate.view()) {
             return Some(candidate);
         }
         let next_step = 0.5 * step;
@@ -640,6 +639,9 @@ pub struct ComparisonCandidate {
     pub edf_corrected: f64,
     /// Conditional EDF `tr(F)`.
     pub edf_conditional: f64,
+    /// Number of coefficients, the size that orders tied models. The effective degrees of
+    /// freedom cannot: they move with the smoothing parameters, as the tied AICs do.
+    pub coefficients: usize,
     /// Comparable (Tierney-Kadane normalized) REML/LAML criterion, or `None`
     /// for a fit without one. Diagnostic only; never ranks.
     pub reml_score: Option<f64>,
@@ -650,9 +652,13 @@ pub struct ComparisonCandidate {
 pub struct ModelComparison {
     /// Always [`COMPARISON_CRITERION`].
     pub criterion: &'static str,
-    /// Rows ordered by ascending `aic_corrected`; the first row is the winner.
+    /// Rows ordered by ascending `aic_corrected`, tied rows by their number of coefficients;
+    /// the first row is the winner.
     pub ranking: Vec<RankedRow>,
     pub winner: String,
+    /// A gap in `aic_corrected` up to this size is a tie: it can come from where the two
+    /// smoothing searches stopped.
+    pub aic_resolution: f64,
     pub evidence_summary: String,
     /// REML/LAML criterion per model, in ranking order. See [`ScoreRow`] for
     /// when its gaps are meaningful.
@@ -663,10 +669,10 @@ pub struct ModelComparison {
 pub struct RankedRow {
     pub name: String,
     pub aic_corrected: f64,
-    /// `aic_corrected − min aic_corrected`, `>= 0` by construction, so it
-    /// never contradicts the declared winner (#1465).
+    /// `aic_corrected − min aic_corrected`, `>= 0` by construction. The winner's is at most
+    /// [`ModelComparison::aic_resolution`], so no row beats it by more than a tie (#1465).
     pub delta_aic: f64,
-    /// Akaike evidence ratio of the winner over this row, `exp(½·delta_aic)`
+    /// Akaike evidence ratio of the lowest AIC over this row, `exp(½·delta_aic)`
     /// (Burnham & Anderson; #2124). A relative likelihood, not a Bayes factor:
     /// it integrates over no prior. `None` when it exceeds `f64` range; the
     /// gap itself is `delta_aic`.
@@ -790,8 +796,21 @@ fn representable_exp(log_ratio: f64) -> Option<f64> {
     Some(log_ratio.exp()).filter(|ratio| ratio.is_finite())
 }
 
-/// Rank fitted models on their smoothing-corrected AIC: lower wins, with
-/// stable original-order tie handling.
+/// The largest gap between two corrected AICs that says nothing about the models.
+///
+/// A smoothing search ends once at most `1/(2n)` of its criterion is left to gain
+/// ([`criterion_statistical_resolution`]). An AIC counts log-likelihood twice, so each of the two
+/// is known to `1/n`, and their gap to `2/n`.
+fn aic_resolution(n_obs: usize) -> f64 {
+    criterion_statistical_resolution(n_obs).map_or(0.0, |resolution| 2.0 * (resolution + resolution))
+}
+
+/// Rank fitted models on their smoothing-corrected AIC: lower wins. Models within
+/// [`aic_resolution`] of the best one left are tied, and the one with the fewest coefficients goes
+/// first; equal ones keep the order they came in.
+///
+/// A smooth that the data switch off leaves two models with the same fit. Their AICs then differ
+/// only by where each search stopped, and without the tie that chose between them.
 ///
 /// The corrected AIC (Wood, Pya & Säfken 2016) prices the effective degrees
 /// of freedom a smooth spends *including* those spent by estimating its
@@ -799,24 +818,21 @@ fn representable_exp(log_ratio: f64) -> Option<f64> {
 /// known and so under-penalises a null smooth whose `λ̂` is finite, and the
 /// REML/LAML score collapses its Occam term for the same smooth (#1362).
 pub fn compare_models(
-    candidates: Vec<ComparisonCandidate>,
+    mut candidates: Vec<ComparisonCandidate>,
 ) -> Result<ModelComparison, String> {
     check_comparable(&candidates)?;
-    let priority_candidates = candidates
-        .into_iter()
-        .enumerate()
-        .map(|(idx, row)| {
-            let cost = row.aic_corrected;
-            PriorityCandidate::new(row, idx, cost, 0)
-        })
-        .collect::<Vec<_>>();
-    let candidates: Vec<ComparisonCandidate> = rank_priority_candidates(priority_candidates)
-        .into_iter()
-        .map(|row| row.item)
-        .collect();
+    candidates.sort_by(|lhs, rhs| lhs.aic_corrected.total_cmp(&rhs.aic_corrected));
+    let best_aic = candidates[0].aic_corrected;
+    let aic_resolution = aic_resolution(candidates[0].n_obs);
+    let mut rest = candidates.as_mut_slice();
+    while let Some(best) = rest.first().map(|row| row.aic_corrected) {
+        let tied = rest.partition_point(|row| row.aic_corrected - best <= aic_resolution);
+        let (tie, after) = rest.split_at_mut(tied);
+        tie.sort_by_key(|row| row.coefficients);
+        rest = after;
+    }
 
     let winner = candidates[0].name.clone();
-    let best_aic = candidates[0].aic_corrected;
     // Referenced to the genuine minimum REML score so its factors are `>= 1`,
     // not to whichever row the AIC ordering puts first.
     let best_reml = candidates
@@ -854,6 +870,20 @@ pub fn compare_models(
         })
         .collect();
     let evidence_summary = match candidates.get(1) {
+        Some(runner_up)
+            if (runner_up.aic_corrected - candidates[0].aic_corrected).abs() <= aic_resolution =>
+        {
+            let reason = if candidates[0].coefficients < runner_up.coefficients {
+                format!("{winner} goes first because it has fewer coefficients")
+            } else {
+                "they also have the same number of coefficients".to_string()
+            };
+            format!(
+                "{winner} and {} are tied, their aic_corrected differs by no more than {}; {reason}",
+                runner_up.name,
+                format_three_significant(aic_resolution)
+            )
+        }
         // The AIC gap is on the −2·log scale; `format_exp_ratio` exponentiates
         // its argument, so pass the halved gap (#2124).
         Some(runner_up) => format!(
@@ -867,6 +897,7 @@ pub fn compare_models(
         criterion: COMPARISON_CRITERION,
         ranking,
         winner,
+        aic_resolution,
         evidence_summary,
         score_table,
     })
@@ -927,6 +958,7 @@ mod tests {
             aic_conditional: 2.0 * edf,
             edf_corrected: edf,
             edf_conditional: edf,
+            coefficients: 10,
             reml_score: Some(score),
         };
         // raw REML : m2 (41.605) < m1 (53.748) < m3 (120.011)
@@ -1097,6 +1129,24 @@ mod tests {
         assert!(out.iterations < 8, "iterations = {}", out.iterations);
     }
 
+    /// About one random table in 100 to 600 reaches the rounding of its
+    /// objective before its KKT residual is within the default tolerance.
+    #[test]
+    fn stacking_certifies_where_rounding_hides_the_rise_of_the_objective() {
+        for seed in 0..600_u64 {
+            let mut state = seed;
+            let table = Array2::from_shape_fn(
+                (10 + (seed % 30) as usize, 3 + (seed % 2) as usize),
+                |_| {
+                    let bits = gam_linalg::utils::splitmix64(&mut state);
+                    -3.0 * (bits >> 11) as f64 * f64::EPSILON / 2.0
+                },
+            );
+            solve_stacking_weights(table.view(), StackingConfig::default())
+                .unwrap_or_else(|error| panic!("table {seed}: {error}"));
+        }
+    }
+
     #[test]
     fn stacking_dead_candidate_column_gets_zero_weight() {
         let log_density = Array2::from_shape_vec(
@@ -1159,8 +1209,51 @@ mod tests {
             aic_conditional,
             edf_corrected: 6.0,
             edf_conditional: 5.0,
+            coefficients: 10,
             reml_score: Some(reml),
         }
+    }
+
+    /// A smooth of pure noise that the search switches off: both models are the same fit, and
+    /// their AICs differ by where the searches stopped, on either side. At 200 rows that is a gap
+    /// of up to 0.01.
+    #[test]
+    fn models_the_searches_cannot_separate_are_ranked_by_size() {
+        let sized = |name: &str, aic_corrected: f64, coefficients: usize| ComparisonCandidate {
+            coefficients,
+            ..cand(name, 100.0, aic_corrected, aic_corrected)
+        };
+        let order = |candidates: &[ComparisonCandidate]| {
+            let comparison = compare_models(candidates.to_vec()).expect("one experiment compares");
+            assert_eq!(comparison.aic_resolution, 0.01);
+            assert_eq!(comparison.winner, comparison.ranking[0].name);
+            assert!(comparison.ranking.iter().all(|row| row.delta_aic >= 0.0));
+            assert!(comparison.ranking[0].delta_aic <= comparison.aic_resolution);
+            let names: Vec<String> =
+                comparison.ranking.iter().map(|row| row.name.clone()).collect();
+            (names.join(" "), comparison.evidence_summary)
+        };
+        for gap in [-0.0095, -0.0007, 0.0, 0.0095] {
+            let pair = [sized("noise", 300.0 + gap, 19), sized("truth", 300.0, 10)];
+            let (names, summary) = order(&pair);
+            assert_eq!(names, "truth noise", "gap {gap}");
+            assert_eq!(
+                summary,
+                "truth and noise are tied, their aic_corrected differs by no more than 0.0100; \
+                 truth goes first because it has fewer coefficients"
+            );
+        }
+        // Beyond the resolution the AIC decides, whatever the sizes.
+        let (names, summary) = order(&[sized("small", 300.0, 10), sized("large", 299.985, 19)]);
+        assert_eq!(names, "large small");
+        assert!(summary.starts_with("large wins by evidence ratio 1.01 over small"), "{summary}");
+        // A tie reaches as far as the resolution from its lowest AIC, not from row to row.
+        let chain = [sized("a", 300.0, 30), sized("b", 300.008, 20), sized("c", 300.016, 10)];
+        assert_eq!(order(&chain).0, "b a c");
+        // Models of one size keep the order of their AICs, and equal ones the order given.
+        let (names, summary) = order(&[sized("first", 300.0, 10), sized("second", 300.0, 10)]);
+        assert_eq!(names, "first second");
+        assert!(summary.ends_with("the same number of coefficients"), "{summary}");
     }
 
     /// #4556 P3. The fingerprint is what ESTABLISHES one experiment, so it

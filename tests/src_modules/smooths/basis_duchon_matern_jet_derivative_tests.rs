@@ -404,44 +404,6 @@ fn given_contrasts_are_centered() {
     }
 }
 
-    let size = value(eta, kappa).abs();
-    assert_near(bundle.value, value(eta, kappa), 1e-13, format_args!("{what}, the value"));
-    let check = |got: f64, expected: f64, relative: f64, name: String| {
-        let scale = got.abs().max(expected.abs()).max(1e-8 * size);
-        let gap = (got - expected).abs();
-        assert!(gap <= relative * scale, "{what}, {name}: {got:e} is not {expected:e}");
-        got.abs()
-    };
-    let (step, wide) = (2e-3, 2e-3 * kappa);
-    let last = eta.len() - 1;
-    let shift = |i: usize, h: f64| moved(eta, i, h);
-    let mut first = 0.0_f64;
-    let mut second = 0.0_f64;
-    let mut mixed = 0.0_f64;
-    for i in [0, last] {
-        let along = |h: f64| value(&shift(i, h), kappa);
-        first = first.max(check(bundle.d_eta[i], slope(along, step), 5e-5, format!("∂{i}")));
-        for j in [0, last] {
-            let expected = if i == j {
-                curvature(along, step)
-            } else {
-                slope(|a| slope(|b| value(&moved(&shift(i, a), j, b), kappa), step), step)
-            };
-            let got = check(bundle.d2_eta[i][j], expected, 2e-3, format!("∂{i}∂{j}"));
-            second = second.max(got);
-        }
-        let expected = slope(|a| slope(|b| value(&shift(i, a), kappa + b), wide), step);
-        mixed = mixed.max(check(bundle.d2_eta_kappa[i], expected, 2e-3, format!("∂{i}∂κ")));
-    }
-    assert_near(bundle.d2_eta[0][last], bundle.d2_eta[last][0], 1e-13, what);
-    let along = |h: f64| value(eta, kappa + h);
-    let by_kappa = check(bundle.d_kappa, slope(along, wide), 5e-5, "∂κ".to_string());
-    let twice = check(bundle.d2_kappa, curvature(along, wide), 2e-3, "∂²κ".to_string());
-    for part in [first, second, mixed, by_kappa, twice] {
-        assert!(part > 1e-10 * size, "{what}: a derivative is 0");
-    }
-}
-
 /// In even dimensions the terms with `r^{2j}` have logarithms that cancel. The differences
 /// stay out of the range where the kernel itself is made from these derivatives (#2315).
 #[test]

@@ -64,7 +64,9 @@ print(comparison["winner"], comparison["evidence_summary"])
 ```
 
 `compare_models` ranks fits by AIC, corrected for the estimation of the smoothing
-parameters. The fits must use the same response, rows and kind of likelihood; it
+parameters. Two fits whose AICs differ by less than `2 / n` are tied, for example
+when a smooth is switched off, and the one with fewer coefficients is ranked first.
+The fits must use the same response, rows and kind of likelihood; it
 refuses pairs that cannot be compared, such as Poisson and negative binomial.
 
 For the evidence for a single term, see [p-values](pvalues.md).
@@ -83,7 +85,9 @@ model.smoothing_parameters()
 ```
 
 `reml_score` is `None` when the model reproduces the response exactly, because no
-finite score exists then.
+finite score exists then. It is also `None` for a fit with a `shape=`, a range on a
+slope or an increasing link: the score leaves out what the constraint rules out, so
+it can't be compared with another model's. `compare_models` works for those fits.
 
 `summary().convergence` describes the optimizer. It says nothing about whether
 the family or the formula is right.

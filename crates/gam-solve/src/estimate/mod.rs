@@ -59,6 +59,7 @@ pub mod reml;
 
 pub use reml::reml_outer_engine::PenaltyCoordinate;
 
+pub(crate) mod active_face;
 mod edf_accounting;
 mod evaluation;
 mod external_options;
@@ -73,24 +74,23 @@ mod parametric_term_summary;
 mod penalty;
 mod prefit;
 pub mod rho_domain;
+mod search_start;
 pub(crate) mod smooth_term_summary;
 pub(crate) mod smoothing_correction;
-pub mod smoothing_curvature;
 mod summary;
 
 pub use crate::model_types::result_types::dispersion_from_likelihood;
 pub use crate::model_types::{
     BlockRole, CovarianceDeclined, FitArtifacts, FitGeometry, FitInference, FitOptions,
     FittedBlock, FittedLinkState, NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE,
-    NO_CRITERION_AT_EXACT_FIT, OuterCriterionCertificate, OuterStationarityCertificate,
+    OuterCriterionCertificate, OuterStationarityCertificate,
     UnifiedFitResult, UnifiedFitResultParts, WorkingGeometry, is_zero_dispersion_boundary,
     saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_sas_state_from_fit,
     validate_dense_hessian_export, validate_explicit_dense_hessian_for_whitening,
 };
 pub use edf_accounting::{
-    EdfBundle, EdfRankBound, EdfRankCertificate, TermEdfBelowDeclaredNull,
-    collapsed_to_penalty_null_space, numerical_rank_bound, penalized_edf_bundle_within_bands,
-    sparse_numerical_rank_bound, term_edf_below_declared_null,
+    EdfBundle, EdfRankBound, EdfRankCertificate, numerical_rank_bound,
+    penalized_edf_bundle_within_bands, sparse_numerical_rank_bound,
 };
 pub use evaluation::{evaluate_externalcost, evaluate_externalgradient, evaluate_externalhessian};
 pub use external_options::{ExternalOptimOptions, ExternalOptimResult};
@@ -104,29 +104,18 @@ pub use fixed_lambda_fit::{
 };
 pub use gam_problem::{ensure_finite_scalar, validate_all_finite};
 pub use joint_hyper::{ExternalJointHyperEvaluator, gaussian_identity_outer_response_conditioning};
-pub use null_space_normalizer::{comparable_reml_score, null_space_normalizer_metadata};
+pub use null_space_normalizer::null_space_normalizer_metadata;
 pub use optimizer::optimize_external_designwith_heuristic_log_lambdas;
-pub(crate) use optimizer::optimize_external_designwith_heuristic_log_lambdas_andwarm_start;
 pub(crate) use penalty::{
     ParametricColumnConditioning, faer_frob_inner, kahan_sum, map_hessian_to_original_basis,
 };
 pub(crate) use prefit::{unpenalized_columns, validate_penalty_specs};
-pub(crate) use smoothing_correction::{
-    RemlConfig, SmoothingCorrectionStatus, SmoothingCorrectionUnavailable,
-    compute_smoothing_correction, smooth_floor_dp,
-};
-// The identified ρ-Hessian inverse is the one owner of the first-order
-// smoothing correction's `V_ρ`, including on the custom-family and single-cause
-// survival lanes (#2346, #2912).
+pub(crate) use smoothing_correction::{RemlConfig, smooth_floor_dp};
 pub use parametric_term_summary::parametric_term_summary_rows;
 pub use smooth_term_summary::{
     SummaryBlockOffset, smooth_pvalue_unavailable, smooth_term_summary_rows,
 };
-pub use smoothing_correction::{
-    EigenClassification, InvertedRhoHessian, invert_identified_rho_hessian,
-    invert_identified_rho_hessian_off_railed,
-};
-pub use smoothing_curvature::laplace_covariance_curvature_term;
+pub use smoothing_correction::{InvertedRhoHessian, invert_identified_rho_hessian};
 pub use summary::{
     ContinuousSmoothnessOrder, ContinuousSmoothnessOrderStatus,
     ParametricPValueUnavailable, ParametricTermSummary, ParametricTest,
@@ -158,8 +147,7 @@ mod ridge_continuity_tests;
 #[cfg(test)]
 mod score_test_working_residual_3832_tests;
 #[cfg(test)]
-mod smoothing_correction_refusal_1561_tests;
-#[cfg(test)]
-mod student_t_laml_tests;
+mod likelihood_parameter_laml_tests;
 #[cfg(test)]
 mod wide_design_reml_derivatives_tests;
+

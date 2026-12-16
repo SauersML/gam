@@ -64,8 +64,12 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// coefficients and the sparse posterior precision.
 /// 46 gives a multiscale measure-jet smooth its affine head, so its saved
 /// transform has rows for the head below those of the centers.
-/// 47 no longer stores the width and the design of a survival influence block,
-/// which no fit builds.
+/// 47 stores no mixture of truncated laws: a constrained fit's
+/// smoothing-corrected law is one Gaussian of covariance `Σ + C`, truncated
+/// once. It stores every constraint row that a truncated law reaches: the rows
+/// beside the retained ones are walls `c·u ≥ t` on their coordinates. And it no
+/// longer stores the width and the design of a survival influence block, which
+/// no fit builds.
 pub const MODEL_PAYLOAD_VERSION: u32 = 47;
 
 /// Exact topology required to replay a saved survival location-scale fit.

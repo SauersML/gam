@@ -266,6 +266,11 @@ pub fn fit_nested_at_fitted_log_lambdas(
         RemlConfig::external(likelihood, inputs.tol, fit.artifacts.firth_bias_reduction)
             .as_pirls_config();
     config.link_kind = link_kind;
+    // The outer search owns `θ`. A reduced model with its own `θ` would be compared under
+    // another likelihood, and could fit better than the full model.
+    if let ResponseFamily::NegativeBinomial { theta, .. } = config.likelihood.spec.response {
+        config.likelihood = config.likelihood.with_negbin_theta_frozen_for_search(theta);
+    }
 
     let solved = pirls::fit_model_for_fixed_rho_configured(
         LogSmoothingParamsView::new(rho.view())?,
@@ -310,7 +315,37 @@ pub fn fit_nested_at_fitted_log_lambdas(
         && matches!(reporting.scale, LikelihoodScaleMetadata::ProfiledGaussian)
     {
         let observations = inputs.weights.iter().filter(|weight| **weight > 0.0).count() as f64;
-        let residual_df = observations - result.edf;
+        let reparam = &result.reparam_result;
+        let face = match &result.linear_constraints_transformed {
+            Some(rows) => crate::active_set::free_basis_of_active_rows(
+                result.beta_transformed.as_ref(),
+                rows,
+            )?
+            .map(|free| {
+                super::active_face::ActiveFace::along(
+                    free,
+                    &result.stabilizedhessian_transformed,
+                    reparam.e_transformed.nrows(),
+                    inputs.y.len(),
+                )
+            })
+            .transpose()?,
+            None => None,
+        };
+        let edf = match face {
+            Some(face) => {
+                let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
+                face.edf_bundle(
+                    &reparam.applied_penalties()?,
+                    &reparam.e_transformed,
+                    &lambdas,
+                    true,
+                )?
+                .edf_total
+            }
+            None => result.edf,
+        };
+        let residual_df = observations - edf;
         let deviance = result.deviance;
         if !(residual_df > 0.0 && residual_df <= observations && deviance > 0.0) {
             return Ok(NestedFixedLambdaOutcome::Unsupported(format!(

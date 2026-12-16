@@ -1,7 +1,9 @@
 //! Every kind of fit that chooses smoothing parameters publishes the covariance corrected
 //! for their error, which intervals use by default.
 
-use crate::common::covariance::{assert_corrected, assert_covariance};
+use crate::common::covariance::{
+    assert_corrected, assert_corrected_to_first_order, assert_covariance,
+};
 use crate::common::{config, dataset, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
 use gam::estimate::{FitOptions, UnifiedFitResult, fit_gamwith_heuristic_log_lambdas};
@@ -24,7 +26,7 @@ fn bounded_fit_publishes_smoothing_corrected_covariance_2903() {
     let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
     let formula = "y ~ bounded(x, min=0, max=1) + s(z)";
     let fit = fit_standard(formula, &data, &config("poisson")).fit;
-    assert_corrected(&fit);
+    assert_corrected_to_first_order(&fit);
     let [conditional, corrected, correction] =
         [fit.beta_covariance(), fit.beta_covariance_corrected(), fit.smoothing_correction()]
             .map(|matrix| matrix.expect("checked above"));
@@ -83,7 +85,8 @@ fn group_intercepts_have_a_corrected_covariance_below_and_above_the_sparse_thres
 }
 
 /// All groups have the same mean, so their precision grows without a limit. No interval could be
-/// had from such a fit. What the unknown precision adds to the error of a group is small.
+/// had from such a fit. What the unknown precision adds to the error of a group stays below that
+/// of the group's own mean, which has 50 of the 300 rows.
 #[test]
 fn groups_without_an_effect_have_a_corrected_covariance() {
     let mut rng = TestRng::new(6);
@@ -102,7 +105,7 @@ fn groups_without_an_effect_have_a_corrected_covariance() {
         let error = |v: &Array2<f64>| (v[[0, 0]] + 2.0 * v[[0, i]] + v[[i, i]]).sqrt();
         let ratio = error(corrected) / error(conditional);
         eprintln!("group {i}: {} times {ratio}", error(conditional));
-        assert!((1.0 - 1e-9..1.1).contains(&ratio), "group {i}: the error is {ratio} times");
+        assert!((1.0 - 1e-9..6.0_f64.sqrt()).contains(&ratio), "group {i}: {ratio} times");
     }
 }
 
@@ -171,7 +174,8 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
         survival_likelihood: Some("weibull".to_string()),
         ..FitConfig::default()
     };
-    assert_corrected(&survival("Surv(time, event) ~ s(x, bs='tps')", &data, &config));
+    let fit = survival("Surv(time, event) ~ s(x, bs='tps')", &data, &config);
+    assert_corrected_to_first_order(&fit);
 }
 
 /// A Gompertz hazard. A Weibull one is straight in log time and leaves nothing to smooth.

@@ -500,10 +500,8 @@ impl PenaltyMapInvariance {
         };
 
         // The one number that decides whether the curvature certificate gets to
-        // deflate anything, printed in the DEFECT's units and with the bar it
-        // was decided against. Without this line a redundancy warning and a
-        // `structural_zero = 0` classification sit in the same log with nothing
-        // connecting them, which is exactly the state #2748 was found in.
+        // deflate anything, in the DEFECT's units and with the bar it was
+        // decided against (#2748).
         log::trace!(
             "[PENALTY-INVARIANCE] k={k} rank={rank} certified_nullity={} \
              defect_floor={operator_error:.6e} pivot_defects={:?} gram_diagonal={:?} \

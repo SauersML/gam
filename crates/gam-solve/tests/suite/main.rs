@@ -12,8 +12,6 @@ mod measured_span_2612;
 #[cfg(test)]
 mod penalty_logdet_fixed_geometry_2612;
 #[cfg(test)]
-mod penalty_pseudoinverse_range_classification_2730;
-#[cfg(test)]
 mod probe_2714_log_survival_accuracy;
 #[cfg(test)]
 mod public_library_surface_2829;

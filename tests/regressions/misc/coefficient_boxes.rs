@@ -4,6 +4,10 @@
 use crate::common::{config, dataset, fit_standard};
 use gam::StandardFitResult;
 use gam::data::EncodedDataset;
+use gam::hmc::NutsConfig;
+use gam::inference::model::FittedModel;
+use gam::inference::model_payload_builders::fit_formula_to_payload;
+use gam::sample::sample_saved_model;
 use gam::test_support::rng::TestRng;
 use gam_math::probability::{normal_cdf, normal_pdf};
 
@@ -19,31 +23,64 @@ fn slope(term: &str, data: &EncodedDataset) -> f64 {
     fit(term, data).fit.beta[1]
 }
 
-/// The mode of the posterior is on the limit, but its mean, which a fit reports, is not
-/// (#2705).
-#[test]
-fn a_fit_at_a_limit_reports_the_mean_of_the_truncated_law_2705() {
-    let x = from_minus_one_to_one(41);
-    let square: f64 = x.iter().map(|x| x * x).sum();
-    let boxes = [1.0, 2.0, 3.0, 4.0]
-        .map(|max| (1.0, format!("linear(x, min=0, max={max}, double_penalty=false)"), 0.0, max));
-    // The mirror image of a coefficient of 5 with the upper limit 0.
-    let half_line = "nonnegative(x, double_penalty=false)".to_string();
-    let half_line = (-1.0, half_line, f64::NEG_INFINITY, 0.0);
-    for (sign, term, min, max) in boxes.into_iter().chain([half_line]) {
-        let y: Vec<f64> = x.iter().map(|x| 2.0 + sign * 5.0 * x).collect();
-        let fit = fit(&term, &dataset(&[("x", &x), ("y", &y)])).fit;
-        let at_the_limit = (5.0_f64 - max).powi(2) * square;
-        let off = (fit.deviance - at_the_limit).abs();
-        assert!(off <= 1e-9 * at_the_limit, "{term}: {} is not {at_the_limit}", fit.deviance);
+/// Mean and variance of a standard normal restricted to `[low, high]`.
+fn truncated(low: f64, high: f64) -> (f64, f64) {
+    // A difference of the smaller tails keeps its digits.
+    let mass = if low > 0.0 {
+        normal_cdf(-low) - normal_cdf(-high)
+    } else {
+        normal_cdf(high) - normal_cdf(low)
+    };
+    let mean = (normal_pdf(low) - normal_pdf(high)) / mass;
+    let second = 1.0 + (low * normal_pdf(low) - high * normal_pdf(high)) / mass;
+    (mean, second - mean * mean)
+}
 
-        let error = fit.standard_deviation / square.sqrt();
-        let [a, b] = [min, max].map(|limit| (limit - 5.0) / error);
-        let mean =
-            5.0 + error * (normal_pdf(a) - normal_pdf(b)) / (normal_cdf(b) - normal_cdf(a));
-        let reported = sign * fit.beta[1];
-        assert!((reported - mean).abs() <= 1e-6 * mean.abs(), "{term}: {reported}, not {mean}");
-        assert!(min < reported && reported < max - 1e-6, "{term}: {reported} is on the limit");
+/// The coefficient has the law of the fit without limits, restricted to them, and the fit
+/// reports its mean (#2705). Draws follow the same law and stay inside (#1507). What the limits
+/// take out of the fit is not counted as noise.
+#[test]
+fn limits_truncate_the_law_of_the_free_fit_2705() {
+    // An even grid, so the intercept does not move with the slope.
+    let x = from_minus_one_to_one(41);
+    let noise = |i: usize| 0.3 * (1.7 * i as f64).sin();
+    let y: Vec<f64> = x.iter().enumerate().map(|(i, x)| 2.0 + 5.0 * x + noise(i)).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let square: f64 = x.iter().map(|x| x * x).sum();
+    let free = fit("linear(x, double_penalty=false)", &data).fit;
+    let center = free.beta[1];
+    let error = free.beta_covariance().expect("a covariance")[[1, 1]].sqrt();
+    // The limits in standard errors from the free slope. 40 is out of reach.
+    for (low, high) in
+        [(-2.0, 40.0), (-0.5, 1.0), (1.0, 40.0), (0.5, 0.8), (3.0, 40.0), (-40.0, -9.0)]
+    {
+        let [min, max] = [low, high].map(|limit| center + limit * error);
+        let formula = format!("y ~ linear(x, min={min}, max={max}, double_penalty=false)");
+        let model = fit_formula_to_payload(formula, &data, &config("gaussian")).expect("a fit");
+        let model = FittedModel::from_payload(model);
+        let fit = model.unified().expect("a standard fit");
+        let (mean, variance) = truncated(low, high);
+        let reported = (fit.beta[1] - center) / error;
+        assert!((reported - mean).abs() < 5e-3, "[{low}, {high}]: mean {reported}, not {mean}");
+        let spread = fit.beta_covariance().expect("a covariance")[[1, 1]] / (error * error);
+        assert!((spread - variance).abs() < 1e-2, "[{low}, {high}]: {spread}, not {variance}");
+        let noise = fit.standard_deviation / free.standard_deviation;
+        assert!((noise - 1.0).abs() < 1e-9, "[{low}, {high}]: {noise} times the noise");
+        let deviance = free.deviance + (fit.beta[1] - center).powi(2) * square;
+        let ratio = fit.deviance / deviance;
+        assert!((ratio - 1.0).abs() < 1e-9, "[{low}, {high}]: {ratio} times the deviance");
+
+        let nuts = NutsConfig { n_samples: 2000, seed: 1507 };
+        let headers = model.training_headers.as_ref();
+        let columns = data.column_map();
+        let sample = sample_saved_model(&model, data.values.view(), &columns, headers, &nuts);
+        let sample = sample.expect("posterior draws");
+        let draws = sample.samples.column(1).mapv(|slope| (slope - center) / error);
+        let inside = |&draw: &f64| low - 1e-6 < draw && draw < high + 1e-6;
+        assert!(draws.iter().all(inside), "[{low}, {high}]: a draw is outside");
+        let drawn = draws.sum() / draws.len() as f64;
+        let off = (drawn - mean).abs() / (variance / sample.ess).sqrt();
+        assert!(off < 5.0, "[{low}, {high}]: the draws have the mean {drawn}, not {mean}");
     }
 }
 
