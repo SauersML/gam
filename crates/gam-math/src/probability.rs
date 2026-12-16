@@ -1874,12 +1874,8 @@ struct MillsCorrectionDerivatives {
 /// continued fraction rather than from `erfcx`. Equivalently `t = −x ≥ 4`.
 const LEFT_CONTINUED_FRACTION_SWITCH: f64 = -4.0;
 
-/// Levels of the Laplace continued fraction for the left-tail Mills correction, read by
-/// [`mills_correction_continued_fraction`] and [`normal_left_tail_ratios`].
+/// Levels of the Laplace continued fraction in [`mills_correction_continued_fraction`].
 const LEFT_CONTINUED_FRACTION_DEPTH: u32 = 64;
-
-/// An upper bound on `√(π/2) = 1.2533…`, the largest Mills ratio `R(t)` over `t ≥ 0`.
-const HALF_PI_ROOT_UPPER: f64 = 1.26;
 
 /// The Laplace continued-fraction **correction** to the left-tail Mills ratio,
 ///
@@ -1962,77 +1958,6 @@ fn normal_logcdf_derivatives_left_tail(x: f64) -> [f64; 5] {
         q.second,
         -q.third,
     ]
-}
-
-/// Why [`normal_left_tail_ratios`] refused its arguments.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NormalLeftTailError {
-    /// The argument is NaN or infinite.
-    NonFiniteArgument { value: f64 },
-    /// The argument, within its rounding, may lie right of the origin, outside the left tail these ratios describe.
-    PositiveArgument { value: f64 },
-    /// The argument's rounding bound is negative, NaN or infinite.
-    InvalidArgumentRounding { bound: f64 },
-}
-
-/// The left tail's two Mills ratios at `x ≤ 0`, each with a rigorous bound on its absolute error.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NormalLeftTailRatios {
-    /// `Φ(x)/φ(x) = 1/λ(x)` with `λ = φ/Φ`: Mills' ratio `R` at `−x`.
-    pub cdf_over_density: f64,
-    /// Bound on the absolute error of `cdf_over_density`.
-    pub cdf_over_density_rounding: f64,
-    /// `E[(x + E)₊]/φ(x) = 1 + x·Φ(x)/φ(x) = q(x)/λ(x)`, with `q = λ + x` and `E ~ N(0, 1)`.
-    pub positive_part_over_density: f64,
-    /// Bound on the absolute error of `positive_part_over_density`.
-    pub positive_part_over_density_rounding: f64,
-}
-
-/// `Φ(x)/φ(x)` and `E[(x + E)₊]/φ(x)` for `x ≤ 0`, each without subtracting nearly equal quantities and with a
-/// rigorous bound on its absolute error. No libm call enters either ratio, and every bound rests on IEEE-754 semantics.
-/// Write `t = −x`, `R = 1/λ` and `N = q/λ = 1 − t·R`.
-///
-/// Both come from the table route (see [`normal_scaled_tail`] and `normal_table::positive_part_ratio`): `R = √(2π)·Q`
-/// and `N` from its own table, so `1 − t·R` is never formed. Their bounds are the published proven constants
-/// [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and `POSITIVE_PART_RATIO_RELATIVE_ERROR` times the values, plus the constant's
-/// and the quotient's rounding. The proofs run in `normal_table`'s tests against certified double-double moments.
-///
-/// **Argument rounding.** `x_rounding` bounds the computed argument's error, and the interval it spans must stay in
-/// `x ≤ 0`. There `|∂_x R| = N ≤ 1`, `|N′| ≤ R ≤ √(π/2)` and `|R′| = |zR − 1| ≤ 1`, so `1/λ` moves by at most
-/// `(N + √(π/2)·δ)·δ` and `q/λ` by at most `(R + δ)·δ`.
-pub fn normal_left_tail_ratios(x: f64, x_rounding: f64) -> Result<NormalLeftTailRatios, NormalLeftTailError> {
-    if !x.is_finite() {
-        return Err(NormalLeftTailError::NonFiniteArgument { value: x });
-    }
-    if !(x_rounding.is_finite() && x_rounding >= 0.0) {
-        return Err(NormalLeftTailError::InvalidArgumentRounding { bound: x_rounding });
-    }
-    if x + x_rounding > 0.0 {
-        return Err(NormalLeftTailError::PositiveArgument { value: x });
-    }
-    let t = -x;
-    // R = √(2π)·Q, divided by the density's constant 0.398_942_280_401_432_7, which lies 0.563u from 1/√(2π). Past
-    // t ≈ 2⁵¹¹ N = s·K_N lands among the subnormals, where it errs by up to η beyond its relative band.
-    let tail = normal_table::scaled_tail(t);
-    let reciprocal = tail / INV_SQRT_2PI;
-    let reciprocal_rounding =
-        inflated((NORMAL_SCALED_TAIL_RELATIVE_ERROR + 1.57 * UNIT_ROUNDOFF) * reciprocal, 4);
-    let ratio = normal_table::positive_part_ratio(t);
-    let ratio_rounding =
-        inflated(normal_table::POSITIVE_PART_RATIO_RELATIVE_ERROR * ratio, 1) + 2.0 * SMALLEST_SUBNORMAL;
-    // `m = 11` for each argument term: the upper values, the products and the sums, plus the charged magnitudes.
-    Ok(NormalLeftTailRatios {
-        cdf_over_density: reciprocal,
-        cdf_over_density_rounding: inflated(
-            reciprocal_rounding + (ratio + ratio_rounding + HALF_PI_ROOT_UPPER * x_rounding) * x_rounding,
-            11,
-        ),
-        positive_part_over_density: ratio,
-        positive_part_over_density_rounding: inflated(
-            ratio_rounding + (reciprocal + reciprocal_rounding + x_rounding) * x_rounding,
-            11,
-        ),
-    })
 }
 
 #[inline]
@@ -2342,26 +2267,6 @@ pub fn standard_normal_quantile(p: f64) -> Result<f64, String> {
     Ok(x)
 }
 
-/// `2⁻⁵²`: the spacing of the uniforms [`standard_normal_from_uniform_bits`] builds.
-const UNIFORM_52_BIT_SPACING: f64 = 1.0 / (1_u64 << 52) as f64;
-
-/// One standard normal draw from one 64-bit stream word: [`standard_normal_quantile`]
-/// of `u = (b + ½)·2⁻⁵²`, where `b` is the word's top 52 bits.
-///
-/// This is the one owner of standard-normal draws. The caller owns the stream,
-/// normally `gam_linalg::utils::splitmix64`, whose one state continues across calls.
-/// Every `b + ½` with `b < 2⁵²` is representable, so `u` lies in `[2⁻⁵³, 1 − 2⁻⁵³]`
-/// exactly and the quantile never refuses it. Keeping 53 bits would round
-/// `b = 2⁵³ − 1` up to `u = 1`.
-///
-/// Portability: the stream is bit-portable, but the quantile's tail branches evaluate
-/// `ln` through the platform libm. Recomputing a draw on another platform therefore
-/// matches only to libm rounding, so consumers record the draws they use and never
-/// re-derive them.
-pub fn standard_normal_from_uniform_bits(word: u64) -> Result<f64, String> {
-    standard_normal_quantile(((word >> 12) as f64 + 0.5) * UNIFORM_52_BIT_SPACING)
-}
-
 /// Standard normal quantile from `log_p = ln Φ(x)`.
 ///
 /// Unlike [`standard_normal_quantile`], this remains defined when `Φ(x)` is
@@ -2657,48 +2562,6 @@ mod tests {
         }
         assert_eq!(inverse_gaussian_cdf(0.0, 1.0, 1.0), 0.0);
         assert_eq!(inverse_gaussian_cdf(-1.0, 1.0, 1.0), 0.0);
-    }
-
-    #[test]
-    fn normal_left_tail_ratios_refuse_what_they_do_not_describe() {
-        assert_eq!(
-            normal_left_tail_ratios(0.5, 0.0),
-            Err(NormalLeftTailError::PositiveArgument { value: 0.5 })
-        );
-        // An argument whose rounding reaches past the origin is refused, not extrapolated.
-        assert_eq!(
-            normal_left_tail_ratios(-1.0e-17, 1.0e-16),
-            Err(NormalLeftTailError::PositiveArgument { value: -1.0e-17 })
-        );
-        assert!(matches!(
-            normal_left_tail_ratios(f64::NAN, 0.0),
-            Err(NormalLeftTailError::NonFiniteArgument { .. })
-        ));
-        assert_eq!(
-            normal_left_tail_ratios(f64::NEG_INFINITY, 0.0),
-            Err(NormalLeftTailError::NonFiniteArgument { value: f64::NEG_INFINITY })
-        );
-        assert_eq!(
-            normal_left_tail_ratios(-1.0, -1.0e-16),
-            Err(NormalLeftTailError::InvalidArgumentRounding { bound: -1.0e-16 })
-        );
-        // Positive control: the origin is inside the domain, where N = q/λ = 1 exactly and 1/λ = √(π/2) within its
-        // bound.
-        let origin = normal_left_tail_ratios(0.0, 0.0).expect("the origin is in the left tail's domain");
-        let half_pi_root = (0.5 * std::f64::consts::PI).sqrt();
-        assert!(
-            (origin.positive_part_over_density - 1.0).abs() <= origin.positive_part_over_density_rounding,
-            "q/λ(0) = {} against 1 within {:e}",
-            origin.positive_part_over_density,
-            origin.positive_part_over_density_rounding
-        );
-        assert!(
-            (origin.cdf_over_density - half_pi_root).abs()
-                <= origin.cdf_over_density_rounding + UNIT_ROUNDOFF * half_pi_root,
-            "1/λ(0) = {} against √(π/2) = {half_pi_root} within {:e}",
-            origin.cdf_over_density,
-            origin.cdf_over_density_rounding
-        );
     }
 
     #[test]
@@ -4383,19 +4246,6 @@ mod tests {
     }
 
     // ── standard_normal_quantile ──────────────────────────────────────────────
-
-    #[test]
-    fn uniform_bits_draw_is_finite_at_both_extreme_words() {
-        let lowest = standard_normal_from_uniform_bits(0).unwrap();
-        let highest = standard_normal_from_uniform_bits(u64::MAX).unwrap();
-        assert!(lowest.is_finite() && lowest < -8.0, "lowest={lowest}");
-        assert!(highest.is_finite() && highest > 8.0, "highest={highest}");
-        // Positive control for the 52-bit construction: keeping 53 bits rounds
-        // `b + 1/2` up to 2^53 at the highest word, and the quantile refuses u = 1.
-        let fifty_three_bit = ((u64::MAX >> 11) as f64 + 0.5) / (1_u64 << 53) as f64;
-        assert_eq!(fifty_three_bit, 1.0);
-        assert!(standard_normal_quantile(fifty_three_bit).is_err());
-    }
 
     #[test]
     fn quantile_rejects_out_of_range() {
