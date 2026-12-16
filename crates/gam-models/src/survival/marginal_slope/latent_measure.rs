@@ -503,11 +503,9 @@ fn route_multi_score_latent_laws(
         }
     };
     let k = measures.len();
-    // gam#2949: only a column whose fitted arm is LOCAL is beyond the joint
-    // law's transport. A location-scale arm is divided out of the score before
-    // the joint law sees it, and a pooled or residual finite law is a law of
-    // that same residual, so those columns are carried on the joint law and are
-    // no longer a reason to put every column back on the closed form.
+    // Only a column whose fitted arm is LOCAL is beyond the joint law's transport
+    // (gam#2949): a location-scale arm is divided out of the score first, and a
+    // pooled or residual finite law is a law of that residual.
     if let Some(moving) = consumed.iter().position(|decision| {
         matches!(
             decision,
@@ -688,12 +686,8 @@ mod tests {
     }
 
     /// Under the declared conditional location-scale law the gate fires on a
-    /// conditionally shifted score, and the score it hands the kernel is the
-    /// CLEAN one — not merely centred (gam#2768, gam#2926).
-    ///
-    /// Recovering `ζ` up to sign and a common scale is the whole claim: the fit's
-    /// coefficients are then the ones the outcome was generated with, and the
-    /// influence channel `q` no longer carries `b(C)·m(C)`.
+    /// conditionally shifted score and hands the kernel the clean score, not
+    /// merely a centred one (gam#2768, gam#2926): `ζ` up to sign and scale.
     #[test]
     fn survival_gate_recovers_the_conditionally_standardized_score() {
         let n = 4000;
@@ -1291,11 +1285,10 @@ mod persistence_tests {
         .expect("only the persisted surface was calibrated");
     }
 
-    /// gam#2949: when the joint latent law carries one map per coordinate, the
-    /// single-surface payload field is EMPTY — one owner for the map a score is
-    /// read on — and a calibrated second score is no longer a refusal. The
-    /// reproducibility refusal still binds, because the span is rebuilt from the
-    /// resolved marginal spec whichever object holds the map.
+    /// Where the joint latent law carries one map per coordinate, the
+    /// single-surface payload field is empty (gam#2949). The reproducibility
+    /// refusal binds all the same, because the span is rebuilt from the resolved
+    /// marginal spec.
     #[test]
     fn a_joint_law_that_carries_the_maps_persists_none_of_them_in_the_scalar_field_2949() {
         let carried = split_persisted_latent_calibrations(

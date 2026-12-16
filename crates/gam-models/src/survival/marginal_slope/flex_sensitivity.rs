@@ -169,9 +169,6 @@ impl SurvivalMarginalSlopeFamily {
             beta_w,
             Some((row, SurvivalInterceptSlotKind::Exit)),
         )?;
-        // #932-2 PRODUCTION cutover: the exact timepoint value/grad/Hessian come from
-        // the single-source `flex_timepoint_inputs_generic` jet builder (Jet2), not
-        // the hand `compute_survival_timepoint_exact` probit-chain assembly.
         let entry = self.compute_survival_timepoint_exact_jet(
             row, primary, q0, primary.q0, a0, g, beta_h, beta_w, o_infl,
         )?;

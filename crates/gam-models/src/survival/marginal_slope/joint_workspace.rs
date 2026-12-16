@@ -34,12 +34,8 @@ pub(crate) struct SurvivalMarginalSlopeExactNewtonJointHessianWorkspace {
     /// derivative reuse.  Built once during workspace construction so that
     /// repeated directional-derivative calls do not recompute them.
     pub(crate) eval_cache: Option<EvalCache>,
-    /// Outer-only joint-Hessian directional-derivative options. The
-    /// `outer_score_subsample` field is the row mask threaded through the
-    /// `_with_options` directional-derivative helpers so the cached joint
-    /// Hessian Hv-action paths can downscale to the stratified subsample at
-    /// large scale. When `None`, the row iteration is identical to the
-    /// legacy full-data path.
+    /// Options of the outer directional derivatives; its row subsample applies
+    /// to the cached Hessian products too.
     pub(crate) options: BlockwiseFitOptions,
 }
 

@@ -350,10 +350,8 @@ impl<'a, J> FlexJetSources<'a, J> {
     }
 }
 
-/// The single flex row-NLL source, excluding the additive `w·d·ln2π`
-/// constant. The ordered seven-term plan preserves the generic evaluator's
-/// historical arithmetic while exposing the same source/transform metadata to
-/// the order-two compiler.
+/// The flex row NLL as an ordered seven-term plan, without the additive
+/// `w·d·ln2π`; the generic evaluator and the order-two compiler both read it.
 struct FlexOuterPlan {
     terms: [FlexOuterTerm; FLEX_OUTER_TERM_COUNT],
 }
@@ -2404,10 +2402,6 @@ impl SurvivalMarginalSlopeFamily {
 // the `compute_survival_timepoint_exact_jet` Jet2 wrapper below. Independent
 // scalar-FD and nested-dual gates live in `moment_engine_tests`.
 
-// #932: the `recip`/`exp`/`add_const` jet helpers (formerly `FlexJet` default
-// methods) live here as free generic fns — only the relocated moment-engine /
-// Phase-C builders below consume them, so keeping them inside the test module
-// avoids the orphaned-`dead_code` gate while preserving the exact derivations.
 fn recip<J: FlexJet>(x: &J) -> J {
     let v = x.value();
     let inv = 1.0 / v;
@@ -2858,14 +2852,10 @@ fn lift_intercept_flex<J: FlexJet>(
     a
 }
 
-/// The per-row calibration residual jet `R(A)` for [`lift_intercept_flex`],
-/// summed over a timepoint's cells: `Σ_cells INV_TWO_PI·Σ_k tangent(c_posₖ(A))·
-/// Mₖ(A)` plus the q-marginal self-term carried by the complete generic `q_jet`
-/// and the complete generic probit `scale_ratio_jet` (the
-/// historical `f_u[q] += φ(q)` boundary term of the calibration). The cells are
-/// supplied as `(base_pos_coeffs, fixed, edges, finiteness, numeric_moments)` so
-/// the coefficient jets and moment jets are rebuilt at the current iterate `A`.
-/// On a declared finite law the cell integral is the node sum
+/// The calibration residual jet `R(A)` of one timepoint for [`lift_intercept_flex`]:
+/// `Σ_cells (1/2π)·Σ_k C_k(A)·M_k(A)` plus the marginal term of `q_jet` and
+/// `scale_ratio_jet`. Each cell is `(base_pos_coeffs, fixed, edges, finiteness,
+/// numeric_moments)`. On a declared finite law the integral is the node sum
 /// `Σ_k w_k tangent(Φ(η_k(A)))` (gam#2948).
 fn calibration_residual_jet<J: FlexJet + MomentTerm>(
     a_jet: &J,
@@ -3227,21 +3217,10 @@ fn cell_chi_poly_jets<J: FlexJet>(
     })
 }
 
-/// #932 item-2 Phase C: the per-row density normalization `D = Σ_cells ∫ G0 dz`
-/// (`G0 = χ·w`, `w = e^{−q}/2π`) as a jet at any `FlexJet` order, carrying its
-/// exact θ-derivatives (the hand D-path `d_u`/`d_uv` are this jet's grad/Hess).
-///
-/// Per cell `D_cell = INV_TWO_PI · Σ_k χ_k · M_k`, where `χ_k` are the cell's
-/// `dc_da` polynomial coefficients as jets ([`cell_chi_poly_jets`]) and `M_k` are
-/// the cell's normalization moments as jets ([`base_moment_jets`], carrying both
-/// the coefficient motion and the moving-edge sliver). The single-source magic:
-/// the hand path forms `d_u` by EXPLICITLY assembling `χ_u − χ·η·η_u` + boundary
-/// flux; the jet product `χ_k·M_k` reproduces all three terms automatically —
-/// `χ_u` from `χ_k`'s motion, `−χ·η·η_u` from `M_k`'s interior `e^{−Δq}` factor
-/// (`∂M_k = −Σ_m(η∂η)_m M_{k+m}`), and the boundary flux from `M_k`'s edge
-/// sliver. `c_jets` are the cell's `c0..c3` jets ([`cell_coeff_jets`]) feeding the
-/// moment exponent; `edge_l`/`edge_r` the moving edge jets; `moments` the cell's
-/// NUMERIC moment vector (≥ `4 + 6` entries for the `e^{−Δq}` expansion).
+/// The density normalization of one cell, `D_cell = (1/2π)·Σ_k χ_k·M_k`, as a jet: `χ_k` are
+/// the cell's `dc_da` coefficients ([`cell_chi_poly_jets`]) and `M_k` its base moments
+/// ([`base_moment_jets`]), whose motion holds both the exponent's and the moving edges'.
+/// `moments` needs at least `4 + 6` entries.
 fn flex_timepoint_d_cell<J: FlexJet>(
     template: &J,
     c_jets: &[J; 4],
@@ -3417,10 +3396,8 @@ fn observed_fixed_for(
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// #932-2 PRODUCTION cutover: the exact timepoint `(eta, chi, d)` value /
-    /// gradient / Hessian via the single-source `flex_timepoint_inputs_generic`
-    /// jet builder at [`Jet2`]. Independent finite differences pin its value,
-    /// gradient, and Hessian channels in `moment_engine_tests`.
+    /// The timepoint `(eta, chi, d)` with gradient and Hessian: the generic
+    /// builder at [`Jet2`].
     pub(crate) fn compute_survival_timepoint_exact_jet(
         &self,
         row: usize,
@@ -3532,18 +3509,9 @@ impl SurvivalMarginalSlopeFamily {
         )
     }
 
-    /// #932 grad-only single-source: the exact timepoint `(eta, chi, d)` VALUE +
-    /// GRADIENT via the SAME single-source `flex_timepoint_inputs_generic` jet
-    /// builder as [`Self::compute_survival_timepoint_exact_jet`], instantiated at
-    /// [`Jet1`] (no second-order channel). This replaces the hand first-order
-    /// cell-moment / IFT `a_u` / moving-flux `d_u` / `ρ`-`τ` `eta_u`/`chi_u`
-    /// assembly that used to live in `first_full`: there is now ONE definition of
-    /// the flex timepoint geometry, and the grad-only path is its order-≤1
-    /// truncation. Because `Jet1` shares `add`/`sub`/`mul`/`scale`/`compose_unary`
-    /// and the `moment_term` gradient line with `Jet2` op-for-op, the returned
-    /// value/gradient are bit-identical to the [`Jet2`] path's base + gradient
-    /// channels; the identity is pinned by
-    /// `flex_timepoint_first_order_matches_jet2_and_fd_932`.
+    /// The timepoint `(eta, chi, d)` with gradient only: the generic builder at
+    /// [`Jet1`], bit-identical to the [`Jet2`] channels of
+    /// [`Self::compute_survival_timepoint_exact_jet`].
     pub(crate) fn compute_survival_timepoint_first_order_exact(
         &self,
         row: usize,
@@ -3591,13 +3559,8 @@ impl SurvivalMarginalSlopeFamily {
 // order-one/two and nested-dual algebras.
 
 impl SurvivalMarginalSlopeFamily {
-    /// #932-2 PRODUCTION cutover (increment 2): the directional timepoint
-    /// extension `D_dir(eta_u/eta_uv/chi_u/chi_uv/d_u/d_uv)` via the single-source
-    /// `flex_timepoint_inputs_generic` jet builder at [`Jet3`] (one nilpotent ε
-    /// seed = the contraction direction). Returns the directional pack
-    /// directly (the ε channel `.eps.g`/`.eps.h` of the `(eta, chi, d)` jets).
-    /// The row-level contracted tensor is pinned by independent rigid-tower and
-    /// finite-difference witnesses.
+    /// The timepoint's derivative along one direction: the generic builder at
+    /// [`Jet3`], read from its `eps` channel.
     pub(crate) fn compute_survival_timepoint_directional_jet_from_cached(
         &self,
         row: usize,
@@ -3663,12 +3626,8 @@ impl SurvivalMarginalSlopeFamily {
         }
     }
 
-    /// #932-2 PRODUCTION cutover (increment 2): the mixed second-directional
-    /// timepoint extension `D_{d1} D_{d2}(eta_uv/chi_uv/d_uv)` via the single-source
-    /// builder at [`Jet4`] (two nilpotent seeds ε = `dir1`, δ = `dir2`). Returns the
-    /// bidirectional pack directly (the εδ-Hessian channel `.eps_del.h`).
-    /// Nested-dual and scalar finite-difference gates independently pin this
-    /// fourth-order channel.
+    /// The timepoint's mixed second derivative along two directions: the
+    /// generic builder at [`Jet4`], read from its `eps_del` channel.
     pub(crate) fn compute_survival_timepoint_bidirectional_jet_from_cached(
         &self,
         row: usize,

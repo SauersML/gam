@@ -184,29 +184,17 @@ pub(crate) fn gaussian_row_order2<const P: usize, G: GaussianFeatureMap<P>>(
     Ok((value, gradient, hessian))
 }
 
-/// `∂/∂z` of the rigid row NLL's PRIMARY gradient on a Gaussian frame: the
-/// mixed `(primary, latent score)` second derivative, before any block-Jacobian
-/// scatter (gam#2768).
-///
-/// This is the row channel the Murphy–Topel generated-regressor covariance
-/// correction contracts against — `s_i = ∂(score_β,i)/∂ζ_i` is exactly this
-/// vector pushed through the same primary→β Jacobian the gradient uses — and it
-/// is derived MECHANICALLY from the sole `rigid_feature_program` declaration
-/// rather than by hand, in the spirit of the single-source contract on
-/// [`rigid_row_nll`].
-///
-/// Differentiating the pullback `∂ℓ/∂p_a = Σ_f g_f·J_{f a}` gives
+/// `∂/∂z` of the rigid row NLL's PRIMARY gradient on a Gaussian frame, before
+/// any block-Jacobian scatter (gam#2768): the row channel of the Murphy–Topel
+/// generated-regressor correction, lowered from [`rigid_feature_program`].
 ///
 /// ```text
 ///     ∂²ℓ/∂p_a ∂z_sum = Σ_f (Σ_h H_{f h}·∂h/∂z)·J_{f a}  +  Σ_f g_f·∂J_{f a}/∂z,
 /// ```
 ///
-/// and both `∂h/∂z` and `∂J/∂z` are owned by the frame
-/// ([`SlopeRowGeometry::score_sensitivity`]) — for a static slope the score
-/// reaches the entry AND exit location channels, which is what the single
-/// `linear` feature used to be. For `K = 1` (`z_sum = z`, the only shape the
-/// conditional latent calibration is persisted for) this is the row's exact
-/// `∂/∂z`.
+/// with `∂h/∂z` and `∂J/∂z` from the frame
+/// ([`SlopeRowGeometry::score_sensitivity`]). For `K = 1` this is the row's
+/// exact `∂/∂z`.
 #[inline]
 pub(crate) fn gaussian_row_primary_mixed_in_z<const P: usize, G: GaussianFeatureMap<P>>(
     primaries: &[f64; P],

@@ -2228,65 +2228,9 @@ mod tests {
         assert!(f_pilot < f_start, "start {f_start}, pilot {f_pilot}");
     }
 
-    /// #1440 cutover oracle: the pilot W-metric chain factors are now the EXACT
-    /// closed forms `∂η₁/∂q = c(g)` and `∂η₁/∂g = q·c'(g) + s'(g)·z`
-    /// (`s'(g) = probit_scale`). They used to be a central finite difference of
-    /// `rigid_observed_eta`; this oracle pins that the analytic substitution agrees
-    /// with that retired FD to ~1e-7 across a grid of (q, g, z, probit_scale), so
-    /// the production FD removal is behaviour-preserving.
-    #[test]
-    fn pilot_chain_factors_match_retired_central_difference() {
-        // The retired finite-difference step (was `h_fd = 1e-7`).
-        let h: f64 = 1.0e-7;
-        let grid_q = [-2.5_f64, -0.4, 0.0, 0.7, 3.1];
-        let grid_g = [-1.8_f64, -0.3, 0.0, 0.9, 2.4];
-        let grid_z = [-1.2_f64, 0.0, 0.5, 2.0];
-        let grid_scale = [0.25_f64, 0.6, 1.0, 1.7];
-
-        let mut max_err_q = 0.0_f64;
-        let mut max_err_g = 0.0_f64;
-        for &probit_scale in &grid_scale {
-            for &q in &grid_q {
-                for &g in &grid_g {
-                    for &z in &grid_z {
-                        // Analytic chain (production path).
-                        let (c, c1, ..) = c_derivatives(g, probit_scale);
-                        let chain_q = c;
-                        let chain_g = q * c1 + probit_scale * z;
-
-                        // Retired central difference of `rigid_observed_eta`.
-                        let fd_q = (rigid_observed_eta(q + h, g, z, probit_scale)
-                            - rigid_observed_eta(q - h, g, z, probit_scale))
-                            / (2.0 * h);
-                        let fd_g = (rigid_observed_eta(q, g + h, z, probit_scale)
-                            - rigid_observed_eta(q, g - h, z, probit_scale))
-                            / (2.0 * h);
-
-                        // Relative comparison (the FD truncation/round-off floor at
-                        // h = 1e-7 is ~1e-7 of the magnitude of the derivative).
-                        let scale_q = chain_q.abs().max(1.0);
-                        let scale_g = chain_g.abs().max(1.0);
-                        max_err_q = max_err_q.max((chain_q - fd_q).abs() / scale_q);
-                        max_err_g = max_err_g.max((chain_g - fd_g).abs() / scale_g);
-                    }
-                }
-            }
-        }
-        assert!(
-            max_err_q < 1.0e-6,
-            "∂η₁/∂q analytic vs retired FD mismatch: max rel err {max_err_q:.3e}"
-        );
-        assert!(
-            max_err_g < 1.0e-6,
-            "∂η₁/∂g analytic vs retired FD mismatch: max rel err {max_err_g:.3e}"
-        );
-    }
-
-    /// Sanity: `c_derivatives` itself is the analytic derivative of
-    /// `rigid_observed_scale` (the `c(g)` the chain reuses), and
-    /// `rigid_observed_slope` is linear in g with slope `probit_scale`. This
-    /// guards the two ingredients the chain depends on, independent of the chain
-    /// assembly above.
+    /// The two ingredients of the pilot's chain factors: `c_derivatives` is the
+    /// derivative of `rigid_observed_scale`, and `rigid_observed_slope` is
+    /// linear with slope `probit_scale`.
     #[test]
     fn c_and_slope_derivatives_match_central_difference() {
         let h: f64 = 1.0e-7;

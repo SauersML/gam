@@ -201,13 +201,9 @@ fn compiled_sigma_primary_terms(
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// Outer-aware variant of `log_likelihood_only`. When
-    /// `options.outer_score_subsample` is `None` this iterates over all rows
-    /// and matches the legacy full-data implementation. When it is `Some`,
-    /// only the sampled rows contribute, with their Horvitz-Thompson
-    /// inverse-inclusion weights taken from `OuterScoreSubsample::rows`. Lets outer-only
-    /// score/gradient passes scale to large-scale `n` without distorting the
-    /// full-data inner-PIRLS or covariance code paths.
+    /// The log-likelihood at the given coefficients.
+    /// `options.outer_score_subsample` restricts the row sums to the sampled
+    /// rows, each with its Horvitz–Thompson weight.
     pub(crate) fn log_likelihood_only_with_options(
         &self,
         block_states: &[ParameterBlockState],
@@ -426,12 +422,9 @@ impl SurvivalMarginalSlopeFamily {
         )
     }
 
-    /// Outer-aware variant of `sigma_exact_joint_psi_terms`. When
-    /// `options.outer_score_subsample` is `None`, iterates all rows and is
-    /// bit-for-bit equivalent to the legacy implementation. When `Some`, only
-    /// the sampled rows contribute and every row-summed component (objective
-    /// scalar, per-block score vectors, Hessian operator blocks) is accumulated
-    /// with the row's Horvitz-Thompson inverse-inclusion weight.
+    /// The first-order joint terms of the frailty scale coordinate.
+    /// `options.outer_score_subsample` restricts the row sums to the sampled
+    /// rows, each with its Horvitz–Thompson weight.
     pub(crate) fn sigma_exact_joint_psi_terms_with_options(
         &self,
         block_states: &[ParameterBlockState],

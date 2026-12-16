@@ -143,8 +143,7 @@ pub(crate) fn time_derivative_guard_constraints(
     .map_err(map_guard_constraint_failure)
 }
 
-/// Render a shared guard-constraint failure into the marginal-slope error
-/// vocabulary, preserving the family's historical wording.
+/// Render a shared guard-constraint failure as a marginal-slope error.
 pub(crate) fn map_guard_constraint_failure(failure: GuardConstraintFailure) -> String {
     match failure {
         GuardConstraintFailure::RowOffsetMismatch { rows, offsets } => {
@@ -961,11 +960,8 @@ pub(crate) fn tensorize_slope_design_over_time(
     tensored.affine_offset = Array1::<f64>::zeros(n);
     tensored.penalties = penalties;
     tensored.nullspace_dims = nullspace_dims;
-    // Column-indexed reporting metadata describes the covariate chart, and the
-    // tensor product is a different one. Clearing it is the honest state: the
-    // resolved spec is what prediction and reporting rebuild from, and it still
-    // names the covariate terms — the per-column ranges simply no longer address
-    // single coefficients once each term owns a whole time margin.
+    // Column-indexed reporting metadata addresses single coefficients of the
+    // covariate chart, which the tensor product does not have.
     tensored.penaltyinfo = Vec::new();
     tensored.dropped_penaltyinfo = Vec::new();
     tensored.linear_ranges = Vec::new();

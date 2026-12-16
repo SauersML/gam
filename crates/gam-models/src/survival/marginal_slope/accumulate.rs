@@ -286,16 +286,8 @@ impl SurvivalMarginalSlopeFamily {
         hess_marginal: &mut Array2<f64>,
         hess_slope: &mut Array2<f64>,
     ) -> Result<(), String> {
-        // Perf (#large-scale): accumulate the three diagonal block-Hessian
-        // contributions directly into the caller's per-thread workspace
-        // buffers with `+=`, rather than allocating three fresh
-        // `Array2::zeros` per row (`dynamic_q_core_diagonal_hessian_blocks`)
-        // and then folding them in with `*hess += &local`. This removes
-        // O(n·p²) heap allocation + zero-fill + a redundant add pass. The
-        // arithmetic per cell is identical: the old path wrote `value` into a
-        // zeroed local then added it here, so accumulating `value` directly is
-        // bit-identical. The slope block skips zero cells exactly as before
-        // (adding the implicit zeros was a no-op).
+        // Write into the caller's per-thread buffers: a fresh block per row
+        // would allocate and zero O(n·p²).
         let p_t = hess_time.nrows();
         let p_m = hess_marginal.nrows();
         let p_g = hess_slope.nrows();

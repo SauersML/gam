@@ -760,16 +760,9 @@ impl crate::custom_family::BlockEffectiveJacobian for SmsTimewiggleTimeJacobian 
         // β_t = joint β[0 .. p_time]
         let beta_t = if beta.len() >= p { &beta[..p] } else { beta };
         let beta_t_base = &beta_t[..p_base.min(beta_t.len())];
-        // β_tw must always be a length-`p_tw` vector. The timewiggle block
-        // exists whenever `self.p_tw > 0`, independent of how many coefficients
-        // the caller supplied: the identifiability canonicaliser calls this at
-        // the β=0 linearisation point with `beta = &[]` (see
-        // `BlockJacobianAsRowOp::from_callback`), so inferring "no wiggle block"
-        // from an empty slice — the old behaviour — wrongly drove `beta_tw`
-        // empty, made `sms_tw_first_order_geom` return `None`, and zeroed the
-        // wiggle tail columns. That made the time block look structurally
-        // aliased ("block 0 fully aliased") even though ∂q/∂β_tw[j] = B_j(h) ≠ 0
-        // at β=0. Zero-pad to `self.p_tw` so the basis is always evaluated.
+        // A caller at the β = 0 linearization point passes an empty slice, but
+        // the wiggle block exists and `∂q/∂β_tw[j] = B_j(h) ≠ 0` there. Zero-pad,
+        // or its columns read as aliased.
         let zero_tw: Vec<f64>;
         let beta_tw: &[f64] = if beta_t.len() >= p_base + self.p_tw {
             &beta_t[p_base..p_base + self.p_tw]

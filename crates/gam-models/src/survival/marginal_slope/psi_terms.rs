@@ -134,12 +134,9 @@ impl SurvivalMarginalSlopeFamily {
         )
     }
 
-    /// Outer-aware variant of `psi_terms_inner`. When
-    /// `options.outer_score_subsample` is `None`, iterates all rows and is
-    /// bit-for-bit equivalent to the legacy implementation. When `Some`, only
-    /// the sampled rows contribute and every row-summed component (objective
-    /// scalar, per-block score vectors, Hessian operator blocks) is accumulated
-    /// with the row's Horvitz-Thompson inverse-inclusion weight.
+    /// The first-order joint terms of one design coordinate ψ.
+    /// `options.outer_score_subsample` restricts the row sums to the sampled
+    /// rows, each with its Horvitz–Thompson weight.
     pub(crate) fn psi_terms_inner_with_options(
         &self,
         block_states: &[ParameterBlockState],
