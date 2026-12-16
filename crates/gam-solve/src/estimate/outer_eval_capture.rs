@@ -615,6 +615,10 @@ pub struct CertificateCriterion {
 pub struct CertificateEvidence {
     /// Each ρ coordinate's gradient parts. Empty when the route publishes none.
     pub parts: Vec<RhoGradientParts>,
+    /// `∂log|S_λ|₊/∂ρ_k` per ρ coordinate. A part may fold this slope into its
+    /// `logdet_h` channel, so it is published on its own. Empty when the
+    /// criterion carries no `log|S_λ|₊`.
+    pub penalty_logdet_slopes: Vec<f64>,
     /// The criterion's channels. `None` when the route publishes none.
     pub criterion: Option<CertificateCriterion>,
     /// The inner factor `log|H_β|` was read from. `None` when the route publishes
@@ -735,6 +739,15 @@ pub fn record_certificate_parts(parts: &[RhoGradientParts]) {
     CERTIFICATE_EVIDENCE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             state.parts = parts.to_vec();
+        }
+    });
+}
+
+/// Publish `∂log|S_λ|₊/∂ρ` to an armed capture (no-op when disarmed).
+pub(crate) fn record_certificate_penalty_logdet_slopes(slopes: &Array1<f64>) {
+    CERTIFICATE_EVIDENCE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.penalty_logdet_slopes = slopes.to_vec();
         }
     });
 }
