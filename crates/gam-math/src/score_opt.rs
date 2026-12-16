@@ -229,44 +229,6 @@ impl ClosedInterval {
         Self::new(lo.lo, hi.hi)
     }
 
-    /// The exact-real product of two binary64 values, one ulp wide at most. Its fused residual `a·b − fl(a·b)` is exact
-    /// above the residual floor, so a zero residual keeps an exact product a point, and its sign picks the neighbour.
-    /// Below the floor it is the outward-rounded product.
-    pub fn product(left: f64, right: f64) -> Self {
-        let value = left * right;
-        if value.is_finite() && value.abs() >= EXACT_RESIDUAL_FLOOR {
-            let residual = left.mul_add(right, -value);
-            return residual_side(value, residual == 0.0, residual > 0.0);
-        }
-        Self::point(left).mul(Self::point(right))
-    }
-
-    /// The exact-real quotient of two binary64 values with a positive denominator, one ulp wide at most. The remainder
-    /// `a − fl(a/b)·b` of a rounded division is representable, and fused it is exact above the residual floor, so a zero
-    /// remainder keeps an exact quotient a point. Below the floor it is the outward-rounded quotient.
-    pub fn quotient(numerator: f64, denominator: f64) -> Self {
-        let value = numerator / denominator;
-        if denominator > 0.0
-            && denominator.is_finite()
-            && value.is_finite()
-            && value.abs() >= EXACT_RESIDUAL_FLOOR
-            && numerator.abs() >= EXACT_RESIDUAL_FLOOR
-        {
-            let remainder = (-value).mul_add(denominator, numerator);
-            return residual_side(value, remainder == 0.0, remainder > 0.0);
-        }
-        Self::point(numerator).div_positive(Self::point(denominator))
-    }
-
-    /// Directed outer enclosure of the square root of the interval's nonnegative part. The binary64 square root is
-    /// correctly rounded, so one step outward encloses an inexact root.
-    pub fn sqrt(self) -> Self {
-        Self {
-            lo: sqrt_down(self.lo.max(0.0)),
-            hi: sqrt_up(self.hi.max(0.0)),
-        }
-    }
-
     /// Divide by an interval known to be strictly positive.
     pub fn div_positive(self, denominator: Self) -> Self {
         assert!(
@@ -403,17 +365,21 @@ pub struct GlobalScoreCertificate {
     pub selected: ClosedInterval,
     /// Outer range containing the exact global maximum.
     pub maximum: ClosedInterval,
-    /// Outward bound on `global maximum - exact score(representative)`.
+    /// Outward bound on how far the exact maximum of the worst-ordered terminal
+    /// candidate exceeds the exact score at the representative: the candidate
+    /// whose excess comes closest to its own [`Self::comparison_resolution`], or
+    /// passes it by most. The certificate orders the global maximum exactly when
+    /// this excess is within that resolution, since then every other candidate's
+    /// is within its own.
     /// Repeated certificates of the same represented point contribute zero:
     /// they name the same exact real value, rather than independent uncertain
     /// quantities.
     pub maximum_excess: f64,
-    /// Outward sum of the selected point evaluator's forward error and the
-    /// largest competing candidate's comparison allowance. A point candidate's
-    /// allowance is its forward error. A resolution-flat region's allowance is
-    /// its representative's forward error plus the region's certified score
-    /// gap, which the region's own certificate already proved immaterial.
-    /// Exact terminal ranges remain separate in [`Self::maximum_excess`].
+    /// Outward sum of the selected point evaluator's forward error and that
+    /// candidate's comparison allowance: the forward error of its representative
+    /// and, for a region, the certified score gap between the representative and
+    /// the region's maximum where that gap is itself below the resolution of two
+    /// evaluated scores.
     pub comparison_resolution: f64,
 }
 
@@ -812,38 +778,113 @@ struct SearchNode {
 
 #[derive(Clone, Copy)]
 struct TerminalScoreCandidate {
-    score: ScoreValueEnclosure,
-    /// Allowance for comparing this candidate with the selected
-    /// representative: the forward error of the rounded representative, plus,
-    /// for a resolution-flat region, the region's certified score gap (see
-    /// `resolution_flat_candidate`). For a region certificate this is kept
-    /// separate from the exact range: the range bounds the terminal maximum,
-    /// while the error belongs to an actually evaluated point.
-    comparison_error: f64,
-    /// Present only when the terminal maximum is the exact score at this
-    /// represented point. Region certificates deliberately carry `None` so
-    /// their possible improvement over a representative is retained.
-    point_x: Option<f64>,
+    /// Exact range of the terminal maximum. Kept apart from the comparison
+    /// error, which belongs to an actually evaluated point.
+    score: ClosedInterval,
+    /// The evaluated point that stands for the maximum.
+    representative_x: f64,
+    /// Certified bound on `maximum - score(representative)`; zero when the
+    /// representative is the maximum.
+    gap: f64,
+    /// Forward error of the rounded score at the representative.
+    evaluation_error: f64,
 }
 
 impl TerminalScoreCandidate {
     #[inline]
     fn point(x: f64, score: ScoreValueEnclosure) -> Self {
         Self {
-            score,
-            comparison_error: score.evaluation_error,
-            point_x: Some(x),
+            score: score.value,
+            representative_x: x,
+            gap: 0.0,
+            evaluation_error: score.evaluation_error,
         }
     }
 
-    #[inline]
-    fn region(score: ScoreValueEnclosure, comparison_error: f64) -> Self {
-        Self {
-            score,
-            comparison_error,
-            point_x: None,
+    /// A region whose maximum lies in `[score(sample), score(sample) + gap]`.
+    ///
+    /// The region's score range and the representative's own point range raised
+    /// by the gap both contain that maximum, so an empty intersection breaks the
+    /// oracle's containment contract and is refused rather than reconciled.
+    fn region<E>(
+        bracket: ClosedInterval,
+        sample: ScoreSample,
+        gap: f64,
+        range: ScoreValueEnclosure,
+        representative: ScoreValueEnclosure,
+    ) -> Result<Self, ScoreSearchError<E>> {
+        let score = ClosedInterval::new(
+            range.value.lo.max(representative.value.lo),
+            range.value.hi.min(sum_up(representative.value.hi, gap)),
+        );
+        if !score.is_valid() {
+            return Err(ScoreSearchError::ScoreValueEnclosureMissesEndpoint {
+                lo: bracket.lo,
+                hi: bracket.hi,
+                endpoint: sample,
+                score: range,
+            });
         }
+        Ok(Self {
+            score,
+            representative_x: sample.x,
+            gap,
+            evaluation_error: representative.evaluation_error.max(range.evaluation_error),
+        })
     }
+
+    /// How far this candidate's exact maximum can exceed the exact score at the
+    /// selected point, and how much of that comparing two rounded scores cannot
+    /// resolve.
+    ///
+    /// The maximum exceeds its own representative by at most the gap, so the
+    /// candidate the selected point stands for is measured by the gap and not by
+    /// two copies of one point's error. A gap that the evaluator cannot resolve
+    /// either is part of the allowance: without it, a region whose representative
+    /// ties with the selected point could never be ordered. A larger gap is a
+    /// real possible improvement and earns no allowance.
+    fn comparison(&self, selected_x: f64, selected: ScoreValueEnclosure) -> (f64, f64) {
+        let above = if self.score.hi <= selected.value.lo {
+            0.0
+        } else {
+            next_up(self.score.hi - selected.value.lo)
+        };
+        let excess = if self.representative_x == selected_x {
+            above.min(self.gap)
+        } else {
+            above
+        };
+        let gap = if self.gap <= 2.0 * self.evaluation_error {
+            self.gap
+        } else {
+            0.0
+        };
+        let allowance = add_nonnegative_upward(
+            selected.evaluation_error,
+            add_nonnegative_upward(self.evaluation_error, gap),
+        );
+        (excess, allowance)
+    }
+}
+
+/// The excess and the allowance of the candidate whose maximum is ordered worst
+/// against the selected point. Each candidate is held to its own allowance: a
+/// large error at one says nothing about an excess at another.
+fn worst_ordered(
+    candidates: &[TerminalScoreCandidate],
+    selected_x: f64,
+    selected: ScoreValueEnclosure,
+) -> (f64, f64) {
+    candidates
+        .iter()
+        .map(|candidate| candidate.comparison(selected_x, selected))
+        .fold((0.0, selected.evaluation_error), |worst, pair| {
+            if pair.0 - pair.1 > worst.0 - worst.1 {
+                pair
+            } else {
+                worst
+            }
+        })
 }
 
 fn evaluate_sample<E, F>(x: f64, evaluate: &mut F) -> Result<SearchSample, ScoreSearchError<E>>
@@ -1525,52 +1566,16 @@ fn resolution_flat_region(
     })
 }
 
-/// The terminal candidate a resolution-flat region contributes to the global
-/// value certificate.
-///
-/// The region's exact maximum lies in `[score(sample), score(sample) + gap]`
-/// with `gap = region.max_score_gap`, so its outer range is intersected with
-/// the representative's own point range raised by that gap. Both contain the
-/// exact score at the representative, so an empty intersection breaks the
-/// oracle's containment contract and is refused rather than reconciled.
-///
-/// The comparison allowance is the representative's forward error plus the
-/// gap. The region certificate already proved the gap numerically immaterial,
-/// so a region whose representative does not exceed the selected one orders
-/// at resolution exactly as a point candidate does. Without the gap in the
-/// allowance, a region holding the selected representative could never close
-/// the global certificate: its range carries both balls and the gap, against
-/// an allowance of two balls.
-fn resolution_flat_candidate<E>(
-    region: ResolutionFlatRegion,
-    range: ScoreValueEnclosure,
-    representative: ScoreValueEnclosure,
-) -> Result<TerminalScoreCandidate, ScoreSearchError<E>> {
-    let value = ClosedInterval::new(
-        range.value.lo.max(representative.value.lo),
-        range
-            .value
-            .hi
-            .min(sum_up(representative.value.hi, region.max_score_gap)),
-    );
-    if !value.is_valid() {
-        return Err(ScoreSearchError::ScoreValueEnclosureMissesEndpoint {
-            lo: region.bracket.lo,
-            hi: region.bracket.hi,
-            endpoint: region.sample,
-            score: range,
-        });
+/// Certified bound on `score(root) - score(sample)` for an isolated stationary
+/// point: `f' = 0` at the root, so the two differ by `|f''(ξ)| (sample - root)^2/2`
+/// for some `ξ` between them.
+fn stationary_score_gap(stationary: &StationaryPoint) -> f64 {
+    let sample = ClosedInterval::point(stationary.sample.x);
+    let reach = stationary.bracket.sub(sample).max_abs();
+    if reach == 0.0 {
+        return 0.0;
     }
-    Ok(TerminalScoreCandidate::region(
-        ScoreValueEnclosure {
-            value,
-            evaluation_error: range.evaluation_error,
-        },
-        sum_up(
-            representative.evaluation_error.max(range.evaluation_error),
-            region.max_score_gap,
-        ),
-    ))
+    0.5 * product_up(stationary.curvature.max_abs(), product_up(reach, reach))
 }
 
 /// Turn strict concavity plus an unresolved point derivative into a direct
@@ -1898,8 +1903,10 @@ where
                 };
                 let representative_score = certify_point(&mut representative, &mut enclose)?.score;
                 incumbent_lower = incumbent_lower.max(representative_score.value.lo);
-                terminal_maxima.push(resolution_flat_candidate::<E>(
-                    flat,
+                terminal_maxima.push(TerminalScoreCandidate::region::<E>(
+                    flat.bracket,
+                    flat.sample,
+                    flat.max_score_gap,
                     maximum,
                     representative_score,
                 )?);
@@ -1928,17 +1935,13 @@ where
                     stationary_points.push(stationary);
                 }
                 if enclosure.curvature.hi < 0.0 {
-                    let score = stationary.score;
-                    terminal_maxima.push(if stationary.bracket.lo == stationary.bracket.hi {
-                        TerminalScoreCandidate::point(stationary.sample.x, score)
-                    } else {
-                        TerminalScoreCandidate::region(
-                            score,
-                            representative_score
-                                .evaluation_error
-                                .max(score.evaluation_error),
-                        )
-                    });
+                    terminal_maxima.push(TerminalScoreCandidate::region::<E>(
+                        stationary.bracket,
+                        stationary.sample,
+                        stationary_score_gap(&stationary),
+                        stationary.score,
+                        representative_score,
+                    )?);
                 } else {
                     let left_score = certify_point(&mut node.left, &mut enclose)?.score;
                     let right_score = certify_point(&mut node.right, &mut enclose)?.score;
@@ -1996,8 +1999,10 @@ where
             };
             let representative_score = certify_point(&mut representative, &mut enclose)?.score;
             incumbent_lower = incumbent_lower.max(representative_score.value.lo);
-            terminal_maxima.push(resolution_flat_candidate::<E>(
-                flat,
+            terminal_maxima.push(TerminalScoreCandidate::region::<E>(
+                flat.bracket,
+                flat.sample,
+                flat.max_score_gap,
                 enclosure.score,
                 representative_score,
             )?);
@@ -2050,30 +2055,14 @@ where
     let selected_score = certify_point(&mut selected_sample, &mut enclose)?.score;
     let global_lower = terminal_maxima
         .iter()
-        .map(|candidate| candidate.score.value.lo)
+        .map(|candidate| candidate.score.lo)
         .fold(selected_score.value.lo, f64::max);
     let global_upper = terminal_maxima
         .iter()
-        .map(|candidate| candidate.score.value.hi)
+        .map(|candidate| candidate.score.hi)
         .fold(selected_score.value.hi, f64::max);
-    let candidate_evaluation_error = terminal_maxima
-        .iter()
-        .filter(|candidate| candidate.point_x != Some(optimum.x))
-        .map(|candidate| candidate.comparison_error)
-        .fold(0.0_f64, f64::max);
-    let maximum_excess = terminal_maxima
-        .iter()
-        .filter(|candidate| candidate.point_x != Some(optimum.x))
-        .map(|candidate| {
-            if candidate.score.value.hi <= selected_score.value.lo {
-                0.0
-            } else {
-                next_up(candidate.score.value.hi - selected_score.value.lo)
-            }
-        })
-        .fold(0.0_f64, f64::max);
-    let comparison_resolution =
-        add_nonnegative_upward(selected_score.evaluation_error, candidate_evaluation_error);
+    let (maximum_excess, comparison_resolution) =
+        worst_ordered(&terminal_maxima, optimum.x, selected_score);
 
     Ok(ScoreSearchResult {
         optimum,
@@ -3777,7 +3766,7 @@ pub fn certified_ln_positive(value: f64) -> Option<ClosedInterval> {
 /// exact identity `ln(1+x) = ln(x) + ln(1+1/x)` keeps the atanh argument below
 /// `1/3` and avoids overflow in `1+x`. Negative valid inputs route through the
 /// certified positive logarithm of an outward `1+value` interval.
-pub(crate) fn certified_ln_1p(value: f64) -> Option<ClosedInterval> {
+fn certified_ln_1p(value: f64) -> Option<ClosedInterval> {
     if !(value.is_finite() && value > -1.0) {
         return None;
     }
@@ -3891,19 +3880,17 @@ pub fn certified_exp(value: f64) -> Option<ClosedInterval> {
     if !(reduced.max_abs() < 1.0 / 16.0) {
         return None;
     }
-    let mut term = ClosedInterval::point(1.0);
-    let mut sum = term;
-    for degree in 1..=EXP_SERIES_TERMS {
-        term = term
-            .mul(reduced)
-            .div_positive(ClosedInterval::point(degree as f64));
-        sum = sum.add(term);
+    // Horner's order: the reduced argument scales down every rounding but the
+    // last addition's, where a running sum would keep all of them.
+    let one = ClosedInterval::point(1.0);
+    let mut sum = one;
+    for degree in (1..=EXP_SERIES_TERMS).rev() {
+        sum = one.add(
+            sum.mul(reduced)
+                .div_positive(ClosedInterval::point(degree as f64)),
+        );
     }
-    let z = reduced.max_abs();
-    let first_omitted = next_up(term.max_abs() * z / (EXP_SERIES_TERMS + 1) as f64);
-    // Every later term ratio is at most z, so a geometric majorant is valid.
-    let tail = next_up(first_omitted / next_down(1.0 - z));
-    let mut result = sum.widen(tail);
+    let mut result = sum.widen(exp_series_tail_max());
     for _ in 0..EXP_RANGE_SQUARINGS {
         result = result.square();
     }
@@ -3958,21 +3945,25 @@ fn log_series_tail_max() -> f64 {
 }
 
 /// Uniform absolute remainder of the reduced exponential Taylor series on
-/// `[-1/16, 1/16]`, propagated through the six restoring squarings as a
-/// relative error. This is computed only with outward basic arithmetic.
-fn exp_series_relative_tail_max() -> f64 {
+/// `[-1/16, 1/16]`, computed only with outward basic arithmetic. Every term
+/// ratio is at most `1/16`, so a geometric majorant bounds the omitted terms.
+fn exp_series_tail_max() -> f64 {
     let z = next_up(1.0 / 16.0);
     let mut term = 1.0;
-    for degree in 1..=EXP_SERIES_TERMS {
+    for degree in 1..=EXP_SERIES_TERMS + 1 {
         term = next_up(next_up(term * z) / degree as f64);
     }
-    let first_omitted = next_up(next_up(term * z) / (EXP_SERIES_TERMS + 1) as f64);
-    let absolute_tail = next_up(first_omitted / next_down(1.0 - z));
+    next_up(term / next_down(1.0 - z))
+}
+
+/// [`exp_series_tail_max`] propagated through the six restoring squarings as a
+/// relative error.
+fn exp_series_relative_tail_max() -> f64 {
     // exp(reduced) >= exp(-1/16) > 1/2, hence its relative error is at most
     // twice the absolute Taylor tail. Raising the reduced result to 64 raises
     // the multiplicative error factor to the same power.
-    let mut factor =
-        ClosedInterval::point(1.0).add(ClosedInterval::point(next_up(2.0 * absolute_tail)));
+    let mut factor = ClosedInterval::point(1.0)
+        .add(ClosedInterval::point(next_up(2.0 * exp_series_tail_max())));
     for _ in 0..EXP_RANGE_SQUARINGS {
         factor = factor.square();
     }
@@ -4027,6 +4018,54 @@ fn certified_ln1p_forward_error() -> f64 {
     add_nonnegative_upward(wilkinson_roundoff(1.0, operations), log_series_tail_max())
 }
 
+/// Unit roundoffs in one directed operation, which rounds to nearest and then
+/// steps outward by one ulp.
+const DIRECTED_ROUNDINGS: usize = 3;
+
+/// Roundings, each of relative size at most one unit roundoff `u`, between
+/// [`certified_exp`]'s reduced argument and either endpoint of its result.
+///
+/// A step of Horner's order makes nine before its addition: a product, a
+/// reciprocal and its product. The reduced argument, at most `1/16`, scales
+/// those and the error the step inherits by less than `1/13`, so the Taylor sum
+/// ends within `(3 + 9/13)/(1 - 1/13) = 4`, and its widening by the tail adds
+/// three. Each squaring doubles what it inherits, so six of them multiply the
+/// sum's by 64 and make `3 * 63` of their own. The product with `2^k` is the
+/// last three, and the only ones where gradual underflow matters: every result
+/// before it is near one or is added to one.
+const EXP_ROUNDINGS: usize = {
+    let restored = 1 << EXP_RANGE_SQUARINGS;
+    (4 + DIRECTED_ROUNDINGS) * restored
+        + DIRECTED_ROUNDINGS * (restored - 1)
+        + DIRECTED_ROUNDINGS
+};
+
+/// Relative forward error of either endpoint of [`certified_exp`], and so of
+/// every value between them, uniformly over an input interval. Gradual
+/// underflow of the result is not in it.
+fn certified_exp_relative_rounding(input: ClosedInterval) -> f64 {
+    let exponent_abs = next_up(input.max_abs() / certified_ln_two().lo).ceil() + 1.0;
+    // The absolute error of the reduced argument: the uncertainty of ln(2) in
+    // `k ln(2)`, and the roundings of that product (at most the input and half
+    // of ln(2)), of the difference and of the halvings.
+    let reduction_error = add_nonnegative_upward(
+        next_up(exponent_abs * interval_diameter(certified_ln_two())),
+        wilkinson_roundoff(next_up(input.max_abs() + 1.0), 3),
+    );
+    if !(reduction_error < 1.0) {
+        return f64::INFINITY;
+    }
+    // exp(delta)-1 <= delta/(1-delta) for 0 <= delta < 1.
+    let relative_reduction = next_up(reduction_error / next_down(1.0 - reduction_error));
+    add_nonnegative_upward(
+        relative_reduction,
+        add_nonnegative_upward(
+            wilkinson_roundoff(1.0, EXP_ROUNDINGS),
+            exp_series_relative_tail_max(),
+        ),
+    )
+}
+
 /// Uniform absolute forward-error bound for [`certified_exp_representative`] on an
 /// input interval, including range-reduction uncertainty and gradual
 /// underflow.
@@ -4034,22 +4073,9 @@ fn certified_exp_forward_error(input: ClosedInterval, output: ClosedInterval) ->
     if !(input.is_valid() && output.is_valid() && output.lo >= 0.0) {
         return f64::INFINITY;
     }
-    let exponent_abs = next_up(input.max_abs() / certified_ln_two().lo).ceil() + 1.0;
-    let reduction_error = next_up(exponent_abs * interval_diameter(certified_ln_two()));
-    if !(reduction_error < 1.0) {
-        return f64::INFINITY;
-    }
-    // exp(delta)-1 <= delta/(1-delta) for 0 <= delta < 1.
-    let propagated_reduction =
-        next_up(output.max_abs() * reduction_error / next_down(1.0 - reduction_error));
-    // Taylor recurrence, remainder, six squarings, and final binary scaling;
-    // count both directed endpoints of each basic operation.
-    let operations = 6 * EXP_SERIES_TERMS + 4 * EXP_RANGE_SQUARINGS + 40;
-    let arithmetic = wilkinson_roundoff(output.max_abs(), operations);
-    let truncation = next_up(output.max_abs() * exp_series_relative_tail_max());
     add_nonnegative_upward(
-        propagated_reduction,
-        add_nonnegative_upward(arithmetic, truncation),
+        next_up(output.max_abs() * certified_exp_relative_rounding(input)),
+        wilkinson_roundoff(0.0, DIRECTED_ROUNDINGS),
     )
 }
 
@@ -4057,32 +4083,18 @@ fn certified_exp_forward_error(input: ClosedInterval, output: ClosedInterval) ->
 /// [`certified_exp_representative`] on an input interval whose exponential is
 /// certified strictly positive.
 ///
-/// The absolute bound above scales every multiplicative contribution by the
-/// largest output in the interval. Dividing that result by the smallest output
-/// couples opposite endpoints and can overflow on a wide interval even though
-/// exp has a finite scale-independent relative error. Keep the range-reduction,
-/// arithmetic, and truncation terms in relative currency instead. Only gradual
-/// underflow is genuinely additive, so only that allowance is divided by the
-/// certified positive lower output.
+/// Dividing the absolute bound above by the smallest output couples opposite
+/// endpoints and can overflow on a wide interval even though exp has a finite
+/// scale-independent relative error. Only gradual underflow is genuinely
+/// additive, so only that allowance is divided by the certified positive lower
+/// output.
 fn certified_exp_relative_forward_error(input: ClosedInterval, output: ClosedInterval) -> f64 {
     if !(input.is_valid() && output.is_valid() && output.lo > 0.0 && output.hi.is_finite()) {
         return f64::INFINITY;
     }
-    let exponent_abs = next_up(input.max_abs() / certified_ln_two().lo).ceil() + 1.0;
-    let reduction_error = next_up(exponent_abs * interval_diameter(certified_ln_two()));
-    if !(reduction_error < 1.0) {
-        return f64::INFINITY;
-    }
-    let relative_reduction = next_up(reduction_error / next_down(1.0 - reduction_error));
-    let operations = 6 * EXP_SERIES_TERMS + 4 * EXP_RANGE_SQUARINGS + 40;
-    let relative_arithmetic = wilkinson_roundoff(1.0, operations);
-    let relative_underflow = next_up(wilkinson_roundoff(0.0, operations) / output.lo);
     add_nonnegative_upward(
-        relative_reduction,
-        add_nonnegative_upward(
-            relative_arithmetic,
-            add_nonnegative_upward(exp_series_relative_tail_max(), relative_underflow),
-        ),
+        certified_exp_relative_rounding(input),
+        next_up(wilkinson_roundoff(0.0, DIRECTED_ROUNDINGS) / output.lo),
     )
 }
 
@@ -4229,50 +4241,6 @@ fn quotient_up(numerator: f64, denominator: f64) -> f64 {
         value
     } else {
         next_up(value)
-    }
-}
-
-/// `2^−916`. With results at or above it, a fused residual is exact: `root² − value` for a square root (`root ≥ 2^−458`,
-/// so the residual is an integer multiple of `2^−1020`), `a·b − fl(a·b)` for a product and `a − fl(a/b)·b` for a
-/// quotient (each an integer multiple of at least `2^−1074` with at most 53 significant bits).
-const EXACT_RESIDUAL_FLOOR: f64 = f64::MIN_POSITIVE * (1_u64 << 53) as f64 * (1_u64 << 53) as f64;
-
-/// Whether `root = fl(√value)` is the exact root: the fused residual `root² − value` is zero.
-#[inline]
-fn sqrt_is_exact(value: f64, root: f64) -> bool {
-    value == 0.0 || (value >= EXACT_RESIDUAL_FLOOR && root.mul_add(root, -value) == 0.0)
-}
-
-/// The rounded `value` and its neighbour on the side of the exact result, or `value` alone when the residual is zero.
-/// `above` says the exact result exceeds `value`.
-#[inline]
-fn residual_side(value: f64, residual_zero: bool, above: bool) -> ClosedInterval {
-    if residual_zero {
-        ClosedInterval::point(value)
-    } else if above {
-        ClosedInterval::new(value, next_up(value))
-    } else {
-        ClosedInterval::new(next_down(value), value)
-    }
-}
-
-#[inline]
-fn sqrt_down(value: f64) -> f64 {
-    let root = value.sqrt();
-    if sqrt_is_exact(value, root) {
-        root
-    } else {
-        next_down(root).max(0.0)
-    }
-}
-
-#[inline]
-fn sqrt_up(value: f64) -> f64 {
-    let root = value.sqrt();
-    if sqrt_is_exact(value, root) {
-        root
-    } else {
-        next_up(root)
     }
 }
 
@@ -5319,6 +5287,125 @@ mod tests {
         );
     }
 
+    /// Every candidate is ordered against its own allowance. The large error of an
+    /// inferior boundary must not hide a real excess elsewhere, and a region's gap
+    /// counts as resolution only where the evaluator cannot resolve it.
+    #[test]
+    fn a_candidate_is_ordered_by_its_own_allowance_alone() {
+        let error = 1.0e-12;
+        let ball = |centre: f64, radius: f64| ScoreValueEnclosure {
+            value: ClosedInterval::new(centre - radius, centre + radius),
+            evaluation_error: radius,
+        };
+        let selected = ball(1.0, error);
+        let boundary = TerminalScoreCandidate::point(-1.0, ball(-4.0, 1.0));
+        let (excess, allowance) = worst_ordered(&[boundary], 0.0, selected);
+        assert!(excess <= allowance, "{excess:e} against {allowance:e}");
+
+        let rival = TerminalScoreCandidate::point(
+            2.0,
+            ScoreValueEnclosure {
+                value: ClosedInterval::new(0.9, 1.5),
+                evaluation_error: error,
+            },
+        );
+        for candidates in [[boundary, rival], [rival, boundary]] {
+            let (excess, allowance) = worst_ordered(&candidates, 0.0, selected);
+            assert!(
+                excess >= 0.5 && allowance < 1.0e-11,
+                "the rival's own pair must be reported: {excess:e} against {allowance:e}"
+            );
+        }
+
+        let sample = |x: f64| ScoreSample {
+            x,
+            value: 1.0,
+            derivative: 0.0,
+            curvature: -1.0,
+            third: 0.0,
+        };
+        let wide = ScoreValueEnclosure {
+            value: ClosedInterval::new(0.75, 1.25),
+            evaluation_error: error,
+        };
+        for (x, representative) in [(0.0, selected), (2.0, ball(1.0 - 0.1 * error, error))] {
+            for (gap, ordered) in [(1.5 * error, true), (3.0 * error, false)] {
+                let region = TerminalScoreCandidate::region::<String>(
+                    ClosedInterval::new(x - 0.1, x + 0.1),
+                    sample(x),
+                    gap,
+                    wide,
+                    representative,
+                )
+                .expect("the ranges overlap");
+                let (excess, allowance) = worst_ordered(&[boundary, region], 0.0, selected);
+                assert_eq!(
+                    excess <= allowance,
+                    ordered,
+                    "representative at {x}, gap {gap:e}: {excess:e} against {allowance:e}"
+                );
+            }
+        }
+    }
+
+    /// A stationary optimum under an oracle that builds its ranges from endpoint
+    /// balls of one radius. The optimum's own region holds both balls and the
+    /// motion inside its bracket, so it exceeds two balls at every width; the
+    /// motion is far below what the evaluator resolves and must not refuse it.
+    #[test]
+    fn a_ball_oracle_orders_its_isolated_stationary_optimum() {
+        const VALUE_ERROR: f64 = 1.0e-6;
+        const DERIVATIVE_FLOOR: f64 = 1.0e-9;
+        let score = |x: f64| x - x.exp_m1();
+        let result = maximize_score_1d(
+            -1.5,
+            2.0,
+            f64::EPSILON.sqrt(),
+            |x| -> Result<_, String> {
+                Ok(ScoreJet {
+                    value: score(x),
+                    derivative: -x.exp_m1(),
+                    curvature: -x.exp(),
+                    third: -x.exp(),
+                })
+            },
+            |left, right| -> Result<_, String> {
+                let (a, b) = (left.x, right.x);
+                let derivative = ClosedInterval::new(
+                    -b.exp_m1() - DERIVATIVE_FLOOR,
+                    -a.exp_m1() + DERIVATIVE_FLOOR,
+                );
+                let reach = VALUE_ERROR + derivative.max_abs() * (b - a);
+                Ok(DerivativeEnclosure {
+                    score: ScoreValueEnclosure {
+                        value: ClosedInterval::new(
+                            score(a).min(score(b)) - reach,
+                            score(a).max(score(b)) + reach,
+                        ),
+                        evaluation_error: VALUE_ERROR,
+                    },
+                    derivative,
+                    curvature: ClosedInterval::new(next_down(-b.exp()), next_up(-a.exp())),
+                })
+            },
+        )
+        .expect("one strictly concave cell holds the root");
+        let ScoreOptimumLocation::Stationary(index) = result.location else {
+            panic!("the optimum must be the isolated root: {:?}", result.location);
+        };
+        let region = result.stationary_points[index].score.value;
+        assert!(
+            region.hi - result.value_certificate.selected.lo > next_up(2.0 * VALUE_ERROR),
+            "fixture premise: the region reaches past two balls"
+        );
+        assert!(
+            result.value_certificate.maximum_excess
+                <= result.value_certificate.comparison_resolution,
+            "{:?}",
+            result.value_certificate
+        );
+    }
+
     #[test]
     fn resolution_flat_cells_remain_regions_instead_of_fake_points() {
         let resolution = 0.25;
@@ -5415,6 +5502,29 @@ mod tests {
                 "independent platform log1p sanity value {} escaped {:?}",
                 value.ln_1p(),
                 enclosure
+            );
+        }
+    }
+
+    /// Both endpoints of an exponential enclosure lie within its forward-error
+    /// bound, so the enclosure is at most two bounds wide. A bound that counts the
+    /// Taylor sum's roundings once, not 64 times, is too small.
+    #[test]
+    fn the_exponential_forward_error_covers_both_endpoints() {
+        let mut inputs: Vec<f64> = (-40..=40).map(|k| 17.3 * f64::from(k)).collect();
+        inputs.extend((-50..=50).map(|k| 0.0069 * f64::from(k)));
+        inputs.push(0.131_390_833_635_584_46);
+        // Subnormal results, down to the last one above zero.
+        inputs.extend((0..=36).map(|k| -709.0 - f64::from(k)));
+        for value in inputs {
+            let enclosure = certified_exp(value).expect("certified exponential");
+            let input = ClosedInterval::point(value);
+            let relative = certified_exp_relative_forward_error(input, enclosure);
+            let absolute = certified_exp_forward_error(input, enclosure);
+            let width = interval_diameter(enclosure);
+            assert!(
+                width <= 2.0 * absolute && width <= 2.0 * relative * enclosure.hi,
+                "exp({value}): width {width:e}, bounds {absolute:e} and {relative:e} relative"
             );
         }
     }

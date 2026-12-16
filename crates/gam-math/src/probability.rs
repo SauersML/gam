@@ -1225,26 +1225,27 @@ fn temme_incomplete_gamma_pair(a: f64, x: f64) -> Option<(f64, f64)> {
 
 /// Inverse of the regularized lower incomplete gamma function: the `x ≥ 0` with
 /// `P(a, x) = p`, where `P(a, x) = γ(a, x) / Γ(a)` is the CDF of a unit-scale
-/// `Gamma(shape = a)` variate, `a > 0`, `p ∈ (0, 1)`.
+/// `Gamma(shape = a)` variate, `a > 0`, `p ∈ (0, 1)`. `NaN` where the search meets a
+/// tail below the normal floating range, which takes `p` below about `1e-295`.
 ///
-/// Uses the standard rational/Wilson–Hilferty initial estimate, except in the
-/// extreme lower tail where the exact small-`x` seed
-/// `exp((ln p + ln Γ(a + 1)) / a)` follows from `P(a, x) ~ x^a / Γ(a + 1)`.
-/// For `a ≤ 1` it keeps the Numerical Recipes series/log initial estimate. The
-/// seed is refined by Halley's method on the CDF residual — third order, a Newton
-/// step scaled by the local curvature of `P`. That residual is taken against
-/// whichever tail is small — `P(a,x) − p` below the median, `(1 − p) − Q(a,x)`
-/// above it — so it never subtracts two quantities of size 1; see the note at the
-/// iteration itself. Both tails come from the crate's own
-/// [`regularized_incomplete_gamma_pair`] (NOT `statrs::gamma_lr`, which clamps the
-/// residual to `−p` for tiny `x`; see that fn's note); the density
-/// `f(x) = x^{a−1} e^{−x} / Γ(a)` is the same pair's prefactor
-/// (`incomplete_gamma_prefactor`) over `x`, finite and free of the `a·ln a`
-/// cancellation for every `a`. A positivity step-halving guard keeps the
-/// iterate inside the support.
+/// Newton's method on `ln T(x) − ln t` in `ln x`, where `T` is the smaller tail (`P`
+/// for `p ≤ ½`, else `Q`) and `t` its target. `1 − p` is exact for `p ≥ ½`, so `t`
+/// keeps full relative accuracy in both tails. The slope is `±ρ`,
+/// `ρ = x f(x)/T(x)`, and since
+///
+/// `1/ρ = ∫₀¹ s^{a−1} e^{x(1−s)} ds` for `P`, `∫₁^∞ s^{a−1} e^{−x(s−1)} ds` for `Q`,
+///
+/// `ρ` is monotone in `x` and `ln T` is concave in `ln x` for every `a > 0`. A step
+/// `δ` that changes `ρ` by `Δρ` therefore lands with a residual in
+/// `[−|δ||Δρ|, 0]`: the search converges from one side from any start, and the first
+/// residual outside that interval is rounding.
+///
+/// The start is the larger of `exp((ln p + ln Γ(a + 1))/a)`, a lower bound because
+/// `P(a, x) ≤ x^a/Γ(a + 1)`, and an estimate. For `a ≤ 1` that is the Numerical
+/// Recipes logarithmic one above its split. For `a > 1` it is the larger of
+/// Wilson–Hilferty and the bound `x₀` moved to `x₀ e^{x₀/a}`, which restores the
+/// factor `e^{−x}` the bound drops; without it `P(a, x₀)` can underflow.
 pub fn inverse_regularized_lower_gamma(p: f64, a: f64) -> f64 {
-    use statrs::function::gamma::ln_gamma;
-
     if !(a.is_finite() && a > 0.0) {
         return f64::NAN;
     }
@@ -1254,102 +1255,48 @@ pub fn inverse_regularized_lower_gamma(p: f64, a: f64) -> f64 {
     if p >= 1.0 {
         return f64::INFINITY;
     }
-
-    let a1 = a - 1.0;
-
-    // Initial estimate. For `a > 1` a Wilson–Hilferty transform of a normal
-    // quantile works away from the extreme lower tail; there, the small-`x`
-    // analytic seed is essentially exact. Both seeds feed the same Halley polish,
-    // which starts from whichever the CDF places closer to `p`, measured in the
-    // same tail the polish measures its residual in.
-    let mut x = if a > 1.0 {
-        let pp = if p < 0.5 { p } else { 1.0 - p };
-        let t = (-2.0 * pp.ln()).sqrt();
-        let mut z = (2.30753 + t * 0.27061) / (1.0 + t * (0.99229 + t * 0.04481)) - t;
-        if p < 0.5 {
-            z = -z;
-        }
-        let wh_inner = 1.0 - 1.0 / (9.0 * a) - z / (3.0 * a.sqrt());
-        let wh_seed = if wh_inner > 0.0 {
-            a * wh_inner.powi(3)
-        } else {
-            f64::NAN
-        };
-        let analytic_seed = ((p.ln() + ln_gamma(a + 1.0)) / a).exp();
-        if analytic_seed == 0.0 {
-            return 0.0;
-        }
-        if !(wh_seed.is_finite() && wh_seed > 0.0) {
-            analytic_seed
-        } else {
-            let residual = |seed: f64| {
-                let (p_at_seed, q_at_seed) = regularized_incomplete_gamma_pair(a, seed);
-                if p > 0.5 {
-                    ((1.0 - p) - q_at_seed).abs()
-                } else {
-                    (p_at_seed - p).abs()
-                }
-            };
-            if residual(analytic_seed) < residual(wh_seed) {
-                analytic_seed
-            } else {
-                wh_seed
-            }
-        }
+    let lower_bound = ((p.ln() + statrs::function::gamma::ln_gamma(a + 1.0)) / a).exp();
+    if lower_bound == 0.0 {
+        return 0.0;
+    }
+    let estimate = if a > 1.0 {
+        let z = standard_normal_quantile(p).unwrap_or(f64::NAN);
+        let wilson_hilferty = a * (1.0 - 1.0 / (9.0 * a) + z / (3.0 * a.sqrt())).powi(3);
+        wilson_hilferty.max(lower_bound * (lower_bound / a).exp())
     } else {
-        let t = 1.0 - a * (0.253 + a * 0.12);
-        if p < t {
-            (p / t).powf(1.0 / a)
+        let split = 1.0 - a * (0.253 + a * 0.12);
+        if p > split {
+            1.0 - (1.0 - (p - split) / (1.0 - split)).ln()
         } else {
-            1.0 - (1.0 - (p - t) / (1.0 - t)).ln()
+            0.0
         }
     };
+    let mut x = lower_bound.max(estimate);
 
-    // Halley refinement of the seeded quantile. Halley's cubic convergence
-    // shrinks the step geometrically from the standard Wilson-Hilferty /
-    // asymptotic seed; once a step is no smaller than the one before it, or no
-    // longer moves the iterate, the quantile is at the resolution its residual's
-    // arithmetic has and no further step can improve it.
-    let mut previous_step = f64::INFINITY;
+    let lower = p <= 0.5;
+    let target = if lower { p } else { 1.0 - p };
+    let mut previous: Option<(f64, f64)> = None;
     loop {
-        if x <= 0.0 {
-            return 0.0;
-        }
-        // Residual in whichever tail is small. `P(a,x) − p` subtracts two
-        // quantities of size 1 once `p > 1/2`, pinning the residual's absolute
-        // error at one ulp of 1 however close the iterate is; since the step is
-        // `err / dens` and `dens ≈ 1 − p` out there, the returned quantile carries
-        // a relative error of `ε / ((1 − p)·x)`, which diverges as `p → 1`
-        // (7.8e-4 at `1 − p = 1e-15`). Against the complement the same Newton step
-        // is `(1 − p) − Q(a,x)`: `1 − p` is exact for `p ≥ 1/2` by Sterbenz and `Q`
-        // is computed directly, so the residual carries *relative* accuracy. The
-        // branch point is the Sterbenz domain itself, not a tuned constant.
         let (p_at_x, q_at_x) = regularized_incomplete_gamma_pair(a, x);
-        let err = if p > 0.5 {
-            (1.0 - p) - q_at_x
-        } else {
-            p_at_x - p
-        };
-        let dens = incomplete_gamma_prefactor(a, x) / x;
-        if !(dens.is_finite() && dens > 0.0) {
-            break;
+        let tail = if lower { p_at_x } else { q_at_x };
+        let slope = incomplete_gamma_prefactor(a, x) / tail;
+        if !(tail >= f64::MIN_POSITIVE && slope > 0.0) {
+            return f64::NAN;
         }
-        // Newton step `u = (P(a,x) − p) / f(x)`, then the Halley scaling by the
-        // local curvature `f'/f = (a−1)/x − 1`, capped (per NR) so the
-        // denominator never collapses below ½.
-        let u = err / dens;
-        let step = u / (1.0 - 0.5 * (u * (a1 / x - 1.0)).min(1.0));
-        if !(step.abs() < previous_step) || x - step == x {
-            break;
+        let residual = (tail / target).ln();
+        if let Some((step, previous_slope)) = previous
+            && !(-(step * (slope - previous_slope)).abs() <= residual && residual < 0.0)
+        {
+            return x;
         }
-        previous_step = step.abs();
-        x -= step;
-        if x <= 0.0 {
-            // Overshot the support floor: step back to half the prior iterate.
-            x = 0.5 * (x + step);
+        let step = if lower { -residual } else { residual } / slope;
+        let next = x * step.exp();
+        if next == x {
+            return x;
         }
+        previous = Some((step, slope));
+        x = next;
     }
-    x
 }
 
 /// Fisher-Snedecor survival probability `P(F_{d1,d2} > statistic)`.
@@ -1927,12 +1874,8 @@ struct MillsCorrectionDerivatives {
 /// continued fraction rather than from `erfcx`. Equivalently `t = −x ≥ 4`.
 const LEFT_CONTINUED_FRACTION_SWITCH: f64 = -4.0;
 
-/// Levels of the Laplace continued fraction for the left-tail Mills correction, read by
-/// [`mills_correction_continued_fraction`] and [`normal_left_tail_ratios`].
+/// Levels of the Laplace continued fraction in [`mills_correction_continued_fraction`].
 const LEFT_CONTINUED_FRACTION_DEPTH: u32 = 64;
-
-/// An upper bound on `√(π/2) = 1.2533…`, the largest Mills ratio `R(t)` over `t ≥ 0`.
-const HALF_PI_ROOT_UPPER: f64 = 1.26;
 
 /// The Laplace continued-fraction **correction** to the left-tail Mills ratio,
 ///
@@ -2015,77 +1958,6 @@ fn normal_logcdf_derivatives_left_tail(x: f64) -> [f64; 5] {
         q.second,
         -q.third,
     ]
-}
-
-/// Why [`normal_left_tail_ratios`] refused its arguments.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NormalLeftTailError {
-    /// The argument is NaN or infinite.
-    NonFiniteArgument { value: f64 },
-    /// The argument, within its rounding, may lie right of the origin, outside the left tail these ratios describe.
-    PositiveArgument { value: f64 },
-    /// The argument's rounding bound is negative, NaN or infinite.
-    InvalidArgumentRounding { bound: f64 },
-}
-
-/// The left tail's two Mills ratios at `x ≤ 0`, each with a rigorous bound on its absolute error.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NormalLeftTailRatios {
-    /// `Φ(x)/φ(x) = 1/λ(x)` with `λ = φ/Φ`: Mills' ratio `R` at `−x`.
-    pub cdf_over_density: f64,
-    /// Bound on the absolute error of `cdf_over_density`.
-    pub cdf_over_density_rounding: f64,
-    /// `E[(x + E)₊]/φ(x) = 1 + x·Φ(x)/φ(x) = q(x)/λ(x)`, with `q = λ + x` and `E ~ N(0, 1)`.
-    pub positive_part_over_density: f64,
-    /// Bound on the absolute error of `positive_part_over_density`.
-    pub positive_part_over_density_rounding: f64,
-}
-
-/// `Φ(x)/φ(x)` and `E[(x + E)₊]/φ(x)` for `x ≤ 0`, each without subtracting nearly equal quantities and with a
-/// rigorous bound on its absolute error. No libm call enters either ratio, and every bound rests on IEEE-754 semantics.
-/// Write `t = −x`, `R = 1/λ` and `N = q/λ = 1 − t·R`.
-///
-/// Both come from the table route (see [`normal_scaled_tail`] and `normal_table::positive_part_ratio`): `R = √(2π)·Q`
-/// and `N` from its own table, so `1 − t·R` is never formed. Their bounds are the published proven constants
-/// [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and `POSITIVE_PART_RATIO_RELATIVE_ERROR` times the values, plus the constant's
-/// and the quotient's rounding. The proofs run in `normal_table`'s tests against certified double-double moments.
-///
-/// **Argument rounding.** `x_rounding` bounds the computed argument's error, and the interval it spans must stay in
-/// `x ≤ 0`. There `|∂_x R| = N ≤ 1`, `|N′| ≤ R ≤ √(π/2)` and `|R′| = |zR − 1| ≤ 1`, so `1/λ` moves by at most
-/// `(N + √(π/2)·δ)·δ` and `q/λ` by at most `(R + δ)·δ`.
-pub fn normal_left_tail_ratios(x: f64, x_rounding: f64) -> Result<NormalLeftTailRatios, NormalLeftTailError> {
-    if !x.is_finite() {
-        return Err(NormalLeftTailError::NonFiniteArgument { value: x });
-    }
-    if !(x_rounding.is_finite() && x_rounding >= 0.0) {
-        return Err(NormalLeftTailError::InvalidArgumentRounding { bound: x_rounding });
-    }
-    if x + x_rounding > 0.0 {
-        return Err(NormalLeftTailError::PositiveArgument { value: x });
-    }
-    let t = -x;
-    // R = √(2π)·Q, divided by the density's constant 0.398_942_280_401_432_7, which lies 0.563u from 1/√(2π). Past
-    // t ≈ 2⁵¹¹ N = s·K_N lands among the subnormals, where it errs by up to η beyond its relative band.
-    let tail = normal_table::scaled_tail(t);
-    let reciprocal = tail / INV_SQRT_2PI;
-    let reciprocal_rounding =
-        inflated((NORMAL_SCALED_TAIL_RELATIVE_ERROR + 1.57 * UNIT_ROUNDOFF) * reciprocal, 4);
-    let ratio = normal_table::positive_part_ratio(t);
-    let ratio_rounding =
-        inflated(normal_table::POSITIVE_PART_RATIO_RELATIVE_ERROR * ratio, 1) + 2.0 * SMALLEST_SUBNORMAL;
-    // `m = 11` for each argument term: the upper values, the products and the sums, plus the charged magnitudes.
-    Ok(NormalLeftTailRatios {
-        cdf_over_density: reciprocal,
-        cdf_over_density_rounding: inflated(
-            reciprocal_rounding + (ratio + ratio_rounding + HALF_PI_ROOT_UPPER * x_rounding) * x_rounding,
-            11,
-        ),
-        positive_part_over_density: ratio,
-        positive_part_over_density_rounding: inflated(
-            ratio_rounding + (reciprocal + reciprocal_rounding + x_rounding) * x_rounding,
-            11,
-        ),
-    })
 }
 
 #[inline]
@@ -2395,26 +2267,6 @@ pub fn standard_normal_quantile(p: f64) -> Result<f64, String> {
     Ok(x)
 }
 
-/// `2⁻⁵²`: the spacing of the uniforms [`standard_normal_from_uniform_bits`] builds.
-const UNIFORM_52_BIT_SPACING: f64 = 1.0 / (1_u64 << 52) as f64;
-
-/// One standard normal draw from one 64-bit stream word: [`standard_normal_quantile`]
-/// of `u = (b + ½)·2⁻⁵²`, where `b` is the word's top 52 bits.
-///
-/// This is the one owner of standard-normal draws. The caller owns the stream,
-/// normally `gam_linalg::utils::splitmix64`, whose one state continues across calls.
-/// Every `b + ½` with `b < 2⁵²` is representable, so `u` lies in `[2⁻⁵³, 1 − 2⁻⁵³]`
-/// exactly and the quantile never refuses it. Keeping 53 bits would round
-/// `b = 2⁵³ − 1` up to `u = 1`.
-///
-/// Portability: the stream is bit-portable, but the quantile's tail branches evaluate
-/// `ln` through the platform libm. Recomputing a draw on another platform therefore
-/// matches only to libm rounding, so consumers record the draws they use and never
-/// re-derive them.
-pub fn standard_normal_from_uniform_bits(word: u64) -> Result<f64, String> {
-    standard_normal_quantile(((word >> 12) as f64 + 0.5) * UNIFORM_52_BIT_SPACING)
-}
-
 /// Standard normal quantile from `log_p = ln Φ(x)`.
 ///
 /// Unlike [`standard_normal_quantile`], this remains defined when `Φ(x)` is
@@ -2474,6 +2326,27 @@ pub fn standard_normal_quantile_from_log_cdf(log_p: f64) -> Result<f64, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Far in the lower tail every start lies where `P(a, x)` is orders of magnitude
+    /// below `p`, and the quantile must still be the point whose tail is `p`.
+    #[test]
+    fn gamma_quantile_inverts_extreme_lower_tails() {
+        for a in [0.1, 0.9, 0.995, 1.0, 5.0, 100.0, 200.0, 500.0, 1000.0, 3000.0] {
+            for exponent in (1..=29).map(|k| -10 * k) {
+                let p = 10.0_f64.powi(exponent);
+                let x = inverse_regularized_lower_gamma(p, a);
+                if x < f64::MIN_POSITIVE {
+                    continue; // the quantile itself is subnormal or zero
+                }
+                let error = (regularized_incomplete_gamma_pair(a, x).0 / p).ln().abs();
+                assert!(error <= 1e-12, "a={a} p={p:e}: x={x:e}, |ln P(x) - ln p| = {error:e}");
+                if a == 1.0 {
+                    let exact = -(-p).ln_1p();
+                    assert!((x / exact - 1.0).abs() <= 1e-12, "p={p:e}: {x:e} against {exact:e}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn chi_square_quantile_matches_reference_values_and_inverts_the_tail() {
@@ -2689,48 +2562,6 @@ mod tests {
         }
         assert_eq!(inverse_gaussian_cdf(0.0, 1.0, 1.0), 0.0);
         assert_eq!(inverse_gaussian_cdf(-1.0, 1.0, 1.0), 0.0);
-    }
-
-    #[test]
-    fn normal_left_tail_ratios_refuse_what_they_do_not_describe() {
-        assert_eq!(
-            normal_left_tail_ratios(0.5, 0.0),
-            Err(NormalLeftTailError::PositiveArgument { value: 0.5 })
-        );
-        // An argument whose rounding reaches past the origin is refused, not extrapolated.
-        assert_eq!(
-            normal_left_tail_ratios(-1.0e-17, 1.0e-16),
-            Err(NormalLeftTailError::PositiveArgument { value: -1.0e-17 })
-        );
-        assert!(matches!(
-            normal_left_tail_ratios(f64::NAN, 0.0),
-            Err(NormalLeftTailError::NonFiniteArgument { .. })
-        ));
-        assert_eq!(
-            normal_left_tail_ratios(f64::NEG_INFINITY, 0.0),
-            Err(NormalLeftTailError::NonFiniteArgument { value: f64::NEG_INFINITY })
-        );
-        assert_eq!(
-            normal_left_tail_ratios(-1.0, -1.0e-16),
-            Err(NormalLeftTailError::InvalidArgumentRounding { bound: -1.0e-16 })
-        );
-        // Positive control: the origin is inside the domain, where N = q/λ = 1 exactly and 1/λ = √(π/2) within its
-        // bound.
-        let origin = normal_left_tail_ratios(0.0, 0.0).expect("the origin is in the left tail's domain");
-        let half_pi_root = (0.5 * std::f64::consts::PI).sqrt();
-        assert!(
-            (origin.positive_part_over_density - 1.0).abs() <= origin.positive_part_over_density_rounding,
-            "q/λ(0) = {} against 1 within {:e}",
-            origin.positive_part_over_density,
-            origin.positive_part_over_density_rounding
-        );
-        assert!(
-            (origin.cdf_over_density - half_pi_root).abs()
-                <= origin.cdf_over_density_rounding + UNIT_ROUNDOFF * half_pi_root,
-            "1/λ(0) = {} against √(π/2) = {half_pi_root} within {:e}",
-            origin.cdf_over_density,
-            origin.cdf_over_density_rounding
-        );
     }
 
     #[test]
@@ -4415,19 +4246,6 @@ mod tests {
     }
 
     // ── standard_normal_quantile ──────────────────────────────────────────────
-
-    #[test]
-    fn uniform_bits_draw_is_finite_at_both_extreme_words() {
-        let lowest = standard_normal_from_uniform_bits(0).unwrap();
-        let highest = standard_normal_from_uniform_bits(u64::MAX).unwrap();
-        assert!(lowest.is_finite() && lowest < -8.0, "lowest={lowest}");
-        assert!(highest.is_finite() && highest > 8.0, "highest={highest}");
-        // Positive control for the 52-bit construction: keeping 53 bits rounds
-        // `b + 1/2` up to 2^53 at the highest word, and the quantile refuses u = 1.
-        let fifty_three_bit = ((u64::MAX >> 11) as f64 + 0.5) / (1_u64 << 53) as f64;
-        assert_eq!(fifty_three_bit, 1.0);
-        assert!(standard_normal_quantile(fifty_three_bit).is_err());
-    }
 
     #[test]
     fn quantile_rejects_out_of_range() {

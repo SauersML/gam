@@ -2930,7 +2930,7 @@ fn const_jet_like<J: FlexJet>(template: &J, v: f64) -> J {
 /// #932 item-2 Phase C STEP 2: the generic-order intercept Newton lift over a
 /// runtime `FlexJet` — the linchpin that produces the 3rd/4th intercept
 /// θ-derivatives the base Hessian lacks. Mirrors `lift_intercept_order2` /
-/// `filtered_implicit_solve_scalar` but over a runtime `Jet2`/`Jet3`/`Jet4`.
+/// `filtered_implicit_solve_runtime_scalar` but over a runtime `Jet2`/`Jet3`/`Jet4`.
 ///
 /// The calibration constraint `F(a(θ), θ) = 0` is solved by the filtered Newton
 /// step `A ← A − R(A)·inv_fa` (`inv_fa = 1/D`, `D = |F_a|`), iterated `iters`

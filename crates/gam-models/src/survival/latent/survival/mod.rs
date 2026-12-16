@@ -25,12 +25,11 @@ use crate::custom_family::{
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::FitFailure;
-use crate::gamlss::{FamilyMetadata, ParameterLink};
 use crate::model_types::UnifiedFitResult;
 use crate::probability::{
-    exact_binary64_sum_sign, log1mexp_positive, signed_log_sum_exp,
+    exact_binary64_sum_sign, log1mexp_positive, positive_log_sum_exp, signed_log_sum_exp,
 };
-use crate::quadrature::{IntegratedExpectationMode, QuadratureContext};
+use crate::quadrature::QuadratureContext;
 use crate::sigma_link::{exp_sigma_eta_for_sigma_scalar, exp_sigma_from_eta_scalar};
 use crate::survival::construction::SurvivalBaselineConfig;
 use crate::survival::latent::interval::{
@@ -42,7 +41,7 @@ use crate::survival::location_scale::{
 };
 use crate::survival::lognormal_kernel::{
     FrailtyScale, FrailtySpec, HazardLoading, LatentSurvivalEventType, LatentSurvivalRow,
-    LatentSurvivalRowJet, LogLognormalKernelBundle, log_kernel_bundle,
+    LogLognormalKernelBundle, log_kernel_bundle,
 };
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, LinearOperator, SymmetricMatrix};
 use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
@@ -79,10 +78,6 @@ pub enum LatentSurvivalError {
     /// A derivative could not be certified as the unique binary64 rounding of
     /// the exact cumulant over its rounded finite moment inputs.
     DerivativeAccuracyUnresolved { reason: String },
-    /// The requested combination of time-block structure or event type is
-    /// not implemented (non-structural monotonicity, interval-censored rows
-    /// on the dynamic-derivative path).
-    UnsupportedConfiguration { reason: String },
 }
 
 gam_linalg::impl_reason_error_boilerplate! {
@@ -92,7 +87,6 @@ gam_linalg::impl_reason_error_boilerplate! {
         BlockMismatch,
         NumericalFailure,
         DerivativeAccuracyUnresolved,
-        UnsupportedConfiguration,
     }
 }
 
@@ -103,9 +97,7 @@ impl LatentSurvivalError {
     pub fn failure_category(&self) -> gam_problem::FailureCategory {
         use gam_problem::FailureCategory;
         match self {
-            Self::InvalidFrailty { .. }
-            | Self::InvalidDataset { .. }
-            | Self::UnsupportedConfiguration { .. } => FailureCategory::Input,
+            Self::InvalidFrailty { .. } | Self::InvalidDataset { .. } => FailureCategory::Input,
             // The fit's own block states and etas disagreeing in length.
             Self::BlockMismatch { .. } => FailureCategory::Invariant,
             Self::NumericalFailure { .. } | Self::DerivativeAccuracyUnresolved { .. } => {
@@ -425,22 +417,6 @@ impl LatentSurvivalFamily {
     pub(crate) const BLOCK_MEAN: usize = 1;
     pub const BLOCK_LOG_SIGMA: usize = 2;
 
-    pub fn parameter_names() -> &'static [&'static str] {
-        &["time_transform", "mean"]
-    }
-
-    pub(crate) fn parameter_links() -> &'static [ParameterLink] {
-        &[ParameterLink::Identity, ParameterLink::Identity]
-    }
-
-    pub fn metadata() -> FamilyMetadata {
-        FamilyMetadata {
-            name: "latent_survival",
-            parameternames: Self::parameter_names(),
-            parameter_links: Self::parameter_links(),
-        }
-    }
-
     fn split_time_eta<'a>(
         &self,
         block_states: &'a [ParameterBlockState],
@@ -633,14 +609,6 @@ fn latent_hazard_loading_typed(
             reason: format!("{context} requires a HazardMultiplier frailty specification"),
         }),
     }
-}
-
-#[derive(Clone, Copy)]
-struct LatentSurvivalTimeJet {
-    grad_entry: f64,
-    grad_exit: f64,
-    neg_hess_entry: f64,
-    neg_hess_exit: f64,
 }
 
 pub(crate) fn fit_latent_survival_terms(
@@ -1765,9 +1733,8 @@ include!("row_kernel_jets.rs");
 
 #[cfg(test)]
 mod tests_multidir_row {
-    use super::tests_multidir_kernel::latent_kernel_sum_log_jet;
+    use super::tests_multidir_kernel::{LatentMultiDirJet, latent_kernel_sum_log_jet};
     use super::*;
-    use gam_math::jet_partitions::MultiDirJet as LatentMultiDirJet;
 
     pub(super) fn latent_survival_row_primary_log_jet_multidir_reference(
         quadctx: &QuadratureContext,
@@ -1978,9 +1945,9 @@ mod tests_multidir_row {
             "latent survival interval right boundary",
         )?;
 
-        // `MultiDirJet` is the runtime-width test oracle rather than a
-        // `JetField`, so spell out the same log-domain identity while sharing
-        // the certified unary derivative stack with production.
+        // `LatentMultiDirJet` is not a `JetField`, so spell out the same
+        // log-domain identity while sharing the certified unary derivative
+        // stack with production.
         let weighted_left = log_left.add(&LatentMultiDirJet::constant(
             directions.len(),
             -row.mass_unloaded_left,
@@ -2052,8 +2019,11 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
     let entry_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
         latent_survival_map_entry_direction(latent_survival_basis_direction(a))
     });
-    let denominator = backend
-        .kernel_sum_log(
+    let denominator = if q_entry == f64::NEG_INFINITY {
+        // Entry at time zero truncates nothing.
+        B::Jet::row_constant(0.0)
+    } else {
+        backend.kernel_sum_log(
             quadctx,
             &[LatentKernelPrimaryTerm {
                 coeff: 1.0,
@@ -2065,7 +2035,8 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
             entry_state,
             &entry_directions,
             "latent survival denominator",
-        )?;
+        )?
+    };
 
     let numerator = match row.event_type {
         LatentSurvivalEventType::RightCensored => {
@@ -2221,43 +2192,13 @@ fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBac
     )
 }
 
-/// # Accuracy of the `log σ` curvature (#2566)
+/// Log-likelihood, gradient and negative Hessian of one row in its primary
+/// coordinates.
 ///
-/// The value and gradient channels are trustworthy across the whole σ range. The
-/// **second-derivative** channel is not, and the boundary has been measured
-/// rather than estimated.
-///
-/// A 0.05-step sweep of `log σ` on the #2566 fixture
-/// (`zz_measure_2566_curvature_fine_sweep`) shows `value` and `gradient` smooth
-/// and monotone to every printed digit while the returned curvature degrades
-/// progressively — relative step-to-step jumps run `0.05, 0.07, 0.19, 0.47, 0.84,
-/// 2.89, 9.78` — and past `log σ ≈ 5.45` it **changes sign between adjacent
-/// samples**, repeatedly.
-///
-/// That is catastrophic cancellation in forming the second cumulant, not a
-/// routing switch: a branch gives a consistently wrong value on one side of a
-/// threshold, whereas this oscillates. Three consequences the measurements
-/// already settled, so nobody has to re-derive them:
-///
-/// * more quadrature resolution MOVES the crossing and cannot remove it — going
-///   513 → 1025 nodes bought 335× at `log σ = 5` and left `log σ ≥ 6` untouched,
-///   because the cancelled quantity keeps shrinking while the roundoff floor does
-///   not;
-/// * `max_k` is not the mechanism (the bundle mode is constant in `k` over
-///   `0..8`), and `IntegratedExpectationMode` cannot flag it — the mode is
-///   `ControlledAsymptotic` at both the healthy `log σ = 4` and the inverted
-///   `log σ = 7`;
-/// * past the crossing the curvature stops tracking its inputs at all: a node
-///   change that moved the gradient channel 34% left the Hessian unmoved.
-///
-/// **Usable to `log σ ≈ 5.4` on this fixture.** Beyond it there is no correct
-/// value to return, so a consumer needing a definite Hessian must refuse rather
-/// than scale its tolerance. No discriminator to refuse on exists today: the
-/// independent Richardson authority that measured this boundary (it read `0.853`
-/// at `log σ = 4` against `109.765` at `log σ = 6`) was removed as unconsumed
-/// (d484a091a), together with the certificate type it filled. A genuine repair
-/// needs the cumulant formed without the cancelling difference, which is a
-/// reformulation rather than a tolerance.
+/// Along `log σ` these are `σ²∂_a²` and `2σ²∂_a² + σ⁴∂_a⁴` of the kernel. Each is
+/// one integral once `σ` is large, so their error stays of order `ε` where the
+/// same sums over the rungs lose a factor `σ⁵`; [`latent_kernel_evaluate_terms`]
+/// takes whichever is more exact (#2566).
 fn latent_survival_row_primary_gradient_hessian(
     quadctx: &QuadratureContext,
     row: &LatentSurvivalRow,
@@ -2345,6 +2286,76 @@ fn latent_survival_row_primary_value(
         )
         .map(|jet| jet.value())
     }
+}
+
+/// Log-probability of staying event-free from entry to exit under a frailty of
+/// standard deviation `sigma`: the value of the right-censored row the latent
+/// families fit, at `q = log` loaded cumulative mass.
+pub fn latent_window_log_survival(
+    quadctx: &QuadratureContext,
+    (q_entry, q_exit): (f64, f64),
+    (unloaded_mass_entry, unloaded_mass_exit): (f64, f64),
+    mu: f64,
+    sigma: f64,
+) -> Result<f64, LatentSurvivalError> {
+    let row = LatentSurvivalRow::right_censored(
+        q_entry.exp(),
+        q_exit.exp(),
+        unloaded_mass_entry,
+        unloaded_mass_exit,
+    );
+    row.validate()
+        .map_err(|error| LatentSurvivalError::InvalidDataset {
+            reason: error.to_string(),
+        })?;
+    let point = LatentSurvivalPrimaryPoint {
+        q_entry,
+        q_exit,
+        qdot_exit: 1.0,
+        q_right: q_exit,
+        mu,
+        sigma,
+    };
+    latent_survival_row_primary_value(quadctx, &row, point, false)
+}
+
+/// Log-likelihood of one row at `mu` and `sigma`, its derivative along `log σ`,
+/// and minus its second derivative there, from the row the latent families fit.
+pub fn latent_survival_row_frailty_score(
+    quadctx: &QuadratureContext,
+    row: &LatentSurvivalRow,
+    mu: f64,
+    sigma: f64,
+) -> Result<[f64; 3], LatentSurvivalError> {
+    row.validate()
+        .map_err(|error| LatentSurvivalError::InvalidDataset {
+            reason: error.to_string(),
+        })?;
+    let (exit, right, qdot_exit) = match row.event_type {
+        LatentSurvivalEventType::RightCensored => (row.mass_exit, row.mass_exit, 1.0),
+        LatentSurvivalEventType::ExactEvent => (
+            row.mass_exit,
+            row.mass_exit,
+            row.hazard_loaded / row.mass_exit,
+        ),
+        LatentSurvivalEventType::IntervalCensored => (row.mass_left, row.mass_right, 1.0),
+    };
+    let point = LatentSurvivalPrimaryPoint {
+        q_entry: row.mass_entry.ln(),
+        q_exit: exit.ln(),
+        qdot_exit,
+        q_right: right.ln(),
+        mu,
+        sigma,
+    };
+    let jet = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
+        &LatentOrder2Backend,
+        quadctx,
+        row,
+        point,
+    )?;
+    let s = LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
+    Ok([jet.value(), jet.g()[s], -jet.h()[s][s]])
 }
 
 fn latent_survival_row_primary_one_seed_fixed_sigma(
@@ -5027,155 +5038,6 @@ impl LatentSurvivalFamily {
     }
 }
 
-fn log_kernel_ratio(
-    bundle: &crate::survival::lognormal_kernel::LogLognormalKernelBundle,
-    num: usize,
-    den: usize,
-) -> f64 {
-    let delta = bundle.get(num) - bundle.get(den);
-    if delta.is_finite() {
-        delta.exp()
-    } else if delta > 0.0 {
-        f64::INFINITY
-    } else {
-        0.0
-    }
-}
-
-fn logk_q_derivatives(
-    quadctx: &QuadratureContext,
-    k: usize,
-    mass: f64,
-    mu: f64,
-    sigma: f64,
-) -> Result<(f64, f64, IntegratedExpectationMode), LatentSurvivalError> {
-    if mass <= 0.0 {
-        return Ok((0.0, 0.0, IntegratedExpectationMode::ExactClosedForm));
-    }
-    let bundle = log_kernel_bundle(quadctx, mass, mu, sigma, k + 2).map_err(|e| {
-        LatentSurvivalError::NumericalFailure {
-            reason: format!("latent survival kernel evaluation failed: {e}"),
-        }
-    })?;
-    let r1 = log_kernel_ratio(&bundle, k + 1, k);
-    let r2 = log_kernel_ratio(&bundle, k + 2, k);
-    let d1 = -mass * r1;
-    // #2610 -- \ is a CANCELLING difference. Past     // the two terms agree to \ of their own size, so the
-    // subtraction keeps only the bits they do not share and the result changes
-    // SIGN between adjacent 0.05 steps of \. No working precision
-    // repairs it: 513 -> 1025 quadrature nodes bought 335x at \ and
-    // nothing at \, because the cancelled quantity keeps shrinking
-    // while the roundoff floor does not (#2566).
-    //
-    // \ forms the same quantity without the subtraction:
-    // it factors the common ratio out into an \ and takes the second
-    // difference of the ANALYTIC prefix in closed form -- exactly \ for
-    // every \ and \ -- so only the slowly-varying Laplace half is
-    // differenced numerically. It was written for this defect and had NO
-    // production caller; this is that caller.
-    //
-    // It refuses rather than degrade when a rung is missing or an input is
-    // non-finite, and the difference form is then the only route left. Taking
-    // that route silently is what let this defect hide, so the fallback says so.
-    let second_cumulant = match bundle.second_cumulant_ratio(k, sigma) {
-        Some(value) => value,
-        None => {
-            log::debug!(
-                "[#2610] cancellation-free second cumulant unavailable at k={k} \
-                 (sigma={sigma:.6e}, mass={mass:.6e}); falling back to the \
-                 differencing form, whose relative error grows without bound past \
-                 log sigma ~ 5.4"
-            );
-            r2 - r1 * r1
-        }
-    };
-    let d2 = d1 + mass * mass * second_cumulant;
-    Ok((d1, d2, bundle.mode))
-}
-
-fn latent_survival_time_jet(
-    quadctx: &QuadratureContext,
-    row: &LatentSurvivalRow,
-    qdot_exit: f64,
-    mu: f64,
-    sigma: f64,
-) -> Result<LatentSurvivalTimeJet, LatentSurvivalError> {
-    let (entry_d1, entry_d2, _) = logk_q_derivatives(quadctx, 0, row.mass_entry, mu, sigma)?;
-    match row.event_type {
-        LatentSurvivalEventType::RightCensored => {
-            let (exit_d1, exit_d2, _) = logk_q_derivatives(quadctx, 0, row.mass_exit, mu, sigma)?;
-            Ok(LatentSurvivalTimeJet {
-                grad_entry: -entry_d1,
-                grad_exit: exit_d1,
-                neg_hess_entry: entry_d2,
-                neg_hess_exit: -exit_d2,
-            })
-        }
-        LatentSurvivalEventType::ExactEvent => {
-            if !(qdot_exit.is_finite() && qdot_exit > 0.0) {
-                return Err(LatentSurvivalError::NumericalFailure {
-                    reason: format!(
-                        "latent survival requires positive finite baseline hazard derivative, got {qdot_exit}"
-                    ),
-                });
-            }
-            if row.hazard_unloaded > 0.0 {
-                let bundle =
-                    log_kernel_bundle(quadctx, row.mass_exit, mu, sigma, 3).map_err(|e| {
-                        LatentSurvivalError::NumericalFailure {
-                            reason: format!("latent survival kernel evaluation failed: {e}"),
-                        }
-                    })?;
-                let (unloaded_d1, unloaded_d2, _) =
-                    logk_q_derivatives(quadctx, 0, row.mass_exit, mu, sigma)?;
-                let (loaded_log_d1, loaded_d2, _) =
-                    logk_q_derivatives(quadctx, 1, row.mass_exit, mu, sigma)?;
-                let loaded_d1 = 1.0 + loaded_log_d1;
-                let log_loaded = row.hazard_loaded.ln() + bundle.get(1);
-                let log_unloaded = row.hazard_unloaded.ln() + bundle.get(0);
-                let shift = log_loaded.max(log_unloaded);
-                let loaded_weight = (log_loaded - shift).exp();
-                let unloaded_weight = (log_unloaded - shift).exp();
-                let normalizer = loaded_weight + unloaded_weight;
-                if !(normalizer.is_finite() && normalizer > 0.0) {
-                    return Err(LatentSurvivalError::NumericalFailure {
-                        reason: "latent survival exact-event numerator became non-finite under loaded/unloaded hazard decomposition"
-                            .to_string(),
-                    });
-                }
-                let w_loaded = loaded_weight / normalizer;
-                let w_unloaded = unloaded_weight / normalizer;
-                let grad_exit = w_loaded * loaded_d1 + w_unloaded * unloaded_d1;
-                let d2_exit = w_loaded * (loaded_d2 + loaded_d1 * loaded_d1)
-                    + w_unloaded * (unloaded_d2 + unloaded_d1 * unloaded_d1)
-                    - grad_exit * grad_exit;
-                Ok(LatentSurvivalTimeJet {
-                    grad_entry: -entry_d1,
-                    grad_exit,
-                    neg_hess_entry: entry_d2,
-                    neg_hess_exit: -d2_exit,
-                })
-            } else {
-                let (exit_d1, exit_d2, _) =
-                    logk_q_derivatives(quadctx, 1, row.mass_exit, mu, sigma)?;
-                Ok(LatentSurvivalTimeJet {
-                    grad_entry: -entry_d1,
-                    grad_exit: 1.0 + exit_d1,
-                    neg_hess_entry: entry_d2,
-                    neg_hess_exit: -exit_d2,
-                })
-            }
-        }
-        LatentSurvivalEventType::IntervalCensored => {
-            Err(LatentSurvivalError::UnsupportedConfiguration {
-                reason:
-                    "latent survival dynamic time derivatives do not implement interval censoring"
-                        .to_string(),
-            })
-        }
-    }
-}
-
 fn dense_outer_accumulate<S>(
     target: &mut ndarray::ArrayBase<S, ndarray::Ix2>,
     weight: f64,
@@ -5376,16 +5238,9 @@ struct BinaryFromLogSurvival {
     log_lik: f64,
     /// dℓ/ds where s = log_survival and ℓ = log_lik. For event=1 this is
     /// ℓ' = -S/(1-S); for event=0 this is ℓ' = 1 (because ℓ ≡ s).
+    /// It scales the survival gradient and the survival curvature alike:
+    /// `-∇²ℓ = grad_scale · (-∇²s) + outer_scale · ∇s ∇sᵀ`.
     grad_scale: f64,
-    /// Coefficient applied to `survival_jet.neg_hessian` (which equals
-    /// -d²s/dβ²) when assembling the negative Hessian of `wi * log_lik`
-    /// against β. The Newton accumulator computes
-    ///     neg_Hess(log_lik) = grad_scale * neg_hessian + outer_scale * score²
-    /// so by the chain rule this MUST equal `grad_scale` (= ℓ'). Keeping
-    /// the two fields separate is purely for readability at call sites;
-    /// the `assert!` in [`binary_from_log_survival`] enforces the
-    /// equality.
-    neg_hess_scale: f64,
     /// -ℓ''(s). For event=1 this is +S/(1-S)²; for event=0 it is 0.
     outer_scale: f64,
 }
@@ -5495,7 +5350,6 @@ fn binary_from_log_survival(
         return Ok(BinaryFromLogSurvival {
             log_lik: binary_log_likelihood_from_log_survival(log_survival, event)?,
             grad_scale: 1.0,
-            neg_hess_scale: 1.0,
             outer_scale: 0.0,
         });
     }
@@ -5505,14 +5359,6 @@ fn binary_from_log_survival(
         });
     }
     let (log_lik, ell_prime, ell_pp) = binary_log_survival_scales(log_survival)?;
-    // The Newton accumulator at the call sites computes
-    //     neg_Hess(log_lik) = neg_hess_scale * (-d²s/dβ²) + outer_scale * (ds/dβ)²
-    // so by the chain rule the coefficient on the neg-Hessian term IS ℓ' — the
-    // same ℓ' the gradient scales by. Both fields therefore read ONE binding:
-    // the identity is a fact of the construction rather than a tolerance
-    // between two numbers. The assertion that stood here compared `ell_prime`
-    // with itself, so it was green whatever the construction did.
-    let chain_scale = ell_prime;
     let outer_scale = -ell_pp;
     assert!(
         outer_scale >= 0.0 || !outer_scale.is_finite(),
@@ -5520,8 +5366,7 @@ fn binary_from_log_survival(
     );
     Ok(BinaryFromLogSurvival {
         log_lik,
-        grad_scale: chain_scale,
-        neg_hess_scale: chain_scale,
+        grad_scale: ell_prime,
         outer_scale,
     })
 }
@@ -5844,7 +5689,7 @@ pub fn latent_binary_alo_row_geometry(
         Array2::from_shape_fn((DIMENSION, DIMENSION), |(left, right)| {
             let source_left = primary_indices[left];
             let source_right = primary_indices[right];
-            binary.neg_hess_scale * survival_negative_hessian[[source_left, source_right]]
+            binary.grad_scale * survival_negative_hessian[[source_left, source_right]]
                 + binary.outer_scale * survival_score[source_left] * survival_score[source_right]
         });
     let nll_score = checked_saved_alo_scale_vector(
@@ -7332,10 +7177,6 @@ mod tests_failure_category_2937 {
         let cases = [
             (LatentSurvivalError::InvalidFrailty { reason: reason() }, FailureCategory::Input),
             (LatentSurvivalError::InvalidDataset { reason: reason() }, FailureCategory::Input),
-            (
-                LatentSurvivalError::UnsupportedConfiguration { reason: reason() },
-                FailureCategory::Input,
-            ),
             (LatentSurvivalError::BlockMismatch { reason: reason() }, FailureCategory::Invariant),
             (
                 LatentSurvivalError::NumericalFailure { reason: reason() },

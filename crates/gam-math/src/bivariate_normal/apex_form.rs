@@ -26,10 +26,10 @@
 //!   and for `w < 0` the same holds with `1 − τ²` in place of `c₊`. In particular `K ≥ R(a)R(β)`.
 //! - **Tail.** `∫_T^∞ g ≤ R(a)e^{−βT − c₊T²/2}/(β + c₊T)`. `T` solves `βT + c₊T²/2 = L`, with the level
 //!   `L = ln(2/u) − ln R(β)`, so the tail is `u/2` of the lower bound on `K`.
-//! - **Rule.** On `[0, T]` the `n`-point Gauss-Legendre rule misses by at most `(32T/15)·M·e^{−2nS₀}/(e^{2S₀} − 1)`
-//!   (Trefethen 2008, Thm 4.5), with `M` the bound of the integrand on the ellipse of log-radius `S₀`. The order is the
-//!   smallest that makes it `u/2` of the lower bound on `K`. `S₀` minimizes `(1 + cosh s)/s`, the growth of the
-//!   ellipse's quadratic exponent against its decay.
+//! - **Rule.** On `[0, T]` the `n`-point Gauss-Legendre rule misses by at most `(32T/15)·M·e^{−2nS₀}/(1 − e^{−2S₀})`
+//!   (Trefethen 2008, Thm 4.5, which counts `n + 1` points), with `M` the bound of the integrand on the ellipse of
+//!   log-radius `S₀`. The order is the smallest that makes it `u/2` of the lower bound on `K`. `S₀` minimizes
+//!   `(1 + cosh s)/s`, the growth of the ellipse's quadratic exponent against its decay.
 //!
 //! Neither the length nor the order is a switch: both come from the leaf's own bounds, and the charged truncation is
 //! the bound evaluated at the chosen `T` and `n`, not the target.
@@ -37,8 +37,9 @@
 //! # Rounding
 //!
 //! The bound is first order in `u`, the parent module's model: the cited `libm::exp` contract (libm 0.2.16,
-//! `src/math/exp.rs:58-60`, pinned by `the_cited_libm_is_the_locked_one`), [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and
-//! [`NORMAL_CDF_RELATIVE_ERROR`] for `R` and `Φ`, and the certified rule's node and weight errors. A count of `k`
+//! `src/math/exp.rs:58-60`, pinned by `libm_version_matches_the_cited_error_analysis`),
+//! [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and [`NORMAL_CDF_RELATIVE_ERROR`] for `R` and `Φ`, and the certified rule's
+//! node and weight errors. A count of `k`
 //! rounded operations is carried as Wilkinson's `γ_k`. Only a straddling interval `P(lo ≤ Z ≤ hi)` with `lo < 0 < hi`
 //! calls `erf`, charged one ulp, a measurement of the platform library.
 //!
@@ -115,8 +116,7 @@ fn with_rule_of_order<R>(order: usize, body: impl FnOnce(&CertifiedGaussLegendre
     })
 }
 
-/// `cosh S₀`, `sinh S₀`, `e^{2S₀} − 1` and its logarithm, which every leaf reads: computed once, by the calls a leaf made
-/// for itself, so each leaf's arithmetic is unchanged.
+/// `cosh S₀`, `sinh S₀`, `1 − e^{−2S₀}` and its logarithm, which every leaf reads.
 struct EllipseConstants {
     cosh: f64,
     sinh: f64,
@@ -125,7 +125,7 @@ struct EllipseConstants {
 }
 
 static ELLIPSE: LazyLock<EllipseConstants> = LazyLock::new(|| {
-    let decay = libm::expm1(2.0 * LOG_RADIUS);
+    let decay = -libm::expm1(-2.0 * LOG_RADIUS);
     EllipseConstants {
         cosh: LOG_RADIUS.cosh(),
         sinh: LOG_RADIUS.sinh(),
@@ -250,22 +250,19 @@ fn extension_ellipse_log_bound(length: f64, slope_lo: f64, rise: f64, tau: f64, 
     bound + growth(16) * magnitude
 }
 
-/// Absolute errors of a leaf's inputs against the orthant it stands for: `h` and `τ` absolute, the complement relative
-/// to `1 − τ²` of the computed `τ`. A caller's leaf carries only its correlation's complement error: `γ₃` for
-/// `(1 − ρ)(1 + ρ)` formed from `ρ`, none for a caller's complement. A split leaf's `u*`, `ĉ` and `(1 + ĉ)(1 − ĉ)` round.
+/// Absolute errors of a split leaf's `h = u*` and `τ = ĉ` against the orthant it stands for. A caller's leaf has none.
 #[derive(Clone, Copy, Default)]
 struct Perturbation {
     h: f64,
     tau: f64,
-    complement: f64,
 }
 
 /// A both-active orthant with `ρ ≤ 0`: `c·φ₂·K` (module docs), and its bound.
 ///
 /// The relative error of `K` sums the tail and rule charges, the rule's weights and sum, each node's value and the
-/// rounding of `a` and `b`, which move `ln K` by at most `μ(a)` and `μ(b)` per unit. The perturbations move `ln Φ₂` by
-/// `|n₁|/c + (μ(a) + τμ(b))/√c` per unit of `h`, by `1 + E + (|a|μ(a) + |b|μ(b))/2` per relative unit of `c`, with
-/// `E = n₁²/(2c) + k²/2` the density's exponent, and `Φ₂` by `φ₂` per unit of `τ` (Plackett).
+/// rounding of `a` and `b`, which move `ln K` by at most `μ(a)` and `μ(b)` per unit. `c`'s own `γ₃` moves `ln Φ₂` by
+/// `1 + E + (|a|μ(a) + |b|μ(b))/2` per unit, with `E = n₁²/(2c) + k²/2` the density's exponent. The perturbations move
+/// `ln Φ₂` by `|n₁|/c + (μ(a) + τμ(b))/√c` per unit of `h`, and `Φ₂` by `φ₂` per unit of `τ` (Plackett).
 fn leaf(h: f64, k: f64, correlation: Correlation, perturbation: Perturbation) -> BoundedProbability {
     let (density_value, density_error) = density(h, k, correlation);
     if density_value == 0.0 {
@@ -364,7 +361,7 @@ fn leaf(h: f64, k: f64, correlation: Correlation, perturbation: Perturbation) ->
         + growth(1)
         + mu_a * a_error
         + mu_b * b_error
-        + complement_gain * perturbation.complement
+        + complement_gain * growth(3)
         + h_gain * perturbation.h
         + growth(2);
     let value = complement * density_value * integral;
@@ -379,17 +376,12 @@ fn leaf(h: f64, k: f64, correlation: Correlation, perturbation: Perturbation) ->
 }
 
 /// A both-active orthant: a leaf when `ρ ≤ 0`, the two split leaves otherwise.
-/// - The correlation carries `1 − ρ` within `γ₂`: formed from `ρ` (exact for `ρ ≥ ½` by Sterbenz, `u` otherwise), or as
-///   the caller's complement over the rounded `1 + |ρ|`. So `ĉ = √½·√(1 − ρ)` errs by at most `γ₄` of itself: that
-///   factor's error halved by the root, the constant, `√` and the product.
-/// - `u* = (h − k)/(2ĉ)` then errs by `γ₆|u*|`, and the piece's `(1 + ĉ)(1 − ĉ)` by `γ₃` of `1 − ĉ²`.
+/// - `1 − ρ` is exact for `ρ ≥ ½` by Sterbenz and within `u` otherwise. So `ĉ = √½·√(1 − ρ)` errs by at most `γ₄` of
+///   itself: that factor's error halved by the root, the constant, `√` and the product.
+/// - `u* = (h − k)/(2ĉ)` then errs by `γ₆|u*|`.
 fn both_active(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
     if correlation.rho <= 0.0 {
-        let perturbation = Perturbation {
-            complement: correlation.complement_error,
-            ..Perturbation::default()
-        };
-        return leaf(h, k, correlation, perturbation);
+        return leaf(h, k, correlation, Perturbation::default());
     }
     let half_gap = FRAC_1_SQRT_2 * correlation.one_minus.sqrt();
     let split = (h - k) / (2.0 * half_gap);
@@ -397,7 +389,6 @@ fn both_active(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
     let perturbation = Perturbation {
         h: growth(6) * split.abs(),
         tau: growth(4) * half_gap,
-        complement: piece.complement_error,
     };
     sum(leaf(split, k, piece, perturbation), leaf(-split, h, piece, perturbation))
 }
@@ -430,7 +421,7 @@ fn edge(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
 ///   the tail is `u/2` of the floor, raised as at [`tail_length`]. The rule runs on `[0, min(V, T)]`.
 /// - **Rule.** As at [`leaf`], with the ellipse bound of [`extension_ellipse_log_bound`], relative to the floor.
 /// - **Rounding.** `a`, `b` and `V` err by `γ₃` of themselves, and move `ln J` by at most `μ(a − τV)`, `V` and
-///   `g(V)/J ≤ e^{κV − V²/2}/G` per unit. A caller's complement error moves `c` by itself, the density's exponent `E`, and
+///   `g(V)/J ≤ e^{κV − V²/2}/G` per unit. The complement's `γ₃` moves `c` by itself, the density's exponent `E`, and
 ///   `a`, `b`, `V` by half of it. Each node's position, exponent, `exp`, ratio argument and value, and the products round.
 fn extension(h: f64, apex: f64, k: f64, correlation: Correlation) -> BoundedProbability {
     let (density_value, density_error) = density(h, apex, correlation);
@@ -527,7 +518,7 @@ fn extension(h: f64, apex: f64, k: f64, correlation: Correlation) -> BoundedProb
         + mu_end * a_error
         + reach * b_error
         + end_gain * reach_error
-        + complement_gain * correlation.complement_error
+        + complement_gain * growth(3)
         + growth(2);
     let value = complement * density_value * integral;
     let rounding = value * relative + complement * integral * density_error + SMALLEST_SUBNORMAL * (1.0 + integral);
@@ -671,8 +662,6 @@ mod tests {
     #[test]
     fn the_issue_table_keeps_its_relative_digits_through_both_entries() {
         for &(h, k, rho, truth) in ISSUE_TABLE {
-            let complement = (1.0 - rho) * (1.0 + rho);
-            covers(&format!("orthant ({h}, {k}, {rho})"), orthant(h, k, Correlation::from_complement(rho, complement)), truth);
             covers(&format!("plain entry ({h}, {k}, {rho})"), bivariate_normal_cdf(h, k, rho).unwrap(), truth);
             // `Φ₂(h, k; ρ) = P(X ≤ h, −k ≤ Y')` with `Y' = −Y` at correlation `−ρ`.
             covers(
@@ -685,6 +674,25 @@ mod tests {
                 bivariate_normal_interval_probability(h, -k, f64::INFINITY, -rho).unwrap(),
                 truth,
             );
+        }
+    }
+
+    /// An `n`-point rule is exact below degree `2n`, so its bound has to cover its error on `T_{2n}`, whose maximum on the
+    /// ellipse is `cosh(2nS₀)` and whose integral is `2/(1 − 4n²)`.
+    #[test]
+    fn the_truncation_bound_covers_the_first_degree_a_rule_misses() {
+        for order in 1..=20_usize {
+            let degree = 2.0 * order as f64;
+            let rule = rule_of_order(order);
+            let sum: f64 = rule
+                .nodes
+                .iter()
+                .zip(&rule.weights)
+                .map(|(node, weight)| weight * (degree * node.acos()).cos())
+                .sum();
+            let missed = (sum - 2.0 / (1.0 - degree * degree)).abs();
+            let bound = 64.0 / 15.0 * (degree * LOG_RADIUS).cosh() * (-degree * LOG_RADIUS).exp() / ELLIPSE.decay;
+            assert!(missed <= bound, "{order} points miss {missed:e}, bound {bound:e}");
         }
     }
 
@@ -709,8 +717,7 @@ mod tests {
         for &h in &arguments {
             for &k in &arguments {
                 for &rho in &correlations {
-                    let complement = (1.0 - rho) * (1.0 + rho);
-                    let correlation = Correlation::from_complement(rho, complement);
+                    let correlation = Correlation::from_rho(rho);
                     let apex = orthant(h, k, correlation);
                     assert!(
                         apex.rounding <= 1.0e-12 * apex.value + f64::MIN_POSITIVE,
@@ -748,7 +755,7 @@ mod tests {
     #[test]
     fn the_issue_law_keeps_its_relative_bound_where_the_difference_did_not() {
         let (h, k, rho) = (-0.3_f64, 0.3_f64, -0.999_999_f64);
-        let correlation = Correlation::from_complement(rho, (1.0 - rho) * (1.0 + rho));
+        let correlation = Correlation::from_rho(rho);
         assert!(h - rho * k <= 0.0 && k - rho * h > 0.0, "the law is on the edge branch");
         let edge_form = orthant(h, k, correlation);
         let replaced = difference(normal_cdf_bounded(h), both_active(h, -k, correlation.negated()));
@@ -795,8 +802,7 @@ mod tests {
         for &h in &arguments {
             for &k in &arguments {
                 for &rho in &correlations {
-                    let complement = (1.0 - rho) * (1.0 + rho);
-                    let result = orthant(h, k, Correlation::from_complement(rho, complement));
+                    let result = orthant(h, k, Correlation::from_rho(rho));
                     assert!(
                         (0.0..=1.0).contains(&result.value) && result.rounding.is_finite() && result.rounding >= 0.0,
                         "({h}, {k}, {rho}): {:e} ± {:e}",
