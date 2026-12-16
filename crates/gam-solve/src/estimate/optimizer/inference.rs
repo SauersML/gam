@@ -9,7 +9,9 @@ use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
 };
-use crate::estimate::smoothing_correction::{first_order_correction, smoothing_correction_gram};
+use crate::estimate::smoothing_correction::{
+    eigenpair_residual_bounds, first_order_correction, smoothing_correction_gram,
+};
 use crate::model_types::{
     FactorizedSmoothingCorrection, OuterCriterionCertificate, OuterHessianAbsence,
     SmoothingCorrectionAbsence, SmoothingCorrectionMethod,
@@ -768,7 +770,8 @@ pub(crate) fn certificate_curvature_verdict_resolution(
 /// the point ships. Along `v` the matrix predicted a decrease the criterion does
 /// not have, so the matrix is wrong there by at least `|λ_min|`. That is a
 /// MEASURED lower bound on `‖δH‖₂`, the currency the smoothing correction's
-/// definiteness gate spends.
+/// definiteness gate spends. The eigenpair's own residual is added, so that the
+/// value is not below the exact `|λ_min|`.
 ///
 /// `hessian` is the matrix the certificate judged and `invariance` the
 /// criterion's exact invariance at the same ρ. The block is taken by the owners
@@ -797,9 +800,11 @@ pub(crate) fn certificate_contradicted_curvature_error(
     let deflate = invariance.filter(|basis| basis.nrows() == n && basis.ncols() > 0);
     let judged = crate::penalty_invariance::judged_subspace_basis(n, &railed, deflate)?;
     let block = crate::penalty_invariance::compress_to_judged_subspace(hessian, &judged);
-    let (eigenvalues, _) = block.eigh(faer::Side::Lower).ok()?;
-    let lambda_min = eigenvalues
+    let (eigenvalues, vectors) = block.eigh(faer::Side::Lower).ok()?;
+    let residuals = eigenpair_residual_bounds(&block, &eigenvalues, &vectors).ok()?;
+    let (&lambda_min, residual) = eigenvalues
         .iter()
-        .fold(f64::INFINITY, |smallest, value| smallest.min(*value));
-    (lambda_min.is_finite() && lambda_min < 0.0).then_some(-lambda_min)
+        .zip(&residuals)
+        .min_by(|left, right| left.0.total_cmp(right.0))?;
+    (lambda_min < 0.0).then_some(residual - lambda_min)
 }

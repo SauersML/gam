@@ -227,12 +227,11 @@ pub fn invert_identified_rho_hessian(
             .eigh(faer::Side::Lower)
             .map_err(|error| format!("rho-Hessian eigendecomposition failed: {error}"))?
     };
+    let solver_error = eigenpair_residual_bounds(&block, &curvatures, &vectors)?;
     let mut errors = vec![
         MeasuredHessianError::new(
             "eigensolver backward error",
-            eigenpair_residual_bounds(&block, &curvatures, &vectors)?
-                .iter()
-                .fold(0.0_f64, |largest, &bound| largest.max(bound)),
+            solver_error.iter().fold(0.0_f64, |largest, &bound| largest.max(bound)),
         ),
         MeasuredHessianError::new("symmetrization defect |(H - H')/2|_2", symmetrization_defect),
     ];
@@ -268,7 +267,8 @@ pub fn invert_identified_rho_hessian(
             .zip(directions.column(index))
             .map(|(slope, component)| slope.abs() * component * component)
             .sum();
-        if curvature < -(chain_rule + resolution.resolution()) {
+        // A measured component can be this same curvature from another eigendecomposition.
+        if curvature + solver_error[index] < -(chain_rule + resolution.resolution()) {
             let measured: Vec<String> = errors.iter().map(ToString::to_string).collect();
             return Err(format!(
                 "the rho Hessian has negative curvature {curvature:.3e} at a point that the outer \

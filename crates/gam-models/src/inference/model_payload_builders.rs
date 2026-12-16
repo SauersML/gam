@@ -441,6 +441,8 @@ fn glm_conformal_penalty(
 /// plus the normalizer over its realized penalty null space,
 /// formed exactly as the saved payload forms it, so two fits of the same data
 /// at different basis resolutions are ranked on one scale (lower is better).
+/// Under constraints both criteria are those of the fits without them, and both
+/// fits have the same constraints, so they still rank each other.
 /// `Ok(None)` when the fit has no finite criterion.
 pub(crate) fn standard_fit_comparable_reml_score(
     result: &StandardFitResult,
