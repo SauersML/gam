@@ -2237,7 +2237,8 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
     spec.nullspace_dims = design.nullspace_dims.clone();
     spec.penalties = penalties;
     let coordinates = 2 * spec.penalties.len();
-    let specs = vec![spec.clone(), spec];
+    let slope = ParameterBlockSpec { name: "slope".to_string(), ..spec.clone() };
+    let specs = vec![spec, slope];
     let family_with = |jeffreys_armed: bool| BernoulliMarginalSlopeFamily {
         jeffreys_armed,
         y: Arc::new(y.clone()),
