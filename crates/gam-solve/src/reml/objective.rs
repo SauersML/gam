@@ -3415,12 +3415,10 @@ pub(crate) fn positive_penalty_rank_and_logdet(eigenvalues: &[f64]) -> (usize, f
 mod tk_math_tests {
     use super::*;
     use crate::mixture_link::{
-        beta_logistic_inverse_link_jet, beta_logistic_inverse_link_pdffourth_derivative,
-        beta_logistic_inverse_link_pdfthird_derivative, inverse_link_jet_for_inverse_link,
+        beta_logistic_inverse_link_jet, inverse_link_jet_for_inverse_link,
         inverse_link_pdffourth_derivative_for_inverse_link,
         inverse_link_pdfthird_derivative_for_inverse_link, mixture_inverse_link_jet,
-        sas_inverse_link_jet, sas_inverse_link_pdffourth_derivative,
-        sas_inverse_link_pdfthird_derivative, state_fromspec,
+        sas_inverse_link_jet, state_fromspec,
     };
     use crate::pirls::{VarianceJet, e_obs_from_jets};
     use faer::Side;
@@ -3955,25 +3953,10 @@ mod tk_math_tests {
             for &eta in &etas {
                 let jet = sas_inverse_link_jet(eta, state.epsilon, state.log_delta)
                     .expect("finite SAS eta");
-                let h4 = sas_inverse_link_pdfthird_derivative(eta, state.epsilon, state.log_delta)
-                    .expect("finite SAS eta");
-                let h5 = sas_inverse_link_pdffourth_derivative(eta, state.epsilon, state.log_delta)
-                    .expect("finite SAS eta");
-                // Cross-check the Result-returning dispatch path used by
-                // `hessian_cde_arrays` against the direct closed-form
-                // helpers — both must return the same h₄, h₅.
-                let h4_dispatch = inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
-                    .expect("sas h4 via dispatch");
-                let h5_dispatch = inverse_link_pdffourth_derivative_for_inverse_link(&link, eta)
-                    .expect("sas h5 via dispatch");
-                assert!(
-                    (h4 - h4_dispatch).abs() <= 1.0e-12 * h4.abs().max(1.0),
-                    "sas h4 dispatch mismatch at eta={eta}, eps={epsilon}, log_delta={log_delta}: direct={h4} dispatch={h4_dispatch}"
-                );
-                assert!(
-                    (h5 - h5_dispatch).abs() <= 1.0e-12 * h5.abs().max(1.0),
-                    "sas h5 dispatch mismatch at eta={eta}, eps={epsilon}, log_delta={log_delta}: direct={h5} dispatch={h5_dispatch}"
-                );
+                let h4 = inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
+                    .expect("sas h4");
+                let h5 = inverse_link_pdffourth_derivative_for_inverse_link(&link, eta)
+                    .expect("sas h5");
                 for &y in &ys {
                     assert_e_obs_matches_dual3_ad(
                         "sas", eta, y, jet.mu, jet.d1, jet.d2, jet.d3, h4, h5, 1.0, 1.0e-9,
@@ -4001,28 +3984,10 @@ mod tk_math_tests {
             let link = InverseLink::BetaLogistic(state);
             for &eta in &etas {
                 let jet = beta_logistic_inverse_link_jet(eta, state.log_delta, state.epsilon);
-                let h4 = beta_logistic_inverse_link_pdfthird_derivative(
-                    eta,
-                    state.log_delta,
-                    state.epsilon,
-                );
-                let h5 = beta_logistic_inverse_link_pdffourth_derivative(
-                    eta,
-                    state.log_delta,
-                    state.epsilon,
-                );
-                let h4_dispatch = inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
-                    .expect("beta-logistic h4 dispatch");
-                let h5_dispatch = inverse_link_pdffourth_derivative_for_inverse_link(&link, eta)
-                    .expect("beta-logistic h5 dispatch");
-                assert!(
-                    (h4 - h4_dispatch).abs() <= 1.0e-12 * h4.abs().max(1.0),
-                    "beta-logistic h4 dispatch mismatch at eta={eta}: direct={h4} dispatch={h4_dispatch}"
-                );
-                assert!(
-                    (h5 - h5_dispatch).abs() <= 1.0e-12 * h5.abs().max(1.0),
-                    "beta-logistic h5 dispatch mismatch at eta={eta}: direct={h5} dispatch={h5_dispatch}"
-                );
+                let h4 = inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
+                    .expect("beta-logistic h4");
+                let h5 = inverse_link_pdffourth_derivative_for_inverse_link(&link, eta)
+                    .expect("beta-logistic h5");
                 for &y in &ys {
                     assert_e_obs_matches_dual3_ad(
                         "beta-logistic",
