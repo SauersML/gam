@@ -4701,7 +4701,7 @@ mod glm_eta_observation_fd_tests {
         let wv = Array1::from_vec(vec![weight]);
         let ev = Array1::from_vec(vec![eta]);
         evaluate_resolved_standard_family_observations(
-            &gam_spec::GlmLikelihoodSpec::canonical(spec.clone()),
+            &gam_problem::GlmLikelihoodSpec::canonical(spec.clone()),
             None,
             None,
             None,
@@ -4834,7 +4834,7 @@ mod glm_eta_observation_fd_tests {
     #[test]
     fn invalid_weights_are_refused_in_row_order_and_zero_weight_rows_are_excluded() {
         let family =
-            gam_spec::GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity());
+            gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity());
         let y = array![1.0, 2.0];
         let eta = array![0.0, 0.0];
         for weights in [array![-1.0, 1.0], array![f64::NAN, 1.0]] {
