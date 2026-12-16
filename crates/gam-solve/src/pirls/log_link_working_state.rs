@@ -83,16 +83,17 @@ impl LogLinkRule {
     /// so a derivative multiplies each term by its own rate. The equal form
     /// `W_Fisher - (y - mu) (h'/V)'` cancels at `y = 0` and overflows for a large
     /// `mu`. For the negative binomial, with shares `r = theta/(theta+mu)` and
-    /// `s = 1 - r`, `W = prior (y + theta) r s`.
+    /// `s = 1 - r`, `W = prior (y + theta) r s`. Everything is read from `eta`, so
+    /// a row keeps its curvature where `mu` has left the range of a double.
     #[inline]
-    pub(crate) fn observed_information(&self, y: f64, mu: f64, prior_weight: f64) -> [f64; 4] {
+    pub(crate) fn observed_information(&self, y: f64, eta: f64, prior_weight: f64) -> [f64; 4] {
         let (p, scale) = match *self {
             Self::Poisson => (1.0, prior_weight),
             Self::Gamma { shape } => (2.0, prior_weight * shape),
             Self::Tweedie { p, phi } => (p, prior_weight / phi),
             Self::InverseGaussian { phi } => (3.0, prior_weight / phi),
             Self::NegativeBinomial { theta } => {
-                let (r, s) = negative_binomial_shares(theta, mu);
+                let (r, s) = negative_binomial_shares(theta, eta.exp());
                 let weight = prior_weight * (y + theta) * r * s;
                 let (tilt, spread) = (r - s, r * s);
                 return [
@@ -105,8 +106,8 @@ impl LogLinkRule {
         };
         let (rate_y, rate_mu) = (1.0 - p, 2.0 - p);
         // A zero response has no first term, whose power can overflow.
-        let mut term_y = if y == 0.0 { 0.0 } else { -rate_y * scale * y * mu.powf(rate_y) };
-        let mut term_mu = if rate_mu == 0.0 { 0.0 } else { rate_mu * scale * mu.powf(rate_mu) };
+        let mut term_y = if y == 0.0 { 0.0 } else { -rate_y * scale * y * (rate_y * eta).exp() };
+        let mut term_mu = if rate_mu == 0.0 { 0.0 } else { rate_mu * scale * (rate_mu * eta).exp() };
         std::array::from_fn(|_| {
             let value = term_y + term_mu;
             term_y *= rate_y;
