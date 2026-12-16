@@ -43,7 +43,7 @@
 //! for them, so Python drops them. Surfacing them there is now a field mapping
 //! rather than a second implementation.
 
-use crate::constrained_posterior::ConstrainedPosteriorMomentStatus;
+use crate::active_set::active_face;
 use crate::estimate::summary::{
     SmoothPValueUnavailable, SmoothTermSummary, compute_continuous_smoothness_order,
 };
@@ -60,7 +60,7 @@ use gam_terms::inference::smooth_test::SmoothTestResult;
 use gam_terms::smooth::{
     BOUNDED_SHRINKAGE_PENALTY_SOURCE, ShapeSpec, SmoothTerm, TermCollectionDesign,
 };
-use ndarray::{Array1, Array2, ArrayView1, Axis, s, stack};
+use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 
 /// Where the presented design's predictor block sits in the fit's flat
 /// coefficient and penalty layouts.
@@ -271,8 +271,8 @@ pub(crate) struct ScoreTestFit<'a> {
     weighted_gram: std::borrow::Cow<'a, Array2<f64>>,
     /// `T`, unless it is the identity.
     lift: Option<std::borrow::Cow<'a, Array2<f64>>>,
-    /// The saved coefficients at the origin of the frame, if active constraints with a
-    /// nonzero bound move it away from zero.
+    /// The saved coefficients at the origin of the frame, if a nonzero bound that the
+    /// mode sits at moves it away from zero.
     origin: Option<Array2<f64>>,
     pub(crate) scale: ScoreTestScale,
 }
@@ -318,62 +318,57 @@ impl<'a> ScoreTestFit<'a> {
             .map(|geometry| &geometry.coefficient_gauge)
             .filter(|gauge| !gauge.is_identity())
             .map(|gauge| &gauge.t_full);
-        let without_centre = fit
-            .geometry
-            .as_ref()
-            .and_then(|geometry| geometry.constrained_posterior.as_ref())
-            .and_then(|posterior| match &posterior.moment_status {
-                ConstrainedPosteriorMomentStatus::Available => None,
-                ConstrainedPosteriorMomentStatus::Declined(decline)
-                | ConstrainedPosteriorMomentStatus::BoundaryApproximation { decline, .. } => {
-                    Some((posterior, &decline.active_rows))
-                }
-            });
-        if let Some((posterior, active)) = without_centre {
-            // Without an ambient centre the score is read on the face `θ = θ₀ + Fφ` of the
-            // constraints the mode binds (gam#3568). Their multipliers are orthogonal to it,
-            // so there `Fᵀ(XᵀWz − Hθ₀) = FᵀHF·φ̂`, whatever the curvature off the face. The active
-            // set is the mode's own and is taken as given, as in the effective degrees of
-            // freedom: the p-value says nothing about which rows would bind in another sample.
-            let rows = posterior.constraints.a.select(Axis(0), active);
-            let bounds = posterior.constraints.b.select(Axis(0), active).insert_axis(Axis(1));
-            let (face, _) = rrqr_nullspace_basis(&rows.t())
+        let Some(posterior) =
+            fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.as_ref())
+        else {
+            // Every penalty is centred at the origin (gam#3443), which under an
+            // affine gauge is the shift (gam#3346).
+            let mut mode = fit
+                .beta_from_gauge_shift()
                 .map_err(|_| SmoothPValueUnavailable::FitCurvatureUnavailable)?;
-            let saved =
-                |columns: &Array2<f64>| lift.map_or_else(|| columns.clone(), |t| t.dot(columns));
-            let restrict = |form: &Array2<f64>| face.t().dot(&form.dot(&face));
-            let penalized_hessian = restrict(penalized_hessian);
-            let mode = face.t().dot(&posterior.mode);
+            if let Some(lift) = lift {
+                let theta = least_squares(lift, &mode.view().insert_axis(Axis(1)).to_owned());
+                mode = std::borrow::Cow::Owned(theta.column(0).to_owned());
+            }
             return Ok(Self {
-                working_score: penalized_hessian.dot(&mode),
-                mode: std::borrow::Cow::Owned(mode),
-                penalized_hessian: std::borrow::Cow::Owned(penalized_hessian),
-                weighted_gram: std::borrow::Cow::Owned(restrict(weighted_gram)),
-                lift: Some(std::borrow::Cow::Owned(saved(&face))),
-                origin: bounds.iter().any(|&bound| bound != 0.0).then(|| {
-                    saved(&rows.t().dot(&least_squares(&rows.dot(&rows.t()), &bounds)))
-                }),
+                working_score: penalized_hessian.dot(&*mode),
+                mode,
+                penalized_hessian: std::borrow::Cow::Borrowed(penalized_hessian),
+                weighted_gram: std::borrow::Cow::Borrowed(weighted_gram),
+                lift: lift.map(std::borrow::Cow::Borrowed),
+                origin: None,
                 scale,
             });
-        }
-        // Every penalty is centred at the origin (gam#3443), which under an
-        // affine gauge is the shift (gam#3346).
-        let [mut mode, mut solution] = fit
-            .mode_and_working_solution()
+        };
+        // The saved coefficients of a constrained fit are its posterior's mean, so the mode comes
+        // from the posterior. It is read on the face `θ = θ₀ + Fφ` of the constraints it binds
+        // (gam#3568). Their multipliers are orthogonal to the face, so there the score at `θ₀` is
+        // `Fᵀ(XᵀWz − Gθ₀) = Fᵀ(Hθ̂ − Gθ₀)`. The active set is the mode's own and is taken as given,
+        // as in the effective degrees of freedom: freeing a coefficient at its bound would test
+        // the term beside values the model rules out.
+        let active = active_face(&posterior.mode, &posterior.constraints)
+            .ok_or(SmoothPValueUnavailable::FitCurvatureUnavailable)?
+            .active_idx;
+        let rows = posterior.constraints.a.select(Axis(0), &active);
+        let bounds = posterior.constraints.b.select(Axis(0), &active).insert_axis(Axis(1));
+        let (face, _) = rrqr_nullspace_basis(&rows.t())
             .map_err(|_| SmoothPValueUnavailable::FitCurvatureUnavailable)?;
-        if let Some(lift) = lift {
-            let theta = least_squares(lift, &stack![Axis(1), *mode, *solution]);
-            mode = std::borrow::Cow::Owned(theta.column(0).to_owned());
-            solution = std::borrow::Cow::Owned(theta.column(1).to_owned());
-        }
-        let working_score = penalized_hessian.dot(&*solution);
+        let saved =
+            |columns: &Array2<f64>| lift.map_or_else(|| columns.clone(), |t| t.dot(columns));
+        let restrict = |form: &Array2<f64>| face.t().dot(&form.dot(&face));
+        let mut score = penalized_hessian.dot(&posterior.mode);
+        let origin = bounds.iter().any(|&bound| bound != 0.0).then(|| {
+            let origin = rows.t().dot(&least_squares(&rows.dot(&rows.t()), &bounds));
+            score -= &weighted_gram.dot(&origin.column(0));
+            saved(&origin)
+        });
         Ok(Self {
-            mode,
-            working_score,
-            penalized_hessian: std::borrow::Cow::Borrowed(penalized_hessian),
-            weighted_gram: std::borrow::Cow::Borrowed(weighted_gram),
-            lift: lift.map(std::borrow::Cow::Borrowed),
-            origin: None,
+            mode: std::borrow::Cow::Owned(face.t().dot(&posterior.mode)),
+            working_score: face.t().dot(&score),
+            penalized_hessian: std::borrow::Cow::Owned(restrict(penalized_hessian)),
+            weighted_gram: std::borrow::Cow::Owned(restrict(weighted_gram)),
+            lift: Some(std::borrow::Cow::Owned(saved(&face))),
+            origin,
             scale,
         })
     }
@@ -451,21 +446,21 @@ impl<'a> ScoreTestFit<'a> {
                 random_effects,
             );
         };
+        // The penalties of the term and of a random effect are centred at zero, so on the face
+        // their own coordinates must be too.
+        let centred = |range: &std::ops::Range<usize>| {
+            range.end <= lift.nrows()
+                && self.origin.as_ref().is_none_or(|origin| {
+                    origin.slice(s![range.clone(), ..]).iter().all(|&value| value == 0.0)
+                })
+        };
+        if !std::iter::once(&coeff_range).chain(random_effects).all(centred) {
+            return Err(SmoothPValueUnavailable::FitCurvatureUnavailable);
+        }
         // The test runs on saved coefficients: the term's own, `β_R`, and as many others `β_K` as
         // complete a frame, so that a random effect among them is found again beside its prior. `K`
         // is picked by pivoting on what the rows of `T` add beyond the term's; a coefficient the fit
         // holds fixed is a zero row and never enters, and a square `T` gives the saved frame itself.
-        if coeff_range.end > lift.nrows() {
-            return Err(SmoothPValueUnavailable::FitCurvatureUnavailable);
-        }
-        // The term's penalty is centred at zero, so its own coordinates must be too, and an
-        // estimated scale reads the residual of the whole fit from there.
-        if self.origin.as_ref().is_some_and(|origin| {
-            matches!(self.scale, ScoreTestScale::Estimated { .. })
-                || origin.slice(s![coeff_range.clone(), ..]).iter().any(|&value| value != 0.0)
-        }) {
-            return Err(SmoothPValueUnavailable::FitCurvatureUnavailable);
-        }
         let m = coeff_range.len();
         let mut saved: Vec<usize> = coeff_range.collect();
         let mut others = Vec::new();
