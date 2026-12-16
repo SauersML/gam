@@ -734,37 +734,6 @@ fn select_topology_table(
     Ok((ranked, failures))
 }
 
-/// The stacking weight of each candidate and the mixture's held-out mean log score, from
-/// each candidate's predictive mean and `interval_level` observation band at the rows of `y`.
-#[pyfunction]
-fn stack_topologies_gaussian(
-    py: Python<'_>,
-    y: Vec<f64>,
-    means: Vec<Vec<f64>>,
-    lowers: Vec<Vec<f64>>,
-    uppers: Vec<Vec<f64>>,
-    interval_level: f64,
-) -> PyResult<(Vec<f64>, f64)> {
-    let solved = detach_py_result(py, "stack_topologies_gaussian", move || {
-        gam::solver::topology_stack_gaussian::stack_topologies_gaussian(
-            &y,
-            &means,
-            &lowers,
-            &uppers,
-            interval_level,
-        )
-    })?;
-    Ok((solved.weights.to_vec(), solved.mean_log_score()))
-}
-
-/// Stacked response-scale predictive mean `Σ_k w_k μ_k(x)` over the candidates a
-/// `TopologyStack` predicts with; `means` is indexed `[candidate][row]`.
-#[pyfunction]
-fn stacked_predictive_mean(weights: Vec<f64>, means: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
-    gam::solver::topology_stack_gaussian::stacked_predictive_mean(&weights, &means)
-        .map_err(py_value_error)
-}
-
 #[cfg(test)]
 mod prediction_payload_tests {
     use super::parse_covariance_mode;

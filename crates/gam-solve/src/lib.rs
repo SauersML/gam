@@ -44,7 +44,6 @@ pub mod spline_scan;
 pub(crate) mod startup_stats;
 pub mod structure_search;
 pub mod topology_selector;
-pub mod topology_stack_gaussian;
 pub mod warm_start_artifact;
 pub mod warm_start_transfer;
 

@@ -23,6 +23,9 @@
     unpenalized directions. The default was the raw criterion, which does not. `score=` and
     `score_scale=` are gone, and so are `warnings` and what a `RankedTopology` repeated from its
     model's summary.
+    `stack_topologies` is gone: it scored held-out rows of every family as Gaussian, with a
+    standard deviation read back from the prediction band. `compare_models` compares models by
+    their leave-one-out predictive density.
   - **REML on arrays.** `gamfit.reml` has one function per problem, on NumPy, torch and JAX arrays,
     and gradients come from the library's own differentiation. The `*_backward`, `*_positions` and
     `*_latent` functions are gone; `gaussian_reml_optimize_latent` stays.

@@ -51,8 +51,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(affine_design_table, module)?)?;
     module.add_class::<basis::PyFixedBasis>()?;
     module.add_function(wrap_pyfunction!(select_topology_table, module)?)?;
-    module.add_function(wrap_pyfunction!(stack_topologies_gaussian, module)?)?;
-    module.add_function(wrap_pyfunction!(stacked_predictive_mean, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_weighted_ridge, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_weighted_ridge_batch, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit, module)?)?;

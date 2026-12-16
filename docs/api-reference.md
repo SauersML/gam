@@ -390,17 +390,7 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.topology.TopologyStack
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.topology.select_topology
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.topology.stack_topologies
     options:
       show_root_heading: true
       heading_level: 3

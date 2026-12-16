@@ -92,8 +92,6 @@ __all__ = [
     "sklearn_fit_metadata",
     "smooth_significance",
     "sphere_frechet_mean",
-    "stack_topologies_gaussian",
-    "stacked_predictive_mean",
     "survival_concordance",
     "survival_curve_at",
     "survival_lifted_metrics_from_predictions",
@@ -418,10 +416,6 @@ def sklearn_fit_metadata(columns: Sequence[str], formula: str | None, target: st
 def smooth_significance(model: _FittedModel, rows: _EncodedTable) -> Any: ...
 
 def sphere_frechet_mean(values: ArrayLike, weights: ArrayLike | None = ...) -> NDArray[np.float64]: ...
-
-def stack_topologies_gaussian(y: Sequence[float], means: Sequence[Sequence[float]], lowers: Sequence[Sequence[float]], uppers: Sequence[Sequence[float]], interval_level: float) -> tuple[list[float], float]: ...
-
-def stacked_predictive_mean(weights: Sequence[float], means: Sequence[Sequence[float]]) -> list[float]: ...
 
 def survival_concordance(event_times: Sequence[float], risk_score: Sequence[float], events: Sequence[float]) -> float: ...
 

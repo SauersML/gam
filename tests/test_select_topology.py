@@ -1,4 +1,4 @@
-"""``gamfit.topology``: racing candidate topologies and stacking their predictions."""
+"""``gamfit.topology``: racing candidate topologies."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import pytest
 
 import gamfit
 from gamfit.smooth import BSpline, Duchon
-from gamfit.topology import select_topology, stack_topologies
+from gamfit.topology import select_topology
 
 
 def _ring(n: int = 120, seed: int = 3) -> pd.DataFrame:
@@ -89,29 +89,3 @@ def test_a_race_needs_a_term_to_fill() -> None:
         select_topology(_ring(), "y ~ s(theta)", ["circle", "euclidean"])
     with pytest.raises(ValueError, match="bs=auto is the term that select_topology fills"):
         gamfit.fit(_ring(), "y ~ s(theta, bs=auto)")
-
-
-def test_a_stack_favours_the_model_that_predicts_the_held_out_rows() -> None:
-    train, holdout, new = _ring(), _ring(seed=4), _ring(n=7, seed=5)
-    models = {
-        "flat": gamfit.fit(train, "y ~ 1"),
-        "ring": gamfit.fit(train, "y ~ s(theta, bs=cyclic, k=12)"),
-    }
-    stack = stack_topologies(models, holdout)
-    assert sum(stack.weights.values()) == pytest.approx(1.0)
-    assert stack.weights["ring"] > 0.9
-    expected = sum(
-        weight * np.asarray(models[name].predict(new)) for name, weight in stack.weights.items()
-    )
-    np.testing.assert_allclose(stack.predict(new), expected, rtol=1e-12)
-
-
-def test_a_stack_needs_labelled_rows_and_a_model() -> None:
-    model = gamfit.fit(_ring(), "y ~ 1")
-    with pytest.raises(ValueError, match="'y' not found in the held-out rows"):
-        stack_topologies({"flat": model}, _ring()[["theta"]])
-    other = gamfit.fit(_ring().rename(columns={"y": "z"}), "z ~ 1")
-    with pytest.raises(ValueError, match="one response, and these have 'y', 'z'"):
-        stack_topologies({"flat": model, "other": other}, _ring())
-    with pytest.raises(ValueError, match="at least one model"):
-        stack_topologies({}, _ring())
