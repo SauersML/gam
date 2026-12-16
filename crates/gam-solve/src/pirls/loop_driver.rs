@@ -51,7 +51,6 @@ use super::{
 use crate::active_set;
 use crate::estimate::EstimationError;
 use faer::sparse::{SparseColMat, Triplet};
-use gam_linalg::faer_ndarray::compensated_dot;
 use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
 use gam_linalg::utils::StableSolver;
 use gam_problem::{
@@ -703,30 +702,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // the producer attached the once-built frozen bundle we clone its
             // `ArcArray1` handles (O(1), zero element touches) instead of
             // re-materialising ~16·n elements per κ callback — the #1868 fix.
-            let gram_qbeta = cache.xtwx_orig.dot(&qbeta);
-            let mut grad_orig = gram_qbeta.clone();
-            grad_orig -= &cache.xtwy_orig;
+            let (grad_orig, weighted_rss) = cache.score_and_weighted_rss(&qbeta);
             let score_operands = [
-                to_active_basis(gram_qbeta),
+                to_active_basis(&grad_orig + &cache.xtwy_orig),
                 to_active_basis(cache.xtwy_orig.clone()),
             ];
-            // #2624: `z^T W z - 2 qb^T b + qb^T G qb` regrouped as
-            // `(z^T W z - qb^T b) + qb^T (G qb - b)`. The two are the same
-            // number in exact arithmetic; they are not the same computation.
-            // `G qb - b` is formed elementwise above and equals `-S beta` at the
-            // inner mode, so the second contraction is over SMALL entries and
-            // its absolute error is negligible -- which leaves exactly one
-            // contraction at the `z^T W z` magnitude, taken compensated.
-            let residual_inner = qbeta.dot(&grad_orig);
             let gradient_data = to_active_basis(grad_orig);
-            let weighted_response = match (qbeta.as_slice(), cache.xtwy_orig.as_slice()) {
-                (Some(qbeta), Some(xtwy)) => compensated_dot(qbeta, xtwy),
-                _ => qbeta.dot(&cache.xtwy_orig),
-            };
-            let weighted_rss = (cache.centered_weighted_y_sq
-                - weighted_response
-                + residual_inner)
-                .max(0.0);
             match resolved_likelihood_scale {
                 ResolvedLikelihoodScale::ProfiledGaussian
                 | ResolvedLikelihoodScale::FixedGaussian { .. } => {}
