@@ -103,10 +103,12 @@ def test_classifies_penguins(quality: Quality) -> None:
     terms = " + ".join(f"s({name}, k=5)" for name in columns[1:])
     gam = [probabilities(s, f"species ~ {terms}", names) for s in splits]
     reference = [r["p"].reshape(-1, 3) for r in run_r(multinom("species", terms), splits)]
-    quality.bar("held_out_accuracy", float(np.mean(np.concatenate([p.argmax(1) == y for p, y in zip(gam, labels)]))), least=0.90)
+    chosen, true = np.concatenate([p.argmax(1) for p in gam]), np.concatenate(labels)
+    quality.bar("worst_class_recall", min(float(np.mean(chosen[true == k] == k)) for k in range(len(names))), least=0.80)
+    quality.bar("held_out_accuracy", float(np.mean(chosen == true)), least=0.90)
     quality.versus(
         "mgcv", "held_out_log_loss",
-        [class_log_loss(y, p) for y, p in zip(labels, gam)], [class_log_loss(y, p) for y, p in zip(labels, reference)], scale="nll",
+        [class_log_loss(y, p) for y, p in zip(labels, gam)], [class_log_loss(y, p) for y, p in zip(labels, reference)], scale="difference",
     )
 
 

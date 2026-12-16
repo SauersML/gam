@@ -13,11 +13,10 @@ use ndarray::{Array1, Array2};
 ///
 /// `eta = X·β + offset` is supplied by the solver in `block_states[0].eta`.
 /// For the identity link `μ = η`, `μ' = dμ/dη = 1`, so the IRLS working set is
-/// the textbook Fisher-scoring GLM iteration:
+/// the textbook Fisher-scoring iteration, and a correct family recovers the
+/// true mean:
 ///   * pseudo-response `z = η + (y − μ)/μ' = η + (y − μ)`
 ///   * working weight  `w = (μ')² / V(μ) = 1/μ`
-/// which is precisely the iteration `statsmodels.GLM(...).fit()` performs, so a
-/// correct family converges to a fit that recovers the true mean.
 #[derive(Clone)]
 struct PoissonIdentityFamily {
     /// Observed counts, one per row.
@@ -27,8 +26,7 @@ struct PoissonIdentityFamily {
 /// Floor for `μ` so the IRLS weight `1/μ` and `log μ` stay finite while the
 /// inner Newton iterates cross the feasibility boundary; the converged mode of
 /// this dataset has `μ` comfortably above this floor, so it does not perturb
-/// the optimum (it only guards transient infeasible trial points). statsmodels'
-/// own identity-link Poisson IRLS uses an equivalent positivity guard.
+/// the optimum (it only guards transient infeasible trial points).
 const MU_FLOOR: f64 = 1e-8;
 
 impl CustomFamily for PoissonIdentityFamily {
@@ -99,8 +97,7 @@ fn custom_poisson_identity_link_recovers_the_mean() {
     init_parallelism();
 
     // ---- synthetic data: n=200, X ~ U(0,10), Y ~ Poisson(μ_true(X)) ---------
-    // Deterministic LCG + Knuth Poisson sampler so the test is reproducible and
-    // both engines consume byte-identical data via the shared CSV harness.
+    // Deterministic LCG + Knuth Poisson sampler, so the test is reproducible.
     let n = 200usize;
     let mut state: u64 = 0x9E3779B97F4A7C15;
     let mut next_u01 = || {

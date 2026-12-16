@@ -63,18 +63,15 @@ fn mixture_link_is_the_weighted_sum_of_its_components() {
     // ---- realistic η grid: η = design·β from a cubic B-spline basis (k=5) ------
     // x ~ U(0,10) on a deterministic grid; a fixed cubic-spline basis (5 columns)
     // with a fixed β yields a smoothly varying linear predictor that exercises
-    // both tails of all three inverse links. This is identical data fed to both
-    // engines: we emit η itself to R, so there is zero basis-convention drift —
-    // the comparison is strictly about the link blend, not the basis.
+    // both tails of all three inverse links.
     let n = 600usize;
     let x: Vec<f64> = (0..n)
         .map(|i| 10.0 * (i as f64) / (n as f64 - 1.0))
         .collect();
 
     // Cubic (degree-3) B-spline-like basis with 5 columns over [0,10] using a
-    // simple cardinal cubic on 5 equally spaced centers; this is only a vehicle
-    // to generate a structured, wiggly η — its exact form is irrelevant because
-    // η is shared verbatim with the reference.
+    // simple cardinal cubic on 5 equally spaced centers; its exact form does not
+    // matter, it only has to give a wiggly η.
     let centers = [1.0_f64, 3.25, 5.5, 7.75, 10.0];
     let scale = 2.25_f64;
     let beta = [1.4_f64, -2.1, 1.8, -1.6, 1.1];

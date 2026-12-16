@@ -16,6 +16,7 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
+import gamfit
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -45,6 +46,8 @@ class _Account:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.started = time.time()
+        # The commit the engine was built from, which need not be the checkout's.
+        self.engine = gamfit.build_info().get("commit")
         self.collected: set[str] = set()
         self.cases: dict[str, dict[str, Any]] = {}
         self.write(complete=False)
@@ -52,6 +55,7 @@ class _Account:
     def write(self, *, complete: bool) -> None:
         document = {
             "complete": complete,
+            "engine": self.engine,
             "seconds": round(time.time() - self.started, 1),
             "unfinished": sorted(self.collected - {k for k, v in self.cases.items() if v["finished"]}),
             "cases": [{"case": name, **case} for name, case in sorted(self.cases.items())],

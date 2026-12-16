@@ -267,16 +267,10 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
                          + multinomial_joint_row_is_invariant_to_the_reference_class)",
         },
         // ---- Posterior surfaces ------------------------------------------
-        // The ρ-posterior (smoothing-hyperparameter) quadrature is checked for exact
-        // moments and normalizers on Gaussian criteria. No test measures the
-        // coverage of a band built from it.
-        CalibrationTarget {
-            name: "rho_posterior_adequacy",
-            kind: SurfaceKind::PosteriorSample,
-            mode: AuditMode::CoverageSweep,
-            guards: &[1810, 938],
-            audited_by: "rho_posterior_escalation_tiers_tests",
-        },
+        // The ρ-posterior (smoothing-hyperparameter) quadrature has no row:
+        // rho_posterior_escalation_tiers_tests checks its moments and normalizers
+        // on Gaussian criteria, but no test measures the coverage of a band
+        // built from it.
         // ---- Multinomial mean-probability prediction interval -------------
         // A completeness sweep of the library's public payload structs (#1891
         // follow-up) found `MultinomialPredictionIntervals` — the separate

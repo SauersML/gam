@@ -67,8 +67,11 @@ def flexsurv(formula: str, knots: int) -> str:
 def pstpm2(formula: str, smooth: str) -> str:
     return f"""
   m <- pstpm2({formula}, data = train, smooth.formula = {smooth})
-  out$s <- sapply(seq_len(nrow(test)), function(i)
-    predict(m, newdata = cbind(test[rep(i, length(times)), , drop = FALSE], t = times), type = "surv"))"""
+  out$s <- sapply(seq_len(nrow(test)), function(i) {{
+    rows <- test[rep(i, length(times)), , drop = FALSE]
+    rows$t <- times
+    predict(m, newdata = rows, type = "surv")
+  }})"""
 
 
 COXPH = """
@@ -318,7 +321,7 @@ def test_noise_covariate_stays_flat(quality: Quality) -> None:
     reference = [bend(r["s"]) for r in run_r(r_times(middle) + pstpm2("Surv(t, event) ~ 1", "~ s(log(t), k = 5) + s(x)"), splits, ["rstpm2"])]
     quality.bar("log_hazard_sd", float(np.mean(gam)), most=0.5)
     # The bends of a null effect are near zero, where ratios say nothing.
-    quality.versus("rstpm2", "log_hazard_sd", gam, reference, scale="nll")
+    quality.versus("rstpm2", "log_hazard_sd", gam, reference, scale="difference", ceiling=1.10)
 
 
 def test_group_effects_are_pooled(quality: Quality) -> None:

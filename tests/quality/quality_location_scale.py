@@ -189,7 +189,7 @@ def test_predictive_distribution(quality: Quality, case: Real) -> None:
         gaussian_nll(y, p["mean"], float(np.std(s.train[case.response] - predict(fit(s, case.formula), s.train)["mean"])))
         for y, p, s in zip(observed, gam, splits)
     ]
-    quality.versus("constant_noise", "held_out_nll", nll, constant, scale="nll")
+    quality.versus("constant_noise", "held_out_nll", nll, constant, scale="difference")
     # The probability integral transform of held-out rows is uniform.
     pit = np.concatenate([stats.norm.cdf(y, p["mean"], p["noise_scale"]) for y, p in zip(observed, gam)])
     quality.bar("pit_mean", abs(float(pit.mean()) - 0.5), most=0.05)
@@ -198,7 +198,7 @@ def test_predictive_distribution(quality: Quality, case: Real) -> None:
     if case.gaulss is not None:
         tools["mgcv"] = run_r(gaulss(*case.gaulss), splits)
     for tool, reference in tools.items():
-        quality.versus(tool, "held_out_nll", nll, [gaussian_nll(y, r["mu"], r["sigma"]) for y, r in zip(observed, reference)], scale="nll")
+        quality.versus(tool, "held_out_nll", nll, [gaussian_nll(y, r["mu"], r["sigma"]) for y, r in zip(observed, reference)], scale="difference")
         quality.versus(tool, "held_out_crps", crps, [gaussian_crps(y, r["mu"], r["sigma"]) for y, r in zip(observed, reference)])
 
 

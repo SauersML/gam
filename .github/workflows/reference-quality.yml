@@ -15,10 +15,6 @@ on:
       select:
         description: "pytest -k expression; empty runs every case"
         default: ""
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/reference-quality.yml"
 
 permissions:
   contents: write
@@ -27,7 +23,15 @@ concurrency:
   group: reference-quality-${{ github.ref }}
 
 jobs:
+  changed:
+    uses: ./.github/workflows/changed-code-gate.yml
+    permissions:
+      actions: read
+      contents: read
+
   quality:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -81,7 +85,8 @@ jobs:
       - name: Report, and fail unless every case finished and passed
         if: ${{ !cancelled() }}
         run: |
-          python tests/quality/report.py "$QUALITY_RESULTS" > quality-report/quality.md && code=0 || code=$?
+          python tests/quality/report.py "$QUALITY_RESULTS" bench/gha_results/reference-quality/quality.json \
+            > quality-report/quality.md && code=0 || code=$?
           cat quality-report/quality.md | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$code"
 

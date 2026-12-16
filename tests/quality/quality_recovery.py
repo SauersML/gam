@@ -64,6 +64,8 @@ CASES: list[tuple[str, dict[str, tuple[float, float]], Truth]] = [
     ("sphere(lat, lon, k=30, penalty_order=2)", GLOBE, globe),
     ("sphere(lat, lon, method=harmonic, max_degree=4)", GLOBE, globe),
     ("te(t, x, bc=['periodic', 'natural'], period=[2*pi, None], k=6)", CYLINDER, tube),
+    # The default margins cannot follow this surface; the fit has to refine them.
+    ("te(x, z)", {"x": (-5.0, 5.0), "z": (-5.0, 5.0)}, lambda d: np.asarray(d.x * np.sin(d.z))),
     ("s(x) + s(z) + ti(x, z)", {"x": (0.0, 1.0), "z": (0.0, 1.0)}, lambda d: np.asarray(np.sin(2 * PI * d.x) + d.z**2 + np.sin(PI * d.x) * np.cos(PI * d.z))),
     (f"s(x, k=8) + s(t, {WRAP}, k=8) + sphere(lat, lon, k=20)", {**LONG, **ANGLE, **GLOBE}, lambda d: wave(d) + cycle(d) + globe(d)),
 ]

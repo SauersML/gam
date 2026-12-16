@@ -29,7 +29,7 @@ import gamfit
 ROOT = Path(__file__).resolve().parents[2]
 DATASETS = ROOT / "bench" / "datasets"
 
-# gam may lose to a tool of the same model class by at most this much on the
+# gam may lose to a tool of the same model class by at most this ratio on the
 # mean paired log ratio, however noisy the comparison is.
 CEILING = 1.10
 # A smaller loss still fails once it is resolved: its one-sided 99% bound over
@@ -207,21 +207,24 @@ class Quality:
         reference: Scores,
         *,
         scale: str = "loss",
-        ceiling: float = CEILING,
+        ceiling: float | None = None,
     ) -> None:
         """Paired comparison of one score per split, as a log ratio.
 
-        `scale` says what the score is: a positive "loss"; an "nll", a mean
-        negative log-likelihood, whose exponential (the perplexity) is the loss;
-        or a "score" in [0, 1] where higher is better (accuracy, AUC,
-        concordance), whose loss is 2 - score so that a perfect one is finite.
+        `scale` says what the score is: a positive "loss"; a "score" below 1
+        where higher is better (AUC, concordance), whose loss is 1 - score; or
+        a "difference", for a loss whose zero is arbitrary, such as a mean
+        negative log-likelihood. A difference is held to log(MATERIAL), which is
+        0.02 nats a row, unless the case gives a `ceiling`.
         """
+        if ceiling is None:
+            ceiling = MATERIAL if scale == "difference" else CEILING
         a, b = finite(f"gam {metric}", gam), finite(f"{tool} {metric}", reference)
         assert a.shape == b.shape and a.ndim == 1 and a.size > 0, f"{metric}: unpaired scores {a.shape} {b.shape}"
         if scale == "score":
-            assert a.max() <= 1 and b.max() <= 1, f"{metric}: a score above 1"
-            effect = np.log((2.0 - a) / (2.0 - b))
-        elif scale == "nll":
+            assert a.max() < 1 and b.max() < 1, f"{metric}: a perfect score has no ratio"
+            effect = np.log((1.0 - a) / (1.0 - b))
+        elif scale == "difference":
             effect = a - b
         else:
             assert scale == "loss", f"unknown scale {scale!r}"
@@ -249,10 +252,10 @@ class Quality:
             }
         )
         if not ok:
-            why = f"above the {ceiling:.2f} ceiling" if beyond else "a resolved loss"
+            why = f"above the ceiling {math.log(ceiling):.4f}" if beyond else "a resolved loss"
             self.failures.append(
                 f"{metric}: gam {a.mean():.6g} against {tool} {b.mean():.6g}, "
-                f"ratio {math.exp(mean):.4f} over {n} splits ({why})"
+                f"log ratio {mean:+.4f} over {n} splits ({why})"
             )
 
     def finish(self) -> None:

@@ -161,7 +161,8 @@ def bikes() -> pd.DataFrame:
     return dataset("bike_sharing_torus.csv").astype(float)
 
 
-TORUS = "te(season, hour, boundary=['periodic','periodic'], period=[12, 24], k=8)"
+# `season` is the day of the year.
+TORUS = "te(season, hour, boundary=['periodic','periodic'], period=[365, 24], k=[8, 12])"
 REAL = [
     Real(
         "sleepstudy_forecast", sleep, "y", "y ~ days + group(subject) + s(days, subject, bs='re')",
@@ -173,7 +174,7 @@ REAL = [
     ),
     Real(
         "bike_torus", bikes, "log_count", f"log_count ~ {TORUS}",
-        {"mgcv": (mgcv("log_count ~ te(season, hour, bs = c('cc', 'cc'), k = c(8, 8))", more=", knots = list(season = c(0, 12), hour = c(0, 24))"), ("mgcv",))},
+        {"mgcv": (mgcv("log_count ~ te(season, hour, bs = c('cc', 'cc'), k = c(8, 12))", more=", knots = list(season = c(0, 365), hour = c(0, 24))"), ("mgcv",))},
         lambda d: folds(d, 5, seed=22),
     ),
 ]

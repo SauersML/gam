@@ -251,5 +251,5 @@ def test_classifies_prostate(quality: Quality) -> None:
     areas = {name: [auc(y, p) for y, p in zip(observed, ps)] for name, ps in probability.items()}
     quality.bar("held_out_auc", float(np.mean(areas["gam"])), least=0.62)
     for name in ("mgcv", "pygam", "ebm", "sklearn"):
-        quality.versus(name, "held_out_log_loss", losses["gam"], losses[name], scale="nll")
+        quality.versus(name, "held_out_log_loss", losses["gam"], losses[name], scale="difference")
         quality.versus(name, "held_out_auc", areas["gam"], areas[name], scale="score")
