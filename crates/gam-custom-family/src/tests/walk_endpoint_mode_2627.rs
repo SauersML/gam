@@ -79,10 +79,7 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(Array1::zeros(2)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }];
     let options = BlockwiseFitOptions {
         compute_covariance: false,
@@ -238,10 +235,7 @@ fn a_value_probe_hands_its_mode_to_the_gradient_at_the_same_theta_979() {
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(Array1::zeros(2)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }];
     let options = BlockwiseFitOptions {
         compute_covariance: false,

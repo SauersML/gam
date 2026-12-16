@@ -1047,14 +1047,8 @@ fn the_information_behind_jeffreys_prior_matches_its_derivatives() {
         name: "mark".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(design.clone()))),
         offset: Array1::zeros(design.nrows()),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
         gauge_priority: 150,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }];
     let states = |beta: &Array1<f64>| vec![ParameterBlockState { beta: beta.clone(), eta: design.dot(beta) }];
     let read = |matrix: Result<Option<Array2<f64>>, String>| matrix.expect("evaluated").expect("supplied");

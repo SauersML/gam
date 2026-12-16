@@ -770,11 +770,7 @@ mod descending_ray_reading_4592_tests {
             },
             nullspace_dims: if penalized { vec![0] } else { Vec::new() },
             initial_log_lambdas: if penalized { array![0.0] } else { Array1::zeros(0) },
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let specs = vec![block("time", 2, true), block("marginal", 1, true), block("slope", 1, false)];
         let ranges = vec![(0, 2), (2, 3), (3, 4)];

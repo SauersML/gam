@@ -4007,14 +4007,8 @@ mod tests {
             name: "time_cause_1".to_string(),
             design: gam_linalg::matrix::DesignMatrix::from(Array2::<f64>::ones((n, p))),
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
             gauge_priority: 0,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..crate::custom_family::ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta: array![0.5, 0.4, 0.3],

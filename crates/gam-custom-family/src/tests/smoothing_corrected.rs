@@ -26,14 +26,9 @@ fn block(penalties: Vec<Array2<f64>>) -> ParameterBlockSpec {
             1, width,
         )))),
         offset: Array1::zeros(1),
-        nullspace_dims: Vec::new(),
         initial_log_lambdas: Array1::zeros(penalties.len()),
         penalties: penalties.into_iter().map(PenaltyMatrix::Dense).collect(),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
