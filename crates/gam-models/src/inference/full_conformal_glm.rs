@@ -160,12 +160,15 @@
 use std::ops::Range;
 
 use faer::Side;
-use ndarray::{Array1, Array2, Axis};
+use ndarray::{ArcArray2, Array1, Array2, ArrayView1, Axis, s};
 
-use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, fast_atv, fast_av, fast_xt_diag_x};
+use gam_linalg::faer_ndarray::{
+    FaerCholesky, FaerCholeskyFactor, FaerEigh, fast_atv, fast_av, fast_xt_diag_x,
+};
 use gam_math::special::{logistic as sigmoid, softplus};
 use gam_problem::types::LikelihoodSpec;
 use gam_problem::FamilySpecKind;
+use gam_runtime::resource::{ResourcePolicy, rows_for_target_bytes};
 use opt::{BacktrackConfig, backtracking_line_search};
 
 use super::full_conformal::{
@@ -604,9 +607,8 @@ fn unit_penalty(penalty: &Array2<f64>, largest: f64) -> Result<Array2<f64>, Stri
 #[derive(Clone, Debug)]
 pub struct GlmFullConformalSubstrate {
     family: ConformalGlmFamily,
-    x: Array2<f64>,
-    /// `Xᵀ` (p × n), the right-hand side of the leverage solve.
-    xt: Array2<f64>,
+    /// Shared by the copies at trial strengths and capped responses.
+    x: ArcArray2<f64>,
     y: Array1<f64>,
     offset: Array1<f64>,
     s_lambda: Array2<f64>,
@@ -692,7 +694,6 @@ impl GlmFullConformalSubstrate {
                 && s_lambda.row(c).iter().all(|&v| v == 0.0)
                 && s_lambda.column(c).iter().all(|&v| v == 0.0)
         });
-        let xt = x.t().to_owned();
         if warm_start.iter().any(|v| !v.is_finite()) {
             return Err("full conformal: warm-start coefficients must be finite".into());
         }
@@ -720,8 +721,7 @@ impl GlmFullConformalSubstrate {
         }
         Ok(Self {
             family,
-            x,
-            xt,
+            x: x.into_shared(),
             y,
             offset,
             s_lambda,
@@ -977,16 +977,41 @@ impl GlmFullConformalSubstrate {
     }
 
     fn hessian(&self, state: &State, row: &TestRow<'_>) -> Array2<f64> {
-        let mut h = fast_xt_diag_x(&self.x, &state.weight) + &self.s_lambda;
-        if state.weight_star > 0.0 {
-            let p = self.p();
-            for a in 0..p {
-                for b in 0..p {
-                    h[[a, b]] += state.weight_star * row.x[a] * row.x[b];
-                }
+        self.gram(state.weight.view(), state.weight_star, row) + &self.s_lambda
+    }
+
+    /// `Σ_j w_j x_j x_jᵀ` over the labeled rows and the test row.
+    fn gram(
+        &self,
+        weights: ArrayView1<'_, f64>,
+        weight_star: f64,
+        row: &TestRow<'_>,
+    ) -> Array2<f64> {
+        let mut gram = fast_xt_diag_x(&self.x, &weights);
+        if weight_star != 0.0 {
+            for (mut column, &x) in gram.columns_mut().into_iter().zip(row.x) {
+                column.scaled_add(weight_star * x, row.x);
             }
         }
-        h
+        gram
+    }
+
+    /// `x_iᵀH⁻¹x_i` of every labeled row, in blocks so that a solve holds no copy of the design.
+    fn leverages(&self, factor: &FaerCholeskyFactor) -> Array1<f64> {
+        let block =
+            rows_for_target_bytes(ResourcePolicy::default_library().row_chunk_target_bytes, self.p());
+        let mut leverages = Array1::<f64>::zeros(self.n());
+        for (rows, mut out) in self
+            .x
+            .axis_chunks_iter(Axis(0), block)
+            .zip(leverages.axis_chunks_iter_mut(Axis(0), block))
+        {
+            let solved = factor.solve_mat(&rows.t().to_owned());
+            for ((value, row), solved) in out.iter_mut().zip(rows.rows()).zip(solved.columns()) {
+                *value = row.dot(&solved);
+            }
+        }
+        leverages
     }
 
     /// Same scale-invariant KKT acceptance as the Layer-2 homotopy's cold fit.
@@ -1085,10 +1110,7 @@ impl GlmFullConformalSubstrate {
             .cholesky(Side::Lower)
             .map_err(|e| format!("full conformal: augmented Hessian not SPD: {e:?}"))?;
         let nu = state.grad.dot(&chol.solvevec(&state.grad)).max(0.0).sqrt();
-        let h_inv_xt = chol.solve_mat(&self.xt);
-        let lever = (&self.x * &h_inv_xt.t())
-            .sum_axis(Axis(1))
-            .mapv(|v| v.max(0.0).sqrt());
+        let lever = self.leverages(&chol).mapv(|v| v.max(0.0).sqrt());
         let lever_star = row.x.dot(&chol.solvevec(row.x)).max(0.0).sqrt();
         let mut max_lever_hessian = lever.iter().fold(0.0_f64, |m, &v| m.max(v));
         if state.weight_star > 0.0 {
@@ -1255,20 +1277,12 @@ impl GlmFullConformalSubstrate {
         self.at_strengths(reselection, &rho, beta)
     }
 
-    /// The design, offsets and responses of the `n + 1` augmented rows: the
-    /// labeled rows, then the test row carrying the candidate `z`.
-    fn augmented_rows(&self, row: &TestRow<'_>, z: f64) -> (Array2<f64>, Array1<f64>, Array1<f64>) {
-        let n = self.n();
-        let mut x_aug = Array2::<f64>::zeros((n + 1, self.p()));
-        x_aug.slice_mut(ndarray::s![..n, ..]).assign(&self.x);
-        x_aug.row_mut(n).assign(row.x);
-        let mut offset_aug = Array1::<f64>::zeros(n + 1);
-        offset_aug.slice_mut(ndarray::s![..n]).assign(&self.offset);
-        offset_aug[n] = row.offset;
-        let mut y_aug = Array1::<f64>::zeros(n + 1);
-        y_aug.slice_mut(ndarray::s![..n]).assign(&self.y);
-        y_aug[n] = z;
-        (x_aug, offset_aug, y_aug)
+    /// `x_jᵀ direction` of the labeled rows, then of the test row.
+    fn on_augmented_rows(&self, row: &TestRow<'_>, direction: &Array1<f64>) -> Array1<f64> {
+        let mut index = Array1::<f64>::zeros(self.n() + 1);
+        index.slice_mut(s![..self.n()]).assign(&fast_av(&self.x, direction));
+        index[self.n()] = row.x.dot(direction);
+        index
     }
 
     /// `λ_k = e^{ρ_k}` for one strength per component of `reselection`.
@@ -1451,8 +1465,9 @@ impl GlmFullConformalSubstrate {
         }
         let s_rho = &refit.s_lambda;
         let beta = node.beta;
-        let (x_aug, offset_aug, y_aug) = self.augmented_rows(row, z);
-        let eta = fast_av(&x_aug, &beta) + &offset_aug;
+        let mut eta = self.on_augmented_rows(row, &beta);
+        eta.slice_mut(s![..n]).scaled_add(1.0, &self.offset);
+        eta[n] += row.offset;
         let mut w = Array1::<f64>::zeros(n + 1);
         let mut w1 = Array1::<f64>::zeros(n + 1);
         let mut w2 = Array1::<f64>::zeros(n + 1);
@@ -1462,7 +1477,7 @@ impl GlmFullConformalSubstrate {
             })?;
         }
 
-        let h = fast_xt_diag_x(&x_aug, &w) + s_rho;
+        let h = self.gram(w.slice(s![..n]), w[n], row) + s_rho;
         let chol = h.cholesky(Side::Lower).map_err(|e| {
             format!("{family} honest full conformal: penalized Hessian not SPD: {e:?}")
         })?;
@@ -1483,15 +1498,12 @@ impl GlmFullConformalSubstrate {
         let mut value = 0.5 * beta.dot(&s_rho.dot(&beta))
             + chol.diag().iter().map(|d| d.ln()).sum::<f64>()
             - 0.5 * pseudo_logdet.value();
-        for j in 0..=n {
-            value += self.family.nll(eta[j], y_aug[j]);
+        for (&eta, &y) in eta.iter().zip(self.y.iter().chain([&z])) {
+            value += self.family.nll(eta, y);
         }
 
-        // `x_jᵀH⁻¹x_j` of every augmented row.
-        let leverage = {
-            let solved = chol.solve_mat(&x_aug.t().to_owned());
-            (&x_aug * &solved.t()).sum_axis(Axis(1))
-        };
+        let leverage = self.leverages(&chol);
+        let leverage_star = row.x.dot(&chol.solvevec(row.x));
         struct Direction {
             s_beta: Array1<f64>,
             /// `β̂ᵀS_kρβ̂`.
@@ -1513,8 +1525,8 @@ impl GlmFullConformalSubstrate {
                 let s = unit.mapv(|v| lambda * v);
                 let s_beta = s.dot(&beta);
                 let d_beta = chol.solvevec(&s_beta).mapv(|v| -v);
-                let d_eta = fast_av(&x_aug, &d_beta);
-                let h_dot = fast_xt_diag_x(&x_aug, &(&w1 * &d_eta)) + &s;
+                let d_eta = self.on_augmented_rows(row, &d_beta);
+                let h_dot = self.gram((&w1 * &d_eta).slice(s![..n]), w1[n] * d_eta[n], row) + &s;
                 Direction {
                     penalty: beta.dot(&s_beta),
                     trace_s: chol.solve_mat(&s).diag().sum(),
@@ -1542,9 +1554,9 @@ impl GlmFullConformalSubstrate {
                     own = 0.5 * first.penalty;
                     trace_ddot = first.trace_s;
                 }
-                let dd_eta = fast_av(&x_aug, &chol.solvevec(&rhs).mapv(|v| -v));
+                let dd_eta = self.on_augmented_rows(row, &chol.solvevec(&rhs).mapv(|v| -v));
                 let d_weight = &w2 * &first.d_eta * &second.d_eta + &w1 * &dd_eta;
-                trace_ddot += d_weight.dot(&leverage);
+                trace_ddot += d_weight.slice(s![..n]).dot(&leverage) + d_weight[n] * leverage_star;
                 let trace_mm = (&first.m * &second.m.t()).sum();
                 let entry = own + first.s_beta.dot(&second.d_beta)
                     + 0.5 * (trace_ddot - trace_mm)
@@ -3062,6 +3074,15 @@ mod reselection_tests {
         }
     }
 
+    /// Rows are solved in parallel, each at many trial strengths.
+    #[test]
+    fn a_trial_strength_shares_the_labeled_design() {
+        let sub = fixture(1.0, Array1::zeros(2));
+        let selected = sub.reselection.as_ref().unwrap();
+        let trial = sub.at_strengths(selected, &array![0.5], Array1::zeros(2)).unwrap();
+        assert_eq!(trial.x.as_ptr(), sub.x.as_ptr());
+    }
+
     #[test]
     fn criterion_gradient_and_hessian_match_independent_differences() {
         let sub = fixture(1.0, Array1::zeros(2));
@@ -3245,7 +3266,7 @@ mod reselection_tests {
         assert!(
             GlmFullConformalSubstrate::new(
                 sub.family,
-                sub.x.clone(),
+                sub.x.to_owned(),
                 sub.y.clone(),
                 sub.offset.clone(),
                 sub.s_lambda.clone(),
