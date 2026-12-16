@@ -3,7 +3,7 @@ use super::exact_eval_cache::*;
 use super::family::*;
 
 use super::flex_row_program::{
-    BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexProgramPoint, BmsFlexRowProgram,
+    BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexRowProgram,
 };
 
 use super::gradient_paths::*;
@@ -889,23 +889,17 @@ impl BernoulliMarginalSlopeFamily {
                 "empirical BMS row plan has non-finite log Phi at row {row}"
             ));
         }
-        let point = BmsFlexProgramPoint::new(
-            primary,
-            slope,
-            beta_h,
-            beta_w,
+        Ok(BmsFlexRowProgram {
+            primary: primary.clone(),
             intercept_root,
-            1.0 / f_a,
-            self.probit_frailty_scale(),
-            unit.marginal_stack(),
-        )?;
-        BmsFlexRowProgram::from_parts(
-            point,
+            inv_f_a: 1.0 / f_a,
+            scale: self.probit_frailty_scale(),
+            mu_stack: unit.marginal_stack(),
             calibration,
             observed,
             observed_sign,
             observed_neglog_stack,
-        )
+        })
     }
 
     /// Rigid empirical-latent specialization of the canonical BMS row plan.
@@ -4978,25 +4972,17 @@ mod empirical_flex_jet_oracle_tests {
                 .expect("observed partials at the root");
             let observed_sign = 2.0 * fx.family.y[0] - 1.0;
             let signed = observed_sign * eval_coeff4_at(&obs.coeff, z_obs);
-            let point = BmsFlexProgramPoint::new(
-                &fx.primary,
-                b,
-                beta_h,
-                beta_w,
-                root,
-                1.0 / f_a,
+            let reference = BmsFlexRowProgram {
+                primary: fx.primary.clone(),
+                intercept_root: root,
+                inv_f_a: 1.0 / f_a,
                 scale,
-                unit.marginal_stack(),
-            )
-            .expect("reference program point");
-            let reference = BmsFlexRowProgram::from_parts(
-                point,
+                mu_stack: unit.marginal_stack(),
                 calibration,
                 observed,
                 observed_sign,
-                unary_derivatives_neglog_phi(signed, fx.family.weights[0]),
-            )
-            .expect("reference row plan");
+                observed_neglog_stack: unary_derivatives_neglog_phi(signed, fx.family.weights[0]),
+            };
             let order_two_bits = |program: &BmsFlexRowProgram| -> Vec<u64> {
                 let arena = DynamicJetArena::new();
                 let vars = arena.alloc_slice_fill_with(r, |axis| {

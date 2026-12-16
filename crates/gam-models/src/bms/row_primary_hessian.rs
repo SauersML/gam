@@ -5,11 +5,6 @@ use super::cell_moment_assembly::{
 use super::calibration_cells::sorted_active_primaries;
 use super::exact_eval_cache::*;
 use super::family::*;
-use super::flex_row_program::{
-    BmsFlexCalibrationOrder2Node, BmsFlexCalibrationOrder3Node, BmsFlexCalibrationOrder4Node,
-    BmsFlexRowOrder2FinalizerNode, BmsFlexRowOrder3FinalizerNode,
-    BmsFlexRowOrder4FinalizerNode, BmsFlexRowProgram,
-};
 use super::gradient_paths::*;
 use super::hessian_paths::*;
 use super::row_kernel::*;
@@ -2876,59 +2871,52 @@ impl BernoulliMarginalSlopeFamily {
                 zero_family,
                 zero_family,
             );
-            BmsFlexRowProgram::try_for_each_calibration_order2(
-                active_cell_primaries,
-                need_hessian,
-                |node| -> Result<(), String> {
-                    match node {
-                        BmsFlexCalibrationOrder2Node::InterceptFirst => {}
-                        BmsFlexCalibrationOrder2Node::InterceptSecond => {
-                            f_aa += exact::cell_second_derivative_from_moments(
-                                cell,
-                                &dc_da,
-                                &dc_da,
-                                &dc_daa,
-                                &state.moments,
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder2Node::PrimaryFirst { primary } => {
-                            f_u[primary] += exact::cell_first_derivative_from_moments(
-                                &coeff_jet.first[primary],
-                                &state.moments,
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder2Node::InterceptPrimarySecond { primary } => {
-                            f_au[primary] += exact::cell_second_derivative_from_moments(
-                                cell,
-                                &dc_da,
-                                &coeff_jet.first[primary],
-                                &coeff_jet.a_first[primary],
-                                &state.moments,
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder2Node::PrimaryPairSecond { left, right } => {
-                            let second_coeff = coeff_jet.pair_from_b_family(
-                                coeff_jet.b_first,
-                                left,
-                                right,
-                                COEFF_SUPPORT_BHW,
-                            );
-                            let value = exact::cell_second_derivative_from_moments(
-                                cell,
-                                &coeff_jet.first[left],
-                                &coeff_jet.first[right],
-                                &second_coeff,
-                                &state.moments,
-                            )?;
-                            f_uv[[left, right]] += value;
-                            if left != right {
-                                f_uv[[right, left]] += value;
-                            }
+            for &primary in active_cell_primaries.iter() {
+                f_u[primary] += exact::cell_first_derivative_from_moments(
+                    &coeff_jet.first[primary],
+                    &state.moments,
+                )?;
+            }
+            if need_hessian {
+                f_aa += exact::cell_second_derivative_from_moments(
+                    cell,
+                    &dc_da,
+                    &dc_da,
+                    &dc_daa,
+                    &state.moments,
+                )?;
+
+                for &primary in active_cell_primaries.iter() {
+                    f_au[primary] += exact::cell_second_derivative_from_moments(
+                        cell,
+                        &dc_da,
+                        &coeff_jet.first[primary],
+                        &coeff_jet.a_first[primary],
+                        &state.moments,
+                    )?;
+                }
+                for (position, &left) in active_cell_primaries.iter().enumerate() {
+                    for &right in &active_cell_primaries[position..] {
+                        let second_coeff = coeff_jet.pair_from_b_family(
+                            coeff_jet.b_first,
+                            left,
+                            right,
+                            COEFF_SUPPORT_BHW,
+                        );
+                        let value = exact::cell_second_derivative_from_moments(
+                            cell,
+                            &coeff_jet.first[left],
+                            &coeff_jet.first[right],
+                            &second_coeff,
+                            &state.moments,
+                        )?;
+                        f_uv[[left, right]] += value;
+                        if left != right {
+                            f_uv[[right, left]] += value;
                         }
                     }
-                    Ok(())
-                },
-            )?;
+                }
+            }
         }
         if need_hessian {
             // Moving-boundary terms of the link-knot crossings (#2901).
@@ -3043,66 +3031,63 @@ impl BernoulliMarginalSlopeFamily {
             hess.fill(0.0);
         }
 
-        BmsFlexRowProgram::try_for_each_order2_finalizer(
-            r,
-            need_hessian,
-            |node| -> Result<(), String> {
-                match node {
-                    BmsFlexRowOrder2FinalizerNode::ImplicitFirst { primary } => {
-                        a_u[primary] = -f_u[primary] * inv_ma;
-                    }
-                    BmsFlexRowOrder2FinalizerNode::ImplicitFirstComplete => {
-                        self.cache_row_intercept_predictor(row, a, q, b, beta_h, beta_w, a_u);
-                    }
-                    BmsFlexRowOrder2FinalizerNode::ImplicitSecond { left, right } => {
-                        let value = -(f_uv[[left, right]]
-                            + f_au[left] * a_u[right]
-                            + f_au[right] * a_u[left]
-                            + f_aa * a_u[left] * a_u[right])
-                            * inv_ma;
-                        a_uv[[left, right]] = value;
-                        a_uv[[right, left]] = value;
-                    }
-                    BmsFlexRowOrder2FinalizerNode::ObservedFirst { primary } => {
-                        rho[primary] = eval_coeff4_at(&g_jet.first[primary], z_obs);
-                        if need_hessian {
-                            tau[primary] = eval_coeff4_at(&g_jet.a_first[primary], z_obs);
-                        }
-                        eta_u[primary] = chi_obs * a_u[primary] + rho[primary];
-                    }
-                    BmsFlexRowOrder2FinalizerNode::ObservedScoreSensitivity { primary } => {
-                        let rho_z = eval_coeff4_derivative_at(&g_jet.first[primary], z_obs);
-                        let eta_uz = chi_z * a_u[primary] + rho_z;
-                        score_zeta[primary] =
-                            -(d2_m * eta_z * eta_u[primary] + d1_m * s_y * eta_uz);
-                    }
-                    BmsFlexRowOrder2FinalizerNode::ObservedSecond { left, right } => {
-                        let fixed_second = eval_coeff4_at(
-                            &g_jet.pair_from_b_family(
-                                g_jet.b_first,
-                                left,
-                                right,
-                                COEFF_SUPPORT_BHW,
-                            ),
-                            z_obs,
-                        );
-                        let eta_second = chi_obs * a_uv[[left, right]]
-                            + eta_aa_obs * a_u[left] * a_u[right]
-                            + tau[left] * a_u[right]
-                            + a_u[left] * tau[right]
-                            + fixed_second;
-                        let value = d2_m * eta_u[left] * eta_u[right] + d1_m * s_y * eta_second;
-                        hess[[left, right]] = value;
-                        hess[[right, left]] = value;
-                    }
-                    BmsFlexRowOrder2FinalizerNode::NegLogFirst { primary } => {
-                        eta_u[primary] *= d1_m * s_y;
-                    }
-                }
-                Ok(())
-            },
-        )?;
+        for primary in 0..r {
+            a_u[primary] = -f_u[primary] * inv_ma;
+        }
+        self.cache_row_intercept_predictor(row, a, q, b, beta_h, beta_w, a_u);
 
+        if need_hessian {
+            for left in 0..r {
+                for right in left..r {
+                    let value = -(f_uv[[left, right]]
+                        + f_au[left] * a_u[right]
+                        + f_au[right] * a_u[left]
+                        + f_aa * a_u[left] * a_u[right])
+                        * inv_ma;
+                    a_uv[[left, right]] = value;
+                    a_uv[[right, left]] = value;
+                }
+            }
+        }
+        for primary in 0..r {
+            rho[primary] = eval_coeff4_at(&g_jet.first[primary], z_obs);
+            if need_hessian {
+                tau[primary] = eval_coeff4_at(&g_jet.a_first[primary], z_obs);
+            }
+            eta_u[primary] = chi_obs * a_u[primary] + rho[primary];
+        }
+        for primary in 0..r {
+            let rho_z = eval_coeff4_derivative_at(&g_jet.first[primary], z_obs);
+            let eta_uz = chi_z * a_u[primary] + rho_z;
+            score_zeta[primary] =
+                -(d2_m * eta_z * eta_u[primary] + d1_m * s_y * eta_uz);
+        }
+        if need_hessian {
+            for left in 0..r {
+                for right in left..r {
+                    let fixed_second = eval_coeff4_at(
+                        &g_jet.pair_from_b_family(
+                            g_jet.b_first,
+                            left,
+                            right,
+                            COEFF_SUPPORT_BHW,
+                        ),
+                        z_obs,
+                    );
+                    let eta_second = chi_obs * a_uv[[left, right]]
+                        + eta_aa_obs * a_u[left] * a_u[right]
+                        + tau[left] * a_u[right]
+                        + a_u[left] * tau[right]
+                        + fixed_second;
+                    let value = d2_m * eta_u[left] * eta_u[right] + d1_m * s_y * eta_second;
+                    hess[[left, right]] = value;
+                    hess[[right, left]] = value;
+                }
+            }
+        }
+        for primary in 0..r {
+            eta_u[primary] *= d1_m * s_y;
+        }
         if score_zeta.iter().any(|value| !value.is_finite()) {
             return Err(format!(
                 "BMS Murphy-Topel flex z-sensitivity produced a non-finite value at row {row}"
@@ -4129,14 +4114,14 @@ impl BernoulliMarginalSlopeFamily {
             );
 
             f_a += entry.first(&dc_da)?;
-            f_aa += entry.second(                &dc_da,
+            f_aa += entry.second(&dc_da,
                 &dc_da,
                 &dc_daa,
             )?;
             for u in 1..r {
                 f_u[u] +=
                     entry.first(&coeff_jet.first[u])?;
-                f_au[u] += entry.second(                    &dc_da,
+                f_au[u] += entry.second(&dc_da,
                     &coeff_jet.first[u],
                     &coeff_jet.a_first[u],
                 )?;
@@ -4145,7 +4130,7 @@ impl BernoulliMarginalSlopeFamily {
                 for v in u..r {
                     let second_coeff =
                         coeff_jet.pair_from_b_family(coeff_jet.b_first, u, v, COEFF_SUPPORT_BHW);
-                    let val = entry.second(                        &coeff_jet.first[u],
+                    let val = entry.second(&coeff_jet.first[u],
                         &coeff_jet.first[v],
                         &second_coeff,
                     )?;
@@ -4156,7 +4141,7 @@ impl BernoulliMarginalSlopeFamily {
                 }
             }
             // Intercept a-chain moments (#2347): ∂ₐ of the second-order moments.
-            f_aaa += entry.third(                &dc_da,
+            f_aaa += entry.third(&dc_da,
                 &dc_da,
                 &dc_da,
                 &dc_daa,
@@ -4165,7 +4150,7 @@ impl BernoulliMarginalSlopeFamily {
                 &dc_daaa,
             )?;
             for u in 1..r {
-                f_aau[u] += entry.third(                    &dc_da,
+                f_aau[u] += entry.third(&dc_da,
                     &dc_da,
                     &coeff_jet.first[u],
                     &dc_daa,
@@ -4180,7 +4165,7 @@ impl BernoulliMarginalSlopeFamily {
                         coeff_jet.pair_from_b_family(coeff_jet.b_first, u, v, COEFF_SUPPORT_BHW);
                     let third_alr =
                         coeff_jet.pair_from_b_family(coeff_jet.ab_first, u, v, COEFF_SUPPORT_BW);
-                    let val = entry.third(                        &dc_da,
+                    let val = entry.third(&dc_da,
                         &coeff_jet.first[u],
                         &coeff_jet.first[v],
                         &coeff_jet.a_first[u],
@@ -4876,53 +4861,42 @@ impl BernoulliMarginalSlopeFamily {
                 zero_family,
             );
 
-            BmsFlexRowProgram::try_for_each_calibration_order2(
-                &active,
-                true,
-                |node| -> Result<(), String> {
-                    match node {
-                        BmsFlexCalibrationOrder2Node::InterceptFirst => {
-                            *f_a +=
-                                entry.first(&dc_da)?;
-                        }
-                        BmsFlexCalibrationOrder2Node::InterceptSecond => {
-                            *f_aa += entry.second(                                &dc_da,
-                                &dc_da,
-                                &dc_daa,
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder2Node::PrimaryFirst { primary } => {
-                            f_u[primary] += entry.first(
-                                &coeff_jet.first[primary],
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder2Node::InterceptPrimarySecond { primary } => {
-                            f_au[primary] += entry.second(                                &dc_da,
-                                &coeff_jet.first[primary],
-                                &coeff_jet.a_first[primary],
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder2Node::PrimaryPairSecond { left, right } => {
-                            let second_coeff = coeff_jet.pair_from_b_family(
-                                coeff_jet.b_first,
-                                left,
-                                right,
-                                COEFF_SUPPORT_BHW,
-                            );
-                            let value = entry.second(                                &coeff_jet.first[left],
-                                &coeff_jet.first[right],
-                                &second_coeff,
-                            )?;
-                            f_uv[[left, right]] += value;
-                            if left != right {
-                                f_uv[[right, left]] += value;
-                            }
-                        }
-                    }
-                    Ok(())
-                },
+            *f_a +=
+                entry.first(&dc_da)?;
+
+            *f_aa += entry.second(&dc_da,
+                &dc_da,
+                &dc_daa,
             )?;
 
+            for &primary in active.iter() {
+                f_u[primary] += entry.first(
+                    &coeff_jet.first[primary],
+                )?;
+
+                f_au[primary] += entry.second(&dc_da,
+                    &coeff_jet.first[primary],
+                    &coeff_jet.a_first[primary],
+                )?;
+            }
+            for (position, &left) in active.iter().enumerate() {
+                for &right in &active[position..] {
+                    let second_coeff = coeff_jet.pair_from_b_family(
+                        coeff_jet.b_first,
+                        left,
+                        right,
+                        COEFF_SUPPORT_BHW,
+                    );
+                    let value = entry.second(&coeff_jet.first[left],
+                        &coeff_jet.first[right],
+                        &second_coeff,
+                    )?;
+                    f_uv[[left, right]] += value;
+                    if left != right {
+                        f_uv[[right, left]] += value;
+                    }
+                }
+            }
             // Intercept a-chain of the second-order calibration moments:
             // `f_aaa = ∂³M/∂a³`, `f_aau[p] = ∂³M/∂a²∂θp`, `f_auv[l,r] = ∂³M/∂a∂θl∂θr`,
             // where `M(a, θ)` is the calibration moment `∫ μ(η) φ`. These are the
@@ -4938,7 +4912,7 @@ impl BernoulliMarginalSlopeFamily {
             // enters `M` only through `a`, so its rows/entries stay zero — the
             // `1..r` loops below leave them untouched, matching the manual
             // `-mu*` q-corrections applied by the callers.
-            *f_aaa += entry.third(                &dc_da,
+            *f_aaa += entry.third(&dc_da,
                 &dc_da,
                 &dc_da,
                 &dc_daa,
@@ -4947,7 +4921,7 @@ impl BernoulliMarginalSlopeFamily {
                 &dc_daaa,
             )?;
             for &primary in &active {
-                f_aau[primary] += entry.third(                    &dc_da,
+                f_aau[primary] += entry.third(&dc_da,
                     &dc_da,
                     &coeff_jet.first[primary],
                     &dc_daa,
@@ -4970,7 +4944,7 @@ impl BernoulliMarginalSlopeFamily {
                         right,
                         COEFF_SUPPORT_BW,
                     );
-                    let value = entry.third(                        &dc_da,
+                    let value = entry.third(&dc_da,
                         &coeff_jet.first[left],
                         &coeff_jet.first[right],
                         &coeff_jet.a_first[left],
@@ -4985,115 +4959,97 @@ impl BernoulliMarginalSlopeFamily {
                 }
             }
 
-            let mut coeff_dir = [0.0; 4];
-            let mut coeff_a_dir = [0.0; 4];
-            let mut coeff_aa_dir = [0.0; 4];
             let mut coeff_u_dir = vec![[0.0; 4]; r];
             let mut coeff_au_dir = vec![[0.0; 4]; r];
-            BmsFlexRowProgram::try_for_each_calibration_order3(
-                &active,
-                row_dirs.len(),
-                |node| -> Result<(), String> {
-                    match node {
-                        BmsFlexCalibrationOrder3Node::DirectionStart { direction } => {
-                            let dir = &row_dirs[direction];
-                            coeff_dir = coeff_jet.directional_family(
-                                coeff_jet.first,
-                                dir,
-                                COEFF_SUPPORT_BHW,
-                            );
-                            coeff_a_dir = coeff_jet.directional_family(
-                                coeff_jet.a_first,
-                                dir,
-                                COEFF_SUPPORT_BW,
-                            );
-                            coeff_aa_dir = coeff_jet.directional_family(
-                                coeff_jet.aa_first,
-                                dir,
-                                COEFF_SUPPORT_BW,
-                            );
-                            for &primary in &active {
-                                coeff_u_dir[primary] = coeff_jet.param_directional_from_b_family(
-                                    coeff_jet.b_first,
-                                    primary,
-                                    dir,
-                                    COEFF_SUPPORT_BHW,
-                                );
-                                coeff_au_dir[primary] = coeff_jet.param_directional_from_b_family(
-                                    coeff_jet.ab_first,
-                                    primary,
-                                    dir,
-                                    COEFF_SUPPORT_BW,
-                                );
-                            }
-                        }
-                        BmsFlexCalibrationOrder3Node::InterceptDirectionalSecond { direction } => {
-                            f_a_dir[direction] += entry.second(                                &dc_da,
-                                &coeff_dir,
-                                &coeff_a_dir,
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder3Node::InterceptDirectionalThird { direction } => {
-                            f_aa_dir[direction] += entry.third(                                &dc_da,
-                                &dc_da,
-                                &coeff_dir,
-                                &dc_daa,
-                                &coeff_a_dir,
-                                &coeff_a_dir,
-                                &coeff_aa_dir,
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder3Node::InterceptPrimaryDirectionalThird {
-                            direction,
-                            primary,
-                        } => {
-                            f_au_dir[direction * r + primary] +=
-                                entry.third(                                    &dc_da,
-                                    &coeff_jet.first[primary],
-                                    &coeff_dir,
-                                    &coeff_jet.a_first[primary],
-                                    &coeff_a_dir,
-                                    &coeff_u_dir[primary],
-                                    &coeff_au_dir[primary],
-                                )?;
-                        }
-                        BmsFlexCalibrationOrder3Node::PrimaryPairDirectionalThird {
-                            direction,
+            for direction in 0..row_dirs.len() {
+                let dir = &row_dirs[direction];
+                let coeff_dir = coeff_jet.directional_family(
+                    coeff_jet.first,
+                    dir,
+                    COEFF_SUPPORT_BHW,
+                );
+                let coeff_a_dir = coeff_jet.directional_family(
+                    coeff_jet.a_first,
+                    dir,
+                    COEFF_SUPPORT_BW,
+                );
+                let coeff_aa_dir = coeff_jet.directional_family(
+                    coeff_jet.aa_first,
+                    dir,
+                    COEFF_SUPPORT_BW,
+                );
+                for &primary in &active {
+                    coeff_u_dir[primary] = coeff_jet.param_directional_from_b_family(
+                        coeff_jet.b_first,
+                        primary,
+                        dir,
+                        COEFF_SUPPORT_BHW,
+                    );
+                    coeff_au_dir[primary] = coeff_jet.param_directional_from_b_family(
+                        coeff_jet.ab_first,
+                        primary,
+                        dir,
+                        COEFF_SUPPORT_BW,
+                    );
+                }
+
+                f_a_dir[direction] += entry.second(&dc_da,
+                    &coeff_dir,
+                    &coeff_a_dir,
+                )?;
+
+                f_aa_dir[direction] += entry.third(&dc_da,
+                    &dc_da,
+                    &coeff_dir,
+                    &dc_daa,
+                    &coeff_a_dir,
+                    &coeff_a_dir,
+                    &coeff_aa_dir,
+                )?;
+
+                for &primary in active.iter() {
+                    f_au_dir[direction * r + primary] +=
+                        entry.third(&dc_da,
+                            &coeff_jet.first[primary],
+                            &coeff_dir,
+                            &coeff_jet.a_first[primary],
+                            &coeff_a_dir,
+                            &coeff_u_dir[primary],
+                            &coeff_au_dir[primary],
+                        )?;
+                }
+                for (position, &left) in active.iter().enumerate() {
+                    for &right in &active[position..] {
+                        let dir = &row_dirs[direction];
+                        let second_coeff = coeff_jet.pair_from_b_family(
+                            coeff_jet.b_first,
                             left,
                             right,
-                        } => {
-                            let dir = &row_dirs[direction];
-                            let second_coeff = coeff_jet.pair_from_b_family(
-                                coeff_jet.b_first,
-                                left,
-                                right,
-                                COEFF_SUPPORT_BHW,
-                            );
-                            let third_coeff = coeff_jet.pair_directional_from_bb_family(
-                                coeff_jet.bb_first,
-                                left,
-                                right,
-                                dir,
-                                COEFF_SUPPORT_BW,
-                            );
-                            let value = entry.third(                                &coeff_jet.first[left],
-                                &coeff_jet.first[right],
-                                &coeff_dir,
-                                &second_coeff,
-                                &coeff_u_dir[left],
-                                &coeff_u_dir[right],
-                                &third_coeff,
-                            )?;
-                            let base = direction * r * r;
-                            f_uv_dir[base + left * r + right] += value;
-                            if left != right {
-                                f_uv_dir[base + right * r + left] += value;
-                            }
+                            COEFF_SUPPORT_BHW,
+                        );
+                        let third_coeff = coeff_jet.pair_directional_from_bb_family(
+                            coeff_jet.bb_first,
+                            left,
+                            right,
+                            dir,
+                            COEFF_SUPPORT_BW,
+                        );
+                        let value = entry.third(&coeff_jet.first[left],
+                            &coeff_jet.first[right],
+                            &coeff_dir,
+                            &second_coeff,
+                            &coeff_u_dir[left],
+                            &coeff_u_dir[right],
+                            &third_coeff,
+                        )?;
+                        let base = direction * r * r;
+                        f_uv_dir[base + left * r + right] += value;
+                        if left != right {
+                            f_uv_dir[base + right * r + left] += value;
                         }
                     }
-                    Ok(())
-                },
-            )?;
+                }
+            }
         }
 
         Ok(())
@@ -5337,59 +5293,48 @@ impl BernoulliMarginalSlopeFamily {
                 &coeff_bbbu,
             );
 
-            BmsFlexRowProgram::try_for_each_calibration_order2(
-                &active,
-                true,
-                |node| -> Result<(), String> {
-                    match node {
-                        BmsFlexCalibrationOrder2Node::InterceptFirst => {
-                            f_a +=
-                                entry.first(&dc_da)?;
-                        }
-                        BmsFlexCalibrationOrder2Node::InterceptSecond => {
-                            f_aa += entry.second(                                &dc_da,
-                                &dc_da,
-                                &dc_daa,
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder2Node::PrimaryFirst { primary } => {
-                            f_u[primary] += entry.first(
-                                &coeff_jet.first[primary],
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder2Node::InterceptPrimarySecond { primary } => {
-                            f_au[primary] += entry.second(                                &dc_da,
-                                &coeff_jet.first[primary],
-                                &coeff_jet.a_first[primary],
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder2Node::PrimaryPairSecond { left, right } => {
-                            let second_coeff = coeff_jet.pair_from_b_family(
-                                coeff_jet.b_first,
-                                left,
-                                right,
-                                COEFF_SUPPORT_BHW,
-                            );
-                            let value = entry.second(                                &coeff_jet.first[left],
-                                &coeff_jet.first[right],
-                                &second_coeff,
-                            )?;
-                            f_uv[[left, right]] += value;
-                            if left != right {
-                                f_uv[[right, left]] += value;
-                            }
-                        }
-                    }
-                    Ok(())
-                },
+            f_a +=
+                entry.first(&dc_da)?;
+
+            f_aa += entry.second(&dc_da,
+                &dc_da,
+                &dc_daa,
             )?;
 
+            for &primary in active.iter() {
+                f_u[primary] += entry.first(
+                    &coeff_jet.first[primary],
+                )?;
+
+                f_au[primary] += entry.second(&dc_da,
+                    &coeff_jet.first[primary],
+                    &coeff_jet.a_first[primary],
+                )?;
+            }
+            for (position, &left) in active.iter().enumerate() {
+                for &right in &active[position..] {
+                    let second_coeff = coeff_jet.pair_from_b_family(
+                        coeff_jet.b_first,
+                        left,
+                        right,
+                        COEFF_SUPPORT_BHW,
+                    );
+                    let value = entry.second(&coeff_jet.first[left],
+                        &coeff_jet.first[right],
+                        &second_coeff,
+                    )?;
+                    f_uv[[left, right]] += value;
+                    if left != right {
+                        f_uv[[right, left]] += value;
+                    }
+                }
+            }
             // Direction-independent intercept a-chain moments (#2347): the a-th
             // derivatives of the second-order calibration moments, needed to
             // promote the directional/mixed moments to TOTAL derivatives through
             // the moving intercept root. Same cell moments, with the intercept
             // coefficient jet (dc_da / dc_daa / dc_daaa) in the extra slots.
-            f_aaa += entry.third(                &dc_da,
+            f_aaa += entry.third(&dc_da,
                 &dc_da,
                 &dc_da,
                 &dc_daa,
@@ -5397,7 +5342,7 @@ impl BernoulliMarginalSlopeFamily {
                 &dc_daa,
                 &dc_daaa,
             )?;
-            f_aaaa += entry.fourth(                &dc_da,
+            f_aaaa += entry.fourth(&dc_da,
                 &dc_da,
                 &dc_da,
                 &dc_da,
@@ -5414,7 +5359,7 @@ impl BernoulliMarginalSlopeFamily {
                 &dc_daaaa,
             )?;
             for &primary in &active {
-                f_aau[primary] += entry.third(                    &dc_da,
+                f_aau[primary] += entry.third(&dc_da,
                     &dc_da,
                     &coeff_jet.first[primary],
                     &dc_daa,
@@ -5422,7 +5367,7 @@ impl BernoulliMarginalSlopeFamily {
                     &coeff_jet.a_first[primary],
                     &coeff_jet.aa_first[primary],
                 )?;
-                f_aaau[primary] += entry.fourth(                    &dc_da,
+                f_aaau[primary] += entry.fourth(&dc_da,
                     &dc_da,
                     &dc_da,
                     &coeff_jet.first[primary],
@@ -5459,7 +5404,7 @@ impl BernoulliMarginalSlopeFamily {
                         right,
                         COEFF_SUPPORT_W,
                     );
-                    let auv = entry.third(                        &dc_da,
+                    let auv = entry.third(&dc_da,
                         &coeff_jet.first[left],
                         &coeff_jet.first[right],
                         &coeff_jet.a_first[left],
@@ -5467,7 +5412,7 @@ impl BernoulliMarginalSlopeFamily {
                         &second_lr,
                         &third_alr,
                     )?;
-                    let aauv = entry.fourth(                        &dc_da,
+                    let aauv = entry.fourth(&dc_da,
                         &dc_da,
                         &coeff_jet.first[left],
                         &coeff_jet.first[right],
@@ -5497,114 +5442,98 @@ impl BernoulliMarginalSlopeFamily {
             let mut coeff_aa_dirs = [[0.0; 4]; 2];
             let mut coeff_u_dirs = vec![[0.0; 4]; 2 * r];
             let mut coeff_au_dirs = vec![[0.0; 4]; 2 * r];
-            BmsFlexRowProgram::try_for_each_calibration_order3(
-                &active,
-                directions.len(),
-                |node| -> Result<(), String> {
-                    match node {
-                        BmsFlexCalibrationOrder3Node::DirectionStart { direction } => {
-                            let dir = directions[direction];
-                            coeff_dirs[direction] = coeff_jet.directional_family(
-                                coeff_jet.first,
-                                dir,
-                                COEFF_SUPPORT_BHW,
-                            );
-                            coeff_a_dirs[direction] = coeff_jet.directional_family(
-                                coeff_jet.a_first,
-                                dir,
-                                COEFF_SUPPORT_BW,
-                            );
-                            coeff_aa_dirs[direction] = coeff_jet.directional_family(
-                                coeff_jet.aa_first,
-                                dir,
-                                COEFF_SUPPORT_BW,
-                            );
-                            let base = direction * r;
-                            for &primary in &active {
-                                coeff_u_dirs[base + primary] = coeff_jet
-                                    .param_directional_from_b_family(
-                                        coeff_jet.b_first,
-                                        primary,
-                                        dir,
-                                        COEFF_SUPPORT_BHW,
-                                    );
-                                coeff_au_dirs[base + primary] = coeff_jet
-                                    .param_directional_from_b_family(
-                                        coeff_jet.ab_first,
-                                        primary,
-                                        dir,
-                                        COEFF_SUPPORT_BW,
-                                    );
-                            }
-                        }
-                        BmsFlexCalibrationOrder3Node::InterceptDirectionalSecond { direction } => {
-                            f_a_dir[direction] += entry.second(                                &dc_da,
-                                &coeff_dirs[direction],
-                                &coeff_a_dirs[direction],
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder3Node::InterceptDirectionalThird { direction } => {
-                            f_aa_dir[direction] += entry.third(                                &dc_da,
-                                &dc_da,
-                                &coeff_dirs[direction],
-                                &dc_daa,
-                                &coeff_a_dirs[direction],
-                                &coeff_a_dirs[direction],
-                                &coeff_aa_dirs[direction],
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder3Node::InterceptPrimaryDirectionalThird {
-                            direction,
+            for direction in 0..directions.len() {
+                let dir = directions[direction];
+                coeff_dirs[direction] = coeff_jet.directional_family(
+                    coeff_jet.first,
+                    dir,
+                    COEFF_SUPPORT_BHW,
+                );
+                coeff_a_dirs[direction] = coeff_jet.directional_family(
+                    coeff_jet.a_first,
+                    dir,
+                    COEFF_SUPPORT_BW,
+                );
+                coeff_aa_dirs[direction] = coeff_jet.directional_family(
+                    coeff_jet.aa_first,
+                    dir,
+                    COEFF_SUPPORT_BW,
+                );
+                let base = direction * r;
+                for &primary in &active {
+                    coeff_u_dirs[base + primary] = coeff_jet
+                        .param_directional_from_b_family(
+                            coeff_jet.b_first,
                             primary,
-                        } => {
-                            let base = direction * r;
-                            f_au_dir[base + primary] += entry.third(                                &dc_da,
-                                &coeff_jet.first[primary],
-                                &coeff_dirs[direction],
-                                &coeff_jet.a_first[primary],
-                                &coeff_a_dirs[direction],
-                                &coeff_u_dirs[base + primary],
-                                &coeff_au_dirs[base + primary],
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder3Node::PrimaryPairDirectionalThird {
-                            direction,
+                            dir,
+                            COEFF_SUPPORT_BHW,
+                        );
+                    coeff_au_dirs[base + primary] = coeff_jet
+                        .param_directional_from_b_family(
+                            coeff_jet.ab_first,
+                            primary,
+                            dir,
+                            COEFF_SUPPORT_BW,
+                        );
+                }
+
+                f_a_dir[direction] += entry.second(&dc_da,
+                    &coeff_dirs[direction],
+                    &coeff_a_dirs[direction],
+                )?;
+
+                f_aa_dir[direction] += entry.third(&dc_da,
+                    &dc_da,
+                    &coeff_dirs[direction],
+                    &dc_daa,
+                    &coeff_a_dirs[direction],
+                    &coeff_a_dirs[direction],
+                    &coeff_aa_dirs[direction],
+                )?;
+
+                for &primary in active.iter() {
+                    let base = direction * r;
+                    f_au_dir[base + primary] += entry.third(&dc_da,
+                        &coeff_jet.first[primary],
+                        &coeff_dirs[direction],
+                        &coeff_jet.a_first[primary],
+                        &coeff_a_dirs[direction],
+                        &coeff_u_dirs[base + primary],
+                        &coeff_au_dirs[base + primary],
+                    )?;
+                }
+                for (position, &left) in active.iter().enumerate() {
+                    for &right in &active[position..] {
+                        let second_coeff = coeff_jet.pair_from_b_family(
+                            coeff_jet.b_first,
                             left,
                             right,
-                        } => {
-                            let second_coeff = coeff_jet.pair_from_b_family(
-                                coeff_jet.b_first,
-                                left,
-                                right,
-                                COEFF_SUPPORT_BHW,
-                            );
-                            let third_coeff = coeff_jet.pair_directional_from_bb_family(
-                                coeff_jet.bb_first,
-                                left,
-                                right,
-                                directions[direction],
-                                COEFF_SUPPORT_BW,
-                            );
-                            let vector_base = direction * r;
-                            let value = entry.third(                                &coeff_jet.first[left],
-                                &coeff_jet.first[right],
-                                &coeff_dirs[direction],
-                                &second_coeff,
-                                &coeff_u_dirs[vector_base + left],
-                                &coeff_u_dirs[vector_base + right],
-                                &third_coeff,
-                            )?;
-                            let matrix_base = direction * r * r;
-                            f_uv_dir[matrix_base + left * r + right] += value;
-                            if left != right {
-                                f_uv_dir[matrix_base + right * r + left] += value;
-                            }
+                            COEFF_SUPPORT_BHW,
+                        );
+                        let third_coeff = coeff_jet.pair_directional_from_bb_family(
+                            coeff_jet.bb_first,
+                            left,
+                            right,
+                            directions[direction],
+                            COEFF_SUPPORT_BW,
+                        );
+                        let vector_base = direction * r;
+                        let value = entry.third(&coeff_jet.first[left],
+                            &coeff_jet.first[right],
+                            &coeff_dirs[direction],
+                            &second_coeff,
+                            &coeff_u_dirs[vector_base + left],
+                            &coeff_u_dirs[vector_base + right],
+                            &third_coeff,
+                        )?;
+                        let matrix_base = direction * r * r;
+                        f_uv_dir[matrix_base + left * r + right] += value;
+                        if left != right {
+                            f_uv_dir[matrix_base + right * r + left] += value;
                         }
                     }
-                    Ok(())
-                },
-            )?;
-
+                }
+            }
             // f_auv_dir[d][l,r] = d^4 M/da dl dr d(dir_d): the explicit
             // directional derivative of f_auv, i.e. the a-chain contribution to
             // the mixed f_uv total. Same shape as f_uv_dir but with the intercept
@@ -5644,7 +5573,7 @@ impl BernoulliMarginalSlopeFamily {
                             dir,
                             COEFF_SUPPORT_W,
                         );
-                        let value = entry.fourth(                            &dc_da,
+                        let value = entry.fourth(&dc_da,
                             &coeff_jet.first[left],
                             &coeff_jet.first[right],
                             &coeff_dirs[direction],
@@ -5668,174 +5597,151 @@ impl BernoulliMarginalSlopeFamily {
                 }
             }
 
-            let mut coeff_dir_mixed = [0.0; 4];
-            let mut coeff_a_dir_mixed = [0.0; 4];
-            let mut coeff_aa_dir_mixed = [0.0; 4];
             let mut coeff_u_mixed = vec![[0.0; 4]; r];
             let mut coeff_au_mixed = vec![[0.0; 4]; r];
-            BmsFlexRowProgram::try_for_each_calibration_order4(
-                &active,
-                direction_pairs.len(),
-                |node| -> Result<(), String> {
-                    match node {
-                        BmsFlexCalibrationOrder4Node::DirectionPairStart { pair } => {
-                            let (left_direction, right_direction) = direction_pairs[pair];
-                            let left_dir = directions[left_direction];
-                            let right_dir = directions[right_direction];
-                            coeff_dir_mixed = coeff_jet.mixed_directional_from_b_family(
-                                coeff_jet.b_first,
-                                left_dir,
-                                right_dir,
-                                COEFF_SUPPORT_BHW,
-                            );
-                            coeff_a_dir_mixed = coeff_jet.mixed_directional_from_b_family(
-                                coeff_jet.ab_first,
-                                left_dir,
-                                right_dir,
-                                COEFF_SUPPORT_BW,
-                            );
-                            coeff_aa_dir_mixed = coeff_jet.mixed_directional_from_b_family(
-                                coeff_jet.aab_first,
-                                left_dir,
-                                right_dir,
-                                COEFF_SUPPORT_W,
-                            );
-                            for &primary in &active {
-                                coeff_u_mixed[primary] = coeff_jet.param_mixed_from_bb_family(
-                                    coeff_jet.bb_first,
-                                    primary,
-                                    left_dir,
-                                    right_dir,
-                                    COEFF_SUPPORT_BW,
-                                );
-                                coeff_au_mixed[primary] = coeff_jet.param_mixed_from_bb_family(
-                                    coeff_jet.abb_first,
-                                    primary,
-                                    left_dir,
-                                    right_dir,
-                                    COEFF_SUPPORT_W,
-                                );
-                            }
-                        }
-                        BmsFlexCalibrationOrder4Node::InterceptMixedThird { pair } => {
-                            let (left_direction, right_direction) = direction_pairs[pair];
-                            f_a_mixed[pair] += entry.third(                                &dc_da,
-                                &coeff_dirs[left_direction],
-                                &coeff_dirs[right_direction],
-                                &coeff_a_dirs[left_direction],
-                                &coeff_a_dirs[right_direction],
-                                &coeff_dir_mixed,
-                                &coeff_a_dir_mixed,
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder4Node::InterceptMixedFourth { pair } => {
-                            let (left_direction, right_direction) = direction_pairs[pair];
-                            f_aa_mixed[pair] += entry.fourth(                                &dc_da,
-                                &dc_da,
-                                &coeff_dirs[left_direction],
-                                &coeff_dirs[right_direction],
-                                &dc_daa,
-                                &coeff_a_dirs[left_direction],
-                                &coeff_a_dirs[right_direction],
-                                &coeff_a_dirs[left_direction],
-                                &coeff_a_dirs[right_direction],
-                                &coeff_dir_mixed,
-                                &coeff_aa_dirs[left_direction],
-                                &coeff_aa_dirs[right_direction],
-                                &coeff_a_dir_mixed,
-                                &coeff_a_dir_mixed,
-                                &coeff_aa_dir_mixed,
-                            )?;
-                        }
-                        BmsFlexCalibrationOrder4Node::InterceptPrimaryMixedFourth {
-                            pair,
-                            primary,
-                        } => {
-                            let (left_direction, right_direction) = direction_pairs[pair];
-                            let left_base = left_direction * r;
-                            let right_base = right_direction * r;
-                            f_au_mixed[pair * r + primary] +=
-                                entry.fourth(                                    &dc_da,
-                                    &coeff_jet.first[primary],
-                                    &coeff_dirs[left_direction],
-                                    &coeff_dirs[right_direction],
-                                    &coeff_jet.a_first[primary],
-                                    &coeff_a_dirs[left_direction],
-                                    &coeff_a_dirs[right_direction],
-                                    &coeff_u_dirs[left_base + primary],
-                                    &coeff_u_dirs[right_base + primary],
-                                    &coeff_dir_mixed,
-                                    &coeff_au_dirs[left_base + primary],
-                                    &coeff_au_dirs[right_base + primary],
-                                    &coeff_a_dir_mixed,
-                                    &coeff_u_mixed[primary],
-                                    &coeff_au_mixed[primary],
-                                )?;
-                        }
-                        BmsFlexCalibrationOrder4Node::PrimaryPairMixedFourth {
-                            pair,
+            for (pair, &(left_direction, right_direction)) in direction_pairs.iter().enumerate() {
+                let left_dir = directions[left_direction];
+                let right_dir = directions[right_direction];
+                let coeff_dir_mixed = coeff_jet.mixed_directional_from_b_family(
+                    coeff_jet.b_first,
+                    left_dir,
+                    right_dir,
+                    COEFF_SUPPORT_BHW,
+                );
+                let coeff_a_dir_mixed = coeff_jet.mixed_directional_from_b_family(
+                    coeff_jet.ab_first,
+                    left_dir,
+                    right_dir,
+                    COEFF_SUPPORT_BW,
+                );
+                let coeff_aa_dir_mixed = coeff_jet.mixed_directional_from_b_family(
+                    coeff_jet.aab_first,
+                    left_dir,
+                    right_dir,
+                    COEFF_SUPPORT_W,
+                );
+                for &primary in &active {
+                    coeff_u_mixed[primary] = coeff_jet.param_mixed_from_bb_family(
+                        coeff_jet.bb_first,
+                        primary,
+                        left_dir,
+                        right_dir,
+                        COEFF_SUPPORT_BW,
+                    );
+                    coeff_au_mixed[primary] = coeff_jet.param_mixed_from_bb_family(
+                        coeff_jet.abb_first,
+                        primary,
+                        left_dir,
+                        right_dir,
+                        COEFF_SUPPORT_W,
+                    );
+                }
+
+                f_a_mixed[pair] += entry.third(&dc_da,
+                    &coeff_dirs[left_direction],
+                    &coeff_dirs[right_direction],
+                    &coeff_a_dirs[left_direction],
+                    &coeff_a_dirs[right_direction],
+                    &coeff_dir_mixed,
+                    &coeff_a_dir_mixed,
+                )?;
+
+                f_aa_mixed[pair] += entry.fourth(&dc_da,
+                    &dc_da,
+                    &coeff_dirs[left_direction],
+                    &coeff_dirs[right_direction],
+                    &dc_daa,
+                    &coeff_a_dirs[left_direction],
+                    &coeff_a_dirs[right_direction],
+                    &coeff_a_dirs[left_direction],
+                    &coeff_a_dirs[right_direction],
+                    &coeff_dir_mixed,
+                    &coeff_aa_dirs[left_direction],
+                    &coeff_aa_dirs[right_direction],
+                    &coeff_a_dir_mixed,
+                    &coeff_a_dir_mixed,
+                    &coeff_aa_dir_mixed,
+                )?;
+
+                for &primary in active.iter() {
+                    let left_base = left_direction * r;
+                    let right_base = right_direction * r;
+                    f_au_mixed[pair * r + primary] +=
+                        entry.fourth(&dc_da,
+                            &coeff_jet.first[primary],
+                            &coeff_dirs[left_direction],
+                            &coeff_dirs[right_direction],
+                            &coeff_jet.a_first[primary],
+                            &coeff_a_dirs[left_direction],
+                            &coeff_a_dirs[right_direction],
+                            &coeff_u_dirs[left_base + primary],
+                            &coeff_u_dirs[right_base + primary],
+                            &coeff_dir_mixed,
+                            &coeff_au_dirs[left_base + primary],
+                            &coeff_au_dirs[right_base + primary],
+                            &coeff_a_dir_mixed,
+                            &coeff_u_mixed[primary],
+                            &coeff_au_mixed[primary],
+                        )?;
+                }
+                for (position, &left) in active.iter().enumerate() {
+                    for &right in &active[position..] {
+                        let left_dir = directions[left_direction];
+                        let right_dir = directions[right_direction];
+                        let second_coeff = coeff_jet.pair_from_b_family(
+                            coeff_jet.b_first,
                             left,
                             right,
-                        } => {
-                            let (left_direction, right_direction) = direction_pairs[pair];
-                            let left_dir = directions[left_direction];
-                            let right_dir = directions[right_direction];
-                            let second_coeff = coeff_jet.pair_from_b_family(
-                                coeff_jet.b_first,
-                                left,
-                                right,
-                                COEFF_SUPPORT_BHW,
-                            );
-                            let third_left = coeff_jet.pair_directional_from_bb_family(
-                                coeff_jet.bb_first,
-                                left,
-                                right,
-                                left_dir,
-                                COEFF_SUPPORT_BW,
-                            );
-                            let third_right = coeff_jet.pair_directional_from_bb_family(
-                                coeff_jet.bb_first,
-                                left,
-                                right,
-                                right_dir,
-                                COEFF_SUPPORT_BW,
-                            );
-                            let fourth_mixed = coeff_jet.pair_mixed_from_bbb_family(
-                                coeff_jet.bbb_first,
-                                left,
-                                right,
-                                left_dir,
-                                right_dir,
-                                COEFF_SUPPORT_W,
-                            );
-                            let left_base = left_direction * r;
-                            let right_base = right_direction * r;
-                            let value = entry.fourth(                                &coeff_jet.first[left],
-                                &coeff_jet.first[right],
-                                &coeff_dirs[left_direction],
-                                &coeff_dirs[right_direction],
-                                &second_coeff,
-                                &coeff_u_dirs[left_base + left],
-                                &coeff_u_dirs[right_base + left],
-                                &coeff_u_dirs[left_base + right],
-                                &coeff_u_dirs[right_base + right],
-                                &coeff_dir_mixed,
-                                &third_left,
-                                &third_right,
-                                &coeff_u_mixed[left],
-                                &coeff_u_mixed[right],
-                                &fourth_mixed,
-                            )?;
-                            let matrix_base = pair * r * r;
-                            f_uv_mixed[matrix_base + left * r + right] += value;
-                            if left != right {
-                                f_uv_mixed[matrix_base + right * r + left] += value;
-                            }
+                            COEFF_SUPPORT_BHW,
+                        );
+                        let third_left = coeff_jet.pair_directional_from_bb_family(
+                            coeff_jet.bb_first,
+                            left,
+                            right,
+                            left_dir,
+                            COEFF_SUPPORT_BW,
+                        );
+                        let third_right = coeff_jet.pair_directional_from_bb_family(
+                            coeff_jet.bb_first,
+                            left,
+                            right,
+                            right_dir,
+                            COEFF_SUPPORT_BW,
+                        );
+                        let fourth_mixed = coeff_jet.pair_mixed_from_bbb_family(
+                            coeff_jet.bbb_first,
+                            left,
+                            right,
+                            left_dir,
+                            right_dir,
+                            COEFF_SUPPORT_W,
+                        );
+                        let left_base = left_direction * r;
+                        let right_base = right_direction * r;
+                        let value = entry.fourth(&coeff_jet.first[left],
+                            &coeff_jet.first[right],
+                            &coeff_dirs[left_direction],
+                            &coeff_dirs[right_direction],
+                            &second_coeff,
+                            &coeff_u_dirs[left_base + left],
+                            &coeff_u_dirs[right_base + left],
+                            &coeff_u_dirs[left_base + right],
+                            &coeff_u_dirs[right_base + right],
+                            &coeff_dir_mixed,
+                            &third_left,
+                            &third_right,
+                            &coeff_u_mixed[left],
+                            &coeff_u_mixed[right],
+                            &fourth_mixed,
+                        )?;
+                        let matrix_base = pair * r * r;
+                        f_uv_mixed[matrix_base + left * r + right] += value;
+                        if left != right {
+                            f_uv_mixed[matrix_base + right * r + left] += value;
                         }
                     }
-                    Ok(())
-                },
-            )?;
+                }
+            }
         }
 
         // Moving-boundary terms of every link-knot crossing z* = (τ − a)/b
@@ -6064,447 +5970,426 @@ impl BernoulliMarginalSlopeFamily {
             .collect::<Vec<_>>();
         let mut out = Array2::<f64>::zeros((r, r));
 
-        BmsFlexRowProgram::try_for_each_order4_finalizer(
-            r,
-            direction_count,
-            pair_count,
-            |node| -> Result<(), String> {
-                match node {
-                    BmsFlexRowOrder4FinalizerNode::Order3(order3_node) => match order3_node {
-                        BmsFlexRowOrder3FinalizerNode::Order2(order2_node) => match order2_node {
-                            BmsFlexRowOrder2FinalizerNode::ImplicitFirst { primary } => {
-                                a_u[primary] = -f_u[primary] * inv_f_a;
-                            }
-                            BmsFlexRowOrder2FinalizerNode::ImplicitSecond { left, right } => {
-                                let value = -(f_uv[[left, right]]
-                                    + f_au[left] * a_u[right]
-                                    + f_au[right] * a_u[left]
-                                    + f_aa * a_u[left] * a_u[right])
-                                    * inv_f_a;
-                                a_uv[[left, right]] = value;
-                                a_uv[[right, left]] = value;
-                            }
-                            BmsFlexRowOrder2FinalizerNode::ObservedFirst { primary } => {
-                                if primary > 0 {
-                                    g_u[primary] = eval_coeff4_at(&g_jet.first[primary], z_obs);
-                                    g_au[primary] = eval_coeff4_at(&g_jet.a_first[primary], z_obs);
-                                    g_aau[primary] =
-                                        eval_coeff4_at(&g_jet.aa_first[primary], z_obs);
-                                    g_aaau[primary] =
-                                        eval_coeff4_at(&g_jet.aaa_first[primary], z_obs);
-                                }
-                                eta_u[primary] = g_a * a_u[primary] + g_u[primary];
-                            }
-                            BmsFlexRowOrder2FinalizerNode::ObservedSecond { left, right } => {
-                                if left > 0 {
-                                    let second = g_jet.pair_from_b_family(
-                                        g_jet.b_first,
-                                        left,
-                                        right,
-                                        COEFF_SUPPORT_BHW,
-                                    );
-                                    let third = g_jet.pair_from_b_family(
-                                        g_jet.ab_first,
-                                        left,
-                                        right,
-                                        COEFF_SUPPORT_BW,
-                                    );
-                                    let fourth = g_jet.pair_from_b_family(
-                                        g_jet.aab_first,
-                                        left,
-                                        right,
-                                        COEFF_SUPPORT_W,
-                                    );
-                                    g_uv[[left, right]] = eval_coeff4_at(&second, z_obs);
-                                    g_auv[[left, right]] = eval_coeff4_at(&third, z_obs);
-                                    g_aauv[[left, right]] = eval_coeff4_at(&fourth, z_obs);
-                                    g_uv[[right, left]] = g_uv[[left, right]];
-                                    g_auv[[right, left]] = g_auv[[left, right]];
-                                    g_aauv[[right, left]] = g_aauv[[left, right]];
-                                }
-                                let value = g_a * a_uv[[left, right]]
-                                    + g_aa * a_u[left] * a_u[right]
-                                    + g_au[left] * a_u[right]
-                                    + g_au[right] * a_u[left]
-                                    + g_uv[[left, right]];
-                                eta_uv[[left, right]] = value;
-                                eta_uv[[right, left]] = value;
-                            }
-                            BmsFlexRowOrder2FinalizerNode::ImplicitFirstComplete
-                            | BmsFlexRowOrder2FinalizerNode::ObservedScoreSensitivity { .. }
-                            | BmsFlexRowOrder2FinalizerNode::NegLogFirst { .. } => {}
-                        },
-                        BmsFlexRowOrder3FinalizerNode::DirectionStart { direction } => {
-                            let dir = directions[direction];
-                            let matrix_base = direction * r * r;
-                            f_uv_dir[matrix_base] = -dir[0] * marginal.mu3;
-                            a_dirs[direction] = a_u.dot(dir);
-                            a_u_dirs[direction].assign(&a_uv.dot(dir));
+        for primary in 0..r {
+            a_u[primary] = -f_u[primary] * inv_f_a;
+        }
+        for left in 0..r {
+            for right in left..r {
+                let value = -(f_uv[[left, right]]
+                    + f_au[left] * a_u[right]
+                    + f_au[right] * a_u[left]
+                    + f_aa * a_u[left] * a_u[right])
+                    * inv_f_a;
+                a_uv[[left, right]] = value;
+                a_uv[[right, left]] = value;
+            }
+        }
+        for primary in 0..r {
+            if primary > 0 {
+                g_u[primary] = eval_coeff4_at(&g_jet.first[primary], z_obs);
+                g_au[primary] = eval_coeff4_at(&g_jet.a_first[primary], z_obs);
+                g_aau[primary] =
+                    eval_coeff4_at(&g_jet.aa_first[primary], z_obs);
+                g_aaau[primary] =
+                    eval_coeff4_at(&g_jet.aaa_first[primary], z_obs);
+            }
+            eta_u[primary] = g_a * a_u[primary] + g_u[primary];
+        }
+        for left in 0..r {
+            for right in left..r {
+                if left > 0 {
+                    let second = g_jet.pair_from_b_family(
+                        g_jet.b_first,
+                        left,
+                        right,
+                        COEFF_SUPPORT_BHW,
+                    );
+                    let third = g_jet.pair_from_b_family(
+                        g_jet.ab_first,
+                        left,
+                        right,
+                        COEFF_SUPPORT_BW,
+                    );
+                    let fourth = g_jet.pair_from_b_family(
+                        g_jet.aab_first,
+                        left,
+                        right,
+                        COEFF_SUPPORT_W,
+                    );
+                    g_uv[[left, right]] = eval_coeff4_at(&second, z_obs);
+                    g_auv[[left, right]] = eval_coeff4_at(&third, z_obs);
+                    g_aauv[[left, right]] = eval_coeff4_at(&fourth, z_obs);
+                    g_uv[[right, left]] = g_uv[[left, right]];
+                    g_auv[[right, left]] = g_auv[[left, right]];
+                    g_aauv[[right, left]] = g_aauv[[left, right]];
+                }
+                let value = g_a * a_uv[[left, right]]
+                    + g_aa * a_u[left] * a_u[right]
+                    + g_au[left] * a_u[right]
+                    + g_au[right] * a_u[left]
+                    + g_uv[[left, right]];
+                eta_uv[[left, right]] = value;
+                eta_uv[[right, left]] = value;
+            }
+        }
+        for direction in 0..direction_count {
+            let dir = directions[direction];
+            let matrix_base = direction * r * r;
+            f_uv_dir[matrix_base] = -dir[0] * marginal.mu3;
+            a_dirs[direction] = a_u.dot(dir);
+            a_u_dirs[direction].assign(&a_uv.dot(dir));
 
-                            let g_dir_fixed =
-                                g_jet.directional_family(g_jet.first, dir, COEFF_SUPPORT_BHW);
-                            let g_a_dir_fixed =
-                                g_jet.directional_family(g_jet.a_first, dir, COEFF_SUPPORT_BW);
-                            let g_aa_dir_fixed =
-                                g_jet.directional_family(g_jet.aa_first, dir, COEFF_SUPPORT_BW);
-                            g_a_fixed_dirs[direction] = eval_coeff4_at(&g_a_dir_fixed, z_obs);
-                            g_aa_fixed_dirs[direction] = eval_coeff4_at(&g_aa_dir_fixed, z_obs);
-                            eta_dirs[direction] =
-                                g_a * a_dirs[direction] + eval_coeff4_at(&g_dir_fixed, z_obs);
-                            eta_u_dirs[direction].assign(&eta_uv.dot(dir));
-                            g_a_dirs[direction] =
-                                g_aa * a_dirs[direction] + g_a_fixed_dirs[direction];
-                            g_aa_dirs[direction] =
-                                g_aaa * a_dirs[direction] + g_aa_fixed_dirs[direction];
-                        }
-                        BmsFlexRowOrder3FinalizerNode::ImplicitDirectionalSecond {
-                            direction,
+            let g_dir_fixed =
+                g_jet.directional_family(g_jet.first, dir, COEFF_SUPPORT_BHW);
+            let g_a_dir_fixed =
+                g_jet.directional_family(g_jet.a_first, dir, COEFF_SUPPORT_BW);
+            let g_aa_dir_fixed =
+                g_jet.directional_family(g_jet.aa_first, dir, COEFF_SUPPORT_BW);
+            g_a_fixed_dirs[direction] = eval_coeff4_at(&g_a_dir_fixed, z_obs);
+            g_aa_fixed_dirs[direction] = eval_coeff4_at(&g_aa_dir_fixed, z_obs);
+            eta_dirs[direction] =
+                g_a * a_dirs[direction] + eval_coeff4_at(&g_dir_fixed, z_obs);
+            eta_u_dirs[direction].assign(&eta_uv.dot(dir));
+            g_a_dirs[direction] =
+                g_aa * a_dirs[direction] + g_a_fixed_dirs[direction];
+            g_aa_dirs[direction] =
+                g_aaa * a_dirs[direction] + g_aa_fixed_dirs[direction];
+
+            for left in 0..r {
+                for right in left..r {
+                    let vector_base = direction * r;
+                    let matrix_base = direction * r * r;
+                    // Promote the explicit directional moments to TOTAL
+                    // derivatives through the moving intercept root (#2347):
+                    // d/d_dir f = f_dir_explicit + (df/da)*a_dir.
+                    let a_dir = a_dirs[direction];
+                    let f_uv_dir_total = f_uv_dir[matrix_base + left * r + right]
+                        + f_auv[[left, right]] * a_dir;
+                    let f_au_dir_left = f_au_dir[vector_base + left] + f_aau[left] * a_dir;
+                    let f_au_dir_right =
+                        f_au_dir[vector_base + right] + f_aau[right] * a_dir;
+                    let f_aa_dir_total = f_aa_dir[direction] + f_aaa * a_dir;
+                    let f_a_dir_total = f_a_dir[direction] + f_aa * a_dir;
+                    let numerator = f_uv_dir_total
+                        + f_au_dir_left * a_u[right]
+                        + f_au[left] * a_u_dirs[direction][right]
+                        + f_au_dir_right * a_u[left]
+                        + f_au[right] * a_u_dirs[direction][left]
+                        + f_aa_dir_total * a_u[left] * a_u[right]
+                        + f_aa
+                            * (a_u_dirs[direction][left] * a_u[right]
+                                + a_u[left] * a_u_dirs[direction][right]);
+                    let value =
+                        -(numerator + f_a_dir_total * a_uv[[left, right]]) * inv_f_a;
+                    a_uv_dirs[direction][[left, right]] = value;
+                    a_uv_dirs[direction][[right, left]] = value;
+                }
+            }
+            for primary in 0..r {
+                let coefficient = g_jet.param_directional_from_b_family(
+                    g_jet.ab_first,
+                    primary,
+                    directions[direction],
+                    COEFF_SUPPORT_BW,
+                );
+                g_au_dirs[direction][primary] = g_aau[primary] * a_dirs[direction]
+                    + eval_coeff4_at(&coefficient, z_obs);
+            }
+            for left in 0..r {
+                for right in left..r {
+                    let fixed = if left == 0 {
+                        0.0
+                    } else {
+                        let coefficient = g_jet.pair_directional_from_bb_family(
+                            g_jet.bb_first,
                             left,
                             right,
-                        } => {
-                            let vector_base = direction * r;
-                            let matrix_base = direction * r * r;
-                            // Promote the explicit directional moments to TOTAL
-                            // derivatives through the moving intercept root (#2347):
-                            // d/d_dir f = f_dir_explicit + (df/da)*a_dir.
-                            let a_dir = a_dirs[direction];
-                            let f_uv_dir_total = f_uv_dir[matrix_base + left * r + right]
-                                + f_auv[[left, right]] * a_dir;
-                            let f_au_dir_left = f_au_dir[vector_base + left] + f_aau[left] * a_dir;
-                            let f_au_dir_right =
-                                f_au_dir[vector_base + right] + f_aau[right] * a_dir;
-                            let f_aa_dir_total = f_aa_dir[direction] + f_aaa * a_dir;
-                            let f_a_dir_total = f_a_dir[direction] + f_aa * a_dir;
-                            let numerator = f_uv_dir_total
-                                + f_au_dir_left * a_u[right]
-                                + f_au[left] * a_u_dirs[direction][right]
-                                + f_au_dir_right * a_u[left]
-                                + f_au[right] * a_u_dirs[direction][left]
-                                + f_aa_dir_total * a_u[left] * a_u[right]
-                                + f_aa
-                                    * (a_u_dirs[direction][left] * a_u[right]
-                                        + a_u[left] * a_u_dirs[direction][right]);
-                            let value =
-                                -(numerator + f_a_dir_total * a_uv[[left, right]]) * inv_f_a;
-                            a_uv_dirs[direction][[left, right]] = value;
-                            a_uv_dirs[direction][[right, left]] = value;
-                        }
-                        BmsFlexRowOrder3FinalizerNode::ObservedDirectionalFirst {
-                            direction,
-                            primary,
-                        } => {
-                            let coefficient = g_jet.param_directional_from_b_family(
-                                g_jet.ab_first,
-                                primary,
-                                directions[direction],
-                                COEFF_SUPPORT_BW,
-                            );
-                            g_au_dirs[direction][primary] = g_aau[primary] * a_dirs[direction]
-                                + eval_coeff4_at(&coefficient, z_obs);
-                        }
-                        BmsFlexRowOrder3FinalizerNode::ObservedDirectionalSecond {
-                            direction,
-                            left,
-                            right,
-                        } => {
-                            let fixed = if left == 0 {
-                                0.0
-                            } else {
-                                let coefficient = g_jet.pair_directional_from_bb_family(
-                                    g_jet.bb_first,
-                                    left,
-                                    right,
-                                    directions[direction],
-                                    COEFF_SUPPORT_BW,
-                                );
-                                eval_coeff4_at(&coefficient, z_obs)
-                            };
-                            let g_uv_direction = g_auv[[left, right]] * a_dirs[direction] + fixed;
-                            let value = g_a_dirs[direction] * a_uv[[left, right]]
-                                + g_a * a_uv_dirs[direction][[left, right]]
-                                + g_aa_dirs[direction] * a_u[left] * a_u[right]
-                                + g_aa
-                                    * (a_u_dirs[direction][left] * a_u[right]
-                                        + a_u[left] * a_u_dirs[direction][right])
-                                + g_au_dirs[direction][left] * a_u[right]
-                                + g_au[left] * a_u_dirs[direction][right]
-                                + g_au_dirs[direction][right] * a_u[left]
-                                + g_au[right] * a_u_dirs[direction][left]
-                                + g_uv_direction;
-                            eta_uv_dirs[direction][[left, right]] = value;
-                            eta_uv_dirs[direction][[right, left]] = value;
-                        }
-                        BmsFlexRowOrder3FinalizerNode::NegLogThird { .. } => {
-                            // A fourth contraction consumes the third-order
-                            // predictor state, not the lower-order output.
-                        }
-                    },
-                    BmsFlexRowOrder4FinalizerNode::DirectionPairStart { pair } => {
-                        let (left_direction, right_direction) = direction_pairs[pair];
-                        let left_dir = directions[left_direction];
-                        let right_dir = directions[right_direction];
-                        let matrix_base = pair * r * r;
-                        f_uv_mixed[matrix_base] = -left_dir[0] * right_dir[0] * marginal.mu4;
-
-                        a_u_mixed[pair].assign(&a_uv_dirs[left_direction].dot(right_dir));
-                        let a_dir_mixed = a_u_dirs[left_direction].dot(right_dir);
-
-                        let g_dir_mixed_fixed = g_jet.mixed_directional_from_b_family(
-                            g_jet.b_first,
-                            left_dir,
-                            right_dir,
-                            COEFF_SUPPORT_BHW,
-                        );
-                        let g_a_mixed_fixed = g_jet.mixed_directional_from_b_family(
-                            g_jet.ab_first,
-                            left_dir,
-                            right_dir,
+                            directions[direction],
                             COEFF_SUPPORT_BW,
                         );
-                        let g_aa_mixed_fixed = g_jet.mixed_directional_from_b_family(
-                            g_jet.aab_first,
+                        eval_coeff4_at(&coefficient, z_obs)
+                    };
+                    let g_uv_direction = g_auv[[left, right]] * a_dirs[direction] + fixed;
+                    let value = g_a_dirs[direction] * a_uv[[left, right]]
+                        + g_a * a_uv_dirs[direction][[left, right]]
+                        + g_aa_dirs[direction] * a_u[left] * a_u[right]
+                        + g_aa
+                            * (a_u_dirs[direction][left] * a_u[right]
+                                + a_u[left] * a_u_dirs[direction][right])
+                        + g_au_dirs[direction][left] * a_u[right]
+                        + g_au[left] * a_u_dirs[direction][right]
+                        + g_au_dirs[direction][right] * a_u[left]
+                        + g_au[right] * a_u_dirs[direction][left]
+                        + g_uv_direction;
+                    eta_uv_dirs[direction][[left, right]] = value;
+                    eta_uv_dirs[direction][[right, left]] = value;
+                }
+            }
+        }
+        for (pair, &(left_direction, right_direction)) in direction_pairs.iter().enumerate() {
+            let left_dir = directions[left_direction];
+            let right_dir = directions[right_direction];
+            let matrix_base = pair * r * r;
+            f_uv_mixed[matrix_base] = -left_dir[0] * right_dir[0] * marginal.mu4;
+
+            a_u_mixed[pair].assign(&a_uv_dirs[left_direction].dot(right_dir));
+            let a_dir_mixed = a_u_dirs[left_direction].dot(right_dir);
+
+            let g_dir_mixed_fixed = g_jet.mixed_directional_from_b_family(
+                g_jet.b_first,
+                left_dir,
+                right_dir,
+                COEFF_SUPPORT_BHW,
+            );
+            let g_a_mixed_fixed = g_jet.mixed_directional_from_b_family(
+                g_jet.ab_first,
+                left_dir,
+                right_dir,
+                COEFF_SUPPORT_BW,
+            );
+            let g_aa_mixed_fixed = g_jet.mixed_directional_from_b_family(
+                g_jet.aab_first,
+                left_dir,
+                right_dir,
+                COEFF_SUPPORT_W,
+            );
+            let g_a_mixed_fixed = eval_coeff4_at(&g_a_mixed_fixed, z_obs);
+            let g_aa_mixed_fixed = eval_coeff4_at(&g_aa_mixed_fixed, z_obs);
+
+            g_a_mixed[pair] = g_aaa * a_dirs[left_direction] * a_dirs[right_direction]
+                + g_aa * a_dir_mixed
+                + g_aa_fixed_dirs[left_direction] * a_dirs[right_direction]
+                + g_aa_fixed_dirs[right_direction] * a_dirs[left_direction]
+                + g_a_mixed_fixed;
+            g_aa_mixed[pair] = g_aaau.dot(left_dir) * a_dirs[right_direction]
+                + g_aaau.dot(right_dir) * a_dirs[left_direction]
+                + g_aaa * a_dir_mixed
+                + g_aa_mixed_fixed;
+            eta_dir_mixed[pair] = g_a_dirs[right_direction] * a_dirs[left_direction]
+                + g_a_fixed_dirs[left_direction] * a_dirs[right_direction]
+                + g_a * a_dir_mixed
+                + eval_coeff4_at(&g_dir_mixed_fixed, z_obs);
+            eta_u_mixed[pair].assign(&eta_uv_dirs[left_direction].dot(right_dir));
+
+            for left in 0..r {
+                for right in left..r {
+                    let left_dir = directions[left_direction];
+                    let right_dir = directions[right_direction];
+                    let left_vector_base = left_direction * r;
+                    let right_vector_base = right_direction * r;
+                    let mixed_vector_base = pair * r;
+                    let mixed_matrix_base = pair * r * r;
+                    let a_l = a_dirs[left_direction];
+                    let a_r = a_dirs[right_direction];
+                    let a_dir_mixed = a_u_dirs[left_direction].dot(right_dir);
+
+                    // Promote every explicit calibration moment to its TOTAL
+                    // directional derivative through the moving intercept root
+                    // (#2347). Order-3 totals: D_X f = f_dir[X] + (df/da)*a_X.
+                    let f_a_dir_l = f_a_dir[left_direction] + f_aa * a_l;
+                    let f_a_dir_r = f_a_dir[right_direction] + f_aa * a_r;
+                    let f_aa_dir_l = f_aa_dir[left_direction] + f_aaa * a_l;
+                    let f_aa_dir_r = f_aa_dir[right_direction] + f_aaa * a_r;
+                    let f_au_dir_l_left = f_au_dir[left_vector_base + left] + f_aau[left] * a_l;
+                    let f_au_dir_r_left =
+                        f_au_dir[right_vector_base + left] + f_aau[left] * a_r;
+                    let f_au_dir_l_right =
+                        f_au_dir[left_vector_base + right] + f_aau[right] * a_l;
+                    let f_au_dir_r_right =
+                        f_au_dir[right_vector_base + right] + f_aau[right] * a_r;
+                    // Order-4 totals: D_L D_R f = f_mixed
+                    //   + (d f_dir_expl[L]/da)*a_R + (d f_dir_expl[R]/da)*a_L
+                    //   + (d^2 f/da^2)*a_L*a_R + (df/da)*a_dir_mixed.
+                    // The (d f_dir_expl[X]/da) factors are the EXPLICIT
+                    // directional of the a-derivative moment.
+                    let f_a_mixed_total = f_a_mixed[pair]
+                        + f_aa_dir[left_direction] * a_r
+                        + f_aa_dir[right_direction] * a_l
+                        + f_aaa * a_l * a_r
+                        + f_aa * a_dir_mixed;
+                    let f_aa_mixed_total = f_aa_mixed[pair]
+                        + f_aaau.dot(left_dir) * a_r
+                        + f_aaau.dot(right_dir) * a_l
+                        + f_aaaa * a_l * a_r
+                        + f_aaa * a_dir_mixed;
+                    let f_au_mixed_left = f_au_mixed[mixed_vector_base + left]
+                        + f_aauv.row(left).dot(left_dir) * a_r
+                        + f_aauv.row(left).dot(right_dir) * a_l
+                        + f_aaau[left] * a_l * a_r
+                        + f_aau[left] * a_dir_mixed;
+                    let f_au_mixed_right = f_au_mixed[mixed_vector_base + right]
+                        + f_aauv.row(right).dot(left_dir) * a_r
+                        + f_aauv.row(right).dot(right_dir) * a_l
+                        + f_aaau[right] * a_l * a_r
+                        + f_aau[right] * a_dir_mixed;
+                    let f_uv_mixed_total = f_uv_mixed[mixed_matrix_base + left * r + right]
+                        + f_auv_dir[left_direction * r * r + left * r + right] * a_r
+                        + f_auv_dir[right_direction * r * r + left * r + right] * a_l
+                        + f_aauv[[left, right]] * a_l * a_r
+                        + f_auv[[left, right]] * a_dir_mixed;
+
+                    let numerator = f_uv_mixed_total
+                        + f_au_mixed_left * a_u[right]
+                        + f_au_dir_l_left * a_u_dirs[right_direction][right]
+                        + f_au_dir_r_left * a_u_dirs[left_direction][right]
+                        + f_au[left] * a_u_mixed[pair][right]
+                        + f_au_mixed_right * a_u[left]
+                        + f_au_dir_l_right * a_u_dirs[right_direction][left]
+                        + f_au_dir_r_right * a_u_dirs[left_direction][left]
+                        + f_au[right] * a_u_mixed[pair][left]
+                        + f_aa_mixed_total * a_u[left] * a_u[right]
+                        + f_aa_dir_l
+                            * (a_u_dirs[right_direction][left] * a_u[right]
+                                + a_u[left] * a_u_dirs[right_direction][right])
+                        + f_aa_dir_r
+                            * (a_u_dirs[left_direction][left] * a_u[right]
+                                + a_u[left] * a_u_dirs[left_direction][right])
+                        + f_aa
+                            * (a_u_mixed[pair][left] * a_u[right]
+                                + a_u_dirs[left_direction][left]
+                                    * a_u_dirs[right_direction][right]
+                                + a_u_dirs[right_direction][left]
+                                    * a_u_dirs[left_direction][right]
+                                + a_u[left] * a_u_mixed[pair][right]);
+                    let value = -(numerator
+                        + f_a_dir_r * a_uv_dirs[left_direction][[left, right]]
+                        + f_a_dir_l * a_uv_dirs[right_direction][[left, right]]
+                        + f_a_mixed_total * a_uv[[left, right]])
+                        * inv_f_a;
+                    a_uv_mixed[pair][[left, right]] = value;
+                    a_uv_mixed[pair][[right, left]] = value;
+                }
+            }
+            for primary in 0..r {
+                let left_dir = directions[left_direction];
+                let right_dir = directions[right_direction];
+                let fixed = if primary == 0 {
+                    0.0
+                } else {
+                    let coefficient = g_jet.param_mixed_from_bb_family(
+                        g_jet.abb_first,
+                        primary,
+                        left_dir,
+                        right_dir,
+                        COEFF_SUPPORT_W,
+                    );
+                    eval_coeff4_at(&coefficient, z_obs)
+                };
+                let a_dir_mixed = a_u_dirs[left_direction].dot(right_dir);
+                g_au_mixed[pair][primary] =
+                    g_aaau[primary] * a_dirs[left_direction] * a_dirs[right_direction]
+                        + g_aau[primary] * a_dir_mixed
+                        + g_aauv.row(primary).dot(left_dir) * a_dirs[right_direction]
+                        + g_aauv.row(primary).dot(right_dir) * a_dirs[left_direction]
+                        + fixed;
+            }
+            for left in 0..r {
+                for right in left..r {
+                    let left_dir = directions[left_direction];
+                    let right_dir = directions[right_direction];
+                    let (fixed_left, fixed_right, fixed_mixed) = if left == 0 {
+                        (0.0, 0.0, 0.0)
+                    } else {
+                        let left_coefficient = g_jet.pair_directional_from_bb_family(
+                            g_jet.abb_first,
+                            left,
+                            right,
+                            left_dir,
+                            COEFF_SUPPORT_W,
+                        );
+                        let right_coefficient = g_jet.pair_directional_from_bb_family(
+                            g_jet.abb_first,
+                            left,
+                            right,
+                            right_dir,
+                            COEFF_SUPPORT_W,
+                        );
+                        let mixed_coefficient = g_jet.pair_mixed_from_bbb_family(
+                            g_jet.bbb_first,
+                            left,
+                            right,
                             left_dir,
                             right_dir,
                             COEFF_SUPPORT_W,
                         );
-                        let g_a_mixed_fixed = eval_coeff4_at(&g_a_mixed_fixed, z_obs);
-                        let g_aa_mixed_fixed = eval_coeff4_at(&g_aa_mixed_fixed, z_obs);
-
-                        g_a_mixed[pair] = g_aaa * a_dirs[left_direction] * a_dirs[right_direction]
-                            + g_aa * a_dir_mixed
-                            + g_aa_fixed_dirs[left_direction] * a_dirs[right_direction]
-                            + g_aa_fixed_dirs[right_direction] * a_dirs[left_direction]
-                            + g_a_mixed_fixed;
-                        g_aa_mixed[pair] = g_aaau.dot(left_dir) * a_dirs[right_direction]
-                            + g_aaau.dot(right_dir) * a_dirs[left_direction]
-                            + g_aaa * a_dir_mixed
-                            + g_aa_mixed_fixed;
-                        eta_dir_mixed[pair] = g_a_dirs[right_direction] * a_dirs[left_direction]
-                            + g_a_fixed_dirs[left_direction] * a_dirs[right_direction]
-                            + g_a * a_dir_mixed
-                            + eval_coeff4_at(&g_dir_mixed_fixed, z_obs);
-                        eta_u_mixed[pair].assign(&eta_uv_dirs[left_direction].dot(right_dir));
-                    }
-                    BmsFlexRowOrder4FinalizerNode::ImplicitMixedSecond { pair, left, right } => {
-                        let (left_direction, right_direction) = direction_pairs[pair];
-                        let left_dir = directions[left_direction];
-                        let right_dir = directions[right_direction];
-                        let left_vector_base = left_direction * r;
-                        let right_vector_base = right_direction * r;
-                        let mixed_vector_base = pair * r;
-                        let mixed_matrix_base = pair * r * r;
-                        let a_l = a_dirs[left_direction];
-                        let a_r = a_dirs[right_direction];
-                        let a_dir_mixed = a_u_dirs[left_direction].dot(right_dir);
-
-                        // Promote every explicit calibration moment to its TOTAL
-                        // directional derivative through the moving intercept root
-                        // (#2347). Order-3 totals: D_X f = f_dir[X] + (df/da)*a_X.
-                        let f_a_dir_l = f_a_dir[left_direction] + f_aa * a_l;
-                        let f_a_dir_r = f_a_dir[right_direction] + f_aa * a_r;
-                        let f_aa_dir_l = f_aa_dir[left_direction] + f_aaa * a_l;
-                        let f_aa_dir_r = f_aa_dir[right_direction] + f_aaa * a_r;
-                        let f_au_dir_l_left = f_au_dir[left_vector_base + left] + f_aau[left] * a_l;
-                        let f_au_dir_r_left =
-                            f_au_dir[right_vector_base + left] + f_aau[left] * a_r;
-                        let f_au_dir_l_right =
-                            f_au_dir[left_vector_base + right] + f_aau[right] * a_l;
-                        let f_au_dir_r_right =
-                            f_au_dir[right_vector_base + right] + f_aau[right] * a_r;
-                        // Order-4 totals: D_L D_R f = f_mixed
-                        //   + (d f_dir_expl[L]/da)*a_R + (d f_dir_expl[R]/da)*a_L
-                        //   + (d^2 f/da^2)*a_L*a_R + (df/da)*a_dir_mixed.
-                        // The (d f_dir_expl[X]/da) factors are the EXPLICIT
-                        // directional of the a-derivative moment.
-                        let f_a_mixed_total = f_a_mixed[pair]
-                            + f_aa_dir[left_direction] * a_r
-                            + f_aa_dir[right_direction] * a_l
-                            + f_aaa * a_l * a_r
-                            + f_aa * a_dir_mixed;
-                        let f_aa_mixed_total = f_aa_mixed[pair]
-                            + f_aaau.dot(left_dir) * a_r
-                            + f_aaau.dot(right_dir) * a_l
-                            + f_aaaa * a_l * a_r
-                            + f_aaa * a_dir_mixed;
-                        let f_au_mixed_left = f_au_mixed[mixed_vector_base + left]
-                            + f_aauv.row(left).dot(left_dir) * a_r
-                            + f_aauv.row(left).dot(right_dir) * a_l
-                            + f_aaau[left] * a_l * a_r
-                            + f_aau[left] * a_dir_mixed;
-                        let f_au_mixed_right = f_au_mixed[mixed_vector_base + right]
-                            + f_aauv.row(right).dot(left_dir) * a_r
-                            + f_aauv.row(right).dot(right_dir) * a_l
-                            + f_aaau[right] * a_l * a_r
-                            + f_aau[right] * a_dir_mixed;
-                        let f_uv_mixed_total = f_uv_mixed[mixed_matrix_base + left * r + right]
-                            + f_auv_dir[left_direction * r * r + left * r + right] * a_r
-                            + f_auv_dir[right_direction * r * r + left * r + right] * a_l
-                            + f_aauv[[left, right]] * a_l * a_r
-                            + f_auv[[left, right]] * a_dir_mixed;
-
-                        let numerator = f_uv_mixed_total
-                            + f_au_mixed_left * a_u[right]
-                            + f_au_dir_l_left * a_u_dirs[right_direction][right]
-                            + f_au_dir_r_left * a_u_dirs[left_direction][right]
-                            + f_au[left] * a_u_mixed[pair][right]
-                            + f_au_mixed_right * a_u[left]
-                            + f_au_dir_l_right * a_u_dirs[right_direction][left]
-                            + f_au_dir_r_right * a_u_dirs[left_direction][left]
-                            + f_au[right] * a_u_mixed[pair][left]
-                            + f_aa_mixed_total * a_u[left] * a_u[right]
-                            + f_aa_dir_l
-                                * (a_u_dirs[right_direction][left] * a_u[right]
-                                    + a_u[left] * a_u_dirs[right_direction][right])
-                            + f_aa_dir_r
-                                * (a_u_dirs[left_direction][left] * a_u[right]
-                                    + a_u[left] * a_u_dirs[left_direction][right])
-                            + f_aa
-                                * (a_u_mixed[pair][left] * a_u[right]
-                                    + a_u_dirs[left_direction][left]
-                                        * a_u_dirs[right_direction][right]
-                                    + a_u_dirs[right_direction][left]
-                                        * a_u_dirs[left_direction][right]
-                                    + a_u[left] * a_u_mixed[pair][right]);
-                        let value = -(numerator
-                            + f_a_dir_r * a_uv_dirs[left_direction][[left, right]]
-                            + f_a_dir_l * a_uv_dirs[right_direction][[left, right]]
-                            + f_a_mixed_total * a_uv[[left, right]])
-                            * inv_f_a;
-                        a_uv_mixed[pair][[left, right]] = value;
-                        a_uv_mixed[pair][[right, left]] = value;
-                    }
-                    BmsFlexRowOrder4FinalizerNode::ObservedMixedFirst { pair, primary } => {
-                        let (left_direction, right_direction) = direction_pairs[pair];
-                        let left_dir = directions[left_direction];
-                        let right_dir = directions[right_direction];
-                        let fixed = if primary == 0 {
-                            0.0
-                        } else {
-                            let coefficient = g_jet.param_mixed_from_bb_family(
-                                g_jet.abb_first,
-                                primary,
-                                left_dir,
-                                right_dir,
-                                COEFF_SUPPORT_W,
-                            );
-                            eval_coeff4_at(&coefficient, z_obs)
-                        };
-                        let a_dir_mixed = a_u_dirs[left_direction].dot(right_dir);
-                        g_au_mixed[pair][primary] =
-                            g_aaau[primary] * a_dirs[left_direction] * a_dirs[right_direction]
-                                + g_aau[primary] * a_dir_mixed
-                                + g_aauv.row(primary).dot(left_dir) * a_dirs[right_direction]
-                                + g_aauv.row(primary).dot(right_dir) * a_dirs[left_direction]
-                                + fixed;
-                    }
-                    BmsFlexRowOrder4FinalizerNode::ObservedMixedSecond { pair, left, right } => {
-                        let (left_direction, right_direction) = direction_pairs[pair];
-                        let left_dir = directions[left_direction];
-                        let right_dir = directions[right_direction];
-                        let (fixed_left, fixed_right, fixed_mixed) = if left == 0 {
-                            (0.0, 0.0, 0.0)
-                        } else {
-                            let left_coefficient = g_jet.pair_directional_from_bb_family(
-                                g_jet.abb_first,
-                                left,
-                                right,
-                                left_dir,
-                                COEFF_SUPPORT_W,
-                            );
-                            let right_coefficient = g_jet.pair_directional_from_bb_family(
-                                g_jet.abb_first,
-                                left,
-                                right,
-                                right_dir,
-                                COEFF_SUPPORT_W,
-                            );
-                            let mixed_coefficient = g_jet.pair_mixed_from_bbb_family(
-                                g_jet.bbb_first,
-                                left,
-                                right,
-                                left_dir,
-                                right_dir,
-                                COEFF_SUPPORT_W,
-                            );
-                            (
-                                eval_coeff4_at(&left_coefficient, z_obs),
-                                eval_coeff4_at(&right_coefficient, z_obs),
-                                eval_coeff4_at(&mixed_coefficient, z_obs),
-                            )
-                        };
-                        let a_dir_mixed = a_u_dirs[left_direction].dot(right_dir);
-                        let g_uv_mixed = g_aauv[[left, right]]
-                            * a_dirs[left_direction]
-                            * a_dirs[right_direction]
-                            + g_auv[[left, right]] * a_dir_mixed
-                            + fixed_left * a_dirs[right_direction]
-                            + fixed_right * a_dirs[left_direction]
-                            + fixed_mixed;
-                        let value = g_a_mixed[pair] * a_uv[[left, right]]
-                            + g_a_dirs[left_direction] * a_uv_dirs[right_direction][[left, right]]
-                            + g_a_dirs[right_direction] * a_uv_dirs[left_direction][[left, right]]
-                            + g_a * a_uv_mixed[pair][[left, right]]
-                            + g_aa_mixed[pair] * a_u[left] * a_u[right]
-                            + g_aa_dirs[left_direction]
-                                * (a_u_dirs[right_direction][left] * a_u[right]
-                                    + a_u[left] * a_u_dirs[right_direction][right])
-                            + g_aa_dirs[right_direction]
-                                * (a_u_dirs[left_direction][left] * a_u[right]
-                                    + a_u[left] * a_u_dirs[left_direction][right])
-                            + g_aa
-                                * (a_u_mixed[pair][left] * a_u[right]
-                                    + a_u_dirs[left_direction][left]
-                                        * a_u_dirs[right_direction][right]
-                                    + a_u_dirs[right_direction][left]
-                                        * a_u_dirs[left_direction][right]
-                                    + a_u[left] * a_u_mixed[pair][right])
-                            + g_au_mixed[pair][left] * a_u[right]
-                            + g_au_dirs[left_direction][left] * a_u_dirs[right_direction][right]
-                            + g_au_dirs[right_direction][left] * a_u_dirs[left_direction][right]
-                            + g_au[left] * a_u_mixed[pair][right]
-                            + g_au_mixed[pair][right] * a_u[left]
-                            + g_au_dirs[left_direction][right] * a_u_dirs[right_direction][left]
-                            + g_au_dirs[right_direction][right] * a_u_dirs[left_direction][left]
-                            + g_au[right] * a_u_mixed[pair][left]
-                            + g_uv_mixed;
-                        eta_uv_mixed[pair][[left, right]] = value;
-                        eta_uv_mixed[pair][[right, left]] = value;
-                    }
-                    BmsFlexRowOrder4FinalizerNode::NegLogFourth { pair, left, right } => {
-                        let (left_direction, right_direction) = direction_pairs[pair];
-                        let a_term = eta_u[left] * eta_u[right] * eta_dirs[left_direction];
-                        let a_term_v = eta_u_dirs[right_direction][left]
-                            * eta_u[right]
-                            * eta_dirs[left_direction]
-                            + eta_u[left]
-                                * eta_u_dirs[right_direction][right]
-                                * eta_dirs[left_direction]
-                            + eta_u[left] * eta_u[right] * eta_dir_mixed[pair];
-                        let b_term = eta_uv_dirs[left_direction][[left, right]];
-                        let b_term_v = eta_uv_mixed[pair][[left, right]];
-                        let c_term = eta_uv[[left, right]] * eta_dirs[left_direction]
-                            + eta_u[left] * eta_u_dirs[left_direction][right]
-                            + eta_u[right] * eta_u_dirs[left_direction][left];
-                        let c_term_v = eta_uv_dirs[right_direction][[left, right]]
-                            * eta_dirs[left_direction]
-                            + eta_uv[[left, right]] * eta_dir_mixed[pair]
-                            + eta_u_dirs[right_direction][left] * eta_u_dirs[left_direction][right]
-                            + eta_u[left] * eta_u_mixed[pair][right]
-                            + eta_u_dirs[right_direction][right] * eta_u_dirs[left_direction][left]
-                            + eta_u[right] * eta_u_mixed[pair][left];
-                        let value = k4 * eta_dirs[right_direction] * a_term
-                            + u3 * a_term_v
-                            + u3 * eta_dirs[right_direction] * c_term
-                            + k2 * c_term_v
-                            + k2 * eta_dirs[right_direction] * b_term
-                            + u1 * b_term_v;
-                        out[[left, right]] = value;
-                        out[[right, left]] = value;
-                    }
+                        (
+                            eval_coeff4_at(&left_coefficient, z_obs),
+                            eval_coeff4_at(&right_coefficient, z_obs),
+                            eval_coeff4_at(&mixed_coefficient, z_obs),
+                        )
+                    };
+                    let a_dir_mixed = a_u_dirs[left_direction].dot(right_dir);
+                    let g_uv_mixed = g_aauv[[left, right]]
+                        * a_dirs[left_direction]
+                        * a_dirs[right_direction]
+                        + g_auv[[left, right]] * a_dir_mixed
+                        + fixed_left * a_dirs[right_direction]
+                        + fixed_right * a_dirs[left_direction]
+                        + fixed_mixed;
+                    let value = g_a_mixed[pair] * a_uv[[left, right]]
+                        + g_a_dirs[left_direction] * a_uv_dirs[right_direction][[left, right]]
+                        + g_a_dirs[right_direction] * a_uv_dirs[left_direction][[left, right]]
+                        + g_a * a_uv_mixed[pair][[left, right]]
+                        + g_aa_mixed[pair] * a_u[left] * a_u[right]
+                        + g_aa_dirs[left_direction]
+                            * (a_u_dirs[right_direction][left] * a_u[right]
+                                + a_u[left] * a_u_dirs[right_direction][right])
+                        + g_aa_dirs[right_direction]
+                            * (a_u_dirs[left_direction][left] * a_u[right]
+                                + a_u[left] * a_u_dirs[left_direction][right])
+                        + g_aa
+                            * (a_u_mixed[pair][left] * a_u[right]
+                                + a_u_dirs[left_direction][left]
+                                    * a_u_dirs[right_direction][right]
+                                + a_u_dirs[right_direction][left]
+                                    * a_u_dirs[left_direction][right]
+                                + a_u[left] * a_u_mixed[pair][right])
+                        + g_au_mixed[pair][left] * a_u[right]
+                        + g_au_dirs[left_direction][left] * a_u_dirs[right_direction][right]
+                        + g_au_dirs[right_direction][left] * a_u_dirs[left_direction][right]
+                        + g_au[left] * a_u_mixed[pair][right]
+                        + g_au_mixed[pair][right] * a_u[left]
+                        + g_au_dirs[left_direction][right] * a_u_dirs[right_direction][left]
+                        + g_au_dirs[right_direction][right] * a_u_dirs[left_direction][left]
+                        + g_au[right] * a_u_mixed[pair][left]
+                        + g_uv_mixed;
+                    eta_uv_mixed[pair][[left, right]] = value;
+                    eta_uv_mixed[pair][[right, left]] = value;
                 }
-                Ok(())
-            },
-        )?;
+            }
+            for left in 0..r {
+                for right in left..r {
+                    let a_term = eta_u[left] * eta_u[right] * eta_dirs[left_direction];
+                    let a_term_v = eta_u_dirs[right_direction][left]
+                        * eta_u[right]
+                        * eta_dirs[left_direction]
+                        + eta_u[left]
+                            * eta_u_dirs[right_direction][right]
+                            * eta_dirs[left_direction]
+                        + eta_u[left] * eta_u[right] * eta_dir_mixed[pair];
+                    let b_term = eta_uv_dirs[left_direction][[left, right]];
+                    let b_term_v = eta_uv_mixed[pair][[left, right]];
+                    let c_term = eta_uv[[left, right]] * eta_dirs[left_direction]
+                        + eta_u[left] * eta_u_dirs[left_direction][right]
+                        + eta_u[right] * eta_u_dirs[left_direction][left];
+                    let c_term_v = eta_uv_dirs[right_direction][[left, right]]
+                        * eta_dirs[left_direction]
+                        + eta_uv[[left, right]] * eta_dir_mixed[pair]
+                        + eta_u_dirs[right_direction][left] * eta_u_dirs[left_direction][right]
+                        + eta_u[left] * eta_u_mixed[pair][right]
+                        + eta_u_dirs[right_direction][right] * eta_u_dirs[left_direction][left]
+                        + eta_u[right] * eta_u_mixed[pair][left];
+                    let value = k4 * eta_dirs[right_direction] * a_term
+                        + u3 * a_term_v
+                        + u3 * eta_dirs[right_direction] * c_term
+                        + k2 * c_term_v
+                        + k2 * eta_dirs[right_direction] * b_term
+                        + u1 * b_term_v;
+                    out[[left, right]] = value;
+                    out[[right, left]] = value;
+                }
+            }
+        }
         Ok(out)
     }
 

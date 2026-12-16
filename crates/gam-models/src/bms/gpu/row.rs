@@ -91,11 +91,6 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use cudarc::driver::{CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 
-#[cfg(target_os = "linux")]
-use super::super::flex_row_program::{
-    BmsFlexCalibrationOrder2Phase, BmsFlexRowOrder2FinalizerPhase, BmsFlexRowProgram,
-};
-
 /// `blockDim.x` for the row kernel. Threads of a row-block parallelise the
 /// per-cell loop; thread 0 of the block finalises the IFT solve. Linux-only
 /// because the kernel launcher that consumes it is Linux-only.
@@ -566,7 +561,31 @@ extern "C" __global__ void bms_flex_row_kernel(
         // coefficient views through D_OF/Q_OF.
         const double *A_c  = cell_a  + (size_t)c * 4;
         const double *AA_c = cell_aa + (size_t)c * 4;
-        /*__BMS_FLEX_CALIBRATION_ORDER2__*/
+        local_Fa += D_OF(A_c);
+        local_Faa += D_OF(AA_c) - Q_OF(A_c, A_c);
+        for (int u = 1; u < r; ++u) {
+            const double *R_u = cell_r + ((size_t)c * (size_t)(r - 1) + (size_t)(u - 1)) * 4;
+            const double *AR_u = cell_ar + ((size_t)c * (size_t)(r - 1) + (size_t)(u - 1)) * 4;
+            atomic_add_f64(&F_u[u], D_OF(R_u));
+            atomic_add_f64(&F_au[u], D_OF(AR_u) - Q_OF(A_c, R_u));
+        }
+        for (int u = 1; u < r; ++u) {
+            const double *R_u = cell_r + ((size_t)c * (size_t)(r - 1) + (size_t)(u - 1)) * 4;
+            for (int v = u; v < r; ++v) {
+                const double *R_v = cell_r + ((size_t)c * (size_t)(r - 1) + (size_t)(v - 1)) * 4;
+                double explicit_second = 0.0;
+                if (u == 1 && v == 1) {
+                    explicit_second = D_OF(cell_sbb + (size_t)c * 4);
+                } else if (u == 1 && v < 2 + p_h) {
+                    int j = v - 2;
+                    explicit_second = D_OF(cell_sbh + ((size_t)c * (size_t)p_h + (size_t)j) * 4);
+                } else if (u == 1) {
+                    int l = v - (2 + p_h);
+                    explicit_second = D_OF(cell_sbw + ((size_t)c * (size_t)p_w + (size_t)l) * 4);
+                }
+                atomic_add_f64(&F_uv[(size_t)u * (size_t)r + (size_t)v], explicit_second - Q_OF(R_u, R_v));
+            }
+        }
 
         #undef D_OF
         #undef Q_OF
@@ -651,7 +670,43 @@ extern "C" __global__ void bms_flex_row_kernel(
     double B_i =  w * probit_curvature;
 
     out_neglog[row] = -w * log_cdf;
-    /*__BMS_FLEX_ORDER2_FINALIZER__*/
+    for (int u = 0; u < r; ++u) {
+        a_u[u] = -F_u[u] * inv_Fa;
+    }
+    for (int u = 0; u < r; ++u) {
+        for (int v = u; v < r; ++v) {
+            size_t uv = (size_t)u * (size_t)r + (size_t)v;
+            size_t vu = (size_t)v * (size_t)r + (size_t)u;
+            double term = F_uv[uv]
+                        + F_au[v] * a_u[u]
+                        + F_au[u] * a_u[v]
+                        + F_aa * a_u[u] * a_u[v];
+            double value = -term * inv_Fa;
+            a_uv[uv] = value;
+            a_uv[vu] = value;
+        }
+    }
+    for (int u = 0; u < r; ++u) {
+        for (int v = u; v < r; ++v) {
+            size_t uv = (size_t)u * (size_t)r + (size_t)v;
+            size_t vu = (size_t)v * (size_t)r + (size_t)u;
+            double bar_e_u = chi * a_u[u] + rho[u];
+            double bar_e_v = chi * a_u[v] + rho[v];
+            double observed_second = chi * a_uv[uv]
+                                   + xi * a_u[u] * a_u[v]
+                                   + tau[u] * a_u[v]
+                                   + a_u[u] * tau[v]
+                                   + ruv[uv];
+            double hessian_value =
+                B_i * bar_e_u * bar_e_v + A_i * observed_second;
+            out_hess[row_rr_base + uv] = hessian_value;
+            out_hess[row_rr_base + vu] = hessian_value;
+        }
+    }
+    for (int u = 0; u < r; ++u) {
+        double bar_e_u = chi * a_u[u] + rho[u];
+        out_grad[row_r_base + (size_t)u] = A_i * bar_e_u;
+    }
     if (!isfinite(out_neglog[row])) {
         out_status[row] = 2U;
     }
@@ -669,161 +724,14 @@ extern "C" __global__ void bms_flex_row_kernel(
 "#;
 
 #[cfg(target_os = "linux")]
-fn build_generated_row_kernel_source() -> String {
-    const CALIBRATION_MARKER: &str = "        /*__BMS_FLEX_CALIBRATION_ORDER2__*/";
-    const FINALIZER_MARKER: &str = "    /*__BMS_FLEX_ORDER2_FINALIZER__*/";
-
-    let (prefix, remainder) = CUDA_ROW_KERNEL_TEMPLATE
-        .split_once(CALIBRATION_MARKER)
-        .expect("CUDA row template must contain the calibration marker");
-    let (between, suffix) = remainder
-        .split_once(FINALIZER_MARKER)
-        .expect("CUDA row template must contain the finalizer marker");
-    let mut source = String::with_capacity(CUDA_ROW_KERNEL_TEMPLATE.len() + 16_000);
-    source.push_str(prefix);
-
-    BmsFlexRowProgram::try_for_each_calibration_order2_phase(
-        true,
-        |phase| -> Result<(), std::convert::Infallible> {
-            source.push_str(&format!(
-                "        // canonical calibration phase: {phase:?}\n"
-            ));
-            match phase {
-                BmsFlexCalibrationOrder2Phase::InterceptFirst => {
-                    source.push_str("        local_Fa += D_OF(A_c);\n");
-                }
-                BmsFlexCalibrationOrder2Phase::InterceptSecond => {
-                    source.push_str("        local_Faa += D_OF(AA_c) - Q_OF(A_c, A_c);\n");
-                }
-                BmsFlexCalibrationOrder2Phase::PrimaryFirstAndInterceptSecond => {
-                    source.push_str(
-                        r#"        for (int u = 1; u < r; ++u) {
-            const double *R_u = cell_r + ((size_t)c * (size_t)(r - 1) + (size_t)(u - 1)) * 4;
-            const double *AR_u = cell_ar + ((size_t)c * (size_t)(r - 1) + (size_t)(u - 1)) * 4;
-            atomic_add_f64(&F_u[u], D_OF(R_u));
-            atomic_add_f64(&F_au[u], D_OF(AR_u) - Q_OF(A_c, R_u));
-        }
-"#,
-                    );
-                }
-                BmsFlexCalibrationOrder2Phase::PrimaryPairSecond => {
-                    source.push_str(
-                        r#"        for (int u = 1; u < r; ++u) {
-            const double *R_u = cell_r + ((size_t)c * (size_t)(r - 1) + (size_t)(u - 1)) * 4;
-            for (int v = u; v < r; ++v) {
-                const double *R_v = cell_r + ((size_t)c * (size_t)(r - 1) + (size_t)(v - 1)) * 4;
-                double explicit_second = 0.0;
-                if (u == 1 && v == 1) {
-                    explicit_second = D_OF(cell_sbb + (size_t)c * 4);
-                } else if (u == 1 && v < 2 + p_h) {
-                    int j = v - 2;
-                    explicit_second = D_OF(cell_sbh + ((size_t)c * (size_t)p_h + (size_t)j) * 4);
-                } else if (u == 1) {
-                    int l = v - (2 + p_h);
-                    explicit_second = D_OF(cell_sbw + ((size_t)c * (size_t)p_w + (size_t)l) * 4);
-                }
-                atomic_add_f64(&F_uv[(size_t)u * (size_t)r + (size_t)v], explicit_second - Q_OF(R_u, R_v));
-            }
-        }
-"#,
-                    );
-                }
-            }
-            Ok(())
-        },
-    )
-    .expect("the infallible calibration phase emitter cannot fail");
-
-    source.push_str(between);
-    BmsFlexRowProgram::try_for_each_order2_finalizer_phase(
-        true,
-        |phase| -> Result<(), std::convert::Infallible> {
-            source.push_str(&format!("    // canonical finalizer phase: {phase:?}\n"));
-            match phase {
-                BmsFlexRowOrder2FinalizerPhase::ImplicitFirst => {
-                    source.push_str(
-                        r#"    for (int u = 0; u < r; ++u) {
-        a_u[u] = -F_u[u] * inv_Fa;
-    }
-"#,
-                    );
-                }
-                BmsFlexRowOrder2FinalizerPhase::ImplicitFirstComplete => {
-                    source.push_str("    // Canonical implicit-first stage complete.\n");
-                }
-                BmsFlexRowOrder2FinalizerPhase::ImplicitSecond => {
-                    source.push_str(
-                        r#"    for (int u = 0; u < r; ++u) {
-        for (int v = u; v < r; ++v) {
-            size_t uv = (size_t)u * (size_t)r + (size_t)v;
-            size_t vu = (size_t)v * (size_t)r + (size_t)u;
-            double term = F_uv[uv]
-                        + F_au[v] * a_u[u]
-                        + F_au[u] * a_u[v]
-                        + F_aa * a_u[u] * a_u[v];
-            double value = -term * inv_Fa;
-            a_uv[uv] = value;
-            a_uv[vu] = value;
-        }
-    }
-"#,
-                    );
-                }
-                BmsFlexRowOrder2FinalizerPhase::ObservedFirst => {
-                    source.push_str("    // Observed first derivatives are derived on demand.\n");
-                }
-                BmsFlexRowOrder2FinalizerPhase::ObservedScoreSensitivity => {
-                    source.push_str(
-                        "    // Score sensitivity has no Stage-2 device output channel.\n",
-                    );
-                }
-                BmsFlexRowOrder2FinalizerPhase::ObservedSecond => {
-                    source.push_str(
-                        r#"    for (int u = 0; u < r; ++u) {
-        for (int v = u; v < r; ++v) {
-            size_t uv = (size_t)u * (size_t)r + (size_t)v;
-            size_t vu = (size_t)v * (size_t)r + (size_t)u;
-            double bar_e_u = chi * a_u[u] + rho[u];
-            double bar_e_v = chi * a_u[v] + rho[v];
-            double observed_second = chi * a_uv[uv]
-                                   + xi * a_u[u] * a_u[v]
-                                   + tau[u] * a_u[v]
-                                   + a_u[u] * tau[v]
-                                   + ruv[uv];
-            double hessian_value =
-                B_i * bar_e_u * bar_e_v + A_i * observed_second;
-            out_hess[row_rr_base + uv] = hessian_value;
-            out_hess[row_rr_base + vu] = hessian_value;
-        }
-    }
-"#,
-                    );
-                }
-                BmsFlexRowOrder2FinalizerPhase::NegLogFirst => {
-                    source.push_str(
-                        r#"    for (int u = 0; u < r; ++u) {
-        double bar_e_u = chi * a_u[u] + rho[u];
-        out_grad[row_r_base + (size_t)u] = A_i * bar_e_u;
-    }
-"#,
-                    );
-                }
-            }
-            Ok(())
-        },
-    )
-    .expect("the infallible finalizer phase emitter cannot fail");
-    source.push_str(suffix);
-    source.replace(
-        "/*__BMS_FLEX_ROW_THREADS__*/",
-        &ROW_KERNEL_THREADS.to_string(),
-    )
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn generated_row_kernel_source() -> &'static str {
     static SOURCE: OnceLock<String> = OnceLock::new();
-    SOURCE.get_or_init(build_generated_row_kernel_source)
+    SOURCE.get_or_init(|| {
+        CUDA_ROW_KERNEL_TEMPLATE.replace(
+            "/*__BMS_FLEX_ROW_THREADS__*/",
+            &ROW_KERNEL_THREADS.to_string(),
+        )
+    })
 }
 
 // Force `s_f` to be considered used at the Rust level even though Stage 2 of
@@ -3631,14 +3539,11 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn generated_source_interprets_compact_canonical_phase_streams() {
+    pub(crate) fn row_source_holds_no_width_bound_scratch() {
         let source = generated_row_kernel_source();
-        assert!(!source.contains("__BMS_FLEX_CALIBRATION_ORDER2__"));
-        assert!(!source.contains("__BMS_FLEX_ORDER2_FINALIZER__"));
         assert!(!source.contains("__BMS_FLEX_ROW_THREADS__"));
         assert!(source.contains("for (int u = 1; u < r; ++u)"));
         assert!(source.contains("for (int v = u; v < r; ++v)"));
-        assert!(source.contains("Canonical implicit-first stage complete"));
         assert!(source.contains("double *F_u = out_grad + row_r_base"));
         assert!(source.contains("double *F_au = row_f_au + row_r_base"));
         assert!(source.contains("double *F_uv = out_hess + row_rr_base"));
@@ -3672,25 +3577,6 @@ mod tests {
         assert!(HVP_KERNEL_SOURCE.contains("bms_flex_primary_direction"));
         assert!(HVP_KERNEL_SOURCE.contains("direction_q[MAX_MULTI_RHS]"));
         assert!(HVP_KERNEL_SOURCE.contains("action_g[MAX_MULTI_RHS]"));
-        let mut cursor = 0usize;
-        for marker in [
-            "canonical calibration phase: InterceptFirst",
-            "canonical calibration phase: InterceptSecond",
-            "canonical calibration phase: PrimaryFirstAndInterceptSecond",
-            "canonical calibration phase: PrimaryPairSecond",
-            "canonical finalizer phase: ImplicitFirst",
-            "canonical finalizer phase: ImplicitFirstComplete",
-            "canonical finalizer phase: ImplicitSecond",
-            "canonical finalizer phase: ObservedFirst",
-            "canonical finalizer phase: ObservedScoreSensitivity",
-            "canonical finalizer phase: ObservedSecond",
-            "canonical finalizer phase: NegLogFirst",
-        ] {
-            let relative = source[cursor..]
-                .find(marker)
-                .unwrap_or_else(|| panic!("generated CUDA source omitted phase {marker}"));
-            cursor += relative + marker.len();
-        }
         assert!(
             source.len() < 40_000,
             "generated CUDA source unexpectedly bloated"
