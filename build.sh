@@ -750,7 +750,7 @@ if [[ "${1:-}" == "maturin" ]]; then
   # can find). Fail with an actionable message instead of a cryptic maturin error.
   if [[ -z "${VIRTUAL_ENV:-}" && ! -d "$REPO/.venv" && ! -d "$REPO/venv" ]]; then
     echo "[build.sh maturin] no active virtualenv and no .venv/ in the repo — 'maturin develop' needs one." >&2
-    echo "[build.sh maturin] create it once: python3 -m venv .venv && ./.venv/bin/pip install maturin torch" >&2
+    echo "[build.sh maturin] create it once: python3 -m venv .venv && ./.venv/bin/pip install maturin" >&2
     exit 78
   fi
   if command -v sccache >/dev/null 2>&1 && [[ -z "${GAM_NO_SCCACHE:-}" ]]; then

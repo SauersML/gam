@@ -237,26 +237,21 @@ jobs:
 
       - name: Run bench-package Python tests (#1512 orphans)
         if: ${{ !cancelled() && steps.extension.outcome == 'success' && steps.test-extras.outcome == 'success' && steps.bench-venv.outcome == 'success' }}
-        # `bench/` holds five pytest files — 26 test functions covering the
-        # manifold-zoo geometry contracts, the exact analytic handoff, the zoo
-        # figure records and the synthetic-SAE metrics (plus, since, the
-        # gamfit-vs-pyGAM harness smoke test in bench/pygam_compare, which is
-        # why this step runs on the bench venv above) — and they ran in NO CI
-        # job. `pyproject.toml` sets `testpaths = ["tests"]`, and BOTH
-        # directory-level steps pass an explicit `tests/` target, which
-        # overrides testpaths entirely; no step ever named `bench`. This is the
-        # #1512 defect one directory over, found by the widened guard in
-        # tests/test_ci_no_orphan_python_tests_1512.py.
+        # `bench/` holds pytest files of its own (the gamfit-vs-pyGAM harness
+        # smoke test in bench/pygam_compare, which is why this step runs on the
+        # bench venv above). `pyproject.toml` sets `testpaths = ["tests"]` and
+        # both directory-level steps pass an explicit `tests/` target, so they
+        # run only here (#1512).
         #
-        # A DIRECTORY target, not a list of five filenames: naming files is what
+        # A DIRECTORY target, not a list of filenames: naming files is what
         # produced the orphans in the first place, and the guard now requires a
         # step that covers the directory.
         #
         # `bench` is a namespace package (no __init__.py) imported as
-        # `bench.manifold_zoo_geometry`, so the repo root must be importable —
+        # `bench.pygam_compare`, so the repo root must be importable —
         # but putting the repo root itself on sys.path would shadow the
         # installed wheel with the source `./gamfit`, which has no compiled
-        # `_rust` (two of these modules import gamfit). A directory holding only
+        # `_rust`. A directory holding only
         # a symlink to `bench/` gives the package without the shadow.
         working-directory: ${{ runner.temp }}
         run: |
@@ -289,7 +284,7 @@ jobs:
         # MEASURED COUNTEREXAMPLE -- the paragraph above is true of the paths it
         # names and NOT true of every path. In run 30503262222 the Python job
         # reported 36 `Failed: Timeout (>300.0s)` entries, which is the mechanism
-        # working; but at least one SAE manifold fixture logged an elapsed time of
+        # working; but at least one fixture logged an elapsed time of
         # `[1h 31m]` INSIDE that same 300s cap. A watchdog thread that cannot
         # preempt for 91 minutes is a watchdog that did not fire, so some entry
         # point on that path holds the GIL across the solve rather than detaching

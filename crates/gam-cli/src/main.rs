@@ -151,8 +151,6 @@ mod model_summary;
 mod multinomial_cli;
 #[path = "main/prediction_csv.rs"]
 mod prediction_csv;
-#[path = "main/run_crosscoder.rs"]
-mod run_crosscoder;
 #[path = "main/run_compare.rs"]
 mod run_compare;
 #[path = "main/run_diagnose.rs"]
@@ -181,7 +179,6 @@ pub(crate) use model_build::*;
 pub(crate) use model_summary::*;
 pub(crate) use multinomial_cli::*;
 pub(crate) use prediction_csv::*;
-pub(crate) use run_crosscoder::*;
 pub(crate) use run_compare::*;
 pub(crate) use run_diagnose::*;
 pub(crate) use run_partial_effect::*;
@@ -270,7 +267,6 @@ fn run() -> CliResult<()> {
     }
     match cli.command {
         Command::Fit(args) => run_fit(args),
-        Command::Crosscoder(args) => run_crosscoder(args),
         Command::Report(args) => run_report(args),
         Command::Summary(args) => run_summary(args),
         Command::Predict(args) => run_predict(args),

@@ -5,7 +5,6 @@ mod residual_cascade_certification;
 mod residual_cascade_workflow_detection;
 mod synthbug_repro;
 mod bug_hunt_2301_diagnose_alo_multiclass_test;
-mod constants_sweep_underived_numerics_guard;
 mod derived_index_vs_emitted_layout_sweep_2315;
 mod no_production_finite_differences;
 mod owed_1440;
