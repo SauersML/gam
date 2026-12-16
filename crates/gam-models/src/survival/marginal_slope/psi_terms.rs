@@ -158,12 +158,12 @@ impl SurvivalMarginalSlopeFamily {
         // A time wiggle moves every design ψ through the ζ composition, which differentiates the
         // time-wiggle map itself instead of lifting its Jacobian by hand (gam#2893).
         if self.timewiggle_zeta_available() {
-            let Some(design) = self.zeta_design_coordinate(derivative_blocks, psi_index)? else {
-                return Ok(None);
-            };
-            return self
-                .timewiggle_psi_terms(block_states, &design, &self.rigid_third_row_weights(options))
-                .map(Some);
+            return self.timewiggle_design_psi_terms(
+                block_states,
+                derivative_blocks,
+                psi_index,
+                options,
+            );
         }
         // Every other time-wiggle frame has no design-ψ calculus: per-score slopes, and the FLEX
         // program beside a follow-up-varying slope, which carries one slope primary.
@@ -660,20 +660,13 @@ impl SurvivalMarginalSlopeFamily {
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
         // A time wiggle takes the ζ composition; see `psi_terms_inner_with_options` (gam#2893).
         if self.timewiggle_zeta_available() {
-            let (Some(design_i), Some(design_j)) = (
-                self.zeta_design_coordinate(derivative_blocks, psi_i)?,
-                self.zeta_design_coordinate(derivative_blocks, psi_j)?,
-            ) else {
-                return Ok(None);
-            };
-            return self
-                .timewiggle_psi_pair_terms(
-                    block_states,
-                    &design_i,
-                    &design_j,
-                    &self.rigid_third_row_weights(options),
-                )
-                .map(Some);
+            return self.timewiggle_design_psi_second_order_terms(
+                block_states,
+                derivative_blocks,
+                psi_i,
+                psi_j,
+                options,
+            );
         }
         // Every other time-wiggle frame has no design-ψ calculus: per-score slopes, and the FLEX
         // program beside a follow-up-varying slope, which carries one slope primary.
@@ -1181,17 +1174,13 @@ impl SurvivalMarginalSlopeFamily {
     ) -> Result<Option<Array2<f64>>, String> {
         // A time wiggle takes the ζ composition; see `psi_terms_inner_with_options` (gam#2893).
         if self.timewiggle_zeta_available() {
-            let Some(design) = self.zeta_design_coordinate(derivative_blocks, psi_index)? else {
-                return Ok(None);
-            };
-            return self
-                .timewiggle_psi_pair_terms(
-                    block_states,
-                    &design,
-                    &ZetaCoordinate::Coefficient(d_beta_flat),
-                    &self.rigid_third_row_weights(options),
-                )
-                .map(|terms| Some(terms.hessian_psi_psi));
+            return self.timewiggle_design_psi_hessian_drift(
+                block_states,
+                derivative_blocks,
+                psi_index,
+                d_beta_flat,
+                options,
+            );
         }
         Ok(self
             .psi_hessian_directional_derivative_accumulator(
@@ -1240,12 +1229,12 @@ impl SurvivalMarginalSlopeFamily {
         options: &BlockwiseFitOptions,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         if self.timewiggle_zeta_available() {
-            let Some(design) = self.zeta_design_coordinate(derivative_blocks, psi_index)? else {
-                return Ok(None);
-            };
-            return self
-                .timewiggle_hessian_all_beta_axes(block_states, &design, &self.rigid_third_row_weights(options))
-                .map(Some);
+            return self.timewiggle_design_psi_hessian_all_beta_axes(
+                block_states,
+                derivative_blocks,
+                psi_index,
+                &self.rigid_third_row_weights(options),
+            );
         }
         if self.effective_flex_active(block_states)?
             || self.flex_timewiggle_active()
@@ -1424,7 +1413,7 @@ impl SurvivalMarginalSlopeFamily {
         // A time wiggle takes the ζ composition; see `psi_terms_inner_with_options` (gam#2893).
         if self.timewiggle_zeta_available() {
             return Ok(self
-                .psi_hessian_directional_derivative_with_options(
+                .timewiggle_design_psi_hessian_drift(
                     block_states,
                     derivative_blocks,
                     psi_index,

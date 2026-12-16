@@ -230,10 +230,11 @@ pub(crate) struct SurvivalTimeWiggleGeometry {
     pub(crate) basis_d2: Array2<f64>,
     pub(crate) basis_d3: Array2<f64>,
     pub(crate) basis_d4: Array2<f64>,
-    pub(crate) basis_d5: Array2<f64>,
     pub(crate) dq_dq0: Array1<f64>,
     pub(crate) d2q_dq02: Array1<f64>,
     pub(crate) d3q_dq03: Array1<f64>,
+    pub(crate) d4q_dq04: Array1<f64>,
+    pub(crate) d5q_dq05: Array1<f64>,
 }
 
 #[derive(Clone)]

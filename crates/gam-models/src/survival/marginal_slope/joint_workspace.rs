@@ -30,6 +30,10 @@ pub(crate) struct SurvivalMarginalSlopeExactNewtonJointHessianWorkspace {
     /// per workspace build.
     pub(crate) joint_log_likelihood: f64,
     pub(crate) joint_gradient: Array1<f64>,
+    /// Cached per-row primary gradient + Hessian for timewiggle directional
+    /// derivative reuse.  Built once during workspace construction so that
+    /// repeated directional-derivative calls do not recompute them.
+    pub(crate) eval_cache: Option<EvalCache>,
     /// Outer-only joint-Hessian directional-derivative options. The
     /// `outer_score_subsample` field is the row mask threaded through the
     /// `_with_options` directional-derivative helpers so the cached joint
@@ -47,6 +51,11 @@ impl SurvivalMarginalSlopeExactNewtonJointHessianWorkspace {
     ) -> Result<Self, String> {
         let (joint_hessian_operator, joint_hessian_diagonal, joint_log_likelihood, joint_gradient) =
             family.exact_newton_joint_hessian_operator(&block_states, &options)?;
+        let eval_cache = if family.flex_timewiggle_active() && !family.flex_active() {
+            Some(family.build_eval_cache(&block_states)?)
+        } else {
+            None
+        };
         Ok(Self {
             family,
             block_states,
@@ -54,6 +63,7 @@ impl SurvivalMarginalSlopeExactNewtonJointHessianWorkspace {
             joint_hessian_diagonal,
             joint_log_likelihood,
             joint_gradient,
+            eval_cache,
             options,
         })
     }
@@ -141,6 +151,19 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
                 )
                 .map(Some);
         }
+        if let Some(cache) = self.eval_cache.as_ref() {
+            return self
+                .family
+                .exact_newton_joint_hessian_directional_derivative_timewiggle_cached(
+                    &self.block_states,
+                    d_beta_flat,
+                    cache,
+                )
+                .map(|matrix| {
+                    Some(Arc::new(gam_problem::DenseMatrixHyperOperator { matrix })
+                        as Arc<dyn HyperOperator>)
+                });
+        }
         self.family
             .exact_newton_joint_hessian_directional_derivative(&self.block_states, d_beta_flat)
             .map(|result| {
@@ -155,6 +178,16 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
         &self,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
+        if let Some(cache) = self.eval_cache.as_ref() {
+            return self
+                .family
+                .exact_newton_joint_hessian_directional_derivative_timewiggle_cached(
+                    &self.block_states,
+                    d_beta_flat,
+                    cache,
+                )
+                .map(Some);
+        }
         self.family
             .exact_newton_joint_hessian_directional_derivative(&self.block_states, d_beta_flat)
     }
@@ -214,8 +247,7 @@ impl SurvivalMarginalSlopePsiWorkspace {
         options: BlockwiseFitOptions,
     ) -> Result<Self, String> {
         family.family_hyper.validate_layout(&hyper_layout)?;
-        // The FLEX program and the ζ composition of a time wiggle build their own rows.
-        let cache = if family.flex_active() || family.flex_timewiggle_active() {
+        let cache = if family.flex_active() {
             None
         } else {
             Some(family.build_eval_cache(&block_states)?)
@@ -633,26 +665,8 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
                     psi_j,
                     &self.options,
                 ),
-            (Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)), None) => self
-                .family
-                .baseline_design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
-                    &self.block_states,
-                    self.hyper_layout.design_derivative_blocks(),
-                    axis,
-                    psi_j,
-                    &self.options,
-                ),
-            (None, Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis))) => self
-                .family
-                .baseline_design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
-                    &self.block_states,
-                    self.hyper_layout.design_derivative_blocks(),
-                    axis,
-                    psi_i,
-                    &self.options,
-                ),
             _ => Err(format!(
-                "survival marginal-slope psi pair ({psi_i}, {psi_j}) touches log sigma, which has no exact third information derivative"
+                "survival marginal-slope psi pair ({psi_i}, {psi_j}) has an exact third information derivative only when both axes are baseline-chart coordinates or both are design axes"
             )),
         }
     }

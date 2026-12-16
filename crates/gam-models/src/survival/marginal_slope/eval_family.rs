@@ -413,11 +413,7 @@ impl SurvivalMarginalSlopeFamily {
         // A time wiggle moves the chart through the ζ composition in one row program (gam#3061).
         if self.timewiggle_zeta_available() {
             return self
-                .timewiggle_psi_terms(
-                    block_states,
-                    &ZetaCoordinate::Baseline(axis),
-                    &self.rigid_third_row_weights(options),
-                )
+                .timewiggle_baseline_psi_terms(block_states, axis, options)
                 .map(Some);
         }
         let use_flex = self.effective_flex_active(block_states)? || self.flex_timewiggle_active();
@@ -472,12 +468,7 @@ impl SurvivalMarginalSlopeFamily {
         // A time wiggle moves the chart through the ζ composition in one row program (gam#3304).
         if self.timewiggle_zeta_available() {
             return self
-                .timewiggle_psi_pair_terms(
-                    block_states,
-                    &ZetaCoordinate::Baseline(axis),
-                    &ZetaCoordinate::Baseline(other_axis),
-                    &self.rigid_third_row_weights(options),
-                )
+                .timewiggle_baseline_psi_second_order_terms(block_states, axis, other_axis, options)
                 .map(Some);
         }
         let use_flex = self.effective_flex_active(block_states)? || self.flex_timewiggle_active();
@@ -636,16 +627,15 @@ impl SurvivalMarginalSlopeFamily {
         // A time wiggle moves both the chart and the design through the ζ composition in one row
         // program (gam#3304).
         if self.timewiggle_zeta_available() {
-            let design = self
-                .zeta_design_coordinate(derivative_blocks, design_psi_index)?
-                .ok_or_else(missing_block)?;
             return self
-                .timewiggle_psi_pair_terms(
+                .timewiggle_baseline_design_psi_second_order_terms(
                     block_states,
-                    &design,
-                    &ZetaCoordinate::Baseline(baseline_axis),
-                    &self.rigid_third_row_weights(options),
-                )
+                    derivative_blocks,
+                    baseline_axis,
+                    design_psi_index,
+                    options,
+                )?
+                .ok_or_else(missing_block)
                 .map(Some);
         }
         let use_flex = self.effective_flex_active(block_states)? || self.flex_timewiggle_active();
@@ -722,13 +712,8 @@ impl SurvivalMarginalSlopeFamily {
         // A time wiggle moves the chart through the ζ composition in one row program (gam#3304).
         if self.timewiggle_zeta_available() {
             return self
-                .timewiggle_psi_pair_terms(
-                    block_states,
-                    &ZetaCoordinate::Baseline(axis),
-                    &ZetaCoordinate::Coefficient(d_beta_flat),
-                    &self.rigid_third_row_weights(options),
-                )
-                .map(|terms| Some(terms.hessian_psi_psi));
+                .timewiggle_baseline_psi_hessian_drift(block_states, axis, d_beta_flat, options)
+                .map(Some);
         }
         let use_flex = self.effective_flex_active(block_states)? || self.flex_timewiggle_active();
         let (_, _, operator) = if use_flex {
@@ -783,9 +768,9 @@ impl SurvivalMarginalSlopeFamily {
         if !self.timewiggle_zeta_available() {
             return Ok(None);
         }
-        self.timewiggle_hessian_all_beta_axes(
+        self.timewiggle_baseline_psi_hessian_all_beta_axes(
             block_states,
-            &ZetaCoordinate::Baseline(axis),
+            axis,
             &self.rigid_third_row_weights(options),
         )
         .map(Some)
@@ -1028,10 +1013,10 @@ impl SurvivalMarginalSlopeFamily {
         let d_beta = self.finite_flat_direction(block_states, d_beta_flat)?;
         let row_weights = self.rigid_third_row_weights(options);
         if self.timewiggle_zeta_fifth_available() {
-            return self.timewiggle_pair_hessian_all_beta_axes(
+            return self.timewiggle_baseline_psi_third_information_all_axes(
                 block_states,
-                &ZetaCoordinate::Baseline(axis),
-                &ZetaCoordinate::Coefficient(d_beta_flat),
+                axis,
+                d_beta_flat,
                 &row_weights,
             );
         }
@@ -1069,10 +1054,10 @@ impl SurvivalMarginalSlopeFamily {
     ) -> Result<Vec<Array2<f64>>, String> {
         let row_weights = self.rigid_third_row_weights(options);
         if self.timewiggle_zeta_fifth_available() {
-            return self.timewiggle_pair_hessian_all_beta_axes(
+            return self.timewiggle_baseline_psi_pair_third_information_all_axes(
                 block_states,
-                &ZetaCoordinate::Baseline(axis),
-                &ZetaCoordinate::Baseline(other_axis),
+                axis,
+                other_axis,
                 &row_weights,
             );
         }
@@ -1110,17 +1095,13 @@ impl SurvivalMarginalSlopeFamily {
         let d_beta = self.finite_flat_direction(block_states, d_beta_flat)?;
         let row_weights = self.rigid_third_row_weights(options);
         if self.timewiggle_zeta_fifth_available() {
-            let Some(design) = self.zeta_design_coordinate(derivative_blocks, psi_index)? else {
-                return Ok(None);
-            };
-            return self
-                .timewiggle_pair_hessian_all_beta_axes(
-                    block_states,
-                    &design,
-                    &ZetaCoordinate::Coefficient(d_beta_flat),
-                    &row_weights,
-                )
-                .map(Some);
+            return self.timewiggle_design_psi_third_information_all_axes(
+                block_states,
+                derivative_blocks,
+                psi_index,
+                d_beta_flat,
+                &row_weights,
+            );
         }
         self.require_rigid_third(
             block_states,
@@ -1151,15 +1132,13 @@ impl SurvivalMarginalSlopeFamily {
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         let row_weights = self.rigid_third_row_weights(options);
         if self.timewiggle_zeta_fifth_available() {
-            let (Some(design_i), Some(design_j)) = (
-                self.zeta_design_coordinate(derivative_blocks, psi_i)?,
-                self.zeta_design_coordinate(derivative_blocks, psi_j)?,
-            ) else {
-                return Ok(None);
-            };
-            return self
-                .timewiggle_pair_hessian_all_beta_axes(block_states, &design_i, &design_j, &row_weights)
-                .map(Some);
+            return self.timewiggle_design_psi_pair_third_information_all_axes(
+                block_states,
+                derivative_blocks,
+                psi_i,
+                psi_j,
+                &row_weights,
+            );
         }
         self.require_rigid_third(block_states, "design-pair third information derivative")?;
         in_slope_frame!(self, P, Frame, {
@@ -1171,35 +1150,6 @@ impl SurvivalMarginalSlopeFamily {
                     &row_weights,
                 )
         })
-    }
-
-    /// `{D_β_a ∂²_θψ H}` along every coefficient axis `a` for a baseline-chart coordinate `θ` and a
-    /// design ψ, which the ζ composition of `timewiggle_third` serves under a time wiggle.
-    pub(crate) fn baseline_design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        baseline_axis: usize,
-        design_psi_index: usize,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if !self.timewiggle_zeta_fifth_available() {
-            return Err(
-                "survival marginal-slope baseline-by-design third information derivative is served \
-                 under a time wiggle only"
-                    .to_string(),
-            );
-        }
-        let Some(design) = self.zeta_design_coordinate(derivative_blocks, design_psi_index)? else {
-            return Ok(None);
-        };
-        self.timewiggle_pair_hessian_all_beta_axes(
-            block_states,
-            &design,
-            &ZetaCoordinate::Baseline(baseline_axis),
-            &self.rigid_third_row_weights(options),
-        )
-        .map(Some)
     }
 
     /// A flat coefficient direction as a finite contiguous slice of the joint width.
