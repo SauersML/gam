@@ -1,14 +1,14 @@
 //! [`DesignMatrix`](super::DesignMatrix), the dense-or-sparse design a fit is given.
 
 use crate::faer_ndarray::{
-    CrossprodAccum, CrossprodStructure, fast_atv, fast_av, pool_parallelism,
+    CrossprodAccum, CrossprodStructure, fast_atv, pool_parallelism,
     stream_weighted_crossprod_into,
 };
 use super::block_design::{BlockDesignOperator, DesignBlock};
 use super::dense_design::DenseDesignMatrix;
 use super::gram::{
-    certify_signed_weights, dense_diag_gram_view, dense_transpose_weighted_response_view,
-    sparse_csr_diag_gram, sparse_csr_weighted_xtwx, streaming_sparse_csc_xt_diag_x,
+    certify_signed_weights, dense_diag_gram, sparse_diag_gram, sparse_matvec,
+    sparse_transpose_matvec, sparse_xt_diag_x, streaming_sparse_csc_xt_diag_x,
 };
 use super::materialize::{
     dense_materialization_chunk_rows, governed_dense_operator_to_dense_by_chunks,
@@ -16,6 +16,7 @@ use super::materialize::{
 };
 use super::operator::{
     DenseDesignOperator, LinearOperator, certified_quadratic_form_diag, sequential_matmul_into,
+    weighted_normal_product,
 };
 use super::sparse_design::SparseDesignMatrix;
 use super::weights::FiniteSignedWeightsView;
@@ -70,22 +71,7 @@ impl LinearOperator for DesignMatrix {
     fn apply(&self, vector: &Array1<f64>) -> Array1<f64> {
         match self {
             Self::Dense(matrix) => matrix.apply(vector),
-            Self::Sparse(matrix) => {
-                let mut output = Array1::<f64>::zeros(matrix.nrows());
-                let (symbolic, values) = matrix.parts();
-                let col_ptr = symbolic.col_ptr();
-                let row_idx = symbolic.row_idx();
-                for col in 0..matrix.ncols() {
-                    let start = col_ptr[col];
-                    let end = col_ptr[col + 1];
-                    let x = vector[col];
-                    for idx in start..end {
-                        let row = row_idx[idx];
-                        output[row] += values[idx] * x;
-                    }
-                }
-                output
-            }
+            Self::Sparse(matrix) => sparse_matvec(matrix, vector),
         }
     }
 
@@ -96,90 +82,16 @@ impl LinearOperator for DesignMatrix {
         penalty: Option<&Array2<f64>>,
         ridge: f64,
     ) -> Array1<f64> {
-        assert_eq!(
-            weights.len(),
-            self.nrows(),
-            "DesignMatrix::apply_weighted_normal weight length mismatch"
-        );
-        assert_eq!(
-            vector.len(),
-            self.ncols(),
-            "DesignMatrix::apply_weighted_normal vector length mismatch"
-        );
-        let weights_view = weights.view();
         match self {
             Self::Dense(matrix) => matrix.apply_weighted_normal(weights, vector, penalty, ridge),
-            Self::Sparse(_) => {
-                let sparse = self
-                    .as_sparse()
-                    .expect("DesignMatrix::Sparse must expose sparse view");
-                let mut out = if let Some(csr) = sparse.to_csr_arc() {
-                    let sym = csr.symbolic();
-                    let row_ptr = sym.row_ptr();
-                    let col_idx = sym.col_idx();
-                    let vals = csr.val();
-                    let mut fused = Array1::<f64>::zeros(self.ncols());
-                    for i in 0..self.nrows() {
-                        let wi = weights_view[i];
-                        if wi == 0.0 {
-                            continue;
-                        }
-                        let start = row_ptr[i];
-                        let end = row_ptr[i + 1];
-                        let mut row_dot = 0.0_f64;
-                        for ptr in start..end {
-                            row_dot += vals[ptr] * vector[col_idx[ptr]];
-                        }
-                        if row_dot == 0.0 {
-                            continue;
-                        }
-                        let scaled = wi * row_dot;
-                        for ptr in start..end {
-                            fused[col_idx[ptr]] += vals[ptr] * scaled;
-                        }
-                    }
-                    fused
-                } else {
-                    let xv = self.apply(vector);
-                    let mut weighted_xv = xv;
-                    for i in 0..weighted_xv.len() {
-                        weighted_xv[i] *= weights_view[i];
-                    }
-                    self.apply_transpose(&weighted_xv)
-                };
-                if let Some(pen) = penalty {
-                    out += &fast_av(pen, vector);
-                }
-                if ridge > 0.0 {
-                    for j in 0..out.len() {
-                        out[j] += ridge * vector[j];
-                    }
-                }
-                out
-            }
+            Self::Sparse(_) => weighted_normal_product(self, weights, vector, penalty, ridge),
         }
     }
 
     fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
         match self {
             Self::Dense(matrix) => matrix.apply_transpose(vector),
-            Self::Sparse(matrix) => {
-                let mut output = Array1::<f64>::zeros(matrix.ncols());
-                let (symbolic, values) = matrix.parts();
-                let col_ptr = symbolic.col_ptr();
-                let row_idx = symbolic.row_idx();
-                for col in 0..matrix.ncols() {
-                    let mut acc = 0.0;
-                    let start = col_ptr[col];
-                    let end = col_ptr[col + 1];
-                    for idx in start..end {
-                        let row = row_idx[idx];
-                        acc += values[idx] * vector[row];
-                    }
-                    output[col] = acc;
-                }
-                output
-            }
+            Self::Sparse(matrix) => sparse_transpose_matvec(matrix, |row| vector[row]),
         }
     }
 
@@ -248,41 +160,14 @@ impl LinearOperator for DesignMatrix {
                 let csr = xs
                     .to_csr_arc()
                     .ok_or_else(|| "failed to obtain CSR view in xt_diag_x".to_string())?;
-                let sym = csr.symbolic();
-                Ok(sparse_csr_weighted_xtwx(
-                    sym.row_ptr(),
-                    sym.col_idx(),
-                    csr.val(),
-                    n,
-                    p,
-                    weights.view(),
-                ))
+                Ok(sparse_xt_diag_x(&csr, weights.view()))
             }
         }
     }
 
     fn diag_gram(&self, weights: &Array1<f64>) -> Result<Array1<f64>, String> {
-        certify_signed_weights("DesignMatrix::diag_gram", weights, self.nrows())?;
-        let p = self.ncols();
-        match self {
-            Self::Dense(x) => x.diag_gram(weights),
-            Self::Sparse(xs) => {
-                let csr = xs
-                    .to_csr_arc()
-                    .ok_or_else(|| "failed to obtain CSR view in diag_gram".to_string())?;
-                let sym = csr.symbolic();
-                Ok(sparse_csr_diag_gram(
-                    sym.row_ptr(),
-                    sym.col_idx(),
-                    csr.val(),
-                    self.nrows(),
-                    p,
-                    weights.view(),
-                ))
-            }
-        }
+        self.diag_gram_view(weights.view())
     }
-
 }
 
 impl DenseDesignOperator for DesignMatrix {
@@ -305,27 +190,7 @@ impl DenseDesignOperator for DesignMatrix {
         certify_signed_weights("DesignMatrix::compute_xtwy", weights, self.nrows())?;
         match self {
             Self::Dense(x) => x.compute_xtwy(weights, y),
-            Self::Sparse(xs) => {
-                let csr = xs
-                    .as_ref()
-                    .to_row_major()
-                    .map_err(|_| "failed to obtain CSR view in compute_xtwy".to_string())?;
-                let sym = csr.symbolic();
-                let row_ptr = sym.row_ptr();
-                let col_idx = sym.col_idx();
-                let vals = csr.val();
-                let mut out = Array1::<f64>::zeros(xs.ncols());
-                for i in 0..xs.nrows() {
-                    let scaled = weights[i] * y[i];
-                    if scaled == 0.0 {
-                        continue;
-                    }
-                    for idx in row_ptr[i]..row_ptr[i + 1] {
-                        out[col_idx[idx]] += vals[idx] * scaled;
-                    }
-                }
-                Ok(out)
-            }
+            Self::Sparse(xs) => Ok(sparse_transpose_matvec(xs, |row| weights[row] * y[row])),
         }
     }
 
@@ -1394,22 +1259,7 @@ impl DesignMatrix {
         match self {
             Self::Dense(DenseDesignMatrix::Materialized(matrix)) => fast_atv(matrix, &vector),
             Self::Dense(DenseDesignMatrix::Lazy(op)) => op.apply_transpose(&vector.to_owned()),
-            Self::Sparse(matrix) => {
-                let mut output = Array1::<f64>::zeros(matrix.ncols());
-                let (symbolic, values) = matrix.parts();
-                let col_ptr = symbolic.col_ptr();
-                let row_idx = symbolic.row_idx();
-                for col in 0..matrix.ncols() {
-                    let mut acc = 0.0;
-                    let start = col_ptr[col];
-                    let end = col_ptr[col + 1];
-                    for idx in start..end {
-                        acc += values[idx] * vector[row_idx[idx]];
-                    }
-                    output[col] = acc;
-                }
-                output
-            }
+            Self::Sparse(matrix) => sparse_transpose_matvec(matrix, |row| vector[row]),
         }
     }
 
@@ -1425,23 +1275,14 @@ impl DesignMatrix {
             .map_err(|reason| format!("DesignMatrix::diag_gram_view: {reason}"))?;
         match self {
             Self::Dense(DenseDesignMatrix::Materialized(matrix)) => {
-                Ok(dense_diag_gram_view(matrix, weights))
+                Ok(dense_diag_gram(matrix, weights))
             }
             Self::Dense(DenseDesignMatrix::Lazy(op)) => op.diag_gram(&weights.to_owned()),
             Self::Sparse(xs) => {
-                let p = xs.ncols();
                 let csr = xs
                     .to_csr_arc()
                     .ok_or_else(|| "failed to obtain CSR view in diag_gram".to_string())?;
-                let sym = csr.symbolic();
-                Ok(sparse_csr_diag_gram(
-                    sym.row_ptr(),
-                    sym.col_idx(),
-                    csr.val(),
-                    xs.nrows(),
-                    p,
-                    weights,
-                ))
+                Ok(sparse_diag_gram(&csr, weights))
             }
         }
     }
@@ -1463,32 +1304,12 @@ impl DesignMatrix {
             .map_err(|reason| format!("DesignMatrix::compute_xtwy_view: {reason}"))?;
         match self {
             Self::Dense(DenseDesignMatrix::Materialized(matrix)) => {
-                Ok(dense_transpose_weighted_response_view(matrix, weights, y))
+                Ok(fast_atv(matrix, &(&weights * &y)))
             }
             Self::Dense(DenseDesignMatrix::Lazy(op)) => {
                 op.compute_xtwy(&weights.to_owned(), &y.to_owned())
             }
-            Self::Sparse(xs) => {
-                let csr = xs
-                    .as_ref()
-                    .to_row_major()
-                    .map_err(|_| "failed to obtain CSR view in compute_xtwy".to_string())?;
-                let sym = csr.symbolic();
-                let row_ptr = sym.row_ptr();
-                let col_idx = sym.col_idx();
-                let vals = csr.val();
-                let mut out = Array1::<f64>::zeros(xs.ncols());
-                for i in 0..xs.nrows() {
-                    let scaled = weights[i] * y[i];
-                    if scaled == 0.0 {
-                        continue;
-                    }
-                    for idx in row_ptr[i]..row_ptr[i + 1] {
-                        out[col_idx[idx]] += vals[idx] * scaled;
-                    }
-                }
-                Ok(out)
-            }
+            Self::Sparse(xs) => Ok(sparse_transpose_matvec(xs, |row| weights[row] * y[row])),
         }
     }
 

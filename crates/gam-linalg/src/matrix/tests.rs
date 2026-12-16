@@ -45,12 +45,13 @@ fn row_reductions_carry_the_same_words_at_every_pool_width() {
     let matrix_words = |a: &Array2<f64>| a.iter().map(|v| v.to_bits()).collect::<Vec<u64>>();
     assert_pool_width_invariant(
         "weighted_crossprod_dense",
-        || super::gram::weighted_crossprod_dense_view(&left, dense_weights.view(), &right),
+        || super::gram::weighted_crossprod_dense(&left, &dense_weights, &right).expect("product"),
         matrix_words,
     );
-    let chunked = super::gram::weighted_crossprod_dense_view(&left, dense_weights.view(), &right);
-    let serial =
-        super::gram::weighted_crossprod_dense_rows(&left, dense_weights.view(), &right, 0..60_000);
+    let chunked =
+        super::gram::weighted_crossprod_dense(&left, &dense_weights, &right).expect("product");
+    let scaled = &right * &dense_weights.view().insert_axis(ndarray::Axis(1));
+    let serial = left.t().dot(&scaled);
     let err = (&chunked - &serial)
         .iter()
         .fold(0.0_f64, |m, v| m.max(v.abs()));
@@ -59,29 +60,53 @@ fn row_reductions_carry_the_same_words_at_every_pool_width() {
         "chunked dense reduction drifted {err:e} from one serial pass"
     );
 
-    // Four entries per row at shifting columns: a banded CSR.
-    let mut row_ptr = Vec::with_capacity(n + 1);
-    let mut col_idx = Vec::with_capacity(4 * n);
-    let mut vals = Vec::with_capacity(4 * n);
-    row_ptr.push(0);
-    for i in 0..n {
-        let first = (i * 3) % (p - 4);
-        for k in 0..4 {
-            col_idx.push(first + k);
-            vals.push(((i + 17 * k) % 23) as f64 / 23.0 - 0.3);
-        }
-        row_ptr.push(col_idx.len());
+    // Four entries per row at shifting columns: banded, so the products take the
+    // sparse kernels rather than densifying.
+    let entries: Vec<Triplet<usize, usize, f64>> = (0..n)
+        .flat_map(|i| {
+            let first = (i * 3) % (p - 4);
+            (0..4).map(move |k| Triplet::new(i, first + k, ((i + 17 * k) % 23) as f64 / 23.0 - 0.3))
+        })
+        .collect();
+    let sparse = SparseColMat::try_new_from_triplets(n, p, &entries).expect("banded design");
+    let mut dense = Array2::<f64>::zeros((n, p));
+    for entry in &entries {
+        dense[[entry.row, entry.col]] = entry.val;
     }
-    assert_pool_width_invariant(
-        "sparse_csr_weighted_xtwx",
-        || super::gram::sparse_csr_weighted_xtwx(&row_ptr, &col_idx, &vals, n, p, weights.view()),
-        matrix_words,
-    );
-    assert_pool_width_invariant(
-        "sparse_csr_diag_gram",
-        || super::gram::sparse_csr_diag_gram(&row_ptr, &col_idx, &vals, n, p, weights.view()),
-        |d: &Array1<f64>| d.iter().map(|v| v.to_bits()).collect(),
-    );
+    let sparse = DesignMatrix::from(sparse);
+    let beta = Array1::from_shape_fn(p, |j| (0.7 * j as f64).cos());
+    let vector_words = |v: &Array1<f64>| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>();
+    let gram = || sparse.diag_xtw_x(&weights).expect("gram");
+    let diagonal = || sparse.diag_gram(&weights).expect("diagonal");
+    let forward = || sparse.apply(&beta);
+    let backward = || sparse.apply_transpose(&weights);
+    let normal = || {
+        let finite = FiniteSignedWeightsView::try_from_array(&weights).expect("finite weights");
+        sparse.apply_weighted_normal(finite, &beta, None, 0.5)
+    };
+    let response = || sparse.compute_xtwy(&weights, &forward()).expect("response");
+    assert_pool_width_invariant("sparse gram", gram, matrix_words);
+    assert_pool_width_invariant("sparse diagonal", diagonal, vector_words);
+    assert_pool_width_invariant("sparse Xv", forward, vector_words);
+    assert_pool_width_invariant("sparse Xᵀv", backward, vector_words);
+    assert_pool_width_invariant("sparse XᵀWy", response, vector_words);
+
+    let weighted = &dense * &weights.view().insert_axis(ndarray::Axis(1));
+    let reference = dense.t().dot(&weighted);
+    let near = |got: &Array1<f64>, want: &Array1<f64>, label: &str| {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= 1e-9 * (1.0 + w.abs()), "{label}: {g} against {w}");
+        }
+    };
+    let got = gram();
+    for j in 0..p {
+        near(&got.column(j).to_owned(), &reference.column(j).to_owned(), "gram");
+    }
+    near(&diagonal(), &reference.diag().to_owned(), "diagonal");
+    near(&forward(), &dense.dot(&beta), "Xv");
+    near(&backward(), &dense.t().dot(&weights), "Xᵀv");
+    near(&response(), &reference.dot(&beta), "XᵀWy");
+    near(&normal(), &(reference.dot(&beta) + 0.5 * &beta), "normal product");
 }
 
 #[test]
@@ -118,8 +143,7 @@ use super::{
     RowwiseKroneckerOperator, SparseDesignMatrix, TensorProductDesignOperator,
 };
 use super::gram::{
-    dense_transpose_weighted_response, streaming_sparse_csc_xt_diag_x,
-    weighted_crossprod_dense_view,
+    streaming_sparse_csc_xt_diag_x, weighted_crossprod_dense,
 };
 use super::materialize::dense_operator_to_dense_by_chunks;
 use super::operator::certified_quadratic_form_diag;
@@ -178,7 +202,7 @@ impl LinearOperator for ChunkOnlyOperator {
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
         let dense = dense_operator_to_dense_by_chunks(self).map_err(|err| err.to_string())?;
         let psd = PsdWeightsView::try_new(weights.view())?;
-        Ok(weighted_crossprod_dense_view(&dense, psd.view(), &dense))
+        weighted_crossprod_dense(&dense, &psd.view().to_owned(), &dense)
     }
 }
 
@@ -1161,36 +1185,6 @@ fn solve_system_stabilizes_indefinite_penalty_and_returns_finite_solution() {
     assert!(beta.iter().all(|v| v.is_finite()));
     assert!((beta[0] - 2.0).abs() < 1e-10);
     assert!(beta[1].abs() < 1e-8);
-}
-
-#[test]
-fn compute_xtwy_dense_allocationfree_matches_matvec() {
-    let n = 2_000usize;
-    let p = 64usize;
-    let mut x = Array2::<f64>::zeros((n, p));
-    let mut y = Array1::<f64>::zeros(n);
-    let mut w = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        y[i] = ((i % 17) as f64 - 8.0) * 0.1;
-        w[i] = 0.25 + ((i % 11) as f64) * 0.05;
-        for j in 0..p {
-            x[[i, j]] = (((i * 13 + j * 7) % 97) as f64) / 97.0;
-        }
-    }
-
-    let reference = {
-        let wy = Array1::from_shape_fn(n, |i| y[i] * w[i]);
-        fast_atv(&x, &wy)
-    };
-    let fused = dense_transpose_weighted_response(&x, &w, &y, None);
-    for j in 0..p {
-        assert!(
-            (reference[j] - fused[j]).abs() < 1e-10,
-            "mismatch at column {j}: ref={} fused={}",
-            reference[j],
-            fused[j]
-        );
-    }
 }
 
 #[test]

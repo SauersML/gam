@@ -303,16 +303,8 @@ impl SymmetricMatrix {
 /// This is the observed-Hessian / non-canonical-link route: the input `diag`
 /// may contain negative entries when the working curvature is not guaranteed
 /// PSD (e.g. binomial + cloglog, Gamma + identity, any IRLS step that uses
-/// the true Hessian rather than the Fisher information). All internal kernels
-/// — `stream_weighted_crossprod_into`, `streaming_sparse_csc_xt_diag_x`, and
-/// the sparse-row accumulator — preserve the sign of the weights; only the
-/// PSD-precondition kernels in this module (`sparse_csr_weighted_xtwx_rows`,
-/// `weighted_crossprod_dense_rows`, `dense_diag_gram_view`) clip / assert
-/// nonneg, and none of them is reachable from this entry.
-///
-/// The sign character is encoded in the argument type: `xt_diag_x_signed` takes a
-/// `FiniteSignedWeightsView<'_>`, which performs a deterministic one-time
-/// certificate at its construction site.
+/// the true Hessian rather than the Fisher information). Every kernel keeps the
+/// sign of the weights.
 pub fn xt_diag_x_signed(
     design: &DesignMatrix,
     diag: FiniteSignedWeightsView<'_>,
@@ -529,12 +521,11 @@ fn xt_diag_x_symmetric(
             // same at every pool width. (Chunks sized from the pool width made
             // them follow `RAYON_NUM_THREADS`.)
             let avg_row_nnz = vals.len().checked_div(n).unwrap_or(0);
-            let min_parallel_work = SPARSE_ROW_PARALLEL_MIN_FLOPS.min(usize::MAX as u64) as usize;
             let acc = match crate::parallel::row_reduction_chunk_rows(
                 n,
                 avg_row_nnz.saturating_mul(avg_row_nnz),
                 acc_template.values.len(),
-                min_parallel_work,
+                SPARSE_ROW_PARALLEL_MIN_FLOPS,
             ) {
                 None => {
                     let mut acc = acc_template.empty_clone();

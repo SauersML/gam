@@ -4,15 +4,14 @@ use crate::faer_ndarray::{
     CrossprodAccum, CrossprodStructure, fast_ab, fast_atv, fast_av, pool_parallelism,
     stream_weighted_crossprod_into,
 };
-use super::gram::{
-    DENSE_ROW_PARALLEL_MIN_NP, certify_signed_weights, dense_transpose_weighted_response,
-};
+use super::gram::{certify_signed_weights, dense_diag_gram};
 use super::materialize::{
     dense_operator_to_dense_by_chunks, enforce_operator_materialization_policy,
     panic_or_error_if_large_scale_mode_and_to_dense_called_with_policy,
 };
 use super::operator::{
     DenseDesignOperator, LinearOperator, certified_quadratic_form_diag, sequential_matmul_into,
+    weighted_normal_product,
 };
 use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::{
@@ -377,48 +376,7 @@ impl LinearOperator for DenseDesignMatrix {
         // curvature; solve-level stabilization owns positive-definiteness.
         certify_signed_weights("DenseDesignMatrix::diag_gram", weights, self.nrows())?;
         match self {
-            Self::Materialized(matrix) => {
-                let n = matrix.nrows();
-                let p = matrix.ncols();
-                if (n as u64) * (p as u64) < DENSE_ROW_PARALLEL_MIN_NP {
-                    let mut diag = Array1::<f64>::zeros(p);
-                    for i in 0..n {
-                        let wi = weights[i];
-                        if wi == 0.0 {
-                            continue;
-                        }
-                        for j in 0..p {
-                            let xij = matrix[[i, j]];
-                            diag[j] += wi * xij * xij;
-                        }
-                    }
-                    return Ok(diag);
-                }
-                // Deterministic parallel row reduction (length-only pairwise
-                // tree; see the standard-layout path above).
-                let diag = crate::pairwise_reduce::par_deterministic_block_fold(
-                    n,
-                    |range: core::ops::Range<usize>| {
-                        let mut acc = Array1::<f64>::zeros(p);
-                        for i in range {
-                            let wi = weights[i];
-                            if wi != 0.0 {
-                                for j in 0..p {
-                                    let xij = matrix[[i, j]];
-                                    acc[j] += wi * xij * xij;
-                                }
-                            }
-                        }
-                        acc
-                    },
-                    |mut a, b| {
-                        a += &b;
-                        a
-                    },
-                )
-                .unwrap_or_else(|| Array1::<f64>::zeros(p));
-                Ok(diag)
-            }
+            Self::Materialized(matrix) => Ok(dense_diag_gram(matrix, weights.view())),
             Self::Lazy(op) => op.diag_gram(weights),
         }
     }
@@ -430,85 +388,9 @@ impl LinearOperator for DenseDesignMatrix {
         penalty: Option<&Array2<f64>>,
         ridge: f64,
     ) -> Array1<f64> {
-        assert_eq!(
-            weights.len(),
-            self.nrows(),
-            "DenseDesignMatrix::apply_weighted_normal weight length mismatch"
-        );
-        assert_eq!(
-            vector.len(),
-            self.ncols(),
-            "DenseDesignMatrix::apply_weighted_normal vector length mismatch"
-        );
-        // Exact signed normal product.  PCG callers ordinarily provide Fisher
-        // weights, while observed-Hessian callers may provide negative rows;
-        // definiteness is a property of the assembled/stabilized global matrix,
-        // not something this row-linear kernel manufactures by projection.
-        let weights_view = weights.view();
         match self {
-            Self::Materialized(matrix) => {
-                let n = matrix.nrows();
-                let p = matrix.ncols();
-                let mut out = if (n as u64) * (p as u64) < DENSE_ROW_PARALLEL_MIN_NP {
-                    let mut out = Array1::<f64>::zeros(p);
-                    for i in 0..n {
-                        let wi = weights_view[i];
-                        if wi == 0.0 {
-                            continue;
-                        }
-                        let mut row_dot = 0.0_f64;
-                        for j in 0..p {
-                            row_dot += matrix[[i, j]] * vector[j];
-                        }
-                        if row_dot == 0.0 {
-                            continue;
-                        }
-                        let scaled = wi * row_dot;
-                        for j in 0..p {
-                            out[j] += scaled * matrix[[i, j]];
-                        }
-                    }
-                    out
-                } else {
-                    // Deterministic parallel row reduction (length-only
-                    // pairwise tree; see diag_gram above).
-                    crate::pairwise_reduce::par_deterministic_block_fold(
-                        n,
-                        |range: core::ops::Range<usize>| {
-                            let mut acc = Array1::<f64>::zeros(p);
-                            for i in range {
-                                let wi = weights_view[i];
-                                if wi != 0.0 {
-                                    let mut row_dot = 0.0_f64;
-                                    for j in 0..p {
-                                        row_dot += matrix[[i, j]] * vector[j];
-                                    }
-                                    if row_dot != 0.0 {
-                                        let scaled = wi * row_dot;
-                                        for j in 0..p {
-                                            acc[j] += scaled * matrix[[i, j]];
-                                        }
-                                    }
-                                }
-                            }
-                            acc
-                        },
-                        |mut a, b| {
-                            a += &b;
-                            a
-                        },
-                    )
-                    .unwrap_or_else(|| Array1::<f64>::zeros(p))
-                };
-                if let Some(pen) = penalty {
-                    out += &fast_av(pen, vector);
-                }
-                if ridge > 0.0 {
-                    for j in 0..p {
-                        out[j] += ridge * vector[j];
-                    }
-                }
-                out
+            Self::Materialized(_) => {
+                weighted_normal_product(self, weights, vector, penalty, ridge)
             }
             Self::Lazy(op) => op.apply_weighted_normal(weights, vector, penalty, ridge),
         }
@@ -526,9 +408,7 @@ impl DenseDesignOperator for DenseDesignMatrix {
         }
         certify_signed_weights("DenseDesignMatrix::compute_xtwy", weights, self.nrows())?;
         match self {
-            Self::Materialized(matrix) => {
-                Ok(dense_transpose_weighted_response(matrix, weights, y, None))
-            }
+            Self::Materialized(matrix) => Ok(fast_atv(matrix, &(weights * y))),
             Self::Lazy(op) => op.compute_xtwy(weights, y),
         }
     }

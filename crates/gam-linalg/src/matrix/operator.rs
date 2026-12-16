@@ -24,6 +24,28 @@ pub(super) const OPERATOR_ROW_CHUNK_SIZE: usize = 256;
 /// factorization can take over.
 const MATRIX_FREE_PCG_MAX_ITER: usize = 2000;
 
+/// `(XᵀWX + penalty + ridge·I)·vector`, streamed as `Xᵀ(W(X·vector))`.
+pub(super) fn weighted_normal_product<O: LinearOperator + ?Sized>(
+    op: &O,
+    weights: FiniteSignedWeightsView<'_>,
+    vector: &Array1<f64>,
+    penalty: Option<&Array2<f64>>,
+    ridge: f64,
+) -> Array1<f64> {
+    assert_eq!(weights.len(), op.nrows(), "weighted normal product weight length mismatch");
+    assert_eq!(vector.len(), op.ncols(), "weighted normal product vector length mismatch");
+    let mut weighted = op.apply(vector);
+    weighted *= &weights.view();
+    let mut out = op.apply_transpose(&weighted);
+    if let Some(pen) = penalty {
+        out += &fast_av(pen, vector);
+    }
+    if ridge > 0.0 {
+        out.scaled_add(ridge, vector);
+    }
+    out
+}
+
 struct PenalizedWeightedNormalOperator<'a, O: LinearOperator + ?Sized> {
     operator: &'a O,
     weights: &'a Array1<f64>,
@@ -406,31 +428,7 @@ pub trait LinearOperator {
         penalty: Option<&Array2<f64>>,
         ridge: f64,
     ) -> Array1<f64> {
-        assert_eq!(
-            weights.len(),
-            self.nrows(),
-            "apply_weighted_normal weight length mismatch"
-        );
-        assert_eq!(
-            vector.len(),
-            self.ncols(),
-            "apply_weighted_normal vector length mismatch"
-        );
-        let weights = weights.view();
-        let xv = self.apply(vector);
-        let mut weighted_xv = xv;
-        for i in 0..weighted_xv.len() {
-            weighted_xv[i] *= weights[i];
-        }
-        let mut out = self.apply_transpose(&weighted_xv);
-        if let Some(pen) = penalty {
-            out += &fast_av(pen, vector);
-        }
-        if ridge > 0.0 {
-            // BLAS axpy: out += ridge * vector, no temporary allocation.
-            out.scaled_add(ridge, vector);
-        }
-        out
+        weighted_normal_product(self, weights, vector, penalty, ridge)
     }
     /// Matrix-free PCG solve of the penalized weighted normal equations
     /// `(XᵀWX + S + ridge·I) β = rhs` within at most `max_products` products.
