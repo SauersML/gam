@@ -95,7 +95,7 @@ fn alo_rows(alo: SavedModelAloDiagnostics) -> Result<AloData, String> {
                 index,
                 leverage: diagnostics.leverage[index],
                 eta_tilde: diagnostics.eta_tilde[index].to_vec(),
-                standard_errors: diagnostics.alo_variance[index].mapv(f64::sqrt).to_vec(),
+                standard_errors: diagnostics.predictive_variance[index].mapv(f64::sqrt).to_vec(),
                 cook_distance: diagnostics.cook_distance[index],
             };
             let mut values = row.eta_tilde.iter().chain(&row.standard_errors);
@@ -544,15 +544,11 @@ fn add_smooths(
     if !spectra.is_empty() {
         report.measure_jet_spectra = spectra;
     }
-    for (term, realized) in spec
-        .smooth_terms
-        .iter()
-        .filter_map(|term| Some((term, design.smooth.terms.iter().find(|t| t.name == term.name)?)))
-    {
-        let Some(column) = single_axis(&term.basis) else {
+    for (name, range) in design.column_layout().smooth_ranges {
+        let term = spec.smooth_terms.iter().find(|term| term.name == name);
+        let Some(column) = term.and_then(|term| single_axis(&term.basis)) else {
             continue;
         };
-        let range = realized.coeff_range.clone();
         let mut coefficients = Array1::<f64>::zeros(design.design.ncols());
         coefficients.slice_mut(s![range.clone()]).assign(&fit.beta.slice(s![range]));
         let effect = design.design.dot(&coefficients);
@@ -560,11 +556,7 @@ fn add_smooths(
             table.values.column(column).iter().copied().zip(effect).collect();
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
         let (x, y) = points.into_iter().unzip();
-        report.smooth_plots.push(SmoothPlotData {
-            name: term.name.clone(),
-            x,
-            y,
-        });
+        report.smooth_plots.push(SmoothPlotData { name, x, y });
     }
     Ok(())
 }
@@ -699,10 +691,46 @@ fn measure_jet_implied_order(per_scale: &[(f64, f64)]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_data::encode_recordswith_inferred_schema;
     use gam_math::probability::normal_cdf;
+    use gam_models::fit_orchestration::FitConfig;
+    use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 
     fn rows(y: &[f64], mu: &[f64], weights: &[f64]) -> ObservedRows {
         observed_rows(y, mu, weights, None).expect("valid observed rows")
+    }
+
+    /// A smooth's curve is its own share of the linear predictor, which leaves the intercept and
+    /// the linear term.
+    #[test]
+    fn a_smooths_curve_is_its_share_of_the_linear_predictor() {
+        crate::test_support::init_parallelism();
+        let at = |row: usize| (row as f64 / 79.0, (1.9 * row as f64).sin());
+        let records = (0..80)
+            .map(|row| {
+                let (x, z) = at(row);
+                let y = 2.0 + 0.7 * z + (5.0 * x).sin() + 0.1 * (2.7 * row as f64).cos();
+                csv::StringRecord::from(vec![y.to_string(), x.to_string(), z.to_string()])
+            })
+            .collect();
+        let headers = ["y", "x", "z"].map(str::to_string).to_vec();
+        let table = encode_recordswith_inferred_schema(headers, records).expect("table");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            ..FitConfig::default()
+        };
+        let payload =
+            fit_formula_to_payload("y ~ z + s(x, k=8)".to_string(), &table, &config).expect("fit");
+        let model = FittedModel::from_payload(payload);
+        let report = saved_model_report(&model, "fit".to_string(), Some(&table)).expect("report");
+        assert_eq!(report.smooth_plots.len(), 1);
+        let beta = &saved_fit_result(&model).expect("fit").beta;
+        let point = predict_table(&model, &table, &PredictOptions::default()).expect("point");
+        let eta = point.column("linear_predictor").expect("linear predictor");
+        for (row, (eta, effect)) in eta.iter().zip(&report.smooth_plots[0].y).enumerate() {
+            let expected = eta - beta[0] - beta[1] * at(row).1;
+            assert!((effect - expected).abs() <= 1.0e-10, "row {row}: {effect} against {expected}");
+        }
     }
 
     #[test]
