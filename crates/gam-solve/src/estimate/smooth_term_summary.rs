@@ -110,6 +110,8 @@ pub fn smooth_term_summary_rows(
         (offset.coefficients + range.start)..(offset.coefficients + range.end)
     };
 
+    let random_effects: Vec<_> = design.exchangeable_ranges.iter().map(shift).collect();
+
     let mut rows = Vec::<SmoothTermSummary>::new();
 
     // The fit's GLOBAL penalty layout (and thus `penalty_block_trace`) opens with
@@ -222,7 +224,7 @@ pub fn smooth_term_summary_rows(
         let smooth_test = match (smooth_pvalue_unavailable(&term.shape), &score_fit) {
             (Some(reason), _) => Err(reason),
             (None, Err(reason)) => Err(*reason),
-            (None, Ok(score_fit)) => score_fit.test_term(term, global_range.clone()),
+            (None, Ok(score_fit)) => score_fit.test_term(term, global_range.clone(), &random_effects),
         };
         let (smooth_test, pvalue_unavailable) = match smooth_test {
             Ok(test) => (Some(test), None),
@@ -388,6 +390,7 @@ impl<'a> ScoreTestFit<'a> {
         &self,
         term: &SmoothTerm,
         coeff_range: std::ops::Range<usize>,
+        random_effects: &[std::ops::Range<usize>],
     ) -> Result<SmoothTestResult, SmoothPValueUnavailable> {
         let m = coeff_range.len();
         if term.active_penalties.is_empty() {
@@ -408,7 +411,7 @@ impl<'a> ScoreTestFit<'a> {
             }
             structural_penalties.push(matrix);
         }
-        self.test_coefficients(coeff_range, &structural_penalties)
+        self.test_coefficients(coeff_range, &structural_penalties, random_effects)
     }
 
     /// The score test of the saved coefficients `coeff_range`.
@@ -416,12 +419,14 @@ impl<'a> ScoreTestFit<'a> {
         &self,
         coeff_range: std::ops::Range<usize>,
         structural_penalties: &[Array2<f64>],
+        random_effects: &[std::ops::Range<usize>],
     ) -> Result<SmoothTestResult, SmoothPValueUnavailable> {
         let test = |mode: ArrayView1<'_, f64>,
                     working_score: ArrayView1<'_, f64>,
                     penalized_hessian: &Array2<f64>,
                     weighted_gram: &Array2<f64>,
-                    coeff_range: std::ops::Range<usize>| {
+                    coeff_range: std::ops::Range<usize>,
+                    random_effects: &[std::ops::Range<usize>]| {
             smooth_score_test_at_working_score(
                 SmoothScoreTestInput {
                     beta: mode,
@@ -429,6 +434,7 @@ impl<'a> ScoreTestFit<'a> {
                     weighted_gram,
                     coeff_range,
                     structural_penalties,
+                    random_effects,
                     scale: self.scale,
                 },
                 working_score,
@@ -442,13 +448,13 @@ impl<'a> ScoreTestFit<'a> {
                 &self.penalized_hessian,
                 &self.weighted_gram,
                 coeff_range,
+                random_effects,
             );
         };
         // The test runs on saved coefficients: the term's own, `β_R`, and as many others `β_K` as
-        // complete a frame. It projects the score with `X'WX` and the rest with `H`, so with any
-        // other complement the penalized effect of the rest leaks into the term. `K` is picked by
-        // pivoting on what the rows of `T` add beyond the term's; a coefficient the fit holds
-        // fixed is a zero row and never enters, and a square `T` gives the saved frame itself.
+        // complete a frame, so that a random effect among them is found again beside its prior. `K`
+        // is picked by pivoting on what the rows of `T` add beyond the term's; a coefficient the fit
+        // holds fixed is a zero row and never enters, and a square `T` gives the saved frame itself.
         if coeff_range.end > lift.nrows() {
             return Err(SmoothPValueUnavailable::FitCurvatureUnavailable);
         }
@@ -462,6 +468,7 @@ impl<'a> ScoreTestFit<'a> {
         }
         let m = coeff_range.len();
         let mut saved: Vec<usize> = coeff_range.collect();
+        let mut others = Vec::new();
         let (free, rank) = rrqr_nullspace_basis(&lift.select(Axis(0), &saved).t())
             .map_err(|_| SmoothPValueUnavailable::FitCurvatureUnavailable)?;
         if rank < m {
@@ -475,8 +482,13 @@ impl<'a> ScoreTestFit<'a> {
             if pivots.rank < free.ncols() {
                 return Err(SmoothPValueUnavailable::FitCurvatureUnavailable);
             }
-            saved.extend(pivots.column_permutation[..free.ncols()].iter().map(|&i| rest[i]));
+            others.extend(pivots.column_permutation[..free.ncols()].iter().map(|&i| rest[i]));
+            others.sort_unstable();
+            saved.extend(&others);
         }
+        let place = |i: usize| m + others.partition_point(|&other| other < i);
+        let random_effects: Vec<_> =
+            random_effects.iter().map(|range| place(range.start)..place(range.end)).collect();
         let rows = lift.select(Axis(0), &saved);
         let frame = least_squares(&rows, &Array2::eye(saved.len()));
         let mode = rows.dot(&*self.mode);
@@ -487,6 +499,7 @@ impl<'a> ScoreTestFit<'a> {
             &restrict(&self.penalized_hessian),
             &restrict(&self.weighted_gram),
             0..m,
+            &random_effects,
         )
     }
 }

@@ -5080,26 +5080,38 @@ mod assembly_inner_status_gate_tests {
     }
 
     fn score_test_p_value(fit: &UnifiedFitResult) -> f64 {
+        score_test_p_value_beside(fit, &[])
+    }
+
+    fn score_test_p_value_beside(
+        fit: &UnifiedFitResult,
+        random_effects: &[std::ops::Range<usize>],
+    ) -> f64 {
         let mut test = crate::estimate::smooth_term_summary::ScoreTestFit::of(fit)
             .expect("the fit carries its curvatures");
         test.scale = gam_terms::inference::smooth_score_test::ScoreTestScale::Known {
             covariance_scale: 1.0,
         };
-        test.test_coefficients(0..2, &[Array2::eye(2)])
+        test.test_coefficients(0..2, &[Array2::eye(2)], random_effects)
             .expect("the term is testable")
             .p_value
     }
 
     /// gam#3568: the test belongs to the saved coefficients. A gauge that ties a smooth to a
     /// penalized coefficient of another block, however strongly, and one that holds a further
-    /// coefficient fixed give the p-value of the fit expressed in the saved frame.
+    /// coefficient fixed give the p-value of the fit expressed in the saved frame, also when that
+    /// other coefficient is a random effect, which keeps its prior.
     #[test]
     fn the_score_test_does_not_depend_on_the_gauge_3568() {
         let gram = ndarray::array![[3.0, 0.5, 0.2], [0.5, 2.0, 0.1], [0.2, 0.1, 1.5]];
         let hessian = &gram + &(Array2::<f64>::eye(3) * 0.7);
         let saved = ndarray::array![0.3, -0.2, 1.0];
-        let expected = score_test_p_value(&identity_frame_fit(&saved, &hessian, &gram));
-        assert!(expected > 0.0 && expected < 1.0);
+        let last = 2..3;
+        let beside: [&[std::ops::Range<usize>]; 2] = [&[], std::slice::from_ref(&last)];
+        let in_saved_frame = identity_frame_fit(&saved, &hessian, &gram);
+        let expected = beside.map(|random| score_test_p_value_beside(&in_saved_frame, random));
+        assert!(expected.iter().all(|&p| p > 0.0 && p < 1.0));
+        assert!((expected[0] - expected[1]).abs() > 1e-4, "the prior of a random effect counts");
         for coupling in [-0.4, -5.0] {
             let mix = ndarray::array![[2.0, 1.0, coupling], [0.5, 1.0, 0.3], [0.0, 0.0, 1.0]];
             let first = (0.8 - coupling) / 1.5;
@@ -5118,11 +5130,14 @@ mod assembly_inner_status_gate_tests {
                 for (a, b) in fit.beta.iter().zip([0.3, -0.2, 1.0, 0.0]) {
                     assert!((a - b).abs() <= 1e-14, "{a} vs {b}");
                 }
-                let got = score_test_p_value(&fit);
-                assert!(
-                    (expected - got).abs() <= 1e-10,
-                    "coupling {coupling}, {fixed} fixed: {expected} vs {got}"
-                );
+                for (expected, random) in expected.iter().zip(beside) {
+                    let got = score_test_p_value_beside(&fit, random);
+                    assert!(
+                        (expected - got).abs() <= 1e-10,
+                        "coupling {coupling}, {fixed} fixed, random {}: {expected} vs {got}",
+                        random.len()
+                    );
+                }
             }
         }
     }
@@ -5165,7 +5180,7 @@ mod assembly_inner_status_gate_tests {
             let mut test = crate::estimate::smooth_term_summary::ScoreTestFit::of(&fit)
                 .expect("the face carries a working score");
             test.scale = known;
-            test.test_coefficients(0..1, &[Array2::eye(1)]).map(|test| test.p_value)
+            test.test_coefficients(0..1, &[Array2::eye(1)], &[]).map(|test| test.p_value)
         };
 
         let on_face = |form: &Array2<f64>| form.slice(ndarray::s![0..2, 0..2]).to_owned();
@@ -5175,6 +5190,7 @@ mod assembly_inner_status_gate_tests {
             weighted_gram: &on_face(&gram),
             coeff_range: 0..1,
             structural_penalties: &[Array2::eye(1)],
+            random_effects: &[],
             scale: known,
         })
         .expect("the model without the fixed coefficient is testable")
