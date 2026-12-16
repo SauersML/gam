@@ -164,7 +164,10 @@ pub fn predict_table(
     let rows = table.values.nrows();
     if model.predict_model_class() == PredictModelClass::Survival {
         let pass = SurvivalPass::new(model, table, &col_map, options)?;
-        let chunk = chunk_rows(saved_fit_result(model)?.beta.len());
+        // Every chunk factorizes the coefficient covariance, so it takes at least one row per
+        // coefficient.
+        let width = saved_fit_result(model)?.beta.len();
+        let chunk = chunk_rows(width).max(width);
         return in_row_chunks(rows, chunk, |rows| pass.predict(rows));
     }
     if (model.spline_scan.is_some() || model.residual_cascade.is_some())
@@ -319,16 +322,12 @@ pub(crate) fn in_row_chunks(
     Ok(whole)
 }
 
-/// Rows per chunk: as many as the library's working-memory target holds, and at least one per
-/// coefficient, so that the covariance factorization each chunk repeats stays below the cost of its
-/// rows' variances.
+/// Rows per chunk: as many as the library's working-memory target holds.
 pub(crate) fn chunk_rows(coefficients: usize) -> usize {
-    let width = coefficients.max(1);
     gam_runtime::resource::rows_for_target_bytes(
         gam_runtime::resource::ResourcePolicy::default_library().row_chunk_target_bytes,
-        width,
+        coefficients.max(1),
     )
-    .max(width)
 }
 
 /// What the predictor of a model reads at a table's rows, built for a range of them at a time.
@@ -565,4 +564,20 @@ fn exact_smoother_prediction(
         point_note: None,
         interval_method: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chunk_rows;
+    use gam_runtime::resource::ResourcePolicy;
+
+    /// A dense chunk of a wide design is no larger than one of a narrow design.
+    #[test]
+    fn a_chunk_of_rows_stays_within_the_memory_target_at_any_width() {
+        let target = ResourcePolicy::default_library().row_chunk_target_bytes;
+        for width in [1, 100, 4_000, 100_000] {
+            let bytes = chunk_rows(width) * width * size_of::<f64>();
+            assert!(bytes <= target, "{width} coefficients take {bytes} bytes of {target}");
+        }
+    }
 }

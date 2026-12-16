@@ -1,16 +1,23 @@
 use gam_linalg::matrix::{DesignMatrix, FactorizedSystem, SymmetricMatrix};
 use gam_models::survival::location_scale::factorize_psd_covariance;
 use gam_problem::EstimationError;
-use gam_runtime::resource::prediction_chunk_rows;
+use gam_runtime::resource::{RayonSafeOnce, prediction_chunk_rows};
 use gam_solve::constrained_posterior::ConstrainedPosteriorCorrection;
 use ndarray::{Array1, Array2, Zip, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::array::from_fn;
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::OnceLock;
 
-pub enum PredictionCovarianceBackend<'a> {
+/// The posterior covariance `V` of a fit's coefficients.
+pub struct PredictionCovarianceBackend<'a> {
+    operator: Operator<'a>,
+    /// `R` with `R·Rᵀ = V`, built at the first row that needs it and kept, because it costs `p³`.
+    /// The eigendecomposition behind it runs on the threads that predict the rows.
+    root: RayonSafeOnce<Result<Array2<f64>, String>>,
+}
+
+enum Operator<'a> {
     Dense(&'a Array2<f64>),
     Factorized {
         factor: Box<dyn FactorizedSystem>,
@@ -43,8 +50,15 @@ pub enum PredictionCovarianceBackend<'a> {
 }
 
 impl<'a> PredictionCovarianceBackend<'a> {
+    fn of(operator: Operator<'a>) -> Self {
+        Self {
+            operator,
+            root: RayonSafeOnce::new(),
+        }
+    }
+
     pub fn from_dense(covariance: &'a Array2<f64>) -> Self {
-        Self::Dense(covariance)
+        Self::of(Operator::Dense(covariance))
     }
 
     /// Factorize the penalized Hessian and multiply the resulting `H^{-1} rhs`
@@ -99,14 +113,14 @@ impl<'a> PredictionCovarianceBackend<'a> {
             0, dim,
         ))?;
         let phi_scale = phi;
-        Ok(Self::Factorized {
+        Ok(Self::of(Operator::Factorized {
             factor,
             dim,
             phi_scale,
             constrained_correction: constrained_correction.map(Cow::Borrowed),
             smoothing_factor: None,
             gauge_lift: None,
-        })
+        }))
     }
 
     /// Carry a conditional factorized backend (built with no truncation) to
@@ -120,14 +134,14 @@ impl<'a> PredictionCovarianceBackend<'a> {
         smoothing_factor: Array2<f64>,
         truncation: impl FnOnce(&Self) -> Result<Option<ConstrainedPosteriorCorrection>, String>,
     ) -> Result<Self, String> {
-        let Self::Factorized {
+        let Operator::Factorized {
             factor,
             dim,
             phi_scale,
             constrained_correction,
             smoothing_factor: previous,
             gauge_lift,
-        } = self
+        } = self.operator
         else {
             return Err(
                 "a dense prediction covariance already carries its smoothing correction; only a \
@@ -149,19 +163,19 @@ impl<'a> PredictionCovarianceBackend<'a> {
                 smoothing_factor.nrows()
             ));
         }
-        let mut corrected = Self::Factorized {
+        let mut corrected = Self::of(Operator::Factorized {
             factor,
             dim,
             phi_scale,
             constrained_correction: None,
             smoothing_factor: Some(smoothing_factor),
             gauge_lift: None,
-        };
+        });
         let marginal_correction = truncation(&corrected)?;
-        if let Self::Factorized {
+        if let Operator::Factorized {
             constrained_correction,
             ..
-        } = &mut corrected
+        } = &mut corrected.operator
         {
             *constrained_correction = marginal_correction.map(Cow::Owned);
         }
@@ -171,14 +185,14 @@ impl<'a> PredictionCovarianceBackend<'a> {
     /// Carry a factorized active-coordinate precision to the saved coefficient
     /// frame through the coefficient gauge section `T` (#1561).
     pub fn with_gauge_lift(self, lift: &'a Array2<f64>) -> Result<Self, String> {
-        match self {
-            Self::Dense(covariance) => Err(format!(
+        match self.operator {
+            Operator::Dense(covariance) => Err(format!(
                 "a dense {}x{} prediction covariance is already on the saved coefficients; \
                  only a factorized active-coordinate precision takes a gauge lift",
                 covariance.nrows(),
                 covariance.ncols()
             )),
-            Self::Factorized {
+            Operator::Factorized {
                 factor,
                 dim,
                 phi_scale,
@@ -193,23 +207,23 @@ impl<'a> PredictionCovarianceBackend<'a> {
                         lift.ncols()
                     ));
                 }
-                Ok(Self::Factorized {
+                Ok(Self::of(Operator::Factorized {
                     factor,
                     dim,
                     phi_scale,
                     constrained_correction,
                     smoothing_factor,
                     gauge_lift: Some(lift),
-                })
+                }))
             }
         }
     }
 
     /// The number of coefficients it is the covariance of.
     pub fn nrows(&self) -> usize {
-        match self {
-            Self::Dense(covariance) => covariance.nrows(),
-            Self::Factorized {
+        match &self.operator {
+            Operator::Dense(covariance) => covariance.nrows(),
+            Operator::Factorized {
                 dim, gauge_lift, ..
             } => gauge_lift.as_ref().map_or(*dim, |lift| lift.nrows()),
         }
@@ -223,9 +237,9 @@ impl<'a> PredictionCovarianceBackend<'a> {
                 self.nrows()
             ));
         }
-        match self {
-            Self::Dense(covariance) => Ok(covariance.dot(rhs)),
-            Self::Factorized {
+        match &self.operator {
+            Operator::Dense(covariance) => Ok(covariance.dot(rhs)),
+            Operator::Factorized {
                 factor,
                 phi_scale,
                 constrained_correction,
@@ -257,6 +271,16 @@ impl<'a> PredictionCovarianceBackend<'a> {
                 })
             }
         }
+    }
+
+    fn root(&self) -> Result<&Array2<f64>, EstimationError> {
+        self.root
+            .get_or_compute(|| {
+                let whole = self.apply_columns(&Array2::eye(self.nrows()))?;
+                factorize_psd_covariance(&whole, "the coefficient covariance")
+            })
+            .as_ref()
+            .map_err(|error| EstimationError::InvalidInput(error.clone()))
     }
 }
 
@@ -297,7 +321,6 @@ pub fn rowwise_covariances<const D: usize>(
         return Ok(Vec::new());
     };
     let chunk = prediction_chunk_rows(width, D, n_rows);
-    let factors: Vec<_> = covariances.iter().map(|_| OnceLock::new()).collect();
     let parts = (0..n_rows.div_ceil(chunk))
         .into_par_iter()
         .map(|part| {
@@ -317,8 +340,7 @@ pub fn rowwise_covariances<const D: usize>(
             }
             covariances
                 .iter()
-                .zip(&factors)
-                .map(|(covariance, factor)| {
+                .map(|covariance| {
                     let applied = covariance
                         .apply_columns(&columns)
                         .map_err(EstimationError::InvalidInput)?;
@@ -351,14 +373,8 @@ pub fn rowwise_covariances<const D: usize>(
                     if negative.is_empty() {
                         return Ok(entries);
                     }
-                    let factor = factor
-                        .get_or_init(|| {
-                            let whole = covariance.apply_columns(&Array2::eye(width))?;
-                            factorize_psd_covariance(&whole, "the coefficient covariance")
-                        })
-                        .as_ref()
-                        .map_err(|error| EstimationError::InvalidInput(error.clone()))?;
-                    let roots = blocks.each_ref().map(|block| block.dot(factor));
+                    let root = covariance.root()?;
+                    let roots = blocks.each_ref().map(|block| block.dot(root));
                     for row in negative {
                         for (a, left) in roots.iter().enumerate() {
                             for (b, right) in roots.iter().enumerate() {
