@@ -1,14 +1,14 @@
-"""One convergence-fuzz rep in a fresh process: one (case, family, n).
+"""One convergence-fuzz rep in a fresh process: one fit of one seeded case.
 
-Usage: python -m convergence_fuzz.worker CASE FAMILY N   (``bench/`` on the path)
+Usage: python -m convergence_fuzz.worker KIND CASE FAMILY N SEED   (``bench/`` on the path)
 
-Prints exactly one ``RESULT {json}`` line on stdout. The driver (``run.py``)
-launches it through ``pygam_compare.run.run_isolated``: pinned single-thread
-environment, process-tree RSS polling, and a scratch working directory with
-only ``bench/`` on ``PYTHONPATH``, so the installed gamfit wheel is imported
-rather than the source tree's ``./gamfit``.
+``KIND`` names the generator of the case: ``additive`` (``additive.py``), ``terms``
+(``terms.py``) or ``families`` (``families.py``). Prints exactly one ``RESULT {json}``
+line on stdout. The driver (``run.py``) launches it through ``isolated.run_isolated``
+with only ``bench/`` on ``PYTHONPATH``, so the installed gamfit wheel is imported rather
+than the source tree's ``./gamfit``.
 
-The rep fits the case's additive model twice:
+An ``additive`` rep fits its model twice, the other kinds once:
 
 ``fit``
     the default fit of the drawn training table;
@@ -39,13 +39,15 @@ from typing import Any
 
 import numpy as np
 
-from convergence_fuzz import dgp
+from convergence_fuzz import additive, families, terms
 
 INTERVAL_LEVEL = 0.95
-# Interval finiteness is checked on this many held-out rows; interval speed is
-# the pygam_compare harness's job, not this one's.
+# Interval finiteness is checked on this many held-out rows.
 INTERVAL_ROWS = 500
 REFIT_SEED_OFFSET = 7_919
+# How many standard errors below eta its interval can reach: more than the normal
+# quantile, because few rows are priced with a Student quantile.
+INTERVAL_REACH = 5.0
 # Families whose default prediction, the posterior mean E[exp(eta) | data],
 # can exceed the float64 range with every input finite.
 LOG_LINK_FAMILIES = ("poisson",)
@@ -67,6 +69,7 @@ def _summary_fields(model: Any) -> dict[str, Any]:
         "lambdas": [float(v) for v in summ.lambdas],
         "convergence": json.loads(json.dumps(conv, default=str)),
         "certified": None if conv is None else bool(conv.get("certified")),
+        "scale": None if summ.scale is None else float(summ.scale),
         "notes": list(summ.notes),
     }
     return out
@@ -101,6 +104,39 @@ def _overflows_exactly(
     return bool(np.all(eta + 0.5 * var > LOG_DBL_MAX))
 
 
+def _interval_faults(iv: dict[str, Any], link: str, unit: bool) -> list[str]:
+    """What is wrong with the rows of a response interval (``unit``: a mean in [0, 1]).
+
+    The mean of an ``inverse`` or ``inverse_squared`` link has no upper bound where the
+    interval of ``eta`` reaches 0, so there, and only there, an upper limit of ``+inf`` is
+    right. For these links the mean must also lie in its own interval.
+    """
+    lo, hi, mean, eta, se = (
+        np.asarray(iv[name], dtype=float)
+        for name in (
+            "posterior_mean_lower",
+            "posterior_mean_upper",
+            "posterior_mean",
+            "linear_predictor_plugin",
+            "linear_predictor_standard_error",
+        )
+    )
+    inverse = link in ("inverse", "inverse_squared")
+    unbounded = inverse & np.isposinf(hi) & (eta - INTERVAL_REACH * se <= 0)
+    faults = []
+    if not np.all(np.isfinite(lo) & (np.isfinite(hi) | unbounded)):
+        faults.append("nonfinite:interval")
+    if inverse and not np.all((lo <= mean) & (mean <= hi)):
+        faults.append("mean_outside_interval")
+    if unit and _outside_unit(lo, mean, hi):
+        faults.append("outside_unit:interval")
+    return faults
+
+
+def _outside_unit(*means: np.ndarray) -> bool:
+    return any(bool(np.any((m < 0) | (m > 1))) for m in means)
+
+
 def _refit_table(
     train: dict[str, np.ndarray], names: list[str], seed: tuple[int, ...]
 ) -> dict[str, np.ndarray]:
@@ -114,16 +150,42 @@ def _refit_table(
     return out
 
 
-def run(case: int, family: str, n: int) -> dict[str, Any]:
-    data = dgp.draw(case, family, n)
-    spec = data.spec
-    out: dict[str, Any] = {
-        "formula": spec.formula,
-        "p": spec.p,
-        "shape_mix": spec.describe(),
-        "spec": dgp.spec_json(spec),
-        "unique_counts": [int(np.unique(data.train[nm]).size) for nm in spec.names],
-    }
+def _head(table: Any, rows: int) -> Any:
+    if isinstance(table, dict):
+        return {k: v[:rows] for k, v in table.items()}
+    return table.iloc[:rows]
+
+
+def run(kind: str, case: str, family: str, n: int, seed: int) -> dict[str, Any]:
+    options: dict[str, Any] = {"family": family}
+    out: dict[str, Any] = {}
+    if kind == "additive":
+        data: Any = additive.draw(int(case), family, n)
+        spec = data.spec
+        train, test, formula = data.train, data.test, spec.formula
+        out |= {
+            "p": spec.p,
+            "shape_mix": spec.describe(),
+            "spec": additive.spec_json(spec),
+            "unique_counts": [int(np.unique(train[nm]).size) for nm in spec.names],
+        }
+    elif kind == "terms":
+        data = terms.draw(int(case), n, family, seed)
+        train = terms.as_frame(data.train, data.categorical)
+        test = terms.as_frame(data.test, data.categorical)
+        formula = data.formula
+    elif kind == "families":
+        data = families.draw(family, n, case, seed)
+        train, test, formula = data.train, data.test, families.FORMULA
+        options = {"family": families.CASE_BY_LABEL[family].family}
+        if data.weights:
+            options["weights"] = "w"
+    else:
+        raise ValueError(f"unknown kind {kind!r}")
+    out["formula"] = formula
+    # Every binomial and beta mean is a proportion.
+    unit = family.startswith(("binomial", "beta"))
+    out["faults"] = []
     errors: dict[str, str] = {}
     error_types: dict[str, str] = {}
 
@@ -143,7 +205,7 @@ def run(case: int, family: str, n: int) -> dict[str, Any]:
     if gamfit is not None:
         out["lib_version"] = str(gamfit.__version__)
         model = phase(
-            "fit", lambda: gamfit.fit(data.train, spec.formula, family=family)
+            "fit", lambda: gamfit.fit(train, formula, **options)
         )
         if model is not None:
             info = phase("summary", lambda: _summary_fields(model))
@@ -151,20 +213,22 @@ def run(case: int, family: str, n: int) -> dict[str, Any]:
                 out.update(info)
             pred = phase(
                 "predict",
-                lambda: np.asarray(model.predict(data.test), dtype=float).reshape(-1),
+                lambda: np.asarray(model.predict(test), dtype=float).reshape(-1),
             )
             if pred is not None:
                 out["pred_finite"] = bool(np.all(np.isfinite(pred)))
+                if unit and _outside_unit(pred):
+                    out["faults"].append("outside_unit:predict")
                 if out["pred_finite"]:
                     out["rmse_mu"] = float(np.sqrt(np.mean((pred - data.mu_test) ** 2)))
-                elif family in LOG_LINK_FAMILIES:
+                elif kind == "additive" and family in LOG_LINK_FAMILIES:
                     exact = phase(
                         "predict_exact",
-                        lambda: _overflows_exactly(model, data.test, pred),
+                        lambda: _overflows_exactly(model, test, pred),
                     )
                     if exact is not None:
                         out["pred_nonfinite_exact"] = exact
-            head = {k: v[:INTERVAL_ROWS] for k, v in data.test.items()}
+            head = _head(test, INTERVAL_ROWS)
             iv = phase(
                 "interval",
                 lambda: model.predict(
@@ -174,21 +238,22 @@ def run(case: int, family: str, n: int) -> dict[str, Any]:
             if iv is not None:
                 lo = np.asarray(iv["posterior_mean_lower"], dtype=float)
                 hi = np.asarray(iv["posterior_mean_upper"], dtype=float)
-                ok = np.isfinite(lo) & np.isfinite(hi)
-                out["interval_finite"] = bool(np.all(ok))
-                if out["interval_finite"]:
+                link = families.CASE_BY_LABEL[family].link if kind == "families" else ""
+                out["faults"] += _interval_faults(iv, link, unit)
+                if "nonfinite:interval" not in out["faults"]:
                     mu = data.mu_test[: lo.size]
                     out["coverage"] = float(np.mean((mu >= lo) & (mu <= hi)))
-        refit_train = _refit_table(
-            data.train, spec.names, (dgp.ROOT_SEED, case, n, REFIT_SEED_OFFSET)
-        )
-        refit = phase(
-            "refit", lambda: gamfit.fit(refit_train, spec.formula, family=family)
-        )
-        if refit is not None:
-            rinfo = phase("refit_summary", lambda: _summary_fields(refit))
-            if rinfo is not None:
-                out["refit"] = rinfo
+        if kind == "additive":
+            refit_train = _refit_table(
+                train, spec.names, (additive.ROOT_SEED, int(case), n, REFIT_SEED_OFFSET)
+            )
+            refit = phase(
+                "refit", lambda: gamfit.fit(refit_train, spec.formula, family=family)
+            )
+            if refit is not None:
+                rinfo = phase("refit_summary", lambda: _summary_fields(refit))
+                if rinfo is not None:
+                    out["refit"] = rinfo
     usage = resource.getrusage(resource.RUSAGE_SELF)
     out["peak_rss_mb"] = usage.ru_maxrss / 1024.0
     out["cpu_user_s"] = usage.ru_utime
@@ -212,11 +277,11 @@ def _finite_json(value: Any) -> Any:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3:
+    if len(argv) != 5:
         print(__doc__, file=sys.stderr)
         return 2
-    case, family, n = int(argv[0]), argv[1], int(float(argv[2]))
-    out = run(case, family, n)
+    kind, case, family, n, seed = argv
+    out = run(kind, case, family, int(n), int(seed))
     print("RESULT " + json.dumps(_finite_json(out), default=str), flush=True)
     return 0
 

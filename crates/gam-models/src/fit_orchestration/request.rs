@@ -142,7 +142,6 @@ pub struct SurvivalTransformationTermSpec {
     pub likelihood_mode: crate::survival::SurvivalLikelihoodMode,
     pub time_anchor: f64,
     pub time_build: crate::survival::SurvivalTimeBuildOutput,
-    pub timewiggle: Option<LinkWiggleFormulaSpec>,
     pub weibull_seed: Option<(f64, f64)>,
     pub penalty_block_gamma_priors: Vec<(String, f64, f64)>,
 }
@@ -230,6 +229,22 @@ pub struct StandardFitResult {
     pub wiggle_saved_index_shift: Option<Vec<f64>>,
 }
 
+impl StandardFitResult {
+    /// The strengths the fit ended at ([`FitOptions::start_log_strengths`]),
+    /// where its smoothing parameters are those of its design's penalty blocks.
+    pub(super) fn log_strengths(&self) -> Option<Vec<f64>> {
+        let blocks = &self.design.penaltyinfo;
+        let log_lambdas = &self.fit.log_lambdas;
+        (log_lambdas.len() == blocks.len()).then(|| {
+            log_lambdas
+                .iter()
+                .zip(blocks)
+                .map(|(log_lambda, block)| log_lambda - block.penalty.normalization_scale.ln())
+                .collect()
+        })
+    }
+}
+
 /// The basis of every smooth term of `spec` that carries an adaptive
 /// resolution ([`gam_terms::smooth::adaptive_resolution_of`]), aligned with
 /// `spec.smooth_terms`.
@@ -262,7 +277,6 @@ pub struct SurvivalTransformationFitResult {
     /// source-of-truth value rather than threading siblings independently.
     pub time_basis: crate::survival::SavedSurvivalTimeBasis,
     pub time_base_ncols: usize,
-    pub baseline_timewiggle: Option<TimeWiggleBlockInput>,
 }
 
 pub enum FitResult {
@@ -297,6 +311,18 @@ pub enum FitResult {
     /// precision, and an exact per-row `predict`; the CLI/FFI save paths build
     /// the persistence payload from its `to_state` snapshot.
     ResidualCascade(gam_solve::residual_cascade::ResidualCascadeFit),
+}
+
+impl FitResult {
+    /// What the fit itself found to differ from the request, for the reader of its notes.
+    pub(crate) fn advisories(&self) -> Vec<String> {
+        match self {
+            Self::BernoulliMarginalSlope(result) => {
+                result.cross_block_warnings.iter().map(|warning| warning.advisory()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Joint multi-level expectile fit `e_τ(x) = μ(x) + c_τ·E[σ(x)]`.
