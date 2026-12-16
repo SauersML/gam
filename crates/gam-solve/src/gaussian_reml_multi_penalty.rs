@@ -808,6 +808,11 @@ impl GaussianRemlMultiPenaltyProblem {
         })
     }
 
+    /// `rank(S_k)`.
+    pub fn penalty_rank(&self, penalty: usize) -> usize {
+        self.roots[penalty].nrows()
+    }
+
     /// Per-column coefficients `B̂` (`p × m`) at `ρ`, with a first-order bound on `‖δB̂‖_F` from the least-squares
     /// perturbation `δB = A⁺(ΔY − ΔA·B̂) + K⁻¹ΔAᵀr − K⁻¹ΔS_λB̂`.
     pub fn coefficients(
