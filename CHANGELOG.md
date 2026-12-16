@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Intervals of constrained fits with an estimated scale use Student's t**, as those of free fits
+  do. They used the normal quantile, so any bound, even one far out of reach, made the interval of
+  the mean narrower: by 12 % on ten residual degrees of freedom and by 1 % on 135.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
