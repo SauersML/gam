@@ -30,6 +30,7 @@ mod polylog;
 // ---- Core types, evaluation, planning, and the (ψ) derivative engine ----
 mod bspline_build;
 mod bspline_eval;
+mod bspline_rows;
 mod center_selection;
 pub mod closed_form_operator;
 mod cubic_regression;
@@ -109,14 +110,14 @@ pub use sphere_spec::{
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
 };
 
-pub(crate) use cyclic::{
-    create_cyclic_bspline_basis_dense, cyclic_knot_anchor, cyclic_uniform_knot_vector,
-    wrap_to_period,
-};
+pub(crate) use cyclic::{cyclic_uniform_knot_vector, wrap_to_period};
 
 // Concern modules: flatten each onto `basis::` so external paths are unchanged.
 pub use bspline_build::*;
 pub use bspline_eval::*;
+pub(crate) use bspline_rows::{
+    BandedRows, BsplineRows, PeriodicBsplineRows, ROWS_PER_TASK, for_each_tensor_entry,
+};
 pub use center_selection::*;
 pub use closed_form_operator::ClosedFormPenaltyOperator;
 pub(crate) use cubic_regression::*;
@@ -161,5 +162,3 @@ mod zz_aniso_psi_rotation_2760_tests;
 mod zz_duchon_axis_psi_2735_tests;
 #[cfg(test)]
 mod zz_duchon_chart_psi_979_tests;
-#[cfg(test)]
-mod zz_exterior_boundary_slopes_tests;
