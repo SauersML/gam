@@ -2408,8 +2408,14 @@ pub(crate) fn preconditioned_normal_pseudoinverse(
     }
     let mut m_sym = normal_matrix.clone();
     gam_linalg::matrix::symmetrize_in_place(&mut m_sym);
+    // A column that is zero on every row is no direction: its diagonal holds at
+    // most the ridge on its floored penalty, below the normal range, and `1/M_jj`
+    // is infinite.
     let scale: Vec<f64> = (0..p)
-        .map(|j| 1.0 / m_sym[[j, j]].max(f64::MIN_POSITIVE).sqrt())
+        .map(|j| match m_sym[[j, j]] {
+            mass if mass > f64::MIN_POSITIVE => 1.0 / mass.sqrt(),
+            _ => 0.0,
+        })
         .collect();
     let mut m_scaled = m_sym;
     for i in 0..p {

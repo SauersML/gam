@@ -408,19 +408,8 @@ pub struct InnerSolution<'dp> {
     /// affected.
     pub gaussian_weight_log_sum_half: f64,
 
-    /// Deviance scale `D₀` used as the *relative* reference for the smooth
-    /// penalized-deviance floor (see `crate::estimate::smooth_floor_dp`).
-    ///
-    /// Set to the weighted null deviance of the Gaussian response,
-    /// `D₀ = Σ wᵢ(yᵢ − ȳ_w)²`, which is the natural upper reference for
-    /// `D_p` and — crucially — transforms as `D₀ → a²·D₀` under a response
-    /// rescale `y → a·y`, exactly as `D_p` does. Flooring `D_p` at a fixed
-    /// fraction of `D₀` therefore keeps the profiled Gaussian REML criterion
-    /// exactly scale-equivariant (issue #1127); an absolute floor does not.
-    ///
-    /// Only consumed by the `ProfiledGaussian` arm. Defaults to `1.0`, which
-    /// reproduces the historical absolute floor byte-for-byte for every caller
-    /// that does not supply a response scale.
+    /// The magnitude the profiled deviance is accumulated from, whose unit roundoff floors it
+    /// ([`crate::estimate::smooth_floor_dp`]). Only the `ProfiledGaussian` arm reads it.
     pub dp_floor_scale: f64,
 
     /// How the dispersion parameter is handled.
