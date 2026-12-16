@@ -265,7 +265,7 @@ codegen-units = 16
 [profile.test.package.gam-terms]
 codegen-units = 16
 
-# The solver's test target also needs parallel code generation. On MSI acn112,
+# The solver's test target also needs parallel code generation. On one cluster node,
 # with four build workers and warm dependencies, its single-unit compilation
 # was still running after 6m02s; the identical source compiled with 16 units in
 # 2m49s. The focused solver population (10 tests, 48.61s) and spline callers
