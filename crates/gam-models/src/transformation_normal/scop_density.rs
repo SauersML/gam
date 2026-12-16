@@ -40,7 +40,7 @@ pub fn transformation_normal_pit_score(h: f64, clip_eps: f64) -> Result<f64, Str
     // from the quantile kernel rather than one being negated: the kernel is not
     // bit-antisymmetric, and the emitted score has to be the value a caller gets
     // from `standard_normal_quantile(clip_eps)` when it computes the same
-    // boundary itself (`score_influence_jacobian` does, to detect saturation).
+    // boundary itself.
     let lower = standard_normal_quantile(clip_eps)
         .map_err(|err| format!("transformation-normal PIT lower clip bound failed: {err}"))?;
     let upper = standard_normal_quantile(1.0 - clip_eps)
@@ -141,8 +141,7 @@ mod tests {
         );
         // Both bounds come from the quantile kernel itself. It is not
         // bit-antisymmetric, so negating one end would put the emitted score a
-        // few ULP away from the boundary a caller recomputes for itself — which
-        // is how `score_influence_jacobian` decides a row is saturated.
+        // few ULP away from the boundary a caller recomputes for itself.
         assert!(
             (lower + upper).abs() > 0.0,
             "if the kernel ever becomes bit-antisymmetric this note is stale, not wrong"

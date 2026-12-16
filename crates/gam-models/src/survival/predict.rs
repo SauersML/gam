@@ -630,24 +630,6 @@ fn survival_prediction_posterior_factor(
         .map_err(|error| SurvivalPredictError::PosteriorCovariance {
             reason: error.to_string(),
         })?;
-    let inactive_tail = if require_saved_survival_likelihood_mode(model)?
-        == SurvivalLikelihoodMode::MarginalSlope
-    {
-        model
-            .saved_prediction_runtime()?
-            .influence_absorber_width
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let active_len = fit.beta.len().checked_sub(inactive_tail).ok_or_else(|| {
-        SurvivalPredictError::IncompatibleSchema {
-            reason: format!(
-                "saved survival influence-absorber width {inactive_tail} exceeds the {} fitted coefficients",
-                fit.beta.len()
-            ),
-        }
-    })?;
     let covariance = select_survival_prediction_covariance(
         fit.beta_covariance(),
         fit.beta_covariance_corrected(),
@@ -665,10 +647,10 @@ fn survival_prediction_posterior_factor(
             ),
         });
     }
-    let cone_coords = survival_posterior_cone_coordinates(model, active_len)?;
+    let cone_coords = survival_posterior_cone_coordinates(model, fit.beta.len())?;
     Ok((
         fit.beta.clone(),
-        covariance.slice(s![..active_len, ..active_len]).to_owned(),
+        covariance.to_owned(),
         cone_coords,
     ))
 }
@@ -4498,14 +4480,13 @@ fn build_joint_marginal_slope_predict_context(
     if saved_runtime.score_warp.is_some()
         || saved_runtime.link_deviation.is_some()
         || saved_runtime.baseline_time_wiggle.is_some()
-        || saved_runtime.influence_absorber_width.is_some()
         || model.slope_time_basis.is_some()
         || model.score_transform.is_some()
     {
         return Err(SurvivalPredictError::UnsupportedConfiguration {
             reason: "saved survival marginal-slope joint latent law serves rigid time-constant \
                      per-score slopes on external scores only; this model also names a flex \
-                     block, time wiggle, influence absorber, follow-up margin or score transform"
+                     block, time wiggle, follow-up margin or score transform"
                 .to_string(),
         });
     }
@@ -6578,20 +6559,14 @@ pub fn build_saved_survival_marginal_slope_predictor(
 
     let saved_score_runtime = saved_runtime.score_warp;
     let saved_link_runtime = saved_runtime.link_deviation;
-    // #461: the absorbed Stage-1 influence block (when present) is the trailing
-    // block. Its `γ` is DROPPED at predict (the orthogonalized β̂ is a
-    // training-fit property), so it is NOT read below — but it IS persisted, so
-    // the saved block count includes it.
-    let influence_absorber_width = saved_runtime.influence_absorber_width;
     let blocks = &fit_saved.blocks;
     let expected_blocks = 3
         + usize::from(saved_score_runtime.is_some())
-        + usize::from(saved_link_runtime.is_some())
-        + usize::from(influence_absorber_width.is_some());
+        + usize::from(saved_link_runtime.is_some());
     if blocks.len() != expected_blocks {
         return Err(SurvivalPredictError::IncompatibleSchema {
             reason: format!(
-                "saved survival marginal-slope model requires {} blocks [time, marginal, slope{}{}{}], got {}",
+                "saved survival marginal-slope model requires {} blocks [time, marginal, slope{}{}], got {}",
                 expected_blocks,
                 if saved_score_runtime.is_some() {
                     ", score-warp"
@@ -6600,11 +6575,6 @@ pub fn build_saved_survival_marginal_slope_predictor(
                 },
                 if saved_link_runtime.is_some() {
                     ", link-deviation"
-                } else {
-                    ""
-                },
-                if influence_absorber_width.is_some() {
-                    ", influence-absorber(dropped)"
                 } else {
                     ""
                 },
