@@ -15,7 +15,7 @@ pub struct MultiBlockAloDiagnostics {
     pub eta_tilde: Vec<Array1<f64>>,
     /// Per-observation leverage tr(H_ii) where H_ii is the B×B hat-matrix block.
     pub leverage: Array1<f64>,
-    /// Posterior variance of each fitted coordinate, `diag(A_i) = x_{d,i}ᵀ H⁻¹ x_{d,i}`, at unit
+    /// Posterior variance of each fitted coordinate, `diag(A_i) = x_{d,i}ᵀ V x_{d,i}`, at unit
     /// dispersion. It is also the scale on which an exact leave-one-out refit, which reselects the
     /// smoothing parameters on n−1 rows, may sit from the fixed-smoothing point (#2301).
     /// Outer length = n_obs, inner length = B.
@@ -37,6 +37,52 @@ pub struct AloRowGeometry {
 
 /// The likelihood of each row of a saved model.
 pub type AloRowProgram = Box<dyn Fn(usize) -> Result<AloRowGeometry, String> + Send + Sync>;
+
+/// The posterior law of the coefficients that a row is deleted from.
+#[derive(Clone, Copy)]
+pub enum AloPosterior<'a> {
+    /// `N(β̂, H⁻¹)`, by the exact unscaled penalized Hessian `H`. It is factored once, and `H⁻¹` is
+    /// never formed.
+    Precision(&'a Array2<f64>),
+    /// A law of another shape, such as a normal truncated to a fit's constraints, by its covariance
+    /// at unit dispersion. The coordinate values of the rows are then its means.
+    Covariance(&'a Array2<f64>),
+}
+
+impl<'a> AloPosterior<'a> {
+    fn matrix(self) -> &'a Array2<f64> {
+        match self {
+            Self::Precision(matrix) | Self::Covariance(matrix) => matrix,
+        }
+    }
+}
+
+/// The coefficient covariance `V` as the kernel applies it.
+enum CoefficientCovariance<'a> {
+    Factored(CertifiedSpdFactor<'a>),
+    Dense(&'a Array2<f64>),
+}
+
+impl CoefficientCovariance<'_> {
+    /// `V·X_bᵀ` for the rows `design` of a coordinate that reads `range` of the `p_tot`
+    /// coefficients.
+    fn times_rows(
+        &self,
+        design: &Array2<f64>,
+        range: Range<usize>,
+        p_tot: usize,
+    ) -> Result<Array2<f64>, String> {
+        match self {
+            Self::Dense(covariance) => Ok(covariance.slice(s![.., range]).dot(&design.t())),
+            Self::Factored(factor) => {
+                let mut rhs = Array2::<f64>::zeros((p_tot, design.nrows()));
+                rhs.slice_mut(s![range, ..]).assign(&design.t());
+                let (solution, _) = factor.solve_matrix(&rhs).map_err(|error| error.to_string())?;
+                Ok(solution)
+            }
+        }
+    }
+}
 
 /// Model-agnostic input for multi-predictor ALO diagnostics.
 ///
@@ -69,6 +115,10 @@ pub type AloRowProgram = Box<dyn Fn(usize) -> Result<AloRowGeometry, String> + S
 /// (e.g. at boundary observations in survival models).
 /// For B = 1 this reduces to the classical scalar ALO formula.
 ///
+/// The same correction moves the mean of any posterior law of the coefficients to first order in
+/// the row, with the covariance `V` of that law in place of `H⁻¹`. A constrained fit reports the mean
+/// of a truncated normal, and `H⁻¹` would move it across the constraints that hold it.
+///
 /// Where `H − X_iᵀ W_i X_i` is not positive definite, the quadratic has no minimum without the row,
 /// and the diagnostics are refused. A row's leverage alone does not show it when B > 1.
 pub struct MultiBlockAloInput<'a> {
@@ -81,9 +131,8 @@ pub struct MultiBlockAloInput<'a> {
     /// identifies the columns of the saved p_tot-dimensional Hessian touched
     /// by coordinate b. Ranges may overlap and need not cover every parameter.
     pub coordinate_coefficient_ranges: &'a [Range<usize>],
-    /// Exact unscaled penalized Hessian H (p_tot × p_tot). ALO factors this
-    /// matrix once and certifies blocked solves; it never materializes H⁻¹.
-    pub penalized_hessian: &'a Array2<f64>,
+    /// The coefficient posterior, a p_tot × p_tot matrix.
+    pub posterior: AloPosterior<'a>,
     /// The likelihood of a row, evaluated when its diagnostics are, so that the B × B Hessians of
     /// all rows are never held together.
     pub row: &'a (dyn Fn(usize) -> Result<AloRowGeometry, String> + Sync),
@@ -104,7 +153,8 @@ pub struct MultiBlockAloInput<'a> {
 ///   (X_i H⁻¹ X_iᵀ)_{a,b} = x_{a,i}ᵀ Q_b\[:,i\]
 ///                           = Σ_k  X_a\[i,k\] · Q_b\[k,i\]
 ///
-/// where x_{a,i} is the i-th row of coordinate-design a. This turns the per-
+/// (`Q_b = V·X_bᵀ` for a law given by its covariance), where x_{a,i} is the i-th
+/// row of coordinate-design a. This turns the per-
 /// observation work from O(B · p_tot²) into O(B² · p_tot), and the
 /// solve stays bounded without forming a dense inverse or an n × p_tot panel.
 pub fn compute_multiblock_alo(
@@ -114,19 +164,23 @@ pub fn compute_multiblock_alo(
 
     let n = input.n_obs;
     let b = input.coordinate_designs.len();
-    let p_tot = input.penalized_hessian.nrows();
+    let p_tot = input.posterior.matrix().nrows();
     validate_multiblock_alo_input(input)?;
-    // Saved Hessian of unknown producer: each entry of Σ_i J_iᵀ W_i J_i sums
-    // `n · b²` row-and-coordinate products, plus a penalty whose root has at
-    // most `p_tot` rows.
-    let factor = certified_spd_factorize(
-        input.penalized_hessian,
-        SymmetricAssembly::penalized_gram(n.saturating_mul(b).saturating_mul(b), p_tot),
-        "multi-block ALO penalized Hessian",
-    )
+    let covariance = match input.posterior {
+        AloPosterior::Covariance(covariance) => CoefficientCovariance::Dense(covariance),
+        // Saved Hessian of unknown producer: each entry of Σ_i J_iᵀ W_i J_i sums
+        // `n · b²` row-and-coordinate products, plus a penalty whose root has at
+        // most `p_tot` rows.
+        AloPosterior::Precision(penalized_hessian) => certified_spd_factorize(
+            penalized_hessian,
+            SymmetricAssembly::penalized_gram(n.saturating_mul(b).saturating_mul(b), p_tot),
+            "multi-block ALO penalized Hessian",
+        )
+        .map(CoefficientCovariance::Factored)
         .map_err(|error| EstimationError::InvalidInput(format!(
             "multi-block ALO requires an unperturbed positive-definite saved penalized Hessian: {error}"
-        )))?;
+        )))?,
+    };
 
     let (chunk_size, max_concurrent_chunks) = multiblock_alo_parallel_plan(p_tot, b, n);
     let chunk_starts: Vec<usize> = (0..n).step_by(chunk_size).collect();
@@ -144,7 +198,7 @@ pub fn compute_multiblock_alo(
         let wave = chunk_wave
             .par_iter()
             .map(|&start| {
-                compute_multiblock_alo_chunk(input, &factor, start, (start + chunk_size).min(n))
+                compute_multiblock_alo_chunk(input, &covariance, start, (start + chunk_size).min(n))
             })
             .collect::<Result<Vec<_>, EstimationError>>()?;
         for (&start, chunk) in chunk_wave.iter().zip(wave) {
@@ -166,12 +220,14 @@ fn validate_multiblock_alo_input(input: &MultiBlockAloInput<'_>) -> Result<(), E
             "multi-block ALO requires positive observation and coordinate counts; got n={n}, B={b}"
         )));
     }
-    let p_tot = input.penalized_hessian.nrows();
-    if input.penalized_hessian.ncols() != p_tot || p_tot == 0 {
+    let matrix = input.posterior.matrix();
+    let p_tot = matrix.nrows();
+    if matrix.ncols() != p_tot || p_tot == 0 || matrix.iter().any(|value| !value.is_finite()) {
         return Err(EstimationError::InvalidInput(format!(
-            "multi-block ALO penalized Hessian must be non-empty and square; got {}x{}",
-            input.penalized_hessian.nrows(),
-            input.penalized_hessian.ncols()
+            "multi-block ALO needs a finite, non-empty and square matrix of the coefficient \
+             posterior; got {}x{}",
+            matrix.nrows(),
+            matrix.ncols()
         )));
     }
     if input.coordinate_coefficient_ranges.len() != b {
@@ -199,7 +255,7 @@ fn validate_multiblock_alo_input(input: &MultiBlockAloInput<'_>) -> Result<(), E
         }
         if coefficient_range.len() != design.ncols() || coefficient_range.end > p_tot {
             return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO coordinate {coordinate} design has {} columns but parameter range {}..{} has length {} in a {p_tot}-dimensional saved Hessian",
+                "multi-block ALO coordinate {coordinate} design has {} columns but parameter range {}..{} has length {} of {p_tot} coefficients",
                 design.ncols(),
                 coefficient_range.start,
                 coefficient_range.end,
@@ -281,12 +337,12 @@ fn multiblock_alo_parallel_plan(
 
 fn compute_multiblock_alo_chunk(
     input: &MultiBlockAloInput,
-    factor: &CertifiedSpdFactor<'_>,
+    covariance: &CoefficientCovariance<'_>,
     chunk_start: usize,
     chunk_end: usize,
 ) -> Result<MultiBlockAloDiagnostics, EstimationError> {
     let b = input.coordinate_designs.len();
-    let p_tot = input.penalized_hessian.nrows();
+    let p_tot = input.posterior.matrix().nrows();
     let chunk_len = chunk_end - chunk_start;
 
     let mut design_chunks = Vec::with_capacity(b);
@@ -308,16 +364,13 @@ fn compute_multiblock_alo_chunk(
             )));
         }
         let coefficient_range = input.coordinate_coefficient_ranges[coordinate].clone();
-        let mut rhs = Array2::<f64>::zeros((p_tot, chunk_len));
-        rhs.slice_mut(s![coefficient_range, ..])
-            .assign(&design_chunk.t());
-        let (solution, _) = factor.solve_matrix(&rhs).map_err(|error| {
+        let products = covariance.times_rows(&design_chunk, coefficient_range, p_tot).map_err(|error| {
             EstimationError::InvalidInput(format!(
                 "multi-block ALO saved-Hessian solve failed for coordinate {coordinate}, rows {chunk_start}..{chunk_end}: {error}"
             ))
         })?;
         design_chunks.push(design_chunk);
-        q_blocks.push(solution);
+        q_blocks.push(products);
     }
 
     let mut eta_tilde = Vec::with_capacity(chunk_len);
@@ -332,7 +385,7 @@ fn compute_multiblock_alo_chunk(
             observed_hessian,
             coordinate_values,
         } = alo_row_geometry(input, i)?;
-        // A_i = X_i H⁻¹ X_iᵀ, whose diagonal is the posterior variance of the coordinates.
+        // A_i = X_i V X_iᵀ, whose diagonal is the posterior variance of the coordinates.
         let gram = Array2::from_shape_fn((b, b), |(row, column)| {
             let coefficients = input.coordinate_coefficient_ranges[row].clone();
             let design = design_chunks[row].row(local_i);
@@ -375,11 +428,11 @@ fn compute_multiblock_alo_chunk(
     })
 }
 
-/// `A·(I − W·A)⁻¹·s` and the leverage `tr(W·A)` of a row with the Gram `A = X_i·H⁻¹·X_iᵀ`, the
+/// `A·(I − W·A)⁻¹·s` and the leverage `tr(W·A)` of a row with the Gram `A = X_i·V·X_iᵀ`, the
 /// observed Hessian `W` and the score `s`. The entries of `A` are sums of `terms` products.
 ///
 /// With `A = L·Lᵀ` the shift is `L·C⁻¹·Lᵀ·s` for the symmetric `C = I − Lᵀ·W·L`, which is positive
-/// definite exactly where `H − X_iᵀ·W·X_i` is. `None` where it is not, or not by more than the
+/// definite exactly where `V⁻¹ − X_iᵀ·W·X_i` is. `None` where it is not, or not by more than the
 /// rounding of its terms: the point the formula gives is then a saddle.
 fn delete_row(
     gram: &Array2<f64>,
@@ -433,9 +486,11 @@ fn lower_root(matrix: &Array2<f64>, floor: impl Fn(usize) -> f64) -> Array2<f64>
 #[cfg(test)]
 mod tests {
     use super::{
-        AloRowGeometry, MultiBlockAloInput, accumulation_growth, compute_multiblock_alo, delete_row,
+        AloPosterior, AloRowGeometry, MultiBlockAloInput, accumulation_growth,
+        compute_multiblock_alo, delete_row,
     };
     use gam_linalg::matrix::DesignMatrix;
+    use gam_math::probability::{normal_cdf, normal_pdf};
     use ndarray::{Array1, Array2, array};
 
     #[test]
@@ -481,7 +536,7 @@ mod tests {
             n_obs: n,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            penalized_hessian: &h,
+            posterior: AloPosterior::Precision(&h),
             row: &|i| {
                 Ok(AloRowGeometry {
                     nll_score: Array1::from_elem(1, 0.1),
@@ -526,7 +581,7 @@ mod tests {
             n_obs: 1,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            penalized_hessian: &h,
+            posterior: AloPosterior::Precision(&h),
             row: &|_| Ok(row.clone()),
         };
 
@@ -570,6 +625,51 @@ mod tests {
         assert!((result.cook_distance[0] - expected_cook).abs() < 2e-12);
     }
 
+    /// The posterior mean of a location that must not be negative, without one of its rows, against
+    /// the exact answer. The covariance of the truncated law finds it; the inverse Hessian moves the
+    /// mean further than leaving it alone would.
+    #[test]
+    fn a_truncated_law_loses_a_row_through_its_own_covariance() {
+        let n = 12_usize;
+        let y = Array1::from_shape_fn(n, |k| 0.8 * (5.0 * k as f64 + 1.0).sin() - 0.2);
+        // The mean and the variance of `N(total/rows, 1/rows)` on `[0, ∞)`.
+        let law = |total: f64, rows: f64| {
+            let deviation = rows.sqrt().recip();
+            let bound = -total * deviation;
+            let ratio = normal_pdf(bound) / normal_cdf(-bound);
+            let mean = total / rows + deviation * ratio;
+            (mean, (1.0 + bound * ratio - ratio * ratio) / rows)
+        };
+        let (mean, variance) = law(y.sum(), n as f64);
+        let exact = y.mapv(|y_i| law(y.sum() - y_i, n as f64 - 1.0).0);
+        let furthest = |found: &Array1<f64>| {
+            found.iter().zip(&exact).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()))
+        };
+        let designs = [DesignMatrix::from(Array2::ones((n, 1)))];
+        let error = |posterior: AloPosterior<'_>| {
+            let found = compute_multiblock_alo(&MultiBlockAloInput {
+                n_obs: n,
+                coordinate_designs: &designs,
+                coordinate_coefficient_ranges: &[0..1],
+                posterior,
+                row: &|i| {
+                    Ok(AloRowGeometry {
+                        nll_score: array![mean - y[i]],
+                        observed_hessian: array![[1.0]],
+                        coordinate_values: array![mean],
+                    })
+                },
+            })
+            .expect("the leave-one-out shortcut");
+            furthest(&found.eta_tilde.iter().map(|eta| eta[0]).collect())
+        };
+        let shift = furthest(&Array1::from_elem(n, mean));
+        let truncated = error(AloPosterior::Covariance(&array![[variance]]));
+        let ambient = error(AloPosterior::Precision(&array![[n as f64]]));
+        assert!(truncated < 0.25 * shift, "{truncated} of a shift of {shift}");
+        assert!(ambient > shift, "{ambient} for a shift of {shift}");
+    }
+
     /// One unit in the last place between the halves once refused the whole model. A larger gap is no
     /// rounding.
     #[test]
@@ -581,7 +681,7 @@ mod tests {
                 n_obs: 1,
                 coordinate_designs: &coordinate_designs,
                 coordinate_coefficient_ranges: &[0..1, 1..2],
-                penalized_hessian: &penalized_hessian,
+                posterior: AloPosterior::Precision(&penalized_hessian),
                 row: &|_| {
                     Ok(AloRowGeometry {
                         nll_score: Array1::from_vec(vec![0.2, -0.1]),
@@ -616,7 +716,7 @@ mod tests {
             n_obs: n,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            penalized_hessian: &h,
+            posterior: AloPosterior::Precision(&h),
             row: &|_| {
                 Ok(AloRowGeometry {
                     nll_score: Array1::from_elem(1, 1.0),
@@ -646,7 +746,7 @@ mod tests {
             n_obs: 1,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            penalized_hessian: &h,
+            posterior: AloPosterior::Precision(&h),
             row: &|_| {
                 Ok(AloRowGeometry {
                     nll_score: Array1::from_elem(1, 0.4),
@@ -710,7 +810,7 @@ mod tests {
             n_obs: 1,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            penalized_hessian: &penalized_hessian,
+            posterior: AloPosterior::Precision(&penalized_hessian),
             row: &|_| {
                 Ok(AloRowGeometry {
                     nll_score: Array1::from_vec(vec![0.75, -0.25]),

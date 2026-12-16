@@ -19,7 +19,8 @@ use gam_models::survival::predict::{
 use gam_models::transformation_normal::ctn_row_nll_derivatives;
 use gam_problem::{EstimationError, Gauge, ResponseFamily};
 use gam_solve::inference::alo::{
-    AloRowGeometry, MultiBlockAloDiagnostics, MultiBlockAloInput, compute_multiblock_alo,
+    AloPosterior, AloRowGeometry, MultiBlockAloDiagnostics, MultiBlockAloInput,
+    compute_multiblock_alo,
 };
 use gam_solve::model_types::UnifiedFitResult;
 use gam_problem::GlmLikelihoodSpec;
@@ -425,6 +426,36 @@ fn standard_alo_covariance_scale(
     Ok(scale)
 }
 
+/// The likelihood of a standard fit, with [`standard_alo_covariance_scale`].
+fn standard_likelihood(model: &FittedModel) -> Result<(GlmLikelihoodSpec, f64), EstimationError> {
+    let fit = fitted(model)?;
+    let likelihood = GlmLikelihoodSpec::try_new(model.likelihood(), fit.likelihood_scale.clone())
+        .map_err(|error| invalid(format!("saved standard ALO likelihood scale: {error}")))?;
+    let scale = standard_alo_covariance_scale(&likelihood, fit.standard_deviation)?;
+    Ok((likelihood, scale))
+}
+
+/// The covariance, at unit dispersion, of the law a constrained fit reports: a normal truncated to
+/// its constraints, whose mean are the saved coefficients. `None` for a fit without constraints.
+fn truncated_covariance(model: &FittedModel) -> Result<Option<Array2<f64>>, EstimationError> {
+    let fit = fitted(model)?;
+    let constrained = fit.geometry.as_ref().and_then(|saved| saved.constrained_posterior.as_ref());
+    if constrained.is_none() {
+        return Ok(None);
+    }
+    let covariance = fit.beta_covariance().ok_or_else(|| {
+        invalid(
+            "leave-one-out diagnostics of a constrained fit delete a row from its truncated \
+             posterior, whose moments this fit does not report",
+        )
+    })?;
+    let scale = match model.predict_model_class() {
+        PredictModelClass::Standard => standard_likelihood(model)?.1,
+        _ => 1.0,
+    };
+    Ok(Some(covariance / scale))
+}
+
 fn compute_saved_standard_alo(
     model: &FittedModel,
     input: &PredictInput,
@@ -467,16 +498,13 @@ fn compute_saved_standard_alo(
         )));
     }
     let eta = input.design.dot(beta) + &input.offset;
-    let likelihood =
-        GlmLikelihoodSpec::try_new(model.likelihood(), fit.likelihood_scale.clone())
-            .map_err(|error| invalid(format!("saved standard ALO likelihood scale: {error}")))?;
+    let (likelihood, scale) = standard_likelihood(model)?;
     let [score, curvature, expected] = gam_solve::pirls::row_likelihood_derivatives(
         observations.response.view(),
         &eta,
         observations.prior_weights.view(),
         &likelihood,
     )?;
-    let scale = standard_alo_covariance_scale(&likelihood, fit.standard_deviation)?;
     let coordinates = vec![coordinate("eta", &input.design, &(0..beta.len()))];
     let mut alo = multicoordinate_alo(model, eta.len(), coordinates, |row| {
         Ok(AloRowGeometry {
@@ -498,6 +526,9 @@ fn compute_saved_standard_alo(
 
 /// The diagnostics of `rows` rows whose likelihood `row` reads in the local `coordinates`, which
 /// together span the fitted coefficients.
+///
+/// The Hessian of a constrained fit belongs to its mode, not to the mean it reports, so its rows are
+/// deleted from the truncated law around that mean.
 fn multicoordinate_alo(
     model: &FittedModel,
     rows: usize,
@@ -515,13 +546,20 @@ fn multicoordinate_alo(
         designs.push(design);
         ranges.push(range);
     }
-    let (designs, ranges) =
-        pullback_saved_coordinate_designs(class, geometry.gauge, designs, ranges)?;
+    let truncated = truncated_covariance(model)?;
+    let (designs, ranges, posterior) = match &truncated {
+        Some(covariance) => (designs, ranges, AloPosterior::Covariance(covariance)),
+        None => {
+            let (designs, ranges) =
+                pullback_saved_coordinate_designs(class, geometry.gauge, designs, ranges)?;
+            (designs, ranges, AloPosterior::Precision(geometry.penalized_hessian))
+        }
+    };
     let diagnostics = compute_multiblock_alo(&MultiBlockAloInput {
         n_obs: rows,
         coordinate_designs: &designs,
         coordinate_coefficient_ranges: &ranges,
-        penalized_hessian: geometry.penalized_hessian,
+        posterior,
         row: &row,
     })?;
     Ok(SavedModelAloDiagnostics {
@@ -853,9 +891,10 @@ mod tests {
     use gam_models::inference::model_payload_builders::fit_formula_to_payload;
     use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 
-    /// The rows of an interval-censored fit are replayed with the likelihood it was fitted by: the
-    /// saved Hessian is their information plus the penalty, so their leverages sum to the fit's
-    /// effective degrees of freedom.
+    /// The rows of an interval-censored fit are replayed with the likelihood it was fitted by: at the
+    /// mode the saved Hessian is their information plus the penalty, so their leverages sum to the
+    /// fit's effective degrees of freedom. The fit itself reports the mean of the law truncated to its
+    /// monotone baseline, whose variances are smaller.
     #[test]
     fn interval_censored_leverages_sum_to_the_effective_degrees_of_freedom() {
         crate::test_support::init_parallelism();
@@ -883,13 +922,32 @@ mod tests {
             ..FitConfig::default()
         };
         let formula = "SurvInterval(L, R, event) ~ x".to_string();
-        let model = FittedModel::from_payload(
-            fit_formula_to_payload(formula, &table, &config).expect("interval-censored fit"),
-        );
-        let observed = SavedAloObservations::read(&model, &table).expect("observations");
-        let input = saved_alo_input(&model, &table).expect("rows");
-        let alo = compute_saved_model_alo(&model, &input, &observed).expect("replay");
+        let mut payload =
+            fit_formula_to_payload(formula, &table, &config).expect("interval-censored fit");
+        let replay = |model: &FittedModel| {
+            let observed = SavedAloObservations::read(model, &table).expect("observations");
+            let input = saved_alo_input(model, &table).expect("rows");
+            compute_saved_model_alo(model, &input, &observed).expect("replay")
+        };
+        let reported = replay(&FittedModel::from_payload(payload.clone()));
+
+        let fit = payload.fit_result.as_mut().expect("fit");
+        let geometry = fit.geometry.as_mut().expect("geometry");
+        fit.beta = geometry.constrained_posterior.take().expect("a monotone baseline").mode;
+        let mut start = 0;
+        for block in &mut fit.blocks {
+            let end = start + block.beta.len();
+            block.beta.assign(&fit.beta.slice(s![start..end]));
+            start = end;
+        }
+        let model = FittedModel::from_payload(payload);
+        let alo = replay(&model);
         assert_eq!(alo.coordinate_names, ["q-entry", "q-exit", "qdot-exit", "q-right", "mu"]);
+        let variances = |alo: &SavedModelAloDiagnostics| {
+            alo.diagnostics.predictive_variance.iter().map(Array1::sum).sum::<f64>()
+        };
+        let (truncated, ambient) = (variances(&reported), variances(&alo));
+        assert!(0.0 < truncated && truncated < ambient, "{truncated} of {ambient}");
         let sum = alo.diagnostics.leverage.sum();
         let edf = fitted(&model).expect("fit").edf_total().expect("degrees of freedom");
         assert!((sum - edf).abs() <= 1.0e-6 * edf, "leverages sum to {sum}, the fit has {edf}");

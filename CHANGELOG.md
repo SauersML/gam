@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Leave-one-out diagnostics of a constrained fit use the posterior it reports.** The coefficients of
+  such a fit are the mean of a normal truncated to its constraints, but a row was deleted from that
+  mean with the curvature at the mode. Where a constraint binds this moved the mean across it: for 12
+  rows and a location that must not be negative, the predictor without a row was off by 0.077 for a
+  true change of at most 0.031, and is now within 0.005. Leverages and predictor variances of these
+  fits are those of the truncated law; a constrained fit without posterior moments is refused.
 - **The band of a constrained fit uses the covariance the fit reports.** An expectile fit reports a
   sandwich covariance, and a marginal-slope fit adds the uncertainty of its estimated score. With a
   monotone or bounded term the standard errors held these and the credible band did not: it was built
