@@ -2545,7 +2545,7 @@ pub enum LikelihoodScaleMetadata {
     /// for NB, the overdispersion lives in the variance function. The `theta`
     /// carried here mirrors `ResponseFamily::NegativeBinomial { theta }` (the
     /// canonical store every weight/deviance expression reads), kept in sync by
-    /// `with_negbin_theta`, exactly as `EstimatedBetaPhi` mirrors `Beta { phi }`
+    /// `with_estimated_scale`, exactly as `EstimatedBetaPhi` mirrors `Beta { phi }`
     /// (issue #802).
     EstimatedNegBinTheta { theta: f64 },
     /// Negative-Binomial overdispersion `theta` held fixed at a user-supplied
@@ -2942,7 +2942,7 @@ pub enum LogLikelihoodNormalization {
 /// `spec` is the canonical `(ResponseFamily, InverseLink)` selector. `scale`
 /// records how the scale parameter is handled (profiled Gaussian sigma, fixed
 /// dispersion, fixed/estimated Gamma shape). The Gamma shape is mutated in
-/// place during PIRLS via `with_gamma_shape`; preserving that field on this
+/// place during PIRLS via `with_estimated_scale`; preserving that field on this
 /// struct is what lets the inner solver thread the estimated shape into
 /// deviance / log-likelihood / weight evaluation without a separate side
 /// channel.
@@ -3172,16 +3172,6 @@ impl GlmLikelihoodSpec {
     }
 
     #[inline]
-    pub fn resolved_tweedie_phi(&self) -> Result<f64, InvalidLikelihoodScale> {
-        self.resolved_scale()?.tweedie_phi()
-    }
-
-    #[inline]
-    pub fn resolved_dispersion_phi(&self) -> Result<f64, InvalidLikelihoodScale> {
-        self.resolved_scale()?.dispersion_phi()
-    }
-
-    #[inline]
     pub fn resolved_negbin_theta(&self) -> Result<f64, InvalidLikelihoodScale> {
         self.resolved_scale()?.negative_binomial_theta()
     }
@@ -3286,41 +3276,58 @@ impl GlmLikelihoodSpec {
         self.scale.gamma_shape()
     }
 
-    /// Mutate the Gamma shape parameter in place while preserving the rest of
-    /// the spec. The shape only takes effect for Gamma families; for other
-    /// families the scale metadata is left untouched.
-    #[inline]
-    #[must_use]
-    pub fn with_gamma_shape(mut self, shape: f64) -> Self {
-        self.scale = match self.scale {
-            LikelihoodScaleMetadata::FixedGammaShape { .. } => {
-                LikelihoodScaleMetadata::FixedGammaShape { shape }
+    /// The value of the scale that the data estimate: a Gamma shape, a Beta precision, a
+    /// negative-binomial `theta` or a dispersion `phi`. `None` when the scale is fixed, profiled or
+    /// absent.
+    pub fn estimated_scale(&self) -> Result<Option<f64>, InvalidLikelihoodScale> {
+        use ResolvedLikelihoodScale as Resolved;
+        Ok(match self.resolved_scale()? {
+            Resolved::Gamma {
+                scale: ResolvedGammaScale::Shape(value),
+                estimated: true,
             }
-            LikelihoodScaleMetadata::EstimatedGammaShape { .. } => {
-                LikelihoodScaleMetadata::EstimatedGammaShape { shape }
+            | Resolved::Tweedie {
+                phi: value,
+                estimated: true,
             }
-            other => match &self.spec.response {
-                ResponseFamily::Gamma => LikelihoodScaleMetadata::EstimatedGammaShape { shape },
-                _ => other,
-            },
-        };
-        self
+            | Resolved::Dispersion {
+                phi: value,
+                estimated: true,
+            }
+            | Resolved::BetaPrecision {
+                precision: value,
+                estimated: true,
+            }
+            | Resolved::NegativeBinomial {
+                theta: value,
+                estimated: true,
+            } => Some(value.value()),
+            _ => None,
+        })
     }
 
-    /// Mutate the Beta precision `phi` in place, on BOTH the family variant
-    /// (where every PIRLS weight / deviance / log-likelihood expression reads it
-    /// via `ResponseFamily::Beta { phi }`) and the scale metadata (the
-    /// estimated-vs-fixed contract). No-op for non-Beta families. The inner
-    /// solver calls this once per inner solve after a moment estimate of `phi`
-    /// from the working residuals, so the IRLS weights `Var(y)=mu(1-mu)/(1+phi)`
-    /// reflect the true precision rather than the `phi=1` seed (issue #567).
-    #[inline]
+    /// Install a new value of the scale that the data estimate. Beta and negative-binomial families
+    /// carry their scale themselves, so it is set there too. A fixed, profiled or absent scale stays.
     #[must_use]
-    pub fn with_beta_phi(mut self, phi: f64) -> Self {
-        if let ResponseFamily::Beta { phi: family_phi } = &mut self.spec.response {
-            *family_phi = phi;
-            self.scale = LikelihoodScaleMetadata::EstimatedBetaPhi { phi };
-        }
+    pub fn with_estimated_scale(mut self, value: f64) -> Self {
+        use LikelihoodScaleMetadata as Scale;
+        self.scale = match (self.scale, &mut self.spec.response) {
+            (Scale::EstimatedGammaShape { .. }, _) => Scale::EstimatedGammaShape { shape: value },
+            (Scale::EstimatedTweediePhi { .. }, _) => Scale::EstimatedTweediePhi { phi: value },
+            (Scale::EstimatedDispersion { .. }, _) => Scale::EstimatedDispersion { phi: value },
+            (Scale::EstimatedBetaPhi { .. }, ResponseFamily::Beta { phi }) => {
+                *phi = value;
+                Scale::EstimatedBetaPhi { phi: value }
+            }
+            (
+                Scale::EstimatedNegBinTheta { .. },
+                ResponseFamily::NegativeBinomial { theta, .. },
+            ) => {
+                *theta = value;
+                Scale::EstimatedNegBinTheta { theta: value }
+            }
+            (other, _) => other,
+        };
         self
     }
 
@@ -3359,34 +3366,6 @@ impl GlmLikelihoodSpec {
         }
     }
 
-    /// Mutate the Tweedie dispersion `phi` in place. Unlike Beta, the Tweedie
-    /// power `p` (not `phi`) is what is carried on the `ResponseFamily::Tweedie`
-    /// variant; the dispersion lives purely in the scale metadata and is read by
-    /// the IRLS weight (`prior·μ^{2−p}/phi`) through `fixed_phi()`. So updating
-    /// the metadata here is sufficient to thread the estimated `phi` into every
-    /// weight / covariance expression. No-op for non-Tweedie families (issue
-    /// #771).
-    #[inline]
-    #[must_use]
-    pub fn with_tweedie_phi(mut self, phi: f64) -> Self {
-        if matches!(self.spec.response, ResponseFamily::Tweedie { .. }) {
-            self.scale = LikelihoodScaleMetadata::EstimatedTweediePhi { phi };
-        }
-        self
-    }
-
-    /// Mutate the jointly estimated exponential-dispersion `phi`
-    /// ([`LikelihoodScaleMetadata::EstimatedDispersion`]) in place. No-op for
-    /// any other scale, including a user-fixed `phi`.
-    #[inline]
-    #[must_use]
-    pub fn with_dispersion_phi(mut self, phi: f64) -> Self {
-        if self.scale.dispersion_phi_is_estimated() {
-            self.scale = LikelihoodScaleMetadata::EstimatedDispersion { phi };
-        }
-        self
-    }
-
     /// Pin the estimated exponential-dispersion `phi` for the λ search: the
     /// `EstimatedDispersion` scale becomes the statistically identical
     /// `FixedDispersion`, closing the per-inner-solve refresh so
@@ -3398,36 +3377,6 @@ impl GlmLikelihoodSpec {
     pub fn with_dispersion_phi_frozen_for_search(mut self, phi: f64) -> Self {
         if self.scale.dispersion_phi_is_estimated() {
             self.scale = LikelihoodScaleMetadata::FixedDispersion { phi };
-        }
-        self
-    }
-
-    /// Mutate the Negative-Binomial overdispersion `theta` in place, on BOTH the
-    /// family variant (where every PIRLS weight / deviance / log-likelihood
-    /// expression reads it via `ResponseFamily::NegativeBinomial { theta }`) and
-    /// the scale metadata (the estimated-vs-fixed contract). No-op for non-NB
-    /// families. The inner solver calls this once per inner solve after a
-    /// maximum-likelihood estimate of `theta` from the working residuals, so the
-    /// IRLS weight `W = μθ/(θ+μ)` and the variance `Var(y)=mu+mu^2/theta` reflect
-    /// the data's overdispersion rather than the seed `theta` (issue #802). This
-    /// mirrors `with_beta_phi` exactly — both keep the family variant and the
-    /// scale metadata as two synchronized views of one estimated parameter.
-    /// No-op for a user-fixed `theta` (`theta_fixed = true` /
-    /// `FixedNegBinTheta`, issue #983): the held value is the contract, and
-    /// this mutator must never let an estimation path overwrite it — the
-    /// PIRLS refresh gate (open only for `EstimatedNegBinTheta`) already skips the
-    /// call, this enforces the same invariant at the data itself.
-    #[inline]
-    #[must_use]
-    pub fn with_negbin_theta(mut self, theta: f64) -> Self {
-        if let ResponseFamily::NegativeBinomial {
-            theta: family_theta,
-            theta_fixed,
-        } = &mut self.spec.response
-            && !*theta_fixed
-        {
-            *family_theta = theta;
-            self.scale = LikelihoodScaleMetadata::EstimatedNegBinTheta { theta };
         }
         self
     }

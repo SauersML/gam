@@ -15,6 +15,15 @@
   of 80 simulated fits without an effect.
 - **A survival location-scale fit can search the length scale of a spatial term** (gam#3201). Its
   criterion now has the exact derivatives of the designs that move with the length scale.
+
+- **`compare_models` and `gam compare` give a tie to the smaller model.** A smooth that the data
+  switch off leaves two models with the same fit. Their AICs then differed only by where the
+  searches for the smoothing parameters had stopped, and that difference, often below 0.002, chose
+  the winner. A gap of up to `2 / n`, which is as closely as the searches resolve an AIC, is now a
+  tie: the model with fewer coefficients goes first, and `evidence_summary` says so. The result has
+  a new field `aic_resolution` with that limit. In Rust, `ComparisonCandidate` has a new field
+  `coefficients`.
+
 - **The gradient of the smoothing criterion no longer counts a penalized direction once too often.**
   With several penalties on the same coefficients, one form of the gradient used the assembled sum
   of the penalties. Beside a large smoothing parameter that sum loses weak directions, and each one
@@ -368,6 +377,12 @@
   with 100,000 rows, where it has to be right to 5e-6. The solution is now refined with the
   factorization it came from until what is left is below rounding. Where one solve was enough,
   the coefficients don't change.
+
+- **An estimated dispersion that jumps back and forth no longer ends the fit.** Gamma, Tweedie,
+  Beta, negative-binomial and other fits with an estimated scale solve the mean and the scale in
+  turns. When the scale jumped over its solution without coming closer, the fit was refused with
+  "did not reach its converged-η fixed point". It is now searched for between the two sides. What
+  is still refused says that the scale did not settle.
 
 - **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
   wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
@@ -796,13 +811,6 @@
   against 0.03). That withdrawal now records the bound it measured: the Newton decrease on the
   resolved directions plus the most the unresolvable direction can give inside the box.
 
-- **A smoothing-parameter drift is judged by the rule its penalties were admitted by** (gam#2155).
-  The smoothing-mixture drift `Σ λ_k S_k` was refused as not positive semidefinite against the
-  eigensolver band `p·ε·‖D‖`, a hundred times tighter than the `100·p·ε·‖S‖` every penalty is
-  admitted with. A binomial `flexible(loglog)` link-wiggle fit was refused for a drift eigenvalue
-  of `−9.35e−13` against `8.94e−13`, curvature its own penalties carried. The drift now reads the
-  same admission band, published as `psd_admission_band`.
-
 - **The log-determinant's root is taken from the design's rows, not from its Gram** (gam#2644,
   gam#3201). When the assembled Hessian cannot resolve `log|H|`, REML prices it from a root of
   `H = XᵀWX + S_λ`. The data half of that root was rooted from the formed Gram `XᵀWX` and truncated
@@ -934,23 +942,74 @@
   re-derives it on the training rows, and a later freeze keeps the re-derived one. Prediction
   replays the fit's `R` bit for bit.
 
-- **A constrained fit's smoothing-corrected posterior is the θ-mixture of its cone-truncated
-  laws, and the fit and the predictor read that one object** (gam#3229). Before this, a
-  custom-family fit published `V_cond + C` against the truncated covariance, while the predictor
-  read the same `C` as an inflation of the ambient Gaussian and truncated `Σ + C`. That gave two
-  posteriors for one fit, and neither carried the `½ tr(V″ V_θ)` term, which is the same order
-  as `J V_θ Jᵀ`. On the one-row witness the terms are `2.77e-5` and `−1.99e-5`, and their sum is
-  the exact mixture's `7.84e-6`. The mixture is the symmetric `2r`-node rule over `Var(θ̂)`
-  (exact for every cubic in `δ`). Each node is the quadratic model's truncated Gaussian at
-  `M̂ + Σ_k expm1(δ_k) D_k`. The fit publishes the mixture's covariance, or on a factorized route
-  its standard errors through one factored node precision per node. The predictor's
-  smoothing-corrected interval is the equal-tailed interval of the same mixture law. Lanes that
-  cannot form it report why: `ConstrainedMixtureOverDesignAxes` and
-  `ConstrainedMixtureWithoutAmbientMoments`. The payload version is now v41; a v40 document of a
-  constrained fit carries a `C` under one of the two old readings. Separately, a projection's
-  residual variance is now floored at the rounding band of its two quadratic forms, not at
-  `p·ε·max`. That floor had sent an exact half-normal node, whose lift rounded to `1 − ulp`,
+- **A smooth or a group effect whose smoothing parameter ran to its limit no longer gets the
+  interval of a term that is known to be flat** (gam#4631). Where the data hardly support a bend, the
+  best smoothing parameter is infinite and the curve is a straight line. The standard error then
+  treated the line as certain. On simulated tables of 150 rows with a wavy truth, the 95 % band of
+  such a curve held the truth in 32 % of cases with a Gaussian response and in 29 % with heavily
+  censored Weibull times; where the smooth kept a bend it was 93 %. The covariance of a standard fit
+  and of a single-cause survival fit is now averaged over each smoothing parameter by an integral
+  along one line, without a refit. Beforehand every number of degrees of freedom of the term is
+  equally likely. The curve stays where it was, and its distance from the average counts as variance.
+  With several smoothing parameters each is averaged with the others at their best values.
+  An interval can also become narrower, where the chosen parameter smooths less than most of those
+  the data allow, so a corrected standard error can lie below the conditional one. For a response
+  that is not Gaussian the average rests on the quadratic approximation of the likelihood at the fit.
+  The corrected AIC counts the first-order correction everywhere.
+
+  **Not covered yet:** other survival models, models with several predictors (location-scale,
+  flexible-link and marginal-slope models) and fits too large for a dense covariance keep the
+  first-order correction. Their intervals are still too narrow where the data hardly support a term.
+  In a Gaussian location-scale fit with thirty weak groups the 95 % intervals hold the truth in 88 %
+  of cases, and in 63 % where the group variance is estimated at zero, exactly as before.
+
+  What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
+  each 1.4 times the one before:
+
+  | Truth | before | now |
+  |---|---|---|
+  | a weak wave | 93, 82, 67 % | 94, 86, 79 % |
+  | the same wave, fitted as a straight line (two noisier levels) | 26, 33 % | 55, 67 % |
+  | a straight line | 96, 94, 92 % | 98, 97, 97 % |
+  | no effect | 96, 96, 96 % | 99, 99, 99 % |
+  | thirty weak groups of five rows (one level) | 89 % | 95 % |
+
+  So for a weak wave in strong noise the 95 % band still covers about 80 %, and gam#4631 stays open.
+  Averaged over curves as rough as the average itself expects them, the band covers 95 %; this wave is
+  rare among those, and a better band for it needs another prior. Where there is nothing to find, the
+  band is wider than it need be: with no effect at all it covers about 99 % instead of 96 %.
+
+- **One smoothing-corrected covariance for constrained and free fits, truncated once to the
+  constraints** (gam#3229). A constrained fit published the average of its truncated laws at two
+  smoothing strengths per direction, one standard deviation of `log λ` to each side, and an
+  unconstrained custom-family fit added the matching term `½ tr(V″ V_ρ)`. Both leave out the shift
+  of the mean of `log λ` from its estimate, which is of the same order. The standard errors were
+  too wide, and without limit where `log λ` is poorly determined. Of 594 simulated flexible-link
+  fits of 500 rows, 237 had a corrected covariance, and in 30 of them a standard error was more than
+  ten times the conditional one. Now 593 have one, and the largest standard error is 1.35 times the
+  conditional one. At the same smoothing strengths, a bound that is not
+  active no longer changes a standard error. Beside an active bound the wider law keeps the slope its
+  density has at the mode, so the centre moves with the width. The predictor, the summary and the
+  survival location-scale response moments read the same law. Constrained custom-family fits with a design
+  hyperparameter get a corrected covariance too. Their correction also reads the covariance before
+  the truncation now; it read the truncated one. Saved models have to be fitted again.
+
+  A projection's residual variance is floored at the rounding band of its two quadratic forms, not
+  at `p·ε·max`. That floor had sent an exact half-normal law, whose lift rounded to `1 − ulp`,
   through the orthant cubature.
+
+  Without the average over the smoothing parameters described above, the narrower intervals cover
+  less. On 200 simulated tables of thirty weak groups beside a bound that was not active, the 95 %
+  intervals held the truth in 96.8 % of cases before and in 89.7 % with this change alone; those of
+  the fit without the bound did in 89.9 %. The gap was in the tables whose group variance is
+  estimated at zero, one in six, where they held it in 64 % of cases; in the others it was 95 %. The
+  extra width had hidden it. With the average, on 200 tables of this kind, they hold the truth in
+  95.0 % of cases, with the bound and without it, and in 91 % where the group variance is estimated
+  at zero. Without the bound that was 65 % before, and with it 97 % at 1.8 times the width.
+
+  An increasing smooth with flat stretches still covers too little (gam#4633): its 95 % band holds
+  the truth in 81 % of cases, as before, where the smooth without the constraint is at 95 %. Of 400
+  increasing smooths, 9 had no corrected interval before; now all have one.
 
 - **`curv()` recovers the sign of κ on data from its own kernel family, reports its range on the
   distance-kernel face when the profile reaches it, and certifies a κ̂ resting on a derived chart
@@ -1566,26 +1625,6 @@
   materialized grid, because the cone is already the largest object the term reads and the
   pair grid would square it. The standard route is unchanged: there `A` and `b` are the fit's
   own `linear_constraints_transformed`, fixed for the fit, so `None` is exact.
-
-- **The smoothing-corrected covariance carries the curvature half of the theta-mixture
-  variance, where the identity it rests on holds** (gam#3229).
-  A smoothing-corrected covariance reports `Var(β | y) = E_θ[V(θ)] + Var_θ(m(θ))`, which to
-  first order in `V_θ` is `V(θ̂) + J_m V_θ J_mᵀ + ½ Σ_jk V_θ[j,k] ∂²V/∂θ_j∂θ_k`. Only the
-  middle term was ever assembled, and the third is the SAME ORDER, not a remainder: on the
-  issue's Gauss-Hermite witness they are `2.77e-5` and `−1.99e-5` at `V_θ = 0.005`, and their
-  sum `7.8e-6` is the exact mixture's `7.84e-6` while the carried term alone is off by a
-  factor of three and a half. `gam_solve::estimate::smoothing_curvature` derives the missing
-  term in closed form wherever the reported conditional covariance is the penalized
-  precision's inverse: the penalties carry no ρ, so `Ṁ_k = λ_k S̃_k` and `M̈_jk = δ_jk λ_k S̃_k`
-  exactly, and `½ tr(V''V_ρ)` is `V[Σ_m E_m V E_m]V − ½ V[Σ_k V_ρ[k,k] D_k]V` with
-  `E_m = Σ_j L[j,m] D_j` over any factorization `V_ρ = L Lᵀ` — `k` products, the same order as
-  the first-order term's own chain, rather than the `k²` a double sum would cost. The term is
-  symmetric and INDEFINITE, which is why it is added as a matrix and not folded into the
-  correction's PSD factor. Two regimes are named rather than priced with the ambient
-  identity, because either would be a third convention on top of the two this issue reports:
-  a constrained mode, where the reported `V` is the truncated-Gaussian covariance on the cone
-  and its second derivative is a cumulant object, and a design (ψ) axis, whose `M̈` is the
-  family's own second design derivative and is published by no family.
 
 - **A survival location-scale joint Hessian's two triangles accumulated the same summands in a
   different order, so the eigendecomposition refused the matrix it was handed** (gam#1561,
