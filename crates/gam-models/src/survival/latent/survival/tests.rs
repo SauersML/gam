@@ -2906,7 +2906,7 @@
         // `2^-53` is exactly half an ulp at 1.0, so this is the midpoint
         // between 1.0 and `1 + 2^-52`. 1.0 has the even significand.
         let midpoint = LatentExactExpansion::scalar(1.0)
-            .add(LatentExactExpansion::scalar(2.0_f64.powi(-53)))
+            .add(&LatentExactExpansion::scalar(2.0_f64.powi(-53)))
             .expect("the two-term midpoint has exact expansion support");
         assert_eq!(
             midpoint
@@ -2920,7 +2920,7 @@
         // cannot be satisfied by a rule that simply returns the lower value.
         let odd = f64::from_bits(1.0_f64.to_bits() + 1);
         let upper_midpoint = LatentExactExpansion::scalar(odd)
-            .add(LatentExactExpansion::scalar(2.0_f64.powi(-53)))
+            .add(&LatentExactExpansion::scalar(2.0_f64.powi(-53)))
             .expect("the two-term midpoint has exact expansion support");
         assert_eq!(
             upper_midpoint
@@ -2945,15 +2945,12 @@
         // exactly representable. This is the accumulation being wrong, not the
         // value being unroundable.
         let half_ulp_at_one = 2.0_f64.powi(-53);
-        let mut witness = LatentExactExpansion::ZERO;
-        witness.components[0] = 1.0;
-        witness.components[1] = half_ulp_at_one;
-        witness.components[2] = half_ulp_at_one;
-        witness.len = 3;
+        let mut witness = LatentExactExpansion::default();
+        witness.components.extend([1.0, half_ulp_at_one, half_ulp_at_one]);
 
         let mut accumulated = 0.0_f64;
-        for index in 0..witness.len {
-            accumulated += witness.component(index);
+        for &component in &witness.components {
+            accumulated += component;
         }
         assert_eq!(
             accumulated, 1.0,
