@@ -15,10 +15,10 @@ use gam_terms::smooth::AdaptiveResolution;
 /// one-dimensional B-spline the size that the working model of the current fit
 /// needs, chosen over every size ([`needed_resolution`]), and
 /// any other basis the next one
-/// ([`gam_terms::smooth::refined_adaptive_resolution`]). There is no
-/// trigger threshold: neither an EDF-saturation margin nor a lack-of-fit
-/// statistic decides whether to try. The refit's REML/LAML evidence decides
-/// whether to keep it, and only through a comparison that is valid:
+/// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor split is
+/// tried only where the residuals follow the columns it adds
+/// ([`residuals_ask_for`]). The refit's REML/LAML evidence decides whether to
+/// keep a refinement, and only through a comparison that is valid:
 ///
 /// * the two bases are nested with the same unpenalized null space and the
 ///   same penalty order (checked on the realized, frozen knots and centers,
@@ -276,15 +276,50 @@ impl Larger {
     }
 }
 
-/// Whether the residuals of a fit show, or were not tested for, structure that
-/// the basis of `term` cannot represent.
-fn may_lack_fit(
-    rows: &[crate::fit_orchestration::drivers::BasisAdequacyRow],
+/// Smooth `term` alone, built at the size `proposed`.
+fn finer_design(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
-) -> bool {
-    let mut lacking = crate::fit_orchestration::drivers::basis_adequacy_rows_lacking_fit(rows);
-    let tested = rows.iter().any(|row| row.term_idx == term && row.p_value.is_some());
-    !tested || lacking.any(|row| row.term_idx == term)
+    data: &Dataset,
+    proposed: &AdaptiveResolution,
+) -> Result<TermCollectionDesign, WorkflowError> {
+    let invariant = |reason: String| raised_fit_failure(FailureCategory::Invariant, reason);
+    let values = data.values.view();
+    let mut basis = basis.clone();
+    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed)
+        .map_err(invariant)?;
+    let finer = TermCollectionSpec {
+        linear_terms: Vec::new(),
+        random_effect_terms: Vec::new(),
+        smooth_terms: vec![gam_terms::smooth::SmoothTermSpec {
+            basis,
+            joint_null_rotation: None,
+            frozen_parametric_residualization: None,
+            ..result.resolvedspec.smooth_terms[term].clone()
+        }],
+        level: result.resolvedspec.level.clone(),
+    };
+    build_term_collection_design(values, &finer).map_err(|error| invariant(error.to_string()))
+}
+
+/// Whether the residuals of `result` follow the columns that `proposed` adds to
+/// smooth `term`, or leave no test of them.
+fn residuals_ask_for(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
+    term: usize,
+    data: &Dataset,
+    proposed: &AdaptiveResolution,
+) -> Result<bool, WorkflowError> {
+    let finer = finer_design(result, basis, term, data, proposed)?;
+    let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
+        &result.design.design,
+        &finer.design,
+        &result.fit,
+    );
+    let level = crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL;
+    Ok(p_value.is_none_or(|p_value| p_value < level))
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -712,11 +747,6 @@ fn adaptive_refinements(
                     notes.push(note);
                 }
             }
-        } else if matches!(current, AdaptiveResolution::TensorIntervals(_))
-            && !may_lack_fit(&result.basis_adequacy, term_index)
-        {
-            // It stays open for the same reason.
-            log::debug!("[growth] '{term_name}' stays at {current}, its residuals show nothing");
         } else {
             for support in growth_directions(&current, support) {
                 let level = chain_proposal(&current, &support, directions, spare_rank, width);
@@ -724,6 +754,16 @@ fn adaptive_refinements(
             }
             if levels.is_empty() {
                 open[term_index] = 0;
+            }
+            if matches!(current, AdaptiveResolution::TensorIntervals(_)) {
+                // It stays open without a reason to split, as above.
+                let mut asked = Vec::new();
+                for level in levels {
+                    if residuals_ask_for(result, basis, term_index, data, &level.0)? {
+                        asked.push(level);
+                    }
+                }
+                levels = asked;
             }
         }
         let count = levels.len();

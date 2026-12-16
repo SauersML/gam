@@ -7,7 +7,7 @@
 
 - **A default `te(x, z)` gets a finer margin only when its residuals ask for one.** Each margin used to
   be refitted at twice its intervals even where the first fit left nothing over. Now that happens
-  only where the residuals show structure the basis cannot follow.
+  only where the residuals follow the columns this would add.
 
 - **A default smooth keeps growing when a smoothing parameter ends at its limit** (gam#3993). Such
   a fit recorded no error for its criterion, so it was never compared with a larger basis and
@@ -440,14 +440,18 @@
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
 
+- **A smooth beside a very steep linear term keeps its shape.** A linear term has a penalty by
+  default. With a trend about 10,000 times the noise or more, the search stopped before that penalty
+  was weak enough, its remainder counted as noise, and `s(z)` in `y ~ x + s(z)` came out too smooth
+  or flat, without a warning. The search now goes on until the penalty no longer counts.
+
 - **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
   response to its last digits, the search for the smoothing parameters kept gaining from digits that
   are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
   smooths have to explain now counts as an exact fit. An offset and the trend of a linear term are
-  left out of that measure, so a large offset no longer flattens the smooth beside it. A linear term
-  with a trend about 10,000 times the noise or more still does, because the search for its own
-  penalty ends too early. A steep trend inside `s(x)` and large differences between the levels of a
-  factor or random effect do count, so very small detail beside them can be lost.
+  left out of that measure, so a large one no longer flattens the smooth beside it. A steep trend
+  inside `s(x)` and large differences between the levels of a factor or random effect do count, so
+  very small detail beside them can be lost.
 
 - **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
   correction for a skewed posterior splits its integral into cells, and may put a border so close to
