@@ -70,7 +70,7 @@ use gam::smooth::{
 };
 use gam::solver::gauge::Gauge;
 use gam::types::{
-    InverseLink, LikelihoodScaleMetadata, LinkComponent, LinkFunction, LogLikelihoodNormalization,
+    InverseLink, LikelihoodScaleMetadata, LinkComponent, LogLikelihoodNormalization,
     ResponseColumnKind, StandardLink, WigglePenaltyConfig,
 };
 use gam_predict::{
