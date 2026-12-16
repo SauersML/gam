@@ -442,8 +442,7 @@ fn latent_multi_output_fit_to_pydict<'py>(
 // in `gam::families::multinomial::fit_penalized_multinomial_formula` parses
 // the formula, materialises the term-collection design + penalty blocks the
 // same way the standard workflow does, one-hot-encodes the categorical
-// response, and runs `fit_penalized_multinomial` at a uniform initial
-// smoothing parameter. REML / LAML λ selection is the next slice.
+// response, and selects the smoothing parameters by REML.
 //
 // Round-trip format: `serde_json::to_vec(&MultinomialModelEnvelope { ... })`
 // keyed by `model_class = "multinomial"` so the Python `_model.load` path
@@ -590,8 +589,7 @@ fn predict_multinomial_intervals_pyfunc<'py>(
 
 /// Draw posterior-predictive replicate class assignments for a saved
 /// multinomial model on fresh rows (#1101). Each of `n_draws` replicates samples
-/// every row's class from `Categorical(softmax(X·β̂))` — the plug-in predictive
-/// (categorical observation noise around the fitted mean). Returns a dict with
+/// every row's class with its posterior-mean probabilities. Returns a dict with
 /// `draws` (an `(n_draws, N_new)` int64 array of class INDICES `0..K`) and
 /// `class_levels` (the label list those indices index). Deterministic in `seed`.
 #[pyfunction(signature = (model_bytes, headers, rows, n_draws, seed = 0))]

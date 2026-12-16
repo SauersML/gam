@@ -1387,19 +1387,14 @@ fn latent_conditional_residual_table<'py>(
 ) -> PyResult<Option<Py<PyArray1<f64>>>> {
     let model = Arc::clone(&model.model);
     rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let source = rows.dataset.clone();
     let residual = detach_pyresult(py, "latent_conditional_residual_table", move || {
-        let required = model
+        let columns = model
             .latent_conditional_residual_columns()
             .map_err(py_value_error)?;
-        let present = dataset.headers.iter().cloned().collect::<BTreeSet<_>>();
-        let missing = required
-            .difference(&present)
-            .map(|name| format!("missing required column '{name}'"))
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            return Err(SchemaMismatchError::new_err(missing.join(" ")));
-        }
+        let dataset =
+            gam_predict::model_frame::project_columns_to_model_schema(&model, &source, &columns)
+                .map_err(|error| predict_error_to_pyerr(error.into()))?;
         model
             .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
             .map_err(|error| PredictInputError::new_err(error.to_string()))

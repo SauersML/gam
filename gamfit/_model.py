@@ -277,7 +277,7 @@ class Model:
             variance). The credible ``posterior_mean_lower`` /
             ``posterior_mean_upper`` are left
             untouched.
-        return_type : {"dict", "pandas", "numpy", "polars", "pyarrow", "list"}, optional
+        return_type : {"dict", "pandas", "numpy", "polars", "pyarrow"}, optional
             Force a specific output container. ``None`` (default) mirrors the
             shape of ``data`` (and the training table where unambiguous).
             ``"numpy"`` is a structured array with one named field per output
@@ -1877,9 +1877,9 @@ class MultinomialModel:
         """Draw posterior-predictive replicate class labels at ``data`` (#1101).
 
         Each of the ``n_draws`` rows is a fresh synthetic class-label vector
-        drawn from the fitted predictive distribution — every row's label is
-        sampled from ``Categorical(softmax(X·beta_hat))`` (the plug-in
-        categorical observation noise around the fitted mean). This is the
+        drawn from the fitted predictive distribution: every row's label is
+        sampled with the posterior-mean class probabilities :meth:`predict`
+        returns. This is the
         multinomial analogue of :meth:`Model.sample_replicates` and the engine
         for posterior-predictive checks and synthetic-data generation.
 
