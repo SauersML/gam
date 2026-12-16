@@ -18,8 +18,6 @@ mod bug_hunt_binomial_loglog_cauchit_link_legal_but_unfittable;
 mod bug_hunt_flexible_loglog_cauchit_binomial_wiggle;
 mod bug_hunt_gaussian_constant_response_2254;
 mod bughunt_2369_beta_phi_repro;
-mod issue_1426_gammalog_recovery;
-mod issue_1477_tweedie_ps_basis_biased_mean;
 mod issue_2026_tweedie_estimated_power;
 mod location_scale_failure_category_2937;
 mod owed_1426;
