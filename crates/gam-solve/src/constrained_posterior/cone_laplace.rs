@@ -132,7 +132,7 @@ pub enum ConeLaplaceRefusal {
     /// The continued tilted variance of a site is not positive: the constrained mode's fold.
     ///
     /// It carries the cavity that produced it. The variance is negative below
-    /// `τ_c = −0.162903ν_c²` ([`CONTINUED_VARIANCE_ZERO`]), so a cavity near that boundary returns a
+    /// `τ_c = −0.162903ν_c²` (`CONTINUED_VARIANCE_ZERO`), so a cavity near that boundary returns a
     /// small negative number, and only the cavity says whether it is past the fold or unresolved
     /// from zero. At `τ_c > 0` the variance is a genuine one, and a non-positive value is a
     /// degeneracy (gam#4571).
