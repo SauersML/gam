@@ -16,7 +16,9 @@
 
 use super::*;
 use gam_linalg::faer_ndarray::FaerEigh;
-use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_problem::{
+    InverseLink, LikelihoodSpec, LinearInequalityConstraints, ResponseFamily, StandardLink,
+};
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
 use rand::rngs::StdRng;
@@ -69,11 +71,11 @@ fn inverse_form(a: &Array2<f64>, v: &Array1<f64>) -> f64 {
         .sum()
 }
 
-#[test]
-fn the_fit_persists_the_working_residual_of_its_unpenalized_scale() {
+/// The fixture's penalized Gaussian fit, under `constraints` when given.
+fn fit_fixture(constraints: Option<LinearInequalityConstraints>) -> UnifiedFitResult {
     let (x, y, weights, offset) = fixture();
-    let fit = fit_gamwith_heuristic_log_lambdas(
-        x.clone(),
+    fit_gamwith_heuristic_log_lambdas(
+        x,
         y.view(),
         weights.view(),
         offset.view(),
@@ -88,10 +90,17 @@ fn the_fit_persists_the_working_residual_of_its_unpenalized_scale() {
             max_iter: 200,
             tol: 1e-11,
             nullspace_dims: vec![0],
+            linear_constraints: constraints,
             ..FitOptions::default()
         },
     )
-    .expect("penalized Gaussian fit");
+    .expect("penalized Gaussian fit")
+}
+
+#[test]
+fn the_fit_persists_the_working_residual_of_its_unpenalized_scale() {
+    let (x, y, weights, offset) = fixture();
+    let fit = fit_fixture(None);
     let residual = fit
         .inference
         .as_ref()
@@ -188,4 +197,34 @@ fn the_fit_persists_the_working_residual_of_its_unpenalized_scale() {
         decoded.inference.as_ref().and_then(|inference| inference.working_residual),
         Some(residual)
     );
+}
+
+/// Under a binding constraint the reported coefficients are a posterior mean and
+/// the mode keeps a multiplier, so `H·β̂` is not `XᵀWz`; the score test read that,
+/// and its unpenalized residual came out negative. The pair it reads now gives
+/// `XᵀWz` itself and the residual's own mode.
+#[test]
+fn a_constrained_fit_publishes_the_working_score_of_its_mode() {
+    let (x, y, weights, offset) = fixture();
+    // The first harmonic's coefficient is near one.
+    let mut row = Array2::<f64>::zeros((1, P));
+    row[[0, 1]] = 1.0;
+    let constraint = LinearInequalityConstraints { a: row, b: Array1::from_elem(1, 2.0) };
+    let fit = fit_fixture(Some(constraint));
+    let hessian = fit.saved_frame_penalized_hessian().unwrap().unwrap();
+    let [mode, solution] = fit.mode_and_working_solution().unwrap();
+    assert!((mode[1] - 2.0).abs() < 1e-9, "the constraint binds: {}", mode[1]);
+    assert!(fit.beta[1] > 2.0 + 1e-3, "the reported mean lies inside: {}", fit.beta[1]);
+
+    let weighted_x = &x * &weights.view().insert_axis(ndarray::Axis(1));
+    let z = &y - &offset;
+    let score = weighted_x.t().dot(&z);
+    let scale = score.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    for (read, direct) in hessian.dot(&*solution).iter().zip(&score) {
+        assert!((read - direct).abs() <= 1e-9 * scale, "{read} vs {direct}");
+    }
+    let at_mode = &z - &x.dot(&*mode);
+    let norm = (&at_mode * &at_mode * &weights).sum();
+    let residual = fit.inference.as_ref().and_then(|inf| inf.working_residual).unwrap();
+    assert!((residual.weighted_norm - norm).abs() <= 1e-9 * norm);
 }
