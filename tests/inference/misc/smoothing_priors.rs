@@ -95,8 +95,11 @@ fn a_prior_reaches_every_kind_of_smooth_2463() {
         let free = search(RhoPrior::Flat);
         let flat = search(RhoPrior::GammaPrecision { shape: 1.0, rate: 0.0 });
         assert_eq!(free, flat, "`{term}` has a default for one kind of flat prior only");
-        // The data pull with half the rank at most, the prior with 16 for each unit.
-        let mean = free.iter().copied().fold(f64::INFINITY, f64::min) - 6.0;
+        // The data pull with half the rank at most, the prior with 16 for each unit. The search
+        // ends near -23, so a prior for weights close to that is above all of them.
+        let low = free.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = free.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mean = if low > -12.0 { low - 6.0 } else { high + 6.0 };
         let held = search(RhoPrior::Normal { mean, sd: 0.25 });
         for (k, rho) in held.iter().enumerate() {
             assert!((rho - mean).abs() < 2.0, "`{term}` ρ[{k}] is {rho}, the prior is at {mean}");

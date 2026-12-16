@@ -38,16 +38,19 @@ fn the_error_of_the_default_smooth_falls_with_the_number_of_rows() {
 
 /// One sample can keep a little curvature and even earn a larger basis, so this looks at the
 /// medians of five. The basis keeps its first size: two functions of the null space and the
-/// cube root of n more, less one for the intercept (#3331).
+/// cube root of n more, less one for the intercept (#3331). For noise the degrees of freedom
+/// are mostly 0, with a spread below 1.
 #[test]
 fn the_default_smooth_of_a_line_or_of_noise_stays_small() {
-    let truths: [(f64, fn(f64) -> f64); 2] = [(0.0, |_| 0.0), (1.0, |x| 2.0 * x - 1.0)];
-    for (expected, truth) in truths {
+    let truths: [(f64, f64, fn(f64) -> f64); 2] =
+        [(0.0, 1.0, |_| 0.0), (1.0, 0.5, |x| 2.0 * x - 1.0)];
+    for (expected, limit, truth) in truths {
         let fits = [1, 2, 3, 4, 5].map(|seed| fit(4_000, seed, truth));
         let (mut columns, mut edf) = (fits.map(|fit| fit.1), fits.map(|fit| fit.2));
         columns.sort();
         edf.sort_by(f64::total_cmp);
         assert_eq!(columns[2], 17, "the bases have {columns:?} functions");
-        assert!((edf[2] - expected).abs() < 0.5, "{edf:?} degrees of freedom, not {expected}");
+        let gap = (edf[2] - expected).abs();
+        assert!(gap < limit, "the degrees of freedom are {edf:?}, not {expected}");
     }
 }

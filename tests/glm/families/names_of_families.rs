@@ -74,7 +74,7 @@ fn a_wrong_name_is_refused_with_the_reason() {
         ("definitely-not-a-family", &["unknown family", "bernoulli", "gaussian", "poisson"]),
         ("poisson()", &["unknown family"]),
         ("poisson(banana)", &["unknown link", "banana"]),
-        ("gaussian + banana", &["unknown link", "banana"]),
+        ("gaussian + banana", &["unsupported link type", "banana"]),
         // A power that nobody chose makes the intervals wrong (#2026).
         ("tweedie", &["explicit variance power"]),
         ("tweedie(log)", &["explicit variance power"]),

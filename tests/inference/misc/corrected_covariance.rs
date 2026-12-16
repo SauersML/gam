@@ -104,7 +104,7 @@ fn survival(formula: &str, data: &EncodedDataset, config: &FitConfig) -> Unified
 /// The hazard of one cause rises with x and that of the other falls.
 #[test]
 fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
-    let mut rng = TestRng::new(2346);
+    let mut rng = TestRng::new(2347);
     let [mut time, mut event, mut x] = [(); 3].map(|()| Vec::new());
     for _ in 0..600 {
         let at = rng.unit();

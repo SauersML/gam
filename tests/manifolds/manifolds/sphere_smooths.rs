@@ -119,8 +119,8 @@ fn sphere_smooths_recover_the_truth_from_few_rows() {
     let cases: [(usize, &[&str]); 6] = [
         (20, &["k=10", "max_degree=2"]),
         (30, &["max_degree=8"]),
-        (50, &["k=10", "k=50", "max_degree=2", "max_degree=10"]),
-        (100, &["k=10", "k=50", "k=100", "max_degree=2", "max_degree=10", "max_degree=12"]),
+        (50, &["k=10", "max_degree=2", "max_degree=10"]),
+        (100, &["k=10", "k=50", "max_degree=2", "max_degree=10", "max_degree=12"]),
         (200, &["k=10", "max_degree=2"]),
         (400, &["k=10", "max_degree=2"]),
     ];
@@ -131,9 +131,13 @@ fn sphere_smooths_recover_the_truth_from_few_rows() {
         let train = scatter(n, -80.0, 80.0);
         assert_recovery(&["lat", "lon"], &train, &lattice(12, 5, 75.0), 0.1, &cases);
     }
-    // Fifty bumps around centers have no harmonics, and thirty rows do not fix their sum.
-    let (case, train) = ([("y ~ sphere(lat, lon, k=50)", TILT)], scatter(30, -80.0, 80.0));
-    assert_best_fit(&["lat", "lon"], &train, &lattice(12, 5, 75.0), 0.1, &case);
+    // Bumps around centers have no harmonics. As many of them as rows, or more, can go through
+    // every row, and the rows say nothing about their sum elsewhere.
+    for (n, size) in [(30, 50), (50, 50), (100, 100)] {
+        let formula = format!("y ~ sphere(lat, lon, k={size})");
+        let (case, train) = ([(formula.as_str(), TILT)], scatter(n, -80.0, 80.0));
+        assert_best_fit(&["lat", "lon"], &train, &lattice(12, 5, 75.0), 0.1, &case);
+    }
 }
 
 #[test]

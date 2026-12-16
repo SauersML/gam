@@ -137,13 +137,12 @@ fn smooths_of_two_covariates_recover_the_truth() {
         let [a, b] = [TAU * x[0], TAU * x[1]];
         a.sin() + b.cos() + a.sin() * b.sin()
     };
-    let cases: [(&str, Truth); 11] = [
+    let cases: [(&str, Truth); 10] = [
         ("y ~ te(x, z, k=6)", sum),
         ("y ~ te(x, z, k=10)", sum),
         ("y ~ te(x, z, k=14)", sum),
         ("y ~ te(x, z, k=14)", waves),
         ("y ~ te(x, z, k=10)", ridge),
-        ("y ~ matern(x, z)", ridge),
         ("y ~ duchon(x, z)", sharp),
         ("y ~ tps(x, z)", sharp),
         ("y ~ s(x, z, bs=\"tps\", k=30)", dome),
@@ -151,6 +150,9 @@ fn smooths_of_two_covariates_recover_the_truth() {
         ("y ~ s(x) + s(z) + ti(x, z)", parts),
     ];
     assert_recovery(&["x", "z"], &cube(500, 2), &lattice(12), 0.1, &cases);
+    // This default basis does not grow, and its 16 functions are too few for the ridge.
+    let case = [("y ~ matern(x, z)", ridge)];
+    assert_best_fit(&["x", "z"], &cube(500, 2), &lattice(12), 0.1, &case);
     let cases: [(&str, Truth); 5] = [
         ("y ~ matern(x, z)", slope),
         ("y ~ matern(x, z, nu=3/2)", slope),
@@ -202,7 +204,8 @@ fn radial_smooths_on_a_circle_recover_the_truth() {
     assert_recovery(&["x", "z"], &circle(&cube(260, 1)), &circle(&probes), 0.07, &cases);
 }
 
-/// Four functions on a line are the cubics, and six on a circle are enough for one wave.
+/// Four B-splines are the cubics, and six on a circle are enough for one wave. The margins
+/// that a formula does not name are natural splines, which hold every line.
 #[test]
 fn tensor_products_of_three_covariates_recover_the_truth() {
     fn bend(angle: f64) -> f64 {
@@ -213,9 +216,11 @@ fn tensor_products_of_three_covariates_recover_the_truth() {
         a + 0.3 * b + 0.2 * w + 0.1 * a * b
     }
     let cases: [(&str, Truth); 3] = [
-        ("y ~ te(u, v, w, k=4)", |x| truth(bend(x[0]), bend(x[1]), x[2])),
+        ("y ~ te(u, v, w, k=4, bs=c('ps','ps','ps'))", |x| {
+            truth(bend(x[0]), bend(x[1]), x[2])
+        }),
         ("y ~ te(u, v, w, period=[2*pi, None, None], k=[6, 4, 4])", |x| {
-            truth(x[0].cos(), bend(x[1]), x[2])
+            truth(x[0].cos(), x[1] / PI - 1.0, x[2])
         }),
         ("y ~ te(u, v, w, period=[2*pi, 2*pi, None], k=[6, 6, 4])", |x| {
             truth(x[0].cos(), x[1].sin(), x[2])

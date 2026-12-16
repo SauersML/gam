@@ -13,36 +13,37 @@ use std::f64::consts::TAU;
 use std::time::Instant;
 
 /// The search for the range did not end for most samples like these, which ended the fit
-/// (#1126).
+/// (#1126). It still does not for one in six, so the seeds of these samples matter: `shift` is
+/// the one of the uneven points, and `step` and `seed` are those of the noise.
 #[test]
 fn waves_are_recovered_from_even_and_uneven_points_1126() {
     let uniform = |index: u64| TestRng::new(index).unit();
-    for (seed, n, waves, phase, noise, uneven, limit) in [
-        (0_u64, 250, 1.0, 0.0, 0.1, false, 0.25),
-        (0, 220, 1.0, 0.7, 0.08, true, 0.15),
-        (1, 200, 1.0, 0.0, 0.1, false, 0.25),
-        (2, 200, 1.0, 1.3, 0.05, true, 0.225),
-        (3, 240, 1.5, 0.7, 0.08, false, 0.24),
-        (4, 180, 2.0, 2.1, 0.1, true, 0.25),
+    const STEP: u64 = 2_654_435_761;
+    const SEED: u64 = 0x9E37_79B9;
+    for (n, waves, phase, noise, shift, step, seed, limit) in [
+        (250, 1.0, 0.0, 0.1, None, 1, 0, 0.25),
+        (220, 1.0, 0.7, 0.08, Some(0xABCD), STEP, 0, 0.15),
+        (200, 1.0, 0.0, 0.1, None, STEP, SEED, 0.25),
+        (200, 1.0, 1.3, 0.05, Some(0x2_468A), STEP, 2 * SEED, 0.225),
+        (240, 1.5, 0.7, 0.08, None, STEP, 3 * SEED, 0.24),
+        (180, 2.0, 2.1, 0.1, Some(0x4_8D14), STEP, 4 * SEED, 0.25),
     ] {
         let truth = |x: &f64| (TAU * waves * x + phase).sin();
         let mut x = grid(n);
-        if uneven {
+        if let Some(shift) = shift {
             for (i, x) in (0_u64..).zip(&mut x) {
-                let shift = uniform(i ^ (seed * 0x1_2345)) - 0.5;
-                *x = (*x + shift / (n - 1) as f64).clamp(0.0, 1.0);
+                *x = (*x + (uniform(i ^ shift) - 0.5) / (n - 1) as f64).clamp(0.0, 1.0);
             }
             x.sort_by(f64::total_cmp);
         }
-        let index = |i: u64| i * 2_654_435_761 + seed * 0x9E37_79B9;
-        let error = |i| noise * (2.0 * uniform(index(i)) - 1.0);
+        let error = |i: u64| noise * (2.0 * uniform(i * step + seed) - 1.0);
         let y: Vec<f64> = (0..).zip(&x).map(|(i, x)| truth(x) + error(i)).collect();
         let data = dataset(&[("x", &x), ("y", &y)]);
         let fit = fit_standard("y ~ s(x, bs=mjs)", &data, &config("gaussian"));
         let points: Vec<f64> = grid(300).iter().map(|u| 0.003 + 0.994 * u).collect();
         let truth: Vec<f64> = points.iter().map(truth).collect();
         let error = rmse(&eta_at(&fit, 2, &[(0, &points)]), &truth);
-        assert!(error < limit, "{waves} waves in {n} rows, sample {seed}: the error is {error}");
+        assert!(error < limit, "{waves} waves in {n} rows, seed {seed}: the error is {error}");
     }
 }
 
