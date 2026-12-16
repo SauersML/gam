@@ -111,9 +111,6 @@ pub enum ResidualRepairRefusal {
     /// A learned frailty scale is an outer axis the residual kernel does not
     /// differentiate; pass a fixed `frailty_sd` instead.
     LearnedFrailtyUnsupported,
-    /// The CTN Stage-1 influence absorber widens the marginal block; the
-    /// residual kernel reads the marginal design at its raw width.
-    InfluenceAbsorberUnsupported,
     /// The centring test of a column could not be evaluated.
     CentringTestUnavailable { column: String, reason: String },
     /// The joint law of `(z, r)` could not be estimated on the fit rows.
@@ -158,10 +155,6 @@ impl std::fmt::Display for ResidualRepairRefusal {
                 "residual_columns requires a fixed frailty_sd (or none): a learned frailty scale is \
                  not differentiated by the residual row kernel"
             ),
-            Self::InfluenceAbsorberUnsupported => write!(
-                f,
-                "residual_columns cannot be combined with an absorbed CTN Stage-1 influence block"
-            ),
             Self::CentringTestUnavailable { column, reason } => write!(
                 f,
                 "the centring test of residual column '{column}' could not be evaluated: {reason}"
@@ -190,8 +183,7 @@ impl From<ResidualRepairRefusal> for crate::fit_orchestration::FitFailure {
             | ResidualRepairRefusal::Empty
             | ResidualRepairRefusal::RowCountMismatch { .. }
             | ResidualRepairRefusal::FlexBlocksUnsupported
-            | ResidualRepairRefusal::LearnedFrailtyUnsupported
-            | ResidualRepairRefusal::InfluenceAbsorberUnsupported => {
+            | ResidualRepairRefusal::LearnedFrailtyUnsupported => {
                 gam_problem::FailureCategory::Input
             }
             ResidualRepairRefusal::CentringTestUnavailable { .. }
@@ -1186,7 +1178,6 @@ mod residual_repair_kernel_tests {
         for refusal in [
             ResidualRepairRefusal::FlexBlocksUnsupported,
             ResidualRepairRefusal::LearnedFrailtyUnsupported,
-            ResidualRepairRefusal::InfluenceAbsorberUnsupported,
             ResidualRepairRefusal::ColumnConstant {
                 column: "r1".to_string(),
             },

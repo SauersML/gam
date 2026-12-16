@@ -11,7 +11,6 @@ use super::*;
 use crate::fit_orchestration::FitFailure;
 use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::{FittedLatentScoreMap, LatentConditioningSpan};
-use crate::marginal_slope_orthogonal::influence_absorber_log_lambda;
 use crate::survival::lognormal_kernel::{FrailtyIdentification, frailty_identification};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
@@ -322,39 +321,6 @@ impl BlockEffectiveJacobian for BmsSlopeJacobian {
     }
 }
 
-/// Horizontally stack the absorbed influence columns `Z̃_infl` onto the raw
-/// marginal design `M`, yielding the widened additive marginal-index design
-/// `[M | Z̃_infl]` (#461). When `influence_columns` is `None` the original
-/// dense design is returned unchanged. The influence columns shift the marginal
-/// index `α(x)` additively, so the de-nested probit kernel — which reads the
-/// marginal index from `block_states[0].eta` and reconstructs `∂q/∂β_m` from
-/// `self.marginal_design` (a matched (design, β) pair) — picks them up with no
-/// kernel-site change; the widened `p_marginal` keeps every per-row Jacobian /
-/// gradient / Hessian projection consistent.
-pub(crate) fn widen_marginal_dense_with_influence(
-    marginal_dense: &Arc<Array2<f64>>,
-    influence_columns: Option<&Array2<f64>>,
-) -> Result<Arc<Array2<f64>>, String> {
-    let Some(z_infl) = influence_columns else {
-        return Ok(Arc::clone(marginal_dense));
-    };
-    let n = marginal_dense.nrows();
-    if z_infl.nrows() != n {
-        return Err(format!(
-            "influence block: residualised columns have {} rows, marginal design has {n}",
-            z_infl.nrows()
-        ));
-    }
-    let p_m = marginal_dense.ncols();
-    let p1 = z_infl.ncols();
-    let mut widened = Array2::<f64>::zeros((n, p_m + p1));
-    widened
-        .slice_mut(s![.., ..p_m])
-        .assign(marginal_dense.as_ref());
-    widened.slice_mut(s![.., p_m..]).assign(z_infl);
-    Ok(Arc::new(widened))
-}
-
 /// An exact reduced-basis reparameterization of the BMS slope design through
 /// the family's OWN internal `slope_design` geometry, expressed as a single
 /// linear map `T` (`p_slope × r`, `r ≤ p_slope`).
@@ -432,8 +398,8 @@ impl ReducedSlopeReparam {
 
 /// The fit's saved-frame lift `J = blockdiag(I, T, I, …)` over its fitted
 /// blocks: the slope block (block 1) returns to the original basis
-/// `β_slope = T·β'`, and every other block (the marginal, with its influence
-/// absorber when active, and any flex or residual block) is carried as is.
+/// `β_slope = T·β'`, and every other block (the marginal and any flex or residual
+/// block) is carried as is.
 fn reduced_slope_saved_frame(
     reparam: &ReducedSlopeReparam,
     blocks: &[gam_solve::model_types::FittedBlock],
@@ -1020,98 +986,10 @@ fn reparameterize_slope_design_reduced(
     })
 }
 
-/// Re-embed the term-collection marginal penalties at the (possibly widened)
-/// block dimension `p_m [+ p₁]`, then append the #461 fixed-ridge absorber:
-///
-///  (#461, only with influence columns) the REML-learned absorber identity on
-///  the influence columns `p_m..p_m+p₁`.
-///
-/// The two former gam#754 pinned ridges — the marginal nullspace-shrinkage ridge
-/// and the marginal↔slope overlap ridge — are DELETED: robustness is now
-/// unconditional, so the full-identifiable-span Jeffreys term (`Z_J = I`, see
-/// `jeffreys_subspace_from_penalty`) supplies automatic O(n)-scaled curvature on
-/// every under-identified direction (subsuming the nullspace ridge), and the
-/// exact orthogonal reparameterization of the slope design (now unconditional,
-/// see `build_reduced_slope_reparam`) resolves the marginal↔slope confound
-/// by construction (subsuming the overlap ridge).
-///
-/// The genuine marginal smooth penalties keep their `col_range` (marginal
-/// columns stay in `0..p_m`). Returns `(penalties, nullspace_dims,
-/// initial_log_lambdas)` to install on the marginal block. With influence
-/// columns present, `rho_marginal` carries one TRAILING coordinate for the
-/// absorber ridge: its precision is REML-learned like every other penalty
-/// (SPEC: shrinkage is explicit or REML-selected, never a pinned magic
-/// constant), seeded at the ln(n) leakage scale by `joint_setup`.
-pub(crate) fn marginal_penalties_with_influence_ridge(
-    design: &TermCollectionDesign,
-    rho_marginal: &Array1<f64>,
-    influence_columns: Option<&Array2<f64>>,
-) -> Result<(Vec<PenaltyMatrix>, Vec<usize>, Array1<f64>), String> {
-    let p_m = design.design.ncols();
-    let p1 = influence_columns.map(|z| z.ncols()).unwrap_or(0);
-    let total_dim = p_m + p1;
-    let expected_rho = design.penalties.len() + usize::from(p1 > 0);
-    if rho_marginal.len() != expected_rho {
-        return Err(format!(
-            "marginal rho width {} != smooth penalties {} + absorber slot {}",
-            rho_marginal.len(),
-            design.penalties.len(),
-            usize::from(p1 > 0),
-        ));
-    }
-    // Re-embed each marginal penalty at the (widened) total dimension (col_range
-    // unchanged: marginal columns remain 0..p_m).
-    let mut penalties: Vec<PenaltyMatrix> = design
-        .penalties
-        .iter()
-        .map(|bp| bp.to_penalty_matrix(total_dim))
-        .collect();
-    let mut nullspace_dims = design.nullspace_dims.clone();
-    let log_lambdas = rho_marginal.to_vec();
-
-    // (#461) absorber ridge: identity on the influence columns only. Full rank
-    // (nullspace 0); its log λ is the trailing `rho_marginal` coordinate, so
-    // the outer REML selects the absorber precision like any other
-    // random-effect variance (large λ recovers the null correction; the
-    // residualized columns carry no marginal-span signal by construction).
-    if p1 > 0 {
-        penalties.push(PenaltyMatrix::Blockwise {
-            local: Array2::<f64>::eye(p1),
-            col_range: p_m..total_dim,
-            total_dim,
-        });
-        nullspace_dims.push(0);
-    }
-
-    Ok((penalties, nullspace_dims, Array1::from_vec(log_lambdas)))
-}
-
-/// Widen an optional β warm-start hint to the influence-widened marginal
-/// dimension, zero-filling the absorber coefficients `γ` (#461).
-pub(crate) fn widen_marginal_beta_hint(
-    beta_hint: Option<Array1<f64>>,
-    p_marginal_widened: usize,
-) -> Option<Array1<f64>> {
-    beta_hint.map(|hint| {
-        if hint.len() == p_marginal_widened {
-            hint
-        } else {
-            let mut widened = Array1::<f64>::zeros(p_marginal_widened);
-            let copy = hint.len().min(p_marginal_widened);
-            widened
-                .slice_mut(s![..copy])
-                .assign(&hint.slice(s![..copy]));
-            widened
-        }
-    })
-}
-
 /// Sup-norm of the fitted marginal linear predictor `η = X·β` restricted to a
 /// subset of the marginal design's columns. The mask selects which columns of
-/// `design.design` (length `design.design.ncols()`) contribute; coefficients
-/// beyond `ncols` (the fixed-ridge influence absorber) never enter the marginal
-/// predictor and are excluded by construction. Returns `0.0` for an empty
-/// design. This is the decisive separation quantity: the probit Fisher weight
+/// `design.design` (length `design.design.ncols()`) contribute.
+/// Returns `0.0` for an empty design. This is the decisive separation quantity: the probit Fisher weight
 /// collapses with `|η|`, not with `‖β‖` (an ill-conditioned non-orthonormal
 /// Duchon/thin-plate basis carries large cancelling coefficients on a smooth,
 /// bounded surface).
@@ -1129,21 +1007,6 @@ fn marginal_fitted_eta_sup_norm(design: &TermCollectionDesign, masked_beta: &Arr
         }
     }
     sup
-}
-
-/// Build a copy of the marginal block β truncated to `design.design.ncols()`
-/// (drops any fixed-ridge absorber tail) so it can drive `X·β`.
-fn marginal_design_beta(
-    design: &TermCollectionDesign,
-    block_beta: ArrayView1<'_, f64>,
-) -> Array1<f64> {
-    let ncols = design.design.ncols();
-    let mut masked = Array1::<f64>::zeros(ncols);
-    let copy = ncols.min(block_beta.len());
-    masked
-        .slice_mut(s![..copy])
-        .assign(&block_beta.slice(s![..copy]));
-    masked
 }
 
 /// Zero every entry of `beta` outside the parametric (penalty-nullspace)
@@ -1194,7 +1057,7 @@ pub(crate) fn bernoulli_marginal_slope_runaway_error_from_beta(
     inner_converged: bool,
     eval_label: &str,
 ) -> Option<String> {
-    let full_beta = marginal_design_beta(design, block_beta);
+    let full_beta = block_beta.to_owned();
     let parametric_beta = mask_parametric_columns(design, spec, &full_beta);
 
     let eta_parametric = marginal_fitted_eta_sup_norm(design, &parametric_beta);
@@ -1664,17 +1527,12 @@ mod runaway_tests {
 
     #[test]
     pub(crate) fn spatial_joint_setup_counts_only_learned_penalties_in_rho() {
-        let rho_seed = joint_rho_seed(2, 3, Some(2.5), &[0.4]);
+        let rho_seed = joint_rho_seed(2, 3, &[0.4]);
 
         assert_eq!(
             rho_seed.len(),
             6,
-            "BMS spatial setup rho holds every learned marginal/slope/auxiliary penalty; the #461 absorber ridge occupies the trailing marginal slot"
-        );
-        assert_eq!(
-            rho_seed[1],
-            2.5,
-            "absorber ridge seeds the trailing marginal rho coordinate at the ln(n) leakage scale"
+            "BMS spatial setup rho holds every learned marginal/slope/auxiliary penalty"
         );
         assert_eq!(
             rho_seed[5],
@@ -2019,16 +1877,12 @@ pub(crate) fn build_marginal_blockspec_bms(
     slope_design: &TermCollectionDesign,
     slope_offset: &Array1<f64>,
     baseline_slope: f64,
-    p_marginal: usize,
-    influence_columns: Option<&Array2<f64>>,
 ) -> Result<ParameterBlockSpec, String> {
     let offset_m = offset + baseline;
     let offset_s = slope_offset + baseline_slope;
-    let raw_marginal_dense = design
+    let marginal_dense = design
         .design
         .try_to_dense_arc("build_marginal_blockspec_bms::marginal")?;
-    let marginal_dense =
-        widen_marginal_dense_with_influence(&raw_marginal_dense, influence_columns)?;
     let slope_dense = slope_design
         .design
         .try_to_dense_arc("build_marginal_blockspec_bms::slope")?;
@@ -2037,20 +1891,18 @@ pub(crate) fn build_marginal_blockspec_bms(
         slope_dense,
         offset_m: offset_m.clone(),
         offset_s,
-        p_marginal,
+        p_marginal: marginal_dense.ncols(),
     });
-    let (penalties, nullspace_dims, initial_log_lambdas) =
-        marginal_penalties_with_influence_ridge(design, &rho, influence_columns)?;
     Ok(ParameterBlockSpec {
         name: "marginal_surface".to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
             (*marginal_dense).clone(),
         )),
         offset: offset_m,
-        penalties,
-        nullspace_dims,
-        initial_log_lambdas,
-        initial_beta: widen_marginal_beta_hint(beta_hint, p_marginal),
+        penalties: design.penalties_as_penalty_matrix(),
+        nullspace_dims: design.nullspace_dims.clone(),
+        initial_log_lambdas: rho,
+        initial_beta: beta_hint,
         // Canonical-gauge architecture (issue #322): give marginal_surface
         // strictly higher priority than slope_surface so the priority-
         // ordered RRQR in `canonicalize_for_identifiability_with_operating_scalars` presents
@@ -2080,30 +1932,22 @@ pub(crate) fn build_slope_blockspec_bms(
     marginal_offset: &Array1<f64>,
     marginal_baseline: f64,
     z: Arc<Array1<f64>>,
-    p_marginal: usize,
-    influence_columns: Option<&Array2<f64>>,
 ) -> Result<ParameterBlockSpec, String> {
     let offset_s = offset + baseline;
     let offset_m = marginal_offset + marginal_baseline;
-    let raw_marginal_dense = marginal_design
+    let marginal_dense = marginal_design
         .design
         .try_to_dense_arc("build_slope_blockspec_bms::marginal")?;
-    // The slope Jacobian reconstructs q_i = M·β_m + offset_m; with the
-    // absorbed influence columns folded into the marginal index, the marginal
-    // reference design and p_marginal MUST be the widened [M | Z̃] / (p_m+p₁)
-    // so β_m slices to the absorber and q_i carries the Z̃·γ shift (#461).
-    let marginal_dense =
-        widen_marginal_dense_with_influence(&raw_marginal_dense, influence_columns)?;
     let slope_dense = design
         .design
         .try_to_dense_arc("build_slope_blockspec_bms::slope")?;
     let callback: Arc<dyn BlockEffectiveJacobian> = Arc::new(BmsSlopeJacobian {
+        p_marginal: marginal_dense.ncols(),
         marginal_dense,
         slope_dense: Arc::clone(&slope_dense),
         offset_m,
         offset_s: offset_s.clone(),
         z,
-        p_marginal,
     });
     Ok(ParameterBlockSpec {
         name: "slope_surface".to_string(),
@@ -2243,18 +2087,18 @@ mod deviation_penalty_layout_tests {
     }
 
     #[test]
-    fn composed_score_link_influence_rho_layout_advances_by_emitted_counts_2315() {
+    fn composed_score_link_rho_layout_advances_by_emitted_counts_2315() {
         // Deliberately use unequal component counts and disjoint sentinels. A
         // length-only assertion cannot detect the old bug: link_dev received the
         // right-looking slice, but failing to advance the cursor made the following
-        // influence absorber silently reuse link_dev's first rho coordinate.
+        // consumer silently reuse link_dev's first rho coordinate.
         let score_warp = prepared_with_penalty_orders(vec![1, 2]);
         let link_dev = prepared_with_penalty_orders(vec![1, 2, 3]);
         assert_eq!(score_warp.block.penalties.len(), 2);
         assert_eq!(link_dev.block.penalties.len(), 3);
 
         // Coordinate zero stands for an already-consumed core penalty. The final
-        // coordinate is the influence absorber's trailing ridge.
+        // coordinate belongs to whoever reads after the deviation blocks.
         let rho = Array1::from_vec(vec![-101.0, 11.0, 12.0, 21.0, 22.0, 23.0, 31.0]);
         let mut cursor = 1usize;
         let mut blocks = Vec::new();
@@ -2285,12 +2129,6 @@ mod deviation_penalty_layout_tests {
             "the next consumer must start after every emitted deviation penalty"
         );
 
-        let influence_rho = rho.slice(s![cursor..cursor + 1]).to_owned();
-        assert_eq!(influence_rho.as_slice(), Some(&[31.0][..]));
-        assert_ne!(
-            influence_rho[0], blocks[1].initial_log_lambdas[0],
-            "the influence absorber must not reuse link_dev's first rho coordinate"
-        );
     }
 }
 
@@ -2802,30 +2640,18 @@ fn fit_bernoulli_marginal_slope_terms_under(
     // #905/gam#2926: the conditional-law structure test conditions on the
     // marginal-index span a(C) (= the marginal design columns), which is exactly
     // where the `b(C)·m(C)` leakage lives, and a local law is estimated by
-    // context over the covariates that span is built from. Neither is engaged
-    // behind a CTN Stage-1 influence absorber (#461): the conditional leakage is
-    // then already absorbed and the widened-marginal predict seam must not move.
-    let absorber_active = spec
-        .score_influence_jacobian
-        .as_ref()
-        .is_some_and(|j| j.ncols() > 0);
-    let conditioning_dense = if absorber_active {
-        None
-    } else {
-        Some(
-            marginal_design
-                .design
-                .try_to_dense_arc("bernoulli marginal-slope conditional latent-z gate")
-                .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?,
-        )
-    };
+    // context over the covariates that span is built from.
+    let conditioning_dense = marginal_design
+        .design
+        .try_to_dense_arc("bernoulli marginal-slope conditional latent-z gate")
+        .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
     let context_cols = estimated_latent_law::marginal_formula_context_columns(
         &marginalspec_boot,
         data_view.ncols(),
     )
     .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
     let context_features = data_view.select(ndarray::Axis(1), &context_cols);
-    let local_context = (!absorber_active && !context_cols.is_empty()).then(|| {
+    let local_context = (!context_cols.is_empty()).then(|| {
         estimated_latent_law::LocalLawContext {
             features: context_features.view(),
             feature_cols: context_cols.clone(),
@@ -2864,7 +2690,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
             &spec.z,
             &spec.weights,
             &spec.latent_z_policy,
-            conditioning_dense.as_ref().map(|d| d.view()),
+            Some(conditioning_dense.view()),
             local_context.as_ref(),
             EmpiricalLatentMeasureSupport::Available,
             gate_context,
@@ -2908,14 +2734,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
         LatentMeasureCalibration::None => None,
         LatentMeasureCalibration::ConditionalLocationScale(cal) => Some(cal),
     };
-    // The conditioning block was built above (raw-z path only), so it is
-    // present whenever the conditional law was consumed.
-    if conditional_calibration.is_some() && conditioning_dense.is_none() {
-        return Err(FitFailure::raised(
-            FailureCategory::Invariant,
-            "conditional latent calibration requires the marginal conditioning block",
-        ));
-    }
     let saved_normalization = SavedLatentZNormalization {
         mean: z_normalization.mean,
         sd: z_normalization.sd,
@@ -2933,7 +2751,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
         }
         .apply_on_span(
             &z_raw,
-            conditioning_dense.as_ref().map(|design| design.view()),
+            Some(conditioning_dense.view()),
             "bernoulli marginal-slope training rows",
         )
         .map_err(|error| FitFailure::raised(FailureCategory::Invariant, error.to_string()))?,
@@ -2941,7 +2759,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let z_train = z.as_ref();
     // gam#2924: the residual repair block, gated and bound to the calibrated
     // score on the marginal-index span. Every unsupported combination is a
-    // typed refusal at this point, before any design is widened.
+    // typed refusal at this point.
     let residual_runtime: Option<Arc<ResidualBlockRuntime>> = match spec.residual.as_ref() {
         None => None,
         Some(residual) => {
@@ -2951,14 +2769,11 @@ fn fit_bernoulli_marginal_slope_terms_under(
             if sigma_learnable {
                 return Err(ResidualRepairRefusal::LearnedFrailtyUnsupported.into());
             }
-            let a_block = conditioning_dense
-                .as_ref()
-                .ok_or(ResidualRepairRefusal::InfluenceAbsorberUnsupported)?;
             let runtime = ResidualBlockRuntime::fit(
                 residual,
                 z_train.view(),
                 spec.weights.view(),
-                a_block.view(),
+                conditioning_dense.view(),
             )?;
             log::debug!(
                 "[BMS residual repair] {} centred column(s) admitted; joint (z, r) covariance is {}",
@@ -3035,8 +2850,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
     //
     //   W_pirls[i] = spec.weights[i] · φ(η_i)² / (μ_i·(1−μ_i)),
     //
-    // so the construction-time residualisations below (the Stage-1 influence
-    // absorber and the reduced slope basis) are taken in that inner product at
+    // so the reduced slope basis below is built in that inner product at
     // the rigid pooled-probit pilot η; a Euclidean orthogonality would leave a
     // W-metric alias the joint Hessian sees as a near-null direction. The flex
     // blocks are audited separately, on their total η-Jacobian at a calibrated
@@ -3054,72 +2868,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let rigid_pilot_row_metric =
         pilot_irls_hessian_row_metric_at_eta(&rigid_pilot_eta, &spec.weights);
 
-    // Absorbed Stage-1 influence columns (#461, design §3). When the workflow
-    // chained a CTN Stage-1 into this marginal-slope fit, `spec.score_influence_
-    // jacobian` carries the out-of-fold `J = ∂z/∂θ₁`; the realized leakage
-    // directions `Z_infl = diag(s_f·β̂₀)·J` are residualised against the fitted
-    // marginal+slope target span and appended to the additive marginal-index
-    // block as a REML-learned ridge absorber, so the joint penalised solve
-    // makes the
-    // (α,β) score orthogonal to the remaining nuisance span without letting the
-    // absorber compete for identifiable β(x) signal. `None` ⇒ raw z, and the
-    // free score_warp spline below is the x-free-column fallback. β̂₀(x_i) is
-    // the rigid-pilot slope `baseline.1 + slope_offset[i]`; s_f =
-    // probit_scale.
-    let influence_columns = if let Some(jac) = spec
-        .score_influence_jacobian
-        .as_ref()
-        .filter(|j| j.ncols() > 0)
-    {
-        let protected_design = DesignMatrix::hstack(vec![
-            marginal_design.design.clone(),
-            slope_design.design.clone(),
-        ])
-        .map_err(|e| {
-            FitFailure::raised(
-                FailureCategory::Invariant,
-                format!(
-                    "bernoulli marginal-slope influence-block protected projection stack failed to concatenate marginal + slope design: {e}"
-                ),
-            )
-        })?;
-        let protected_dense_for_proj = protected_design
-            .try_to_dense_arc("bernoulli marginal-slope influence-block protected projection")
-            .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
-        let protected_dense = protected_dense_for_proj.as_ref();
-        if jac.nrows() != protected_dense.nrows() {
-            return Err(FitFailure::raised(
-                gam_problem::FailureCategory::Invariant,
-                format!(
-                    "influence block: Jacobian has {} rows, protected design has {}",
-                    jac.nrows(),
-                    protected_dense.nrows()
-                ),
-            ));
-        }
-        // Z̃ = residualize(diag(s_f·β̂₀)·J) against the fitted target span in
-        // the rigid-pilot W-metric.  For BMS the absorbed columns are installed
-        // in the same additive predictor as the marginal surface; if we protect
-        // only M, any component of Z_infl aligned with the slope design G can
-        // be assigned to the ridge absorber by the joint solve, erasing
-        // genuine β(x) heterogeneity.  Projecting out [M | G] keeps the nuisance
-        // absorber orthogonal to both parametric target surfaces while still
-        // absorbing Stage-1 leakage directions outside that identifiable target
-        // span. β̂₀(x_i) = baseline.1 + slope_offset[i]; s_f = probit_scale;
-        // W = the rigid-pilot PIRLS row metric.
-        let rigid_slope_at_rows = &spec.slope_offset + baseline.1;
-        let residualized = crate::marginal_slope_orthogonal::residualized_influence_block(
-            jac,
-            &rigid_slope_at_rows,
-            probit_scale,
-            protected_dense.view(),
-            &rigid_pilot_row_metric,
-        )
-        .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?;
-        Some(residualized)
-    } else {
-        None
-    };
     // Flex-block identifiability (gam#3320). A score-warp or link-deviation
     // coefficient moves the row predictor twice: directly at the row's own
     // argument, and through the calibrated intercept, which averages the same
@@ -3304,21 +3052,9 @@ fn fit_bernoulli_marginal_slope_terms_under(
             }
         };
 
-    // With the #461 influence absorber active, the marginal block carries one
-    // extra REML-learned ρ coordinate (the absorber ridge precision), seeded
-    // at the ln(n) leakage scale and projected into its derived domain.
-    let absorber_slots = usize::from(influence_columns.is_some());
-    let absorber_rho0 = influence_columns
-        .as_ref()
-        // A seed for the outer REML search, which the engine bounds on its
-        // own domain; the `±12` clamp that used to sit here bound only past
-        // ~1.6e5 rows, where it silently capped `ln n` (#2469).
-        .map(|_| influence_absorber_log_lambda(spec.z.len()));
-    let marginal_penalty_count = marginal_design.penalties.len() + absorber_slots;
     let rho_seed = joint_rho_seed(
-        marginal_penalty_count,
+        marginal_design.penalties.len(),
         slope_design.penalties.len(),
-        absorber_rho0,
         &extra_rho0,
     );
     let final_sigma_cell = std::cell::Cell::new(initial_sigma);
@@ -3351,19 +3087,13 @@ fn fit_bernoulli_marginal_slope_terms_under(
         // blockspec design/β/penalty/jacobian) now agrees at the reduced width.
         let slope_design_reduced = reduce_slope_design(slope_design)?;
         let slope_design = &slope_design_reduced;
-        // The marginal slice carries the genuine smooth penalties plus, when
-        // the #461 influence absorber is active, one TRAILING coordinate for
-        // the absorber ridge — its precision is REML-learned like every other
-        // penalty (seeded at the ln(n) leakage scale by `joint_setup`).
-        let marginal_rho_len = marginal_design.penalties.len() + absorber_slots;
+        let marginal_rho_len = marginal_design.penalties.len();
         let rho_marginal = rho.slice(s![cursor..cursor + marginal_rho_len]).to_owned();
         cursor += marginal_rho_len;
         let rho_slope = rho
             .slice(s![cursor..cursor + slope_design.penalties.len()])
             .to_owned();
         cursor += slope_design.penalties.len();
-        let p_m = marginal_design.design.ncols()
-            + influence_columns.as_ref().map(|z| z.ncols()).unwrap_or(0);
         let mut blocks = vec![
             build_marginal_blockspec_bms(
                 marginal_design,
@@ -3374,8 +3104,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 slope_design,
                 &spec.slope_offset,
                 baseline.1,
-                p_m,
-                influence_columns.as_ref(),
             )?,
             build_slope_blockspec_bms(
                 slope_design,
@@ -3387,8 +3115,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 &spec.marginal_offset,
                 baseline.0,
                 Arc::clone(&z),
-                p_m,
-                influence_columns.as_ref(),
             )?,
         ];
         if let Some(runtime) = residual_runtime.as_ref() {
@@ -3416,25 +3142,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
                        slope_design: &TermCollectionDesign,
                        sigma: Option<f64>|
      -> BernoulliMarginalSlopeFamily {
-        // The kernel reads the marginal index from a matched (self.marginal_
-        // design, β_m) pair. When the Stage-1 influence absorber is active the
-        // marginal β is widened to [β_m; γ], so the family's marginal design
-        // MUST be the widened [M | Z̃] for every per-row projection to slice
-        // correctly (#461). With no absorber it is the raw design unchanged.
-        let kernel_marginal_design = match influence_columns.as_ref() {
-            Some(z_infl) => {
-                let raw = marginal_design
-                    .design
-                    .try_to_dense_arc("make_family::widened-marginal")
-                    .expect("dense marginal design for influence widening");
-                let widened = widen_marginal_dense_with_influence(&raw, Some(z_infl))
-                    .expect("widen marginal design with influence columns");
-                DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                    (*widened).clone(),
-                ))
-            }
-            None => marginal_design.design.clone(),
-        };
         // The family's row kernel reconstructs η_slope = G·β_s and the
         // slope Jacobian factor_i·G_i from this matched (slope_design,
         // β_s) pair, so it MUST be the SAME reduced design `G·T` the block specs
@@ -3453,7 +3160,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
             latent_measure: latent_measure.clone(),
             gaussian_frailty_sd: sigma,
             base_link: spec.base_link.clone(),
-            marginal_design: kernel_marginal_design,
+            marginal_design: marginal_design.design.clone(),
             slope_design: kernel_slope_design,
             score_warp: score_warp_runtime.clone(),
             link_dev: link_dev_runtime.clone(),
@@ -3468,7 +3175,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
     };
 
     // The blocks realized at the seed: every block that owns a ρ coordinate, the
-    // absorber ridge and the deviation blocks included. The family reports its
+    // deviation blocks included. The family reports its
     // capability on them, and the search takes its ρ domain from them by the
     // #2812 law `fit_custom_family` applies to the same blocks (#2902 item 15).
     let initial_blocks = build_blocks(&rho_seed, &marginal_design, &slope_design)
@@ -4398,8 +4105,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
             (s, None)
         } else {
             // Use the FAMILY designs here, not the raw reporting designs: they
-            // are exactly the widened-marginal/reduced-slope coefficient
-            // frame carried by Vb (including an active influence absorber).
+            // are exactly the reduced-slope coefficient frame carried by Vb.
             let score_marginal_dense = correction_family
                 .marginal_design
                 .try_to_dense_arc("bms generated-regressor fitted marginal design")
@@ -4566,18 +4272,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             .lift_to_saved_frame(&frame)
             .map_err(|err| FitFailure::from(err).context("bms reduced-slope saved frame"))?;
     }
-    // #461: PREDICT SEAM — when the Stage-1 influence absorber is active
-    // (spec.score_influence_jacobian.is_some()), `fit.block_states[0].beta` is
-    // the WIDENED marginal coefficient `[β_m; γ]` (length p_m + p₁), but
-    // `marginal_design` below is the RAW term-collection design (p_m columns):
-    // the absorbed influence columns Z̃_infl are a TRAINING-only leakage
-    // absorber and do NOT exist at predict rows (no Stage-1 fold there). The
-    // orthogonalized β̂_m is a property of the training fit, so prediction must
-    // use ONLY the first p_m entries of block_states[0].beta against this raw
-    // marginal_design and DROP the trailing γ. The model-payload / predict
-    // builder (src/main.rs run_fit_bernoulli_marginal_slope → inference) owns
-    // that truncation; it must record p_m (= marginal_design.design.ncols())
-    // and slice the persisted marginal β to it. Survival mirrors this seam.
     Ok(CertifiedFit::Fitted(Box::new(BernoulliMarginalSlopeFitResult {
         fit: solved_fit,
         marginalspec_resolved: resolved_specs.remove(0),
