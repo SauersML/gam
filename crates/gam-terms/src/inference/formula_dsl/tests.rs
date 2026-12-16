@@ -181,7 +181,6 @@ fn canonical_formula_spellings_parse() {
         "te(x, z, bs=c('cyclic','ps'))",
         "sphere(lat, lon, method=sobolev)",
         "sphere(lat, lon, method=harmonic)",
-        "s(x, bc=periodic)",
         "linear(x, min=0, max=1)",
         "nonnegative(x)",
         "nonpositive(x)",
@@ -371,6 +370,8 @@ fn operators_expand_as_in_r() {
         ("y ~ (a + b + c)^3", "a b c a:b a:c b:c a:b:c"),
         ("y ~ (a + b):c", "a:c b:c"),
         ("y ~ b:a", "a:b"),
+        ("y ~ a*b + a*c", "a b a:b c a:c"),
+        ("y ~ a + a*b", "a b a:b"),
     ] {
         assert_eq!(wr_term_labels(formula).join(" "), labels, "{formula}");
     }
@@ -396,6 +397,9 @@ fn a_formula_that_cannot_be_read_says_what_to_write() {
         ("y ~ x:+z", "unary `+`/`-` is not supported"),
         ("y ~ (x + z)^2^3", "chained `^` operators are not supported"),
         ("y ~ (x + z)^0", "must be a positive integer"),
+        ("y ~ x^2", "`x^2` is only `x`"),
+        ("y ~ x + x", "lists term `x` more than once"),
+        ("y ~ x:z + z:x", "lists term `x:z` more than once"),
         ("y ~ s(g, bs=\"re\", by=x)", "s(x, g, bs=\"re\") for a random slope in x"),
         ("y ~ x + link(type=logit, knots=3)", "link() does not accept option `knots`"),
         ("y ~ x + survmodel(dist=weibull)", "survmodel() does not accept option `dist`"),

@@ -306,6 +306,14 @@ fn expand_expr(pair: Pair<'_, Rule>, raw: &str) -> Result<Vec<WrAtomList>, Strin
                 }
                 let exponent = operand.as_str().trim();
                 match exponent.parse::<usize>() {
+                    Ok(2..) if terms.len() == 1 => {
+                        return Err(format!(
+                            "`^` crosses the terms of a group, as in `(a + b)^2`, so `{raw}` is only \
+                             `{}`. Use s(x) for a curve, or add the squared column to the data and \
+                             use its name.",
+                            terms[0].join(":")
+                        ));
+                    }
                     Ok(order) if order > 0 => terms = wr_power(&terms, order),
                     _ => {
                         return Err(format!(
@@ -1345,7 +1353,8 @@ pub fn parse_formula(formula: &str) -> Result<ParsedFormula, FormulaDslError> {
     };
     let mut keeps_intercept = false;
     let mut removes_intercept = false;
-    let mut terms = Vec::<String>::new();
+    // Each term, and whether an operator such as `a*b` wrote it among others.
+    let mut terms = Vec::<(String, bool)>::new();
     for raw in &dsl.rhs_terms {
         let mut term = raw.as_str();
         while let Some(operand) = strip_trailing_intercept_removal(term) {
@@ -1359,9 +1368,11 @@ pub fn parse_formula(formula: &str) -> Result<ParsedFormula, FormulaDslError> {
             Some(true) => keeps_intercept = true,
             Some(false) => removes_intercept = true,
             None if has_operator => {
-                terms.extend(expand_wr_term(term)?.iter().map(|atoms| atoms.join(":")));
+                let expansion = expand_wr_term(term)?;
+                let several = expansion.len() > 1;
+                terms.extend(expansion.iter().map(|atoms| (atoms.join(":"), several)));
             }
-            None => terms.push(term.to_string()),
+            None => terms.push((term.to_string(), false)),
         }
     }
     if keeps_intercept && removes_intercept {
@@ -1371,15 +1382,19 @@ pub fn parse_formula(formula: &str) -> Result<ParsedFormula, FormulaDslError> {
         )));
     }
 
-    let mut seen = BTreeSet::new();
-    for term in &terms {
+    let mut seen = BTreeMap::new();
+    for (term, expanded) in &terms {
         // `s(x)` and `s( x )` are one term; space inside quotes is text.
         let mut quotes = QuoteTracker::default();
         let key: String = term
             .chars()
             .filter(|ch| quotes.step(*ch) || !ch.is_whitespace())
             .collect();
-        if !seen.insert(key) {
+        if let Some(first_expanded) = seen.insert(key, *expanded) {
+            // `a*b + a*c` names `a` twice and means it once, as in R.
+            if first_expanded || *expanded {
+                continue;
+            }
             return Err(FormulaDslError(format!(
                 "formula `{formula}` lists term `{term}` more than once. \
                  Duplicate terms produce a rank-deficient design; \

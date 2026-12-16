@@ -1198,7 +1198,7 @@ fn push_factor_level_slope_terms(
     Ok(())
 }
 
-/// A product of numbers and of `pi` or `tau`, such as `24`, `2*pi` or `0.5tau`.
+/// A product of numbers and of `pi` or `tau`, such as `24`, `2*pi`, `-pi` or `0.5tau`.
 fn parse_numeric_expr(raw: &str) -> Result<f64, String> {
     use std::f64::consts::{PI, TAU};
     let mut product = 1.0;
@@ -1209,6 +1209,7 @@ fn parse_numeric_expr(raw: &str) -> Result<f64, String> {
             .find_map(|(name, value)| Some((factor.strip_suffix(name)?.trim(), value)));
         product *= match constant {
             Some(("", value)) => value,
+            Some(("-", value)) => -value,
             constant => {
                 let (number, value) = constant.unwrap_or((factor.as_str(), 1.0));
                 let number: f64 = number
