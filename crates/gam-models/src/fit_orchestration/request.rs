@@ -198,6 +198,51 @@ pub enum FitRequest<'a> {
     TransformationNormal(TransformationNormalFitRequest<'a>),
 }
 
+impl FitRequest<'_> {
+    /// Refuses a term with a shape or coefficient bounds in the models that solve for several
+    /// blocks of coefficients: a term's inequalities reach the solver of a standard fit only.
+    pub(crate) fn refuse_restricted_terms(&self) -> Result<(), WorkflowError> {
+        let (model, specs) = match self {
+            Self::Standard(_) => return Ok(()),
+            Self::GaussianLocationScale(GaussianLocationScaleFitRequest { spec, .. }) => {
+                ("a model with a noise formula", vec![&spec.meanspec, &spec.log_sigmaspec])
+            }
+            Self::BinomialLocationScale(BinomialLocationScaleFitRequest { spec, .. }) => {
+                ("a model with a noise formula", vec![&spec.thresholdspec, &spec.log_sigmaspec])
+            }
+            Self::DispersionLocationScale(DispersionLocationScaleFitRequest { spec, .. }) => {
+                ("a model with a noise formula", vec![&spec.meanspec, &spec.log_dispspec])
+            }
+            Self::SurvivalLocationScale(SurvivalLocationScaleFitRequest { spec, .. }) => {
+                ("a survival model", vec![&spec.thresholdspec, &spec.log_sigmaspec])
+            }
+            Self::SurvivalTransformation(SurvivalTransformationFitRequest { spec, .. }) => {
+                ("a survival model", vec![&spec.covariate_spec])
+            }
+            Self::BernoulliMarginalSlope(BernoulliMarginalSlopeFitRequest { spec, .. }) => {
+                ("a marginal-slope model", vec![&spec.marginalspec, &spec.slopespec])
+            }
+            Self::SurvivalMarginalSlope(SurvivalMarginalSlopeFitRequest { spec, .. }) => {
+                ("a marginal-slope model", vec![&spec.marginalspec, &spec.slopespec])
+            }
+            Self::LatentSurvival(LatentSurvivalFitRequest { spec, .. }) => {
+                ("a survival model with frailty", vec![&spec.meanspec])
+            }
+            Self::LatentBinary(LatentBinaryFitRequest { spec, .. }) => {
+                ("a binary model with frailty", vec![&spec.meanspec])
+            }
+            Self::TransformationNormal(request) => {
+                ("a transformation-normal model", vec![&request.covariate_spec])
+            }
+        };
+        for spec in specs {
+            spec.refuse_restricted_terms(model)
+                .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
+        }
+        Ok(())
+    }
+}
+
 pub struct StandardFitResult {
     pub fit: UnifiedFitResult,
     pub design: TermCollectionDesign,

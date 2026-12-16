@@ -1205,6 +1205,26 @@ impl TermCollectionSpec {
         })
     }
 
+    /// Refuses a term with coefficient bounds or a shape, for a model whose solver takes no
+    /// inequalities and would fit as if the formula did not ask for them.
+    pub fn refuse_restricted_terms(&self, model: &str) -> Result<(), String> {
+        let bounded = self.linear_terms.iter().find(|term| {
+            term.coefficient_min.is_some()
+                || term.coefficient_max.is_some()
+                || matches!(term.coefficient_geometry, LinearCoefficientGeometry::Bounded { .. })
+        });
+        let shaped = self.smooth_terms.iter().find(|term| !term.shape.is_none());
+        let (what, name) = match (bounded, shaped) {
+            (Some(term), _) => ("coefficient bounds", &term.name),
+            (None, Some(term)) => ("shape", &term.name),
+            (None, None) => return Ok(()),
+        };
+        Err(format!(
+            "{model} cannot hold the {what} of the term '{name}'; only a standard fit with a fixed \
+             link can"
+        ))
+    }
+
     /// Global penalty-block index (and so smoothing-parameter index) of the
     /// ridge owned by `random_effect_terms[term_idx]`.
     ///

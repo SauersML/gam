@@ -145,6 +145,12 @@ fn fit_standard_past_exact_gaussian_boundary(
     request: StandardFitRequest<'_>,
     realized_design: Option<TermCollectionDesign>,
 ) -> Result<FitResult, WorkflowError> {
+    if request.wiggle.is_some() {
+        request
+            .spec
+            .refuse_restricted_terms("a model with a flexible link")
+            .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
+    }
     gam_runtime::parallel::install(move || {
         fit_standard_model_on_design(request, realized_design)
             .map(FitResult::Standard)
@@ -160,6 +166,7 @@ pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
 }
 
 fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
+    request.refuse_restricted_terms()?;
     // Every arm hands back the helper's `FitFailure` whole. This boundary used
     // to wrap each helper's text as `IntegrationFailed`, so every solver
     // failure reached Python as `IntegrationError` whatever had failed (#2937).
