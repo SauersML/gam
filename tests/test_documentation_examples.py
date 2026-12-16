@@ -5,8 +5,9 @@ belong in ``text`` fences.  Examples which require external models, accelerators
 or large user-owned activation arrays use ``python no-exec`` and therefore are
 not executable examples; their number is capped so the tag stays an exception.
 
-Every ``python`` fence runs in a fresh namespace holding only the builtins, as
-it would when a reader pastes it into a new interpreter: it imports, loads or
+The ``python`` fences of one page run in order in one namespace, as they do for a
+reader who works through the page: a fence may use what an earlier one defined.
+The first fence starts with only the builtins, so each page imports, loads or
 simulates everything it uses.  The harness injects no data and no model.
 """
 from __future__ import annotations
@@ -71,12 +72,24 @@ def test_python_fences_are_executed_or_explicitly_not():
     )
 
 
-@pytest.mark.parametrize("path,line,code", list(examples("python")))
-def test_python_documentation_example(path, line, code, tmp_path, monkeypatch):
+PAGES_WITH_PYTHON = [
+    path for path in DOCS
+    if any(match["language"] == "python" for match in FENCE.finditer(path.read_text(encoding="utf-8")))
+]
+
+
+@pytest.mark.parametrize("path", PAGES_WITH_PYTHON, ids=lambda path: str(path.relative_to(ROOT)))
+def test_python_documentation_page(path, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MPLBACKEND", "Agg")
     namespace = {"__name__": "__main__", "__builtins__": builtins}
-    compiled = compile(code, f"{path.relative_to(ROOT)}:{line}", "exec")
-    exec(compiled, namespace)
+    source = path.read_text(encoding="utf-8")
+    for match in FENCE.finditer(source):
+        if match["language"] != "python":
+            continue
+        # Pad with newlines so a traceback names the line of the page itself.
+        padding = "\n" * (source.count("\n", 0, match.start()) + 1)
+        exec(compile(padding + match["body"], str(path.relative_to(ROOT)), "exec"), namespace)
 
 
 def synthetic_data() -> pd.DataFrame:
