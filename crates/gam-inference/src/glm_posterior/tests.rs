@@ -138,7 +138,8 @@ impl Case {
         .unwrap_or_else(|error| panic!("{}: {error}", self.name))
     }
 
-    /// Compare the mean and spread of β₀, β₁ and β₀ + β₁ with quadrature.
+    /// Compare the mean and spread of β₀, β₁ and β₀ + β₁, and the tails of β₀ and
+    /// β₁, with quadrature.
     fn check(&self) {
         let (mode, precision) = self.mode_and_precision();
         let det = precision[0][0] * precision[1][1] - precision[0][1] * precision[0][1];
@@ -166,11 +167,14 @@ impl Case {
         }
         let mut mass = 0.0;
         let mut moments = [[0.0_f64; 4]; 3];
+        let mut marginals = Array2::<f64>::zeros((2, cells));
         for i in 0..cells {
             for j in 0..cells {
                 let beta = [node(half_width, 0, i), node(half_width, 1, j)];
                 let density = (self.log_posterior(beta) - peak).exp();
                 mass += density;
+                marginals[[0, i]] += density;
+                marginals[[1, j]] += density;
                 for (moment, value) in moments.iter_mut().zip([
                     beta[0] - mode[0],
                     beta[1] - mode[1],
@@ -187,6 +191,19 @@ impl Case {
             1 => row[1] - mode[1],
             _ => row[0] + row[1] - mode[0] - mode[1],
         };
+        // The exact mass below the first cell edge past each level.
+        let mut tails = Vec::new();
+        for axis in 0..2 {
+            for level in [0.025, 0.975] {
+                let (mut below, mut k) = (0.0, 0);
+                while below < level {
+                    below += marginals[[axis, k]] / mass;
+                    k += 1;
+                }
+                let edge = 0.5 * (node(half_width, axis, k - 1) + node(half_width, axis, k));
+                tails.push((axis, edge, below));
+            }
+        }
         let mut worst = 0.0_f64;
         for seed in [31, 32, 33] {
             let draws = self.draw(mode, precision, seed);
@@ -198,6 +215,23 @@ impl Case {
             // A wrong gradient keeps the target and loses the acceptance.
             let acceptance = draws.sampler.acceptance_rate().expect("a Metropolis test");
             assert!(acceptance > 0.6, "{}: acceptance {acceptance}", self.name);
+            let mut compare = |what: &str, expected: f64, spread: f64, values: Array3<f64>| {
+                let (_, ess) = compute_split_rhat_and_ess(&values);
+                let z = (values.mean().expect("draws") - expected) / (spread / ess.sqrt());
+                worst = worst.max(z.abs());
+                assert!(
+                    z.abs() < 5.0,
+                    "{} {what}, seed {seed}: z {z}, ess {ess}",
+                    self.name
+                );
+            };
+            for &(axis, edge, below) in &tails {
+                let values = Array3::from_shape_fn((NUTS_CHAINS, DRAWS, 1), |(c, d, _)| {
+                    f64::from(u8::from(draws.samples[[c * DRAWS + d, axis]] < edge))
+                });
+                let spread = (below * (1.0 - below)).sqrt();
+                compare(&format!("mass of beta {axis} below {edge}"), below, spread, values);
+            }
             for (k, moment) in moments.iter().enumerate() {
                 let [m1, m2, m3, m4] = moment.map(|total| total / mass);
                 let variance = m2 - m1 * m1;
@@ -212,18 +246,11 @@ impl Case {
                         let value = functional(k, draws.samples.row(c * DRAWS + d));
                         if square { (value - m1).powi(2) } else { value }
                     });
-                    let (_, ess) = compute_split_rhat_and_ess(&values);
-                    let z = (values.mean().expect("draws") - expected) / (spread / ess.sqrt());
-                    worst = worst.max(z.abs());
-                    assert!(
-                        z.abs() < 5.0,
-                        "{} functional {k} {what}, seed {seed}: z {z}, ess {ess}",
-                        self.name
-                    );
+                    compare(&format!("functional {k} {what}"), expected, spread, values);
                 }
             }
         }
-        eprintln!("{}: largest |z| of 18 comparisons {worst:.2}", self.name);
+        eprintln!("{}: largest |z| of 30 comparisons {worst:.2}", self.name);
     }
 }
 

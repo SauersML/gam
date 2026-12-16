@@ -1,9 +1,9 @@
 //! Posterior draws of a GLM's coefficients at fixed smoothing parameters.
 //!
-//! Every family and link the solver fits takes one route: Hamiltonian Monte Carlo split around the Laplace
-//! approximation the fit carries, with a Metropolis test on the exact likelihood
-//! ([`crate::truncated_gaussian`]). A Gaussian-identity posterior is its own
-//! Laplace approximation, so nothing is rejected there.
+//! Every family and link the solver fits takes one route: Hamiltonian Monte Carlo
+//! split around the Laplace approximation the fit carries, with a Metropolis test
+//! on the exact likelihood ([`crate::truncated_gaussian`]). A Gaussian-identity
+//! posterior is its own Laplace approximation, so nothing is rejected there.
 
 use gam_linalg::faer_ndarray::{fast_atv, fast_av_into};
 use gam_problem::types::{
@@ -361,5 +361,7 @@ fn jeffreys_log_density_and_gradient(
     .map_err(|error| format!("Jeffreys operator failed: {error}"))
 }
 
+#[cfg(test)]
+mod calibration_tests;
 #[cfg(test)]
 mod tests;
