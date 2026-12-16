@@ -1,33 +1,8 @@
 use super::*;
 use ndarray::array;
-use std::sync::Mutex;
 
-/// The planted refusal. Only records carrying it are kept, so another test's
-/// log traffic in the same process cannot satisfy or spoil the assertions.
+/// The planted refusal.
 const PLANTED_REASON: &str = "planted gam#2982 derivative-assembly refusal";
-
-static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-struct PlantedReasonLogger;
-
-impl log::Log for PlantedReasonLogger {
-    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        let line = record.args().to_string();
-        if line.contains(PLANTED_REASON)
-            && let Ok(mut captured) = CAPTURED.lock()
-        {
-            captured.push(line);
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-static PLANTED_REASON_LOGGER: PlantedReasonLogger = PlantedReasonLogger;
 
 /// gam#2982: a value+gradient evaluation the first-order bridge refuses must
 /// hand `opt` the refusal's own reason and write that reason to the log.
@@ -39,18 +14,8 @@ static PLANTED_REASON_LOGGER: PlantedReasonLogger = PlantedReasonLogger;
 /// 408 of 839 such evaluations failed with no record at all. The line search
 /// discarded steps up to 4.36 below the incumbent and ended "Line search failed
 /// (nonfinite seen)" with no cause named.
-///
-/// The record is read from the process's `log` backend, which this test
-/// installs. nextest runs every test in its own process, so the backend is this
-/// test's to install.
 #[test]
 fn refused_value_gradient_evaluation_names_its_reason_2982() {
-    assert!(
-        log::set_logger(&PLANTED_REASON_LOGGER).is_ok(),
-        "another `log` backend owns this process, so the bridge's own record cannot be read here"
-    );
-    log::set_max_level(log::LevelFilter::Debug);
-
     let problem = OuterProblem::new(1).with_gradient(Derivative::Analytic);
     let mut obj = problem.build_objective_with_eval_order(
         (),
@@ -97,17 +62,15 @@ fn refused_value_gradient_evaluation_names_its_reason_2982() {
         "the error handed to opt must carry the refusal's own reason, got: {refusal}"
     );
 
-    let captured = CAPTURED
-        .lock()
-        .map(|records| records.clone())
-        .unwrap_or_default();
+    let captured = REFUSED_EVALS.with_borrow(Vec::clone);
     assert!(
         captured.iter().any(|record| {
             record.contains("outer eval end order=ValueAndGradient")
                 && record.contains("outcome=recoverable")
                 && record.contains("theta=[+0.5000]")
+                && record.contains(PLANTED_REASON)
         }),
         "the bridge must write the refused evaluation's order, outcome, point and reason; \
-         records naming the planted reason: {captured:?}"
+         records written: {captured:?}"
     );
 }
