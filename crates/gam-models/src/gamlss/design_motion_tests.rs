@@ -1,9 +1,12 @@
 //! The design-motion terms of every family with likelihood rows against
 //! Richardson differences of the quantity one order below, starting from the
-//! log-likelihood; a row subsample against reweighted rows; and an implicit
-//! design against its dense matrix.
+//! log-likelihood; a row subsample against reweighted rows; an implicit design
+//! against its dense matrix; and the outer Hessian they enter against
+//! differences of its gradient.
+
 use super::*;
 use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedImplicitPsiDerivativeOperator};
+use gam_problem::EvalMode;
 use gam_terms::basis::{ImplicitDesignPsiDerivative, initializewiggle_knots_from_seed};
 
 const N: usize = 12;
@@ -489,36 +492,116 @@ fn gaussian_wiggle_design_motion_matches_differences_932() {
     .check();
 }
 
-/// With the warp design live, and with it frozen at one index.
-#[test]
-fn mean_wiggle_design_motion_matches_differences_932() {
-    let mean = || vec![MovingBlock::new(PT, 2, 0.4)];
-    let beta = Array1::from_vec(vec![0.5, -0.4, 0.3]);
-    let family = |weights, frozen_warp_design| BinomialMeanWiggleFamily {
+fn mean_wiggle(
+    link: StandardLink,
+    weights: Array1<f64>,
+    frozen_warp_design: Option<Arc<Array2<f64>>>,
+) -> BinomialMeanWiggleFamily {
+    BinomialMeanWiggleFamily {
         y: binary_response(),
         weights,
-        link_kind: InverseLink::Standard(StandardLink::Probit),
+        link_kind: InverseLink::Standard(link),
         wiggle_knots: wiggle_knots(),
         wiggle_degree: 3,
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
         frozen_warp_design,
-    };
-    let index = mean()[0].base.dot(&beta);
-    let basis = family(case_weights(), None)
-        .wiggle_design(index.view())
-        .expect("basis");
-    for frozen in [None, Some(Arc::new(basis))] {
+    }
+}
+
+fn mean_beta() -> Array1<f64> {
+    Array1::from_vec(vec![0.5, -0.4, 0.3])
+}
+
+/// The warp basis at the index of [`mean_beta`] on `design`.
+fn warp_basis(design: &Array2<f64>) -> Array2<f64> {
+    mean_wiggle(StandardLink::Probit, case_weights(), None)
+        .wiggle_design(design.dot(&mean_beta()).view())
+        .expect("basis")
+}
+
+/// With the warp design live, and with it frozen at one index.
+#[test]
+fn mean_wiggle_design_motion_matches_differences_932() {
+    let mean = || MovingBlock::new(PT, 2, 0.4);
+    let basis = Arc::new(warp_basis(&mean().base));
+    for (link, frozen) in [
+        (StandardLink::Probit, None),
+        (StandardLink::CLogLog, None),
+        (StandardLink::Probit, Some(basis)),
+    ] {
         Case {
-            build: &|weights| family(weights, frozen.clone()),
-            predictors: mean(),
+            build: &|weights| mean_wiggle(link, weights, frozen.clone()),
+            predictors: vec![mean()],
             warp: Some(&|family, states| match family.frozen_warp_design.as_deref() {
                 Some(frozen) => frozen.clone(),
                 None => family.wiggle_design(states[0].eta.view()).expect("basis"),
             }),
-            beta: with_warp(beta.clone(), wiggle_width()),
+            beta: with_warp(mean_beta(), wiggle_width()),
         }
         .check();
     }
+}
+
+/// The criterion of a fit whose length scales move the mean design, in two
+/// smoothing parameters and two ψ (#3201).
+#[test]
+fn the_outer_hessian_matches_differences_of_its_gradient_3201() {
+    let mean = MovingBlock::new(PT, 2, 0.4);
+    let basis = warp_basis(&mean.base);
+    let family = mean_wiggle(StandardLink::Probit, case_weights(), Some(Arc::new(basis.clone())));
+    let options = BlockwiseFitOptions {
+        use_remlobjective: true,
+        inner_tol: 1e-11,
+        ..BlockwiseFitOptions::default()
+    };
+    let ridge = |name: &str, design: &Array2<f64>| ParameterBlockSpec {
+        name: name.to_string(),
+        penalties: vec![PenaltyMatrix::Dense(Array2::eye(design.ncols()))],
+        nullspace_dims: vec![0],
+        initial_log_lambdas: Array1::zeros(1),
+        ..spec(design)
+    };
+    let evaluate = |theta: &Array1<f64>, mode: EvalMode| {
+        let (rho, psi) = theta.view().split_at(Axis(0), 2);
+        let layout = CustomFamilyHyperLayout::new(
+            vec![mean.derivatives(&psi.to_vec()), Vec::new()],
+            Vec::new(),
+            psi.to_owned(),
+        )
+        .expect("layout");
+        let specs = [ridge("eta", &mean.at(&psi.to_vec())), ridge("wiggle", &basis)];
+        let point = evaluate_custom_family_joint_hyper(
+            &family,
+            &specs,
+            &options,
+            &rho.to_owned(),
+            &layout,
+            None,
+            mode,
+        )
+        .expect("outer criterion");
+        assert!(point.inner_converged, "the inner mode did not converge at {theta}");
+        point
+    };
+    let theta = Array1::from_vec(vec![-0.7, -1.2, 0.0, 0.0]);
+    let hessian = evaluate(&theta, EvalMode::ValueGradientHessian)
+        .outer_hessian
+        .materialize_dense()
+        .expect("outer Hessian")
+        .expect("the criterion has an exact Hessian");
+    let differences = |k: usize| {
+        richardson(|h| {
+            let mut moved = theta.clone();
+            moved[k] += h;
+            column(&evaluate(&moved, EvalMode::ValueAndGradient).gradient)
+        })
+    };
+    let mut want = Array2::<f64>::zeros((theta.len(), theta.len()));
+    for k in 0..theta.len() {
+        want.column_mut(k).assign(&differences(k).column(0));
+    }
+    eprintln!("outer Hessian\n{hessian:.8}\ndifferences of the gradient\n{want:.8}");
+    assert_close(&hessian, &want, 1e-6, "outer Hessian");
 }
 
 #[test]
