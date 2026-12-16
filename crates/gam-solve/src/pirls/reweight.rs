@@ -19,6 +19,7 @@ use super::{
     linear_constraints_from_lower_bounds, pirls_soft_acceptance,
     project_coefficients_to_lower_bounds,
     objective_curvature_for_direction, solve_direction_with_dense_factor,
+    newton_solve::gershgorin_min_eigenvalue_lower_bound,
     solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds,
 };
 use crate::estimate::EstimationError;
@@ -26,7 +27,10 @@ use crate::loop_guard::{
     FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_CAP, MADSEN_DAMPING_FLOOR,
     RejectEscalator,
 };
+use faer::Side;
 use gam_linalg::LinalgError;
+use gam_linalg::faer_ndarray::FaerCholesky;
+use gam_linalg::matrix::SymmetricMatrix;
 use gam_linalg::sparse_exact::{
     factorize_sparse_spd, solve_sparse_spd_into,
 };
@@ -127,7 +131,7 @@ pub(super) fn exact_newton_decrement_sq(
     }
     let mut solution = Array1::<f64>::zeros(state.gradient.len());
     match &state.hessian {
-        gam_linalg::matrix::SymmetricMatrix::Dense(hessian) => {
+        SymmetricMatrix::Dense(hessian) => {
             if !hessian.iter().all(|value| value.is_finite()) {
                 return None;
             }
@@ -136,7 +140,7 @@ pub(super) fn exact_newton_decrement_sq(
             solve_direction_with_dense_factor(&factor, &state.gradient, &mut solution);
             solution.mapv_inplace(|value| -value);
         }
-        gam_linalg::matrix::SymmetricMatrix::Sparse(hessian) => {
+        SymmetricMatrix::Sparse(hessian) => {
             // A curvature correction is dense, and `update_with_curvature`
             // assembles densely whenever one exists, so a sparse Hessian never
             // has one to fold in. Refuse rather than silently measure the
@@ -597,6 +601,42 @@ pub(crate) fn iterate_is_primal_feasible(
         .is_none_or(|value| value <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL)
 }
 
+/// Certify that the observed Hessian at the mode is positive definite within its
+/// own rounding, or return a lower bound on its spectrum and the tolerance the
+/// bound was read against (NaN where the inertia is unknown).
+fn certify_definite_at_mode(state: &WorkingState) -> Result<(), (f64, f64)> {
+    let hessian = match &state.hessian {
+        // Nothing upstream certified this matrix: the loop accepts indefinite
+        // observed curvature.
+        SymmetricMatrix::Sparse(hessian) => {
+            if factorize_sparse_spd(hessian).is_ok() {
+                return Ok(());
+            }
+            return Err((gershgorin_min_eigenvalue_lower_bound(hessian), 0.0));
+        }
+        SymmetricMatrix::Dense(hessian) => hessian,
+    };
+    if hessian.iter().all(|value| value.is_finite()) && hessian.cholesky(Side::Lower).is_ok() {
+        return Ok(());
+    }
+    let Some((min_eigenvalue, max_eigenvalue)) = gam_linalg::utils::symmetric_extremes(hessian)
+    else {
+        return Err((f64::NAN, f64::NAN));
+    };
+    // A computed eigenvalue is only known to the rounding of the Hessian it came
+    // from: `n` per-row terms and `p²` penalty products, the objective band's own
+    // accounting (`convergence::objective_rounding_band`), at the matrix's
+    // spectral scale. Below that the curvature is resolvably indefinite (#2469).
+    let p = state.gradient.len();
+    let pd_tolerance = gam_linalg::roundoff::accumulation_growth(state.eta.len() + p * p)
+        * min_eigenvalue.abs().max(max_eigenvalue.abs());
+    if min_eigenvalue > -pd_tolerance {
+        Ok(())
+    } else {
+        Err((min_eigenvalue, pd_tolerance))
+    }
+}
+
 /// `iteration_callback` is optional: most callers want the fit and nothing else,
 /// and spelling that as `|_| {}` is a closure whose body is empty. `None` says it
 /// as data at the call site (#780 ban).
@@ -610,15 +650,15 @@ where
     M: WorkingModel + ?Sized,
 {
     fn reuse_regularized_hessian_buffer(
-        existing: Option<gam_linalg::matrix::SymmetricMatrix>,
-        source: &gam_linalg::matrix::SymmetricMatrix,
-    ) -> gam_linalg::matrix::SymmetricMatrix {
+        existing: Option<SymmetricMatrix>,
+        source: &SymmetricMatrix,
+    ) -> SymmetricMatrix {
         match (existing, source.as_dense()) {
-            (Some(gam_linalg::matrix::SymmetricMatrix::Dense(mut buf)), Some(src))
+            (Some(SymmetricMatrix::Dense(mut buf)), Some(src))
                 if buf.nrows() == src.nrows() && buf.ncols() == src.ncols() =>
             {
                 buf.assign(src);
-                gam_linalg::matrix::SymmetricMatrix::Dense(buf)
+                SymmetricMatrix::Dense(buf)
             }
             _ => source.clone(),
         }
@@ -790,7 +830,7 @@ where
     // than once up front.
     // Pre-allocated buffer for the regularized hessian to avoid O(p²) clone
     // per PIRLS iteration. Reused across iterations when dimensions match.
-    let mut regularized_buf: Option<gam_linalg::matrix::SymmetricMatrix> = None;
+    let mut regularized_buf: Option<SymmetricMatrix> = None;
 
     // The penalized objective the LM gain ratio and stall detector compare.
     // `dev_scale` is the family's dispersion factor `k` (Gamma shape, Tweedie /
@@ -2553,127 +2593,58 @@ where
     // inertia at β̂ is exactly the fact this block must certify rather than
     // assume.
     //
-    // Re-evaluate observed curvature at β̂. If the Hessian is PD within its
-    // own rounding, export `ObservedExact`. If it is indefinite (a saddle),
-    // or its inertia cannot be certified, surface `InvalidObservedCurvature`
-    // with the witness so the outer caller decides loudly. If the model does
-    // not support observed curvature (canonical-link case where
-    // Observed = Fisher, or by-design surrogate family), export
+    // If the Hessian is PD within its own rounding, export `ObservedExact`. If it
+    // is indefinite (a saddle), or its inertia cannot be certified, surface
+    // `InvalidObservedCurvature` with the witness so the outer caller decides
+    // loudly. If the model does not support observed curvature (canonical-link
+    // case where Observed = Fisher, or by-design surrogate family), export
     // `ExpectedInformationSurrogate`.
-    let exported_laplace_curvature: ExportedLaplaceCurvature =
-        if model.supports_observed_information_curvature() {
-            match model.update_with_curvature(&beta, HessianCurvatureKind::Observed) {
-                Ok(observed_state) => {
-                    let g_norm = || {
-                        constrained_stationarity_norm(
-                            &observed_state.gradient,
-                            beta.as_ref(),
-                            options.coefficient_lower_bounds.as_ref(),
-                            options.linear_constraints.as_ref(),
-                        )
-                    };
-                    let label = match observed_state.hessian.as_sparse() {
-                        // Sparse-native Hessian: the sparse Cholesky IS the
-                        // inertia certificate (it succeeds iff H is numerically
-                        // PD). On refusal the Gershgorin disc bound is the
-                        // rigorous witness of how far below zero the spectrum
-                        // can reach. Nothing upstream certified this matrix:
-                        // the loop accepts indefinite observed curvature.
-                        Some(h_sparse) => {
-                            if factorize_sparse_spd(h_sparse).is_ok() {
-                                ExportedLaplaceCurvature::ObservedExact
-                            } else {
-                                let min_eigenvalue =
-                                    super::newton_solve::gershgorin_min_eigenvalue_lower_bound(
-                                        h_sparse,
-                                    );
-                                let gradient_norm = g_norm();
-                                log::debug!(
-                                    "[PIRLS] post-convergence sparse observed Hessian refused \
-                                     sparse Cholesky: gershgorin λ_min ≥ {min_eigenvalue:.3e}, \
-                                     ‖g‖={gradient_norm:.3e}"
-                                );
-                                ExportedLaplaceCurvature::InvalidObservedCurvature {
-                                    min_eigenvalue,
-                                    pd_tolerance: 0.0,
-                                    gradient_norm,
-                                }
-                            }
-                        }
-                        None => match observed_state
-                            .hessian
-                            .as_dense()
-                            .and_then(gam_linalg::utils::symmetric_extremes)
-                        {
-                            Some((min_eig, max_eig)) => {
-                                // A computed eigenvalue is only known to the
-                                // rounding of the Hessian it came from: `n`
-                                // per-row terms and `p²` penalty products, the
-                                // objective band's own accounting
-                                // (`convergence::objective_rounding_band`), at the
-                                // matrix's spectral scale. Below that the
-                                // curvature is resolvably indefinite (#2469).
-                                let pd_tolerance = gam_linalg::roundoff::accumulation_growth(
-                                    observed_state.eta.len()
-                                        + observed_state.gradient.len()
-                                            * observed_state.gradient.len(),
-                                ) * min_eig.abs().max(max_eig.abs());
-                                if min_eig > -pd_tolerance {
-                                    ExportedLaplaceCurvature::ObservedExact
-                                } else {
-                                    let gradient_norm = g_norm();
-                                    log::debug!(
-                                        "[PIRLS] post-convergence observed Hessian indefinite: \
-                                         λ_min={min_eig:.3e}, pd_tol={pd_tolerance:.3e}, \
-                                         ‖g‖={gradient_norm:.3e}"
-                                    );
-                                    ExportedLaplaceCurvature::InvalidObservedCurvature {
-                                        min_eigenvalue: min_eig,
-                                        pd_tolerance,
-                                        gradient_norm,
-                                    }
-                                }
-                            }
-                            // The symmetric eigensolver did not return: the
-                            // inertia is unknown, which is not a certificate.
-                            None => ExportedLaplaceCurvature::InvalidObservedCurvature {
-                                min_eigenvalue: f64::NAN,
-                                pd_tolerance: f64::NAN,
-                                gradient_norm: g_norm(),
-                            },
-                        },
-                    };
-                    // The exported `state` carries the matrix the label
-                    // describes, including an indefinite one: the caller is
-                    // told loudly via InvalidObservedCurvature that downstream
-                    // log|H| is not trustworthy.
-                    state = observed_state;
-                    label
-                }
-                Err(err) => {
-                    let g_norm = constrained_stationarity_norm(
-                        &state.gradient,
-                        beta.as_ref(),
-                        options.coefficient_lower_bounds.as_ref(),
-                        options.linear_constraints.as_ref(),
-                    );
-                    log::debug!(
-                        "[PIRLS] post-convergence observed Hessian assembly failed: {err}; \
-                     exporting InvalidObservedCurvature with ‖g‖={g_norm:.3e}"
-                    );
-                    ExportedLaplaceCurvature::InvalidObservedCurvature {
-                        min_eigenvalue: f64::NAN,
-                        pd_tolerance: f64::NAN,
-                        gradient_norm: g_norm,
-                    }
+    let exported_laplace_curvature = if model.supports_observed_information_curvature() {
+        // The loop iterates on this curvature, so `state` is its reading at β̂
+        // unless the model substituted another kind.
+        let reading = if state.hessian_curvature == HessianCurvatureKind::Observed {
+            Ok(())
+        } else {
+            model
+                .update_with_curvature(&beta, HessianCurvatureKind::Observed)
+                .map(|observed| state = observed)
+        };
+        let verdict = match reading {
+            Ok(()) => certify_definite_at_mode(&state),
+            Err(error) => {
+                log::debug!("[PIRLS] post-convergence observed Hessian assembly failed: {error}");
+                Err((f64::NAN, f64::NAN))
+            }
+        };
+        match verdict {
+            Ok(()) => ExportedLaplaceCurvature::ObservedExact,
+            // The exported `state` still carries the matrix the label describes:
+            // the caller is told that downstream log|H| is not trustworthy.
+            Err((min_eigenvalue, pd_tolerance)) => {
+                let gradient_norm = constrained_stationarity_norm(
+                    &state.gradient,
+                    beta.as_ref(),
+                    options.coefficient_lower_bounds.as_ref(),
+                    options.linear_constraints.as_ref(),
+                );
+                log::debug!(
+                    "[PIRLS] post-convergence observed Hessian is not certified positive \
+                     definite: λ_min ≥ {min_eigenvalue:.3e}, pd_tol={pd_tolerance:.3e}, \
+                     ‖g‖={gradient_norm:.3e}"
+                );
+                ExportedLaplaceCurvature::InvalidObservedCurvature {
+                    min_eigenvalue,
+                    pd_tolerance,
+                    gradient_norm,
                 }
             }
-        } else {
-            // Canonical link or surrogate-by-design: Observed = Fisher (canonical)
-            // or Fisher used by explicit family choice. Either way, the exported
-            // curvature is the Fisher information, labeled honestly.
-            ExportedLaplaceCurvature::ExpectedInformationSurrogate
-        };
+        }
+    } else {
+        // Canonical link or surrogate-by-design: Observed = Fisher (canonical)
+        // or Fisher used by explicit family choice. Either way, the exported
+        // curvature is the Fisher information, labeled honestly.
+        ExportedLaplaceCurvature::ExpectedInformationSurrogate
+    };
 
     Ok(WorkingModelPirlsResult {
         constraint_kkt: options
