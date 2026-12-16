@@ -509,6 +509,41 @@ impl DirectionProfile {
         (samples, shift, mode, spacing)
     }
 
+    /// The profile before any sample: `g(0) = 0`, with no slope by symmetry.
+    pub(crate) fn at_origin() -> Self {
+        Self { points: vec![0.0], values: vec![0.0], slopes: vec![0.0] }
+    }
+
+    /// How far the last sample of `g(t) − ½λt²` lies under the largest one.
+    pub(crate) fn tail_depth(&self, lambda: f64) -> f64 {
+        let penalised = self.points.iter().zip(&self.values).map(|(t, value)| value - 0.5 * lambda * t * t);
+        let (peak, last) = penalised.fold((f64::NEG_INFINITY, 0.0), |(peak, _), value| (peak.max(value), value));
+        peak - last
+    }
+
+    /// The maximiser of `g`.
+    pub(crate) fn peak(&self) -> f64 {
+        self.penalised_samples(0.0).2
+    }
+
+    /// The profile with an error `Δ(t)` added that is known at `at > 0` only, by
+    /// its `value` and `slope` there: the even quartic through both,
+    /// `½[(4Δ − Δ′t)u + (Δ′t − 2Δ)u²]` in `u = (t/at)²`, and constant beyond.
+    pub(crate) fn corrected(&self, at: f64, value: f64, slope: f64) -> Self {
+        let mut out = self.clone();
+        let (first, second) = (4.0 * value - slope * at, slope * at - 2.0 * value);
+        for (i, &t) in self.points.iter().enumerate() {
+            let u = (t / at).powi(2);
+            if u > 1.0 {
+                out.values[i] += value;
+            } else if t > 0.0 {
+                out.values[i] += 0.5 * (first * u + second * u * u);
+                out.slopes[i] += (first * u + 2.0 * second * u * u) / t;
+            }
+        }
+        out
+    }
+
     /// The posterior standard deviation of the loading about the maximiser
     /// `t*` of `g(t) − ½λt²`, `√E[(|t| − t*)²]` under that density on the
     /// reflected line, by the same trapezoidal rule as [`Self::moments`]. About

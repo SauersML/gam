@@ -53,7 +53,8 @@
 
 use super::chain::{
     AtomTransition, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor, SplitDensity,
-    backward_axis_bases, interpolate_at_inner_points, log_standard_prior, log_sum_exp,
+    backward_axis_bases, backward_inner_points, inner_axes, interpolate_at_inner_points,
+    log_inner_weights, log_standard_prior, log_sum_exp,
 };
 use super::cohort::{EventHistoryError, SubjectNodes};
 use super::scalar::{add_real, div, exp, ln, recip, sqrt, square};
@@ -293,13 +294,17 @@ impl<S: JetField> GapPolynomial<S> {
 /// (`κ → 0`, `φ → 1`, `q → 0`): each is a product of a `1/q` power with the
 /// matching power of `dφ/dρ = −κφ ∝ q`, and products lose no precision. The
 /// monomial expansion in `(z, z')` carries coefficients of order `1/q²` that
-/// cancel to `O(1)` and destroy the quadrature moments in floating point.
+/// cancel to `O(1)` and destroy the quadrature moments in floating point. Where
+/// the state does not move, `κ = 0` whatever the rate and both are zero.
 fn gap_score_polynomials<S: JetField>(
     transition: &AtomTransition<S>,
     like: &S,
 ) -> (GapPolynomial<S>, GapPolynomial<S>) {
     let phi = &transition.phi;
     let v = &transition.innovation;
+    if v.value() == 0.0 {
+        return (GapPolynomial::zero(like), GapPolynomial::zero(like));
+    }
     let inv_v = recip(v);
     let inv_root_v = sqrt(&inv_v);
     let inv_v2 = square(&inv_v);
@@ -379,89 +384,46 @@ pub(crate) fn node_likelihood<S: JetField>(
     // `marks × size` of the caller's scalar, which for a seeded dual is the
     // largest thing the node touches.
     let width = if derivatives { marks * size } else { 0 };
-    let mut score = Vec::with_capacity(width);
-    let mut curvature = Vec::with_capacity(width);
+    let mut score = vec![zero.clone(); width];
+    let mut curvature = vec![zero.clone(); width];
     let mut informative = Vec::with_capacity(marks);
     let mut ell = vec![zero.clone(); size];
     let mut factor = LogFactor::zero(&zero);
+    let axes: Vec<&[S]> = grid.axes.iter().map(|axis| axis.points.as_slice()).collect();
     for d in 0..marks {
         let exposure = if compensated.is_none_or(|mask| mask[d]) {
             exposures[d]
         } else {
             0.0
         };
-        let loadings_d = &loadings[d * atoms..(d + 1) * atoms];
-        let base = centred_baseline(&eta0[d], loadings_d, log_normaliser.map(|m| &m[d]));
         let y = counts[d];
+        // A mark with no exposure at this node has no compensator and so no
+        // curvature: its intensity is never formed, which is the work the risk
+        // sets save.
         informative.push(exposure != 0.0);
-        if y != 0.0 || exposure != 0.0 {
-            factor.marks.push(FactorMark {
-                count: y,
-                log_exposure: (exposure != 0.0).then(|| exposure.ln()),
-                base: base.clone(),
-                loadings: loadings_d.to_vec(),
-            });
+        if y == 0.0 && exposure == 0.0 {
+            continue;
         }
-        // Cache the axis contributions in log space. Exponentiating them
-        // separately can produce 0 * infinity for a finite combined rate.
-        let latent: Option<Vec<Vec<S>>> = (exposure != 0.0).then(|| {
-            (0..atoms)
-                .map(|k| {
-                    grid.axes[k]
-                        .points
-                        .iter()
-                        .map(|z| loadings_d[k].mul(z))
-                        .collect()
-                })
-                .collect()
+        let loadings_d = &loadings[d * atoms..(d + 1) * atoms];
+        let mark = FactorMark {
+            count: y,
+            log_exposure: (exposure != 0.0).then(|| exposure.ln()),
+            base: centred_baseline(&eta0[d], loadings_d, log_normaliser.map(|m| &m[d])),
+            loadings: loadings_d.to_vec(),
+        };
+        mark.add_on_tensor(&axes, &mut ell, |i, compensator| {
+            if derivatives {
+                let slot = d * size + i;
+                match compensator {
+                    Some(c) => {
+                        score[slot] = add_real(&c.neg(), y);
+                        curvature[slot] = c;
+                    }
+                    None => score[slot] = zero.constant_like(y),
+                }
+            }
         });
-        for i in 0..size {
-            // The tables hold exactly the products `a_k z_k` the linear
-            // predictor sums, in the same order, so a node with exposure reads
-            // `η` from them instead of forming every product a second time.
-            let eta = match &latent {
-                Some(tables) => {
-                    let mut eta = base.clone();
-                    for (k, table) in tables.iter().enumerate() {
-                        eta = eta.add(&table[grid.index(i, k)]);
-                    }
-                    Some(eta)
-                }
-                None => None,
-            };
-            if y != 0.0 {
-                let term = match &eta {
-                    Some(eta) => eta.scale(y),
-                    None => {
-                        let mut eta = base.clone();
-                        for (k, a) in loadings_d.iter().enumerate() {
-                            eta = eta.add(&a.mul(grid.coordinate(i, k)));
-                        }
-                        eta.scale(y)
-                    }
-                };
-                ell[i] = ell[i].add(&term);
-            }
-            // A mark with no exposure at this node has no compensator and so
-            // no curvature: its intensity is never formed, which is the work
-            // the risk sets save.
-            match eta {
-                Some(log_c) => {
-                    let c = exp(&add_real(&log_c, exposure.ln()));
-                    ell[i] = ell[i].sub(&c);
-                    if derivatives {
-                        score.push(add_real(&c.scale(-1.0), y));
-                        curvature.push(c);
-                    }
-                }
-                None => {
-                    if derivatives {
-                        score.push(zero.constant_like(y));
-                        curvature.push(zero.clone());
-                    }
-                }
-            }
-        }
+        factor.marks.push(mark);
     }
     let shift = ell
         .iter()
@@ -602,6 +564,11 @@ pub(crate) struct FilteredNode<S> {
     pub density: SplitDensity<S>,
 }
 
+/// The node's own term `ell − shift − ln c`, as a function of the state.
+fn normalised_factor<S: JetField>(likelihood: &NodeLikelihood<S>, log_normaliser: &S) -> LogFactor<S> {
+    likelihood.factor.shifted(&add_real(&log_normaliser.neg(), -likelihood.shift))
+}
+
 /// The split of a density conditioned on a node:
 /// `ln α = s + f_prior + (ell − shift − ln c)`, with `s` the smooth part on
 /// the node's grid, `f_prior` the factors the conditioned-on density already
@@ -613,8 +580,7 @@ pub(crate) fn conditioned_density<S: JetField>(
     likelihood: &NodeLikelihood<S>,
     log_normaliser: &S,
 ) -> SplitDensity<S> {
-    let constant = add_real(&log_normaliser.scale(-1.0), -likelihood.shift);
-    let node = likelihood.factor.shifted(&constant);
+    let node = normalised_factor(likelihood, log_normaliser);
     let factor = match prior {
         Some(prior) => prior.joined(&node),
         None => node,
@@ -658,25 +624,28 @@ pub(crate) fn filter_start<S: JetField>(
 ) -> Result<FilteredNode<S>, EventHistoryError> {
     let zero: Vec<S> = (0..atoms).map(|_| like.constant_like(0.0)).collect();
     let unit: Vec<S> = (0..atoms).map(|_| like.constant_like(1.0)).collect();
-    let prior_grid = Grid::new(gh, &zero, &unit, like);
-    let prior = log_standard_prior(&prior_grid, like);
-    let means = conditioned_means(&prior_grid, &prior, node_terms, label)?;
-    let grid = Grid::new(gh, &means, &unit, like);
+    let grid = placed_grid(gh, like, &Grid::new(gh, &zero, &unit, like), node_terms, label)?;
     let log_predicted = log_standard_prior(&grid, like);
     filtered_node(grid, Vec::new(), log_predicted, node_terms, derivatives, label)
 }
 
-/// The posterior mean of every atom at a node, on the grid of the density
-/// `log_predicted` that reached it.
-fn conditioned_means<S: JetField>(
-    grid: &Grid<S>,
-    log_predicted: &[S],
+/// The grid a node conditions on: at the posterior mean its factor gives the
+/// Gaussian envelope of the `predictive` grid, with that grid's spread. The
+/// envelope has the predicted density's own mean and variances, and any centre
+/// near the posterior mean serves: the density is evaluated on this grid through
+/// the forward kernel, not through the envelope.
+fn placed_grid<S: JetField>(
+    gh: &GaussHermite,
+    like: &S,
+    predictive: &Grid<S>,
     node_terms: &dyn Fn(&Grid<S>, bool) -> NodeLikelihood<S>,
     label: &str,
-) -> Result<Vec<S>, EventHistoryError> {
-    let node = node_terms(grid, false);
-    let state = condition(grid, log_predicted, &node.ell, node.shift, label)?;
-    Ok(posterior_moments(grid, &state.alpha, label)?.0)
+) -> Result<Grid<S>, EventHistoryError> {
+    let node = node_terms(predictive, false);
+    let state = condition(predictive, &predictive.log_envelope(gh), &node.ell, node.shift, label)?;
+    let (means, _) = posterior_moments(predictive, &state.alpha, label)?;
+    let scales: Vec<S> = predictive.axes.iter().map(|axis| axis.sigma.clone()).collect();
+    Ok(Grid::new(gh, &means, &scales, like))
 }
 
 /// The node conditioned on `grid`, which `transitions` reached with the
@@ -705,9 +674,29 @@ fn filtered_node<S: JetField>(
     })
 }
 
-/// The predictive grid across one gap (centre `φ · mean`, spread
-/// `√(φ² var + q)`) and the log predicted density on it, from the filtered
-/// log density on `previous_grid`.
+/// The grid across one gap at the moments of the predicted density: centre
+/// `φ · mean`, spread `√(φ² var + q)`.
+fn predictive_grid<S: JetField>(
+    gh: &GaussHermite,
+    like: &S,
+    previous_grid: &Grid<S>,
+    previous_log_alpha: &[S],
+    transitions: &[AtomTransition<S>],
+    label: &str,
+) -> Result<Grid<S>, EventHistoryError> {
+    let previous_alpha: Vec<S> = previous_log_alpha.iter().map(exp).collect();
+    let (means, variances) = posterior_moments(previous_grid, &previous_alpha, label)?;
+    let centres: Vec<S> = transitions.iter().zip(&means).map(|(t, mean)| t.phi.mul(mean)).collect();
+    let scales: Vec<S> = transitions
+        .iter()
+        .zip(&variances)
+        .map(|(t, variance)| sqrt(&square(&t.phi).mul(variance).add(&t.innovation)))
+        .collect();
+    Ok(Grid::new(gh, &centres, &scales, like))
+}
+
+/// The predictive grid across one gap and the log predicted density on it, from
+/// the filtered log density on `previous_grid`.
 pub(crate) fn predict<S: JetField>(
     gh: &GaussHermite,
     like: &S,
@@ -717,29 +706,13 @@ pub(crate) fn predict<S: JetField>(
     transitions: &[AtomTransition<S>],
     label: &str,
 ) -> Result<(Grid<S>, Vec<S>), EventHistoryError> {
-    let atoms = transitions.len();
-    if atoms > 0 && transitions.iter().all(|t| t.innovation.value() == 0.0) {
+    if !transitions.is_empty() && transitions.iter().all(|t| t.innovation.value() == 0.0) {
         return Ok((previous_grid.clone(), previous_log_alpha.to_vec()));
     }
-    let previous_alpha: Vec<S> = previous_log_alpha.iter().map(exp).collect();
-    let (means, variances) = posterior_moments(previous_grid, &previous_alpha, label)?;
-    let centres: Vec<S> = (0..atoms)
-        .map(|k| transitions[k].phi.mul(&means[k]))
-        .collect();
-    let scales: Vec<S> = (0..atoms)
-        .map(|k| {
-            sqrt(
-                &square(&transitions[k].phi)
-                    .mul(&variances[k])
-                    .add(&transitions[k].innovation),
-            )
-        })
-        .collect();
-    let predictive = Grid::new(gh, &centres, &scales, like);
+    let grid = predictive_grid(gh, like, previous_grid, previous_log_alpha, transitions, label)?;
     let log_predicted =
-        ForwardKernel::new(gh, previous_grid, previous_density, &predictive, transitions)
-            .log_predicted(predictive.size());
-    Ok((predictive, log_predicted))
+        ForwardKernel::new(gh, previous_grid, previous_density, &grid, transitions).log_predicted();
+    Ok((grid, log_predicted))
 }
 
 /// Predict the filtered state on `previous_grid` across one gap and condition
@@ -768,17 +741,10 @@ pub(crate) fn filter_step<S: JetField>(
             log_predicted: previous_log_alpha.to_vec(), log_alpha: state.log_alpha,
             alpha: state.alpha, log_normaliser: state.log_normaliser, likelihood, density });
     }
-    let (predictive, rough_predicted) =
-        predict(gh, like, previous_grid, previous_log_alpha, previous_density, &transitions, label)?;
-    let means = conditioned_means(&predictive, &rough_predicted, node_terms, label)?;
-    let scales: Vec<S> = predictive
-        .axes
-        .iter()
-        .map(|axis| axis.sigma.clone())
-        .collect();
-    let grid = Grid::new(gh, &means, &scales, like);
-    let log_predicted = ForwardKernel::new(gh, previous_grid, previous_density, &grid, &transitions)
-        .log_predicted(grid.size());
+    let predictive = predictive_grid(gh, like, previous_grid, previous_log_alpha, &transitions, label)?;
+    let grid = placed_grid(gh, like, &predictive, node_terms, label)?;
+    let log_predicted =
+        ForwardKernel::new(gh, previous_grid, previous_density, &grid, &transitions).log_predicted();
     filtered_node(grid, transitions, log_predicted, node_terms, derivatives, label)
 }
 
@@ -1373,9 +1339,8 @@ pub(crate) fn subject_marginal<S: JetField>(
                 ForwardKernel::new(inputs.gh, source_grid, source_density, target, transitions);
             let target_size = target.size();
             let mut propagated = vec![zero.clone(); p_total * target_size];
-            for j in 0..target_size {
-                let row = kernel.row(j);
-                let transfer = kernel.transfer(j, &row.weights);
+            kernel.for_each_row(|j, weights| {
+                let transfer = kernel.transfer(j, weights);
                 for q in 0..p_total {
                     let carried_q = &source_values[q * source_size..(q + 1) * source_size];
                     propagated[q * target_size + j] = transfer
@@ -1383,10 +1348,7 @@ pub(crate) fn subject_marginal<S: JetField>(
                         .zip(carried_q.iter())
                         .fold(zero.clone(), |acc, (t, c)| acc.add(&t.mul(c)));
                 }
-                if zero_gap {
-                    continue;
-                }
-                let marginals = kernel.axis_marginals(&row.weights);
+                let marginals = kernel.axis_marginals(weights);
                 for k in 0..atoms {
                     let (t, _) = &polys[k];
                     let mut expected = zero.clone();
@@ -1402,7 +1364,7 @@ pub(crate) fn subject_marginal<S: JetField>(
                     let slot = layout.rho(k) * target_size + j;
                     propagated[slot] = propagated[slot].add(&expected);
                 }
-            }
+            });
             propagated
         };
         let filtered_source = &filtered[m];
@@ -1744,7 +1706,6 @@ fn backward_smoother<S: JetField>(
         return Ok(Smoothed { grids: vec![None; n_nodes], predicted: vec![None; n_nodes],
             marginals: vec![last.alpha.clone(); n_nodes], innovation_moments: Vec::new() });
     }
-    let marks = inputs.nodes.counts.ncols();
     let atoms = inputs.rates.len();
     let gh = inputs.gh;
     let like = &inputs.eta0[0];
@@ -1766,28 +1727,6 @@ fn backward_smoother<S: JetField>(
         }
         filter_operators.push(through);
     }
-    let inner_count = last.grid.size();
-    let log_inner_weights: Vec<f64> = (0..inner_count)
-        .map(|l| {
-            let mut rest = l;
-            let mut acc = 0.0;
-            for _ in 0..atoms {
-                acc += gh.normal_weights[rest % gh.order].ln();
-                rest /= gh.order;
-            }
-            acc
-        })
-        .collect();
-    let inner_innovation = |l: usize, e: &[u8]| -> f64 {
-        let mut rest = l;
-        let mut acc = 1.0;
-        for &power in e.iter() {
-            let u = std::f64::consts::SQRT_2 * gh.nodes[rest % gh.order];
-            rest /= gh.order;
-            acc *= u.powi(i32::from(power));
-        }
-        acc
-    };
     let mut innovation_exponents: Vec<Vec<u8>> = Vec::new();
     if derivatives {
         for k in 0..atoms {
@@ -1854,7 +1793,7 @@ fn backward_smoother<S: JetField>(
             (
                 ForwardKernel::new(gh, &previous.grid, &previous.density, &grid,
                     &filtered[n].transitions)
-                    .log_predicted(size),
+                    .log_predicted(),
                 filter_operators[n - 1] + 1,
             )
         };
@@ -1872,60 +1811,32 @@ fn backward_smoother<S: JetField>(
         // The node's log-likelihood is an explicit formula, so it is
         // evaluated exactly at every inner point; only the smoother residual
         // `log β_{n+1}` is interpolated.
-        let bases = backward_axis_bases(gh, &grid, next, transitions);
-        let log_c = filtered[n + 1].log_normaliser.clone();
-        let shift = filtered[n + 1].likelihood.shift;
-        let node_log_lik = |zeta: &[S]| -> S {
-            let mut ell = zero.clone();
-            for d in 0..marks {
-                let eta = log_intensity(
-                    &inputs.eta0[(n + 1) * marks + d],
-                    &inputs.loadings[d * atoms..(d + 1) * atoms],
-                    zeta,
-                    inputs.log_normaliser.map(|m| &m[(n + 1) * marks + d]),
-                );
-                let y = counts_rows[n + 1][d];
-                if y != 0.0 {
-                    ell = ell.add(&eta.scale(y));
-                }
-                let exposure = exposure_rows[n + 1][d];
-                if exposure != 0.0 {
-                    ell = ell.sub(&exp(&eta).scale(exposure));
-                }
-            }
-            add_real(&ell, -shift).sub(&log_c)
+        let inner = backward_inner_points(gh, &grid, transitions);
+        let log_inner_weights = log_inner_weights(gh, transitions);
+        // `Π_k u_k^{e_k}` at an inner point.
+        let inner_innovation = |l: usize, e: &[u8]| -> f64 {
+            let mut rest = l;
+            transitions.iter().zip(e).fold(1.0, |acc, (transition, &power)| {
+                let (nodes, _) = gh.innovation_rule(transition);
+                let u = std::f64::consts::SQRT_2 * nodes[rest % nodes.len()];
+                rest /= nodes.len();
+                acc * u.powi(i32::from(power))
+            })
         };
-        let spreads: Vec<S> = transitions
-            .iter()
-            .map(|t| if t.innovation.value() == 0.0 {
-                t.innovation.constant_like(0.0)
-            } else { sqrt(&t.innovation.scale(2.0)) })
-            .collect();
-        let mut log_beta_n = Vec::with_capacity(size);
+        let bases = backward_axis_bases(gh, next, &inner);
+        let factor = normalised_factor(&filtered[n + 1].likelihood, &filtered[n + 1].log_normaliser);
+        let mut log_beta_n = vec![zero.clone(); size];
         let mut moments: HashMap<Vec<u8>, Vec<S>> = innovation_exponents
             .iter()
-            .map(|e| (e.clone(), Vec::with_capacity(size)))
+            .map(|e| (e.clone(), vec![zero.clone(); size]))
             .collect();
-        for i in 0..size {
-            let at_inner = interpolate_at_inner_points(gh.order, &bases, &log_beta[n + 1], i, None);
-            let terms: Vec<S> = (0..inner_count)
-                .map(|l| {
-                    let mut rest_i = i;
-                    let mut rest_l = l;
-                    let zeta: Vec<S> = (0..atoms)
-                        .map(|k| {
-                            let point = grid.axes[k].points[rest_i % gh.order].clone();
-                            let x = gh.nodes[rest_l % gh.order];
-                            rest_i /= gh.order;
-                            rest_l /= gh.order;
-                            transitions[k].phi.mul(&point).add(&spreads[k].scale(x))
-                        })
-                        .collect();
-                    add_real(
-                        &node_log_lik(&zeta).add(&at_inner[l]),
-                        log_inner_weights[l],
-                    )
-                })
+        interpolate_at_inner_points(gh.order, &bases, &log_beta[n + 1], None, |i, at_inner| {
+            let terms: Vec<S> = factor
+                .on_tensor(&inner_axes(gh.order, &inner, i))
+                .iter()
+                .zip(at_inner)
+                .zip(&log_inner_weights)
+                .map(|((node, beta), &weight)| add_real(&node.add(beta), weight))
                 .collect();
             let log_total = log_sum_exp(&terms);
             if derivatives {
@@ -1933,21 +1844,14 @@ fn backward_smoother<S: JetField>(
                     .iter()
                     .map(|term| exp(&term.sub(&log_total)))
                     .collect();
-                for e in innovation_exponents.iter() {
-                    let moment = weights
-                        .iter()
-                        .enumerate()
-                        .fold(zero.clone(), |acc, (l, w)| {
-                            acc.add(&w.scale(inner_innovation(l, e)))
-                        });
-                    moments
-                        .get_mut(e)
-                        .expect("registered exponent")
-                        .push(moment);
+                for (e, moment) in moments.iter_mut() {
+                    moment[i] = weights.iter().enumerate().fold(zero.clone(), |acc, (l, w)| {
+                        acc.add(&w.scale(inner_innovation(l, e)))
+                    });
                 }
             }
-            log_beta_n.push(log_total);
-        }
+            log_beta_n[i] = log_total;
+        });
         marginals[n] =
             smoothed_marginal(&grid, &log_raw, &log_beta_n, gh, operators, tolerance, &label)?;
         log_beta[n] = log_beta_n;

@@ -35,7 +35,7 @@ use gam_terms::smooth::{
     TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
     freeze_term_collection_from_design,
 };
-use ndarray::{Array1, Array2, ArrayView2, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
@@ -3017,30 +3017,6 @@ fn added_atom_probe_on_mesh(
     added_atom_probe(fit, log_rate, nodes, dense, states, reference)
 }
 
-/// The added-factor curvature at a probe's Gauss-Hermite order and one ladder
-/// rung up.
-struct CurvaturePair {
-    coarse: Array2<f64>,
-    refined: Array2<f64>,
-    next_order: usize,
-}
-
-/// Boundary curvature of the computed latent-marginal likelihood. Unlike a
-/// product of filtered residual means, this integrates the existing process
-/// under the full observation law and differentiates reference centring too.
-/// `None` where no ladder rung remains to check it against.
-fn added_atom_curvature(fit: &EventHistoryFit, log_rate: f64) -> Result<Option<CurvaturePair>, EventHistoryError> {
-    let (probe, states) = added_atom_probe(
-        fit,
-        log_rate,
-        Arc::clone(&fit.nodes),
-        fit.family.designs.clone(),
-        fit.fit.block_states[..fit.marks()].to_vec(),
-        fit.family.reference.clone(),
-    )?;
-    added_factor_curvature_pair(&probe, &states)
-}
-
 /// The curvature over the added atom's loadings, one per mark: the block of
 /// the computed Hessian those coordinates span, from block sweeps rather than
 /// one path evaluation per pair of marks (#2965).
@@ -3050,38 +3026,15 @@ fn loading_curvature(probe: &EventHistoryFamily, states: &[ParameterBlockState])
     let offset = probe.block_offsets()[marks];
     let coordinates: Vec<usize> = (0..marks).map(|d| offset + d * probe.atoms + probe.atoms - 1).collect();
     let (_, _, hessian) = probe.coordinate_hessian(states, &values, &coordinates)?;
-    Ok(Array2::from_shape_fn((marks, marks), |(d, e)| hessian[d * marks + e]))
-}
-
-/// A correct derivative of an unresolved integral is still unresolved, so the
-/// curvature is read at the probe's order and at the ladder's next rung
-/// (`2·order − 1`, the step the fit's certificate takes), and the proposal
-/// prices the difference by what it moves ([`proposal_start_shift`]). `None`
-/// where that rung is out of reach ([`certifiable`]): the curvature at this
-/// order can no longer be checked.
-fn added_factor_curvature_pair(
-    probe: &EventHistoryFamily,
-    states: &[ParameterBlockState],
-) -> Result<Option<CurvaturePair>, EventHistoryError> {
-    let order = probe.gh.order;
-    let next_order = 2 * order - 1;
-    if !certifiable(order, EvaluationSize::of(probe)) {
-        return Ok(None);
-    }
-    let coarse = loading_curvature(probe, states)?;
-    let mut fine = probe.clone();
-    fine.gh = Arc::new(GaussHermite::new(next_order)?);
-    let refined = loading_curvature(&fine, states)?;
-    if coarse.iter().chain(refined.iter()).any(|x| !x.is_finite()) {
+    if hessian.iter().any(|x| !x.is_finite()) {
         return Err(EventHistoryError::NumericalFailure {
-            reason: format!("added-factor curvature is not finite at Gauss-Hermite order {order} or {next_order}"),
+            reason: format!(
+                "added-factor curvature is not finite at Gauss-Hermite order {} over {} nodes",
+                probe.gh.order, probe.nodes.total_nodes
+            ),
         });
     }
-    Ok(Some(CurvaturePair {
-        coarse,
-        refined,
-        next_order,
-    }))
+    Ok(Array2::from_shape_fn((marks, marks), |(d, e)| hessian[d * marks + e]))
 }
 
 /// How far a rung's worth of added-factor curvature error moves the loadings
@@ -3139,200 +3092,114 @@ enum Proposal {
 
 /// The atom `best_new_atom` proposes, completed at the incumbent's setting: its
 /// direction from the added-factor curvature, its prior from the directional
-/// profiles, and its start loading. Unresolved when a rung's worth of
-/// curvature error moves that start by more than `tolerance` posterior sd
-/// ([`proposal_start_shift`]), when the profiles one Gauss-Hermite rung up
-/// decide the atom otherwise or move its start by more than `tolerance`
-/// posterior sd, or when no rung remains to check the curvature against.
+/// profiles, and its start loading.
+///
+/// The start seeds the joint fit, whose own certificate resolves its
+/// coefficients, so what this has to resolve is whether the evidence takes the
+/// atom. It is unresolved when no Gauss-Hermite rung remains to check that, when
+/// the next rung's log-likelihood at the loading the decision turns on would
+/// change it, or when a mesh rung of curvature error moves the start by more than
+/// `tolerance` posterior sd ([`proposal_start_shift`]): on a mesh too coarse for
+/// the atom's rate the joint fit has no interior mode to find (#2627).
 fn propose_atom(
     fit: &EventHistoryFit,
     cohort: &EventHistoryCohort,
     spec: &EventHistorySpec,
     mut atom: NewAtom,
-    time_scale: f64,
     tolerance: f64,
     reference_refinement: usize,
 ) -> Result<Proposal, EventHistoryError> {
     let marks = fit.marks();
     let rank = fit.rank();
     let order = fit.family.gh.order;
-    let Some(curvature) = added_atom_curvature(fit, atom.log_rate)? else {
-        return Ok(Proposal::Unresolved(
-            DecisionIntegral::AddedFactorCurvature,
-            Rung::GaussHermite,
-            format!("no Gauss-Hermite rung above order {order} checks the added-factor curvature"),
-        ));
-    };
-    // `coordinate_hessian` writes each mirrored pair from one channel, so both
-    // curvatures and their difference are mirrored.
-    let mirrored = gam_linalg::roundoff::SymmetricAssembly::Mirrored;
-    let (values, vectors) = super::covariance::eigenmodes(&curvature.coarse, mirrored)?;
-    let (refined_values, refined_vectors) =
-        super::covariance::eigenmodes(&curvature.refined, mirrored)?;
-    {
-        // Whether the top of the spectrum is a cluster inside which one
-        // eigenvector is not identified: the gaps to the top against the
-        // rung's own perturbation of the curvature.
-        let (delta_values, _) =
-            super::covariance::eigenmodes(&(&curvature.refined - &curvature.coarse), mirrored)?;
-        let delta_norm = delta_values.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-        let gaps = Array1::from_iter(values.iter().skip(1).map(|mu| values[0] - mu));
-        let shifts = Array1::from_iter(
-            values
-                .iter()
-                .zip(refined_values.iter())
-                .map(|(a, b)| (b - a).abs()),
-        );
-        let alignment = vectors
-            .column(0)
-            .dot(&refined_vectors.column(0))
-            .abs()
-            .min(1.0);
-        log::debug!(
-            "[event-history] rank {rank} → {}: curvature spectrum at Gauss-Hermite orders {order}/{}: eigenvalues {values:.4e}, refined {refined_values:.4e}, gaps to the top {gaps:.3e}, rung shifts {shifts:.3e}, rung perturbation ‖ΔC‖₂ {delta_norm:.3e}, top-eigenvector angle {:.3e} rad",
-            rank + 1,
-            curvature.next_order,
-            alignment.acos()
-        );
-    }
-    atom.eigenvalue = values[0];
-    atom.direction = vectors.column(0).to_vec();
-    // The residual statistic supplies a proposal rate only. Every direction is
-    // checked against a sampled profile of the actual likelihood, even when the
-    // residual proxy refused it.
-    let alongs: Vec<NewAtom> = (0..marks)
-        .map(|d| {
-            let mut along = atom.clone();
-            along.direction = vectors.column(d).to_vec();
-            along.ridge.mode_scale = (atom.ridge.mode_scale.powi(2) + 1.0 / (1.0 + values[d].abs())).sqrt();
-            along
-        })
-        .collect();
-    // The product of directional profiles proposes the prior, and each profile
-    // must resolve its tail under the prior that product selects: every
-    // direction is first sampled under its proposal precision, and any whose
-    // tail at the selected `λ̂` is shallower than `resolved_profile_depth` is
-    // sampled again under `λ̂`. Final acceptance uses the jointly fitted
-    // criterion.
-    //
-    // A profile is a likelihood integral along the whole direction, and far
-    // from zero loading it reads posteriors the curvature at zero never saw,
-    // so every direction is sampled at the probe's order and at the ladder's
-    // next rung, and the proposal both profiles make is compared below.
-    let mut priors: Vec<f64> = alongs
-        .iter()
-        .map(|along| 1.0 / (along.ridge.mode_scale * along.ridge.mode_scale))
-        .collect();
-    let (refined, directions, rung_ridge) = loop {
-        let mut directions = Vec::with_capacity(marks);
-        let mut rung_directions = Vec::with_capacity(marks);
-        for (along, prior) in alongs.iter().zip(priors.iter()) {
-            let (profile, rung_profile) =
-                direction_profile(fit, along, time_scale, *prior, curvature.next_order)?;
-            directions.push(DirectionEvidence::Sampled(profile));
-            rung_directions.push(DirectionEvidence::Sampled(rung_profile));
-        }
-        let refined = empirical_bayes_ridge(&directions)?;
-        let rung_ridge = empirical_bayes_ridge(&rung_directions)?;
-        let shallow = |directions: &[DirectionEvidence], lambda: f64, d: usize| match &directions[d] {
-            DirectionEvidence::Sampled(profile) if lambda.is_finite() => {
-                let n = profile.points.len();
-                let penalised = |i: usize| {
-                    profile.values[i] - 0.5 * lambda * profile.points[i] * profile.points[i]
-                };
-                let peak = (0..n).map(penalised).fold(f64::NEG_INFINITY, f64::max);
-                peak - penalised(n - 1) < resolved_profile_depth()
-            }
-            _ => false,
-        };
-        let lambdas = [refined.log_lambda.exp(), rung_ridge.log_lambda.exp()];
-        let unresolved: Vec<usize> = (0..marks)
-            .filter(|&d| shallow(&directions, lambdas[0], d) || shallow(&rung_directions, lambdas[1], d))
-            .collect();
-        if unresolved.is_empty() {
-            break (refined, directions, rung_ridge);
-        }
-        // The smaller selected precision is the wider prior, whose tail
-        // reaches furthest.
-        let lambda = lambdas.iter().copied().filter(|l| l.is_finite()).fold(f64::INFINITY, f64::min);
-        log::debug!(
-            "[event-history] rank {rank} → {}: directions {unresolved:?} are not resolved under the selected prior precisions {:.4e} and {:.4e} at Gauss-Hermite orders {order}/{}; sampling them again under {lambda:.4e}",
-            rank + 1,
-            lambdas[0],
-            lambdas[1],
-            curvature.next_order
-        );
-        for d in unresolved {
-            priors[d] = lambda;
-        }
-    };
-    let lambda = refined.log_lambda.exp();
-    if refined.accepted != rung_ridge.accepted {
+    if !certifiable(order, EvaluationSize::grown(&fit.family)) {
         return Ok(Proposal::Unresolved(
             DecisionIntegral::DirectionalProfile,
             Rung::GaussHermite,
-            format!(
-                "the directional profiles at Gauss-Hermite orders {order} and {} disagree on the atom: evidence {:.3e} against {:.3e} nats, accepted {} against {}",
-                curvature.next_order, refined.gain, rung_ridge.gain, refined.accepted, rung_ridge.accepted
-            ),
+            format!("no Gauss-Hermite rung above order {order} checks the added factor's likelihood"),
         ));
     }
-    if refined.accepted && lambda.is_finite() {
-        let spreads: Vec<f64> = directions
-            .iter()
-            .map(|evidence| match evidence {
-                DirectionEvidence::Sampled(profile) => profile.mode_spread(lambda),
-                DirectionEvidence::Quartic { .. } => f64::NAN,
-            })
+    let probe = ProfileSampler::new(fit, atom.log_rate, order)?;
+    // `coordinate_hessian` writes each mirrored pair from one channel.
+    let mirrored = gam_linalg::roundoff::SymmetricAssembly::Mirrored;
+    let (values, vectors) =
+        super::covariance::eigenmodes(&loading_curvature(&probe.family, &probe.states)?, mirrored)?;
+    log::debug!(
+        "[event-history] rank {rank} → {}: added-factor curvature {values:.4e} at Gauss-Hermite order {order}",
+        rank + 1
+    );
+    atom.eigenvalue = values[0];
+    atom.direction = vectors.column(0).to_vec();
+    // The product of directional profiles proposes the prior, and each profile
+    // must resolve its tail under the prior that product selects: every
+    // direction is sampled until its tail is resolved under its own Laplace
+    // scale, and one whose tail at the selected `λ̂` is shallower than
+    // `resolved_profile_depth` is sampled further under `λ̂`. The residual
+    // statistic supplies a proposal rate only, so every direction is sampled,
+    // even when the residual proxy refused it. Final acceptance uses the jointly
+    // fitted criterion.
+    let mut profiles = Vec::with_capacity(marks);
+    for d in 0..marks {
+        let scale = (atom.ridge.mode_scale.powi(2) + 1.0 / (1.0 + values[d].abs())).sqrt();
+        let mut profile = DirectionProfile::at_origin();
+        probe.extend(&mut profile, vectors.column(d), scale / 4.0, 1.0 / (scale * scale))?;
+        profiles.push(profile);
+    }
+    let evidence = |profiles: &[DirectionProfile]| {
+        empirical_bayes_ridge(&profiles.iter().cloned().map(DirectionEvidence::Sampled).collect::<Vec<_>>())
+    };
+    let refined = loop {
+        let refined = evidence(&profiles)?;
+        let lambda = refined.log_lambda.exp();
+        let unresolved: Vec<usize> = (0..marks)
+            .filter(|&d| lambda.is_finite() && profiles[d].tail_depth(lambda) < resolved_profile_depth())
             .collect();
-        let shift = proposal_start_shift(
-            (&values, &vectors),
-            (&refined_values, &refined_vectors),
-            refined.mode_scale,
-            &spreads,
-        );
-        log::debug!(
-            "[event-history] rank {rank} → {}: a rung of curvature error moves the proposed start by {shift:.3e} posterior sd (mode scale {:.4e}, posterior sd along each direction {spreads:?})",
-            rank + 1,
-            refined.mode_scale
-        );
-        if !(shift <= tolerance) {
-            return Ok(Proposal::Unresolved(
-                DecisionIntegral::AddedFactorCurvature,
-                Rung::GaussHermite,
-                format!(
-                    "the added-factor curvature between Gauss-Hermite orders {order} and {} moves the proposed start by {shift:.3e} posterior sd, above the tolerance {tolerance}",
-                    curvature.next_order
-                ),
-            ));
+        if unresolved.is_empty() {
+            break refined;
         }
-        // The start is `s·v₀` with `s` the profiles' empirical-Bayes mode
-        // along `v₀`, so the rung's profiles move it by `|s′ − s| / σ₀`
-        // posterior sd; a spread that cannot price it leaves it unbounded.
-        let profile_shift = if spreads[0].is_finite() && spreads[0] > 0.0 {
-            (rung_ridge.mode_scale - refined.mode_scale).abs() / spreads[0]
-        } else {
-            f64::INFINITY
-        };
+        for d in unresolved {
+            probe.extend(&mut profiles[d], vectors.column(d), 0.0, lambda)?;
+        }
+    };
+    let lambda = refined.log_lambda.exp();
+    // A profile is a likelihood integral, and far from zero loading it reads
+    // posteriors the curvature at zero never saw. The next rung is read at the
+    // one loading the decision turns on: the mode under the selected prior where
+    // the evidence takes the atom, and the likelihood's own maximiser along the
+    // top direction where it does not. An atom whose likelihood only falls away
+    // from zero has no such loading.
+    let turning = if refined.accepted { refined.mode_scale } else { profiles[0].peak() };
+    if turning > 0.0 {
+        let next_order = 2 * order - 1;
+        let (value, slope) = probe.gain(vectors.column(0), turning)?;
+        let (next_value, next_slope) =
+            ProfileSampler::new(fit, atom.log_rate, next_order)?.gain(vectors.column(0), turning)?;
+        let mut corrected = profiles.clone();
+        corrected[0] = profiles[0].corrected(turning, next_value - value, next_slope - slope);
+        let next = evidence(&corrected)?;
         log::debug!(
-            "[event-history] rank {rank} → {}: the directional profiles at Gauss-Hermite order {} move the proposed start by {profile_shift:.3e} posterior sd (mode scale {:.4e} → {:.4e}, evidence {:.3e} → {:.3e} nats)",
+            "[event-history] rank {rank} → {}: {} samples along the directions; Gauss-Hermite order {next_order} moves the log-likelihood by {:.3e} nats at loading {turning:.4}, the evidence from {:.3} to {:.3} nats and the start from {:.4} to {:.4}",
             rank + 1,
-            curvature.next_order,
-            refined.mode_scale,
-            rung_ridge.mode_scale,
+            profiles.iter().map(|profile| profile.points.len() - 1).sum::<usize>(),
+            next_value - value,
             refined.gain,
-            rung_ridge.gain
+            next.gain,
+            refined.mode_scale,
+            next.mode_scale
         );
-        if !(profile_shift <= tolerance) {
+        if refined.accepted != next.accepted {
             return Ok(Proposal::Unresolved(
                 DecisionIntegral::DirectionalProfile,
                 Rung::GaussHermite,
                 format!(
-                    "the directional profiles between Gauss-Hermite orders {order} and {} move the proposed start by {profile_shift:.3e} posterior sd, above the tolerance {tolerance}",
-                    curvature.next_order
+                    "the added factor's likelihood at Gauss-Hermite orders {order} and {next_order} decides the atom differently: evidence {:.3e} against {:.3e} nats, accepted {} against {}",
+                    refined.gain, next.gain, refined.accepted, next.accepted
                 ),
             ));
         }
+    }
+    if refined.accepted && lambda.is_finite() {
+        let spreads: Vec<f64> = profiles.iter().map(|profile| profile.mode_spread(lambda)).collect();
         // The node quadrature of the latent path is part of the same integral,
         // so the curvature is also read one mesh rung up, at the same
         // coefficients and order, and priced the same way (#2627). Where no
@@ -3346,7 +3213,7 @@ fn propose_atom(
                 format!("no mesh rung above refinement {refinement} checks the added-factor curvature"),
             ));
         }
-        let (probe, states) = added_atom_probe_on_mesh(
+        let (mesh_probe, states) = added_atom_probe_on_mesh(
             fit,
             cohort,
             spec,
@@ -3354,15 +3221,8 @@ fn propose_atom(
             atom.log_rate,
             reference_refinement,
         )?;
-        let mesh_curvature = loading_curvature(&probe, &states)?;
-        if mesh_curvature.iter().any(|x| !x.is_finite()) {
-            return Err(EventHistoryError::NumericalFailure {
-                reason: format!(
-                    "added-factor curvature is not finite at mesh refinement {next_refinement}"
-                ),
-            });
-        }
-        let (mesh_values, mesh_vectors) = super::covariance::eigenmodes(&mesh_curvature, mirrored)?;
+        let (mesh_values, mesh_vectors) =
+            super::covariance::eigenmodes(&loading_curvature(&mesh_probe, &states)?, mirrored)?;
         let mesh_shift = proposal_start_shift(
             (&values, &vectors),
             (&mesh_values, &mesh_vectors),
@@ -3410,125 +3270,97 @@ fn resolved_profile_depth() -> f64 {
     -0.5 * f64::EPSILON.ln()
 }
 
-/// The log-likelihood sampled along `atom`'s direction at the incumbent's
-/// Gauss-Hermite order and at `rung_order`, on the same points, until under
-/// the prior precision `prior` both tails are [`resolved_profile_depth`]
-/// under their peaks.
-fn direction_profile(
-    fit: &EventHistoryFit,
-    atom: &NewAtom,
-    time_scale: f64,
-    prior: f64,
-    rung_order: usize,
-) -> Result<(DirectionProfile, DirectionProfile), EventHistoryError> {
-    let marks = fit.marks();
-    let carried = fit.rank();
-    let atoms = carried + 1;
-    let mut held: Vec<Option<f64>> = fit
-        .rate_held
-        .iter()
-        .zip(fit.log_rates.iter())
-        .map(|(&held, &rate)| held.then_some(rate.exp()))
-        .collect();
-    held.push(Some(atom.log_rate.exp()));
-    let build = |order: usize| -> Result<EventHistoryFamily, EventHistoryError> {
-        EventHistoryFamily::new(
+/// The model one factor up at one Gauss-Hermite order, whose log-likelihood is
+/// sampled along directions of the new factor's loadings with every other
+/// coefficient at the incumbent's.
+struct ProfileSampler {
+    family: EventHistoryFamily,
+    /// The coefficients with the new loadings at zero.
+    states: Vec<ParameterBlockState>,
+    /// The log-likelihood there: the incumbent's, at this order.
+    base: f64,
+}
+
+impl ProfileSampler {
+    fn new(fit: &EventHistoryFit, log_rate: f64, order: usize) -> Result<Self, EventHistoryError> {
+        let gh = Arc::new(GaussHermite::new(order)?);
+        let (mut family, states) = added_atom_probe(
+            fit,
+            log_rate,
             Arc::clone(&fit.nodes),
             fit.family.designs.clone(),
-            atoms,
-            order,
-            time_scale,
-            held.clone(),
-            fit.family.quadrature_tolerance,
-        ).map(|family| family.with_reference(fit.family.reference.clone()))
-    };
-    let probe = build(fit.family.gh.order)?;
-    let rung = build(rung_order)?;
-    let width = probe.latent_width();
-    let total = probe.total_width();
-    let latent_offset = probe.block_offsets()[marks];
-    let band = probe.rate_band();
-    let latent_at = |t: f64| -> Array1<f64> {
-        let mut beta = Array1::<f64>::zeros(width);
+            fit.fit.block_states[..fit.marks()].to_vec(),
+            fit.family.reference.clone(),
+        )?;
+        family.gh = Arc::clone(&gh);
+        let mut incumbent = fit.family.clone();
+        incumbent.gh = gh;
+        let base = incumbent
+            .log_likelihood(&fit.fit.block_states)
+            .map_err(|reason| typed_failure(&incumbent, reason))?;
+        Ok(Self { family, states, base })
+    }
+
+    /// The log-likelihood at loadings `t·direction`, less that at zero, and its
+    /// derivative in `t`.
+    fn gain(&self, direction: ArrayView1<'_, f64>, t: f64) -> Result<(f64, f64), EventHistoryError> {
+        let (marks, atoms) = (self.family.marks(), self.family.atoms());
+        let latent_offset = self.family.block_offsets()[marks];
+        let mut tangent = Array1::<f64>::zeros(self.family.total_width());
+        let mut states = self.states.clone();
         for d in 0..marks {
-            for k in 0..carried {
-                beta[d * atoms + k] = fit.loadings[[d, k]];
-            }
-            beta[d * atoms + carried] = t * atom.direction[d];
+            let loading = d * atoms + atoms - 1;
+            tangent[latent_offset + loading] = direction[d];
+            states[marks].beta[loading] = t * direction[d];
         }
-        let mut slot = marks * atoms;
-        for k in 0..carried {
-            if !fit.rate_held[k] {
-                beta[slot] = rate_chart(band, fit.log_rates[k].exp());
-                slot += 1;
-            }
+        let (value, slope) = self.family.directional_log_likelihood(&states, &tangent)?;
+        if !(value.is_finite() && slope.is_finite()) {
+            return Err(EventHistoryError::NumericalFailure {
+                reason: format!(
+                    "the log-likelihood along the proposed direction is not finite at t = {t:.3e}, Gauss-Hermite order {}: value {value}, slope {slope}",
+                    self.family.gh.order
+                ),
+            });
         }
-        beta
-    };
-    let states_at = |t: f64| -> Vec<ParameterBlockState> {
-        let mut states: Vec<ParameterBlockState> = fit.fit.block_states[..marks].to_vec();
-        states.push(ParameterBlockState {
-            beta: latent_at(t),
-            eta: Array1::zeros(fit.nodes.total_nodes),
-        });
-        states
-    };
-    let mut direction = Array1::<f64>::zeros(total);
-    for d in 0..marks {
-        direction[latent_offset + d * atoms + carried] = atom.direction[d];
+        Ok((value - self.base, slope))
     }
-    // Finite sampled profiles propose a prior. Every sample must be
-    // evaluated successfully at both rungs; a failed tail is an unresolved
-    // proposal, never an invented continuation.
-    let resolved_depth = resolved_profile_depth();
-    let families = [&probe, &rung];
-    let mut bases = [0.0; 2];
-    for (base, family) in bases.iter_mut().zip(families) {
-        *base = family.directional_log_likelihood(&states_at(0.0), &direction)?.0;
-    }
-    let mut step = atom.ridge.mode_scale / 8.0;
-    let start = DirectionProfile {
-        points: vec![0.0],
-        values: vec![0.0],
-        slopes: vec![0.0],
-    };
-    let mut profiles = [start.clone(), start];
-    let mut peaks = [0.0_f64; 2];
-    let mut t = 0.0;
-    loop {
-        t += step;
-        let mut resolved = true;
-        for (k, family) in families.iter().enumerate() {
-            let (value, slope) = family.directional_log_likelihood(&states_at(t), &direction)?;
-            let value = value - bases[k];
-            if !(value.is_finite() && slope.is_finite()) {
-                return Err(EventHistoryError::NumericalFailure {
-                    reason: format!(
-                        "the log-likelihood along the proposed direction is not finite at t = {t:.3e}, Gauss-Hermite order {}: value {value}, slope {slope}",
-                        family.gh.order
-                    ),
-                });
-            }
-            peaks[k] = peaks[k].max(value - 0.5 * prior * t * t);
-            profiles[k].points.push(t);
-            profiles[k].values.push(value);
-            profiles[k].slopes.push(slope);
+
+    /// Sample `profile` along `direction` from where it ends (from zero by
+    /// `first_step`), until under the prior precision `prior` its tail is
+    /// [`resolved_profile_depth`] under its peak.
+    ///
+    /// Every sample must be evaluated successfully; a failed tail is an
+    /// unresolved proposal, never an invented continuation.
+    fn extend(
+        &self,
+        profile: &mut DirectionProfile,
+        direction: ArrayView1<'_, f64>,
+        first_step: f64,
+        prior: f64,
+    ) -> Result<(), EventHistoryError> {
+        let mut step = match profile.points[..] {
+            [.., before, last] => last - before,
+            _ => first_step,
+        };
+        loop {
+            let t = profile.points[profile.points.len() - 1] + step;
+            let (value, slope) = self.gain(direction, t)?;
+            profile.points.push(t);
+            profile.values.push(value);
+            profile.slopes.push(slope);
             // The evidence search integrates `exp(g(t) − ½·prior·t²)`, so the
             // tail is resolved once that integrand is falling and has dropped
-            // `resolved_depth` under its peak — whether or not the likelihood
-            // itself has turned down: a likelihood rising toward a finite
-            // limit still has a negligible penalised tail.
-            resolved &= slope - prior * t < 0.0 && value - 0.5 * prior * t * t < peaks[k] - resolved_depth;
-        }
-        if resolved {
-            break;
-        }
-        if profiles[0].points.len() % 128 == 0 {
-            step *= 2.0;
+            // far enough under its peak — whether or not the likelihood itself
+            // has turned down: a likelihood rising toward a finite limit still
+            // has a negligible penalised tail.
+            if slope < prior * t && profile.tail_depth(prior) > resolved_profile_depth() {
+                return Ok(());
+            }
+            if profile.points.len() % 128 == 0 {
+                step *= 2.0;
+            }
         }
     }
-    let [profile, rung_profile] = profiles;
-    Ok((profile, rung_profile))
 }
 
 /// Grow candidate ranks under one reference law and numerical setting.
@@ -3578,7 +3410,6 @@ fn fit_event_history_on_grid(
             cohort,
             spec,
             proposal,
-            time_scale,
             spec.quadrature_tolerance,
             reference_refinement,
         )? {

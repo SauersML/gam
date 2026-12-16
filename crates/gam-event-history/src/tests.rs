@@ -1,6 +1,6 @@
 use super::chain::{
     AtomTransition, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor, SplitDensity,
-    backward_axis_bases, interpolate_at_inner_points,
+    backward_axis_bases, backward_inner_points, interpolate_at_inner_points,
 };
 use super::cohort::{
     CovariateSegment, Event, EventHistoryCohort, MarkKind, SubjectHistory, SubjectNodes,
@@ -132,7 +132,7 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
             },
         };
         let kernel = ForwardKernel::new(&gh, &from, &density, &to, &[AtomTransition::new(&kappa)]);
-        let predicted = kernel.log_predicted(to.size());
+        let predicted = kernel.log_predicted();
         let mut error = 0.0_f64;
         for (j, &log_p) in predicted.iter().enumerate() {
             let z = *to.coordinate(j, 0);
@@ -171,9 +171,9 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         .collect();
     let kernel =
         ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &[transition.clone()]);
-    let predicted = kernel.log_predicted(to.size());
+    let predicted = kernel.log_predicted();
     let tau2 = phi * phi * sigma0 * sigma0 + q;
-    for j in 0..to.size() {
+    kernel.for_each_row(|j, weights| {
         let z = *to.coordinate(j, 0);
         let exact = gaussian(z, phi * mu0, tau2).ln();
         assert!(
@@ -183,8 +183,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         );
         // The row's conditional expectation of z is the exact posterior mean
         // of the source given the target.
-        let row = kernel.row(j);
-        let transfer = kernel.transfer(j, &row.weights);
+        let transfer = kernel.transfer(j, weights);
         let mean: f64 = (0..from.size())
             .map(|i| transfer[i] * from.coordinate(i, 0))
             .sum();
@@ -193,25 +192,23 @@ fn forward_kernel_is_exact_on_a_gaussian() {
             (mean - exact_mean).abs() < 1e-8,
             "node {j}: conditional mean {mean} exact {exact_mean}"
         );
-    }
+    });
     // The backward interpolation reproduces a constant at every inner point
     // and a linear function wherever the inner point lies inside the hull.
-    let bases = backward_axis_bases(&gh, &from, &to, &[transition]);
+    let bases = backward_axis_bases(&gh, &to, &backward_inner_points(&gh, &from, &[transition]));
     let ones = vec![1.0; to.size()];
-    for i in 0..from.size() {
-        let at_inner = interpolate_at_inner_points(gh.order, &bases, &ones, i, None);
+    interpolate_at_inner_points(gh.order, &bases, &ones, None, |i, at_inner| {
         assert_eq!(at_inner.len(), to.size());
         for v in at_inner {
             assert!((v - 1.0).abs() < 1e-9, "constant at inner point {i}: {v}");
         }
-    }
+    });
     let linear: Vec<f64> = (0..to.size())
         .map(|j| 0.5 + 0.3 * to.coordinate(j, 0))
         .collect();
     let spread = (2.0 * q).sqrt();
     let hull = gh.nodes[gh.order - 1] * std::f64::consts::SQRT_2 * to.axes[0].sigma;
-    for i in 0..from.size() {
-        let at_inner = interpolate_at_inner_points(gh.order, &bases, &linear, i, None);
+    interpolate_at_inner_points(gh.order, &bases, &linear, None, |i, at_inner| {
         for (l, &x) in gh.nodes.iter().enumerate() {
             let zeta = phi * from.coordinate(i, 0) + spread * x;
             if (zeta - to.axes[0].mu).abs() < hull {
@@ -223,7 +220,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
                 );
             }
         }
-    }
+    });
 }
 
 #[test]

@@ -634,37 +634,10 @@ mod tests {
             eprintln!("event {event_time}: AD={curvature}, finite={finite}, target={expected}");
             assert!((curvature - finite).abs() < 2e-5);
             assert!((curvature - expected).abs() < 1e-4, "{curvature} vs {expected}");
-            assert!(added_factor_curvature_pair(&family, &states)
-                .unwrap()
-                .is_some());
+            assert_eq!(loading_curvature(&family, &states).unwrap()[[0, 0]], curvature);
             curvatures.push(curvature);
         }
         assert!(curvatures.iter().all(|c| (c - curvatures[0]).abs() < 1e-12));
-    }
-
-    /// The added-factor curvature of an in-band dynamic rate is read at its
-    /// order and one ladder rung up (`2·order − 1`), and is not formed above the
-    /// ladder's top certifiable rung: that is where the rank search stops with
-    /// growth unresolved.
-    #[test]
-    fn added_factor_curvature_is_checked_up_to_the_top_certifiable_rung() {
-        let rates = vec![Some(0.5), Some(0.7)];
-        let (family, states) = recurrent_family(0.1, rates.clone(), 9);
-        let pair = added_factor_curvature_pair(&family, &states)
-            .unwrap()
-            .expect("order 9 checks its curvature");
-        assert_eq!(pair.next_order, 17);
-        assert!(pair.coarse.iter().chain(pair.refined.iter()).all(|x| x.is_finite()));
-        let mut top = 9;
-        while let Some(next) = next_certifiable_order(top, EvaluationSize::of(&family)) {
-            top = next;
-        }
-        let (above, above_states) = recurrent_family(0.1, rates, 2 * top - 1);
-        assert!(
-            added_factor_curvature_pair(&above, &above_states).unwrap().is_none(),
-            "order {} is above the top certifiable rung {top}, so its curvature cannot be checked",
-            2 * top - 1
-        );
     }
 
     /// The start shift is the one-unit bar's numerator: each term against its
@@ -701,6 +674,23 @@ mod tests {
             proposal_start_shift((&values, &identity), (&values, &identity), mode_scale, &[0.1]),
             f64::INFINITY
         );
+    }
+
+    /// The correction a profile takes from one reading of its error: exact there
+    /// for an even quartic, whose value and slope it carries, and constant beyond.
+    #[test]
+    fn a_profile_is_corrected_by_its_error_at_one_loading() {
+        let points: Vec<f64> = (0..=12).map(|i| 0.25 * i as f64).collect();
+        let error = |t: f64| 0.3 * t * t - 0.05 * t.powi(4);
+        let error_slope = |t: f64| 0.6 * t - 0.2 * t.powi(3);
+        let profile = DirectionProfile { values: vec![1.0; 13], slopes: vec![-0.5; 13], points };
+        let at = 2.0;
+        let corrected = profile.corrected(at, error(at), error_slope(at));
+        for (i, &t) in profile.points.iter().enumerate() {
+            let expected = if t > at { (error(at), 0.0) } else { (error(t), error_slope(t)) };
+            assert!((corrected.values[i] - 1.0 - expected.0).abs() < 1e-14, "value at {t}");
+            assert!((corrected.slopes[i] + 0.5 - expected.1).abs() < 1e-14, "slope at {t}");
+        }
     }
 
     /// `mode_spread` against the Gaussian it must reproduce: `1/√(a + λ)` about

@@ -212,6 +212,16 @@ impl GaussHermite {
         maximum
     }
 
+    /// The nodes and weights of the inner rule over a transition's innovation:
+    /// this rule, or one point where the state does not move.
+    pub(crate) fn innovation_rule<S: JetField>(&self, transition: &AtomTransition<S>) -> (&[f64], &[f64]) {
+        if transition.innovation.value() == 0.0 {
+            (&[0.0], &[1.0])
+        } else {
+            (&self.nodes, &self.normal_weights)
+        }
+    }
+
     /// Cardinal not-a-knot cubic spline basis at `xi`: `Σ_j basis[j] f_j` is
     /// the not-a-knot cubic spline through `(x_j, f_j)`, continued linearly
     /// beyond the hull with the spline's end slope.
@@ -430,6 +440,20 @@ impl<S: JetField> Grid<S> {
         }
     }
 
+    /// `ln Π_k N(z_k; μ_k, σ_k²)`, the grid's own Gaussian envelope, at every
+    /// point.
+    pub fn log_envelope(&self, gh: &GaussHermite) -> Vec<S> {
+        let log_scales: Vec<S> = self.axes.iter().map(|axis| ln(&axis.sigma)).collect();
+        (0..self.size())
+            .map(|i| {
+                log_scales.iter().enumerate().fold(self.weights[i].constant_like(0.0), |acc, (k, scale)| {
+                    let x = gh.nodes[self.index(i, k)];
+                    add_real(&acc.sub(scale), -x * x - LOG_SQRT_TWO_PI)
+                })
+            })
+            .collect()
+    }
+
     pub fn dimension(&self) -> usize {
         self.axes.len()
     }
@@ -585,11 +609,14 @@ pub(crate) fn log_standard_prior<S: JetField>(grid: &Grid<S>, like: &S) -> Vec<S
 /// innovation is evaluated at them exactly ([`Self::innovation_moment`]).
 /// Nothing of size `|to| × |from|` is formed: each target row is built,
 /// used and dropped.
+///
+/// Axis `k` has `M_k` inner points: the order `G`, or one where the atom does not
+/// move across the gap ([`GaussHermite::innovation_rule`]).
 pub(crate) struct ForwardKernel<S> {
     order: usize,
     /// `ln r` on the points of `from`.
     log_ratio: Vec<S>,
-    /// `bases[k][(j_k G + l) G + i] = B_i(raw_{k, j_k, l})`: the forward
+    /// `bases[k][(j_k M_k + l) G + i] = B_i(raw_{k, j_k, l})`: the forward
     /// basis of `from` ([`GaussHermite::forward_basis`]) at the inner points
     /// of target coordinate `j_k`.
     bases: Vec<Vec<S>>,
@@ -597,9 +624,9 @@ pub(crate) struct ForwardKernel<S> {
     /// `ln N(z'_{j_k}; φμ, τ²)` per axis, `[k][j_k]`.
     log_gauss: Vec<Vec<S>>,
     /// The standardised innovation `u = (z' − φz)/√q` at every inner point,
-    /// `[k][j_k G + l]`.
+    /// `[k][j_k M_k + l]`.
     innovations: Vec<Vec<S>>,
-    /// The source coordinate `z` of every inner point, `[k][j_k G + l]`.
+    /// The source coordinate `z` of every inner point, `[k][j_k M_k + l]`.
     coordinates: Vec<Vec<S>>,
     /// `Σ_k ln(w_{l_k}/√π)` per flat inner point, axis 0 fastest.
     log_inner_weights: Vec<f64>,
@@ -622,15 +649,72 @@ pub(crate) struct ForwardKernel<S> {
 pub(crate) struct ConcaveBounds<S> {
     nodes: Vec<f64>,
     /// The standardised source coordinate of every inner point,
-    /// `[k][j_k G + l]`.
+    /// `[k][j_k M_k + l]`.
     standardised: Vec<Vec<S>>,
     /// `κ` per axis.
     curvature: Vec<S>,
 }
 
 impl<S: JetField> ConcaveBounds<S> {
-    /// The interpolant of `f` at inner point `row` of `axis`, kept within `√ε`
-    /// of its bounds.
+    /// The bounds at inner point `row` of `axis`; `None` where there is no pair
+    /// of nodes to bound with.
+    fn at(&self, axis: usize, row: usize) -> Option<InnerBounds<'_, S>> {
+        let nodes = &self.nodes;
+        let g = nodes.len();
+        if g < 2 {
+            return None;
+        }
+        let x = &self.standardised[axis][row];
+        let curvature = &self.curvature[axis];
+        let at = x.value();
+        let line = |pair: usize| {
+            let (left, right) = (at - nodes[pair], at - nodes[pair + 1]);
+            PairLine {
+                pair,
+                weight: left / (nodes[pair + 1] - nodes[pair]),
+                bend: curvature.value() * left * right,
+            }
+        };
+        let i = nodes[1..g - 1].partition_point(|&node| node <= at);
+        let inside = at >= nodes[0] && at <= nodes[g - 1];
+        let beside = if inside {
+            [i.checked_sub(1).map(line), (i + 2 < g).then(|| line(i + 1))]
+        } else {
+            [None, None]
+        };
+        Some(InnerBounds { nodes, x, curvature, chord: line(i), beside, inside })
+    }
+}
+
+/// The line through the node pair `(pair, pair + 1)` at one inner point, plus
+/// the quadratic that turns it into a bound on `ln r` ([`ConcaveBounds`]).
+struct PairLine {
+    pair: usize,
+    weight: f64,
+    bend: f64,
+}
+
+impl PairLine {
+    fn value<'f, S: JetField + 'f>(&self, f: &impl Fn(usize) -> &'f S) -> f64 {
+        let left = f(self.pair).value();
+        left + (f(self.pair + 1).value() - left) * self.weight + self.bend
+    }
+}
+
+/// [`ConcaveBounds`] at one inner point, for every line of the axis.
+struct InnerBounds<'a, S> {
+    nodes: &'a [f64],
+    x: &'a S,
+    curvature: &'a S,
+    /// Through the pair around the point, or the end pair beyond the hull.
+    chord: PairLine,
+    beside: [Option<PairLine>; 2],
+    inside: bool,
+}
+
+impl<S: JetField> InnerBounds<'_, S> {
+    /// What replaces the interpolant `value` of the nodal values `f`: `None`
+    /// while it is within `√ε` of its bounds.
     ///
     /// The margin keeps the derivative channels of a resolved value. A function
     /// that is linear along the axis meets its bounds with equality, and there
@@ -638,63 +722,35 @@ impl<S: JetField> ConcaveBounds<S> {
     /// atom of zero loading is such a function, and its curvature in the loading
     /// is what the rank decision reads. The margin is fixed because the rounding
     /// grows like `e^{x²/2}` towards the hull edge, where the bounds are needed.
-    fn hold<'f>(
-        &self,
-        axis: usize,
-        row: usize,
-        f: impl Fn(usize) -> &'f S,
-        interpolant: S,
-    ) -> S
+    fn replacement<'f>(&self, f: impl Fn(usize) -> &'f S, value: f64) -> Option<S>
     where
         S: 'f,
     {
-        let nodes = &self.nodes;
-        let g = nodes.len();
-        if g < 2 {
-            return interpolant;
-        }
-        let x = &self.standardised[axis][row];
-        let curvature = &self.curvature[axis];
-        let at = x.value();
-        let through = |i: usize| {
-            let (left, right) = (at - nodes[i], at - nodes[i + 1]);
-            let (a, b) = (f(i).value(), f(i + 1).value());
-            a + (b - a) * left / (nodes[i + 1] - nodes[i]) + curvature.value() * left * right
-        };
-        let i = nodes[1..g - 1].partition_point(|&node| node <= at);
-        let own = through(i);
-        let (lower, upper) = if at < nodes[0] || at > nodes[g - 1] {
-            (f64::NEG_INFINITY, (own, i))
-        } else {
-            let beside = [i.checked_sub(1), (i + 2 < g).then_some(i + 1)]
-                .into_iter()
-                .flatten()
-                .map(|pair| (through(pair), pair))
-                .fold((f64::INFINITY, i), |least, bound| if bound.0 < least.0 { bound } else { least });
+        let own = self.chord.value(&f);
+        let (lower, upper) = if self.inside {
+            let beside = self.beside.iter().flatten().map(|line| (line.value(&f), line.pair)).fold(
+                (f64::INFINITY, self.chord.pair),
+                |least, bound| if bound.0 < least.0 { bound } else { least },
+            );
             // Nodal values that rounding left short of concave leave no room.
-            (own, if beside.0 < own { (own, i) } else { beside })
+            (own, if beside.0 < own { (own, self.chord.pair) } else { beside })
+        } else {
+            (f64::NEG_INFINITY, (own, self.chord.pair))
         };
-        let value = interpolant.value();
         let margin = f64::EPSILON.sqrt();
         let (pair, margin) = if value > upper.0 + margin {
             (upper.1, margin)
         } else if value < lower - margin {
-            (i, -margin)
+            (self.chord.pair, -margin)
         } else {
-            return interpolant;
+            return None;
         };
-        let left = add_real(x, -nodes[pair]);
-        let right = add_real(x, -nodes[pair + 1]);
-        let rise = f(pair + 1).sub(f(pair)).scale(1.0 / (nodes[pair + 1] - nodes[pair]));
-        add_real(&f(pair).add(&rise.mul(&left)).add(&curvature.mul(&left).mul(&right)), margin)
+        let left = add_real(self.x, -self.nodes[pair]);
+        let right = add_real(self.x, -self.nodes[pair + 1]);
+        let rise = f(pair + 1).sub(f(pair)).scale(1.0 / (self.nodes[pair + 1] - self.nodes[pair]));
+        let bound = f(pair).add(&rise.mul(&left)).add(&self.curvature.mul(&left).mul(&right));
+        Some(add_real(&bound, margin))
     }
-}
-
-/// One target point of a [`ForwardKernel`]: the log predicted density there
-/// and the normalised inner weights `ŵ_{j·}`, axis 0 fastest.
-pub(crate) struct KernelRow<S> {
-    pub log_predicted: S,
-    pub weights: Vec<S>,
 }
 
 /// One mark's Poisson node term `y η − Δ e^{η}` with `η = b + Σ_k a_k z_k`,
@@ -709,6 +765,39 @@ pub(crate) struct FactorMark<S> {
     pub base: S,
     /// The loadings `a_k`, one per atom.
     pub loadings: Vec<S>,
+}
+
+impl<S: JetField> FactorMark<S> {
+    /// Add the term to `out` at every point of the tensor product of `axes`,
+    /// axis 0 fastest, and hand `visit` the point and its compensator `Δ e^{η}`,
+    /// where the mark has one.
+    ///
+    /// The axis contributions `a_k z_k` are tabulated once and summed in log
+    /// space. Exponentiating them separately can produce `0 · ∞` for a finite
+    /// combined rate.
+    pub fn add_on_tensor(&self, axes: &[&[S]], out: &mut [S], mut visit: impl FnMut(usize, Option<S>)) {
+        let tables: Vec<Vec<S>> = axes
+            .iter()
+            .zip(self.loadings.iter())
+            .map(|(axis, a)| axis.iter().map(|z| a.mul(z)).collect())
+            .collect();
+        for (p, value) in out.iter_mut().enumerate() {
+            let mut eta = self.base.clone();
+            let mut rest = p;
+            for table in &tables {
+                eta = eta.add(&table[rest % table.len()]);
+                rest /= table.len();
+            }
+            if self.count != 0.0 {
+                *value = value.add(&eta.scale(self.count));
+            }
+            let compensator = self.log_exposure.map(|log_exposure| exp(&add_real(&eta, log_exposure)));
+            if let Some(compensator) = &compensator {
+                *value = value.sub(compensator);
+            }
+            visit(p, compensator);
+        }
+    }
 }
 
 /// A sum of node log-likelihood terms plus a constant, as an explicit
@@ -738,31 +827,12 @@ impl<S: JetField> LogFactor<S> {
     }
 
     /// The factor at every point of the tensor product of `axes`, axis 0
-    /// fastest. The axis contributions `a_k z_k` are tabulated once per mark,
-    /// and the intensity is formed from their sum in log space.
+    /// fastest.
     pub fn on_tensor(&self, axes: &[&[S]]) -> Vec<S> {
         let size: usize = axes.iter().map(|axis| axis.len()).product();
         let mut out = vec![self.constant.clone(); size];
         for mark in &self.marks {
-            let tables: Vec<Vec<S>> = axes
-                .iter()
-                .zip(mark.loadings.iter())
-                .map(|(axis, a)| axis.iter().map(|z| a.mul(z)).collect())
-                .collect();
-            for (p, value) in out.iter_mut().enumerate() {
-                let mut eta = mark.base.clone();
-                let mut rest = p;
-                for (k, table) in tables.iter().enumerate() {
-                    eta = eta.add(&table[rest % axes[k].len()]);
-                    rest /= axes[k].len();
-                }
-                if mark.count != 0.0 {
-                    *value = value.add(&eta.scale(mark.count));
-                }
-                if let Some(log_exposure) = mark.log_exposure {
-                    *value = value.sub(&exp(&add_real(&eta, log_exposure)));
-                }
-            }
+            mark.add_on_tensor(axes, &mut out, |_, _| ());
         }
         out
     }
@@ -797,19 +867,9 @@ impl<S: JetField> ForwardKernel<S> {
     ) -> Self {
         let g = gh.order;
         let atoms = from.dimension();
-        // ln r_i = s_i − ln e(z_i), with ln e(z_i) = Σ_k (−x_{i_k}² − ln σ_k − ln √(2π)).
-        let log_sigma: Vec<S> = from.axes.iter().map(|axis| ln(&axis.sigma)).collect();
-        let log_ratio: Vec<S> = density
-            .smooth
-            .iter()
-            .enumerate()
-            .map(|(i, log_a)| {
-                (0..atoms).fold(log_a.clone(), |acc, k| {
-                    let x = gh.nodes[from.index(i, k)];
-                    add_real(&acc.add(&log_sigma[k]), x * x + LOG_SQRT_TWO_PI)
-                })
-            })
-            .collect();
+        // ln r_i = s_i − ln e(z_i).
+        let log_ratio: Vec<S> =
+            density.smooth.iter().zip(from.log_envelope(gh).iter()).map(|(s, e)| s.sub(e)).collect();
         let mut bases = Vec::with_capacity(atoms);
         let mut log_gauss = Vec::with_capacity(atoms);
         let mut innovations = Vec::with_capacity(atoms);
@@ -853,7 +913,7 @@ impl<S: JetField> ForwardKernel<S> {
                     .mul(&inv_tau2)
                     .scale(1.0 / std::f64::consts::SQRT_2);
                 let u_offset = d.mul(&u_offset_factor);
-                for &x in &gh.nodes {
+                for &x in gh.innovation_rule(transition).0 {
                     let raw = centre.add(&ratio.scale(x));
                     axis_bases.extend(gh.forward_basis(&raw));
                     axis_innovations.push(u_offset.add(&u_slope.scale(x)));
@@ -868,17 +928,6 @@ impl<S: JetField> ForwardKernel<S> {
             standardised.push(axis_standardised);
             curvature.push(add_real(&square(&old.sigma).neg(), 1.0));
         }
-        let log_inner_weights = (0..from.size())
-            .map(|l| {
-                let mut rest = l;
-                let mut acc = 0.0;
-                for _ in 0..atoms {
-                    acc += gh.normal_weights[rest % g].ln();
-                    rest /= g;
-                }
-                acc
-            })
-            .collect();
         Self {
             order: g,
             log_ratio,
@@ -887,7 +936,7 @@ impl<S: JetField> ForwardKernel<S> {
             log_gauss,
             innovations,
             coordinates,
-            log_inner_weights,
+            log_inner_weights: log_inner_weights(gh, transitions),
             factor: density.factor.clone(),
         }
     }
@@ -897,43 +946,39 @@ impl<S: JetField> ForwardKernel<S> {
         (j / self.order.pow(k as u32)) % self.order
     }
 
-    /// The log predicted density at target point `j` and its normalised
-    /// inner weights.
-    pub fn row(&self, j: usize) -> KernelRow<S> {
-        let g = self.order;
-        let at_inner = interpolate_at_inner_points(g, &self.bases, &self.log_ratio, j, Some(&self.bounds));
-        let inner_axes: Vec<&[S]> = self
-            .coordinates
+    /// The log of every inner term of target point `j`, `ln r` interpolated at
+    /// its inner points being `at_inner`.
+    fn terms(&self, j: usize, at_inner: &[S]) -> Vec<S> {
+        self.factor
+            .on_tensor(&inner_axes(self.order, &self.coordinates, j))
             .iter()
-            .enumerate()
-            .map(|(k, axis)| {
-                let base = self.target_index(j, k) * g;
-                &axis[base..base + g]
-            })
-            .collect();
-        let factor = self.factor.on_tensor(&inner_axes);
-        let terms: Vec<S> = at_inner
-            .iter()
-            .zip(factor.iter())
-            .zip(self.log_inner_weights.iter())
-            .map(|((t, f), &w)| add_real(&t.add(f), w))
-            .collect();
-        let log_mass = log_sum_exp(&terms);
-        let weights = terms.iter().map(|t| exp(&t.sub(&log_mass))).collect();
-        let log_predicted = self
-            .log_gauss
-            .iter()
-            .enumerate()
-            .fold(log_mass, |acc, (k, gauss)| acc.add(&gauss[self.target_index(j, k)]));
-        KernelRow {
-            log_predicted,
-            weights,
-        }
+            .zip(at_inner)
+            .zip(&self.log_inner_weights)
+            .map(|((f, r), &w)| add_real(&r.add(f), w))
+            .collect()
     }
 
     /// The log predicted density at every point of the target grid.
-    pub fn log_predicted(&self, target_size: usize) -> Vec<S> {
-        (0..target_size).map(|j| self.row(j).log_predicted).collect()
+    pub fn log_predicted(&self) -> Vec<S> {
+        let mut out = vec![self.log_ratio[0].constant_like(0.0); self.log_ratio.len()];
+        interpolate_at_inner_points(self.order, &self.bases, &self.log_ratio, Some(&self.bounds), |j, at_inner| {
+            out[j] = self.log_gauss.iter().enumerate().fold(
+                log_sum_exp(&self.terms(j, at_inner)),
+                |acc, (k, gauss)| acc.add(&gauss[self.target_index(j, k)]),
+            );
+        });
+        out
+    }
+
+    /// Hand `visit` every target point `j` with its normalised inner weights
+    /// `ŵ_{j·}`, axis 0 fastest.
+    pub fn for_each_row(&self, mut visit: impl FnMut(usize, &[S])) {
+        interpolate_at_inner_points(self.order, &self.bases, &self.log_ratio, Some(&self.bounds), |j, at_inner| {
+            let terms = self.terms(j, at_inner);
+            let log_mass = log_sum_exp(&terms);
+            let weights: Vec<S> = terms.iter().map(|t| exp(&t.sub(&log_mass))).collect();
+            visit(j, &weights);
+        });
     }
 
     /// Row `j` of the conditional-expectation operator: `Σ_i M_{ji} f(z_i)` is
@@ -947,18 +992,15 @@ impl<S: JetField> ForwardKernel<S> {
         let mut cur = weights.to_vec();
         let mut stride = 1;
         for (k, basis) in self.bases.iter().enumerate() {
-            let target = self.target_index(j, k);
-            let blocks = cur.len() / (stride * g);
-            let mut next = vec![zero.clone(); cur.len()];
-            for block in 0..blocks {
+            let inner = basis.len() / (g * g);
+            let first = self.target_index(j, k) * inner;
+            let mut next = vec![zero.clone(); cur.len() / inner * g];
+            for (block, weights) in cur.chunks_exact(stride * inner).enumerate() {
                 for i in 0..g {
-                    for inner in 0..stride {
-                        let mut acc = zero.clone();
-                        for l in 0..g {
-                            acc = acc.add(&basis[(target * g + l) * g + i]
-                                .mul(&cur[inner + stride * (l + g * block)]));
-                        }
-                        next[inner + stride * (i + g * block)] = acc;
+                    for at in 0..stride {
+                        next[at + stride * (i + g * block)] = (0..inner).fold(zero.clone(), |acc, l| {
+                            acc.add(&basis[(first + l) * g + i].mul(&weights[at + stride * l]))
+                        });
                     }
                 }
             }
@@ -970,16 +1012,17 @@ impl<S: JetField> ForwardKernel<S> {
 
     /// The per-axis marginals of a row's inner weights, `[k][l_k]`.
     pub fn axis_marginals(&self, weights: &[S]) -> Vec<Vec<S>> {
-        let g = self.order;
-        let zero = weights[0].constant_like(0.0);
-        (0..self.bases.len())
-            .map(|k| {
-                let stride = g.pow(k as u32);
-                let mut marginal = vec![zero.clone(); g];
+        let mut stride = 1;
+        self.coordinates
+            .iter()
+            .map(|table| {
+                let inner = table.len() / self.order;
+                let mut marginal = vec![weights[0].constant_like(0.0); inner];
                 for (l, w) in weights.iter().enumerate() {
-                    let lk = (l / stride) % g;
-                    marginal[lk] = marginal[lk].add(w);
+                    let at = l / stride % inner;
+                    marginal[at] = marginal[at].add(w);
                 }
+                stride *= inner;
                 marginal
             })
             .collect()
@@ -989,8 +1032,7 @@ impl<S: JetField> ForwardKernel<S> {
     /// innovation and the source coordinate evaluated at the inner points
     /// exactly.
     pub fn innovation_moment(&self, j: usize, marginal: &[S], k: usize, b: usize, a: usize) -> S {
-        let g = self.order;
-        let base = self.target_index(j, k) * g;
+        let base = self.target_index(j, k) * marginal.len();
         let mut acc = marginal[0].constant_like(0.0);
         for (l, w) in marginal.iter().enumerate() {
             let mut term = w.clone();
@@ -1006,82 +1048,148 @@ impl<S: JetField> ForwardKernel<S> {
     }
 }
 
-/// Per-axis spline basis of `to` at the backward inner points
-/// `ζ = φ_k z_{i_k} + √(2 q_k) x_l` of every source point of `from`, as the
-/// cardinal natural cubic spline basis of `to` (linear beyond its hull):
-/// `bases[k][(i * G + l) * G + j]`
-/// for source index `i`, inner node `l` and target basis `j` along axis `k`.
-pub(crate) fn backward_axis_bases<S: JetField>(
+/// `Σ_k ln(w_{l_k}/√π)` of every flat inner point, axis 0 fastest.
+pub(crate) fn log_inner_weights<S: JetField>(gh: &GaussHermite, transitions: &[AtomTransition<S>]) -> Vec<f64> {
+    transitions.iter().fold(vec![0.0], |weights, transition| {
+        let (_, rule) = gh.innovation_rule(transition);
+        rule.iter().flat_map(|w| weights.iter().map(|acc| acc + w.ln())).collect()
+    })
+}
+
+/// The inner coordinates of grid point `point` on every axis, from the tables
+/// `[k][i_k M_k + l]` of a grid of order `order`.
+pub(crate) fn inner_axes<S>(order: usize, tables: &[Vec<S>], point: usize) -> Vec<&[S]> {
+    let mut rest = point;
+    tables
+        .iter()
+        .map(|table| {
+            let inner = table.len() / order;
+            let first = rest % order * inner;
+            rest /= order;
+            &table[first..first + inner]
+        })
+        .collect()
+}
+
+/// The backward inner points `ζ = φ_k z_{i_k} + √(2 q_k) x_l` of every point of
+/// `from`, `[k][i_k M_k + l]`.
+pub(crate) fn backward_inner_points<S: JetField>(
     gh: &GaussHermite,
     from: &Grid<S>,
-    to: &Grid<S>,
     transitions: &[AtomTransition<S>],
 ) -> Vec<Vec<S>> {
-    let g = gh.order;
     transitions
         .iter()
-        .enumerate()
-        .map(|(axis, transition)| {
-            let old = &from.axes[axis];
-            let new = &to.axes[axis];
-            let spread = if transition.innovation.value() == 0.0 {
-                transition.innovation.constant_like(0.0)
-            } else { sqrt(&transition.innovation.scale(2.0)) };
-            let inverse_scale = recip(&new.sigma.scale(std::f64::consts::SQRT_2));
-            let mut bases = vec![old.mu.constant_like(0.0); g * g * g];
-            for i in 0..g {
-                let phi_z = transition.phi.mul(&old.points[i]);
-                for (l, &x) in gh.nodes.iter().enumerate() {
-                    let zeta = phi_z.add(&spread.scale(x));
-                    let basis = gh.spline_basis(&zeta.sub(&new.mu).mul(&inverse_scale));
-                    for (j, value) in basis.into_iter().enumerate() {
-                        bases[(i * g + l) * g + j] = value;
-                    }
-                }
-            }
-            bases
+        .zip(&from.axes)
+        .map(|(transition, axis)| {
+            let q = &transition.innovation;
+            let spread = if q.value() == 0.0 { q.constant_like(0.0) } else { sqrt(&q.scale(2.0)) };
+            let (nodes, _) = gh.innovation_rule(transition);
+            axis.points
+                .iter()
+                .map(|z| transition.phi.mul(z))
+                .flat_map(|centre| nodes.iter().map(|&x| centre.add(&spread.scale(x))).collect::<Vec<_>>())
+                .collect()
+        })
+        .collect()
+}
+
+/// The cardinal natural cubic spline basis of `to` (linear beyond its hull) at
+/// the inner points `inner[k][i M_k + l]`: `bases[k][(i M_k + l) G + j]` for
+/// target basis `j` along axis `k`.
+pub(crate) fn backward_axis_bases<S: JetField>(
+    gh: &GaussHermite,
+    to: &Grid<S>,
+    inner: &[Vec<S>],
+) -> Vec<Vec<S>> {
+    inner
+        .iter()
+        .zip(&to.axes)
+        .map(|(points, axis)| {
+            let inverse_scale = recip(&axis.sigma.scale(std::f64::consts::SQRT_2));
+            points
+                .iter()
+                .flat_map(|zeta| gh.spline_basis(&zeta.sub(&axis.mu).mul(&inverse_scale)))
+                .collect()
         })
         .collect()
 }
 
 /// The tensor-product interpolant of `values` (on a grid, axis 0 fastest) at
-/// the inner points of grid point `source`, held to `bounds` where the function
-/// has them. The output indexes the inner point, axis 0 fastest. One axis is
-/// contracted at a time, using O(G^K) transient storage.
+/// the inner points of every grid point, held to `bounds` where the function has
+/// them. `visit` receives the grid point and the values at its inner points,
+/// axis 0 fastest.
+///
+/// One axis is contracted at a time, and grid points that share their leading
+/// coordinates share those contractions: `O(G^{2K+1})` products for the whole
+/// grid at most, `O(K G^K)` storage, and no `G^{2K}` kernel.
 pub(crate) fn interpolate_at_inner_points<S: JetField>(
-    order: usize, bases: &[Vec<S>], values: &[S], source: usize, bounds: Option<&ConcaveBounds<S>>,
+    order: usize,
+    bases: &[Vec<S>],
+    values: &[S],
+    bounds: Option<&ConcaveBounds<S>>,
+    mut visit: impl FnMut(usize, &[S]),
+) {
+    let mut stages = vec![values.to_vec()];
+    for step in 0..values.len() {
+        // Axis 0 turns slowest, so only the axes from the first that turned are
+        // contracted again.
+        let (mut period, mut stride, mut inner_stride, mut point) = (values.len(), 1, 1, 0);
+        for (axis, basis) in bases.iter().enumerate() {
+            let inner = basis.len() / (order * order);
+            period /= order;
+            let coordinate = step / period % order;
+            if step % period == 0 {
+                let rows = coordinate * inner..(coordinate + 1) * inner;
+                let next = interpolate_axis(
+                    &basis[rows.start * order..rows.end * order],
+                    order,
+                    &stages[axis],
+                    inner_stride,
+                    rows.map(|row| bounds.and_then(|bounds| bounds.at(axis, row))).collect(),
+                );
+                stages.truncate(axis + 1);
+                stages.push(next);
+            }
+            point += coordinate * stride;
+            stride *= order;
+            inner_stride *= inner;
+        }
+        visit(point, &stages[bases.len()]);
+    }
+}
+
+/// `values` with the axis of stride `stride` interpolated from its `order`
+/// nodes to the inner points: row `l` of `basis` weights the nodes at inner
+/// point `l`, and `bounds[l]` holds the result there.
+fn interpolate_axis<S: JetField>(
+    basis: &[S],
+    order: usize,
+    values: &[S],
+    stride: usize,
+    bounds: Vec<Option<InnerBounds<'_, S>>>,
 ) -> Vec<S> {
-    let g = order;
-    let zero = values[0].constant_like(0.0);
-    let mut cur = values.to_vec();
-    let mut stride = 1;
-    // Contract one source row at a time. Every intermediate has G^K
-    // entries; no all-source G^(2K) kernel is ever materialised.
-    for (axis, basis) in bases.iter().enumerate() {
-        let source_axis = (source / stride) % g;
-        let blocks = values.len() / (stride * g);
-        let mut next = vec![zero.clone(); values.len()];
-        for block in 0..blocks {
-            for l in 0..g {
-                let row = source_axis * g + l;
-                let row_basis = &basis[row * g..(row + 1) * g];
-                for inner in 0..stride {
-                    let line = |j: usize| &cur[inner + stride * (j + g * block)];
-                    let interpolant = row_basis
-                        .iter()
-                        .enumerate()
-                        .fold(zero.clone(), |acc, (j, b)| acc.add(&b.mul(line(j))));
-                    next[inner + stride * (l + g * block)] = match bounds {
-                        Some(bounds) => bounds.hold(axis, row, line, interpolant),
-                        None => interpolant,
-                    };
+    let mut out = vec![values[0].constant_like(0.0); values.len() / order * bounds.len()];
+    let blocks = out.chunks_exact_mut(stride * bounds.len());
+    for (nodes, inner) in values.chunks_exact(stride * order).zip(blocks) {
+        for ((line, weights), bounds) in
+            inner.chunks_exact_mut(stride).zip(basis.chunks_exact(order)).zip(&bounds)
+        {
+            for (weight, node) in weights.iter().zip(nodes.chunks_exact(stride)) {
+                for (value, f) in line.iter_mut().zip(node) {
+                    *value = value.add(&weight.mul(f));
+                }
+            }
+            if let Some(bounds) = bounds {
+                for (at, value) in line.iter_mut().enumerate() {
+                    if let Some(bound) = bounds.replacement(|j| &nodes[at + stride * j], value.value()) {
+                        *value = bound;
+                    }
                 }
             }
         }
-        cur = next;
-        stride *= g;
     }
-    cur
+    out
 }
 
 /// `ln Σ exp(terms)`, stabilised by the largest value.
