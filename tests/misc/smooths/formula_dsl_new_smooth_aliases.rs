@@ -83,15 +83,11 @@ fn sphere_methods_parse_and_removed_method_spellings_name_the_canonical_one() {
 }
 
 #[test]
-fn bc_option_with_list_value_parses() {
+fn an_option_keeps_its_list_value() {
     let f = "y ~ te(theta, h, period=[2*pi, None], k=5)";
     let parsed = parse_formula(f).unwrap_or_else(|e| panic!("`{f}` parse failed: {e}"));
-    let opts = smooth_options(&parsed);
-    let bc = opts.get("bc").expect("bc option present");
-    assert!(
-        bc.contains("periodic") && bc.contains("natural"),
-        "bc list value mangled at parse: {bc}",
-    );
+    let options = smooth_options(&parsed);
+    assert_eq!(options.get("period").map(String::as_str), Some("[2*pi, None]"));
 }
 
 #[test]
