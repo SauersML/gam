@@ -1122,7 +1122,7 @@ pub fn under_identified_subspace_in_metric(
     symmetrize_contiguous(&mut metric);
     let chol = metric.cholesky(Side::Lower).map_err(|e| {
         format!(
-            "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a              gauge metric that is singular does not define which directions are unit-scale"
+            "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a gauge metric that is singular does not define which directions are unit-scale"
         )
     })?;
     let lower = chol.lower_triangular();
@@ -5987,7 +5987,7 @@ mod tests {
             (
                 Array2::<f64>::eye(4) * 2.0,
                 0usize,
-                "a full-rank penalty reaches every direction, so nothing is left                  for the term to bound",
+                "a full-rank penalty reaches every direction, so nothing is left for the term to bound",
             ),
         ] {
             let p = s.nrows();

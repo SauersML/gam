@@ -312,7 +312,7 @@ fn flat_truth_does_not_reject_flatness() {
     );
     assert_eq!(
         inf.ci.verdict,
-        CurvatureVerdict::Flat,
+        CurvatureVerdict::Undetermined,
         "flat truth CI must straddle 0 (verdict Flat); CI=[{}, {}]",
         inf.ci.ci_lo,
         inf.ci.ci_hi

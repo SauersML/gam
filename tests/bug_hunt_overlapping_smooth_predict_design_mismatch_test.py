@@ -2,7 +2,7 @@
 predicted — the fit residualizes the overlapping term but predict rebuilds the
 full, un-residualized design.
 
-`docs/difference-smooths.md` recommends two idioms that put a *global* smooth
+Two common idioms put a *global* smooth
 and a *factor* smooth on the same covariate:
 
     y ~ s(x) + s(g, x, bs=sz)     # "Sum-to-zero factor smooths"

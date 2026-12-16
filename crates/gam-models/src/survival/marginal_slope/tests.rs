@@ -1645,8 +1645,7 @@ impl gam_math::jet_tower::RowProgram<4> for SurvivalMarginalSlopeRigidNllProgram
         let qd1 = p[2];
         let g = p[3];
 
-        // c(g) = sqrt(1 + (s_f g)^2)  — K=1 covariance_ones = 1, exactly the
-        // shared MultiDirJet `one_plus_b2 -> sqrt` composition.
+        // c(g) = sqrt(1 + (s_f g)^2), for one score with unit variance.
         let observed_g = g.scale(s_f);
         let one_plus_b2 = observed_g.mul(&observed_g).add(&S::constant(1.0));
         let c = one_plus_b2.compose_unary(unary_derivatives_sqrt(one_plus_b2.value()));

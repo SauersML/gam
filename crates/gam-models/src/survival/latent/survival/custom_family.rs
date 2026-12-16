@@ -190,23 +190,11 @@ impl CustomFamily for LatentSurvivalFamily {
     /// which is the `rejects[model,likelihood,objective,feasibility] = [0,0,2,0]`
     /// partition at trust radius `1e-12` this family was filed on.
     ///
-    /// This used to sum `LatentSurvivalRowJet::evaluate(..).log_lik`, assembled
-    /// by `LogKernelSumJet` over the RUNG basis, against a gradient hook summing
-    /// the row program's `∂_a^j K₀`-basis value channel. Those are an exact
-    /// integer change of basis in real arithmetic (`m^k K_k = (−1)^k (∂_a)_k K₀`)
-    /// and two different quadratures in f64, so `b ≠ 0` by construction on any
-    /// row whose term list reaches `k ≥ 1` — i.e. every exact-event row, which is
-    /// most of a survival dataset. `k = 0` lists agreed anyway, because the
-    /// tower's entry 0 is `log_values[0]` verbatim, which is why right-censored
-    /// rows were silent about it.
-    ///
-    /// It now evaluates the SAME row expression through
-    /// `latent_survival_row_primary_value` and sums it through the SAME
-    /// deterministic reduction, so the two scalars are bit-identical rather than
-    /// merely close, and `b ≡ 0`. It is not slower for it: the value backend
-    /// builds the one kernel bundle the gradient hook builds and then evaluates a
-    /// single term list instead of the `K + K(K+1)/2` normalised moments the
-    /// order-two lift needs.
+    /// So it evaluates the row expression of the gradient hook through
+    /// `latent_survival_row_primary_value` and sums it through the same
+    /// deterministic reduction: the two scalars are bit-identical and `b ≡ 0`.
+    /// The value backend builds the gradient hook's kernel bundle and evaluates one
+    /// term list instead of `K + K(K+1)/2` normalised moments.
     fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
         let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
             .map_err(String::from)?;
@@ -588,138 +576,16 @@ impl CustomFamily for LatentBinaryFamily {
     }
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let n = self.event_target.len();
-        let p_time = self.x_time_exit.ncols();
-        let p_mean = self.x_mean.ncols();
-
-        let mut ll = CompensatedRowSum::default();
-        let mut grad_time = Array1::<f64>::zeros(p_time);
-        let mut hess_time = Array2::<f64>::zeros((p_time, p_time));
-        let mut grad_mean = Array1::<f64>::zeros(p_mean);
-        let mut hess_mean = Array2::<f64>::zeros((p_mean, p_mean));
-        // Reusable 1-row buffer for x_mean so we avoid allocating a fresh
-        // Array2<f64> on every iteration via try_row_chunk(i..i+1).
-        let mut mean_row_buf = Array2::<f64>::zeros((1, p_mean));
-
-        for i in 0..n {
-            let wi = weights.at(i);
-            if wi == 0.0 {
-                continue;
-            }
-            if !(q_entry[i].is_finite() && q_exit[i].is_finite() && mu[i].is_finite()) {
-                return Err(format!(
-                    "latent-binary row {i} contains non-finite predictors: q_entry={}, q_exit={}, mu={}",
-                    q_entry[i], q_exit[i], mu[i]
-                ));
-            }
-            let row = self.build_right_censored_row_at(i, q_entry[i], q_exit[i])?;
-            let survival_jet =
-                LatentSurvivalRowJet::evaluate(&self.quadctx, &row, mu[i], self.latent_sd)
-                    .map_err(|e| format!("LatentBinaryFamily row {i}: {e}"))?;
-            let binary = binary_from_log_survival(survival_jet.log_lik, self.event_target[i])?;
-            ll.add(checked_weighted_row_value(
-                wi,
-                binary.log_lik,
-                i,
-                "binary log likelihood",
-            )?);
-
-            self.x_mean
-                .row_chunk_into(i..i + 1, mean_row_buf.view_mut())
-                .map_err(|e| format!("LatentBinaryFamily row {i} mean row_chunk: {e}"))?;
-            let mean_vec = mean_row_buf.row(0);
-            let mean_grad_scale = checked_weighted_row_value(
-                wi,
-                binary.grad_scale * survival_jet.score,
-                i,
-                "binary mean gradient scale",
-            )?;
-            for j in 0..p_mean {
-                grad_mean[j] += mean_grad_scale * mean_vec[j];
-            }
-            let mean_neg_hess = checked_weighted_row_value(
-                wi,
-                binary.neg_hess_scale * survival_jet.neg_hessian
-                    + binary.outer_scale * survival_jet.score * survival_jet.score,
-                i,
-                "binary mean Hessian scale",
-            )?;
-            dense_outer_accumulate(&mut hess_mean, mean_neg_hess, mean_vec);
-
-            let time_jet =
-                latent_survival_time_jet(&self.quadctx, &row, 0.0, mu[i], self.latent_sd)?;
-            let t_entry = self.x_time_entry.row(i);
-            let t_exit = self.x_time_exit.row(i);
-            let time_gradient_scale =
-                checked_weighted_row_value(wi, binary.grad_scale, i, "binary time gradient scale")?;
-            for j in 0..p_time {
-                grad_time[j] += time_gradient_scale
-                    * (time_jet.grad_entry * t_entry[j] + time_jet.grad_exit * t_exit[j]);
-            }
-            let entry_hessian_scale = checked_weighted_row_value(
-                wi,
-                binary.neg_hess_scale * time_jet.neg_hess_entry,
-                i,
-                "binary entry Hessian scale",
-            )?;
-            dense_outer_accumulate(&mut hess_time, entry_hessian_scale, t_entry);
-            let exit_hessian_scale = checked_weighted_row_value(
-                wi,
-                binary.neg_hess_scale * time_jet.neg_hess_exit,
-                i,
-                "binary exit Hessian scale",
-            )?;
-            dense_outer_accumulate(&mut hess_time, exit_hessian_scale, t_exit);
-            if binary.outer_scale != 0.0 {
-                let entry_outer_scale = checked_weighted_row_value(
-                    wi,
-                    binary.outer_scale * time_jet.grad_entry * time_jet.grad_entry,
-                    i,
-                    "binary entry outer Hessian scale",
-                )?;
-                dense_outer_accumulate(&mut hess_time, entry_outer_scale, t_entry);
-                let exit_outer_scale = checked_weighted_row_value(
-                    wi,
-                    binary.outer_scale * time_jet.grad_exit * time_jet.grad_exit,
-                    i,
-                    "binary exit outer Hessian scale",
-                )?;
-                dense_outer_accumulate(&mut hess_time, exit_outer_scale, t_exit);
-                let cross_outer_scale = checked_weighted_row_value(
-                    wi,
-                    binary.outer_scale * time_jet.grad_entry * time_jet.grad_exit,
-                    i,
-                    "binary cross outer Hessian scale",
-                )?;
-                dense_symmetric_cross_accumulate(
-                    &mut hess_time,
-                    cross_outer_scale,
-                    t_entry,
-                    t_exit,
-                );
-            }
-        }
-
-        let ll = require_finite_likelihood_scalar(ll.value(), "binary log likelihood")?;
-        require_finite_likelihood_vector(&grad_time, "binary time gradient")?;
-        require_finite_likelihood_vector(&grad_mean, "binary mean gradient")?;
-        require_finite_likelihood_matrix(&hess_time, "binary time Hessian")?;
-        require_finite_likelihood_matrix(&hess_mean, "binary mean Hessian")?;
+        let (log_likelihood, gradient, hessian) =
+            self.evaluate_exact_newton_joint_dense(block_states)?;
+        let slices = self.joint_slices();
+        let block = |range: std::ops::Range<usize>| BlockWorkingSet::ExactNewton {
+            gradient: gradient.slice(s![range.clone()]).to_owned(),
+            hessian: SymmetricMatrix::Dense(hessian.slice(s![range.clone(), range]).to_owned()),
+        };
         Ok(FamilyEvaluation {
-            log_likelihood: ll,
-            blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: grad_time,
-                    hessian: SymmetricMatrix::Dense(hess_time),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: grad_mean,
-                    hessian: SymmetricMatrix::Dense(hess_mean),
-                },
-            ],
+            log_likelihood,
+            blockworking_sets: vec![block(slices.time), block(slices.mean)],
         })
     }
 

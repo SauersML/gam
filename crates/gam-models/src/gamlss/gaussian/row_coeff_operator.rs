@@ -819,13 +819,15 @@ impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleHessianWorkspace 
         let eta_ls = &self.block_states[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA].eta;
         let rows = self.family.get_or_compute_row_scalars(etamu, eta_ls)?;
         let n = etamu.len();
-        let zero = Array1::<f64>::zeros(n);
-        let weights = gaussian_joint_psi_firstweights(&rows, &zero, &zero);
-        let absolute_design_sums = |design: &Array2<f64>, score: &Array1<f64>| {
-            design.t().mapv(f64::abs).dot(&score.mapv(f64::abs))
-        };
-        let mu_sums = absolute_design_sums(self.xmu.as_ref(), &weights.scoremu);
-        let ls_sums = absolute_design_sums(self.x_ls.as_ref(), &weights.score_ls);
+        let mut mu_score = Array1::<f64>::zeros(n);
+        let mut ls_score = Array1::<f64>::zeros(n);
+        for i in 0..n {
+            let score = rows.row(i).order2().gradient();
+            mu_score[i] = score[0].abs();
+            ls_score[i] = score[1].abs();
+        }
+        let mu_sums = self.xmu.t().mapv(f64::abs).dot(&mu_score);
+        let ls_sums = self.x_ls.t().mapv(f64::abs).dot(&ls_score);
         Ok(Some(gam_linalg::roundoff::GradientAccumulation {
             accumulation_depth: n,
             absolute_sums: gaussian_pack_joint_score(&mu_sums, &ls_sums),
