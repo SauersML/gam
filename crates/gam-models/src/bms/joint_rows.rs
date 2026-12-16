@@ -163,7 +163,7 @@ impl BernoulliMarginalSlopeFamily {
                 }
                 if let Some(hessian) = sums.hessian.as_mut() {
                     let surfaces = self.surface_rows(&rows.collect::<Vec<_>>())?;
-                    hessian.add_row_matrices(&surfaces, &matrices)?;
+                    hessian.add_row_matrices(&surfaces, &matrices);
                 }
                 Ok(())
             },
@@ -540,7 +540,7 @@ impl BernoulliMarginalSlopeFamily {
                 let indices = rows.iter().map(|weighted| weighted.index).collect::<Vec<_>>();
                 let surfaces = self.surface_rows(&indices)?;
                 for (accumulator, matrices) in accumulators.iter_mut().zip(&matrices) {
-                    accumulator.add_row_matrices(&surfaces, matrices)?;
+                    accumulator.add_row_matrices(&surfaces, matrices);
                 }
                 Ok(())
             },

@@ -87,7 +87,7 @@ pub(super) fn moves_design(
 }
 
 /// The listed rows of `Σ weight·map`, `width` columns wide.
-fn psi_design_rows<'a>(
+pub(super) fn psi_design_rows<'a>(
     maps: impl IntoIterator<Item = (&'a PsiDesignMap, f64)>,
     rows: &[WeightedOuterRow],
     width: usize,
@@ -116,7 +116,7 @@ fn psi_design_rows<'a>(
     Ok(sum)
 }
 
-fn row_indices(rows: &[WeightedOuterRow]) -> Vec<usize> {
+pub(super) fn row_indices(rows: &[WeightedOuterRow]) -> Vec<usize> {
     rows.iter().map(|row| row.index).collect()
 }
 
@@ -293,7 +293,7 @@ impl BernoulliMarginalSlopeFamily {
                 for (((axis, design), sums), (matrices, crossed)) in
                     axes.iter().zip(&designs).zip(sums.iter_mut()).zip(&terms)
                 {
-                    sums.hessian.add_row_matrices(&surfaces, matrices)?;
+                    sums.hessian.add_row_matrices(&surfaces, matrices);
                     sums.hessian
                         .add_moved_rows(&surfaces, axis.block_idx, design.view(), crossed);
                 }
@@ -455,7 +455,7 @@ impl BernoulliMarginalSlopeFamily {
                         matrices.add(local, second_step, third.view());
                     }
                     let hessian = &mut sums.hessian;
-                    hessian.add_row_matrices(&surfaces, &matrices)?;
+                    hessian.add_row_matrices(&surfaces, &matrices);
                     hessian.add_moved_rows(&surfaces, block, own.view(), &own_crossed);
                     hessian.add_moved_rows(&surfaces, block, second.view(), &second_crossed);
                     for (leg_block, leg) in &leg_designs {
@@ -605,7 +605,7 @@ impl BernoulliMarginalSlopeFamily {
                     );
                 }
                 let surfaces = self.surface_rows(&row_indices(rows))?;
-                derivative.add_row_matrices(&surfaces, &matrices)?;
+                derivative.add_row_matrices(&surfaces, &matrices);
                 derivative.add_moved_rows(&surfaces, block, design.view(), &crossed);
                 Ok(())
             },
@@ -647,7 +647,8 @@ impl BernoulliMarginalSlopeFamily {
                     matrices.add(local, weight, hessian.view());
                 }
                 sums.hessian
-                    .add_row_matrices(&self.surface_rows(&row_indices(rows))?, &matrices)
+                    .add_row_matrices(&self.surface_rows(&row_indices(rows))?, &matrices);
+                Ok(())
             },
             |left, right| left.add(&right),
         )
@@ -706,153 +707,6 @@ impl BernoulliMarginalSlopeFamily {
             Ok(vec![self.row_sigma_primary_directional_hessian(row, block_states, &direction)?])
         })?;
         Ok(derivatives.first().map(|derivative| derivative.to_dense(&slices)))
-    }
-
-    /// All coefficient derivatives of the spatial information drift. For a
-    /// rigid row, eta = X beta has two primary coordinates. Differentiating
-    /// D_psi D_beta^3 ell gives a fourth-order primary tensor contraction and
-    /// three terms where psi differentiates one of the design loadings.
-    /// Sharing those row tensors avoids p separate design/materialization
-    /// passes. Symmetry in the three coefficient indices saves repeated work.
-    pub(super) fn rigid_psi_hessian_all_beta_axes(
-        &self,
-        states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let Some(axis) = self.psi_axis(derivative_blocks, psi_index)? else {
-            return Ok(None);
-        };
-        let block = axis.block_idx;
-        let p = cache.slices.total;
-        let pm = cache.slices.marginal.len();
-        let n = self.y.len();
-        let mut weights = vec![0.0; n];
-        for row in cache.outer_weighted_rows_cached(options, n).iter() {
-            weights[row.index] += row.weight;
-        }
-        let psi_map = &axis.psi_map;
-        let offset = if block == 0 { 0 } else { pm };
-        let psi_beta = &states[block].beta;
-        // A row adds w·(T4·u·x⊗x⊗x + T3·(xu⊗x⊗x + x⊗xu⊗x + x⊗x⊗xu)) to the ordered
-        // triples a ≤ b ≤ c. The tensor entry depends only on which primary each
-        // index loads, so for fixed (a, b) it is constant on at most two
-        // contiguous c-ranges and the innermost update is the branch-free
-        // `dst[c] += α·x[c] + β·xu[c]` (gam#979: the per-triple lookup kept the
-        // old scalar loop serial and unvectorized at ~1.1 s per ψ axis for
-        // n=4800, p=71). Every term carries x or xu at a and at b, so indices
-        // where both vanish are skipped there. Rows fold in a fixed association
-        // tree, independent of the worker count. Each partial packs only the
-        // ordered triples, with (a, b) owning the contiguous run c ∈ b..p, so a
-        // partial is ~p³/6 values however many of them the fold holds at once.
-        let mut pair_start = vec![0usize; p * p];
-        let mut packed_len = 0usize;
-        for a in 0..p {
-            for b in a..p {
-                pair_start[a * p + b] = packed_len;
-                packed_len += p - b;
-            }
-        }
-        let upper = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            n,
-            |range| -> Result<Vec<f64>, String> {
-                let mut acc = vec![0.0; packed_len];
-                let xpsi = psi_map
-                    .row_chunk(range.clone())
-                    .map_err(|e| e.to_string())?;
-                let xm = self
-                    .marginal_design
-                    .try_row_chunk(range.clone())
-                    .map_err(|e| e.to_string())?;
-                let xg = self
-                    .slope_design
-                    .try_row_chunk(range.clone())
-                    .map_err(|e| e.to_string())?;
-                let mut x = vec![0.0; p];
-                let mut xu = vec![0.0; p];
-                let mut support = Vec::with_capacity(p);
-                for row in range.clone() {
-                    let weight = weights[row];
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    let local_row = row - range.start;
-                    for (a, slot) in x.iter_mut().enumerate() {
-                        *slot = if a < pm {
-                            xm[[local_row, a]]
-                        } else {
-                            xg[[local_row, a - pm]]
-                        };
-                    }
-                    let psi_row = xpsi.row(local_row);
-                    xu.fill(0.0);
-                    for (a, &value) in psi_row.iter().enumerate() {
-                        xu[offset + a] = value;
-                    }
-                    let u = psi_row.dot(psi_beta);
-                    let t3 = self.surface_thirds(row, states, cache)?;
-                    let t4 = self.surface_fourths(row, states, cache)?;
-                    support.clear();
-                    support.extend((0..p).filter(|&a| x[a] != 0.0 || xu[a] != 0.0));
-                    for (i, &a) in support.iter().enumerate() {
-                        let pa = usize::from(a >= pm);
-                        for &b in &support[i..] {
-                            let pb = usize::from(b >= pm);
-                            let xab = x[a] * x[b];
-                            let mixed = xu[a] * x[b] + x[a] * xu[b];
-                            let start = pair_start[a * p + b];
-                            let dst = &mut acc[start..start + (p - b)];
-                            for pc in pb..2 {
-                                let (lo, hi) = if pc == 0 { (b, pm) } else { (b.max(pm), p) };
-                                let k3 = t3[pa][[pb, pc]];
-                                let along_x =
-                                    weight * (t4[pa + pb][[pc, block]] * u * xab + k3 * mixed);
-                                let along_xu = weight * k3 * xab;
-                                for ((d, &xc), &xuc) in dst[lo - b..hi - b]
-                                    .iter_mut()
-                                    .zip(&x[lo..hi])
-                                    .zip(&xu[lo..hi])
-                                {
-                                    *d += along_x * xc + along_xu * xuc;
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(acc)
-            },
-            |mut left, right| -> Result<Vec<f64>, String> {
-                for (sum, value) in left.iter_mut().zip(&right) {
-                    *sum += value;
-                }
-                Ok(left)
-            },
-        )?
-        .unwrap_or_else(|| vec![0.0; packed_len]);
-        // Expand each ordered triple to its equal permutations once, after
-        // summation, rather than on every row. Each buffer becomes an Array2 by
-        // ownership transfer.
-        let mut out = vec![vec![0.0; p * p]; p];
-        for a in 0..p {
-            for b in a..p {
-                let start = pair_start[a * p + b];
-                for c in b..p {
-                    let value = upper[start + (c - b)];
-                    out[a][b * p + c] = value;
-                    out[a][c * p + b] = value;
-                    out[b][a * p + c] = value;
-                    out[b][c * p + a] = value;
-                    out[c][a * p + b] = value;
-                    out[c][b * p + a] = value;
-                }
-            }
-        }
-        out.into_iter()
-            .map(|data| Array2::from_shape_vec((p, p), data).map_err(|e| e.to_string()))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Some)
     }
 
     /// [`Self::rigid_psi_hessian_all_beta_axes`] for every ψ axis at once, contracted on

@@ -102,12 +102,14 @@ impl FlexIndex<'_> {
         grid: &EmpiricalZGrid,
         survival_side: bool,
     ) -> CalibrationTail {
-        sum_calibration_tail(survival_side, grid.nodes.len(), |sum| {
+        let Ok(tail) = sum_calibration_tail(survival_side, grid.nodes.len(), |sum| {
             for (node, weight) in grid.pairs() {
                 let [eta, eta_a, eta_aa] = self.at(a, b, node);
                 sum.push(weight, eta, eta_a, eta_aa);
             }
-        })
+            Ok::<_, std::convert::Infallible>(())
+        });
+        tail
     }
 }
 

@@ -389,7 +389,7 @@ impl BernoulliMarginalSlopeFamily {
                     }
                 }
                 for (sum, terms) in sums.iter_mut().zip(&terms) {
-                    sum.add_row_matrices(&surfaces, &terms.matrices)?;
+                    sum.add_row_matrices(&surfaces, &terms.matrices);
                     for (design, crossed) in moves.iter().zip(&terms.crossed) {
                         sum.add_moved_rows(&surfaces, design.block, design.rows.view(), crossed);
                     }

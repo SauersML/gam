@@ -186,22 +186,16 @@ impl BernoulliBlockHessianAccumulator {
     /// Adds `Σ_i J_iᵀ·M_i·J_i` over a block of rows, given its design rows.
     pub(super) fn add_row_matrices(
         &mut self,
-        [marginal, slope]: &SurfaceRows<'_>,
+        surfaces: &SurfaceRows<'_>,
         matrices: &RowMatrices,
-    ) -> Result<(), String> {
-        self.add_weighted_design_grams_from_chunks(
-            marginal,
-            slope,
-            &matrices.marginal,
-            &matrices.cross,
-            &matrices.slope,
-        )?;
+    ) {
+        self.add_surface_grams(surfaces, [&matrices.marginal, &matrices.cross, &matrices.slope]);
+        let [marginal, slope] = surfaces;
         if !self.deviations.is_empty() {
             self.marginal_deviations += &fast_atb(marginal, &matrices.marginal_deviations);
             self.slope_deviations += &fast_atb(slope, &matrices.slope_deviations);
             self.deviations += &matrices.deviations;
         }
-        Ok(())
     }
 
     /// Adds `Σ_i m_i·(J_iᵀ·v_i)ᵀ` and its transpose over a block of rows, for coefficient
@@ -246,39 +240,16 @@ impl BernoulliBlockHessianAccumulator {
         }
     }
 
-    pub(super) fn add_weighted_design_grams_from_chunks<
-        SX: ndarray::Data<Elem = f64>,
-        SG: ndarray::Data<Elem = f64>,
-    >(
+    /// Adds `Σ_i J_iᵀ·M_i·J_i` over a block of rows for matrices `M_i` of the surfaces
+    /// alone, given as the weights `[M[0, 0], M[0, 1], M[1, 1]]`.
+    pub(super) fn add_surface_grams(
         &mut self,
-        x: &ndarray::ArrayBase<SX, ndarray::Ix2>,
-        g: &ndarray::ArrayBase<SG, ndarray::Ix2>,
-        w_mm: &Array1<f64>,
-        w_mg: &Array1<f64>,
-        w_gg: &Array1<f64>,
-    ) -> Result<(), String> {
-        // Biobank-scale lever: the marginal (`h_mm`) and slope (`h_gg`)
-        // weighted Gram blocks are the dominant `Xᵀ diag(w) X` reductions over
-        // n ≈ 356k rows. Route each to the CUDA f64 GEMM when a device is
-        // present and the chunk clears the device flop floor. CPU execution is
-        // chosen only before CUDA admission (no runtime or below threshold);
-        // after admission, a missing device result is an error. Both algorithms
-        // use the same fp64 reduction over the same rows.
-        match try_gpu_xt_diag_x(x, w_mm.view())? {
-            Some(gpu_mm) => self.h_mm += &gpu_mm,
-            None => self.h_mm += &fast_xt_diag_x(x, w_mm),
-        }
-        if w_mg.iter().any(|value| *value != 0.0) {
-            match try_gpu_xt_diag_y(x, w_mg.view(), g)? {
-                Some(gpu_mg) => self.h_mg += &gpu_mg,
-                None => self.h_mg += &fast_xt_diag_y(x, w_mg, g),
-            }
-        }
-        match try_gpu_xt_diag_x(g, w_gg.view())? {
-            Some(gpu_gg) => self.h_gg += &gpu_gg,
-            None => self.h_gg += &fast_xt_diag_x(g, w_gg),
-        }
-        Ok(())
+        [marginal, slope]: &SurfaceRows<'_>,
+        [w_mm, w_mg, w_gg]: [&Array1<f64>; 3],
+    ) {
+        self.h_mm += &fast_xt_diag_x(marginal, w_mm);
+        self.h_mg += &fast_xt_diag_y(marginal, w_mg, slope);
+        self.h_gg += &fast_xt_diag_x(slope, w_gg);
     }
 
     pub(super) fn add(&mut self, other: &BernoulliBlockHessianAccumulator) {
@@ -437,127 +408,6 @@ pub(super) fn require_selected_cuda_gram_result<T>(
     })
 }
 
-/// GPU-routed `Xᵀ diag(w) X` for one materialized row chunk.
-///
-/// This is the biobank-scale lever: the BMS rigid fit's dominant work is the
-/// repeated chunked `Xᵀ diag(w) X` Gram over `n ≈ 356k` rows. When a CUDA
-/// device is enabled and present under the process-wide GPU policy, and
-/// the per-chunk reduction work clears the device flop floor
-/// (`xtwx_target_is_gpu`, keyed on `(rows, cols)`), the symmetric crossprod is
-/// dispatched to cuBLAS f64 GEMM via [`gam_gpu::blas::xt_diag_x_cuda`].
-/// Returns `Ok(None)` only when CPU was chosen before CUDA admission (no CUDA
-/// runtime or below threshold), `Ok(Some(gram))` on success, and `Err` when an
-/// admitted device execution returns no result.
-#[cfg(target_os = "linux")]
-fn try_gpu_xt_diag_x<S: ndarray::Data<Elem = f64>>(
-    chunk: &ndarray::ArrayBase<S, ndarray::Ix2>,
-    weights: ArrayView1<'_, f64>,
-) -> Result<Option<Array2<f64>>, String> {
-    let (rows, cols) = chunk.dim();
-    if rows != weights.len() {
-        return Err(format!(
-            "BMS Xᵀ diag(w) X dimension mismatch: rows={rows}, weights={}",
-            weights.len()
-        ));
-    }
-    let Some(runtime) =
-        gam_gpu::device_runtime::GpuRuntime::resolve(gam_gpu::global_policy())
-            .map_err(String::from)?
-    else {
-        return Ok(None);
-    };
-    // The chunk is a materialized dense row block here (the caller already
-    // resolved the design to dense views / owned chunks before calling), so
-    // `materialized = true`.
-    if !runtime.policy().xtwx_target_is_gpu(rows, cols, true) {
-        return Ok(None);
-    }
-    require_selected_cuda_gram_result(
-        "Xᵀ diag(w) X",
-        rows,
-        cols,
-        cols,
-        gam_gpu::blas::xt_diag_x_cuda(runtime, chunk.view(), weights),
-    )
-    .map(Some)
-}
-
-/// Off-Linux: no CUDA runtime exists, so the device crossprod is never
-/// admitted. The shapes are validated for parity with the Linux gate so a
-/// mis-sized chunk is rejected identically on both platforms.
-#[cfg(not(target_os = "linux"))]
-fn try_gpu_xt_diag_x<S: ndarray::Data<Elem = f64>>(
-    chunk: &ndarray::ArrayBase<S, ndarray::Ix2>,
-    weights: ArrayView1<'_, f64>,
-) -> Result<Option<Array2<f64>>, String> {
-    let rows = chunk.nrows();
-    if rows != weights.len() {
-        return Err(format!(
-            "BMS Xᵀ diag(w) X dimension mismatch: rows={rows}, weights={}",
-            weights.len()
-        ));
-    }
-    Ok(None)
-}
-
-/// GPU-routed `Xᵀ diag(w) Y` cross-Gram for one materialized row chunk.
-///
-/// Companion to [`try_gpu_xt_diag_x`] for the marginal↔slope cross block
-/// (`h_mg`). Gates on `xtwy_target_is_gpu` (keyed on `(rows, p_x, q)`) and
-/// dispatches to [`gam_gpu::blas::xt_diag_y_cuda`]. CPU is chosen only before
-/// admission; an admitted CUDA execution that returns no result is an error.
-#[cfg(target_os = "linux")]
-fn try_gpu_xt_diag_y<SX: ndarray::Data<Elem = f64>, SY: ndarray::Data<Elem = f64>>(
-    x: &ndarray::ArrayBase<SX, ndarray::Ix2>,
-    weights: ArrayView1<'_, f64>,
-    y: &ndarray::ArrayBase<SY, ndarray::Ix2>,
-) -> Result<Option<Array2<f64>>, String> {
-    let (rows, p_x) = x.dim();
-    let (rows_y, q) = y.dim();
-    if rows != rows_y || rows != weights.len() {
-        return Err(format!(
-            "BMS Xᵀ diag(w) Y dimension mismatch: x_rows={rows}, y_rows={rows_y}, \
-             weights={}",
-            weights.len()
-        ));
-    }
-    let Some(runtime) =
-        gam_gpu::device_runtime::GpuRuntime::resolve(gam_gpu::global_policy())
-            .map_err(String::from)?
-    else {
-        return Ok(None);
-    };
-    if !runtime.policy().xtwy_target_is_gpu(rows, p_x, q, true) {
-        return Ok(None);
-    }
-    require_selected_cuda_gram_result(
-        "Xᵀ diag(w) Y",
-        rows,
-        p_x,
-        q,
-        gam_gpu::blas::xt_diag_y_cuda(runtime, x.view(), weights, y.view()),
-    )
-    .map(Some)
-}
-
-/// Off-Linux companion to [`try_gpu_xt_diag_y`]: CUDA is never admitted.
-#[cfg(not(target_os = "linux"))]
-fn try_gpu_xt_diag_y<SX: ndarray::Data<Elem = f64>, SY: ndarray::Data<Elem = f64>>(
-    x: &ndarray::ArrayBase<SX, ndarray::Ix2>,
-    weights: ArrayView1<'_, f64>,
-    y: &ndarray::ArrayBase<SY, ndarray::Ix2>,
-) -> Result<Option<Array2<f64>>, String> {
-    if x.nrows() != y.nrows() || x.nrows() != weights.len() {
-        return Err(format!(
-            "BMS Xᵀ diag(w) Y dimension mismatch: x_rows={}, y_rows={}, weights={}",
-            x.nrows(),
-            y.nrows(),
-            weights.len()
-        ));
-    }
-    Ok(None)
-}
-
 // The whole module exercises the Linux-only selected-CUDA fail-closed helper,
 // so it is gated with it; stacked attributes read as AND.
 #[cfg(test)]
@@ -578,16 +428,13 @@ mod selected_cuda_gram_tests {
 
     #[test]
     fn the_rigid_joint_hessian_rejects_a_missing_cuda_result_932() {
-        let hessian_source = include_str!("hessian_paths.rs");
         let row_kernel_source = include_str!("row_kernel.rs");
 
-        assert!(!hessian_source.contains(concat!("and_then(|w| ", "try_gpu_xt_diag")));
-        assert!(!hessian_source.contains(concat!("if let Some(gpu_gram) = ", "try_gpu_xt_diag_x")));
         let rigid_start = row_kernel_source
             .find("fn rigid_joint_hessian_on_gpu(")
             .expect("rigid joint-Hessian CUDA boundary must exist");
         let rigid_end = row_kernel_source[rigid_start..]
-            .find("\n}\n\nimpl BernoulliRigidRowKernel")
+            .find("\n}\n")
             .map(|offset| rigid_start + offset)
             .expect("rigid joint-Hessian CUDA boundary must be structurally bounded");
         let rigid_source = &row_kernel_source[rigid_start..rigid_end];

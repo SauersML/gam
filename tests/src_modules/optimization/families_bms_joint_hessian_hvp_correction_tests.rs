@@ -188,140 +188,89 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
     );
 }
 
-/// #979: the ψ third-information object assembled from per-axis weighted Grams equals
-/// the explicit sum of every coefficient triple's design-row products over the same
-/// per-row data, for a β direction on either design block and for a ψ pair, under
-/// both latent measures and unequal block widths.
+/// #979: the weighted Grams of the derivatives along every coefficient equal the explicit
+/// sum over every coefficient triple of the third derivative of a row's cubic form along
+/// its moving design row, for one moved design and for a pair in one or two surfaces.
 #[test]
-fn rigid_hyper_third_information_grams_match_triple_sum_979() {
-    for empirical in [false, true] {
-        let n = 29;
-        let mut family = make_block_psi_test_family(n);
-        if empirical {
-            family.latent_measure = empirical_rigid_fd_fixture().0.latent_measure;
-            family.gaussian_frailty_sd = Some(0.82);
-        }
-        family.marginal_design = DesignMatrix::Dense(
-            Array2::from_shape_fn((n, 3), |(i, j)| {
-                0.2 + 0.3 * (0.17 * (i + 5 * j) as f64).sin()
+fn rigid_axis_derivatives_match_the_triple_sum_979() {
+    let (n, pm, p) = (290, 3, 5);
+    let mut family = make_block_psi_test_family(n);
+    let wave = |columns: usize, phase: f64| {
+        Array2::from_shape_fn((n, columns), |(i, j)| {
+            0.2 + 0.3 * (0.17 * (i + 5 * j) as f64 + phase).sin()
+        })
+    };
+    let surfaces = [wave(pm, 0.0), wave(p - pm, 1.0)];
+    family.marginal_design = DesignMatrix::Dense(surfaces[0].clone().into());
+    family.slope_design = DesignMatrix::Dense(surfaces[1].clone().into());
+    let motions = [wave(pm, 2.0), wave(pm, 3.0), wave(p - pm, 4.0)];
+    let derivative = |motion: &Array2<f64>| {
+        let width = motion.ncols();
+        crate::custom_family::CustomFamilyBlockPsiDerivative::new(
+            None,
+            motion.clone(),
+            Array2::zeros((width, width)),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let blocks =
+        vec![vec![derivative(&motions[0]), derivative(&motions[1])], vec![derivative(&motions[2])]];
+    let axes = family.psi_axes(&blocks, 3).expect("moving designs").expect("each axis moves one");
+    let rows = crate::marginal_slope_shared::outer_weighted_rows(&BlockwiseFitOptions::default(), n);
+    // Symmetric tensors: each entry depends on the number of slope primaries alone.
+    let tensors = |row: usize| -> super::axis_rows::AxisTensors {
+        std::array::from_fn(|k| {
+            std::array::from_fn(|a| {
+                std::array::from_fn(|b| {
+                    std::array::from_fn(|c| (0.3 * row as f64 + (4 * k + a + b + c) as f64).cos())
+                })
             })
-            .into(),
-        );
-        family.slope_design = DesignMatrix::Dense(
-            Array2::from_shape_fn((n, 2), |(i, j)| 0.4 * (0.13 * (i + 3 * j) as f64).cos())
-                .into(),
-        );
-        let blocks = vec![
-            vec![crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-                None,
-                Array2::from_shape_fn((n, 3), |(i, j)| 0.2 * (0.11 * (i + 7 * j) as f64).cos()),
-                Array2::zeros((3, 3)),
-                None,
-                None,
-                None,
-                None,
-            )],
-            vec![crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-                None,
-                Array2::from_shape_fn((n, 2), |(i, j)| 0.3 * (0.23 * (i + 2 * j) as f64).cos()),
-                Array2::zeros((2, 2)),
-                None,
-                None,
-                None,
-                None,
-            )],
-        ];
-        let layout = bms_test_design_hyper_layout(blocks, array![0.0, 0.0]);
-        let (pm, p) = (3, 5);
-        let beta = array![0.15, -0.1, 0.05, 0.25, -0.12];
-        let marginal = beta.slice(s![..pm]).to_owned();
-        let slope = beta.slice(s![pm..]).to_owned();
-        let states = vec![
-            ParameterBlockState {
-                eta: family.marginal_design.to_dense().dot(&marginal),
-                beta: marginal,
-            },
-            ParameterBlockState {
-                eta: family.slope_design.to_dense().dot(&slope),
-                beta: slope,
-            },
-        ];
-        let direction = array![0.3, 0.1, -0.2, 0.05, 0.4];
-        let options = BlockwiseFitOptions::default();
-        let mut row_weights = vec![0.0; n];
-        for row in crate::marginal_slope_shared::outer_weighted_rows(&options, n) {
-            row_weights[row.index] = row.weight;
-        }
-        let block = |a: usize| usize::from(a >= pm);
-        for (psi_i, psi_j) in [(0, None), (1, None), (0, Some(1))] {
-            let beta_direction = psi_j.is_none().then_some(&direction);
-            let assembled = family
-                .rigid_hyper_information_third_axes(&states, &layout, psi_i, psi_j, beta_direction, &options)
-                .expect("Gram-assembled psi third information")
-                .expect("the rigid path assembles psi third information");
-            let axis_i = family
-                .psi_axis(layout.design_derivative_blocks(), psi_i)
-                .expect("first moving design axis")
-                .expect("the axis moves a design");
-            let axis_j = psi_j.map(|j| {
-                family
-                    .psi_axis(layout.design_derivative_blocks(), j)
-                    .expect("second moving design axis")
-                    .expect("the axis moves a design")
-            });
-            let axes = super::information_third::HyperThirdInformationAxes {
-                axis_i: &axis_i,
-                axis_j: axis_j.as_ref(),
-                map_ij: None,
-                beta_direction,
+        })
+    };
+    // The motions behind `∂₁X`, `∂₂X` and `∂₁₂X`.
+    for chosen in [[Some(0), None, None], [Some(0), Some(1), Some(1)], [Some(2), Some(0), None]] {
+        let designs = chosen.map(|motion| motion.map(|k: usize| (axes[k].block_idx, &axes[k].psi_map)));
+        let assembled = family
+            .rigid_axis_derivatives(&rows, designs, |row, _| Ok(tensors(row)))
+            .expect("derivatives along every coefficient");
+        let mut expected = vec![Array2::<f64>::zeros((p, p)); p];
+        for row in 0..n {
+            let full = |surface: usize, design: &Array2<f64>| -> [f64; 5] {
+                let offset = if surface == 0 { 0 } else { pm };
+                std::array::from_fn(|a| {
+                    if (offset..offset + design.ncols()).contains(&a) { design[[row, a - offset]] } else { 0.0 }
+                })
             };
-            let rows = family
-                .rigid_hyper_third_information_rows(&states, &axes, &row_weights, 0..n)
-                .expect("psi third information rows");
-            let mut expected = vec![Array2::<f64>::zeros((p, p)); p];
-            for local in 0..n {
-                let (x, xu, xv, xuv) = (
-                    rows.x.row(local),
-                    rows.xu.row(local),
-                    rows.xv.row(local),
-                    rows.xuv.row(local),
-                );
-                for c in 0..p {
-                    for a in 0..p {
-                        for b in 0..p {
-                            let r = rows.coefficients[local][block(a)][block(b)][block(c)];
-                            let first_u =
-                                xu[a] * x[b] * x[c] + x[a] * xu[b] * x[c] + x[a] * x[b] * xu[c];
-                            let first_v =
-                                xv[a] * x[b] * x[c] + x[a] * xv[b] * x[c] + x[a] * x[b] * xv[c];
-                            let mixed = xuv[a] * x[b] * x[c]
-                                + x[a] * xuv[b] * x[c]
-                                + x[a] * x[b] * xuv[c]
-                                + xu[a] * xv[b] * x[c]
-                                + xu[a] * x[b] * xv[c]
-                                + xv[a] * xu[b] * x[c]
-                                + x[a] * xu[b] * xv[c]
-                                + xv[a] * x[b] * xu[c]
-                                + x[a] * xv[b] * xu[c];
-                            expected[c][[a, b]] += x[a] * x[b] * x[c] * r[0]
-                                + first_u * r[2]
-                                + first_v * r[1]
-                                + mixed * r[3];
-                        }
+            let (marginal, slope) = (full(0, &surfaces[0]), full(1, &surfaces[1]));
+            let x: [f64; 5] = std::array::from_fn(|a| marginal[a] + slope[a]);
+            let [xu, xv, xuv] = chosen.map(|motion| {
+                motion.map_or([0.0; 5], |k: usize| full(axes[k].block_idx, &motions[k]))
+            });
+            let row_tensors = tensors(row);
+            for c in 0..p {
+                for a in 0..p {
+                    for b in 0..p {
+                        let [still, first, second, both] = row_tensors.map(|tensor| {
+                            tensor[usize::from(a >= pm)][usize::from(b >= pm)][usize::from(c >= pm)]
+                        });
+                        let one = |y: &[f64; 5]| y[a] * x[b] * x[c] + x[a] * y[b] * x[c] + x[a] * x[b] * y[c];
+                        let two = xu[a] * (xv[b] * x[c] + x[b] * xv[c])
+                            + xu[b] * (xv[a] * x[c] + x[a] * xv[c])
+                            + xu[c] * (xv[a] * x[b] + x[a] * xv[b]);
+                        expected[c][[a, b]] += still * x[a] * x[b] * x[c]
+                            + first * one(&xu)
+                            + second * one(&xv)
+                            + both * (one(&xuv) + two);
                     }
                 }
             }
-            for axis in 0..p {
-                assert!(
-                    expected[axis].iter().any(|value| *value != 0.0),
-                    "empirical={empirical} psi=({psi_i},{psi_j:?}) axis={axis}: the fixture must exercise a nonzero tensor"
-                );
-                let rel = rel_diff_array2(&assembled[axis], &expected[axis]);
-                assert!(
-                    rel < 1e-12,
-                    "empirical={empirical} psi=({psi_i},{psi_j:?}) axis={axis}: Gram assembly differs from the triple sum by {rel}"
-                );
-            }
+        }
+        for (axis, (assembled, expected)) in assembled.iter().zip(&expected).enumerate() {
+            let rel = rel_diff_array2(assembled, expected);
+            assert!(rel < 1e-12, "motions {chosen:?} axis {axis}: Grams differ from the triple sum by {rel}");
         }
     }
 }
