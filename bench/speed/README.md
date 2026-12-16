@@ -31,7 +31,7 @@ pyGAM 20, gam grows the basis with the data), so read time and error together.
 the truths behind them.
 
 `--hard` runs harder models instead: one smooth over 3 to 16 principal-component-like covariates
-with the same basis and size in gam and mgcv, rough curves, and real electricity demand. Those
+with the same basis and `k` in gam and mgcv, rough curves, and real electricity demand. Those
 are about accuracy, and about fits that fail, more than about speed.
 
 ## How it is measured

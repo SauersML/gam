@@ -1,5 +1,6 @@
 """The models of the speed benchmark: one row per model, with its formula for every tool."""
 
+from math import comb
 from typing import NamedTuple
 
 
@@ -54,18 +55,22 @@ def spatial(truth: str, d: int, basis: str, k: int) -> tuple[str, Model]:
     return f"{truth}, {d}-D {basis} k={k}", Model("binomial", truth, d, f"y ~ {gam}", f"y ~ {mgcv}", None)
 
 
+def smallest(basis: str, d: int) -> int:
+    """The smallest k mgcv takes at its word. Below it, mgcv fits a larger basis than it was asked for."""
+    return {"thin plate": comb((d + 1) // 2 + d, d) + 1, "duchon": 2, "matern": d + 2}[basis]
+
+
 SIZES = (6, 12, 24)
-# mgcv's thin plate splines need more coefficients than rows from about 8 dimensions on.
 HARD = dict(
     spatial(truth, d, basis, k)
     for truth, d, sizes in (
-        ("disease", 16, (24,)), ("one region", 16, (4, *SIZES)), ("one region", 3, SIZES), ("clusters", 16, (12,)),
+        ("disease", 16, (24,)), ("one region", 16, (4, *SIZES)), ("one region", 3, SIZES), ("clusters", 16, (24,)),
         ("clusters", 4, SIZES), ("by population", 16, (*SIZES, 50)), ("by latitude", 6, SIZES),
-        ("by longitude", 6, SIZES), ("cliff", 16, (16,)),
+        ("by longitude", 6, SIZES), ("cliff", 16, (24,)),
     )
     for basis in ("thin plate", "duchon", "matern")
     for k in sizes
-    if d < 8 or basis != "thin plate"
+    if k >= smallest(basis, d)
 )  # fmt: skip
 for truth in ("fractional", "random walk", "sine"):
     HARD[f"{truth}, 1-D matern"] = Model("gaussian", truth, 1, "y ~ matern(x1)", 'y ~ s(x1, bs = "gp")', None)
