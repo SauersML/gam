@@ -2724,8 +2724,8 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
     /// direction read from the channel cache (`axis_direction_from_channel_cache`),
     /// the `sls_row_third_generated_with_plan` contraction the per-row hook
     /// reaches through `sls_row_third_generated`, the same Horvitz–Thompson row
-    /// weight and pullback order, and the chunk-ordered reduction of
-    /// `RowSet::par_try_reduce_fold` over the row set's walk positions. A row
+    /// weight and pullback order, and the reduction of
+    /// `RowSet::par_reduce_fold` over the row set's walk positions. A row
     /// without an exact kernel (non-positive weight) is the per-row hook's
     /// all-zero matrix, whose pullback adds nothing. Every `RowSet` is handled.
     fn directional_derivative_all_axes_dense_override(
@@ -2755,39 +2755,32 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
                 .into_par_iter()
                 .map(|position| self.cached_channel_rows(rows.row_at(position).0))
                 .collect();
-            let n_chunks = arrow_row_chunk_count(m);
-            (0..p)
+            // `RowSet::All` over the walk positions reduces in the tiles and order `rows` itself
+            // would, which the bit-for-bit contract needs.
+            Ok((0..p)
                 .into_par_iter()
                 .map(|a| {
-                    gam_problem::with_nested_parallel(|| -> Result<Array2<f64>, String> {
-                        let chunk_accs: Vec<Array2<f64>> = (0..n_chunks)
-                            .into_par_iter()
-                            .map(|chunk_idx| {
-                                let start = chunk_idx * ARROW_ROW_CHUNK;
-                                let end = (start + ARROW_ROW_CHUNK).min(m);
-                                let mut acc = Array2::<f64>::zeros((p, p));
-                                for position in start..end {
-                                    let Some((primary, plan)) = fixed[position].as_ref() else {
-                                        continue;
-                                    };
-                                    let weight = rows.row_at(position).1;
-                                    let direction =
-                                        axis_direction_from_channel_cache(&chans[position], a);
-                                    let third =
-                                        sls_row_third_generated_with_plan(primary, plan, &direction);
-                                    pullback_from_channel_cache(&chans[position], &third, weight, &mut acc);
-                                }
+                    gam_problem::with_nested_parallel(|| {
+                        crate::row_kernel::RowSet::All.par_reduce_fold(
+                            m,
+                            || Array2::<f64>::zeros((p, p)),
+                            |mut acc, position, _| {
+                                let Some((primary, plan)) = fixed[position].as_ref() else {
+                                    return acc;
+                                };
+                                let weight = rows.row_at(position).1;
+                                let direction =
+                                    axis_direction_from_channel_cache(&chans[position], a);
+                                let third =
+                                    sls_row_third_generated_with_plan(primary, plan, &direction);
+                                pullback_from_channel_cache(&chans[position], &third, weight, &mut acc);
                                 acc
-                            })
-                            .collect();
-                        let mut total = Array2::<f64>::zeros((p, p));
-                        for acc in chunk_accs {
-                            total = total + acc;
-                        }
-                        Ok(total)
+                            },
+                            |left, right| left + right,
+                        )
                     })
                 })
-                .collect::<Result<Vec<_>, String>>()
+                .collect())
         })())
     }
 
@@ -2808,7 +2801,7 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
     /// (`axis_direction_from_channel_cache`, as the override above does), the
     /// `sls_row_fourth_generated_with_plan` contraction the per-row hook reaches through
     /// `sls_row_fourth_generated`, the same Horvitz–Thompson row weight and pullback order,
-    /// and the chunk-ordered reduction of `RowSet::par_try_reduce_fold` over the row set's
+    /// and the reduction of `RowSet::par_reduce_fold` over the row set's
     /// walk positions. A row without an exact kernel (non-positive weight) is the per-row
     /// hook's all-zero matrix, whose pullback adds nothing. Every `RowSet` is handled.
     fn second_directional_derivative_all_axes_dense_override(
@@ -2851,49 +2844,40 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
                 .into_par_iter()
                 .map(|position| self.cached_channel_rows(rows.row_at(position).0))
                 .collect();
-            let n_chunks = arrow_row_chunk_count(m);
-            (0..p)
+            Ok((0..p)
                 .into_par_iter()
                 .map(|a| {
-                    gam_problem::with_nested_parallel(|| -> Result<Array2<f64>, String> {
-                        let chunk_accs: Vec<Array2<f64>> = (0..n_chunks)
-                            .into_par_iter()
-                            .map(|chunk_idx| {
-                                let start = chunk_idx * ARROW_ROW_CHUNK;
-                                let end = (start + ARROW_ROW_CHUNK).min(m);
-                                let mut acc = Array2::<f64>::zeros((p, p));
-                                for position in start..end {
-                                    let Some((primary, plan, direction_u)) = fixed[position].as_ref()
-                                    else {
-                                        continue;
-                                    };
-                                    let weight = rows.row_at(position).1;
-                                    let direction_a =
-                                        axis_direction_from_channel_cache(&chans[position], a);
-                                    let fourth = sls_row_fourth_generated_with_plan(
-                                        primary,
-                                        plan,
-                                        direction_u,
-                                        &direction_a,
-                                    );
-                                    pullback_from_channel_cache(
-                                        &chans[position],
-                                        &fourth,
-                                        weight,
-                                        &mut acc,
-                                    );
-                                }
+                    gam_problem::with_nested_parallel(|| {
+                        crate::row_kernel::RowSet::All.par_reduce_fold(
+                            m,
+                            || Array2::<f64>::zeros((p, p)),
+                            |mut acc, position, _| {
+                                let Some((primary, plan, direction_u)) = fixed[position].as_ref()
+                                else {
+                                    return acc;
+                                };
+                                let weight = rows.row_at(position).1;
+                                let direction_a =
+                                    axis_direction_from_channel_cache(&chans[position], a);
+                                let fourth = sls_row_fourth_generated_with_plan(
+                                    primary,
+                                    plan,
+                                    direction_u,
+                                    &direction_a,
+                                );
+                                pullback_from_channel_cache(
+                                    &chans[position],
+                                    &fourth,
+                                    weight,
+                                    &mut acc,
+                                );
                                 acc
-                            })
-                            .collect();
-                        let mut total = Array2::<f64>::zeros((p, p));
-                        for acc in chunk_accs {
-                            total = total + acc;
-                        }
-                        Ok(total)
+                            },
+                            |left, right| left + right,
+                        )
                     })
                 })
-                .collect::<Result<Vec<_>, String>>()
+                .collect())
         })())
     }
 }
