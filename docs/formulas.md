@@ -516,8 +516,14 @@ is refused because removing a linear trend is not compatible with the cone.
 
 **Posterior.** The reported posterior is that of the fit without the shape,
 restricted to the curves that have it, and the fitted curve is its mean. Where
-the true curve is flat, the intervals of a shape-constrained smooth cover less
-than their nominal level.
+the true curve is flat in places, that mean lies too far from the bound, and
+the intervals cover less than they state. For simulated monotone curves with a
+step or a bend after a flat stretch (Gaussian noise, 200 and 1,000 rows, 12 and
+25 coefficients, 200 data sets each), the 95 % intervals covered 53 to 73 % of
+the curve, and those of the same smooth without a shape 92 to 95 %. For a curve
+flat everywhere it was 90 to 93 %, and for a straight rising line 94 to 95 %
+with and without the shape. Where the interval matters more than the shape,
+leave the shape out.
 
 **Lists.** `shape=[a, b]` imposes every listed shape. A single shape keeps
 the `δ ≥ 0` chart above; a list enters the solver as the merged inequality
