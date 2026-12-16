@@ -22,7 +22,7 @@ use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, TermCollectionDesign, TermCollectionSpec,
 };
 use gam_row_macros::row_program;
-use gam_math::special::{ln_1p_and_remainder, log1p_minus_x, stirling_gap};
+use gam_math::special::{ln_1p_and_remainder, log1p_minus_x};
 use ndarray::{Array1, Array2, s};
 use statrs::function::gamma::ln_gamma;
 
@@ -433,7 +433,7 @@ mod test_support {
     /// Stirling-gap form `ℓ = g(ν) + ν·L₁((y − μ)/μ) − ln y` (#4252), with
     /// `g(ν) = ν ln ν − ν − ln Γ(ν)` and `L₁(x) = ln(1 + x) − x`. Its value
     /// channel is evaluated in the same operation order as
-    /// [`dispersion_gamma_loglik`], so the two agree bit for bit; the lnΓ-form
+    /// `gamma_row_program`, so the two agree bit for bit; the lnΓ-form
     /// [`dispersion_gamma_nll_generic`] is the independent algebraic oracle.
     #[inline]
     pub(super) fn dispersion_gamma_nll_order2(
@@ -461,7 +461,7 @@ mod test_support {
     /// form `ℓ = g(a) + g(b) − g(φ) − φ·K − ln y − ln(1 − y)` (#4252), with
     /// `a = μφ`, `b = (1 − μ)φ` and the mean divergence
     /// `K = −μ·L₁((y − μ)/μ) − (1 − μ)·L₁((μ − y)/(1 − μ))`. Its value channel
-    /// follows [`dispersion_beta_loglik`]'s operation order. The row kernel
+    /// follows `beta_row_program`'s operation order. The row kernel
     /// reads the Beta score from its row program; this tower is its oracle
     /// (`row_kernel_closed_form_dispersion_channels_match_the_towers`) and the
     /// dense-tower pin's subject.
@@ -562,31 +562,6 @@ mod test_support {
     }
 }
 
-// ============================================================================
-// #1591 jet-prune: value-only (`K=0`) row negative-log-likelihood.
-//
-// `log_likelihood_only` reads ONLY `row.loglik = -tower.value()`; the full row
-// kernel it used to call evaluated every dispersion tower's gradient AND Hessian
-// — including the digamma/trigamma derivative stacks — purely to discard them.
-// These functions evaluate the SAME value-channel program in plain `f64`, so
-// they are `to_bits`-identical to `-tower.value()` (the jet value channel is the
-// naive scalar evaluation: `mul.v = a.v*b.v`, `compose.v = stack[0]`), while
-// touching only `ln_gamma` (stack slot 0) and never the digamma/trigamma slots.
-// On a per-row loglik that is the dominant transcendental saving.
-// ============================================================================
-
-/// NB2 row log-likelihood, evaluated through stable log shares so `mu+theta`
-/// is never formed and may mathematically exceed `f64::MAX`.
-#[inline]
-fn dispersion_nb_loglik(yi: f64, mu: f64, theta: f64, wi: f64) -> f64 {
-    let log_theta_share = log_positive_share(theta, mu);
-    let log_mu_share = log_positive_share(mu, theta);
-    let s = gam_math::special::ln_gamma_shift_gap(theta, yi) - ln_gamma(yi + 1.0)
-        + theta * log_theta_share
-        + yi * log_mu_share;
-    -(s * -wi)
-}
-
 /// `log(numerator / (numerator + other))` without forming the potentially
 /// overflowing sum or subtracting nearly equal logarithms.
 #[inline]
@@ -646,15 +621,6 @@ fn gamma_response_ratio(yi: f64, mu: f64) -> (f64, f64) {
     (inverse_mean * yi, (yi - mu) * inverse_mean)
 }
 
-/// Gamma row log-likelihood `g(ν) + ν L(y/μ) − ln y` (see `gamma_row_program`),
-/// plain `f64`, bit-identical to `-dispersion_gamma_disp_order2(..).value()`.
-#[inline]
-fn dispersion_gamma_loglik(yi: f64, mu: f64, nu: f64, wi: f64) -> f64 {
-    let (_, excess) = gamma_response_ratio(yi, mu);
-    let s = stirling_gap(nu) + nu * log1p_minus_x(excess) - yi.ln();
-    -(s * -wi)
-}
-
 /// `(t, s) = ((y − μ)/μ, (μ − y)/(1 − μ))`, so `y/μ = 1 + t` and
 /// `(1 − y)/(1 − μ) = 1 + s`.
 #[inline]
@@ -663,17 +629,10 @@ fn beta_divergence_ratios(yi: f64, mu: f64, one_minus_mu: f64) -> (f64, f64) {
 }
 
 /// The Bernoulli divergence `K(μ) = μ ln(μ/y) + (1 − μ) ln((1 − μ)/(1 − y))` of
-/// the Beta row (see `beta_row_program`), as `−μ L₁(t) − (1 − μ) L₁(s)` with
-/// `L₁(x) = ln(1 + x) − x` and `(t, s)` from [`beta_divergence_ratios`]: the
-/// linear parts `μ t + (1 − μ) s = 0` cancel analytically, so both terms are
-/// non-negative and `K` carries no cancellation.
-#[inline]
-fn beta_divergence(yi: f64, mu: f64, one_minus_mu: f64) -> f64 {
-    let (t, s) = beta_divergence_ratios(yi, mu, one_minus_mu);
-    -mu * log1p_minus_x(t) - one_minus_mu * log1p_minus_x(s)
-}
-
-/// `[K, K′, K″, K‴, K⁗]` in `μ` of [`beta_divergence`].
+/// the Beta row (see `beta_row_program`) with its derivatives `K′ … K⁗` in `μ`. `K`
+/// is `−μ L₁(t) − (1 − μ) L₁(s)` with `L₁(x) = ln(1 + x) − x` and `(t, s)` from
+/// [`beta_divergence_ratios`]: the linear parts `μ t + (1 − μ) s = 0` cancel
+/// analytically, so both terms are non-negative and `K` carries no cancellation.
 #[inline]
 fn beta_divergence_stack(yi: f64, mu: f64, one_minus_mu: f64) -> [f64; 5] {
     let (t, s) = beta_divergence_ratios(yi, mu, one_minus_mu);
@@ -689,20 +648,6 @@ fn beta_divergence_stack(yi: f64, mu: f64, one_minus_mu: f64) -> [f64; 5] {
         2.0 * (inverse_mean * inverse_mean * inverse_mean
             + inverse_complement * inverse_complement * inverse_complement),
     ]
-}
-
-/// Beta row log-likelihood `g(a) + g(b) − g(φ) − φ K(μ) − ln y − ln(1 − y)` (see
-/// `beta_row_program`), plain `f64`, bit-identical to
-/// `-dispersion_beta_nll_order2(..).value()`.
-#[inline]
-fn dispersion_beta_loglik(yi: f64, mu: f64, phi: f64, wi: f64) -> f64 {
-    let one_minus_mu = 1.0 - mu;
-    let a = mu * phi;
-    let b = one_minus_mu * phi;
-    let s = stirling_gap(a) + stirling_gap(b) - stirling_gap(phi)
-        - phi * beta_divergence(yi, mu, one_minus_mu)
-        - (yi.ln() + (-yi).ln_1p());
-    -(s * -wi)
 }
 
 /// Term budget for the Tweedie series walk: the same budget gam-solve's exact
@@ -865,32 +810,6 @@ fn tweedie_series(yi: f64, p: f64, eta_d: f64) -> TweedieSeries {
     }
 }
 
-/// Tweedie row log-likelihood of the exact density, plain `f64`. `series` is
-/// the row's [`tweedie_series`] and is read only when `y > 0`.
-#[inline]
-fn dispersion_tweedie_loglik_with_series(
-    yi: f64,
-    eta_mu: f64,
-    eta_d: f64,
-    p: f64,
-    wi: f64,
-    series: Option<TweedieSeries>,
-) -> f64 {
-    let two_minus_p = 2.0 - p;
-    let mu = eta_mu.exp();
-    let kappa = eta_d.exp();
-    let mean_term = mu.powf(two_minus_p) * (1.0 / two_minus_p);
-    let s = match series {
-        Some(series) if yi > 0.0 => {
-            let one_minus_p = 1.0 - p;
-            let response_term = mu.powf(one_minus_p) * (yi / one_minus_p);
-            -(kappa * (mean_term - response_term)) + series.log_series - yi.ln()
-        }
-        _ => -(mean_term * kappa),
-    };
-    -(s * -wi)
-}
-
 /// The positive row's [`tweedie_series`], or `None` at the `y = 0` point mass,
 /// whose density has no series.
 #[inline]
@@ -898,17 +817,8 @@ fn tweedie_row_series(yi: f64, p: f64, eta_d: f64) -> Option<TweedieSeries> {
     (yi > 0.0).then(|| tweedie_series(yi, p, eta_d))
 }
 
-/// Tweedie row log-likelihood of the exact density, plain `f64`.
-#[inline]
-fn dispersion_tweedie_loglik(yi: f64, eta_mu: f64, eta_d: f64, p: f64, wi: f64) -> f64 {
-    dispersion_tweedie_loglik_with_series(yi, eta_mu, eta_d, p, wi, tweedie_row_series(yi, p, eta_d))
-}
-
-/// Value-only row negative log-likelihood for one observation — the pruned hot
-/// path for [`CustomFamily::log_likelihood_only`]. Mirrors the exact-link
-/// preamble of [`dispersion_row_kernel`] exactly, then evaluates ONLY the value
-/// channel (no gradient/Hessian, no digamma/trigamma). Returns `row.loglik`
-/// `to_bits`-identically.
+/// The weighted row log-likelihood: the value of the member's row program,
+/// whose derivatives fall away at order zero.
 #[inline]
 pub(crate) fn dispersion_row_loglik(
     kind: DispersionFamilyKind,
@@ -923,27 +833,7 @@ pub(crate) fn dispersion_row_loglik(
     if prior_weight <= 0.0 {
         return 0.0;
     }
-    let wi = prior_weight;
-    let em = eta_mu;
-    let ed = eta_d;
-    match kind {
-        DispersionFamilyKind::NegativeBinomial => {
-            let mu = em.exp();
-            let theta = ed.exp();
-            dispersion_nb_loglik(yi, mu, theta, wi)
-        }
-        DispersionFamilyKind::Gamma => {
-            let mu = em.exp();
-            let nu = ed.exp();
-            dispersion_gamma_loglik(yi, mu, nu, wi)
-        }
-        DispersionFamilyKind::Beta => {
-            let mu = gam_math::special::logistic(em);
-            let phi = ed.exp();
-            dispersion_beta_loglik(yi, mu, phi, wi)
-        }
-        DispersionFamilyKind::Tweedie { p } => dispersion_tweedie_loglik(yi, em, ed, p, wi),
-    }
+    prior_weight * DispersionRowStacks::at(kind, yi, eta_mu, eta_d, 0).order2().0
 }
 
 // ============================================================================
@@ -969,12 +859,10 @@ pub(crate) fn dispersion_row_loglik(
 // each.
 //
 // A supplied value that enters the result only through `add` or `scale` reaches
-// the value channel and nothing else. The Gamma and Beta row kernels supply all of
-// them and read the row log-likelihood from the program's value. Elsewhere the
-// stacks supply zero for the ones that cost a transcendental of their own (every
-// `ln Γ` value and gap, the log responses, the negative binomial `−ln q`, the
-// Tweedie series value `ln W` and its `−ln y` normalizer), and a row
-// log-likelihood comes from the plain-f64 functions above. Values that multiply a jet (the negative binomial `−ln r`,
+// the value channel and nothing else. The ones that cost a transcendental of
+// their own (every `ln Γ` value and gap, the log responses, the negative binomial
+// `−ln q`) are formed only for a caller that reads the row log-likelihood, and
+// are zero otherwise. Values that multiply a jet (the negative binomial `−ln r`,
 // the Gamma response fit, the Beta mean and divergence, the Tweedie mean-kernel
 // terms) are always supplied. The programs emit through
 // fourth order: the contracted fourth surface is the observed Hessian's second
@@ -1193,29 +1081,29 @@ fn exponential_stack(term: f64, first: f64, rate: f64) -> [f64; 5] {
 }
 
 impl DispersionRowStacks {
+    /// The row's stacks for the surface of `order`. Order zero asks for the row
+    /// log-likelihood; the value at a higher order
+    /// lacks the entries that reach nothing else.
     #[inline(always)]
     fn at(kind: DispersionFamilyKind, yi: f64, em: f64, ed: f64, order: usize) -> Self {
-        use gam_math::special::stirling_gap_stack;
+        use gam_math::special::{polygamma_shift_gap_stack, stirling_gap_stack};
+        let value = order == 0;
         match kind {
             DispersionFamilyKind::NegativeBinomial => {
                 let mu = em.exp();
                 let theta = ed.exp();
-                Self::negative_binomial(
-                    yi,
-                    mu,
-                    theta,
-                    gam_math::special::polygamma_shift_gap_stack(theta, yi, order),
-                )
+                let gap = if value { [0.0; 5] } else { polygamma_shift_gap_stack(theta, yi, order) };
+                Self::negative_binomial(yi, mu, theta, gap, value)
             }
             DispersionFamilyKind::Gamma => {
                 let nu = ed.exp();
-                Self::gamma(yi, em.exp(), nu, stirling_gap_stack(nu, order), 0.0)
+                Self::gamma(yi, em.exp(), nu, stirling_gap_stack(nu, order), value)
             }
             DispersionFamilyKind::Beta => {
                 let logit = gam_solve::mixture_link::logit_inverse_link_jet5(em);
                 let phi = ed.exp();
                 let shapes = [phi, logit.mu * phi, (1.0 - logit.mu) * phi];
-                Self::beta(yi, &logit, phi, shapes.map(|x| stirling_gap_stack(x, order)), 0.0)
+                Self::beta(yi, &logit, phi, shapes.map(|x| stirling_gap_stack(x, order)), value)
             }
             DispersionFamilyKind::Tweedie { p } => Self::tweedie(
                 yi,
@@ -1223,68 +1111,84 @@ impl DispersionRowStacks {
                 em.exp(),
                 ed.exp(),
                 tweedie_row_series(yi, p, ed),
+                value,
             ),
         }
     }
 
     /// `gap` is the shift-gap stack `[ψ(θ + y) − ψ(θ), ψ₁(θ + y) − ψ₁(θ), …]`.
+    /// Here and below `value` says whether the caller reads the row
+    /// log-likelihood.
     #[inline(always)]
-    fn negative_binomial(yi: f64, mu: f64, theta: f64, gap: [f64; 5]) -> Self {
+    fn negative_binomial(yi: f64, mu: f64, theta: f64, gap: [f64; 5], value: bool) -> Self {
+        let [ln_gamma_count, ln_gamma_gap, neg_log_mu_share] = if value {
+            [
+                ln_gamma(yi + 1.0),
+                gam_math::special::ln_gamma_shift_gap(theta, yi),
+                -log_positive_share(mu, theta),
+            ]
+        } else {
+            [0.0; 3]
+        };
         let mu_share = positive_share(mu, theta);
         let theta_share = positive_share(theta, mu);
         Self::NegativeBinomial {
             theta,
             count: yi,
-            ln_gamma_count: 0.0,
-            ln_gamma_gap: through_fourth((0.0, gap)),
+            ln_gamma_count,
+            ln_gamma_gap: through_fourth((ln_gamma_gap, gap)),
             theta_gap: softplus_stack(-log_positive_share(theta, mu), mu_share, theta_share),
-            mu_gap: softplus_stack(0.0, theta_share, mu_share),
+            mu_gap: softplus_stack(neg_log_mu_share, theta_share, mu_share),
         }
     }
 
-    /// `shape` is the Stirling-gap stack at `ν = e^{η_d}`. `log_response` is `ln y`,
-    /// or zero when the caller does not read the value channel.
+    /// `shape` is the Stirling-gap stack at `ν = e^{η_d}`.
     #[inline(always)]
-    fn gamma(yi: f64, mu: f64, nu: f64, shape: (f64, [f64; 5]), log_response: f64) -> Self {
+    fn gamma(yi: f64, mu: f64, nu: f64, shape: (f64, [f64; 5]), value: bool) -> Self {
         let (ratio, excess) = gamma_response_ratio(yi, mu);
         Self::Gamma {
             shape: nu,
             response_fit: [log1p_minus_x(excess), excess, -ratio, ratio, -ratio],
             shape_gap: through_fourth(shape),
-            log_response,
+            log_response: if value { yi.ln() } else { 0.0 },
         }
     }
 
     /// `gaps` are the Stirling-gap stacks at `φ`, `μφ` and `(1 − μ)φ`.
-    /// `log_responses` is `ln y + ln(1 − y)`, or zero when the caller does not
-    /// read the value channel.
     #[inline(always)]
     fn beta(
         yi: f64,
         logit: &gam_solve::mixture_link::LogitJet5,
         phi: f64,
         gaps: [(f64, [f64; 5]); 3],
-        log_responses: f64,
+        value: bool,
     ) -> Self {
         Self::Beta {
             phi,
             mean: [logit.mu, logit.d1, logit.d2, logit.d3, logit.d4],
             divergence: beta_divergence_stack(yi, logit.mu, 1.0 - logit.mu),
             gaps: gaps.map(through_fourth),
-            log_responses,
+            log_responses: if value { yi.ln() + (-yi).ln_1p() } else { 0.0 },
         }
     }
 
-    /// The mean kernel's power terms are formed as
-    /// `dispersion_tweedie_loglik_with_series` forms them. `series` is the row's
-    /// [`tweedie_row_series`]: `Some` exactly when `y > 0`, whose exact density
-    /// carries the series `ln W`; the `y = 0` point mass has none.
+    /// `series` is the row's [`tweedie_row_series`]: `Some` exactly when `y > 0`,
+    /// whose exact density carries the series `ln W`; the `y = 0` point mass has
+    /// none.
     #[inline(always)]
-    fn tweedie(yi: f64, p: f64, mu: f64, kappa: f64, series: Option<TweedieSeries>) -> Self {
+    fn tweedie(
+        yi: f64,
+        p: f64,
+        mu: f64,
+        kappa: f64,
+        series: Option<TweedieSeries>,
+        value: bool,
+    ) -> Self {
         let two_minus_p = 2.0 - p;
         let mean_power = mu.powf(two_minus_p);
         let mean_term = exponential_stack(mean_power * (1.0 / two_minus_p), mean_power, two_minus_p);
-        let Some(TweedieSeries { derivatives: [first, second, third, fourth], .. }) = series else {
+        let Some(TweedieSeries { log_series, derivatives: [first, second, third, fourth] }) = series
+        else {
             return Self::TweedieZero { kappa, mean_term };
         };
         let one_minus_p = 1.0 - p;
@@ -1297,8 +1201,8 @@ impl DispersionRowStacks {
                 yi * response_power,
                 one_minus_p,
             ),
-            log_series: [0.0, first, second, third, fourth],
-            log_response: 0.0,
+            log_series: [log_series, first, second, third, fourth],
+            log_response: if value { yi.ln() } else { 0.0 },
         }
     }
 
@@ -1568,7 +1472,6 @@ pub(super) fn dispersion_row_kernel(
         DispersionFamilyKind::NegativeBinomial => {
             let mu = em.exp();
             let theta = ed.exp(); // precision (size)
-            let loglik = dispersion_nb_loglik(yi, mu, theta, wi);
             let mean_eta_information = if mu >= theta {
                 theta / (1.0 + theta / mu)
             } else {
@@ -1576,14 +1479,10 @@ pub(super) fn dispersion_row_kernel(
             };
             // The score reads the digamma gap ψ(θ + y) − ψ(θ), the first entry
             // of the shift-gap stack.
-            let [score_mu, score_eta] = DispersionRowStacks::negative_binomial(
-                yi,
-                mu,
-                theta,
-                gam_math::special::polygamma_shift_gap_stack(theta, yi, 1),
-            )
-            .order2()
-            .1;
+            let gap = gam_math::special::polygamma_shift_gap_stack(theta, yi, 1);
+            let (value, [score_mu, score_eta], _) =
+                DispersionRowStacks::negative_binomial(yi, mu, theta, gap, true).order2();
+            let loglik = wi * value;
             let mean_weight = wi * mean_eta_information;
             let mean_response = em + score_mu / mean_eta_information;
             // Dispersion (log-θ) IRLS curvature: use the EXPECTED (Fisher)
@@ -1645,7 +1544,7 @@ pub(super) fn dispersion_row_kernel(
             // nothing at large ν (#4252).
             let nu_stack = gam_math::special::stirling_gap_stack(nu, 2);
             let (value, [score_mu, score_eta], _) =
-                DispersionRowStacks::gamma(yi, mu, nu, nu_stack, yi.ln()).order2();
+                DispersionRowStacks::gamma(yi, mu, nu, nu_stack, true).order2();
             let loglik = wi * value;
             let info_nu = -nu_stack.1[1];
             let mean_weight = wi * nu;
@@ -1682,9 +1581,8 @@ pub(super) fn dispersion_row_kernel(
             // log-likelihood its value. One stack at each of φ, a and b carries the
             // value's g, the score's g′ and the information's g″.
             let gaps = [phi, a, b].map(|x| gam_math::special::stirling_gap_stack(x, 2));
-            let log_responses = yi.ln() + (-yi).ln_1p();
             let (value, [score_mu, score_eta], _) =
-                DispersionRowStacks::beta(yi, &logit, phi, gaps, log_responses).order2();
+                DispersionRowStacks::beta(yi, &logit, phi, gaps, true).order2();
             let loglik = wi * value;
             let [curvature_phi, curvature_a, curvature_b] = gaps.map(|(_, derivatives)| derivatives[1]);
             let info_mu = phi * phi * (a.recip() + b.recip() - curvature_a - curvature_b);
@@ -1707,13 +1605,10 @@ pub(super) fn dispersion_row_kernel(
             // Precision channel models log(1/φ) ⇒ κ = 1/φ = exp(η_d).
             let kappa = ed.exp();
             let two_minus_p = 2.0 - p;
-            // One series walk serves the log-likelihood and the scores (the row
-            // program's gradient in (η_μ, η_d)), and the stacks form the mean
-            // kernel's power terms as the log-likelihood does.
             let series = tweedie_row_series(yi, p, ed);
-            let loglik = dispersion_tweedie_loglik_with_series(yi, em, ed, p, wi, series);
-            let [score_mu, score_eta] =
-                DispersionRowStacks::tweedie(yi, p, mu, kappa, series).order2().1;
+            let (value, [score_mu, score_eta], _) =
+                DispersionRowStacks::tweedie(yi, p, mu, kappa, series, true).order2();
+            let loglik = wi * value;
             // Mean channel: the Fisher weight `μ^{2−p}/φ` (the mean block is
             // Fisher-orthogonal to the dispersion block in this parameterization).
             let mean_information = mu.powf(two_minus_p) * kappa;
@@ -3365,25 +3260,24 @@ mod tests {
 
             // NB: full O2<2> seeds (μ, θ); pruned seeds θ only.
             {
-                let mu = (0.05 + 4.0 * next()).max(1e-300);
-                let theta = (0.05 + 6.0 * next()).max(1e-12);
+                let (em, ed) = ((0.05 + 4.0 * next()).ln(), (0.05 + 6.0 * next()).ln());
+                let (mu, theta) = (em.exp(), ed.exp());
                 let full = dispersion_nb_nll_order2(yi_count, mu, theta, wi);
                 let prn = dispersion_nb_disp_order2(yi_count, mu, theta, wi);
                 assert_eq!(bits(full.value()), bits(prn.value()), "nb value");
                 assert_eq!(bits(full.g()[1]), bits(prn.g()[0]), "nb grad");
                 assert_eq!(bits(full.h()[1][1]), bits(prn.h()[0][0]), "nb hess");
-                // value-only path == -tower.value(), bit-for-bit.
                 assert_close(
-                    "nb stable value-only",
-                    dispersion_nb_loglik(yi_count, mu, theta, wi),
+                    "nb row log-likelihood",
+                    dispersion_row_loglik(DispersionFamilyKind::NegativeBinomial, yi_count, em, ed, wi),
                     -prn.value(),
                     1e-12,
                 );
             }
             // Gamma: seeds (μ, ν) / ν.
             {
-                let mu = (0.05 + 4.0 * next()).max(1e-300);
-                let nu = (0.05 + 6.0 * next()).max(1e-12);
+                let (em, ed) = ((0.05 + 4.0 * next()).ln(), (0.05 + 6.0 * next()).ln());
+                let (mu, nu) = (em.exp(), ed.exp());
                 let yi = 0.01 + 8.0 * next();
                 let full = dispersion_gamma_nll_order2(yi, mu, nu, wi);
                 let prn = dispersion_gamma_disp_order2(yi, mu, nu, wi);
@@ -3391,21 +3285,22 @@ mod tests {
                 assert_eq!(bits(full.g()[1]), bits(prn.g()[0]), "gamma grad");
                 assert_eq!(bits(full.h()[1][1]), bits(prn.h()[0][0]), "gamma hess");
                 assert_eq!(
-                    bits(dispersion_gamma_loglik(yi, mu, nu, wi)),
+                    bits(dispersion_row_loglik(DispersionFamilyKind::Gamma, yi, em, ed, wi)),
                     bits(-prn.value()),
-                    "gamma value-only"
+                    "gamma row log-likelihood"
                 );
             }
-            // Beta value-only path vs full K=2 tower value.
+            // Beta: value only.
             {
-                let mu = (1e-6 + (1.0 - 2e-6) * next()).clamp(1e-12, 1.0 - 1e-12);
-                let phi = (0.05 + 20.0 * next()).max(1e-12);
+                let (em, ed) = (-14.0 + 28.0 * next(), (0.05 + 20.0 * next()).ln());
+                let mu = gam_solve::mixture_link::logit_inverse_link_jet5(em).mu;
+                let phi = ed.exp();
                 let yi = next();
                 let full = dispersion_beta_nll_order2(yi, mu, phi, wi);
                 assert_eq!(
-                    bits(dispersion_beta_loglik(yi, mu, phi, wi)),
+                    bits(dispersion_row_loglik(DispersionFamilyKind::Beta, yi, em, ed, wi)),
                     bits(-full.value()),
-                    "beta value-only"
+                    "beta row log-likelihood"
                 );
             }
             // Tweedie: seeds (η_μ, η_d) / η_d, both density branches.
@@ -3442,7 +3337,8 @@ mod tests {
                 // at most ~15 for the budgeted `j`, so the gap is ≲ 100 ε·|ln W|
                 // plus the ε·|ℓ| of the final sums. The band below is ~4.5e4 ε
                 // on that scale.
-                let value_only = dispersion_tweedie_loglik(yi, em, ed, p, wi);
+                let value_only =
+                    dispersion_row_loglik(DispersionFamilyKind::Tweedie { p }, yi, em, ed, wi);
                 let oracle = -prn.value();
                 let log_series = tweedie_row_series(yi, p, ed).map_or(0.0, |s| s.log_series);
                 let band = 1e-11 * wi * (1.0 + oracle.abs() / wi + log_series.abs());
