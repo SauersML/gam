@@ -2048,8 +2048,8 @@ fn assert_close(got: f64, want: f64, what: &str) {
 }
 
 /// Every cell of a Royston-Parmar prediction is the one its own one-row time basis gives: on an
-/// unordered grid with the time origin and a repeat in it, at the rows' own exit times, under
-/// delayed entry, and with a parametric baseline offset.
+/// unordered grid with the time origin and a repeat in it, at the rows' own exit times, one of
+/// which is the origin, under delayed entry, and with a parametric baseline offset.
 #[test]
 fn royston_parmar_cells_match_their_own_one_row_basis() {
     for (likelihood, baseline, delayed_entry) in [
@@ -2069,7 +2069,12 @@ fn royston_parmar_cells_match_their_own_one_row_basis() {
         let (model, col_map, headers) =
             fitted_model(records, "Surv(entry, time, event) ~ x", &config);
         let beta = &saved_fit_result(&model).expect("saved fit").beta;
-        let frame = ndarray::array![[0.3, 2.5, 1.0, -1.0], [0.3, 0.9, 0.0, 0.4], [0.3, 5.0, 1.0, 1.3]];
+        let frame = ndarray::array![
+            [0.3, 2.5, 1.0, -1.0],
+            [0.3, 0.9, 0.0, 0.4],
+            [0.3, 5.0, 1.0, 1.3],
+            [0.0, 0.0, 0.0, 0.4]
+        ];
         let zeros = Array1::<f64>::zeros(frame.nrows());
         let predict = |time_grid: Option<&[f64]>| {
             let request = SurvivalPredictRequest {
@@ -2087,7 +2092,10 @@ fn royston_parmar_cells_match_their_own_one_row_basis() {
         };
         let grid = [3.0, 0.0, 0.5, 1.7, 3.0];
         let (on_grid, at_exit) = (predict(Some(&grid)), predict(None));
-        for row in 0..frame.nrows() {
+        let origin = frame.nrows() - 1;
+        let at_origin = [&at_exit.survival, &at_exit.cumulative_hazard, &at_exit.hazard];
+        assert_eq!(at_origin.map(|surface| surface[[origin, 0]]), [1.0, 0.0, 0.0]);
+        for row in 0..origin {
             let (exit, x) = (frame[[row, 1]], frame[[row, 3]]);
             let (eta, cumulative, hazard) = single_cell_reference(&model, beta, exit, x);
             let what = format!("{likelihood} {baseline:?} delayed={delayed_entry} row {row}");

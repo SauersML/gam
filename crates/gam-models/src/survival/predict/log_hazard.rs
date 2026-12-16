@@ -126,7 +126,8 @@ impl<'a> LogHazardModel<'a> {
                 });
             }
         }
-        let reported = ReportedTimes::new(req.time_grid, |times| time.rows(times))?;
+        let exit = window_times(req)?.1;
+        let reported = ReportedTimes::new(req.time_grid, &exit, |times| time.rows(times))?;
         Ok(Self {
             fit,
             likelihood_mode,
@@ -134,7 +135,7 @@ impl<'a> LogHazardModel<'a> {
             time,
             covariates,
             offset,
-            exit: window_times(req)?.1,
+            exit,
             reported,
         })
     }
@@ -289,7 +290,7 @@ impl<'a> LogHazardModel<'a> {
         chunk: &Chunk,
     ) -> Array2<IndexLaw> {
         let time = self.reported.rows(&chunk.exit);
-        let own_row = matches!(self.reported, ReportedTimes::OwnExit);
+        let own_row = matches!(self.reported, ReportedTimes::OwnExit(_));
         let parts = self.index_parts(cause, law.mean().view(), time, chunk);
         let block = &self.blocks[cause];
         let split = block.start + self.time.width;
@@ -364,7 +365,8 @@ impl<'a> LogHazardModel<'a> {
                     let parts = self.index_parts(cause, self.fit.beta.view(), time, &chunk);
                     let mut out = CauseSurfaces::origin(chunk.rows.len(), columns);
                     for row in 0..chunk.rows.len() {
-                        for (column, cell) in self.reported.cells().iter().enumerate() {
+                        let cells = self.reported.cells(chunk.rows.start + row);
+                        for (column, cell) in cells.iter().enumerate() {
                             let Some(t) = cell.map(|cell| cell.of(row)) else {
                                 continue;
                             };
@@ -412,7 +414,8 @@ impl<'a> LogHazardModel<'a> {
             let laws = self.index_laws(0, law, &chunk);
             let mut out = Vec::with_capacity(laws.len());
             for row in 0..chunk.rows.len() {
-                for (column, cell) in self.reported.cells().iter().enumerate() {
+                let cells = self.reported.cells(chunk.rows.start + row);
+                for (column, cell) in cells.iter().enumerate() {
                     let Some(cell) = cell else { continue };
                     let index = &laws[[row, cell.column()]];
                     out.push((
@@ -462,10 +465,11 @@ impl<'a> LogHazardModel<'a> {
                     })
                     .collect()
             }
-            ReportedTimes::OwnExit => (0..self.rows())
+            ReportedTimes::OwnExit(cells) => (0..self.rows())
                 .into_par_iter()
                 .map(|row| {
-                    let rule = IncidenceRule::new(&self.time, &self.exit[row..row + 1], &causes)?;
+                    let time = cells[row].map_or(0.0, |_| self.exit[row]);
+                    let rule = IncidenceRule::new(&self.time, &[time], &causes)?;
                     Ok((row, f(&rule, &self.chunk(row..row + 1)?)?))
                 })
                 .collect(),
@@ -541,7 +545,8 @@ impl<'a> LogHazardModel<'a> {
                     let laws = self.index_laws(cause, law, &chunk);
                     let mut cells_out = Vec::with_capacity(laws.len());
                     for row in 0..chunk.rows.len() {
-                        for (column, cell) in self.reported.cells().iter().enumerate() {
+                        let cells = self.reported.cells(chunk.rows.start + row);
+                        for (column, cell) in cells.iter().enumerate() {
                             let Some(cell) = cell else { continue };
                             let index = &laws[[row, cell.column()]];
                             cells_out.push((
@@ -726,8 +731,9 @@ impl SurvivalFamily for LogHazardModel<'_> {
                 |chunk, nodes| {
                     Ok(self.node_tables(0, nodes, self.reported.rows(&chunk.exit), chunk))
                 },
-                |_, tables: &NodeTables, node, row, values| {
-                    for (column, cell) in self.reported.cells().iter().enumerate() {
+                |chunk, tables: &NodeTables, node, row, values| {
+                    let cells = self.reported.cells(chunk.rows.start + row);
+                    for (column, cell) in cells.iter().enumerate() {
                         let (cumulative, hazard) = match cell.map(|cell| cell.of(row)) {
                             None => (0.0, 0.0),
                             Some(t) => tables.hazards(node, t, row),

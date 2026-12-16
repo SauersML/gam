@@ -188,9 +188,9 @@ impl LocationScaleModel {
             log_scale,
             link_wiggle,
             exit: window_times(req)?.1,
-            reported: ReportedTimes::OwnExit,
+            reported: ReportedTimes::OwnExit(Vec::new()),
         };
-        model.reported = ReportedTimes::new(req.time_grid, |times| model.times(times))?;
+        model.reported = ReportedTimes::new(req.time_grid, &model.exit, |times| model.times(times))?;
         Ok(model)
     }
 
@@ -335,7 +335,7 @@ impl LocationScaleModel {
                 };
                 Some(self.index(nodes, chunk, times, layout)?)
             }
-            ReportedTimes::OwnExit => None,
+            ReportedTimes::OwnExit(_) => None,
         };
         let exit = self.index(nodes, chunk, &chunk.exit, CellLayout::OwnRow { rows })?;
         Ok((grid, exit))
@@ -435,7 +435,8 @@ impl SurvivalFamily for LocationScaleModel {
             let table = grid.as_ref().unwrap_or(&exit);
             let mut out = CauseSurfaces::origin(chunk.rows.len(), columns);
             for row in 0..chunk.rows.len() {
-                for (column, time) in self.reported.cells().iter().enumerate() {
+                let cells = self.reported.cells(chunk.rows.start + row);
+                for (column, time) in cells.iter().enumerate() {
                     let Some(time) = time else { continue };
                     let cell = table.layout.cell(row, time.column());
                     let (index, rate) = (table.index[[0, cell]], table.rate[[0, cell]]);
@@ -486,9 +487,9 @@ impl SurvivalFamily for LocationScaleModel {
             true,
             |rows| self.chunk(rows),
             |chunk, nodes| self.tables(chunk, nodes),
-            |_, (grid, exit), node, row, values| {
+            |chunk, (grid, exit), node, row, values| {
                 let table = grid.as_ref().unwrap_or(exit);
-                let cells = self.reported.cells();
+                let cells = self.reported.cells(chunk.rows.start + row);
                 for (column, time) in cells.iter().enumerate() {
                     let (survival, density) = match time {
                         None => (1.0, 0.0),

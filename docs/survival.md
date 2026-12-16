@@ -120,8 +120,8 @@ the lower and upper limits of the survival curve. The limits are computed for ea
 row and each time, which can be slow; `time_grid=[1, 5, 10]` in `predict` asks for
 those times only.
 
-Competing risks have the standard error `cif_se`. They need
-`covariance_mode="conditional"`, because they have no correction for smoothing
+Competing risks have limits too: `prediction.cif_lower` and `prediction.cif_upper`,
+beside the standard error `cif_se`. They have no correction for smoothing
 uncertainty yet.
 
 ## Frailty

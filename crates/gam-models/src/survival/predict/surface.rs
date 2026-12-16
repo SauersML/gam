@@ -12,7 +12,7 @@ use super::*;
 use crate::coefficient_law::{
     CoefficientLaw, FunctionalScale, Functionals, NODE_CHUNK_FUNCTIONALS,
 };
-use crate::survival::construction::SurvivalTimeBasisConfig;
+use crate::survival::construction::{SURVIVAL_TIME_FLOOR, SurvivalTimeBasisConfig};
 
 /// Rows a plug-in or closed-form pass takes together.
 pub(super) const ROW_CHUNK: usize = 512;
@@ -171,26 +171,29 @@ impl TimeDesign {
     }
 }
 
-/// The times a prediction reports, in the caller's order, with what a family tabulates at them.
+/// The times a prediction reports, in the caller's order, with what a family tabulates at them. At
+/// the origin `S = 1` and `H = h = 0` whatever the coefficients, so a cell there reads no time row.
 pub(super) enum ReportedTimes<T> {
-    /// Every row at every grid time. A time at or before the origin is not tabulated: there `S = 1`
-    /// and `H = h = 0` whatever the coefficients.
+    /// Every row at every grid time, of which the positive ones are tabulated.
     Grid {
         times: Vec<f64>,
         cells: Vec<Option<TimeIndex>>,
         rows: T,
     },
-    /// Every row at its own exit time.
-    OwnExit,
+    /// Every row at its own exit time, one cell each.
+    OwnExit(Vec<Option<TimeIndex>>),
 }
 
 impl<T> ReportedTimes<T> {
     pub(super) fn new(
         grid: Option<&[f64]>,
+        exit: &[f64],
         tabulate: impl FnOnce(&[f64]) -> Result<T, SurvivalPredictError>,
     ) -> Result<Self, SurvivalPredictError> {
         let Some(grid) = grid else {
-            return Ok(Self::OwnExit);
+            // `normalize_survival_time_pair` puts an exit at time 0 one floor after its entry.
+            let after_origin = |&t: &f64| (t > 2.0 * SURVIVAL_TIME_FLOOR).then_some(TimeIndex::OwnRow);
+            return Ok(Self::OwnExit(exit.iter().map(after_origin).collect()));
         };
         if grid.is_empty() {
             return Err(SurvivalPredictError::InvalidInput {
@@ -225,22 +228,22 @@ impl<T> ReportedTimes<T> {
     pub(super) fn columns(&self) -> usize {
         match self {
             Self::Grid { times, .. } => times.len(),
-            Self::OwnExit => 1,
+            Self::OwnExit(_) => 1,
         }
     }
 
     pub(super) fn times(&self, exit: &[f64]) -> Vec<f64> {
         match self {
             Self::Grid { times, .. } => times.clone(),
-            Self::OwnExit => exit.to_vec(),
+            Self::OwnExit(_) => exit.to_vec(),
         }
     }
 
-    /// Each reported column's place in [`Self::rows`], `None` at the origin.
-    pub(super) fn cells(&self) -> &[Option<TimeIndex>] {
+    /// The place in [`Self::rows`] of each column that data row `row` reports, `None` at the origin.
+    pub(super) fn cells(&self, row: usize) -> &[Option<TimeIndex>] {
         match self {
             Self::Grid { cells, .. } => cells,
-            Self::OwnExit => &[Some(TimeIndex::OwnRow)],
+            Self::OwnExit(cells) => std::slice::from_ref(&cells[row]),
         }
     }
 
@@ -248,7 +251,7 @@ impl<T> ReportedTimes<T> {
     pub(super) fn rows<'c>(&'c self, exit: &'c T) -> &'c T {
         match self {
             Self::Grid { rows, .. } => rows,
-            Self::OwnExit => exit,
+            Self::OwnExit(_) => exit,
         }
     }
 }
@@ -497,15 +500,15 @@ pub(super) fn integrate_cells<C, T: Sync>(
     + Sync,
 ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
     let (rows, columns) = plugin.survival.dim();
-    let own_exit = matches!(reported, ReportedTimes::OwnExit);
+    let own_exit = matches!(reported, ReportedTimes::OwnExit(_));
     let parts = map_row_chunks(rows, ROW_CHUNK.div_ceil(columns), |range| {
-        let count = range.len();
+        let (start, count) = (range.start, range.len());
         let chunk = chunk(range)?;
         (0..count)
             .map(|row| {
                 let own = cell(&chunk, row, None, band_level.filter(|_| own_exit))?;
                 let cells = reported
-                    .cells()
+                    .cells(start + row)
                     .iter()
                     .map(|time| match time {
                         None => Ok(CellPosterior::origin()),
