@@ -67,7 +67,8 @@ impl NoiseVariance {
 }
 
 /// A fit at its optimum, with a likelihood that is quadratic in the coefficients. `gram` and
-/// `response` are `G` and `XᵀWz`, both without the factor `1/φ`.
+/// `response` are `G` and `XᵀWz`, both without the factor `1/φ`. Penalties of fixed strength come
+/// after all others.
 pub struct QuadraticFit<'a> {
     pub gram: &'a Array2<f64>,
     pub response: &'a Array1<f64>,
@@ -120,7 +121,7 @@ fn column_squares(matrix: &Array2<f64>) -> Array1<f64> {
 impl QuadraticFit<'_> {
     /// What the uncertainty of the strengths adds to the covariance `φ̂H⁻¹`, with `φ̂ > 0`. `inverse` is
     /// `H⁻¹`, and `V_ρ = rho_covariance` is the covariance of `ln λ`, zero for a strength at its
-    /// limit.
+    /// limit. A strength behind its last row is fixed and has no average.
     ///
     /// A strength without an average keeps its part of the first-order correction `J·V_ρ·Jᵀ`. The
     /// coefficients are reported at their mode, so the average's distance from it belongs to their
@@ -136,11 +137,12 @@ impl QuadraticFit<'_> {
         let mut noise = at_fit;
         let mut correction = Array2::<f64>::zeros((p, p));
         let mut shift = Array1::<f64>::zeros(p);
-        let mut slopes = Array2::<f64>::zeros((p, self.strengths.len()));
+        let searched = rho_covariance.nrows();
+        let mut slopes = Array2::<f64>::zeros((p, searched));
         // The narrowed directions `V`, scaled so that the Hessian grows by `HV·VᵀH`, and `HV`.
         let mut narrowed = Array2::<f64>::zeros((p, 0));
         let mut images = Array2::<f64>::zeros((p, 0));
-        for (index, penalty) in self.penalties.iter().enumerate() {
+        for (index, penalty) in self.penalties.iter().enumerate().take(searched) {
             let columns = penalty.col_range.clone();
             let Some(mut average) = self.averaged_over(index)? else {
                 let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
