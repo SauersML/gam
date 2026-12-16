@@ -3490,6 +3490,7 @@ dependencies = [
  "gam-event-history",
  "gam-geometry",
  "gam-gpu",
+ "gam-identifiability",
  "gam-inference",
  "gam-linalg",
  "gam-math",
@@ -3558,6 +3559,7 @@ version = "0.3.157"
 dependencies = [
  "approx",
  "faer",
+ "gam-identifiability",
  "gam-linalg",
  "gam-problem",
  "gam-runtime",
@@ -3651,6 +3653,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gam-identifiability"
+version = "0.3.157"
+dependencies = [
+ "faer",
+ "gam-linalg",
+ "gam-problem",
+ "gam-workspace-hack",
+ "log",
+ "ndarray 0.17.2",
+ "rayon",
+]
+
+[[package]]
 name = "gam-inference"
 version = "0.3.157"
 dependencies = [
@@ -3733,6 +3748,7 @@ dependencies = [
  "gam-data",
  "gam-geometry",
  "gam-gpu",
+ "gam-identifiability",
  "gam-inference",
  "gam-linalg",
  "gam-linalg-test-support",

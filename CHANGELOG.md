@@ -17,8 +17,6 @@
   - A column that the solver cannot tell from the others is dropped by name, with the advice to
     centre or rescale the covariate. It does not refuse the fit.
 
-  The Rust crate `gam-identifiability` is now a module of `gam-custom-family`.
-
 - **A multi-block fit says when its outer curvature was not checked.** Some families return no
   second-order terms for a pair of length scales or warps that move two designs at once: survival
   location-scale models and flexible links among them. The missing terms used to count as zero. The

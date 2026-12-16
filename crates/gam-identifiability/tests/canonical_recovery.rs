@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use gam_custom_family::identifiability::canonical::{
+use gam_identifiability::canonical::{
     CanonicalSpecs, canonicalize_for_identifiability_with_operating_scalars,
     check_converged_identifiability,
 };

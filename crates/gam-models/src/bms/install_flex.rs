@@ -4,7 +4,7 @@ use super::family::{
 };
 use super::deviation_runtime::AnchorComponentTag;
 use super::*;
-use gam_custom_family::identifiability::residual::residualize_against_anchors;
+use gam_identifiability::residual::residualize_against_anchors;
 
 // Cross-block identifiability installs for flex (deviation) blocks. Both drop the
 // candidate directions that the anchor blocks reproduce in the row metric. They

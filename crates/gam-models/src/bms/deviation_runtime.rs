@@ -74,7 +74,7 @@ gam_linalg::impl_reason_error_boilerplate! {
 /// Installed cross-block flex block on the runtime.
 ///
 /// `anchor_correction` is the d × k matrix M of
-/// [`gam_custom_family::identifiability::residual::ResidualBlock`], and
+/// [`gam_identifiability::residual::ResidualBlock`], and
 /// `anchor_components` = the per-anchor predict-time tags (the parent
 /// predictor uses them to rebuild `n_row` at predict-time rows). The
 /// post-residualisation row evaluator is
@@ -953,7 +953,7 @@ impl DeviationRuntime {
     /// `design_at_training_with_residual`.
     pub(crate) fn install_compiled_flex_block(
         &mut self,
-        residual: gam_custom_family::identifiability::residual::ResidualBlock,
+        residual: gam_identifiability::residual::ResidualBlock,
         anchor_components: Vec<AnchorComponentTag>,
         n_train_at_training: Array2<f64>,
     ) -> Result<(), String> {
