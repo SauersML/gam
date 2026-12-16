@@ -1,4 +1,5 @@
 use gam_linalg::matrix::{DesignMatrix, FactorizedSystem, SymmetricMatrix};
+use gam_models::survival::location_scale::factorize_psd_covariance;
 use gam_problem::EstimationError;
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::ConstrainedPosteriorCorrection;
@@ -7,6 +8,7 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::array::from_fn;
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 pub enum PredictionCovarianceBackend<'a> {
     Dense(&'a Array2<f64>),
@@ -357,8 +359,10 @@ pub(crate) fn block_gradient(
 /// `G_a·V·G_bᵀ` at every row, for each covariance `V` of `covariances` and the `D` coefficient
 /// gradients `gradients(rows)` returns, one row per prediction row.
 ///
-/// Every variance is finite and non-negative: a negative one means `V` is not positive semidefinite
-/// along a prediction row, and reading it as zero would turn a posterior mean into the plug-in.
+/// Every variance is finite and non-negative. Where `V` is singular along a row its quadratic form
+/// rounds to either side of zero, so a row with a negative one is read from a factor of `V`. That
+/// refuses a `V` which is negative beyond its rounding: reading such a variance as zero would turn a
+/// posterior mean into the plug-in.
 pub fn rowwise_covariances<const D: usize>(
     covariances: &[&PredictionCovarianceBackend<'_>],
     n_rows: usize,
@@ -368,6 +372,7 @@ pub fn rowwise_covariances<const D: usize>(
         return Ok(Vec::new());
     };
     let chunk = prediction_chunk_rows(width, D, n_rows);
+    let factors: Vec<_> = covariances.iter().map(|_| OnceLock::new()).collect();
     let parts = (0..n_rows.div_ceil(chunk))
         .into_par_iter()
         .map(|part| {
@@ -387,7 +392,8 @@ pub fn rowwise_covariances<const D: usize>(
             }
             covariances
                 .iter()
-                .map(|covariance| {
+                .zip(&factors)
+                .map(|(covariance, factor)| {
                     let applied = covariance
                         .apply_columns(&columns)
                         .map_err(EstimationError::InvalidInput)?;
@@ -405,7 +411,7 @@ pub fn rowwise_covariances<const D: usize>(
                         }
                         sums
                     };
-                    Ok(from_fn(|a| {
+                    let mut entries: [[Array1<f64>; D]; D] = from_fn(|a| {
                         from_fn(|b| {
                             if a == b {
                                 product(a, a)
@@ -413,7 +419,29 @@ pub fn rowwise_covariances<const D: usize>(
                                 0.5 * (product(a, b) + product(b, a))
                             }
                         })
-                    }))
+                    });
+                    let negative: Vec<usize> = (0..count)
+                        .filter(|&row| (0..D).any(|a| entries[a][a][row] < 0.0))
+                        .collect();
+                    if negative.is_empty() {
+                        return Ok(entries);
+                    }
+                    let factor = factor
+                        .get_or_init(|| {
+                            let whole = covariance.apply_columns(&Array2::eye(width))?;
+                            factorize_psd_covariance(&whole, "the coefficient covariance")
+                        })
+                        .as_ref()
+                        .map_err(|error| EstimationError::InvalidInput(error.clone()))?;
+                    let roots = blocks.each_ref().map(|block| block.dot(factor));
+                    for row in negative {
+                        for (a, left) in roots.iter().enumerate() {
+                            for (b, right) in roots.iter().enumerate() {
+                                entries[a][b][row] = left.row(row).dot(&right.row(row));
+                            }
+                        }
+                    }
+                    Ok(entries)
                 })
                 .collect::<Result<Vec<[[Array1<f64>; D]; D]>, EstimationError>>()
         })
@@ -437,11 +465,10 @@ pub fn rowwise_covariances<const D: usize>(
         if let Some((row, value)) = values
             .iter()
             .enumerate()
-            .find(|&(_, &value)| !value.is_finite() || (a == b && value < 0.0))
+            .find(|(_, value)| !value.is_finite())
         {
             return Err(EstimationError::InvalidInput(format!(
-                "the projected prediction covariance[{a},{b}] at row {row} is {value}: the \
-                 coefficient covariance is not finite and positive semidefinite along this row"
+                "the projected prediction covariance[{a},{b}] at row {row} is {value}"
             )));
         }
     }
@@ -511,6 +538,26 @@ mod tests {
         let backend = PredictionCovarianceBackend::from_dense(&indefinite);
         let refused = rowwise_covariances(&[&backend], 1, |_| Ok([array![[0.0, 1.0]]]));
         assert!(refused.is_err());
+    }
+
+    /// Along a row in the null space of a covariance the variance is zero, whichever sign the
+    /// quadratic form rounds to.
+    #[test]
+    fn a_row_in_the_null_space_of_a_covariance_has_no_variance() {
+        let direction = array![[0.7], [-1.3], [0.4]];
+        let covariance = direction.dot(&direction.t());
+        let null = Array2::from_shape_fn((500, 3), |(row, column)| {
+            let (y, x) = (0.37 * row as f64).sin_cos();
+            [x, y, (1.3 * y - 0.7 * x) / 0.4][column]
+        });
+        let forms = (&null.dot(&covariance) * &null).sum_axis(ndarray::Axis(1));
+        assert!(forms.iter().any(|&form| form < 0.0), "no quadratic form rounds below zero");
+        let backend = PredictionCovarianceBackend::from_dense(&covariance);
+        let found = rowwise_covariances(&[&backend], null.nrows(), |rows| {
+            Ok([null.slice(s![rows, ..]).to_owned()])
+        })
+        .expect("a singular covariance is a covariance");
+        assert!(found[0][0][0].iter().all(|variance| (0.0..=1e-14).contains(variance)));
     }
 
     #[test]

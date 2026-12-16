@@ -17,7 +17,7 @@ pub(crate) fn symmetrize_and_clip_covariance(cov: &Array2<f64>) -> Array2<f64> {
 /// A factor `F` of a possibly singular covariance, `F·Fᵀ = covariance`, with one column per
 /// direction that carries variance, in ascending order of it. A Gaussian is then integrated over
 /// those standard-normal coordinates, without jitter and without inverting the covariance.
-pub(crate) fn factorize_psd_covariance(
+pub fn factorize_psd_covariance(
     covariance: &Array2<f64>,
     label: &str,
 ) -> Result<Array2<f64>, String> {

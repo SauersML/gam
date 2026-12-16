@@ -150,6 +150,7 @@ pub use error::*;
 pub(crate) use family::*;
 pub(crate) use fit::*;
 pub(crate) use moments::*;
+pub use moments::factorize_psd_covariance;
 pub(crate) use predict::*;
 pub(crate) use prepare::*;
 pub use residual_dist::*;
