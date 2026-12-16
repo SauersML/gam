@@ -269,23 +269,100 @@ impl ScaleSearch {
         ((above - below).abs() > resolution)
             .then(|| (below + (above - below) * up / (up - down)).exp())
     }
+}
 
-    /// Why the pair after the last pass may not be reported as a fit (#3544).
-    fn refuse(
-        &self,
-        quantity: &str,
-        relative_change: f64,
-        resolution: f64,
-        residual: f64,
-        band: f64,
-    ) -> EstimationError {
-        EstimationError::InvalidInput(format!(
-            "{quantity} did not reach its converged-η fixed point: after {} pass(es) β̂ is not \
-             stationary at the refreshed value (relative stationarity residual {residual:e} > \
-             certificate band {band:e}), and the last pass moved it by {relative_change:e} \
-             (estimator resolution {resolution:e})",
-            self.passes
-        ))
+/// Bring an estimated scale and the mean to the pair where each is the estimate at the other.
+///
+/// The inner solve holds the scale that it estimated at its first linear predictor. From a cold
+/// start that is the spread of the response about one common mean, not about the fitted one: a
+/// Gamma shape comes out less than half as large, a Beta precision 3 instead of 20. So the scale is
+/// estimated again at the converged predictor and the coefficients are read at it. While they aren't
+/// stationary there, the mean is solved at the next scale. The reported scale is therefore the
+/// estimate at the reported predictor, and weights, Hessian, covariance and deviance are read at it.
+///
+/// Only the reported fit does this. Inside the search for the smoothing parameters the scale is
+/// fixed: one that followed the residuals of each trial would reward oversmoothing.
+fn settle_scale(
+    model: &mut GamWorkingModel<'_>,
+    summary: &mut WorkingModelPirlsResult,
+    penalty: &PirlsPenalty,
+    options: &WorkingModelPirlsOptions,
+    log: &mut dyn FnMut(&WorkingModelIterationInfo),
+) -> Result<(), EstimationError> {
+    let Some(mut held) = model
+        .likelihood
+        .estimated_scale()
+        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
+    else {
+        return Ok(());
+    };
+    // A Beta precision and a negative-binomial θ are part of the mean score itself and are
+    // estimated without the degrees of freedom. The others multiply the whole data term.
+    let in_the_score = matches!(
+        model.likelihood.spec.response,
+        ResponseFamily::Beta { .. } | ResponseFamily::NegativeBinomial { .. }
+    );
+    let family = model.likelihood.spec.response.name();
+    let resolution = scale_estimator_resolution(model.y.len());
+    let mut search = ScaleSearch::new(options.max_iterations);
+    loop {
+        let edf = if in_the_score {
+            0.0
+        } else {
+            calculate_edf(&summary.state.hessian, penalty)?
+        };
+        let estimate = super::estimate_scale_from_eta(
+            &model.likelihood,
+            model.y,
+            summary.state.eta.as_ref(),
+            model.priorweights,
+            edf,
+        )?;
+        model.likelihood = model.likelihood.clone().with_estimated_scale(estimate);
+        let band = converged_eta_refresh_band(summary, options, resolution);
+        let reading = certify_converged_eta_scale(model, summary, options)?;
+        let residual = reading.relative_residual;
+        let certified = if in_the_score {
+            residual <= band
+        } else {
+            let relative_change = (estimate - held).abs() / held;
+            multiplier_refresh_certifies(residual, band, relative_change, resolution)
+        };
+        if certified {
+            install_certified_refresh(summary, options, reading.state, reading.residual);
+            return Ok(());
+        }
+        let next = search.next_scale(held, estimate, resolution);
+        let refused = |to: f64, reason: String| EstimationError::ScaleDidNotSettle {
+            family,
+            passes: search.passes,
+            from: held,
+            to,
+            reason,
+        };
+        let Some(next) = next else {
+            let reason = format!(
+                "the coefficients are not stationary there (relative residual {residual:e}, \
+                 certificate {band:e})"
+            );
+            return Err(refused(estimate, reason));
+        };
+        // The next estimate is read off the residuals of this solve, so it has to end at a minimum.
+        // A response without dispersion around the fitted mean shows here: with a Beta precision of
+        // 1e12 the mean interpolates it and the step search is exhausted.
+        model.likelihood = model.likelihood.clone().with_estimated_scale(next);
+        let solved = runworking_model_pirls(model, summary.beta.clone(), options, Some(&mut *log));
+        let unsolved = |ended: &str| {
+            refused(next, format!("the mean solve there ended with '{ended}'"))
+        };
+        *summary = solved.map_err(|error| unsolved(&error.to_string()))?;
+        if !matches!(
+            summary.status,
+            PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum
+        ) {
+            return Err(unsolved(summary.status.label()));
+        }
+        held = next;
     }
 }
 
@@ -1282,575 +1359,14 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         Some(&mut iteration_logger),
     )?;
 
-    // ── Gamma dispersion: re-estimate the shape at the *converged* η (#678) ──
-    //
-    // The inner LM solve estimates the Gamma shape ν = 1/φ **once** from the
-    // warm-start η and freezes it for the rest of the solve (see the
-    // `gamma_shape_locked` doc on `GamWorkingModel`): holding ν fixed keeps the
-    // product φ·λ — and hence the penalized argmin β̂ — a stationary LM target,
-    // so the gain ratio compares one objective. That lock is correct *within* a
-    // solve, but it pins ν to whatever η the solve started from. When the fit
-    // cold-starts (the final dedicated fit at the converged ρ passes
-    // `warm_start_beta = None`, and the first outer eval starts from a default guess),
-    // that warm-start η has not yet captured the mean structure; the leftover
-    // spread of μ inflates the Gamma deviance term `mean[y/μ − ln(y/μ) − 1]` and
-    // biases ν **down** (φ up) by >2× whenever μ varies appreciably. The mean
-    // surface still converges (β̂ is essentially scale-free here), but the frozen
-    // ν that survives into `UnifiedFitResult::dispersion_phi()` — and from there
-    // into every coefficient SE `Vb = H⁻¹·φ̂`, prediction interval, and
-    // observation-noise interval — is the early, mean-spread-contaminated value.
-    //
-    // Fix: after the solve converges, re-estimate ν at the converged η. If it
-    // moved, re-solve β (warm-started, ν held fixed at the refreshed value) and
-    // repeat, driving the pair (β, ν) to their joint fixed point at the current
-    // λ. At convergence the reported dispersion is the Gamma shape that makes
-    // the Laplace marginal likelihood stationary at the converged mean (the
-    // profile score less the edf/(2ν) charge of −½ log|H|, #4075), and the final
-    // working state — `finalweights`, the penalized Hessian, the deviance, μ —
-    // is rebuilt with that same ν, so `Vb = H⁻¹·φ̂` stays internally consistent.
-    // Warm-started solves (every REML cost eval) already sit near the converged
-    // η, so the first refresh check confirms ν and exits without a re-solve; the
-    // added cost there is a single O(n) shape evaluation plus the one
-    // working-state read that certifies β̂ at the reported ν.
-    let gamma_scale = working_model
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    if refine_dispersion_at_converged_eta
-        && matches!(
-            gamma_scale,
-            ResolvedLikelihoodScale::Gamma {
-                estimated: true,
-                ..
-            }
-        )
-    {
-        // The search runs until the reported pair certifies
-        // (`converged_eta_refresh_band`) or `ScaleSearch` has no further scale.
-        let resolution = scale_estimator_resolution(y.len());
-        let mut search = ScaleSearch::new(options.max_iterations);
-        loop {
-            // The shape is the stationary point of the Laplace marginal
-            // likelihood at fixed λ, whose −½ log|H| term charges the edf of
-            // the mean model (#4075); the edf is read off the current Hessian.
-            let mean_model_edf =
-                calculate_edf(&working_summary.state.hessian, &penalty_active)?;
-            let refreshed_shape = super::estimate_gamma_shape_from_eta(
-                &working_model.likelihood.spec.link,
-                y,
-                working_summary.state.eta.as_ref(),
-                priorweights,
-                mean_model_edf,
-            )?;
-            let prior_shape = working_model
-                .likelihood
-                .resolved_gamma_shape()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let relative_change = (refreshed_shape - prior_shape).abs() / prior_shape;
-            // Install the refreshed shape and hold it fixed for any re-solve so
-            // the LM objective stays stationary (the lock is *re-armed*, not
-            // released — the seed-from-warm-start branch in `update_with_curvature`
-            // must not overwrite this deliberately chosen value). Because this
-            // assignment evaluated the shape at the *current* converged η and no
-            // re-solve follows it on the exit paths below, the reported shape
-            // always equals `estimate_gamma_shape_from_eta(final_eta)` — the
-            // self-consistency invariant the in-module Gamma unit test checks.
-            working_model.likelihood = working_model
-                .likelihood
-                .clone()
-                .with_gamma_shape(refreshed_shape);
-            working_model.gamma_shape_locked = true;
-            // Read the reported coefficients at the shape just installed. The
-            // shape rescales the data term of the penalized objective
-            // `k·D(β) + βᵀS_λβ`, so a shape that moved leaves β̂ off-stationary
-            // by `|k_new/k_old − 1|·‖S_λβ̂‖`; that residual is not predicted
-            // here, it is read off the rebuilt gradient.
-            let band = converged_eta_refresh_band(&working_summary, &options, resolution);
-            let reading =
-                certify_converged_eta_scale(&mut working_model, &working_summary, &options)?;
-            if multiplier_refresh_certifies(reading.relative_residual, band, relative_change, resolution)
-            {
-                // β̂ is stationary at the reported shape to the band this solve
-                // certified it at, and the state just read — weights, Hessian,
-                // deviance, and through them `Vb = H⁻¹` and the EDF — was built
-                // at that same shape. Report it.
-                install_certified_refresh(
-                    &mut working_summary,
-                    &options,
-                    reading.state,
-                    reading.residual,
-                );
-                break;
-            }
-            let Some(next) = search.next_scale(prior_shape, refreshed_shape, resolution) else {
-                return Err(search.refuse(
-                    "Gamma shape",
-                    relative_change,
-                    resolution,
-                    reading.relative_residual,
-                    band,
-                ));
-            };
-            working_model.likelihood = working_model.likelihood.clone().with_gamma_shape(next);
-            // The shape moved: re-solve β at the corrected shape, warm-started
-            // at the converged β, so the final working state is rebuilt with the
-            // refreshed ν.
-            working_summary = runworking_model_pirls(
-                &mut working_model,
-                working_summary.beta.clone(),
-                &options,
-                Some(&mut iteration_logger),
-            )?;
-        }
-    }
-
-    // ── Tweedie dispersion φ: re-estimate at the *converged* η (#771) ─────────
-    //
-    // Identical in spirit to the Gamma-shape refresh above: the inner LM solve
-    // estimates φ **once** from the warm-start η and freezes it (the
-    // `tweedie_phi_locked` lock), keeping the product φ·λ — and hence β̂ — a
-    // stationary LM target. φ enters only the working weight `prior·μ^{2−p}/φ`
-    // and not the working response, so (like the Gamma shape, and unlike the
-    // Beta precision which couples through the digamma mean score) the mean
-    // surface is essentially scale-free and β̂ barely moves when φ is corrected.
-    // But the frozen warm-start φ is the value that survives into
-    // `FitInference::dispersion` and the covariance `Vb = H⁻¹` (whose √φ scaling
-    // lives in the weight); at a cold-started η ≈ 0 the Pearson residuals carry
-    // the *marginal* spread of y, biasing the estimate. Re-estimating at the
-    // converged η — re-solving β only if φ moved materially — drives (β, φ) to
-    // their joint fixed point, so the reported φ is the converged-mean Pearson
-    // estimate and the final weights/Hessian/SE are internally consistent with
-    // it. Held OFF inside the REML λ search (the flag), φ is refreshed only at
-    // the reported fit, so it cannot couple to the smoothing parameter.
-    let tweedie_scale = working_model
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    if refine_dispersion_at_converged_eta
-        && matches!(
-            tweedie_scale,
-            ResolvedLikelihoodScale::Tweedie {
-                estimated: true,
-                ..
-            }
-        )
-    {
-        if let ResponseFamily::Tweedie { p } = working_model.likelihood.spec.response {
-            // Same rule as the Gamma shape above: the pass is bought by the
-            // certificate, not by a count.
-            let resolution = scale_estimator_resolution(y.len());
-            let mut search = ScaleSearch::new(options.max_iterations);
-            loop {
-                // Pearson moment on the residual degrees of freedom n₊ − edf
-                // (#4075), with the edf of the current converged mean model.
-                let mean_model_edf =
-                    calculate_edf(&working_summary.state.hessian, &penalty_active)?;
-                let refreshed_phi = super::estimate_tweedie_phi_from_eta(
-                    y,
-                    working_summary.state.eta.as_ref(),
-                    priorweights,
-                    p,
-                    mean_model_edf,
-                )?;
-                let prior_phi = working_model
-                    .likelihood
-                    .resolved_tweedie_phi()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                let relative_change = (refreshed_phi - prior_phi).abs() / prior_phi;
-                // Install the refreshed φ (the scale metadata the working weight
-                // reads via `fixed_phi()`) and re-arm the lock so a following
-                // re-solve does not overwrite this converged-η value. Because the
-                // exit paths below evaluate φ at the *current* η with no following
-                // re-solve, the reported φ always equals
-                // `estimate_tweedie_phi_from_eta(final_eta)`.
-                working_model.likelihood = working_model
-                    .likelihood
-                    .clone()
-                    .with_tweedie_phi(refreshed_phi);
-                working_model.tweedie_phi_locked = true;
-                // φ rescales the effective penalty, so a φ that moved leaves β̂
-                // off-stationary; read how far at the installed φ.
-                let band = converged_eta_refresh_band(&working_summary, &options, resolution);
-                let reading =
-                    certify_converged_eta_scale(&mut working_model, &working_summary, &options)?;
-                if multiplier_refresh_certifies(
-                    reading.relative_residual,
-                    band,
-                    relative_change,
-                    resolution,
-                ) {
-                    install_certified_refresh(
-                        &mut working_summary,
-                        &options,
-                        reading.state,
-                        reading.residual,
-                    );
-                    break;
-                }
-                let Some(next) = search.next_scale(prior_phi, refreshed_phi, resolution) else {
-                    return Err(search.refuse(
-                        "Tweedie dispersion φ",
-                        relative_change,
-                        resolution,
-                        reading.relative_residual,
-                        band,
-                    ));
-                };
-                working_model.likelihood = working_model.likelihood.clone().with_tweedie_phi(next);
-                // φ moved materially: re-solve β at the corrected φ, warm-started
-                // at the converged β, so the final working state is rebuilt with
-                // the refreshed φ.
-                working_summary = runworking_model_pirls(
-                    &mut working_model,
-                    working_summary.beta.clone(),
-                    &options,
-                    Some(&mut iteration_logger),
-                )?;
-            }
-        }
-    }
-
-    // ── Gaussian (non-identity link) / inverse Gaussian dispersion φ ─────────
-    //
-    // The same converged-η refresh as the Tweedie φ above, with the scale that
-    // makes the Laplace marginal likelihood stationary at fixed λ,
-    // `φ̂ = Σ wᵢ dᵢ / (n₊ − edf)` (#4075), in place of the Pearson moment. As in
-    // every converged-η refresh, the reported φ must be the estimate at the
-    // reported η, with β̂ stationary there.
-    if refine_dispersion_at_converged_eta
-        && matches!(
-            working_model
-                .likelihood
-                .resolved_scale()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?,
-            ResolvedLikelihoodScale::Dispersion {
-                estimated: true,
-                ..
-            }
-        )
-    {
-        let resolution = scale_estimator_resolution(y.len());
-        let mut search = ScaleSearch::new(options.max_iterations);
-        loop {
-            let mean_model_edf =
-                calculate_edf(&working_summary.state.hessian, &penalty_active)?;
-            let refreshed_phi = super::estimate_dispersion_phi_from_eta(
-                &working_model.likelihood.spec.response,
-                &working_model.likelihood.spec.link,
-                y,
-                working_summary.state.eta.as_ref(),
-                priorweights,
-                mean_model_edf,
-            )?;
-            let prior_phi = working_model
-                .likelihood
-                .resolved_dispersion_phi()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let relative_change = (refreshed_phi - prior_phi).abs() / prior_phi;
-            working_model.likelihood = working_model
-                .likelihood
-                .clone()
-                .with_dispersion_phi(refreshed_phi);
-            working_model.dispersion_phi_locked = true;
-            let band = converged_eta_refresh_band(&working_summary, &options, resolution);
-            let reading =
-                certify_converged_eta_scale(&mut working_model, &working_summary, &options)?;
-            if multiplier_refresh_certifies(reading.relative_residual, band, relative_change, resolution)
-            {
-                install_certified_refresh(
-                    &mut working_summary,
-                    &options,
-                    reading.state,
-                    reading.residual,
-                );
-                break;
-            }
-            let Some(next) = search.next_scale(prior_phi, refreshed_phi, resolution) else {
-                return Err(search.refuse(
-                    "dispersion φ",
-                    relative_change,
-                    resolution,
-                    reading.relative_residual,
-                    band,
-                ));
-            };
-            working_model.likelihood = working_model.likelihood.clone().with_dispersion_phi(next);
-            working_summary = runworking_model_pirls(
-                &mut working_model,
-                working_summary.beta.clone(),
-                &options,
-                Some(&mut iteration_logger),
-            )?;
-        }
-    }
-
-    // ── Beta precision φ: re-estimate at the *converged* η and drive (β, φ) to
-    //    their joint fixed point (#769) ──────────────────────────────────────
-    //
-    // Like the Gamma shape above, the inner LM solve estimates φ **once** from
-    // the warm-start η and freezes it for the rest of the solve (the
-    // `beta_phi_locked` doc on `GamWorkingModel`): holding φ fixed keeps the
-    // penalized argmin β̂ a stationary LM target so the gain ratio compares one
-    // objective. But that lock pins φ to whatever η the solve started from, and
-    // for the final dedicated fit at the converged ρ the warm-start is the cold
-    // default guess (η ≈ 0, μ ≈ 0.5 everywhere). At the null predictor the
-    // Pearson residuals `(y−μ)²/(μ(1−μ))` capture the full *marginal* spread of
-    // y rather than its *conditional* spread, so the moment estimator
-    // `1+φ = Σw / Σ w·s` returns a precision far too small (≈3 when the truth is
-    // ≈20 here).
-    //
-    // Crucially — and unlike the Gamma shape — φ does **not** factor out of the
-    // Beta mean score. With the logit link the score for β is
-    //     ∂ℓ/∂β = φ · Σᵢ xᵢ (y*ᵢ − μ*ᵢ),   y*ᵢ = logit(yᵢ),
-    //     μ*ᵢ = ψ(μᵢφ) − ψ((1−μᵢ)φ),
-    // so the root β̂ depends on φ through the digamma terms. A φ that is too
-    // small shrinks every fitted coefficient toward zero. So this refresh is not
-    // cosmetic (as it is for Gamma): the re-solve is what *recovers the mean*.
-    //
-    // Fix: after the cold solve converges, re-estimate φ at the converged η,
-    // re-solve β at the corrected φ (warm-started), and repeat. This is the
-    // betareg alternating mean-fit ↔ φ-estimate scheme; the moment estimator is
-    // a strong contraction once the mean has any structure, so the pair settles
-    // once the climb out of the cold φ is over. Held OFF inside the REML λ search (see the flag
-    // doc), φ is refreshed only here at the reported fit, so it cannot couple to
-    // the smoothing parameter and reward over-smoothing. As with Gamma, every
-    // exit path installs φ evaluated at the *current* η with no following
-    // re-solve, so the reported φ (which flows into `EstimatedBetaPhi`, the
-    // embedded `Beta { phi }`, `dispersion`, and every SE) always equals
-    // `estimate_beta_phi_from_eta(final_eta)`.
-    let beta_scale = working_model
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    if refine_dispersion_at_converged_eta
-        && matches!(
-            beta_scale,
-            ResolvedLikelihoodScale::BetaPrecision {
-                estimated: true,
-                ..
-            }
-        )
-    {
-        // The mean moves between passes (φ feeds back through the digamma
-        // score), so φ may climb for some passes before it settles.
-        let resolution = scale_estimator_resolution(y.len());
-        let mut search = ScaleSearch::new(options.max_iterations);
-        let mut refresh_pass = 0_usize;
-        loop {
-            refresh_pass += 1;
-            let refreshed_phi = super::estimate_beta_phi_from_eta(
-                y,
-                working_summary.state.eta.as_ref(),
-                priorweights,
-            )?;
-            let prior_phi = working_model
-                .likelihood
-                .resolved_beta_precision()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let relative_change = (refreshed_phi - prior_phi).abs() / prior_phi;
-            // Install the refreshed φ (updates BOTH the `Beta { phi }` family
-            // variant every weight/deviance expression reads and the
-            // `EstimatedBetaPhi` scale metadata) and re-arm the lock so a
-            // following re-solve's `update_with_curvature` does not overwrite
-            // this deliberately chosen value with a fresh cold estimate.
-            working_model.likelihood = working_model
-                .likelihood
-                .clone()
-                .with_beta_phi(refreshed_phi);
-            working_model.beta_phi_locked = true;
-            // φ enters the digamma mean score, so the residual it induces is not
-            // a rescaling of the penalty and cannot be predicted from the
-            // penalty gradient the way the Gamma and Tweedie ones can. It is
-            // READ: one working-state evaluation at the unchanged β̂ under the
-            // installed φ gives the exact β-score there, and the same KKT
-            // certificate decides.
-            let band = converged_eta_refresh_band(&working_summary, &options, resolution);
-            let reading =
-                certify_converged_eta_scale(&mut working_model, &working_summary, &options)?;
-            if reading.relative_residual <= band {
-                // β̂ is stationary at the reported φ to the band this solve
-                // certified it at, and the state just read — weights, Hessian,
-                // deviance, and through them `Vb = H⁻¹` and the EDF — was built
-                // at that same φ. Report it.
-                install_certified_refresh(
-                    &mut working_summary,
-                    &options,
-                    reading.state,
-                    reading.residual,
-                );
-                break;
-            }
-            let Some(next) = search.next_scale(prior_phi, refreshed_phi, resolution) else {
-                return Err(search.refuse(
-                    "Beta precision φ",
-                    relative_change,
-                    resolution,
-                    reading.relative_residual,
-                    band,
-                ));
-            };
-            working_model.likelihood = working_model.likelihood.clone().with_beta_phi(next);
-            // φ moved materially: re-solve β at the corrected φ, warm-started at
-            // the converged β, so the mean is refit under the better precision
-            // and the final working state is rebuilt consistently.
-            //
-            // Every pass of the alternation must land AT A MINIMUM of the mean
-            // objective. The moment estimate reads the Pearson residuals of
-            // whatever η the re-solve returned; continuing from a mean that
-            // exhausted its step search or its iteration budget feeds the next
-            // pass a precision that no minimum produced. Measured on a
-            // noise-free logistic response (`beta_regression_fits_clean_
-            // monotone_separation_prone` before its fixture carried
-            // dispersion): φ ran 1.1 → 6.4 → 50 → 1.6e3 → 1.4e6 → 1.0e12, the
-            // re-solve at 1.0e12 ended `LM step search exhausted`, the loop still
-            // refreshed φ from that η to 5.1e23, and the fit died inside the next
-            // P-IRLS with `did not converge within 300 iterations, gradient
-            // 9.5e12` — a message about the wrong object. A fixed λ rescales
-            // nothing when φ grows, so the effective penalty λ/φ vanishes, the
-            // mean interpolates, the residuals collapse and φ has no finite
-            // fixed point: that is the fact to report, at the pass where it
-            // became measurable.
-            //
-            // `StalledAtValidMinimum` continues the alternation: it is the
-            // objective-resolution exit of a mean that IS at its minimum (the
-            // deviance is ∝ φ, so at a large finite φ the strict certificate is
-            // routinely out of the objective's floating-point reach), and the
-            // same fixture with dispersion reached φ ≈ 1.5e5 through exactly
-            // such passes before its next pass converged. Whether the FINAL
-            // mean is certified is fit assembly's own gate, unchanged here.
-            let deviance_at_prior = working_summary.state.deviance;
-            let refused = |inner_status: String| {
-                EstimationError::BetaPrecisionRefinementDidNotConverge {
-                    passes: refresh_pass,
-                    prior_phi,
-                    refreshed_phi,
-                    deviance: deviance_at_prior,
-                    inner_status,
-                }
-            };
-            working_summary = match runworking_model_pirls(
-                &mut working_model,
-                working_summary.beta.clone(),
-                &options,
-                Some(&mut iteration_logger),
-            ) {
-                Ok(summary) => summary,
-                Err(inner) => return Err(refused(inner.to_string())),
-            };
-            if !matches!(
-                working_summary.status,
-                PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum
-            ) {
-                return Err(refused(working_summary.status.label().to_string()));
-            }
-        }
-    }
-
-    // ── Negative-Binomial overdispersion θ: re-estimate at the *converged* η and
-    //    drive (β, θ) to their joint fixed point (#802) ───────────────────────
-    //
-    // Identical in spirit to the Beta-precision refresh above. The inner LM solve
-    // estimates θ **once** from the warm-start η and freezes it (the
-    // `negbin_theta_locked` lock), keeping the penalized argmin β̂ a stationary LM
-    // target. But that lock pins θ to whatever η the solve started from, and for
-    // the final dedicated fit at the converged ρ the warm-start is the cold
-    // default guess (η ≈ 0). At the null predictor the Pearson residuals carry
-    // the *marginal* spread of y rather than its *conditional* spread, biasing
-    // the moment seed — and the frozen θ is what survives into the working weight
-    // `W = μθ/(θ+μ)`, the covariance `Vb = H⁻¹` (whose overdispersion scaling
-    // lives in that weight, not a post-hoc multiply), and every reported SE /
-    // interval / `generate` draw.
-    //
-    // Like the Beta precision — and unlike the scale-free Gamma shape / Tweedie φ
-    // — θ enters the NB2 working *response*, not only the weight, so re-solving β
-    // under the corrected θ is not cosmetic: it recovers the mean under the right
-    // variance function. Re-estimating at the converged η, re-solving β
-    // (warm-started), and repeating drives (β, θ) to their joint maximum-
-    // likelihood fixed point. Held OFF inside the REML λ search (the flag), θ is
-    // refreshed only here at the reported fit, so it cannot couple to the
-    // smoothing parameter. Every exit path installs θ evaluated at the *current*
-    // η with no following re-solve, so the reported θ (which flows into the
-    // embedded `NegativeBinomial { theta }`, the `EstimatedNegBinTheta` scale
-    // metadata, the predictive-interval variance, and every SE) always equals
-    // `estimate_negbin_theta_from_eta(final_eta)`.
-    let negbin_scale = working_model
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    if refine_dispersion_at_converged_eta
-        && matches!(
-            negbin_scale,
-            ResolvedLikelihoodScale::NegativeBinomial {
-                estimated: true,
-                ..
-            }
-        )
-    {
-        // θ feeds back through the working response, so — like the Beta
-        // precision and unlike the scale-free Gamma shape — it may climb for some
-        // passes before it settles.
-        let resolution = scale_estimator_resolution(y.len());
-        let mut search = ScaleSearch::new(options.max_iterations);
-        loop {
-            let refreshed_theta = super::estimate_negbin_theta_from_eta(
-                y,
-                working_summary.state.eta.as_ref(),
-                priorweights,
-            )?;
-            let prior_theta = working_model
-                .likelihood
-                .resolved_negbin_theta()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let relative_change = (refreshed_theta - prior_theta).abs() / prior_theta;
-            // Install the refreshed θ (updates BOTH the `NegativeBinomial { theta }`
-            // family variant every weight/deviance expression reads and the
-            // `EstimatedNegBinTheta` scale metadata) and re-arm the lock so a
-            // following re-solve's `update_with_curvature` does not overwrite this
-            // deliberately chosen value with a fresh cold estimate.
-            working_model.likelihood = working_model
-                .likelihood
-                .clone()
-                .with_negbin_theta(refreshed_theta);
-            working_model.negbin_theta_locked = true;
-            // θ enters the NB2 working response, so its induced residual is read
-            // off a working-state evaluation at the unchanged β̂, not predicted
-            // from the penalty gradient.
-            let band = converged_eta_refresh_band(&working_summary, &options, resolution);
-            let reading =
-                certify_converged_eta_scale(&mut working_model, &working_summary, &options)?;
-            if reading.relative_residual <= band {
-                // β̂ is stationary at the reported θ to the band this solve
-                // certified it at, and the state just read — weights, Hessian,
-                // deviance, and through them `Vb = H⁻¹` and the EDF — was built
-                // at that same θ. Report it.
-                install_certified_refresh(
-                    &mut working_summary,
-                    &options,
-                    reading.state,
-                    reading.residual,
-                );
-                break;
-            }
-            let Some(next) = search.next_scale(prior_theta, refreshed_theta, resolution) else {
-                return Err(search.refuse(
-                    "negative-binomial θ",
-                    relative_change,
-                    resolution,
-                    reading.relative_residual,
-                    band,
-                ));
-            };
-            working_model.likelihood = working_model.likelihood.clone().with_negbin_theta(next);
-            // θ moved materially: re-solve β at the corrected θ, warm-started at
-            // the converged β, so the mean is refit under the better variance
-            // function and the final working state is rebuilt consistently.
-            working_summary = runworking_model_pirls(
-                &mut working_model,
-                working_summary.beta.clone(),
-                &options,
-                Some(&mut iteration_logger),
-            )?;
-        }
+    if refine_dispersion_at_converged_eta {
+        settle_scale(
+            &mut working_model,
+            &mut working_summary,
+            &penalty_active,
+            &options,
+            &mut iteration_logger,
+        )?;
     }
 
     // Candidate screens and a rejected post-loop polish are speculative

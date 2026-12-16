@@ -2468,7 +2468,7 @@ where
             let rho_gradient = joint_eval.gradient;
             let joint_bundle = reml_state.obtain_eval_bundle(&final_rho)?;
             pirls_res = joint_bundle.pirls_result.as_ref().clone();
-            pirls_res.likelihood = cfg.likelihood.clone().with_negbin_theta(theta);
+            pirls_res.likelihood = cfg.likelihood.clone().with_estimated_scale(theta);
 
             let final_eta = pirls_res.final_eta.to_owned();
             let theta_profile =
@@ -4588,12 +4588,12 @@ where
     // parameter directly (`NegativeBinomial { theta }`, `Beta { phi }`), the
     // PIRLS deviance/log-likelihood arms read it off that variant, and the inner
     // solve updated the family variant in lock-step with the scale metadata via
-    // `with_negbin_theta` / `with_beta_phi`. But `opts.family` is the *seed* spec
+    // `with_estimated_scale`. But `opts.family` is the *seed* spec
     // (θ/φ at their construction defaults), so cloning it and stopping there would
     // ship the seed dispersion in the saved model while `likelihood_scale` carries
     // the fitted value — the two views diverge and the kernel reads the seed.
     // Threading the fitted dispersion back onto the reported family restores the
-    // `with_negbin_theta` / `with_beta_phi` invariant (family variant ⇔ scale
+    // `with_estimated_scale` invariant (family variant ⇔ scale
     // metadata are two synchronized views of one estimated parameter) in the
     // terminal output, so every consumer — the diagnose AIC/PSIS-LOO kernel
     // included — sees the data's dispersion instead of the seed.

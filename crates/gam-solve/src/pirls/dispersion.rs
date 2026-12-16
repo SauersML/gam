@@ -554,6 +554,34 @@ pub(crate) fn estimate_dispersion_phi_from_eta(
     }
 }
 
+/// The estimate of the likelihood's scale at the linear predictor `eta`: the Gamma shape, the Beta
+/// precision, the negative-binomial `θ` or the dispersion `φ`. `mean_model_edf` is what the mean
+/// model spends; the Beta precision and `θ` do not charge it.
+pub(crate) fn estimate_scale_from_eta(
+    likelihood: &GlmLikelihoodSpec,
+    y: ArrayView1<'_, f64>,
+    eta: &Array1<f64>,
+    priorweights: ArrayView1<'_, f64>,
+    mean_model_edf: f64,
+) -> Result<f64, EstimationError> {
+    let link = &likelihood.spec.link;
+    match &likelihood.spec.response {
+        ResponseFamily::Gamma => {
+            estimate_gamma_shape_from_eta(link, y, eta, priorweights, mean_model_edf)
+        }
+        ResponseFamily::Tweedie { p } => {
+            estimate_tweedie_phi_from_eta(y, eta, priorweights, *p, mean_model_edf)
+        }
+        ResponseFamily::Beta { .. } => estimate_beta_phi_from_eta(y, eta, priorweights),
+        ResponseFamily::NegativeBinomial { .. } => {
+            estimate_negbin_theta_from_eta(y, eta, priorweights)
+        }
+        response => {
+            estimate_dispersion_phi_from_eta(response, link, y, eta, priorweights, mean_model_edf)
+        }
+    }
+}
+
 #[cfg(test)]
 mod gamma_tweedie_profile_math_tests {
     use super::*;
