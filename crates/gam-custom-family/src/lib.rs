@@ -161,7 +161,7 @@ pub(crate) use covariance::*;
 // through (#2912), and the corrected pair a fit's parts carry. Surface them publicly (the `pub(crate) use covariance::*` glob
 // above keeps them crate-internal).
 pub use covariance::{
-    SmoothingCorrected, first_order_smoothing_correction,
+    SmoothingCorrected, first_order_smoothing_correction, identified_theta_covariance,
     projected_linear_constraint_stationarity_vector,
 };
 pub use fit::*;

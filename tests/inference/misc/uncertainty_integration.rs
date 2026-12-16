@@ -92,7 +92,7 @@ fn noiseless_gaussian_smoothing_correction_is_a_valid_covariance_2490() {
     }
 
     let first_order = fit
-        .smoothing_correction()
+        .smoothing_correction_first_order()
         .expect("fixture must exercise the first-order smoothing correction");
     assert_eq!(first_order.dim(), (p, p));
     assert!(first_order.iter().all(|value| value.is_finite()));

@@ -189,6 +189,8 @@ mod per_term_edf_tests {
                 edf_total,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
+                smoothing_correction_first_order: None,
+                smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
                 reparam_qs: None,
@@ -255,6 +257,8 @@ mod per_term_edf_tests {
                 edf_total: p as f64,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
+                smoothing_correction_first_order: None,
+                smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
                 reparam_qs: None,
@@ -2489,6 +2493,9 @@ pub enum SmoothingCorrectionMethod {
         active_rank: usize,
         rho_dimension: usize,
     },
+    /// The first-order correction with each parameter's own part exchanged for the average over it
+    /// ([`crate::strength_average`]).
+    AveragedOverStrengths { rho_dimension: usize },
 }
 
 /// Why a fit that selected smoothing parameters retains no smoothing-uncertainty correction.
@@ -2610,6 +2617,11 @@ pub struct FitInference {
     /// `smoothing_correction_factorized`. Required whenever either is present;
     /// `None` means no correction was retained.
     pub smoothing_correction_method: Option<SmoothingCorrectionMethod>,
+    /// The first-order correction beside a published average, which the corrected degrees of
+    /// freedom need. `None` where the published correction is itself first order: read it
+    /// through [`UnifiedFitResult::smoothing_correction_first_order`].
+    pub smoothing_correction_first_order: Option<Array2<f64>>,
+    pub smoothing_correction_method_first_order: Option<SmoothingCorrectionMethod>,
     /// The typed reason a fit that selected smoothing parameters publishes no
     /// `beta_covariance_corrected`. `None` whenever the corrected covariance is published, in
     /// full or as the factorized branch's `smoothing_correction_factorized` (#3283), or the fit
@@ -3284,6 +3296,8 @@ mod assembly_inner_status_gate_tests {
                 edf_total: 1.0,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
+                smoothing_correction_first_order: None,
+                smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(hessian),
                 reparam_qs: None,
@@ -4505,6 +4519,13 @@ impl WorkingGeometry {
 }
 
 impl FitInference {
+    /// Every correction the fit holds, for a change of coordinates or of units.
+    pub fn smoothing_corrections_mut(&mut self) -> impl Iterator<Item = &mut Array2<f64>> {
+        [&mut self.smoothing_correction, &mut self.smoothing_correction_first_order]
+            .into_iter()
+            .flatten()
+    }
+
     pub fn validate_numeric_finiteness(&self) -> Result<(), EstimationError> {
         ensure_finite_scalar_estimation("fit_result.edf_total", self.edf_total)?;
         validate_all_finite_estimation(
@@ -4572,6 +4593,12 @@ impl FitInference {
         }
         if let Some(v) = self.smoothing_correction.as_ref() {
             validate_all_finite_estimation("fit_result.smoothing_correction", v.iter().copied())?;
+        }
+        if let Some(v) = self.smoothing_correction_first_order.as_ref() {
+            validate_all_finite_estimation(
+                "fit_result.smoothing_correction_first_order",
+                v.iter().copied(),
+            )?;
         }
         if let Some(v) = self.reparam_qs.as_ref() {
             validate_all_finite_estimation("fit_result.reparam_qs", v.iter().copied())?;
@@ -5958,6 +5985,10 @@ impl UnifiedFitResult {
                     "frequentist covariance",
                 ),
                 (&mut inference.smoothing_correction, "smoothing correction"),
+                (
+                    &mut inference.smoothing_correction_first_order,
+                    "first-order smoothing correction",
+                ),
             ] {
                 if let Some(matrix) = slot.take() {
                     *slot = Some(push_forward(&matrix, label)?);
@@ -6074,12 +6105,9 @@ impl UnifiedFitResult {
         Ok((precision, lift))
     }
 
-    /// Smoothing-parameter uncertainty covariance contribution `J·Var(ρ)·Jᵀ`
-    /// in coefficient space, on the same dispersion scale as the conditional
-    /// covariance `Vb = φ·H⁻¹`. This is the exact ρ-uncertainty term assembled
-    /// from the IFT `dβ̂/dρ` and the outer Hessian at the fit optimum; the
-    /// model-comparison machinery divides it by `φ` to recover the H⁻¹-scale
-    /// ρ-covariance needed for the Wood–Pya–Säfken corrected EDF.
+    /// What the uncertainty of the smoothing parameters adds to the conditional covariance
+    /// `Vb = φ·H⁻¹`, on its scale. An average over the smoothing parameters can take from
+    /// the variance of a direction, so this need not be positive semidefinite.
     pub fn smoothing_correction(&self) -> Option<&Array2<f64>> {
         self.inference
             .as_ref()
@@ -6090,6 +6118,21 @@ impl UnifiedFitResult {
         self.inference
             .as_ref()
             .and_then(|inference| inference.smoothing_correction_method)
+    }
+
+    /// The first-order correction `J·V_ρ·Jᵀ`, on the scale of `Vb = φ·H⁻¹`: the published one,
+    /// or the one kept beside an average.
+    pub fn smoothing_correction_first_order(&self) -> Option<&Array2<f64>> {
+        let inference = self.inference.as_ref()?;
+        let beside = inference.smoothing_correction_first_order.as_ref();
+        beside.or(inference.smoothing_correction.as_ref())
+    }
+
+    /// The method of [`Self::smoothing_correction_first_order`].
+    pub fn smoothing_correction_method_first_order(&self) -> Option<SmoothingCorrectionMethod> {
+        let inference = self.inference.as_ref()?;
+        let beside = inference.smoothing_correction_method_first_order;
+        beside.or(inference.smoothing_correction_method)
     }
 
     /// The typed reason this fit retains no smoothing correction, minted at fit time (#2677).

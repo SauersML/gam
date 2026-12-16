@@ -1361,7 +1361,7 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         if let Some(cov) = inference.beta_covariance_frequentist.as_mut() {
             rescale_covariance_coordinates(cov, &row_factors);
         }
-        if let Some(correction) = inference.smoothing_correction.as_mut() {
+        for correction in inference.smoothing_corrections_mut() {
             rescale_covariance_coordinates(correction, &row_factors);
         }
         if let Some(se) = inference.factorized_standard_errors.as_mut() {
@@ -2690,11 +2690,54 @@ fn survival_bound_truncated_posterior(
     Ok(Some(geometry))
 }
 
+/// The penalties of a survival fit in the form the average over their strengths reads. One that
+/// restrains nothing keeps its place among the strengths.
+fn survival_canonical_penalties(
+    penalty_blocks: &[PenaltyBlock],
+    p: usize,
+) -> Result<Vec<gam_terms::construction::CanonicalPenalty>, String> {
+    penalty_blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let width = block.range.len();
+            let canonical = if width == 0 {
+                None
+            } else {
+                gam_terms::construction::canonicalize_penalty_spec_declared(
+                    &gam_terms::PenaltySpec::Block {
+                        local: block.matrix.clone(),
+                        col_range: block.range.clone(),
+                        structure_hint: None,
+                        op: None,
+                    },
+                    p,
+                    index,
+                    block.nullspace_dim,
+                    "survival smoothing correction",
+                )
+                .map_err(|error| error.to_string())?
+            };
+            Ok(canonical.unwrap_or_else(|| gam_terms::construction::CanonicalPenalty {
+                root: Array2::zeros((0, width)).into_shared(),
+                col_range: block.range.clone(),
+                total_dim: p,
+                nullity: width,
+                local: Array2::zeros((width, width)).into_shared(),
+                positive_eigenvalues: Vec::new(),
+                op: None,
+            }))
+        })
+        .collect()
+}
+
 fn survival_unified_fit_result(
     beta: Array1<f64>,
     lambdas: Array1<f64>,
     summary: &gam_solve::pirls::WorkingModelPirlsResult,
     state: &gam_solve::pirls::WorkingState,
+    // The same coefficients without the penalties.
+    likelihood: &gam_solve::pirls::WorkingState,
     training_sample_size: usize,
     // Value identity of the rows this fit read — its entry times, exit times,
     // event codes and weights (Refs #4556). It travels beside the row count
@@ -2788,20 +2831,9 @@ fn survival_unified_fit_result(
         survival_transformation_edf(state, penalty_blocks)?;
     assert_eq!(edf_by_block.len(), lambdas.len());
     assert_eq!(penalty_block_trace.len(), lambdas.len());
-    // The data curvature beside `H` (gam#3346): the penalized Hessian is the
-    // observed information plus `S(λ) = Σ_k λ_k S_k` with no ridge (#2901), in
-    // the identity gauge's raw block coordinates, so `X'W_H X = H − S(λ)`. The
-    // smooth-term score test reads it; without it every survival smooth row was
-    // published with no p-value (gam#3568).
-    let mut weighted_gram = penalized_hessian.clone();
-    for block in penalty_blocks {
-        if block.lambda > 0.0 && !block.range.is_empty() {
-            let range = block.range.clone();
-            weighted_gram
-                .slice_mut(ndarray::s![range.clone(), range])
-                .scaled_add(-block.lambda, &block.matrix);
-        }
-    }
+    // The data curvature beside `H` (gam#3346), from its own rows: `H − S(λ)` loses its digits
+    // under a strength near its limit. The smooth-term score test reads it.
+    let weighted_gram = likelihood.hessian.to_dense();
 
     // #2373 defect C: a converged single-cause transformation/weibull survival
     // fit carries the full observed-information penalized Hessian
@@ -2869,13 +2901,14 @@ fn survival_unified_fit_result(
     // compute. The sibling conditional covariance right above was persisted for
     // the same reason under #2373; this is the other half of that fix.
     //
-    // A fit whose lambda WAS selected publishes `Vp = Vb + C`, the first-order
-    // rho-uncertainty correction `C = A·V_ρ·Aᵀ`, `A = Vb·U`, from the analytic
-    // LAML rho-Hessian the certificate judged (#2912). Column k of `U` is
-    // `∂(S_λ β̂)/∂ρ_k = λ_k S_k β̂` over block k's range, in the identity-gauge
-    // coordinates `Vb` lives in, and railed coordinates carry no finite
-    // rho-variance (#2337 Thm 2.3); the custom-family mint goes through the same
-    // helper, which drops directions under the certificate's gradient floor. A
+    // A fit whose lambda WAS selected publishes `Vp = Vb + C`, the correction
+    // averaged over every lambda (`gam_solve::strength_average`), with `V_ρ` from
+    // the analytic LAML rho-Hessian the certificate judged (#2912). A lambda at
+    // its limit has no finite rho-variance (#2337 Thm 2.3), but the data still
+    // allow it smaller values, and the average carries those. The first-order
+    // correction `A·V_ρ·Aᵀ`, `A = Vb·U`, stays beside it for the corrected degrees
+    // of freedom. Column k of `U` is `∂(S_λ β̂)/∂ρ_k = λ_k S_k β̂` over block k's
+    // range, in the identity-gauge coordinates `Vb` lives in. A
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
@@ -2901,26 +2934,30 @@ fn survival_unified_fit_result(
                         .scaled_add(lambdas[coordinate], &s_beta);
                 }
                 let no_gradient = Array1::<f64>::zeros(0);
-                match gam_custom_family::first_order_smoothing_correction(
-                    &ambient_conditional,
-                    &u_mat,
+                let gradient = outer_gradient.as_ref().unwrap_or(&no_gradient);
+                let failed =
+                    |reason: String| format!("survival transformation smoothing correction: {reason}");
+                match gam_custom_family::identified_theta_covariance(
                     outer_hessian,
-                    outer_gradient.as_ref().unwrap_or(&no_gradient),
+                    gradient,
                     &excluded,
-                )
-                .map_err(|reason| {
-                    format!("survival transformation smoothing correction: {reason}")
-                })? {
-                    Ok((correction, active_rank)) => (
-                        Some((
-                            correction,
-                            gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                                active_rank,
-                                rho_dimension: lambdas.len(),
-                            },
-                        )),
-                        None,
-                    ),
+                ) {
+                    Ok((rho_covariance, active_rank)) => {
+                        let response = ambient_conditional.dot(&u_mat);
+                        let mut first_order = response.dot(&rho_covariance).dot(&response.t());
+                        gam_linalg::matrix::symmetrize_in_place(&mut first_order);
+                        let averaged = gam_solve::strength_average::QuadraticFit {
+                            gram: &weighted_gram,
+                            response: &(weighted_gram.dot(&beta) - &likelihood.gradient),
+                            penalties: &survival_canonical_penalties(penalty_blocks, beta.len())
+                                .map_err(failed)?,
+                            strengths: &lambdas,
+                            noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
+                        }
+                        .smoothing_correction(&ambient_conditional, &rho_covariance)
+                        .map_err(failed)?;
+                        (Some((averaged, first_order, active_rank)), None)
+                    }
                     Err(absence) => (None, Some(absence)),
                 }
             }
@@ -2946,7 +2983,7 @@ fn survival_unified_fit_result(
         Some(covariance_conditional.clone())
     } else {
         match (smoothing_corrected.as_ref(), constrained_posterior.as_ref()) {
-            (Some((correction, _)), Some(geometry)) => {
+            (Some((correction, ..)), Some(geometry)) => {
                 let truncated = geometry
                     .slope_at_mode(penalized_hessian.as_array(), 1.0)
                     .and_then(|slope| {
@@ -2965,7 +3002,7 @@ fn survival_unified_fit_result(
                     }
                 }
             }
-            (terms, _) => terms.map(|(correction, _)| &ambient_conditional + correction),
+            (terms, _) => terms.map(|(correction, ..)| &ambient_conditional + correction),
         }
     };
     covariance_corrected
@@ -2981,10 +3018,23 @@ fn survival_unified_fit_result(
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
-        smoothing_correction: smoothing_corrected
+        smoothing_correction: smoothing_corrected.as_ref().map(|(averaged, ..)| averaged.clone()),
+        smoothing_correction_method: smoothing_corrected.as_ref().map(|_| {
+            gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
+                rho_dimension: lambdas.len(),
+            }
+        }),
+        smoothing_correction_first_order: smoothing_corrected
             .as_ref()
-            .map(|(correction, _)| correction.clone()),
-        smoothing_correction_method: smoothing_corrected.as_ref().map(|(_, method)| *method),
+            .map(|(_, first_order, _)| first_order.clone()),
+        smoothing_correction_method_first_order: smoothing_corrected.as_ref().map(
+            |&(.., active_rank)| {
+                gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                    active_rank,
+                    rho_dimension: lambdas.len(),
+                }
+            },
+        ),
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         reparam_qs: None,
@@ -3948,9 +3998,10 @@ pub(crate) fn fit_survival_transformation_model(
         &selected_rho,
     )
     .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
-    let state = model
-        .update_state(&beta)
-        .map_err(|err| FitFailure::from(err).context("failed to evaluate survival optimum"))?;
+    let failed = |error: gam_solve::estimate::EstimationError| {
+        FitFailure::from(error).context("failed to evaluate survival optimum")
+    };
+    let state = model.update_state(&beta).map_err(failed)?;
     let lambdas = Array1::from_iter(penalty_blocks.iter().map(|block| block.lambda));
     // The fit reports the criterion the smoothing selection minimizes, read at the
     // published mode, so fits of the same rows can be compared by their marginal
@@ -3967,6 +4018,9 @@ pub(crate) fn fit_survival_transformation_model(
         .map_err(|error| {
             FitFailure::from(error).context("survival criterion at the fitted mode")
         })?;
+    model.set_penalty_lambdas(&vec![0.0; lambdas.len()]).map_err(failed)?;
+    let likelihood = model.update_state(&beta).map_err(failed)?;
+    model.set_penalty_lambdas(&lambdas.to_vec()).map_err(failed)?;
     let fitted_baseline_cfg =
         if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
             let time_beta = beta
@@ -4000,6 +4054,7 @@ pub(crate) fn fit_survival_transformation_model(
         lambdas,
         &summary,
         &state,
+        &likelihood,
         gam_solve::model_types::weighted_row_count(spec.weights.view()),
         survival_identity,
         &penalty_blocks,

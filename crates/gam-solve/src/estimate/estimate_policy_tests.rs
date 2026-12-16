@@ -1111,6 +1111,8 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
                     rho_dimension: 1,
                 },
             ),
+            smoothing_correction_first_order: None,
+            smoothing_correction_method_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: array![[2.0, 0.1], [0.1, 3.0]].into(),
             reparam_qs: Some(array![[1.0, 0.0], [0.0, 1.0]]),

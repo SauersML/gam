@@ -11,7 +11,7 @@ use crate::estimate::penalty::{
 };
 use crate::estimate::reml::eval::SmoothingCorrectionOutcome;
 use crate::estimate::smoothing_correction::{
-    smoothing_correction_gram, unavailable_correction_refuses_fit,
+    averaged_smoothing_correction, smoothing_correction_gram, unavailable_correction_refuses_fit,
 };
 use crate::model_types::{
     FactorizedSmoothingCorrection, OuterCriterionCertificate, SmoothingCorrectionAbsence,
@@ -73,6 +73,8 @@ pub(super) struct AcceptedFit<'a, 'data> {
     pub(super) outer: &'a OuterResult,
     pub(super) rho: &'a Array1<f64>,
     pub(super) lambdas: &'a Array1<f64>,
+    /// The rows with a positive weight.
+    pub(super) rows: usize,
     /// The fit whose score and Hessian give the reported Gaussian.
     pub(super) pirls: &'a PirlsResult,
     /// The fit without inequality constraints, whose criterion `ρ̂` minimizes.
@@ -304,6 +306,8 @@ pub(super) struct FittedDispersion {
     /// out: a profiled Gaussian keeps `W` scale-free and takes `σ̂²`, and every
     /// other family folds its dispersion into `W` and takes one (#679).
     pub(super) covariance_scale: f64,
+    /// Whether `s` is estimated from the penalized deviance.
+    profiled: bool,
     /// `σ̂² = 0`: the fit reproduces its response, and has no density there.
     pub(super) is_zero: bool,
 }
@@ -346,6 +350,7 @@ impl FittedDispersion {
         Ok(Self {
             response,
             covariance_scale,
+            profiled,
             is_zero,
         })
     }
@@ -404,7 +409,7 @@ fn constraint_normals(
 pub(super) struct CoefficientCovariance {
     /// `Vb = s·H⁻¹`, or that of the law the constraints leave of it.
     pub(super) conditional: Option<Array2<f64>>,
-    /// `Vp = Vb + J·V_ρ·Jᵀ`, truncated to the feasible set under constraints.
+    /// `Vp = Vb + C`, truncated to the feasible set under constraints.
     pub(super) corrected: Option<Array2<f64>>,
     pub(super) frequentist: Option<Array2<f64>>,
     pub(super) influence: Option<Array2<f64>>,
@@ -413,6 +418,9 @@ pub(super) struct CoefficientCovariance {
     pub(super) standard_errors: Option<Array1<f64>>,
     pub(super) correction: Option<Array2<f64>>,
     pub(super) correction_method: Option<SmoothingCorrectionMethod>,
+    /// `J·V_ρ·Jᵀ` where `correction` is an average.
+    pub(super) first_order: Option<Array2<f64>>,
+    pub(super) first_order_method: Option<SmoothingCorrectionMethod>,
     pub(super) factorized_correction: Option<FactorizedSmoothingCorrection>,
     pub(super) correction_absence: Option<SmoothingCorrectionAbsence>,
     pub(super) rho_covariance: Option<Array2<f64>>,
@@ -431,6 +439,7 @@ impl CoefficientCovariance {
                 covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
+            covariance.average_over_strengths(fit, dispersion, untruncated.as_ref())?;
             let slope = posterior
                 .map(|law| law.slope_at_mode(fit.hessian, dispersion.covariance_scale))
                 .transpose()
@@ -590,13 +599,51 @@ impl CoefficientCovariance {
         Ok(factor)
     }
 
+    /// Exchange the first-order correction for the average over every smoothing parameter
+    /// ([`crate::strength_average`]). `untruncated` is `s·H⁻¹` where constraints truncate
+    /// `Vb`.
+    fn average_over_strengths(
+        &mut self,
+        fit: &AcceptedFit<'_, '_>,
+        dispersion: &FittedDispersion,
+        untruncated: Option<&Array2<f64>>,
+    ) -> Result<(), EstimationError> {
+        let gaussian = untruncated.or(self.conditional.as_ref());
+        let (Some(rho_covariance), Some(gaussian)) = (&self.rho_covariance, gaussian) else {
+            return Ok(());
+        };
+        if fit.rho.is_empty() || dispersion.is_zero {
+            return Ok(());
+        }
+        let scale = dispersion.covariance_scale;
+        // `n − M_p`, the degrees of freedom of the profiled criterion.
+        let penalized = fit.pirls.reparam_result.e_transformed.nrows();
+        let degrees = (fit.rows + penalized) as f64 - gaussian.nrows() as f64;
+        let averaged = averaged_smoothing_correction(
+            fit.state,
+            fit.pirls,
+            fit.lambdas,
+            scale,
+            dispersion.profiled.then_some(degrees),
+            fit.hessian,
+            &(gaussian / scale),
+            rho_covariance,
+        )?;
+        self.first_order = self.correction.replace(averaged);
+        self.first_order_method =
+            self.correction_method.replace(SmoothingCorrectionMethod::AveragedOverStrengths {
+                rho_dimension: fit.rho.len(),
+            });
+        Ok(())
+    }
+
     /// `Vp` where `Vb` is a matrix.
     ///
-    /// `J` and `V_ρ` already carry the response's units, so `J·V_ρ·Jᵀ` is on the
-    /// variance scale as `Vb` is and takes no `φ` (#582).
+    /// The correction `C` already carries the response's units, so it is on the variance
+    /// scale as `Vb` is and takes no `φ` (#582).
     ///
     /// `constrained` is the conditional posterior with its `s·H⁻¹` and the slope at the
-    /// mode. Its corrected law is the Gaussian of covariance `s·H⁻¹ + J·V_ρ·Jᵀ` and
+    /// mode. Its corrected law is the Gaussian of covariance `s·H⁻¹ + C` and
     /// that slope, truncated once: adding the correction to the truncated `Vb` can
     /// leave a variance negative (#2705).
     fn form_corrected(
