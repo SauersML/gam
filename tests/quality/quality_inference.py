@@ -44,7 +44,8 @@ def test_smooth_intervals(quality: Quality, case: Case) -> None:
     """Coverage of the true curve, and sharpness against mgcv's intervals.
 
     Both tools use the covariance that accounts for smoothing-parameter
-    uncertainty, and both intervals are formed on the link scale.
+    uncertainty, and both intervals are formed on the link scale. gam's own
+    interval for the mean has to cover as well.
     """
     grid = pd.DataFrame({"x": np.linspace(0.02, 0.98, 97)})
     truth = case.truth(grid.x.to_numpy())
@@ -64,9 +65,13 @@ def test_smooth_intervals(quality: Quality, case: Case) -> None:
         "gam": [(p["eta"], p["linear_predictor_standard_error"]) for p in ours],
         "mgcv": [(r["eta"], r["se"]) for r in run_r(body, splits)],
     }
-    covered = np.array([np.mean(np.abs(eta - truth) <= z * se) for eta, se in bands["gam"]])
-    slack = 2.576 * float(covered.std(ddof=1)) / np.sqrt(covered.size) + 0.02
-    quality.bar("coverage_error", abs(float(covered.mean()) - case.level), most=slack)
+    mean = {"binomial": logistic, "poisson": np.exp}.get(case.options.get("family", ""), np.asarray)(truth)
+    for scale, covered in {
+        "link": [np.mean(np.abs(eta - truth) <= z * se) for eta, se in bands["gam"]],
+        "mean": [np.mean((p["posterior_mean_lower"] <= mean) & (mean <= p["posterior_mean_upper"])) for p in ours],
+    }.items():
+        slack = 2.576 * float(np.std(covered, ddof=1)) / np.sqrt(len(covered)) + 0.02
+        quality.bar(f"{scale}_coverage_error", abs(float(np.mean(covered)) - case.level), most=slack)
     scores = {tool: [interval_score(truth, eta - z * se, eta + z * se, case.level) for eta, se in each] for tool, each in bands.items()}
     quality.versus("mgcv", "interval_score", scores["gam"], scores["mgcv"])
 
