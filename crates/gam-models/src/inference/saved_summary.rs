@@ -1081,9 +1081,7 @@ pub struct SummarySmoothTermRow {
     pub predictor: Option<&'static str>,
     pub edf: f64,
     pub ref_df: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub chi_sq: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub p_value: Option<f64>,
     /// The fitted smoothing parameters of the penalty blocks this term owns.
     pub lambdas: Vec<f64>,
@@ -1168,20 +1166,15 @@ pub struct SummaryBasisCheckRow {
     /// `basis_dim − nullspace_dim`; the natural summary-table reading of `edf`
     /// against `basis_dim` counts the always-full null space as evidence of
     /// saturation.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub edf: Option<f64>,
     /// Width of the higher-resolution alternative the residuals were tested
     /// against.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub enrichment_dim: Option<usize>,
     /// Estimable alternative directions after the fitted design was projected
     /// out — the test's reference d.f., and a direct measure of how much NEW
     /// resolution the alternative carried.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub enrichment_rank: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub statistic: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub p_value: Option<f64>,
     pub provenance: &'static str,
 }
@@ -1446,7 +1439,6 @@ pub struct SummaryOuterCertificate {
     pub stationarity_bound: f64,
     /// Whether the final outer Hessian was positive semidefinite. `None` when
     /// the solver tracked no final Hessian.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub hessian_psd: Option<bool>,
     /// Smoothing coordinates pinned at a box bound at the optimum.
     pub lambdas_railed: Vec<usize>,

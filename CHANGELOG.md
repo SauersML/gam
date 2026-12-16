@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **`Model.predict` refuses an option that it would not use.** These were ignored without a word:
+  `observation_interval=True` without `interval`; `observation_interval` for a survival model;
+  `observation_interval` and `time_grid` with `interval="conformal"`; and `covariance_mode` with
+  `training_data`, also as `gam predict --covariance-mode --training-data`. The observation band of
+  a weighted model now needs the weight column in the new data; without the column every row used to
+  count with weight one.
+
+- **Every row of a summary table has the same keys.** `chi_sq`, `p_value`, `statistic`, `edf`,
+  `enrichment_dim`, `enrichment_rank` and `hessian_psd` are `None` where the fit has no value; the
+  key used to be missing.
+
+- **`Model.used_device` is gone.** It was `False` in every fit.
+
 - **`GAMRegressor` and `GAMClassifier` take every argument of `gamfit.fit`, in `options`.** It replaces
   `config`, which refused `link`, `noise_formula`, `firth` and every other setting that has a keyword
   in `gamfit.fit`, and the estimators had no such keyword. Write `options={"link": "probit"}`.

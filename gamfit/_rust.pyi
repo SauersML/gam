@@ -33,9 +33,7 @@ __all__ = [
     "__doc__",
     "__version__",
     "affine_design_table",
-    "auc_from_predictions",
     "basis_adequacy_json",
-    "brier_from_predictions",
     "build_info",
     "classification_metrics",
     "clr",
@@ -52,8 +50,6 @@ __all__ = [
     "fit_response_geometry_table",
     "fit_table",
     "fit_table_columns",
-    "gaussian_log_loss_from_predictions",
-    "gaussian_prediction_scores_from_predictions",
     "gaussian_reml_fit",
     "gaussian_reml_fit_batched",
     "gaussian_reml_fit_blocks",
@@ -64,11 +60,9 @@ __all__ = [
     "generative_replicates",
     "latent_conditional_residual_table",
     "load_joint_event_model",
-    "log_loss_from_predictions",
     "model_debiased_functional",
     "model_partial_effect",
     "model_variance_share",
-    "nagelkerke_r2_from_predictions",
     "open_saved_model",
     "posterior_credible_interval",
     "posterior_draw_bands",
@@ -228,8 +222,6 @@ class _FittedModel:
     def training_headers(self) -> list[str] | None: ...
     @property
     def training_table_kind(self) -> str: ...
-    @property
-    def used_device(self) -> bool: ...
 
 @final
 class _FixedBasis:
@@ -297,11 +289,7 @@ class _ResponseGeometryModel:
 
 def affine_design_table(model: _FittedModel, rows: _EncodedTable) -> dict[Any, Any]: ...
 
-def auc_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
-
 def basis_adequacy_json(model: _FittedModel, rows: _EncodedTable) -> str: ...
-
-def brier_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
 
 def build_info() -> dict[Any, Any]: ...
 
@@ -335,10 +323,6 @@ def fit_table(rows: _EncodedTable, formula: str, config_json: str, warm_start: _
 
 def fit_table_columns(formula: str, config_json: str, headers: Sequence[str]) -> list[str]: ...
 
-def gaussian_log_loss_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float], sigma: Sequence[float]) -> float: ...
-
-def gaussian_prediction_scores_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float], sigma: Sequence[float]) -> dict[Any, Any]: ...
-
 def gaussian_reml_fit(x: ArrayLike, y: ArrayLike, penalty: ArrayLike, weights: ArrayLike | None = ..., by: ArrayLike | None = ..., by_start_col: int = ...) -> dict[Any, Any]: ...
 
 def gaussian_reml_fit_batched(x: ArrayLike, y: ArrayLike, row_offsets: ArrayLike, penalty: ArrayLike, weights: ArrayLike | None = ..., by: ArrayLike | None = ..., by_start_col: int = ...) -> dict[Any, Any]: ...
@@ -359,15 +343,11 @@ def latent_conditional_residual_table(model: _FittedModel, rows: _EncodedTable) 
 
 def load_joint_event_model(path: str) -> _JointEventModel: ...
 
-def log_loss_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
-
 def model_debiased_functional(model: _FittedModel, rows: _EncodedTable, target: str, queries: _EncodedTable | None = ..., weights: NDArray[np.float64] | None = ..., deriv_var: str | None = ...) -> dict[Any, Any]: ...
 
 def model_partial_effect(model: _FittedModel, term: str, grid: NDArray[np.float64] | None, n_points: int, level: float) -> Any: ...
 
 def model_variance_share(model: _FittedModel, rows: _EncodedTable, term: str | None = ...) -> list[tuple[str, float]]: ...
-
-def nagelkerke_r2_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float], null_mean: float) -> float | None: ...
 
 def open_saved_model(saved: bytes) -> Any: ...
 
@@ -381,7 +361,7 @@ def posterior_predict_table(model: _FittedModel, rows: _EncodedTable, samples: N
 
 def predict_table(model: _FittedModel, rows: _EncodedTable, interval: float | None, covariance_mode: str | None = ..., observation_interval: bool = ..., time_grid: Sequence[float] | None = ...) -> Any: ...
 
-def predict_table_conformal(model: _FittedModel, rows: _EncodedTable, calibration_rows: _EncodedTable, conformal_level: float, covariance_mode: str | None = ..., observation_interval: bool = ...) -> Any: ...
+def predict_table_conformal(model: _FittedModel, rows: _EncodedTable, calibration_rows: _EncodedTable, conformal_level: float, covariance_mode: str | None = ...) -> Any: ...
 
 def predict_table_full_conformal(model: _FittedModel, rows: _EncodedTable, training_rows: _EncodedTable, conformal_level: float = ...) -> Any: ...
 

@@ -61,8 +61,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// has no exact spline scan any more. 44 records where the posterior of a
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
 /// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
-/// coefficients and the sparse posterior precision.
-pub const MODEL_PAYLOAD_VERSION: u32 = 45;
+/// coefficients and the sparse posterior precision. 46 no longer stores
+/// `used_device`, which was false in every fit.
+pub const MODEL_PAYLOAD_VERSION: u32 = 46;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -691,11 +692,6 @@ impl FittedModelPayload {
             FittedFamily::LatentBinary { .. } => Some("latent-binary"),
             _ => None,
         }
-    }
-
-    /// Whether the fit ran on a GPU.
-    pub fn used_device(&self) -> bool {
-        self.fit_result.as_ref().is_some_and(|fit| fit.used_device)
     }
 
     /// The score a single-score marginal-slope model reads.
@@ -5563,7 +5559,6 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

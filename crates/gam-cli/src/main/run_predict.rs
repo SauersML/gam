@@ -1128,20 +1128,9 @@ pub(crate) fn run_predict_model(
     noise_offset_supplied: bool,
     observation_prior_weights: Option<Array1<f64>>,
 ) -> Result<(), String> {
-    // Survival and residual-cascade prediction do not run the
-    // shared `resolve_prediction_request` and publish no observation band.
-    let dedicated_path = if model.predict_model_class() == PredictModelClass::Survival {
-        Some("survival")
-    } else if model.residual_cascade.is_some() {
-        Some("residual-cascade")
-    } else {
-        None
-    };
-    if let Some(path) = dedicated_path.filter(|_| args.observation_interval) {
-        return Err(format!(
-            "--observation-interval is not available for {path} models: their prediction path \
-             publishes no observation (prediction) band"
-        ));
+    if args.observation_interval {
+        gam_predict::interval_policy::require_observation_band(model)
+            .map_err(|refusal| format!("--observation-interval: {refusal}"))?;
     }
     if model.predict_model_class() == PredictModelClass::Survival {
         return run_predict_survival(
@@ -1381,7 +1370,6 @@ fn run_predict_conformal(
                 },
                 args.level,
                 args.covariance_mode,
-                false,
             )?
         }
     };

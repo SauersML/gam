@@ -401,7 +401,11 @@ pub(crate) struct PredictArgs {
     pub(crate) observation_interval: bool,
     /// Covariance behind the standard errors and intervals. The default is the one `gam
     /// summary` uses for this model. A mode that the model cannot supply is refused.
-    #[arg(long = "covariance-mode", value_parser = parse_covariance_mode_arg)]
+    #[arg(
+        long = "covariance-mode",
+        value_parser = parse_covariance_mode_arg,
+        conflicts_with = "training_data"
+    )]
     pub(crate) covariance_mode: Option<InferenceCovarianceMode>,
     /// Write intervals that cover new observations at `--level` even if the model is wrong.
     /// Needs `--calibration`, or `--training-data` for a Gaussian, binomial, Poisson,

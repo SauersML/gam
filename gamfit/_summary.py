@@ -143,8 +143,8 @@ class Summary:
         Random-effect blocks carry the score test of their variance component
         against its exact boundary null law, or a ``"random_effect_*"``
         reason when it could not be scored. A smooth with no valid
-        p-value has no ``chi_sq`` or ``p_value`` and carries a
-        ``p_value_unavailable`` reason instead: ``"shape_constrained"`` (the
+        p-value has ``None`` for ``chi_sq`` and ``p_value`` and carries a
+        ``p_value_unavailable`` reason: ``"shape_constrained"`` (the
         null is the apex of the constraint cone), ``"unpenalized_direction"``
         (a direction no penalty shrinks is a fixed effect the variance-component
         null does not remove), ``"fit_curvature_unavailable"`` (the model kept no
@@ -188,8 +188,8 @@ class Summary:
         record per smooth term with ``name``, ``term_idx``, ``basis_dim`` (the
         realized ``k'``), ``nullspace_dim``, ``edf``, ``enrichment_dim``,
         ``enrichment_rank``, ``statistic``, ``p_value`` and ``provenance``. A
-        field the check did not measure is omitted, so a row whose
-        ``provenance`` is not ``"radial_enrichment"`` carries no ``p_value``. A
+        field the check did not measure is ``None``, as ``p_value`` is in a row
+        whose ``provenance`` is not ``"radial_enrichment"``. A
         small ``p_value`` says the fit's residuals still carry structure in that
         smooth's covariates which its realized basis cannot represent. See
         :meth:`gamfit.Model.basis_check` for the construction and its limits.
@@ -300,8 +300,8 @@ class Summary:
         table: columns ``name``, ``edf``, ``ref_df``, ``chi_sq`` (the
         variance-component score statistic, scaled so its null mean is
         ``ref_df``), ``p_value``, ``lambdas``. A row with no valid p-value has
-        no ``chi_sq`` or ``p_value`` and adds a ``p_value_unavailable`` column
-        naming the reason, and a multi-predictor model adds a ``predictor``
+        ``None`` for both and adds a ``p_value_unavailable`` column naming the
+        reason, and a multi-predictor model adds a ``predictor``
         column (``"marginal"`` / ``"slope"``).
         """
         import pandas as pd
