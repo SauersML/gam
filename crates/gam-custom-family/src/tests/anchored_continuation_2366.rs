@@ -2446,8 +2446,9 @@ fn double_well_marginal(rho: f64) -> f64 {
 fn an_averaged_evaluation_prices_the_marginal_likelihood_from_either_well() {
     let family = TiltedDoubleWellFamily::new(TILT);
     let laplace_options = double_well_options();
+    let line = Arc::new(gam_problem::SearchedLine::default());
     let options = BlockwiseFitOptions {
-        soft_line: Some(Arc::default()),
+        soft_line: Some(Arc::clone(&line)),
         ..laplace_options.clone()
     };
     let layout = || Arc::new(test_design_hyper_layout(vec![Vec::new()]));
@@ -2463,6 +2464,12 @@ fn an_averaged_evaluation_prices_the_marginal_likelihood_from_either_well() {
         )
         .expect("a mode from this seed")
     };
+    let by_laplace = evaluate(-2.0, &laplace_options, 0.0, EvalMode::ValueOnly).result.objective;
+    let without_a_line = evaluate(-2.0, &options, 0.0, EvalMode::ValueOnly).result.objective;
+    assert_eq!(without_a_line.to_bits(), by_laplace.to_bits(), "a search begins on the Laplace criterion");
+    line.renew();
+    evaluate(-2.0, &options, 0.0, EvalMode::ValueOnly);
+    assert!(!line.settles(f64::INFINITY, 1e-5) && line.current().0.is_some());
     let marginal_of = |laplace: &CustomFamilyJointHyperModeSelection, rho: f64| {
         let beta = laplace.result.warm_start.block_beta_view(0).expect("one coefficient")[0];
         let curvature: f64 = 12.0 * beta * beta - 4.0 + rho.exp();
