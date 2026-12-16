@@ -2624,9 +2624,9 @@ where
             let total_var = predictive_variance()?.expect("the complement is present");
             // Content: a one-trial row is the Bernoulli row below and states its
             // mass exactly. A row with more trials is the beta-binomial, whose
-            // CDF `binomial_proportion_interval` walks internally but does not
-            // return, so that row states no content and the band carries none
-            // rather than a `p_hi − p_lo` lower bound reported as the mass.
+            // CDF `binomial_proportion_interval` reads but does not return, so
+            // that row states no content and the band carries none rather than a
+            // `p_hi − p_lo` lower bound reported as the mass.
             skew_predictive_bounds(total_var, &|i, _, p_lo, p_hi| {
                 if trials[i] == 1.0 {
                     let lo = bernoulli_predictive_quantile(mean[i], p_lo);

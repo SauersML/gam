@@ -31,6 +31,20 @@
   were refused. `method` is `"hmc"` where it was `"nuts"`, `"polya-gamma"` or
   `"polya-gamma-jeffreys"`, and draws for a given seed change.
 
+- **The prediction interval of a binomial row costs about the same at any number of trials.** The
+  band for a new row's observed proportion walked every count from zero to the number of trials, so
+  its cost grew with the trials without limit. Above about a thousand trials the tails now come from
+  a short sum. The edges are the same.
+
+- **Simultaneous bands keep the spread of a contrast that cancels.** With fewer curve points than
+  coefficients the band was read off `C V C'`. Where the coefficients share a large variance that the
+  contrast removes, rounding made that matrix indefinite and the call failed. It now reads a factor
+  of `V`.
+
+- **`sample()` refuses a direction the fit does not determine.** For a fit that stores no covariance
+  and whose penalized Hessian is singular to rounding, the Laplace draws were exactly zero along
+  that direction. Burn-in that would outgrow memory now ends with the effective sample size reached.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

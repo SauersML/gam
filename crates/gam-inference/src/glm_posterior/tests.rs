@@ -10,13 +10,14 @@ use super::{
 use crate::hmc_io::{NUTS_CHAINS, NutsConfig, NutsResult, compute_split_rhat_and_ess};
 use gam_math::probability::normal_logcdf;
 use gam_problem::types::{
-    GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec,
-    LogLikelihoodNormalization, ResponseFamily, StandardLink,
+    GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, LinkComponent,
+    LogLikelihoodNormalization, MixtureLinkSpec, ResponseFamily, SasLinkSpec, StandardLink,
 };
 use gam_solve::estimate::{
     BlockRole, Dispersion, FitGeometry, FitInference, FittedBlock, FittedLinkState,
     UnifiedFitResult, UnifiedFitResultParts, dispersion_from_likelihood,
 };
+use gam_solve::mixture_link::{state_from_sasspec, state_fromspec};
 use ndarray::{Array1, Array2, Array3, array};
 use statrs::function::gamma::ln_gamma;
 
@@ -440,6 +441,44 @@ fn draws_from_non_concave_families_match_quadrature() {
         },
     )
     .check();
+}
+
+/// Links with parameters of their own, held at the values a fit would report.
+#[test]
+fn draws_under_learnable_links_match_quadrature() {
+    let with_link = |name, link, row: Box<dyn Fn(f64, f64) -> f64>| {
+        let mut case = case(name, ResponseFamily::Binomial, StandardLink::Logit, UNIT, &BINARY, row);
+        case.likelihood.spec.link = link;
+        case.check();
+    };
+    let (epsilon, log_delta) = (0.3_f64, -0.2_f64);
+    let sas = SasLinkSpec {
+        initial_epsilon: epsilon,
+        initial_log_delta: log_delta,
+    };
+    with_link(
+        "sinh-arcsinh link",
+        InverseLink::Sas(state_from_sasspec(sas).expect("SAS state")),
+        Box::new(move |y, eta| {
+            let z = (log_delta.exp() * eta.asinh() + epsilon).sinh();
+            normal_logcdf(if y > 0.5 { z } else { -z })
+        }),
+    );
+    let blend = MixtureLinkSpec {
+        components: vec![LinkComponent::Logit, LinkComponent::Probit],
+        initial_rho: array![0.4],
+    };
+    let logit_share = 1.0 / (1.0 + (-0.4_f64).exp());
+    with_link(
+        "logit and probit blend",
+        InverseLink::Mixture(state_fromspec(&blend).expect("blended state")),
+        Box::new(move |y, eta| {
+            let signed = if y > 0.5 { eta } else { -eta };
+            (logit_share * (-softplus(-signed)).exp()
+                + (1.0 - logit_share) * normal_logcdf(signed).exp())
+            .ln()
+        }),
+    );
 }
 
 /// The penalty of a profiled Gaussian carries the residual variance that its

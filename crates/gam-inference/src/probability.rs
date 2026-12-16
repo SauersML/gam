@@ -1,4 +1,5 @@
 use gam_math::probability::{beta_quantile, is_binomial_trial_count};
+use beta_binomial::SuccessLaw;
 use statrs::function::beta::beta_reg;
 
 /// Standard normal PDF φ(x).  Implementation lives in `gam-math`; re-exported
@@ -78,6 +79,8 @@ pub use gam_math::probability::signed_probit_logcdf_and_mills_ratio;
 /// Implementation lives in `gam-math`; re-exported to keep
 /// `crate::probability::standard_normal_quantile` resolving for all existing callers.
 pub use gam_math::probability::standard_normal_quantile;
+
+mod beta_binomial;
 
 /// The regularized incomplete gamma pair and its inverse live in `gam-math`,
 /// beside the chi-square tails built on them.
@@ -724,21 +727,15 @@ pub fn poisson_moment_matched_content(
 /// `Binomial(m, μ)`, and with `m = 1` it is `Bernoulli(μ)` for every `v`,
 /// because a single trial sees only the mean of `p`.
 ///
-/// The beta-binomial CDF has no closed form, and its log pmf through log-gamma
-/// differences cancels catastrophically once the precision `a + b` is large, the
-/// regime of a well-determined `p`. The pmf is therefore walked in log space by
-/// its exact term ratios
-/// `pmf(k+1)/pmf(k) = (m−k)/(k+1) · (a+k)/(b+m−k−1)`, whose `a + b → ∞` limit
-/// is the binomial ratio `(m−k)/(k+1) · μ/(1−μ)`: an unnormalized sweep over
-/// `0..=m` gives the normalizing mass, an ascending sweep the lower edge and a
-/// descending sweep the upper edge, each tail summed from its own end so neither
-/// is formed as a complement. The cost is `O(m)` per row.
+/// Rows of few trials are walked count by count ([`walked_count_band`]); past
+/// [`WALKED_TRIALS`] the tails come from a sum whose length does not depend on
+/// `m` ([`beta_binomial::count_band`]). Both give the same edges.
 ///
 /// Returns `None` when the inputs are not the moments of a probability (negative
 /// or non-finite, or a variance at or past the Bernoulli ceiling `μ(1−μ)`,
 /// which no Beta reaches), when `trials` is not an integer in `[1, 2⁵³]`, or when
-/// a term ratio leaves the finite positive range (a mean within underflow of a
-/// support edge while the other side carries mass).
+/// a tail does not evaluate (a mean within underflow of a support edge while the
+/// other side carries mass).
 pub fn binomial_proportion_interval(
     mu: f64,
     complement: f64,
@@ -769,19 +766,44 @@ pub fn binomial_proportion_interval(
     if complement == 0.0 {
         return Some((1.0, 1.0));
     }
-    let m = trials;
-    // Beta shapes of the posterior of `p`; `None` is the exact binomial, the
-    // `a + b → ∞` limit, which a variance too small to resolve against the
-    // Bernoulli ceiling also reaches.
-    let shapes = (mean_variance > 0.0)
-        .then(|| max_var / mean_variance - 1.0)
-        .filter(|precision| precision.is_finite())
-        .map(|precision| (mu * precision, complement * precision));
+    // The known `p` is the `a + b → ∞` limit, which a variance too small to
+    // resolve against the Bernoulli ceiling also reaches.
+    let precision = max_var / mean_variance - 1.0;
+    let law = if precision.is_finite() {
+        SuccessLaw::Beta { a: mu * precision, b: complement * precision }
+    } else {
+        SuccessLaw::Known { odds: mu / complement }
+    };
+    let (lower, upper) = if trials <= WALKED_TRIALS {
+        walked_count_band(trials, law, p_lo, p_hi)?
+    } else {
+        let variance = trials * (max_var + mean_variance * (trials - 1.0));
+        beta_binomial::count_band(trials, law, trials * mu, variance, p_lo, p_hi)?
+    };
+    (upper >= lower).then_some((lower / trials, upper / trials))
+}
+
+/// The most trials [`binomial_proportion_interval`] walks count by count. Above
+/// it the sum of [`beta_binomial`] is the faster of two routes to the same edges.
+const WALKED_TRIALS: f64 = 1024.0;
+
+/// Smallest `k` with `P(K ≤ k) ≥ p_lo` and smallest with `P(K > k) ≤ 1 − p_hi`,
+/// for a count of `m` trials, at `O(m)` cost.
+///
+/// The log pmf through log-gamma differences cancels catastrophically once the
+/// precision `a + b` is large, the regime of a well-determined `p`, so the pmf is
+/// walked in log space by its exact term ratios
+/// `pmf(k+1)/pmf(k) = (m−k)/(k+1) · (a+k)/(b+m−k−1)`, whose `a + b → ∞` limit
+/// is the binomial ratio `(m−k)/(k+1) · odds`: an unnormalized sweep over
+/// `0..=m` gives the normalizing mass, an ascending sweep the lower edge and a
+/// descending sweep the upper edge, each tail summed from its own end so neither
+/// is formed as a complement.
+fn walked_count_band(m: f64, law: SuccessLaw, p_lo: f64, p_hi: f64) -> Option<(f64, f64)> {
     let log_ratio = |k: f64| -> f64 {
         let counts = ((m - k) / (k + 1.0)).ln();
-        match shapes {
-            Some((a, b)) => counts + ((a + k) / (b + (m - k - 1.0))).ln(),
-            None => counts + (mu / complement).ln(),
+        match law {
+            SuccessLaw::Beta { a, b } => counts + ((a + k) / (b + (m - k - 1.0))).ln(),
+            SuccessLaw::Known { odds } => counts + odds.ln(),
         }
     };
 
@@ -842,7 +864,7 @@ pub fn binomial_proportion_interval(
             k -= 1.0;
         }
     };
-    (upper >= lower).then_some((lower / m, upper / m))
+    Some((lower, upper))
 }
 
 /// CDF of a Tweedie compound Poisson–Gamma response (power `1 < p < 2`) with
@@ -2133,6 +2155,20 @@ mod tests {
                 binomial_proportion_interval(0.99, 0.01, 1.0, v.min(1.0e-3), 0.025, 0.975),
                 Some((1.0, 1.0))
             );
+        }
+    }
+
+    /// At a billion trials the binomial noise of `K/m` is under `2·10⁻⁵`, and in
+    /// the edges it enters squared, so they are those of `p ~ Beta(a, b)`.
+    #[test]
+    fn binomial_proportion_interval_reaches_the_law_of_p_at_many_trials() {
+        for (mu, v) in [(0.3_f64, 1.0e-4), (0.02, 1.0e-4), (0.5, 0.05)] {
+            let precision = mu * (1.0 - mu) / v - 1.0;
+            let (a, b) = (mu * precision, (1.0 - mu) * precision);
+            let (lo, hi) =
+                binomial_proportion_interval(mu, 1.0 - mu, 1.0e9, v, 0.025, 0.975).unwrap();
+            assert!((lo - beta_quantile(0.025, a, b)).abs() < 1.0e-6, "μ = {mu}: {lo}");
+            assert!((hi - beta_quantile(0.975, a, b)).abs() < 1.0e-6, "μ = {mu}: {hi}");
         }
     }
 

@@ -42,6 +42,7 @@ use gam_linalg::faer_ndarray::{FaerCholesky, fast_av_into};
 use gam_linalg::triangular::{
     back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
 };
+use gam_runtime::resource::MemoryGovernor;
 use gam_solve::active_set::solve_quadratic_with_linear_constraints;
 use gam_solve::model_types::InferenceCovarianceMode;
 use gam_solve::pirls::LinearInequalityConstraints;
@@ -258,7 +259,8 @@ pub(crate) fn sample_reflective_hmc<'a>(
 /// has to mix with the new reference.
 ///
 /// When the chains reach the ESS target one by one but disagree in two windows in
-/// a row, they sample different regions and more burn-in cannot join them.
+/// a row, they sample different regions and more burn-in cannot join them. Chains
+/// that never reach it stop at the first window the memory budget refuses.
 fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usize), String> {
     let p = kernel.frame.center.len();
     let refits =
@@ -270,12 +272,26 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
     let mut steps = 1;
     let mut window_len = MIN_NUTS_SAMPLES;
     let mut transitions = 0;
+    let mut mixing = (f64::INFINITY, 0.0);
     loop {
+        // The window, and the two copies a refit of the reference makes of it.
+        let _window_memory = MemoryGovernor::global()
+            .try_reserve_dense_f64_copies(NUTS_CHAINS * window_len, p, 3, "HMC burn-in window")
+            .map_err(|err| {
+                let (rhat, ess) = mixing;
+                format!(
+                    "HMC has not mixed after {transitions} burn-in transitions per chain \
+                     (effective sample size {ess:.1} of {} needed, split R-hat {rhat:.3}), and a \
+                     longer window does not fit: {err}",
+                    NUTS_CONVERGENCE.min_ess
+                )
+            })?;
         let mut window = Array3::<f64>::zeros((NUTS_CHAINS, window_len, p));
         let (repeats, _) = kernel.run(chains, steps, window.view_mut())?;
         transitions += window_len;
         steps = cheapest_steps(steps, repeats);
         let (rhat, ess) = compute_split_rhat_and_ess(&window);
+        mixing = (rhat, ess);
         let mixed = mixing_converged(rhat, ess);
         if mixed && mixed_before {
             return Ok((steps, transitions));

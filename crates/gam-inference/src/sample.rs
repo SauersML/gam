@@ -30,7 +30,7 @@ use crate::model::{
     FittedModel as SavedModel, PredictModelClass, load_survival_time_basis_config_from_model,
 };
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
-use gam_linalg::triangular::back_substitution_lower_transpose_guarded_into;
+use gam_linalg::triangular::back_substitution_lower_transpose_matrix;
 use gam_models::survival::construction::{
     SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
     build_survival_time_basis, build_survival_time_offsets_for_likelihood,
@@ -252,19 +252,22 @@ pub(crate) fn laplace_gaussian_fallback(
     // made every `sample()` on those classes die. Only a fit that persists
     // neither matrix falls back to rebuilding `Vb = cov_scale·H⁻¹` from the
     // penalised Hessian. Either way the provenance is stamped on the result.
-    let factor = match (fit.beta_covariance_corrected(), fit.beta_covariance()) {
-        (Some(covariance), _) => LaplaceDrawFactor::from_covariance(
-            covariance,
-            p,
-            InferenceCovarianceMode::SmoothingCorrected,
-            rationale,
-        )?,
-        (None, Some(covariance)) => LaplaceDrawFactor::from_covariance(
-            covariance,
-            p,
-            InferenceCovarianceMode::Conditional,
-            rationale,
-        )?,
+    let published = |covariance: &Array2<f64>, source: InferenceCovarianceMode| {
+        let label = source.as_str();
+        if covariance.dim() != (p, p) {
+            return Err(format!(
+                "{rationale}: {label} covariance is {:?}, expected {p}x{p}",
+                covariance.dim()
+            ));
+        }
+        let factor = covariance.cholesky(Side::Lower).map_err(|err| {
+            format!("{rationale}: Cholesky factorisation of the {label} covariance failed: {err:?}")
+        })?;
+        Ok((factor.lower_triangular(), source))
+    };
+    let (coloring, covariance) = match (fit.beta_covariance_corrected(), fit.beta_covariance()) {
+        (Some(corrected), _) => published(corrected, InferenceCovarianceMode::SmoothingCorrected)?,
+        (None, Some(conditional)) => published(conditional, InferenceCovarianceMode::Conditional)?,
         (None, None) => {
             // An expectile fit's Hessian rebuilds the Gaussian working-model
             // `Vb`, not the sandwich its bands and summary are priced from.
@@ -286,8 +289,8 @@ pub(crate) fn laplace_gaussian_fallback(
                 )
             })?;
             // `penalized_hessian` is stored unscaled. To draw Laplace
-            // approximations of `N(mode, cov_scale·H⁻¹)` we solve `Lᵀ δ = ε`
-            // (so `Var(δ) = H⁻¹`) and then rescale by `√cov_scale`, where
+            // approximations of `N(mode, cov_scale·H⁻¹)` the draw is
+            // `√cov_scale · L⁻ᵀ ε` (so `Var(L⁻ᵀ ε) = H⁻¹`), where
             // `cov_scale` is the *coefficient-covariance* scale the fit uses
             // for `Vb` — exactly the quantity `summary()`'s conditional Wald
             // SE is built from. This is `σ̂²` for a profiled Gaussian and
@@ -315,34 +318,37 @@ pub(crate) fn laplace_gaussian_fallback(
                     "{rationale}: Cholesky factorisation of the penalised Hessian failed: {err:?}"
                 )
             })?;
-            LaplaceDrawFactor::Precision {
-                lower: chol.lower_triangular(),
-                sqrt_cov_scale,
+            let lower = chol.lower_triangular();
+            // A squared pivot within the rounding of the sum it was subtracted
+            // from is a direction the data and the penalty leave free. Its
+            // variance is unbounded, not a quotient of that rounding.
+            if let Some(free) = lower.rows().into_iter().enumerate().position(|(i, row)| {
+                row[i] * row[i] <= p as f64 * f64::EPSILON * row.dot(&row)
+            }) {
+                return Err(format!(
+                    "{rationale}: the penalised Hessian does not determine coefficient {free} \
+                     given the ones before it, so the posterior has no finite spread along it"
+                ));
             }
+            let inverse = back_substitution_lower_transpose_matrix(&lower, &Array2::eye(p));
+            (inverse * sqrt_cov_scale, InferenceCovarianceMode::Conditional)
         }
     };
 
     let n_total = cfg.n_samples.saturating_mul(NUTS_CHAINS);
-    let mut samples = Array2::<f64>::zeros((n_total, p));
-    let mut eps = Array1::<f64>::zeros(p);
-    let mut delta = Array1::<f64>::zeros(p);
-    for chain in 0..NUTS_CHAINS {
+    let mut normals = Array2::<f64>::zeros((n_total, p));
+    for (chain, mut rows) in normals
+        .axis_chunks_iter_mut(Axis(0), cfg.n_samples)
+        .enumerate()
+    {
         let mut rng = rand::rngs::StdRng::seed_from_u64(chain_stream_seed(
             cfg.seed,
             chain,
             0xA0B7_6C5D_E431_298F,
         ));
-        for draw in 0..cfg.n_samples {
-            let k = chain * cfg.n_samples + draw;
-            for i in 0..p {
-                eps[i] = standard_normal(&mut rng);
-            }
-            factor.apply(&eps, &mut delta);
-            for i in 0..p {
-                samples[(k, i)] = mode[i] + delta[i];
-            }
-        }
+        rows.mapv_inplace(|_| standard_normal(&mut rng));
     }
+    let samples = normals.dot(&coloring.t()) + &mode;
 
     let posterior_mean = samples
         .mean_axis(ndarray::Axis(0))
@@ -358,84 +364,8 @@ pub(crate) fn laplace_gaussian_fallback(
         converged: true,
         warmup_transitions: 0,
         sampler: PosteriorSampler::Laplace,
-        covariance: factor.covariance_source(),
+        covariance,
     })
-}
-
-/// The linear map that turns a standard-normal vector into a zero-mean draw
-/// with the Laplace posterior's covariance, together with the provenance of
-/// that covariance.
-enum LaplaceDrawFactor {
-    /// A published covariance `V = L Lᵀ` (the smoothing-corrected `Vp` or the
-    /// conditional `Vb`) factored directly: `δ = L ε`.
-    Covariance {
-        lower: Array2<f64>,
-        source: InferenceCovarianceMode,
-    },
-    /// `Vb = cov_scale·H⁻¹` through the precision's factor `H = L Lᵀ`:
-    /// `δ = √cov_scale · L⁻ᵀ ε`. Last resort, for a fit that persists no
-    /// covariance matrix; it needs the engine family's scalar scale.
-    Precision {
-        lower: Array2<f64>,
-        sqrt_cov_scale: f64,
-    },
-}
-
-impl LaplaceDrawFactor {
-    /// Factor a published `p × p` covariance, naming which one it is.
-    fn from_covariance(
-        covariance: &Array2<f64>,
-        p: usize,
-        source: InferenceCovarianceMode,
-        rationale: &str,
-    ) -> Result<Self, String> {
-        let label = source.as_str();
-        if covariance.nrows() != p || covariance.ncols() != p {
-            return Err(format!(
-                "{rationale}: {label} covariance is {}x{}, expected {}x{}",
-                covariance.nrows(),
-                covariance.ncols(),
-                p,
-                p
-            ));
-        }
-        let chol = covariance.cholesky(Side::Lower).map_err(|err| {
-            format!("{rationale}: Cholesky factorisation of the {label} covariance failed: {err:?}")
-        })?;
-        Ok(Self::Covariance {
-            lower: chol.lower_triangular(),
-            source,
-        })
-    }
-
-    fn apply(&self, eps: &Array1<f64>, delta: &mut Array1<f64>) {
-        match self {
-            Self::Covariance { lower, .. } => {
-                let p = eps.len();
-                for i in 0..p {
-                    let mut acc = 0.0;
-                    for j in 0..=i {
-                        acc += lower[(i, j)] * eps[j];
-                    }
-                    delta[i] = acc;
-                }
-            }
-            Self::Precision {
-                lower,
-                sqrt_cov_scale,
-            } => {
-                back_substitution_lower_transpose_guarded_into(lower, eps, delta);
-                delta.mapv_inplace(|value| value * sqrt_cov_scale);
-            }
-        }
-    }
-
-    fn covariance_source(&self) -> InferenceCovarianceMode {
-        match self {
-            Self::Covariance { source, .. } => *source,
-            Self::Precision { .. } => InferenceCovarianceMode::Conditional,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,18 +421,10 @@ enum LaplaceFallbackRoute {
 /// inequality-truncated posterior instead (#2536).
 ///
 /// This is [`standard_posterior_route`]'s shape (#2438) applied to the fallback
-/// arms of [`sample_saved_model`], and it deliberately does NOT decide on
-/// `constrained_posterior.is_some()` alone.
-///
-/// `gam-custom-family`'s covariance assembly returns `constrained_posterior:
-/// None` for a genuinely CONSTRAINED fit whose ambient posterior precision is
-/// not positive definite — the #2442 decline, whose own comment records that a
-/// consumer cannot tell that state apart from an unconstrained fit. A presence
-/// test would therefore send exactly the hardest constrained fits to the
-/// unconstrained Gaussian: this issue's defect, relocated onto a narrower path
-/// where it would be harder to find. What separates the two states is whether
-/// the model DECLARES a cone, so a declared cone with no persisted identity is
-/// an error rather than a quiet fallback.
+/// arms of [`sample_saved_model`]. A constrained fit whose moments were declined
+/// (#2442) persists its cone with that decline, and the truncated sampler refuses
+/// it by name. A fit whose model DECLARES a cone but persists none is an error
+/// here rather than a quiet fallback to draws outside the cone.
 fn laplace_fallback_route(
     declares_linear_inequality: bool,
     has_link_wiggle: bool,

@@ -5,13 +5,15 @@ and then draws from the posterior of the coefficients. The sampler
 runs Hamiltonian Monte Carlo on the exact posterior where the model class
 has one and draws from a Gaussian Laplace approximation otherwise; see
 [Sampler dispatch](#sampler-dispatch) below. The exact routes sample the
-likelihood at the fitted smoothing parameters; on a standard GLM the draws
+likelihood at the fitted smoothing parameters. On a standard GLM the draws
 are then mapped about their mean through the linear optimal-transport map
 `T = Vb^{-1/2}(Vb^{1/2} V_c Vb^{1/2})^{1/2} Vb^{-1/2}` that carries the
 conditional `Vb` onto the published smoothing-corrected `V_c`
 (`T Vb T = V_c`), so the draws integrate the smoothing uncertainty for
-every family while keeping the exact likelihood's
-shape. `V_c` may be wider or narrower than `Vb` in a given direction (the
+every family while keeping the exact likelihood's shape. They stay
+conditional on whatever else the fit estimated beside the coefficients: the
+dispersion or shape of the family (negative-binomial `theta`, beta `phi`,
+Student-t `sigma` and `nu`) and the parameters of a learnable link. `V_c` may be wider or narrower than `Vb` in a given direction (the
 sigma-point cubature correction averages the curvature over `ρ`); the map
 reaches it either way. The Laplace route draws from the covariance the
 fit *publishes* — the smoothing-corrected `Vp` whenever the fit carries one —
