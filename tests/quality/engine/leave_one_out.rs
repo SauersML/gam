@@ -23,7 +23,9 @@ impl Problem {
         let x = Array1::from_shape_fn(N, |i| (i as f64 + 0.5) / N as f64);
         Self {
             design: Array2::from_shape_fn((N, BASIS), |(i, k)| (PI * k as f64 * x[i]).cos()),
-            penalty: Array2::from_diag(&Array1::from_shape_fn(BASIS, |k| 0.02 * (k as f64).powi(4))),
+            penalty: Array2::from_diag(&Array1::from_shape_fn(BASIS, |k| {
+                0.02 * (k as f64).powi(4)
+            })),
             offset: x.mapv(|t| 0.3 * (5.0 * t).sin()),
             x,
         }
@@ -35,7 +37,10 @@ impl Problem {
     }
 
     fn solve(&self, weights: &Array1<f64>, right: &Array1<f64>) -> Array1<f64> {
-        self.hessian(weights).cholesky(Side::Lower).expect("positive definite Hessian").solvevec(right)
+        self.hessian(weights)
+            .cholesky(Side::Lower)
+            .expect("positive definite Hessian")
+            .solvevec(right)
     }
 
     /// Linear predictor of the weighted least-squares fit.
@@ -59,7 +64,13 @@ impl Problem {
         panic!("the logistic refit did not converge");
     }
 
-    fn approximate(&self, eta: &Array1<f64>, phi: f64, weights: &Array1<f64>, response: &Array1<f64>) -> AloDiagnostics {
+    fn approximate(
+        &self,
+        eta: &Array1<f64>,
+        phi: f64,
+        weights: &Array1<f64>,
+        response: &Array1<f64>,
+    ) -> AloDiagnostics {
         let hessian = self.hessian(weights);
         compute_alo_from_input(&AloInput::from_penalized_hessian_with_working_state(
             &hessian,
@@ -89,7 +100,10 @@ fn rms(values: &Array1<f64>) -> f64 {
 }
 
 fn assert_close(name: &str, row: usize, got: f64, want: f64) {
-    assert!((got - want).abs() <= 1e-9 * want.abs().max(1.0), "{name}, row {row}: {got} against {want}");
+    assert!(
+        (got - want).abs() <= 1e-9 * want.abs().max(1.0),
+        "{name}, row {row}: {got} against {want}"
+    );
 }
 
 /// A Gaussian fit is linear in `y`, so moving one response by one unit gives a
@@ -100,7 +114,9 @@ fn gaussian_leave_one_out_and_both_standard_errors_equal_refits() {
     let problem = Problem::new();
     let phi = 0.3;
     let weights = problem.x.mapv(|t| 1.25 + 0.75 * (9.0 * t).cos());
-    let y = Array1::from_shape_fn(N, |i| (TAU * problem.x[i]).sin() + 0.5 * (37.0 * i as f64).sin());
+    let y = Array1::from_shape_fn(N, |i| {
+        (TAU * problem.x[i]).sin() + 0.5 * (37.0 * i as f64).sin()
+    });
     let eta = problem.least_squares(&weights, &y);
     let alo = problem.approximate(&eta, phi, &weights, &y);
 
@@ -110,11 +126,26 @@ fn gaussian_leave_one_out_and_both_standard_errors_equal_refits() {
         moved[j] += 1.0;
         let influence = problem.least_squares(&weights, &moved) - &eta;
         sampling_variance.scaled_add(phi / weights[j], &influence.mapv(|a| a * a));
-        assert_close("se_bayes", j, alo.se_bayes[j], (phi * influence[j] / weights[j]).sqrt());
-        assert_close("eta_tilde", j, alo.eta_tilde[j], problem.least_squares(&without(&weights, j), &y)[j]);
+        assert_close(
+            "se_bayes",
+            j,
+            alo.se_bayes[j],
+            (phi * influence[j] / weights[j]).sqrt(),
+        );
+        assert_close(
+            "eta_tilde",
+            j,
+            alo.eta_tilde[j],
+            problem.least_squares(&without(&weights, j), &y)[j],
+        );
     }
     for i in 0..N {
-        assert_close("se_sandwich", i, alo.se_sandwich[i], sampling_variance[i].sqrt());
+        assert_close(
+            "se_sandwich",
+            i,
+            alo.se_sandwich[i],
+            sampling_variance[i].sqrt(),
+        );
     }
 }
 
@@ -133,5 +164,8 @@ fn logistic_leave_one_out_is_within_five_percent_of_refits() {
 
     let refits = Array1::from_shape_fn(N, |i| problem.logistic(&without(&ones, i), &y)[i]);
     let (error, shift) = (rms(&(&alo.eta_tilde - &refits)), rms(&(&eta - &refits)));
-    assert!(error <= 0.05 * shift, "error {error:.3e} against a deletion shift of {shift:.3e}");
+    assert!(
+        error <= 0.05 * shift,
+        "error {error:.3e} against a deletion shift of {shift:.3e}"
+    );
 }

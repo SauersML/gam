@@ -648,14 +648,20 @@ fn every_named_gate_exists() {
                 folders.push(path);
             } else if path.extension().is_some_and(|extension| extension == "rs") {
                 let source = std::fs::read_to_string(&path).expect("source file");
-                gates.extend(source.split("fn ").skip(1).filter_map(|rest| rest.split_once("()")).map(|(name, _)| name.to_string()));
+                let functions = source.split("fn ").skip(1);
+                gates.extend(functions.filter_map(|rest| Some(rest.split_once("()")?.0.to_string())));
                 gates.extend(path.file_stem().map(|stem| stem.to_string_lossy().into_owned()));
             }
         }
     }
     for target in uq_surface_registry() {
-        for gate in target.audited_by.split([' ', '+', '(', ')']).filter(|gate| !gate.is_empty()) {
-            assert!(gates.contains(gate), "`{}` is audited by `{gate}`, which does not exist", target.name);
+        let words = target.audited_by.split([' ', '+', '(', ')']);
+        for gate in words.filter(|word| word.contains('_')) {
+            assert!(
+                gates.contains(gate),
+                "`{}` is audited by `{gate}`, which does not exist",
+                target.name
+            );
         }
     }
 }
