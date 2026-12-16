@@ -95,7 +95,8 @@
 //! is linear in `u` up to a part without posterior spread, `a·β − b = c·u − t` with `c = a·G`,
 //! and stays as the wall `c·u ≥ t` ([`ConstrainedPosteriorCorrection::walls`]). The far side of
 //! a two-sided bound is the wall `−u_k ≥ −upper`. Without these walls the mean of a surface
-//! fitted to falling data lies outside its constraints.
+//! fitted to falling data lies outside its constraints. Neighbouring rows of a derivative bound
+//! ask nearly the same, so of many walls only those are kept that hold the moments.
 
 use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
@@ -119,7 +120,7 @@ use serde::{Deserialize, Serialize};
 mod boundary_mode;
 pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
 mod orthant_rule;
-use orthant_rule::{OrthantRule, truncated_moments};
+use orthant_rule::{OrthantRule, holding_walls, truncated_moments};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
 mod cone_laplace;
@@ -213,7 +214,7 @@ pub struct ConstrainedPosteriorCorrection {
     /// Indices, into the caller's constraint system, of the rows retained.
     pub rows: Vec<usize>,
     /// What the other rows the law reaches ask of the retained ones: `walls.a · u ≥ walls.b`,
-    /// beside `u ≥ 0`.
+    /// beside `u ≥ 0`. A row that these leave without a say in the moments is not among them.
     pub walls: LinearInequalityConstraints,
 }
 
@@ -1252,6 +1253,7 @@ pub fn constrained_posterior_correction(
         let walls = walls_on_face(&face, near, unconstrained_center, constraints)?;
         let normal_center = constraints.a.select(Axis(0), &face.rows).dot(unconstrained_center)
             - constraints.b.select(Axis(0), &face.rows);
+        let walls = holding_walls(&normal_center, walls, &face.w)?;
         let (mean, covariance) = truncated_moments(&normal_center, &walls, &face.w)?;
         let mut removed = &face.w - &covariance;
         gam_linalg::matrix::symmetrize_in_place(&mut removed);
@@ -2161,7 +2163,6 @@ mod tests {
             for off in &identity {
                 assert!(off.abs() <= ORTHANT_MOMENT_RELATIVE_TOLERANCE, "{identity}");
             }
-            assert!(correction.walls.b.len() >= points, "both sides: {}", correction.walls.b);
             for slope in &correction.walls.a {
                 assert!(slope.abs() < 3.0, "{points} points, slope {slope}: {:?}", correction.rows);
             }
@@ -2169,6 +2170,48 @@ mod tests {
             for (row, slack) in (constraints.a.dot(&mean) - &constraints.b).iter().enumerate() {
                 assert!(*slack > 0.0, "{points} points, row {row} is {slack} at {mean}");
             }
+        }
+    }
+
+    /// A bound at each of 20,000 directions is a round cone, `β₀ ≥ |(β₁, β₂)|`. A standard normal
+    /// draw inside it has a uniform cosine to the axis and an independent length, which gives the
+    /// moments in closed form, and a few of the rows are enough to hold them.
+    #[test]
+    fn a_bound_at_very_many_points_keeps_few_walls_and_the_moments_of_all() {
+        const ROWS: usize = 20_000;
+        let a = Array2::from_shape_fn((ROWS, 3), |(row, column)| {
+            let angle = 2.0 * std::f64::consts::PI * row as f64 / ROWS as f64;
+            [1.0, angle.cos(), angle.sin()][column]
+        });
+        let constraints = LinearInequalityConstraints::new(a, Array1::zeros(ROWS)).expect("a cone");
+        let covariance = Array2::<f64>::eye(3);
+        let center = Array1::<f64>::zeros(3);
+        let correction =
+            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                .expect("the moments of the cone")
+                .expect("binding rows");
+        let walls = correction.walls.b.len();
+        assert!((10..500).contains(&walls), "{walls} walls of {ROWS}");
+
+        let edge = std::f64::consts::FRAC_1_SQRT_2;
+        let along = 2.0 * (2.0 / std::f64::consts::PI).sqrt() * (1.0 + edge) / 2.0;
+        let along_square = 1.0 + edge + edge * edge;
+        let across_square = (3.0 - along_square) / 2.0;
+        let mean = correction.posterior_mean(&center);
+        let truncated = correction.apply_to_covariance(&covariance);
+        for (name, got, want) in [
+            ("mean along the axis", mean[0], along),
+            ("mean across", mean[1], 0.0),
+            ("mean across", mean[2], 0.0),
+            ("variance along the axis", truncated[[0, 0]], along_square - along * along),
+            ("variance across", truncated[[1, 1]], across_square),
+            ("variance across", truncated[[2, 2]], across_square),
+            ("covariance", truncated[[0, 1]], 0.0),
+        ] {
+            assert!(
+                (got - want).abs() < 10.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE,
+                "{name}: {got} against {want} with {walls} walls"
+            );
         }
     }
 
