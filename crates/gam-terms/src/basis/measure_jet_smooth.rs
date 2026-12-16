@@ -637,9 +637,14 @@ fn pullback_center_form_log_length_cross(
 ///   representer part therefore cannot land in the energy's null space:
 ///   `K_cc z_rbf b_rbf ∈ A ∩ A^⊥ = {0}` forces `z_rbf b_rbf = 0`.
 ///
-/// So the energy, and that of every single scale, has the null space
-/// `{ b : (z·b)|representer rows = 0 }`, in the fit-time chart AND in any
-/// composed frozen chart, because both statements are about `z` alone. Nothing here reads `ℓ`.
+/// So the null space of the energy is `{ b : (z·b)|representer rows = 0 }`, in the
+/// fit-time chart AND in any composed frozen chart, because both statements are
+/// about `z` alone. Nothing here reads `ℓ`.
+///
+/// The energy of a single scale has this null space too, but can have a larger one: a scale
+/// whose neighborhoods do not reach across a gap between the centers lets the curve be a
+/// different straight line on each side. [`filter_penalty_candidates`] then keeps the larger
+/// space it measures. The widest scale ties all centers together.
 ///
 /// Without the declaration the topology is decided by a rank test on the
 /// pullback `kzᵀ Q kz`, whose numerical rank falls as the range grows and the
@@ -3852,6 +3857,35 @@ mod tests {
             let shared = scale.matrix.dot(&ridge.matrix);
             assert!(shared.iter().all(|value| value.abs() < 1e-10), "scale {level}: {shared:?}");
         }
+    }
+
+    /// Two groups of centers with a wide gap: a straight line on each side costs nothing at the
+    /// smallest scale, but the widest scale charges it, so all penalties together leave nothing
+    /// free, and the null component still charges the affine functions alone.
+    #[test]
+    fn a_gap_between_the_centers_is_tied_by_the_widest_scale() {
+        let data = Array2::<f64>::from_shape_fn((120, 1), |(i, _)| {
+            (i % 60) as f64 / 59.0 + if i < 60 { 0.0 } else { 9.0 }
+        });
+        let spec = MeasureJetBasisSpec {
+            center_strategy: CenterStrategy::FarthestPoint { num_centers: 20 },
+            multiscale: true,
+            ..MeasureJetBasisSpec::default()
+        };
+        let built = build_measure_jet_basis(data.view(), &spec).expect("two groups");
+        let (ridge, scales) = built.active_penalties.split_last().expect("penalties");
+        let (first, last) = (&scales[0], &scales[scales.len() - 1]);
+        assert_eq!((first.nullity, last.nullity), (4, 2), "two lines, then one");
+        for scale in scales {
+            let shared = scale.matrix.dot(&ridge.matrix);
+            assert!(shared.iter().all(|value| value.abs() < 1e-10), "{shared:?}");
+        }
+        let together = built
+            .active_penalties
+            .iter()
+            .fold(Array2::<f64>::zeros(ridge.matrix.dim()), |sum, penalty| sum + &penalty.matrix);
+        let (values, _) = together.eigh(Side::Lower).expect("symmetric penalty");
+        assert!(values.iter().all(|value| *value > 1e-10), "{values:?}");
     }
 
     /// #2902: the α window is measured off the node cloud. It is centred on the
