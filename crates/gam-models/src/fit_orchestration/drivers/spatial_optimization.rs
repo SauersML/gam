@@ -2924,16 +2924,15 @@ impl From<String> for ExactJointRefusal {
     }
 }
 
-impl ExactJointRefusal {
-    /// The outer objective's typed error for this refusal. The solver's own
-    /// error keeps its variant, so `is_trial_point_infeasible` and the startup
-    /// ray restoration read it; a reason-only refusal is a refusal at this
-    /// trial point.
-    fn into_trial_error(self, context: &str) -> EstimationError {
-        match self {
-            Self::CustomFamily(error) => EstimationError::CustomFamily(error),
-            Self::Reason(reason) => EstimationError::TrialPointRefused {
-                reason: format!("{context}: {reason}"),
+/// The outer objective's typed error for a refusal. The solver's own error keeps
+/// its variant, so `is_trial_point_infeasible` and the startup ray restoration
+/// read it; a reason-only refusal is a refusal at this trial point.
+impl From<ExactJointRefusal> for EstimationError {
+    fn from(refusal: ExactJointRefusal) -> Self {
+        match refusal {
+            ExactJointRefusal::CustomFamily(error) => Self::CustomFamily(error),
+            ExactJointRefusal::Reason(reason) => Self::TrialPointRefused {
+                reason: format!("n-block exact-joint spatial evaluation failed: {reason}"),
             },
         }
     }
@@ -3519,7 +3518,7 @@ mod exact_joint_refusal_3467_tests {
     #[test]
     fn a_solver_refusal_reaches_the_outer_objective_with_its_ray_3467() {
         let refusal = ExactJointRefusal::from(stalled_on_closable_ray());
-        let error = refusal.into_trial_error("n-block exact-joint spatial evaluation failed");
+        let error = EstimationError::from(refusal);
         assert!(
             error.is_trial_point_infeasible(),
             "a stalled inner solve is a refusal at this trial point: {error}"
@@ -3536,15 +3535,15 @@ mod exact_joint_refusal_3467_tests {
 
     #[test]
     fn a_reason_only_refusal_is_a_trial_point_refusal_3467() {
-        let error = ExactJointRefusal::from("no mode at this theta".to_string())
-            .into_trial_error("n-block exact-joint spatial cost evaluation failed");
+        let refusal = ExactJointRefusal::from("no mode at this theta".to_string());
+        let error = EstimationError::from(refusal);
         assert!(error.is_trial_point_infeasible());
         let EstimationError::TrialPointRefused { reason } = &error else {
             panic!("a reason-only refusal is a trial-point refusal, got {error:?}");
         };
         assert_eq!(
             reason,
-            "n-block exact-joint spatial cost evaluation failed: no mode at this theta"
+            "n-block exact-joint spatial evaluation failed: no mode at this theta"
         );
     }
 }
@@ -3865,13 +3864,10 @@ where
         })?;
         let theta0 = joint_setup.theta0();
 
-        // Build temporary owned slices for the closure call.
-        let spec_refs: Vec<TermCollectionSpec> = resolved_specs.clone();
-        let design_refs: Vec<TermCollectionDesign> = designs.clone();
         let fit = fit_fn(
             &theta0,
-            &spec_refs,
-            &design_refs,
+            &resolved_specs,
+            &designs,
             SpatialFitProvenance::NoOuterOptimization,
         )?;
         return Ok(SpatialLengthScaleOptimizationResult {
@@ -4067,41 +4063,42 @@ where
     }
 
     let result = {
-        let eval_outer = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
-                          theta: &Array1<f64>,
-                          order: OuterEvalOrder|
-         -> Result<OuterEval, EstimationError> {
-            if let Some((cost, gradient, hessian)) = ctx.cache.memo.eval(theta, order)
-                && ctx.terminal_mode_matches(theta, cost)
+        let evaluate = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
+                        theta: &Array1<f64>,
+                        order: OuterEvalOrder|
+         -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+            let value_only = matches!(order, OuterEvalOrder::Value);
+            let held = if value_only {
+                ctx.cache.memo.cost(theta).map(|cost| {
+                    (cost, Array1::zeros(theta.len()), gam_problem::HessianValue::Unavailable)
+                })
+            } else {
+                ctx.cache.memo.eval(theta, order)
+            };
+            if let Some(eval) = held
+                && ctx.terminal_mode_matches(theta, eval.0)
             {
-                return Ok(finite_eval_or_infeasible(theta, cost, gradient, hessian));
+                return Ok(eval);
             }
             ctx.ensure_theta(theta)?;
             let specs = collect_specs(&ctx.cache);
             let designs = collect_designs(&ctx.cache);
-            // Clamp the requested order against the realized outer
-            // derivative policy. The capability-aware
-            // `analytic_outer_hessian_available` already encodes the
-            // policy gate; re-checking through `order_for_evaluation`
-            // here keeps the per-eval branch in lockstep with the
-            // top-of-function declaration so the optimizer and the
-            // evaluator never disagree on what was requested.
-            let clamped = outer_derivative_policy.order_for_evaluation(order);
-            let value_only = matches!(clamped, OuterEvalOrder::Value);
-            let need_hessian = matches!(clamped, OuterEvalOrder::ValueGradientHessian)
-                && analytic_outer_hessian_available;
-            let eval_mode = if value_only {
-                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly
-            } else if need_hessian {
-                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueGradientHessian
-            } else {
-                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueAndGradient
+            // Clamp the requested order against the realized outer derivative
+            // policy, so the optimizer and the evaluator never disagree on what
+            // was requested. A line-search probe asks for the value alone: the
+            // gradient costs ≈ 6.5·10⁹ FLOPs per CTN step at n=320 000,
+            // n_grid=293, p_resp=32, p_cov=23.
+            use gam_solve::estimate::reml::reml_outer_engine::EvalMode;
+            let eval_mode = match outer_derivative_policy.order_for_evaluation(order) {
+                OuterEvalOrder::Value => EvalMode::ValueOnly,
+                OuterEvalOrder::ValueGradientHessian if analytic_outer_hessian_available => {
+                    EvalMode::ValueGradientHessian
+                }
+                OuterEvalOrder::ValueGradientHessian | OuterEvalOrder::ValueAndGradient => {
+                    EvalMode::ValueAndGradient
+                }
             };
-            let owned_value_mode = if value_only {
-                None
-            } else {
-                ctx.take_terminal_mode(theta)
-            };
+            let owned_value_mode = if value_only { None } else { ctx.take_terminal_mode(theta) };
             let since = std::time::Instant::now();
             let result = (*exact_fn_cell.borrow_mut())(
                 theta,
@@ -4110,78 +4107,36 @@ where
                 eval_mode,
                 owned_value_mode,
             );
-            clock.record(SearchCall::Eval(order), since, theta, ctx.cache.design_revision());
-            match result {
-                Ok(ExactJointEvaluation {
-                    objective: cost,
-                    gradient: grad,
-                    hessian: hess,
-                    mode,
-                }) => {
-                    ctx.install_terminal_mode(theta, cost, mode);
-                    if value_only {
-                        ctx.cache.memo.store_cost(theta, cost);
-                    } else {
-                        ctx.cache.memo.store_eval(theta, (cost, grad.clone(), hess.clone()));
-                    }
-                    Ok(finite_eval_or_infeasible(theta, cost, grad, hess))
-                }
-                // A refusal from the exact-joint evaluator is a refusal AT
-                // THIS theta -- the same class the sibling `SpatialJointContext`
-                // objective in this file already retreats from via
-                // `is_recoverable_trial_point_error`. Reported as
-                // `RemlOptimizationFailed`, `is_trial_point_infeasible`
-                // answered false and `into_objective_error` graded it Fatal,
-                // aborting the fit instead of the trial (#2627).
-                Err(err) => Err(err.into_trial_error("n-block exact-joint spatial evaluation failed")),
+            let call = if value_only { SearchCall::Cost } else { SearchCall::Eval(order) };
+            clock.record(call, since, theta, ctx.cache.design_revision());
+            // A refusal from the exact-joint evaluator is a refusal AT THIS theta --
+            // the same class the sibling `SpatialJointContext` objective in this file
+            // already retreats from via `is_recoverable_trial_point_error`. Reported
+            // as `RemlOptimizationFailed`, `is_trial_point_infeasible` answered false
+            // and `into_objective_error` graded it Fatal, aborting the fit instead of
+            // the trial (#2627).
+            let ExactJointEvaluation { objective: cost, gradient, hessian, mode } = result?;
+            ctx.install_terminal_mode(theta, cost, mode);
+            if value_only {
+                ctx.cache.memo.store_cost(theta, cost);
+            } else {
+                ctx.cache.memo.store_eval(theta, (cost, gradient.clone(), hessian.clone()));
             }
+            Ok((cost, gradient, hessian))
+        };
+        let eval_outer = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
+                          theta: &Array1<f64>,
+                          order: OuterEvalOrder|
+         -> Result<OuterEval, EstimationError> {
+            evaluate(ctx, theta, order).map(|(cost, gradient, hessian)| {
+                finite_eval_or_infeasible(theta, cost, gradient, hessian)
+            })
         };
 
         let obj = problem.build_objective_with_eval_order(
             &mut state,
             |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                if let Some(cost) = ctx.cache.memo.cost(theta)
-                    && ctx.terminal_mode_matches(theta, cost)
-                {
-                    return Ok(cost);
-                }
-                ctx.ensure_theta(theta)?;
-                let specs = collect_specs(&ctx.cache);
-                let designs = collect_designs(&ctx.cache);
-                // Cost-only line-search probe: pass `ValueOnly` so the closure
-                // skips gradient and Hessian assembly. This is the principled
-                // fix for the N-block joint optimization V+G-per-probe waste —
-                // gradient construction (≈ 6.5·10⁹ FLOPs per CTN step at
-                // n=320 000, n_grid=293, p_resp=32, p_cov=23) is now paid only
-                // when the outer evaluator actually requests it.
-                let since = std::time::Instant::now();
-                let result = (*exact_fn_cell.borrow_mut())(
-                    theta,
-                    &specs,
-                    &designs,
-                    gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly,
-                    None,
-                );
-                clock.record(SearchCall::Cost, since, theta, ctx.cache.design_revision());
-                match result {
-                    Ok(ExactJointEvaluation {
-                        objective: cost,
-                        mode,
-                        ..
-                    }) => {
-                        ctx.install_terminal_mode(theta, cost, mode);
-                        // Don't `store_eval`: that path is only valid when the
-                        // closure produced a real gradient. The next outer-eval
-                        // call will recompute (V, ∇V) at this θ if needed; the
-                        // memoized cost covers the common case where the
-                        // line search returns to an accepted iterate.
-                        ctx.cache.memo.store_cost(theta, cost);
-                        Ok(cost)
-                    }
-                    Err(err) => Err(err.into_trial_error(
-                        "n-block exact-joint spatial cost evaluation failed",
-                    )),
-                }
+                evaluate(ctx, theta, OuterEvalOrder::Value).map(|(cost, ..)| cost)
             },
             |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
                 // Search's legacy derivative bridge is first-order. The
