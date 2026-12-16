@@ -1,291 +1,215 @@
-//! Sparse Hessian accumulator: a banded upper-triangle CSC assembler for
-//! `Xᵀ diag(w) X` on local-support (B-spline / banded) designs.
-//!
-//! The symbolic sparsity pattern depends only on the design `X` (not on the
-//! weights), so it is built once and shared across parallel workers via `Arc`.
-//! Each worker owns only a cheap flat values buffer and accumulates with
-//! `O(nnz)` memory instead of the dense `O(p²)` representation.
+//! `Xᵀ·diag(w)·X` of a sparse-stored design, kept as its upper triangle in CSC.
 
-use faer::sparse::{SparseColMat, SparseRowMat};
-use std::sync::Arc;
+use super::gram::SPARSE_ROW_PARALLEL_MIN_FLOPS;
+use crate::pairwise_reduce::par_deterministic_block_fold_by_work;
+use crate::parallel::{row_reduction_chunk_count, row_reduction_chunk_rows};
+use faer::sparse::{SparseColMat, SparseRowMat, SymbolicSparseColMat};
+use ndarray::Array1;
+use std::ops::Range;
 
-/// Immutable symbolic sparsity pattern for a banded upper-triangle CSC Hessian.
-///
-/// Shared via `Arc` across all parallel workers so that only the mutable values
-/// buffer needs to be cloned per worker.
-///
-/// Crate-visible so a design matrix can hold the pattern it induces for its
-/// own lifetime; the fields stay private because the invariants that make
-/// `add_upper` sound (upper-triangle-only, `values.len() == nnz`,
-/// `first_row`/`contiguous` agreeing with `row_indices`) are established
-/// solely by `SparseHessianSymbolic::build`.
-pub(crate) struct SparseHessianSymbolic {
-    dim: usize,
-    nnz: usize,
-    /// CSC column pointers, length `dim + 1`.
-    col_ptrs: Vec<usize>,
-    /// CSC row indices (upper triangle: row ≤ col), length `nnz`.
-    row_indices: Vec<usize>,
-    /// First row index in each column.  For banded patterns the rows within a
-    /// column are contiguous, so `offset = col_ptrs[c] + (r - first_row[c])`.
-    /// Columns with zero entries store `usize::MAX`.
-    first_row: Vec<usize>,
-    /// Whether every column has strictly contiguous row indices (true for
-    /// B-spline bases).  When true, `add` is O(1) arithmetic instead of a
-    /// linear scan.
-    contiguous: bool,
+/// Consecutive rows of one column, all stored, from `slot` on.
+struct Run {
+    rows: Range<usize>,
+    slot: usize,
 }
 
-impl SparseHessianSymbolic {
-    fn build(csrs: &[&SparseRowMat<usize, f64>], dim: usize) -> Self {
-        use std::collections::BTreeSet;
+/// The entries of `XᵀWX` on and above the diagonal that some row of `X` reaches,
+/// whatever the weights are.
+///
+/// A column is a few runs of consecutive rows: one for a banded basis, one or two
+/// for a factor next to a dense block. An entry inside a run is found by a
+/// subtraction.
+pub(super) struct GramPattern {
+    symbolic: SymbolicSparseColMat<usize>,
+    /// Column `c` is `runs[run_ptr[c]..run_ptr[c + 1]]`.
+    run_ptr: Vec<usize>,
+    runs: Vec<Run>,
+}
 
-        let n = csrs[0].nrows();
-        let mut rows_by_col = vec![BTreeSet::<usize>::new(); dim];
-
-        let mut cols = Vec::with_capacity(32);
-        for i in 0..n {
-            cols.clear();
-            for csr in csrs {
-                let sym = csr.symbolic();
-                let rp = sym.row_ptr();
-                let ci = sym.col_idx();
-                for p in rp[i]..rp[i + 1] {
-                    cols.push(ci[p]);
+impl GramPattern {
+    /// `rows` is `x` by rows.
+    pub(super) fn new(x: &SparseColMat<usize, f64>, rows: &SparseRowMat<usize, f64>) -> Self {
+        let p = x.ncols();
+        let (x_col_ptr, x_row_idx) = (x.symbolic().col_ptr(), x.symbolic().row_idx());
+        let (row_ptr, col_idx) = (rows.symbolic().row_ptr(), rows.symbolic().col_idx());
+        let (mut col_ptr, mut run_ptr) = (vec![0], vec![0]);
+        let (mut row_idx, mut runs) = (Vec::new(), Vec::<Run>::new());
+        let mut last_seen_in = vec![usize::MAX; p];
+        for col in 0..p {
+            let start = row_idx.len();
+            for &i in &x_row_idx[x_col_ptr[col]..x_col_ptr[col + 1]] {
+                for &other in &col_idx[row_ptr[i]..row_ptr[i + 1]] {
+                    if other > col {
+                        break;
+                    }
+                    if last_seen_in[other] != col {
+                        last_seen_in[other] = col;
+                        row_idx.push(other);
+                    }
                 }
-            }
-            cols.sort_unstable();
-            cols.dedup();
-            for (ai, &ca) in cols.iter().enumerate() {
-                assert!(
-                    ca < dim,
-                    "SparseHessianSymbolic::build: column index {ca} out of Hessian dimension {dim}"
-                );
-                for &cb in &cols[ai..] {
-                    assert!(
-                        cb < dim,
-                        "SparseHessianSymbolic::build: column index {cb} out of Hessian dimension {dim}"
-                    );
-                    rows_by_col[cb].insert(ca);
-                }
-            }
-        }
-
-        // Convert column buckets to CSC.
-        let nnz = rows_by_col.iter().map(BTreeSet::len).sum();
-        let mut col_ptrs = Vec::with_capacity(dim + 1);
-        let mut row_indices = Vec::with_capacity(nnz);
-        col_ptrs.push(0);
-        for rows in rows_by_col {
-            row_indices.extend(rows);
-            col_ptrs.push(row_indices.len());
-        }
-
-        // Detect contiguity and record first_row per column.
-        let mut first_row = vec![usize::MAX; dim];
-        let mut contiguous = true;
-        for c in 0..dim {
-            let start = col_ptrs[c];
-            let end = col_ptrs[c + 1];
-            if start == end {
-                continue;
-            }
-            first_row[c] = row_indices[start];
-            // Check rows are first_row, first_row+1, ..., first_row+(end-start-1).
-            for (off, &ri) in row_indices[start..end].iter().enumerate() {
-                if ri != first_row[c] + off {
-                    contiguous = false;
+                if row_idx.len() - start == col + 1 {
                     break;
                 }
             }
-            if !contiguous {
-                break;
-            }
-        }
-
-        SparseHessianSymbolic {
-            dim,
-            nnz,
-            col_ptrs,
-            row_indices,
-            first_row,
-            contiguous,
-        }
-    }
-}
-
-/// Pre-computed upper-triangle CSC sparsity pattern + flat values buffer for
-/// assembling `X^T diag(w) X` directly in sparse form.
-///
-/// Designed for B-spline / local-support bases where the Hessian is banded and
-/// the dense `p×p` representation wastes most of its storage.  The pattern is
-/// computed once from the design matrices; each parallel worker then owns a
-/// cheap values buffer (the symbolic structure is `Arc`-shared) and accumulates
-/// with `O(nnz)` memory instead of `O(p²)`.
-pub(crate) struct SparseHessianAccumulator {
-    sym: Arc<SparseHessianSymbolic>,
-    /// Values buffer, length `sym.nnz`. Crate-visible for reductions; callers
-    /// must not resize it because unchecked accumulation relies on this invariant.
-    pub values: Vec<f64>,
-}
-
-// Manual Clone: only the values buffer is duplicated; the symbolic pattern is
-// Arc-shared.
-impl Clone for SparseHessianAccumulator {
-    fn clone(&self) -> Self {
-        SparseHessianAccumulator {
-            sym: Arc::clone(&self.sym),
-            values: self.values.clone(),
-        }
-    }
-}
-
-impl SparseHessianAccumulator {
-    // ── pattern builders ─────────────────────────────────────────────
-
-    /// Build the symbolic pattern for `dim` columns, returning it for reuse.
-    ///
-    /// The pattern is a function of the design's sparsity alone — the weights
-    /// never enter it — so a caller that assembles `Xᵀ diag(w) X` repeatedly
-    /// for one fixed `X` can build it once and hand the same `Arc` back to
-    /// [`Self::from_symbolic`] on every later assembly.
-    pub(crate) fn build_symbolic(
-        csrs: &[&SparseRowMat<usize, f64>],
-        dim: usize,
-    ) -> Arc<SparseHessianSymbolic> {
-        Arc::new(SparseHessianSymbolic::build(csrs, dim))
-    }
-
-    /// Zero-valued accumulator over an already-built pattern.
-    pub(crate) fn from_symbolic(sym: Arc<SparseHessianSymbolic>) -> Self {
-        let nnz = sym.nnz;
-        SparseHessianAccumulator {
-            sym,
-            values: vec![0.0; nnz],
-        }
-    }
-
-    // ── accumulation ─────────────────────────────────────────────────
-
-    /// Add `val` to the upper-triangle entry `(r, c)`.
-    ///
-    /// **Caller must ensure `r <= c`.**  This method does NOT canonicalize —
-    /// it is the caller's responsibility to only emit upper-triangle pairs.
-    /// This avoids the double-counting bug that arises when both `(ca, cb)`
-    /// and `(cb, ca)` are mapped to the same upper-triangle slot.
-    #[inline(always)]
-    pub(crate) fn add_upper(&mut self, r: usize, c: usize, val: f64) {
-        assert!(r <= c, "add_upper requires r <= c, got ({r}, {c})");
-        let s = &*self.sym;
-        if s.contiguous {
-            // O(1) direct-index path: rows within each column are contiguous
-            // integers starting at first_row[c], so the offset is arithmetic.
-            let start = s.col_ptrs[c];
-            let end = s.col_ptrs[c + 1];
-            let offset = r.wrapping_sub(s.first_row[c]);
-            assert!(
-                r >= s.first_row[c] && offset < end - start,
-                "add_upper contiguous OOB"
-            );
-            let idx = start + offset;
-            // SAFETY: the assert! immediately above proves idx is in
-            // start..end, and SparseHessianAccumulator preserves values.len()
-            // == s.nnz with end <= s.nnz.
-            unsafe {
-                *self.values.get_unchecked_mut(idx) += val;
-            }
-        } else {
-            // Fallback linear scan for non-contiguous patterns.
-            let start = s.col_ptrs[c];
-            let end = s.col_ptrs[c + 1];
-            let slice = &s.row_indices[start..end];
-            for (off, &ri) in slice.iter().enumerate() {
-                if ri == r {
-                    // SAFETY: off comes from row_indices[start..end], so start+off < end.
-                    // The values.len() == s.nnz invariant and end <= s.nnz make the slot valid.
-                    unsafe {
-                        *self.values.get_unchecked_mut(start + off) += val;
-                    }
-                    return;
+            row_idx[start..].sort_unstable();
+            for slot in start..row_idx.len() {
+                let row = row_idx[slot];
+                match runs.last_mut() {
+                    Some(run) if slot > start && run.rows.end == row => run.rows.end += 1,
+                    _ => runs.push(Run { rows: row..row + 1, slot }),
                 }
             }
-            assert!(
-                false,
-                "SparseHessianAccumulator::add_upper: ({r}, {c}) not in pattern"
-            );
+            col_ptr.push(row_idx.len());
+            run_ptr.push(runs.len());
+        }
+        Self {
+            symbolic: SymbolicSparseColMat::new_checked(p, p, col_ptr, None, row_idx),
+            run_ptr,
+            runs,
         }
     }
 
-    /// Element-wise `self.values += other`.
-    #[inline]
-    pub(crate) fn add_values(&mut self, other: &[f64]) {
-        assert_eq!(self.values.len(), other.len());
-        for (a, &b) in self.values.iter_mut().zip(other.iter()) {
-            *a += b;
-        }
+    pub(super) fn symbolic(&self) -> &SymbolicSparseColMat<usize> {
+        &self.symbolic
     }
 
-    /// Create a zero-valued copy sharing the same symbolic structure.
-    pub(crate) fn empty_clone(&self) -> Self {
-        SparseHessianAccumulator {
-            sym: Arc::clone(&self.sym),
-            values: vec![0.0; self.values.len()],
-        }
-    }
-
-    // ── finalization ─────────────────────────────────────────────────
-
-    /// Consume the accumulator and return a `SparseColMat` (upper-triangle).
+    /// `Xᵀ·diag(weights)·X` for the design this pattern was made from.
     ///
-    /// Constructs the CSC matrix directly from the symbolic structure — no
-    /// triplet roundtrip.  If this is the last reference to the symbolic
-    /// pattern, it is moved rather than cloned.
-    pub(crate) fn into_sparse_col_mat(self) -> SparseColMat<usize, f64> {
-        use faer::sparse::SymbolicSparseColMat;
-
-        // Try to take ownership of the symbolic data (avoids clone when the
-        // parallel reduction has already discarded all other Arcs).
-        let (col_ptrs, row_indices, dim) = match Arc::try_unwrap(self.sym) {
-            Ok(owned) => (owned.col_ptrs, owned.row_indices, owned.dim),
-            Err(shared) => (
-                shared.col_ptrs.clone(),
-                shared.row_indices.clone(),
-                shared.dim,
-            ),
+    /// The row chunks follow from the shape alone and their sums combine over a
+    /// fixed pairwise tree, so the bits are the same at every pool width.
+    pub(super) fn weighted_gram(
+        &self,
+        rows: &SparseRowMat<usize, f64>,
+        weights: &Array1<f64>,
+    ) -> SparseColMat<usize, f64> {
+        let (n, stored) = (rows.nrows(), self.symbolic.row_idx().len());
+        let (row_ptr, col_idx) = (rows.symbolic().row_ptr(), rows.symbolic().col_idx());
+        let sum_over = |chunk: Range<usize>| {
+            let mut sums = vec![0.0; stored];
+            for i in chunk {
+                let weight = weights[i];
+                if weight == 0.0 {
+                    continue;
+                }
+                let entries = row_ptr[i]..row_ptr[i + 1];
+                let (cols, values) = (&col_idx[entries.clone()], &rows.val()[entries]);
+                for (last, (&col, &value)) in cols.iter().zip(values).enumerate() {
+                    let mut runs = &self.runs[self.run_ptr[col]..self.run_ptr[col + 1]];
+                    let mut run = &runs[0];
+                    let scaled = weight * value;
+                    for (&row, &other) in cols[..=last].iter().zip(values) {
+                        if row >= run.rows.end {
+                            runs = &runs[1..];
+                            if row >= runs[0].rows.end {
+                                runs = &runs[runs.partition_point(|run| run.rows.end <= row)..];
+                            }
+                            run = &runs[0];
+                        }
+                        sums[run.slot + (row - run.rows.start)] += scaled * other;
+                    }
+                }
+            }
+            sums
         };
-        let symbolic = {
-            // col_ptrs is dim+1 monotone 0..row_indices.len(); ca/cb assert row<dim.
-            // BTreeSet iter ⇒ each column sorted + duplicate-free.
-            // SAFETY: invariants enforced by the assertions above.
-            unsafe { SymbolicSparseColMat::new_unchecked(dim, dim, col_ptrs, None, row_indices) }
-        };
-        SparseColMat::new(symbolic, self.values)
+        let per_row = rows.val().len().checked_div(n).unwrap_or(0);
+        let sums = row_reduction_chunk_rows(
+            n,
+            per_row.saturating_mul(per_row),
+            stored,
+            SPARSE_ROW_PARALLEL_MIN_FLOPS,
+        )
+        .and_then(|chunk_rows| {
+            par_deterministic_block_fold_by_work(
+                row_reduction_chunk_count(n, chunk_rows),
+                chunk_rows,
+                |chunks| sum_over(chunks.start * chunk_rows..(chunks.end * chunk_rows).min(n)),
+                |mut sums, part| {
+                    for (sum, value) in sums.iter_mut().zip(part) {
+                        *sum += value;
+                    }
+                    sums
+                },
+            )
+        })
+        .unwrap_or_else(|| sum_over(0..n));
+        SparseColMat::new(self.symbolic.clone(), sums)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use faer::sparse::Triplet;
+    use crate::matrix::SparseDesignMatrix;
+    use faer::sparse::{SparseColMat, Triplet};
+    use ndarray::{Array1, Array2};
 
+    /// The columns of row `i` in column orders that give a column one run, a run
+    /// that ends it, a run behind a long gap and many short runs, and that leave
+    /// some columns empty.
+    const ROWS: [(&str, fn(usize) -> Vec<usize>); 5] = [
+        ("banded", |i| (i * 7 % 37..i * 7 % 37 + 4).collect()),
+        ("factor last", |i| vec![0, 1, 2, 3 + i * i % 37]),
+        ("factor first", |i| vec![i * i % 37, 37, 38, 39]),
+        ("crossed factors", |i| vec![i % 19, 19 + i / 19 * 5 % 21]),
+        ("every other column", |i| vec![2 * (i % 10), 20 + 2 * (i % 7)]),
+    ];
+
+    /// The stored entries are the ones some row reaches, and each is the sum over
+    /// the rows, with weights of both signs and zero, in one task and in several,
+    /// to the bit at every pool width.
     #[test]
-    fn sparse_hessian_pattern_is_column_major_csc() {
-        let sparse = SparseColMat::try_new_from_triplets(
-            1,
-            3,
-            &[
-                Triplet::new(0, 0, 1.0),
-                Triplet::new(0, 1, 1.0),
-                Triplet::new(0, 2, 1.0),
-            ],
-        )
-        .expect("sparse column matrix");
-        let csr = sparse.to_row_major().expect("csr conversion");
-        let accumulator = SparseHessianAccumulator::from_symbolic(
-            SparseHessianAccumulator::build_symbolic(&[&csr], 3),
-        );
+    fn weighted_gram_is_the_sum_over_the_rows_on_the_structural_pattern() {
+        let p = 40;
+        for (name, cols_of) in ROWS {
+            for n in [1, 60, 40_000] {
+                let value = |i: usize, col: usize| 0.25 * ((i * 13 + col * 7) % 11) as f64 - 1.1;
+                let weights = Array1::from_shape_fn(n, |i| (i % 7) as f64 - 3.0);
+                let triplets: Vec<_> = (0..n)
+                    .flat_map(|i| cols_of(i).into_iter().map(move |col| (i, col)))
+                    .map(|(i, col)| Triplet::new(i, col, value(i, col)))
+                    .collect();
+                let mut expected = Array2::<f64>::zeros((p, p));
+                let mut magnitude = Array2::<f64>::zeros((p, p));
+                let mut reached = Array2::from_elem((p, p), false);
+                for i in 0..n {
+                    for &col in &cols_of(i) {
+                        for row in cols_of(i).into_iter().filter(|&row| row <= col) {
+                            let term = weights[i] * value(i, col) * value(i, row);
+                            expected[[row, col]] += term;
+                            magnitude[[row, col]] += term.abs();
+                            reached[[row, col]] = true;
+                        }
+                    }
+                }
+                let design = SparseDesignMatrix::new(
+                    SparseColMat::try_new_from_triplets(n, p, &triplets).expect("design"),
+                );
+                let [gram, wide] = [1, 4].map(|width| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(width)
+                        .build()
+                        .expect("pool")
+                        .install(|| design.xt_diag_x_upper(&weights).expect("Gram matrix"))
+                });
+                let bits = |gram: &SparseColMat<usize, f64>| -> Vec<u64> {
+                    gram.val().iter().map(|value| value.to_bits()).collect()
+                };
+                assert_eq!(bits(&gram), bits(&wide), "{name}, n = {n}");
 
-        assert_eq!(accumulator.sym.col_ptrs, vec![0, 1, 3, 6]);
-        assert_eq!(accumulator.sym.row_indices, vec![0, 0, 1, 0, 1, 2]);
+                let (symbolic, values) = gram.parts();
+                for col in 0..p {
+                    let stored = symbolic.col_ptr()[col]..symbolic.col_ptr()[col + 1];
+                    let rows: Vec<usize> = (0..p).filter(|&row| reached[[row, col]]).collect();
+                    assert_eq!(symbolic.row_idx()[stored.clone()], rows, "{name}, n = {n}, {col}");
+                    for (&row, &value) in rows.iter().zip(&values[stored]) {
+                        let band = 4.0 * n as f64 * f64::EPSILON * magnitude[[row, col]];
+                        assert!(
+                            (value - expected[[row, col]]).abs() <= band,
+                            "{name}, n = {n}, [{row}, {col}]: {value} for {}",
+                            expected[[row, col]]
+                        );
+                    }
+                }
+            }
+        }
     }
 }
