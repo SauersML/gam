@@ -250,7 +250,7 @@ impl<'a> RemlState<'a> {
         &self,
         rho: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, EstimationError> {
-        let bundle = self.obtain_eval_bundle(rho)?;
+        let bundle = self.obtain_outer_eval_bundle(rho)?;
         let hessian = self.compute_lamlhessian_or_declared_absent_from_bundle(rho, &bundle);
         // Read after the evaluation: a first evaluation is what latches the
         // #784 block, and with it whether `Δ_b` has a closed-form ρ-Hessian.
