@@ -2,14 +2,12 @@
 //! that ends its burn-in. Also the block-local quadrature that corrects the Laplace
 //! marginal likelihood.
 
-use faer::Side;
-use gam_linalg::faer_ndarray::{FaerCholesky, fast_ab};
+use gam_linalg::faer_ndarray::fast_ab;
 use gam_linalg::matrix::DesignMatrix;
 use gam_solve::model_types::InferenceCovarianceMode;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::{Arc, Mutex};
 
 /// Typed error variants for the HMC / NUTS sampling module.
 ///
