@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **`s(x, g, bs="sz")` beside a linear `x` no longer depends on the names of the levels.** The
+  penalty on the straight part of such a smooth also shrank the curves of all levels but the one
+  whose name sorts first. In one Poisson data set renaming the levels moved a prediction by 0.8
+  standard deviations of the response.
+
 - **`y ~ 0 + year` fits for counts and for yes/no data.** Without an intercept, the first covariate
   of a model started with the coefficient that is meant for one. With values as far from zero as a
   year, the first linear predictor was in the thousands and the fit was refused.
