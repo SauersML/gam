@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A Matérn smooth keeps its penalties at a very short length scale** (gam#979). Where the nearest
+  centers are more than about 190 decay lengths apart, the penalty on the slope lost its
+  normalization and was practically absent, and twice as far out it came back at once: the criterion
+  of a search went up by 0.083 in one step of 0.0004 in the log length scale. The third-derivative
+  penalty (ν of 5/2 and more) was dropped or refused there, and the derivatives of both were wrong
+  or zero. All are now formed from operators scaled by a power of two. Ordinary fits do not change.
+
 - **A low-rank Duchon smooth treats its variables alike when its centres form a grid.** On a grid
   the kernel has repeated eigenvalues, and the search for the leading ones started from one vector,
   which can miss one function of a repeated pair. With `rank=10` on a 6 x 6 grid, exchanging the two
