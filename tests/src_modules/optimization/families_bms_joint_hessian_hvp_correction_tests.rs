@@ -897,7 +897,6 @@ fn bernoulli_jointhessian_second_directional_operator_matches_dense_small_case()
             &states,
             &[(&d_beta_u, &d_beta_v)],
             &cache,
-            &BlockwiseFitOptions::default(),
         )
         .expect("d2H")
         .remove(0);

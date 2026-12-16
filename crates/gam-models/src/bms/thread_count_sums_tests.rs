@@ -3,7 +3,6 @@
 //! them.
 
 use super::factored_link_block_3290_tests::empirical_flex_fixture;
-use super::*;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
