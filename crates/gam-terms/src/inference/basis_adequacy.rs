@@ -191,14 +191,14 @@ impl NullModel {
     /// dispersion is estimated if it is `None`. Returns `None` if the design is zero in its
     /// weights, or if it leaves no residual to estimate the dispersion from.
     pub fn at_fit(
-        design: &Array2<f64>,
+        design: Array2<f64>,
         curvature: Array1<f64>,
         variance: Array1<f64>,
         score: Array1<f64>,
         dispersion: Option<f64>,
     ) -> Option<Self> {
         // The second pass removes the rounding of a nearly singular Gram matrix.
-        let design = whiten(&whiten(design, &curvature)?, &curvature)?;
+        let design = whiten(whiten(design, &curvature)?, &curvature)?;
         let reference = match dispersion {
             Some(dispersion) => Reference::Known { dispersion },
             None => unpenalized_residual(&design, &curvature, &variance, &score)?,
@@ -215,7 +215,7 @@ impl NullModel {
     /// what remains is the fit on the others. That is right for the conditional law, which
     /// fixes the responses of those rows.
     pub fn canonical(
-        design: &Array2<f64>,
+        design: Array2<f64>,
         response: ArrayView1<'_, f64>,
         prior_weights: ArrayView1<'_, f64>,
         start: Array1<f64>,
@@ -247,12 +247,12 @@ impl NullModel {
             };
             let variance = of_rows(|unit| unit.variance);
             let score = &prior_weights * &response - of_rows(|unit| unit.mean);
-            let whitened = whiten(design, &variance)?;
-            let gradient = fast_atv(&whitened, &score);
+            let root = whitening(&design, &variance)?;
+            let gradient = fast_atv(&root, &fast_atv(&design, &score));
             let decrement = gradient.dot(&gradient);
             if decrement <= 2.0 * rounding * size {
                 return Some(Self {
-                    design: whiten(&whitened, &variance)?,
+                    design: whiten(whiten(design, &variance)?, &variance)?,
                     curvature: variance.clone(),
                     variance,
                     score,
@@ -262,7 +262,7 @@ impl NullModel {
                     },
                 });
             }
-            let mut step = fast_av(&whitened, &gradient);
+            let mut step = fast_av(&design, &fast_av(&root, &gradient));
             loop {
                 let candidate = &eta + &step;
                 if candidate == eta || !decrement.is_finite() {
@@ -379,15 +379,28 @@ fn unpenalized_residual(
             return None;
         }
     }
-    let basis = whiten(design, &(curvature * &ratio))?;
-    let explained = fast_atv(&basis, &(&ratio * score));
+    let root = whitening(design, &(curvature * &ratio))?;
+    let explained = fast_atv(&root, &fast_atv(design, &(&ratio * score)));
     let sum = total - explained.dot(&explained);
-    let df = rows as f64 - basis.ncols() as f64;
+    let df = rows as f64 - root.ncols() as f64;
     (sum > 0.0 && df > 0.0).then_some(Reference::Estimated { sum, df })
 }
 
-/// `X·R` with `RᵀGR = I` for `G = XᵀWX`: as many columns as `G` has rank.
-fn whiten(design: &Array2<f64>, weights: &Array1<f64>) -> Option<Array2<f64>> {
+/// `X·R` for the [`whitening`] `R`, written over `X` a block of rows at a time: the design on
+/// the rows of the test is in memory once.
+fn whiten(mut design: Array2<f64>, weights: &Array1<f64>) -> Option<Array2<f64>> {
+    const ROW_BLOCK: usize = 1024;
+    let root = whitening(&design, weights)?;
+    for mut rows in design.axis_chunks_iter_mut(Axis(0), ROW_BLOCK) {
+        let whitened = fast_ab(&rows, &root);
+        rows.slice_mut(s![.., ..root.ncols()]).assign(&whitened);
+    }
+    design.slice_collapse(s![.., ..root.ncols()]);
+    design.iter().all(|value| value.is_finite()).then_some(design)
+}
+
+/// `R` with `RᵀGR = I` for `G = XᵀWX`: as many columns as `G` has rank.
+fn whitening(design: &Array2<f64>, weights: &Array1<f64>) -> Option<Array2<f64>> {
     let gram = fast_xt_diag_x(design, weights);
     let scale = unit_scale(&gram);
     let gram = rescaled(&gram, &scale);
@@ -405,8 +418,7 @@ fn whiten(design: &Array2<f64>, weights: &Array1<f64>) -> Option<Array2<f64>> {
         None => inverse_root(&gram)?,
     };
     root *= &scale.insert_axis(Axis(1));
-    let whitened = fast_ab(design, &root);
-    whitened.iter().all(|value| value.is_finite()).then_some(whitened)
+    root.iter().all(|value| value.is_finite()).then_some(root)
 }
 
 /// Coefficients `K` of the directions of the enrichment that are new to the design, whitened
@@ -530,7 +542,7 @@ mod tests {
     ) -> Option<NullModel> {
         let ones = Array1::<f64>::ones(y.len());
         let score = y - &design.dot(&ridge_fit(design, y, ridge));
-        NullModel::at_fit(design, ones.clone(), ones, score, dispersion)
+        NullModel::at_fit(design.clone(), ones.clone(), ones, score, dispersion)
     }
 
     /// With a design that holds the truth the p-values are uniform however hard the ridge
@@ -741,7 +753,7 @@ mod tests {
 
         fn fit(&self, y: &Array1<f64>, start: Array1<f64>) -> Option<NullModel> {
             let ones = Array1::<f64>::ones(y.len());
-            NullModel::canonical(&self.design, y.view(), ones.view(), start, self.family)
+            NullModel::canonical(self.design.clone(), y.view(), ones.view(), start, self.family)
         }
     }
 

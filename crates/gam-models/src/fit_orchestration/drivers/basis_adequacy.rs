@@ -507,7 +507,7 @@ fn null_model(
     if let Some(family) = response.canonical_family {
         let y = on_rows(response.y)?;
         let prior_weights = on_rows(response.prior_weights)?;
-        return NullModel::canonical(&gathered, y.view(), prior_weights.view(), eta, family)
+        return NullModel::canonical(gathered, y.view(), prior_weights.view(), eta, family)
             .ok_or(BasisAdequacyProvenance::NullFitUnavailable);
     }
     let dispersion = if fit.likelihood_scale.wald_scale_is_estimated() {
@@ -523,7 +523,7 @@ fn null_model(
     let variance = on_rows(state.solveweights.view())?;
     // The working score, which the fit itself solved for.
     let score = &variance * &(on_rows(state.solveworking_response.view())? - eta);
-    NullModel::at_fit(&gathered, curvature, variance, score, dispersion)
+    NullModel::at_fit(gathered, curvature, variance, score, dispersion)
         .ok_or(BasisAdequacyProvenance::StatisticUnavailable)
 }
 

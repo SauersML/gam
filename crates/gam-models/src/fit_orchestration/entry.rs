@@ -2293,9 +2293,9 @@ pub(crate) fn fit_materialized_standard_with_notes(
 /// order. The levels of a factor `by=` are one smooth: a factor with twenty
 /// levels is one refit and not twenty. A smooth whose own refinement is not
 /// certified better, whose refit did not converge, or whose realized refinement
-/// is not nested, is closed and never proposed again, so the loop terminates
-/// after at most one rejected refit per smooth plus one accepted refit per
-/// level grown.
+/// is not nested, is closed and never proposed again. When one level of a
+/// `by=` factor does not nest, the others are proposed again without it. So the
+/// loop ends: every pass accepts a refit, closes a term, or is the last.
 fn finish_adaptive_spatial_fit(
     formula: &str,
     data: &Dataset,
@@ -2339,6 +2339,7 @@ fn finish_adaptive_spatial_fit(
         let smooths = smooths.into_iter().map(|smooth| (smooth, true));
 
         let mut accepted = None;
+        let mut closed_without_nesting = false;
         for (attempt, one_smooth) in joint.into_iter().chain(smooths) {
             if attempt
                 .iter()
@@ -2384,6 +2385,7 @@ fn finish_adaptive_spatial_fit(
             let not_nested =
                 non_nested_refinements(current_standard, candidate_standard, attempt)?;
             if !not_nested.is_empty() {
+                closed_without_nesting = true;
                 for term_index in not_nested {
                     open[term_index] = false;
                 }
@@ -2406,6 +2408,9 @@ fn finish_adaptive_spatial_fit(
                 config = candidate_config;
                 current = candidate;
             }
+            // The attempts that shared a closed term were not compared. What is left of them is
+            // proposed again: the other levels of a `by=` smooth, or the other smooths.
+            None if closed_without_nesting => continue,
             None => return Ok(with_declined_refinements(current, &mut declined)),
         }
     }
