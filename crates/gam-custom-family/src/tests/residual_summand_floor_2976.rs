@@ -306,3 +306,60 @@ fn an_unconverged_solve_names_the_block_carrying_its_residual_2977() {
         "an unconverged solve must name the block carrying its residual"
     );
 }
+
+/// Weights of 1e12 on nine responses within 1e-3 of a line. At the mode the score is the rounding
+/// of the predictors times the weight, and the family reports no rounding of its own.
+#[derive(Clone)]
+struct SteepLineFamily;
+
+impl SteepLineFamily {
+    const WEIGHT: f64 = 1.0e12;
+
+    fn design() -> Array2<f64> {
+        Array2::from_shape_fn((9, 2), |(row, column)| [1.0, (row as f64 + 0.3).sqrt()][column])
+    }
+
+    fn misfit(beta: &Array1<f64>) -> Array1<f64> {
+        let design = Self::design();
+        let responses = Array1::from_shape_fn(design.nrows(), |row| {
+            12.3 - 7.1 * design[[row, 1]] + 1.0e-3 * (row as f64).cos()
+        });
+        responses - design.dot(beta)
+    }
+
+    fn score(beta: &Array1<f64>) -> Array1<f64> {
+        Self::design().t().dot(&(Self::misfit(beta) * Self::WEIGHT))
+    }
+}
+
+impl CustomFamily for SteepLineFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let design = Self::design();
+        let beta = &block_states[0].beta;
+        let misfit = Self::misfit(beta);
+        Ok(FamilyEvaluation {
+            log_likelihood: -0.5 * Self::WEIGHT * misfit.dot(&misfit),
+            blockworking_sets: vec![exact_newton_block(
+                Self::score(beta),
+                design.t().dot(&design) * Self::WEIGHT,
+            )],
+        })
+    }
+}
+
+/// The Newton steps end at 1e-15 with a score near 1e-2, and no further step lowers it (#4592).
+#[test]
+fn a_score_at_the_rounding_of_its_predictors_settles_4592() {
+    let spec = ParameterBlockSpec {
+        initial_beta: Some(array![11.0, -6.0]),
+        ..spec_from_dense("line", SteepLineFamily::design())
+    };
+    let options = BlockwiseFitOptions { inner_tol: INNER_TOL, ..BlockwiseFitOptions::default() };
+    let result =
+        inner_blockwise_fit(&SteepLineFamily, &[spec], &[Array1::zeros(0)], &options, None)
+            .expect("the solve ends with an inner result");
+    let score = SteepLineFamily::score(&result.block_states[0].beta);
+    let largest = score.iter().fold(0.0_f64, |size, value| size.max(value.abs()));
+    assert!(largest > INNER_TOL * (1.0 + largest), "the score must stand above its target: {score}");
+    assert!(result.converged, "score {score} after {} cycles", result.cycles);
+}
