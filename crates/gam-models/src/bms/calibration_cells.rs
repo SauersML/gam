@@ -12,7 +12,9 @@
 use super::cell_moment_assembly::{fill_link_basis_cell_coeff_jet, fill_score_basis_cell_coeff_jet};
 use super::exact_eval_cache::BernoulliMarginalSlopeExactEvalCache;
 use super::family::BernoulliMarginalSlopeFamily;
-use super::hessian_paths::{CachedDenestedCellMoments, PrimarySlices};
+use super::hessian_paths::{
+    COEFF_SUPPORT_BHW, COEFF_SUPPORT_BW, CachedDenestedCellMoments, PrimarySlices,
+};
 use super::*;
 use std::borrow::Cow;
 
