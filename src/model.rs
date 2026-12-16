@@ -20,7 +20,8 @@ use gam_models::multinomial::{
 /// let rows = (0..60)
 ///     .map(|i| {
 ///         let x = f64::from(i) / 59.0;
-///         csv::StringRecord::from(vec![x.to_string(), (6.0 * x).sin().to_string()])
+///         let y = (6.0 * x).sin() + 0.1 * f64::from(i * 7 % 5);
+///         csv::StringRecord::from(vec![x.to_string(), y.to_string()])
 ///     })
 ///     .collect();
 /// let data = encode_recordswith_inferred_schema(vec!["x".into(), "y".into()], rows)?;
