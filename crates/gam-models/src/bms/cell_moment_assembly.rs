@@ -2684,9 +2684,8 @@ impl BernoulliMarginalSlopeFamily {
         //
         //   ℓ(η) = η + Φ_link_dev(η) · β_link
         //
-        // is the row-i link deviation. After
-        // `install_compiled_flex_block_into_runtime`
-        // reparameterised the link-deviation runtime against the
+        // is the row-i link deviation. After the
+        // cross-block install reparameterised the link-deviation runtime against the
         // marginal+slope parametric anchor union, the per-row
         // reparameterised basis is
         //

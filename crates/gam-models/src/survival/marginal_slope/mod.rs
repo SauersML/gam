@@ -27,14 +27,14 @@ pub(crate) use crate::model_types::UnifiedFitResult;
 pub(crate) use gam_linalg::faer_ndarray::{fast_atv, fast_xt_diag_x};
 
 pub(crate) use crate::bms::{ DeviationBlockConfig, DeviationRuntime, LatentZNormalization,
-    LatentZPolicy, MarginalSlopeCovariance, MarginalSlopeCovarianceRef, ParametricAnchorBlock,
+    LatentZPolicy, MarginalSlopeCovariance, MarginalSlopeCovarianceRef,
     ScoreCovarianceField, marginal_slope_covariance_from_scores,
     padded_deviation_seed,
 };
 
 pub(crate) use crate::bms::{
     FlexCompileOutcome, build_link_deviation_block_from_knots_design_seed_and_weights,
-    build_score_warp_deviation_block_from_seed, install_compiled_flex_block_into_runtime,
+    build_score_warp_deviation_block_from_seed, install_bms_flex_block_on_total_jacobian,
     project_monotone_feasible_beta, push_deviation_aux_blockspecs,
     signed_probit_neglog_derivatives_up_to_fourth, standardize_latent_z_with_policy,
     unary_derivatives_inverse_sqrt, unary_derivatives_log, unary_derivatives_log_normal_pdf,

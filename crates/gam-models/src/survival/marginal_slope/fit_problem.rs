@@ -254,8 +254,7 @@ pub(super) struct ExtraBlocks {
 /// The one-step pilot's reading of the training rows, which the extra blocks are
 /// orthogonalised at.
 struct PilotGeometry<'a> {
-    /// `[time_exit | marginal]`, the width prediction reads the saved
-    /// `anchor_correction_matrix` at.
+    /// `[time_exit | marginal]`.
     location_anchor: &'a DesignMatrix,
     slope_design: &'a DesignMatrix,
     z_primary: &'a Array1<f64>,
@@ -318,16 +317,15 @@ impl ExtraBlocks {
                 .map_err(crate::gamlss::wiggle_basis_failure)?;
                 let warp_basis = score_warp
                     .as_ref()
-                    .map(|warp| warp.runtime.design_at_training_with_residual(pilot.z_primary))
+                    .map(|warp| warp.runtime.design(pilot.z_primary))
                     .transpose()
                     .map_err(FitFailure::invariant)?;
-                let flex_anchors: Vec<&Array2<f64>> = warp_basis.iter().collect();
                 pilot.orthogonalize(
                     "link deviation",
                     &mut prepared,
                     pilot.eta,
                     config,
-                    &flex_anchors,
+                    warp_basis.as_slice(),
                 )?;
                 Ok(prepared)
             })
@@ -382,18 +380,24 @@ impl PilotGeometry<'_> {
         block: &mut DeviationPrepared,
         argument: &Array1<f64>,
         config: &DeviationBlockConfig,
-        flex_anchors: &[&Array2<f64>],
+        flex_anchors: &[Array2<f64>],
     ) -> Result<(), FitFailure> {
-        let outcome = install_compiled_flex_block_into_runtime(
+        let mut anchors = Vec::with_capacity(2 + flex_anchors.len());
+        for design in [self.location_anchor, self.slope_design] {
+            let dense = design
+                .try_to_dense_arc("survival marginal-slope flex anchor")
+                .map_err(FitFailure::input)?;
+            anchors.push(dense.as_ref().clone());
+        }
+        anchors.extend_from_slice(flex_anchors);
+        let basis = block.runtime.design(argument).map_err(FitFailure::unclassified)?;
+        let outcome = install_bms_flex_block_on_total_jacobian(
             block,
-            argument,
             config,
-            &[
-                (self.location_anchor, ParametricAnchorBlock::Marginal),
-                (self.slope_design, ParametricAnchorBlock::Slope),
-            ],
-            flex_anchors,
+            &basis,
+            &anchors,
             &self.row_metric,
+            argument,
         )
         .map_err(FitFailure::unclassified)?;
         if let FlexCompileOutcome::FullyAliased { reason } = outcome {

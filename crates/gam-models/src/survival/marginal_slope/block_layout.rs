@@ -53,14 +53,7 @@ pub(crate) fn score_warp_component_beta<'a>(
 /// Stripe a (post-reparam) scalar score-warp `base` across K z coordinates
 /// to produce the direct-sum block `Φ_total = [Φ(z_1) | Φ(z_2) | ... | Φ(z_K)]`.
 ///
-/// Caller is responsible for any cross-block reparameterisation on
-/// `base.runtime` BEFORE calling this — the install path has already
-/// updated `base.runtime.basis_dim()` to the kept dimension `p_kept`,
-/// and `base.block.design / penalties / nullspace_dims` reflect that
-/// reparam. Each per-z stripe then evaluates `runtime.design_at_training_with_residual`
-/// at `z[:, k]` so the cached parametric anchor rows are folded into every
-/// stripe, giving a striped design that is jointly orthogonal (in the W-
-/// metric used during reparam) to span(anchors) at training rows.
+/// The caller has already reparameterised `base` against the other blocks.
 pub(crate) fn stripe_score_warp_across_z_coords(
     base: ParameterBlockInput,
     base_runtime: DeviationRuntime,
@@ -87,11 +80,7 @@ pub(crate) fn stripe_score_warp_across_z_coords(
     //
     // The coefficient vector is laid out as [beta_1 | ... | beta_K],
     // and the row design is the horizontal concatenation of the K scalar
-    // designs. Per-z stripes go through `design_at_training_with_residual`
-    // so that any installed anchor residual (from cross-block reparam) is
-    // subtracted uniformly across all K stripes — each stripe lives in
-    // the SAME orthogonal complement of the parametric anchor span as the
-    // primary z coordinate's basis. Penalties are block-local on each
+    // designs. Penalties are block-local on each
     // coordinate slice, giving each W_k its own smoothing parameter unless
     // a later grouping layer intentionally ties precision labels.
     let p = base_runtime.basis_dim();
@@ -99,7 +88,7 @@ pub(crate) fn stripe_score_warp_across_z_coords(
     let mut design = Array2::<f64>::zeros((n, p * score_dim));
     for coord in 0..score_dim {
         let z_coord = z.column(coord).to_owned();
-        let coord_design = base_runtime.design_at_training_with_residual(&z_coord)?;
+        let coord_design = base_runtime.design(&z_coord)?;
         if coord_design.nrows() != n || coord_design.ncols() != p {
             return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
                 reason: format!(
