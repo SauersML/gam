@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A Gaussian fit with rows of weight zero is judged on the rows that count.** Two proofs about the
+  ends of the smoothing range counted every row, while the criterion counts only those with a
+  positive weight. A fit could be certified at no smoothing although the criterion falls away from
+  there, and a good fit at full smoothing could be refused.
 - **Default smooths are refitted with a larger basis only when the fit in hand gives a reason.** A
   model whose first basis was already large enough used to be fitted up to four more times, each time
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
