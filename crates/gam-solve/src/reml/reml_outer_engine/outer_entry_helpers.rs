@@ -1411,14 +1411,15 @@ pub(crate) fn assemble_h_raw_dense(op: &DenseSpectralOperator) -> Array2<f64> {
     gam_linalg::faer_ndarray::fast_abt(&scaled, &op.eigenvectors)
 }
 
-/// The response of a mode held on an active face, `K = B · diag(1/σ) · Bᵀ`, with `(σ, B)` the
-/// resolved eigenpairs of the stationarity curvature `Zᵀ M_true Z` lifted through the face's
-/// orthonormal tangent basis `Z`. A fully pinned mode has an empty span and never moves.
+/// The response of a mode held on an active face, `K = Z·(Zᵀ M_true Z)⁻¹·Zᵀ` with `Z` the face's
+/// orthonormal tangent basis, over the tangent directions whose curvature is resolved. A fully
+/// pinned mode has an empty span and never moves.
 ///
 /// Installed only as [`InnerSolution::mode_response_op`]: the full-space Hessian remains the sole
 /// owner of the LAML value and traces.
 pub(crate) struct FaceModeResponse {
-    dimension: usize,
+    /// `R` with `K = R·Rᵀ`.
+    root: Array2<f64>,
     span: InvertedSpan,
     unresolved: Option<UnresolvedTangent>,
 }
@@ -1428,27 +1429,38 @@ pub(crate) struct FaceModeResponse {
 /// the whole objective. Otherwise the mode moves there at a rate nothing resolves.
 pub struct UnresolvedTangent {
     basis: Array2<f64>,
-    /// The sine of the angle rounding can turn `basis` by.
-    angle: f64,
+    /// The norm of the rounding error `E` in `ZᵀMZ`.
+    band: f64,
     fold: InnerModeFold,
 }
 
 impl UnresolvedTangent {
     /// The fold `rhs` exposes by reaching along an unresolved direction further than rounding
-    /// turns that direction.
-    pub(crate) fn exposed_by(&self, rhs: &Array1<f64>) -> Option<InnerModeFold> {
-        let along = self.basis.t().dot(rhs);
-        (along.dot(&along).sqrt() > self.angle * rhs.dot(rhs).sqrt()).then(|| self.fold.clone())
+    /// puts it there, given the resolved `response = K·rhs`.
+    ///
+    /// A resolved eigenpair `(σ, b)` of the rounded matrix and an exact null direction `d` satisfy
+    /// `bᵀd = bᵀEd/σ`. A right-hand side with `dᵀrhs = 0` therefore reads at most `‖E‖·‖K·rhs‖`
+    /// along the computed direction, besides the rounding of the products. A stiff component
+    /// normal to the face enters only the latter.
+    pub(crate) fn exposed_by(
+        &self,
+        rhs: &Array1<f64>,
+        response: &Array1<f64>,
+    ) -> Option<InnerModeFold> {
+        let norm = |v: &Array1<f64>| v.dot(v).sqrt();
+        let rounding = self.band * norm(response) + rhs.len() as f64 * f64::EPSILON * norm(rhs);
+        (norm(&self.basis.t().dot(rhs)) > rounding).then(|| self.fold.clone())
     }
 }
 
 impl FaceModeResponse {
     fn pinned(dimension: usize) -> Self {
         Self {
-            dimension,
+            root: Array2::zeros((dimension, 0)),
             span: InvertedSpan {
                 basis: Array2::zeros((dimension, 0)),
                 eigenvalues: Vec::new(),
+                rounding_band: 0.0,
             },
             unresolved: None,
         }
@@ -1456,8 +1468,8 @@ impl FaceModeResponse {
 
     /// The exact inverse of `m_true` on the tangent `z`.
     ///
-    /// A tangent eigenvalue inside the rounding band of `ZᵀMZ` is not resolved and prices no
-    /// response; the evaluator refuses a right-hand side that reaches along it
+    /// Where no Cholesky factor resolves the whole tangent, an eigenvalue inside the rounding band
+    /// of `ZᵀMZ` prices no response; the evaluator refuses a right-hand side that reaches along it
     /// ([`UnresolvedTangent`]). One resolved below zero says the mode is a saddle of the face, so
     /// the trial point is refused as a fold. Reading either through a smoothing floor
     /// `r_ε(σ) > 0` would report it as a resolved soft curvature instead.
@@ -1466,7 +1478,11 @@ impl FaceModeResponse {
         m_true: &Array2<f64>,
         curvature_scale: f64,
     ) -> Result<Self, RemlLamlError> {
-        let tangent = z.t().dot(m_true).dot(z);
+        let formed = z.t().dot(m_true).dot(z);
+        let tangent = (&formed + &formed.t()) * 0.5;
+        if let Some(resolved) = Self::from_tangent_factor(z, m_true, &tangent) {
+            return Ok(resolved);
+        }
         let (values, vectors) = tangent
             .eigh(faer::Side::Lower)
             .map_err(|error| format!("constrained mode-response eigendecomposition failed: {error}"))?;
@@ -1484,33 +1500,79 @@ impl FaceModeResponse {
         let select = |indices: &[usize]| InvertedSpan {
             basis: basis.select(ndarray::Axis(1), indices),
             eigenvalues: indices.iter().map(|&j| eigenvalues[j]).collect(),
+            rounding_band: band,
         };
         let (kept, dropped): (Vec<usize>, Vec<usize>) =
             (0..eigenvalues.len()).partition(|&j| eigenvalues[j] > band);
-        let span = select(&kept);
         let unresolved = if dropped.is_empty() {
             None
         } else {
             let dropped = select(&dropped);
-            let mut fold = grade_inner_mode_fold(&dropped, curvature_scale, None)?;
-            fold.rounding_band = band / curvature_scale;
+            let fold = grade_inner_mode_fold(&dropped, curvature_scale, None)?;
             if dropped.eigenvalues.iter().any(|&sigma| sigma < -band) {
                 return Err(RemlLamlError::InnerModeFold(fold));
             }
-            // A perturbation of norm `band` turns the null space by at most `band/gap`
-            // (Davis–Kahan). With nothing resolved beside it, the null space is the tangent.
-            let gap = span.eigenvalues.iter().copied().reduce(f64::min);
-            let angle = gap.map_or(z.nrows() as f64 * f64::EPSILON, |gap| band / gap);
             Some(UnresolvedTangent {
                 basis: dropped.basis,
-                angle,
+                band,
                 fold,
             })
         };
+        let span = select(&kept);
+        let mut root = span.basis.clone();
+        for (mut column, sigma) in root.columns_mut().into_iter().zip(&span.eigenvalues) {
+            column /= sigma.sqrt();
+        }
         Ok(Self {
-            dimension: z.nrows(),
+            root,
             span,
             unresolved,
+        })
+    }
+
+    /// `K` through the Cholesky factor of `T = ZᵀMZ`, or `None` where that does not resolve every
+    /// tangent direction.
+    ///
+    /// An eigensolver resolves `T` to `p·ε·‖T‖`, so one heavily smoothed direction of the face hides
+    /// a soft one. The factor's error is relative to `T`'s diagonal instead. With
+    /// `D = diag(T)^(1/2)` and `|δT|` the rounding of the products that form `T` and of its
+    /// factorization, `xᵀδTx ≤ ‖D⁻¹δTD⁻¹‖·‖(D⁻¹TD⁻¹)⁻¹‖·xᵀTx`, which bounds the relative error of
+    /// every eigenvalue (Demmel & Veselić 1992). Below one, `T` is positive definite.
+    /// `|Z|ᵀ|M||Z|` bounds the products, so stiffness normal to the face still counts in full.
+    fn from_tangent_factor(
+        z: &Array2<f64>,
+        m_true: &Array2<f64>,
+        tangent: &Array2<f64>,
+    ) -> Option<Self> {
+        let factor = DenseCholeskyOperator::from_positive_definite(tangent).ok()?;
+        let magnitude = z.mapv(f64::abs);
+        let products = magnitude.t().dot(&m_true.mapv(f64::abs)).dot(&magnitude);
+        let diagonal = tangent.diag();
+        let products = products
+            .indexed_iter()
+            .map(|((i, j), entry)| entry * entry / (diagonal[i] * diagonal[j]))
+            .sum::<f64>()
+            .sqrt();
+        let scaled_inverse_trace: f64 = factor
+            .inverse_root
+            .indexed_iter()
+            .map(|((i, _), entry)| diagonal[i] * entry * entry)
+            .sum();
+        let relative_error = factor.logdet_forward_error()?
+            + gam_linalg::roundoff::accumulation_growth(2 * z.nrows())
+                * products
+                * scaled_inverse_trace;
+        if !(relative_error < 1.0) {
+            return None;
+        }
+        let mut span = factor.inverted_span()?;
+        let softest = span.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+        span.basis = z.dot(&span.basis);
+        span.rounding_band = softest * relative_error;
+        Some(Self {
+            root: z.dot(&factor.inverse_root),
+            span,
+            unresolved: None,
         })
     }
 }
@@ -1529,41 +1591,19 @@ impl HessianFactorization for FaceModeResponse {
     }
 
     fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        let image = a.dot(&self.span.basis);
-        self.span
-            .basis
-            .columns()
-            .into_iter()
-            .zip(image.columns())
-            .zip(&self.span.eigenvalues)
-            .map(|((b, ab), sigma)| b.dot(&ab) / sigma)
-            .sum()
+        (a.dot(&self.root) * &self.root).sum()
     }
 
     fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
-        if self.span.eigenvalues.is_empty() {
-            return Array1::zeros(self.dimension);
-        }
-        let mut coordinates = self.span.basis.t().dot(rhs);
-        for (value, sigma) in coordinates.iter_mut().zip(&self.span.eigenvalues) {
-            *value /= sigma;
-        }
-        self.span.basis.dot(&coordinates)
+        self.root.dot(&self.root.t().dot(rhs))
     }
 
     fn solve_multi(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        if self.span.eigenvalues.is_empty() {
-            return Array2::zeros((self.dimension, rhs.ncols()));
-        }
-        let mut coordinates = gam_linalg::faer_ndarray::fast_atb(&self.span.basis, rhs);
-        for (mut row, sigma) in coordinates.rows_mut().into_iter().zip(&self.span.eigenvalues) {
-            row /= *sigma;
-        }
-        gam_linalg::faer_ndarray::fast_ab(&self.span.basis, &coordinates)
+        self.root.dot(&self.root.t().dot(rhs))
     }
 
     fn dim(&self) -> usize {
-        self.dimension
+        self.root.nrows()
     }
 
     fn active_rank(&self) -> usize {

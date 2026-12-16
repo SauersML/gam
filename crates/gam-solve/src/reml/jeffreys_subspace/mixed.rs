@@ -288,10 +288,10 @@ fn inverse_kernel_piece(x: f64, floor: f64, cap: f64) -> u8 {
 /// and the second-order map reads `[λ_i, λ_k, λ_l, λ_j]` for all `m⁴` index tuples
 /// of a pair. Recomputing every one by sort-and-recurse was the largest self time
 /// of the survival marginal-slope outer Hessian (#979). The spectrum is fixed for a
-/// drift base, so pairs and triples are tabulated once in exactly the node order the
-/// rows ask for, and a four-node value is formed either from its own same-piece
-/// closed form or from the two sorted triples `inverse_difference` would recurse
-/// into — the same operations in the same order, so every value is unchanged.
+/// drift base, so each pair and triple is tabulated once, and a four-node value is
+/// formed either from its own same-piece closed form or from the two sorted triples
+/// `inverse_difference` would recurse into. A divided difference does not depend on
+/// the order of its nodes, so a triple is evaluated on its sorted nodes only.
 pub(super) struct InverseDividedDifferences {
     m: usize,
     floor: f64,
@@ -300,8 +300,10 @@ pub(super) struct InverseDividedDifferences {
     pieces: Vec<u8>,
     /// `pairs[order][i·m + j] = inverse_difference(&[λ_i, λ_j], floor, order)`.
     pairs: [Vec<f64>; 3],
-    /// `triples[order][(i·m + k)·m + j] = inverse_difference(&[λ_i, λ_k, λ_j], floor, order)`.
-    triples: [Vec<f64>; 3],
+    /// `triples[order][(i·m + k)·m + j] = inverse_difference(&[λ_i, λ_k, λ_j], floor, order)`,
+    /// filled on first use: no row reads a triple beyond the first floor partial, and that one
+    /// only where the floor moves.
+    triples: [std::sync::OnceLock<Vec<f64>>; 2],
     /// `λ_i⁻¹`, the factors of a four-node value on one branch above the floor.
     recips: Vec<f64>,
 }
@@ -324,17 +326,6 @@ impl InverseDividedDifferences {
             }
             table
         });
-        let triples = std::array::from_fn(|order| {
-            let mut table = Vec::with_capacity(m * m * m);
-            for &first in &values {
-                for &middle in &values {
-                    for &last in &values {
-                        table.push(inverse_difference(&[first, middle, last], floor, order));
-                    }
-                }
-            }
-            table
-        });
         let recips = values.iter().map(|&x| x.recip()).collect();
         Self {
             m,
@@ -343,13 +334,31 @@ impl InverseDividedDifferences {
             evals: values,
             pieces,
             pairs,
-            triples,
+            triples: Default::default(),
             recips,
         }
     }
 
+    fn triples(&self, order: usize) -> &[f64] {
+        self.triples[order].get_or_init(|| {
+            let (m, evals) = (self.m, &self.evals);
+            let mut table = vec![0.0; m * m * m];
+            for i in 0..m {
+                for k in i..m {
+                    for j in k..m {
+                        let value = inverse_difference(&[evals[i], evals[k], evals[j]], self.floor, order);
+                        for [a, b, c] in [[i, k, j], [i, j, k], [k, i, j], [k, j, i], [j, i, k], [j, k, i]] {
+                            table[(a * m + b) * m + c] = value;
+                        }
+                    }
+                }
+            }
+            table
+        })
+    }
+
     fn triple(&self, order: usize, first: usize, middle: usize, last: usize) -> f64 {
-        self.triples[order][(first * self.m + middle) * self.m + last]
+        self.triples(order)[(first * self.m + middle) * self.m + last]
     }
 
     /// When every eigenvalue sits in one piece of the capped inverse, `quadruple([i, k, l, j])`
@@ -1580,7 +1589,7 @@ impl JeffreysHphiDriftBase {
         }
         let e = directions[0].as_standard_layout();
         let e = e.as_slice().expect("standard-layout spectral direction");
-        let table = &divided.triples[floor_order];
+        let table = divided.triples(floor_order);
         // `D²f[E, A]_ij = Σ_k T_ikj (E_ik A_kj + A_ik E_kj)` for every axis row `A`.
         // Each row writes only its own output chunk, so the rows fan over rayon
         // with no cross-row reduction. Inside a row the loop order is (i, k, j):
@@ -1889,8 +1898,8 @@ mod tests {
 
     /// #979: the tabulated divided differences, including the four-node values
     /// closed from sorted triples, are bit-identical to `inverse_difference` on the
-    /// same nodes, across all four pieces of the capped inverse and a repeated
-    /// eigenvalue.
+    /// same nodes (sorted, for a triple), across all four pieces of the capped inverse
+    /// and a repeated eigenvalue.
     #[test]
     fn tabulated_divided_differences_match_inverse_difference_bitwise_979() {
         let floor = 1e-3;
@@ -1903,8 +1912,10 @@ mod tests {
                 for j in 0..m {
                     let direct = inverse_difference(&[evals[i], evals[j]], floor, order);
                     assert!(same(table.pairs[order][i * m + j], direct), "pair ({i},{j}) order {order}");
-                    for k in 0..m {
-                        let direct = inverse_difference(&[evals[i], evals[k], evals[j]], floor, order);
+                    for k in (0..m).filter(|_| order < 2) {
+                        let mut nodes = [i, k, j];
+                        nodes.sort_unstable();
+                        let direct = inverse_difference(&nodes.map(|node| evals[node]), floor, order);
                         assert!(same(table.triple(order, i, k, j), direct), "triple ({i},{k},{j}) order {order}");
                     }
                 }

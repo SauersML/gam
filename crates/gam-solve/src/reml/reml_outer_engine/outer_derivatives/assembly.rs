@@ -22,10 +22,24 @@ struct OuterCoordinate<'a> {
     v: &'a Array1<f64>,
     /// `∂H/∂θ|_β`.
     frozen_drift: Arc<dyn HyperOperator>,
-    /// The root of `Ḣ`, where `Ḣ` is a penalty alone and the backend contracts roots.
-    root: Option<BlockRootDrift<'a>>,
+    /// `DᵦH[β̇]`. It stays apart from the frozen drift: their sum gives it the rounding of a stiff
+    /// penalty, which a soft mode divides by its curvature.
+    correction: Option<&'a DriftDerivResult>,
+    /// The frozen drift of a `ρ` coordinate.
+    penalty: Option<BlockRootDrift<'a>>,
     ext: Option<usize>,
     b_depends_on_beta: bool,
+}
+
+impl OuterCoordinate<'_> {
+    /// `Ḣ·v`.
+    fn apply_drift(&self, v: &Array1<f64>) -> Array1<f64> {
+        let mut image = self.frozen_drift.mul_vec(v);
+        if let Some(correction) = self.correction {
+            image += &correction.apply(v);
+        }
+        image
+    }
 }
 
 /// The parts of one pair that need no second mode response.
@@ -107,38 +121,26 @@ pub(crate) fn compute_outer_hessian(
     } = PenaltyEnergies::new(lambdas, &solution.penalty_coords, &solution.beta)?;
 
     let mut coords = Vec::with_capacity(total);
-    let mut drifts = Vec::with_capacity(total);
     for (idx, penalty) in solution.penalty_coords.iter().enumerate() {
         let scale = curvature_lambdas[idx];
-        let correction = corrections[idx].as_ref();
-        let frozen_drift = penalty_coord_to_operator(penalty.clone(), scale);
-        let root = (correction.is_none()
-            && penalty.is_block_local()
-            && hop.contracts_block_root_drifts())
-        .then(|| penalty_root_drift(penalty, scale));
-        drifts.push(if root.is_some() {
-            DriftDerivResult::Operator(Arc::clone(&frozen_drift))
-        } else {
-            penalty_total_drift_result(penalty, scale, correction)
-        });
         coords.push(OuterCoordinate {
             a: rho_rates[idx],
             v: mode_responses[idx],
-            frozen_drift,
-            root,
+            frozen_drift: penalty_coord_to_operator(penalty.clone(), scale),
+            correction: corrections[idx].as_ref(),
+            penalty: Some(penalty_root_drift(penalty, scale)),
             ext: None,
             b_depends_on_beta: false,
         });
     }
     for (ext, coord) in solution.ext_coords.iter().enumerate() {
-        let correction = corrections[k + ext].as_ref();
-        drifts.push(hyper_coord_total_drift_result(&coord.drift, correction, hop.dim()));
         coords.push(OuterCoordinate {
             a: coord.a,
             v: mode_responses[k + ext],
             frozen_drift: hyper_coord_total_drift_result(&coord.drift, None, hop.dim())
                 .into_operator(),
-            root: None,
+            correction: corrections[k + ext].as_ref(),
+            penalty: None,
             ext: Some(ext),
             b_depends_on_beta: coord.b_depends_on_beta,
         });
@@ -171,34 +173,26 @@ pub(crate) fn compute_outer_hessian(
     let pairs = outer_pairs(solution, &coords, &indices, rho_pair, &trace)?;
 
     let logdet_h = if incl_logdet_h {
-        let cross = logdet_cross_traces(solution, &coords, &drifts, &indices, spectral)?;
-        let second = second_response_traces(solution, &coords, &drifts, &indices, &pairs, factor, &trace)?;
+        let cross = logdet_cross_traces(solution, &coords, &indices, spectral)?;
+        let second = second_response_traces(solution, &coords, &indices, &pairs, factor, &trace)?;
         indices
             .iter()
             .zip(&pairs)
             .zip(cross.iter().zip(&second))
             .map(|((&(i, j), pair), (cross, second))| {
-                if i != j || i >= k {
-                    return cross + pair.drift_trace + second;
-                }
-                let penalty = &solution.penalty_coords[i];
-                let scale = curvature_lambdas[i];
-                match spectral.filter(|ds| ds.active_rank() == ds.dim() && coords[i].root.is_some()) {
-                    // At a large λ the cross term and `tr(G·λS)` each approach `±rank(S)`, and
-                    // their `O(1/λ)` sum is below the rounding of either (#2348).
-                    Some(ds) => {
-                        let (block, start, end) = penalty.scaled_block_local(1.0);
-                        ds.fused_logdet_hessian_diagonal_block(&block, start, end, scale) + second
-                    }
-                    None => {
-                        let root = penalty_root_drift(penalty, scale);
-                        let explicit = match factor {
-                            Some((factor, _)) => coords[i].frozen_drift.trace_projected_factor(factor),
-                            None => scale * hop.trace_logdet_block_root(root.root, root.start, root.end),
-                        };
-                        cross + explicit + second
-                    }
-                }
+                let explicit = match coords[i].penalty.filter(|_| i == j) {
+                    None => pair.drift_trace,
+                    Some(root) => match (spectral, factor) {
+                        (Some(ds), _) => ds.fused_logdet_hessian_diagonal_block(i, &root),
+                        (None, Some((factor, _))) => {
+                            coords[i].frozen_drift.trace_projected_factor(factor)
+                        }
+                        (None, None) => {
+                            penalty_logdet_trace(hop, i, &solution.penalty_coords[i], root.scale)
+                        }
+                    },
+                };
+                cross + explicit + second
             })
             .collect()
     } else {
@@ -343,35 +337,87 @@ fn psi_pairs(
 
 /// `Γ(Ḣᵢ, Ḣⱼ)` for every pair: the second derivative of the log-determinant along two first-order
 /// drifts, `−tr(H⁻¹ḢᵢH⁻¹Ḣⱼ)` for a factored `H`.
+///
+/// On a spectral operator the diagonal leaves out `Γ(λS, λS)`. At a large `λ` it approaches
+/// `−rank(S)` and `tr(G·λS)` approaches `rank(S)`, with an `O(1/λ)` sum below the rounding of
+/// either, so [`DenseSpectralOperator::fused_logdet_hessian_diagonal_block`] forms that sum
+/// directly (#2348).
 fn logdet_cross_traces(
     solution: &InnerSolution<'_>,
     coords: &[OuterCoordinate<'_>],
-    drifts: &[DriftDerivResult],
     indices: &[(usize, usize)],
     spectral: Option<&DenseSpectralOperator>,
 ) -> Result<Vec<f64>, String> {
+    let hop = &*solution.hessian_op;
+    let psi_drift = |ext: usize, correction: Option<&DriftDerivResult>| {
+        hyper_coord_total_drift_result(&solution.ext_coords[ext].drift, correction, hop.dim())
+    };
     if let Some(ds) = spectral {
-        let rotated = coords
-            .iter()
-            .zip(drifts)
-            .map(|(coord, drift)| match (coord.root, drift) {
-                (Some(root), _) => EigenbasisDrift::Root(root),
-                (None, DriftDerivResult::Dense(matrix)) => {
-                    EigenbasisDrift::Rotated(ds.rotate_to_eigenbasis(matrix))
+        let rotate = |drift: &DriftDerivResult| {
+            EigenbasisDrift::Rotated(match drift {
+                DriftDerivResult::Dense(matrix) => ds.rotate_to_eigenbasis(matrix),
+                DriftDerivResult::Operator(operator) => {
+                    operator.projected_matrix_cached(&ds.eigenvectors, &ds.projected_factor_cache)
                 }
-                (None, DriftDerivResult::Operator(operator)) => EigenbasisDrift::Rotated(
-                    operator.projected_matrix_cached(&ds.eigenvectors, &ds.projected_factor_cache),
-                ),
             })
-            .collect();
-        let cross = ds.trace_logdet_hessian_crosses(rotated);
+        };
+        let mut owners = Vec::new();
+        let mut parts = Vec::new();
+        for (index, coord) in coords.iter().enumerate() {
+            if let Some(root) = coord.penalty {
+                owners.push(index);
+                parts.push(EigenbasisDrift::Root { penalty: Some(index), root });
+                if let Some(correction) = coord.correction {
+                    owners.push(index);
+                    parts.push(rotate(correction));
+                }
+            }
+            if let Some(ext) = coord.ext {
+                owners.push(index);
+                parts.push(rotate(&psi_drift(ext, coord.correction)));
+            }
+        }
+        let penalties: Vec<bool> =
+            parts.iter().map(|part| matches!(part, EigenbasisDrift::Root { .. })).collect();
+        let mut cross = Array2::<f64>::zeros((coords.len(), coords.len()));
+        for ((a, b), value) in ds.trace_logdet_hessian_crosses(parts).indexed_iter() {
+            if a != b || !penalties[a] {
+                cross[[owners[a], owners[b]]] += value;
+            }
+        }
         return Ok(indices.iter().map(|&pair| cross[pair]).collect());
     }
+    // Where `Ḣ` is a block-local penalty alone and the backend contracts roots, it is never formed.
+    let roots: Vec<Option<BlockRootDrift<'_>>> = coords
+        .iter()
+        .enumerate()
+        .map(|(index, coord)| {
+            coord.penalty.filter(|_| {
+                coord.correction.is_none()
+                    && solution.penalty_coords[index].is_block_local()
+                    && hop.contracts_block_root_drifts()
+            })
+        })
+        .collect();
+    let drifts: Vec<DriftDerivResult> = coords
+        .iter()
+        .zip(&roots)
+        .enumerate()
+        .map(|(index, (coord, root))| match (coord.ext, coord.penalty) {
+            (None, Some(penalty)) if root.is_none() => penalty_total_drift_result(
+                &solution.penalty_coords[index],
+                penalty.scale,
+                coord.correction,
+            ),
+            (Some(ext), _) => psi_drift(ext, coord.correction),
+            _ => DriftDerivResult::Operator(Arc::clone(&coord.frozen_drift)),
+        })
+        .collect();
     if let Some(kernel) = solution.penalty_subspace_trace.as_deref() {
         // The kernel's pseudo-inverse rotates into the eigenpairs it drops, so its cross term
         // pairs the kept–dropped blocks as well (gam#2952).
-        let reduced = penalty_subspace_reduce_drifts_batched(kernel, drifts);
-        let coupled = penalty_subspace_couple_dropped_drifts_batched(kernel, drifts);
+        let reduced = penalty_subspace_reduce_drifts_batched(kernel, &drifts);
+        let coupled = penalty_subspace_couple_dropped_drifts_batched(kernel, &drifts);
         return indices
             .par_iter()
             .map(|&(i, j)| {
@@ -379,7 +425,7 @@ fn logdet_cross_traces(
             })
             .collect();
     }
-    Ok(factored_cross_traces(&*solution.hessian_op, coords, drifts, indices))
+    Ok(factored_cross_traces(hop, &roots, &drifts, indices))
 }
 
 /// `−tr(H⁻¹ḢᵢH⁻¹Ḣⱼ) = −Σᵣ⟨Ḣᵢ H⁻¹eᵣ, H⁻¹Ḣⱼ eᵣ⟩` for every pair, in one pass over blocks of unit
@@ -388,7 +434,7 @@ fn logdet_cross_traces(
 /// alive at a time.
 fn factored_cross_traces(
     hop: &dyn HessianFactorization,
-    coords: &[OuterCoordinate<'_>],
+    roots: &[Option<BlockRootDrift<'_>>],
     drifts: &[DriftDerivResult],
     indices: &[(usize, usize)],
 ) -> Vec<f64> {
@@ -405,7 +451,7 @@ fn factored_cross_traces(
     let mut cross = vec![0.0; indices.len()];
     let mut open = Vec::with_capacity(indices.len());
     for (slot, &(i, j)) in indices.iter().enumerate() {
-        if let (Some(left), Some(right)) = (coords[i].root, coords[j].root) {
+        if let (Some(left), Some(right)) = (roots[i], roots[j]) {
             cross[slot] = hop.trace_logdet_hessian_cross_block_roots(left, right);
         } else if supports[i].len() < supports[j].len() {
             open.push((slot, j, i));
@@ -478,7 +524,6 @@ fn factored_cross_traces(
 fn second_response_traces(
     solution: &InnerSolution<'_>,
     coords: &[OuterCoordinate<'_>],
-    drifts: &[DriftDerivResult],
     indices: &[(usize, usize)],
     pairs: &[OuterPair],
     factor: Option<(&Array2<f64>, &ProjectedFactorCache)>,
@@ -496,7 +541,8 @@ fn second_response_traces(
         .par_iter()
         .zip(pairs)
         .map(|(&(i, j), pair)| {
-            let mut rhs = drifts[j].apply(coords[i].v) + coords[i].frozen_drift.mul_vec(coords[j].v);
+            let mut rhs = coords[j].apply_drift(coords[i].v);
+            rhs += &coords[i].frozen_drift.mul_vec(coords[j].v);
             if let Some(g) = &pair.g {
                 rhs -= g;
             }

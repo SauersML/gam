@@ -2641,18 +2641,36 @@ mod tests {
     }
 
     /// A declared constraint, slack or active, keeps the mode, Hessian,
-    /// constraint rows and ψ coordinates in one coefficient basis.
+    /// constraint rows and ψ coordinates in one coefficient basis, whether or
+    /// not the evaluation carries a Hessian.
     #[test]
     fn constrained_moving_design_derivatives_match_central_differences() {
+        use super::reml_outer_engine::EvalMode;
+        let theta = [0.4, 0.3, -0.2];
         for (bound, label) in [(-40.0, "slack bound"), (2.5, "active bound")] {
-            MovingDesign::new(
+            let design = MovingDesign::new(
                 false,
                 Some(crate::pirls::LinearInequalityConstraints {
                     a: array![[0.0, 1.0, 0.0]],
                     b: array![bound],
                 }),
-            )
-            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], label);
+            );
+            design.assert_derivatives_match_central_differences(theta, label);
+            let (_, checked, _) = design.laplace(theta, EvalMode::ValueGradientHessian);
+            for mode in [EvalMode::ValueAndGradient, EvalMode::ValueGradientHessian] {
+                let (state, hyper_dirs) = design.state(theta);
+                let gradient = state
+                    .evaluate_unified_with_psi_ext(&array![theta[0]], None, mode, &hyper_dirs)
+                    .expect("constrained criterion")
+                    .gradient
+                    .expect("gradient");
+                for (j, (&found, &expected)) in gradient.iter().zip(&checked).enumerate() {
+                    assert!(
+                        (found - expected).abs() <= 1e-8 * (1.0 + expected.abs()),
+                        "{label}, {mode:?}: gradient[{j}] = {found:.12e}, expected {expected:.12e}"
+                    );
+                }
+            }
         }
     }
 

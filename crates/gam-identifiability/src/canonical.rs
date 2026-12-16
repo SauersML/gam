@@ -1754,28 +1754,22 @@ fn canonicalize_for_identifiability_inner(
         // ── MAP uniqueness check ──────────────────────────────────────────
         //
         // Build the joint penalty S = blockdiag(sum_of_reduced_penalties_block_i)
-        // in the reduced parameter space (p_total_red × p_total_red).
-        // Each block's total penalty is the sum of its per-lambda penalty
-        // matrices (all with equal weight 1.0 — the uniqueness condition is
-        // independent of the specific λ values since we only need to know
-        // whether ANY penalty covers the direction, not the magnitude).
+        // in the reduced parameter space (p_total_red × p_total_red). Uniqueness
+        // reads only the penalties' shared null space, which no positive weight
+        // moves, so each penalty enters at unit scale: a raw sum resolves `S`
+        // only to `p·ε` of its largest penalty, and a high-order derivative
+        // penalty then hides every direction another one covers.
         if p_total_red > 0 {
             let mut s_joint = Array2::<f64>::zeros((p_total_red, p_total_red));
             let mut red_off = 0usize;
             for spec in reduced_specs.iter() {
-                let r_i = spec.design.ncols();
-                for pen in spec.penalties.iter() {
-                    let s_dense = pen.as_dense_cow();
-                    // s_dense is (r_i, r_i).  Add it into the diagonal block.
-                    if s_dense.nrows() == r_i && s_dense.ncols() == r_i {
-                        for ii in 0..r_i {
-                            for jj in 0..r_i {
-                                s_joint[[red_off + ii, red_off + jj]] += s_dense[[ii, jj]];
-                            }
-                        }
-                    }
+                let block = red_off..red_off + spec.design.ncols();
+                if let Some(penalty) = block_structural_penalty_dense(spec) {
+                    s_joint
+                        .slice_mut(ndarray::s![block.clone(), block.clone()])
+                        .assign(&penalty);
                 }
-                red_off += r_i;
+                red_off = block.end;
             }
 
             // Build col_offsets for the reduced specs.
