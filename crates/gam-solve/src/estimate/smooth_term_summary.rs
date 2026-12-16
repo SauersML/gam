@@ -266,8 +266,19 @@ impl<'a> ScoreTestFit<'a> {
             }
             Some(_) => return Err(PValueUnavailable::FitCurvatureUnavailable),
             // A family that records no working model is stationary at `β̂`, where
-            // `H·β̂ = XᵀWz`.
-            None => penalized_hessian.dot(&*centred),
+            // `H·β̂ = XᵀWz`. Under a coefficient constraint it is not, and the
+            // centre of the untruncated posterior, `β̂ − H⁻¹∇`, takes its place.
+            None => match fit.geometry.as_ref().and_then(|geometry| {
+                Some((&geometry.coefficient_gauge.t_full, geometry.constrained_posterior.as_ref()?))
+            }) {
+                Some((lift, constrained)) => {
+                    let centre = constrained
+                        .unconstrained_center()
+                        .map_err(|_| PValueUnavailable::FitCurvatureUnavailable)?;
+                    penalized_hessian.dot(&lift.dot(centre))
+                }
+                None => penalized_hessian.dot(&*centred),
+            },
         };
         let score_gram =
             fit.artifacts.working_model.as_ref().and_then(|working| working.score_gram.as_ref());

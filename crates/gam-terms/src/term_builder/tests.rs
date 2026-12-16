@@ -1137,27 +1137,25 @@ fn a_period_makes_a_one_dimensional_bspline_wrap() {
             })
             .collect(),
     );
-    let parsed = parse_formula("y ~ s(theta, period=2*pi, origin=0, k=8)")
-        .expect("parse");
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("a declared period should build");
-    let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected 1D B-spline");
-    };
-    assert!(matches!(
-        &spec.knotspec,
-        BSplineKnotSpec::PeriodicUniform {
-            data_range,
-            num_basis: 8, ..
-        } if *data_range == (0.0, std::f64::consts::TAU)
-    ));
+    let pi = std::f64::consts::PI;
+    for (origin, start) in [("0", 0.0), ("-pi", -pi), ("-0.5*pi", -0.5 * pi)] {
+        let parsed = parse_formula(&format!("y ~ s(theta, period=2*pi, origin={origin}, k=8)"))
+            .expect("parse");
+        let terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut Vec::new())
+            .expect("a declared period should build");
+        let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
+            panic!("expected 1D B-spline");
+        };
+        assert!(
+            matches!(
+                &spec.knotspec,
+                BSplineKnotSpec::PeriodicUniform { data_range, num_basis: 8, .. }
+                    if *data_range == (start, start + 2.0 * pi)
+            ),
+            "origin={origin}: {:?}",
+            spec.knotspec
+        );
+    }
 }
 
 #[test]
@@ -2973,6 +2971,27 @@ fn factor_smooth_spec_for(formula: &str, ds: &Dataset) -> FactorSmoothSpec {
         panic!("expected FactorSmooth basis for `{formula}`");
     };
     spec.clone()
+}
+
+/// The curves of `fs` and the slopes of `re` are draws from a prior, so the score
+/// tests of the other terms keep that prior; the deviations of `sz` are fixed.
+#[test]
+fn factor_smooths_drawn_from_a_prior_are_exchangeable() {
+    let ds = continuous_x_factor_dataset(180, 4);
+    for (formula, drawn) in [
+        ("y ~ s(x, g, bs=fs, k=8)", true),
+        ("y ~ s(x, g, bs=re)", true),
+        ("y ~ s(x, g, bs=sz, k=8)", false),
+    ] {
+        let parsed = parse_formula(formula).expect("parse factor smooth");
+        let terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut Vec::new())
+            .expect("build factor smooth term");
+        let design = crate::smooth::build_term_collection_design(ds.values.view(), &terms)
+            .expect("build factor smooth design");
+        let (_, range) = design.column_layout().smooth_ranges[0].clone();
+        assert!(!range.is_empty(), "{formula}");
+        assert_eq!(design.exchangeable_ranges.contains(&range), drawn, "{formula}");
+    }
 }
 
 /// #1605: the sum-to-zero factor smooth `s(x, g, bs="sz")` under-fit data

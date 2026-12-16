@@ -232,6 +232,12 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         random_effect_levels.push((block.name.clone(), block.kept_levels.clone()));
         col_cursor = end;
     }
+    for (term, spec) in smooth.terms.iter().zip(&spec.smooth_terms) {
+        if smooth_levels_are_exchangeable(&spec.basis) {
+            let range = &term.coeff_range;
+            exchangeable_ranges.push(col_cursor + range.start..col_cursor + range.end);
+        }
+    }
 
     // ── Assemble the full DesignMatrix ────────────────────────────────
     //
@@ -526,6 +532,19 @@ pub fn term_collection_has_nonzero_anchor(spec: &TermCollectionSpec) -> bool {
     spec.smooth_terms
         .iter()
         .any(|term| smooth_basis_has_nonzero_anchor(&term.basis))
+}
+
+/// Whether the coefficients of each level are a draw from the fitted prior: the
+/// curves of `fs` and the slopes of `re`. The deviations of `sz` and the level
+/// slopes of a factor-by smooth sum to zero over the levels and are fixed.
+fn smooth_levels_are_exchangeable(basis: &SmoothBasisSpec) -> bool {
+    match basis {
+        SmoothBasisSpec::ByVariable { inner, .. } => smooth_levels_are_exchangeable(inner),
+        SmoothBasisSpec::FactorSmooth { spec } => {
+            matches!(spec.flavour, FactorSmoothFlavour::Fs | FactorSmoothFlavour::Re)
+        }
+        _ => false,
+    }
 }
 
 fn smooth_basis_has_nonzero_anchor(basis: &SmoothBasisSpec) -> bool {

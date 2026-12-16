@@ -54,9 +54,12 @@ trend or a smooth curve needs less of it than a rough one.
 
 The other terms are projected out unpenalized, so neither their true curves
 nor their fitted smoothing parameters can move `s`, however strongly the
-covariates are correlated. A true random effect `group(g)` is the exception:
-it keeps its fitted prior, which adds its variance to `C`, so a covariate that
-is constant within groups is judged against the variation between groups.
+covariates are correlated. A true random effect is the exception: `group(g)`,
+the curves of `fs(x, g)` and the slopes of `s(x, g, bs="re")`. It keeps its
+fitted prior, which adds its variance to `C`, so a covariate that is constant
+within groups is judged against the variation between groups. A multinomial
+model does not record which terms are random, so there such a covariate has no
+p-value.
 
 Expectile regression has no likelihood, and its weights are not inverse
 variances. There the variance of `s` is taken from the rows' own squared scores,

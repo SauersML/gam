@@ -2213,8 +2213,8 @@ pub struct TermCollectionDesign {
     /// instead of recomputing.
     pub linear_function_masses: Vec<Option<f64>>,
     pub random_effect_ranges: Vec<(String, Range<usize>)>,
-    /// The ranges among `random_effect_ranges` whose levels are draws from the
-    /// fitted prior (`group(g)`), not the levels of a fixed factor.
+    /// The global ranges whose levels are draws from the fitted prior: `group(g)`,
+    /// the curves of `fs` and the slopes of `re`, but not a fixed factor.
     pub exchangeable_ranges: Vec<Range<usize>>,
     pub random_effect_levels: Vec<(String, Vec<u64>)>,
     pub smooth: SmoothDesign,

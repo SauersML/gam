@@ -5,9 +5,11 @@
   When two covariates are correlated, REML sometimes gives a real neighbour's effect to the null
   term and shrinks the neighbour away, and the test then rejected with certainty: at latent
   correlation 0.9 a simulated Gaussian null was rejected 13% of the time at the 5% level. The
-  other terms are now projected out unpenalized; only a true random effect `group(g)` keeps its
-  fitted prior. The statistic is now the likelihood ratio of the term's score averaged over the
-  size of its effect, which also finds effects wigglier than a trend.
+  other terms are now projected out unpenalized; only a true random effect (`group(g)`, `fs()`,
+  `bs="re"`) keeps its fitted prior. The statistic is now the likelihood ratio of the term's score
+  averaged over the size of its effect, which also finds effects wigglier than a trend. In a row
+  of `smooth_terms`, `chi_sq` is now the squared length of the whitened score and `ref_df` the
+  number of coefficients the test can see.
   **Breaking:** `Model.smooth_significance(data)`, `gamfit.inference.lawley_bartlett_factor` and
   `lawley_bartlett_factor_estimated_lambda` are removed. Use `summary().smooth_terms`. The
   likelihood-ratio refit answered the same question a second time, with four p-values per term, and
@@ -23,6 +25,12 @@
 - **A smooth beside a shape-constrained one is tested from the data.** The test read its score off
   `H·β̂`, which is not `XᵀWz` when a constraint moves `β̂`, and could refuse with
   `residual_df_unavailable`. The fit now records `XᵀWz` itself.
+
+- **A smooth in a survival model is tested from the data too.** The baseline of a transformation or
+  location-scale survival model is constrained to be monotone, so the same `H·β̂` was wrong there.
+
+- **A marginal-slope fit no longer fails when a basis column is zero on every row.** It stopped with
+  "the score or its meat is not finite".
 
 - **p-values of expectile fits use the right variance.** The weights of an expectile fit are its loss's
   asymmetry, and the smooth test took them for inverse variances. At `tau = 0.9` that understates
@@ -67,7 +75,8 @@
   `survmodel()`, named arguments of `Surv()` and a `bs=` that contradicts `fs()` or `sz()` were
   never read. `s(log(x))` is refused where it is written, not as a missing column named `log(x)`.
   A response in backticks works with `.`, `noise_formula`, `slope_formula` and `ctn_stage1`, and
-  `.` quotes a column name that needs it.
+  `.` quotes a column name that needs it. `x^2` is refused: it meant just `x`. `a*b + a*c` is
+  accepted, with `a` once, and a period can start at `origin=-pi`.
 
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,

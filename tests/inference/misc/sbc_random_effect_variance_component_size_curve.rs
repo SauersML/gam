@@ -57,13 +57,14 @@ enum Family {
     Binomial,
     Poisson,
     GaussianLocationScale,
+    BinomialLocationScale,
 }
 
 impl Family {
     fn config_name(self) -> &'static str {
         match self {
             Self::Gaussian | Self::GaussianLocationScale => "gaussian",
-            Self::Binomial => "binomial",
+            Self::Binomial | Self::BinomialLocationScale => "binomial",
             Self::Poisson => "poisson",
         }
     }
@@ -72,7 +73,7 @@ impl Family {
     /// family.
     fn noise_formula(self) -> Option<&'static str> {
         match self {
-            Self::GaussianLocationScale => Some("s(x1)"),
+            Self::GaussianLocationScale | Self::BinomialLocationScale => Some("s(x1)"),
             Self::Gaussian | Self::Binomial | Self::Poisson => None,
         }
     }
@@ -87,7 +88,7 @@ impl Family {
             Self::GaussianLocationScale => {
                 eta + Normal::new(0.0, 0.3 * x1.exp()).expect("normal").sample(rng)
             }
-            Self::Binomial => {
+            Self::Binomial | Self::BinomialLocationScale => {
                 let p = 1.0 / (1.0 + (-eta).exp());
                 if Uniform::new(0.0, 1.0).expect("uniform").sample(rng) < p {
                     1.0
@@ -143,6 +144,13 @@ fn group_p_value(family: Family, rep: u64, group_sd: f64) -> f64 {
         .unwrap_or_else(|e| panic!("{family:?} rep {rep}: fit failed: {e:?}"));
     let rows = match (family, result) {
         (Family::GaussianLocationScale, FitResult::GaussianLocationScale(ls)) => {
+            smooth_term_summary_rows(
+                &ls.fit.mean_design,
+                &ls.fit.fit,
+                SummaryBlockOffset::default(),
+            )
+        }
+        (Family::BinomialLocationScale, FitResult::BinomialLocationScale(ls)) => {
             smooth_term_summary_rows(
                 &ls.fit.mean_design,
                 &ls.fit.fit,
@@ -261,6 +269,11 @@ fn poisson_null_random_effect_size_is_within_monte_carlo_error() {
 #[test]
 fn gaussian_location_scale_null_random_effect_size_is_within_monte_carlo_error() {
     assert_null_size_within_monte_carlo_error(Family::GaussianLocationScale);
+}
+
+#[test]
+fn binomial_location_scale_null_random_effect_size_is_within_monte_carlo_error() {
+    assert_null_size_within_monte_carlo_error(Family::BinomialLocationScale);
 }
 
 /// Under a real group effect (sd 1) the rejection rate at `α = 0.05` over
