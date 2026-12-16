@@ -13,11 +13,11 @@ def main() -> None:
 
     model = gamfit.fit(
         {"y": y, "t": t},
-        "y ~ s(t, bs='bspline', k=24, periodic=true, period=2*pi, origin=0)",
+        "y ~ s(t, bs='ps', k=24, periodic=true, period=2*pi, origin=0)",
         family="gaussian",
     )
     summary = model.summary()
-    print(f"{summary['family_name']} B-spline fit: deviance={summary['deviance']:.3f}")
+    print(f"{summary.family_name} B-spline fit: deviance={summary.deviance:.3f}")
 
 
 if __name__ == "__main__":

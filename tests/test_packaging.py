@@ -113,22 +113,15 @@ def test_cuda_extra_exists_and_lists_the_cuda_wheels():
 LOAD_PATH_MODULES = (
     "gamfit/__init__.py",
     "gamfit/_api.py",
-    "gamfit/_penalties.py",
+    "gamfit/penalties.py",
     "gamfit/_binding.py",
     "gamfit/_compare.py",
     "gamfit/smooth.py",
     "gamfit/topology.py",
-    "gamfit/_basis_descriptors.py",
-    "gamfit/_basis_eval.py",
-    "gamfit/_basis_protocol.py",
-    "gamfit/_composite_penalty.py",
+    "gamfit/_frame.py",
     "gamfit/_diagnostics.py",
-    "gamfit/_protocol.py",
-    "gamfit/_select_topology.py",
-    "gamfit/_sheaf.py",
     "gamfit/diagnostics/__init__.py",
     "gamfit/manifolds.py",
-    "gamfit/kernels.py",
 )
 
 # Anything in here is a heavy/optional dep. Top-level imports of these in

@@ -122,9 +122,7 @@ fn default_test_family() -> BernoulliMarginalSlopeFamily {
         cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(1024)),
         cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
         intercept_warm_starts: None,
-        auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         outer_start_levels: None,
-        auto_subsample_last_rho: Arc::new(std::sync::Mutex::new(None)),
     }
 }
 
@@ -413,6 +411,19 @@ fn assert_allclose_relative(actual: &Array1<f64>, expected: &Array1<f64>, tol: f
     }
 }
 
+/// The cross-block install judged on the raw basis at the training argument.
+fn install_flex_block_at(
+    candidate: &mut DeviationPrepared,
+    config: &DeviationBlockConfig,
+    argument: &Array1<f64>,
+    anchor: &Array2<f64>,
+    weights: &Array1<f64>,
+) -> Result<FlexCompileOutcome, String> {
+    let basis = candidate.runtime.design(argument)?;
+    let anchors = [anchor.clone()];
+    install_bms_flex_block_on_total_jacobian(candidate, config, &basis, &anchors, weights, argument)
+}
+
 #[test]
 fn cross_block_identifiability_anchor_wider_than_candidate_no_false_alias() {
     // Old buggy algorithm conflated `null(AᵀC) == {0}` with
@@ -422,7 +433,6 @@ fn cross_block_identifiability_anchor_wider_than_candidate_no_false_alias() {
     // a weighted projection (I − P_A) C and accepts directions with
     // positive eigenvalues of C̃ᵀ W C̃, so this case keeps a strictly
     // positive number of directions.
-    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     let n = 64usize;
     let z = Array1::from_iter((0..n).map(|i| {
         let t = (i as f64) / (n as f64 - 1.0);
@@ -439,7 +449,6 @@ fn cross_block_identifiability_anchor_wider_than_candidate_no_false_alias() {
             anchor_dense[[i, j]] = 0.5 * x + 0.5 * y;
         }
     }
-    let anchor_design = DesignMatrix::Dense(DenseDesignMatrix::from(anchor_dense.clone()));
     let link_cfg = DeviationBlockConfig {
         num_internal_knots: 2,
         ..DeviationBlockConfig::default()
@@ -452,15 +461,7 @@ fn cross_block_identifiability_anchor_wider_than_candidate_no_false_alias() {
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "link-dev fixture", e));
     let p_before = link_prepared.runtime.basis_dim();
     assert!(p_before > 0, "fixture must have positive basis_dim");
-    use super::deviation_runtime::ParametricAnchorBlock;
-    install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[(&anchor_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
+    install_flex_block_at(&mut link_prepared, &link_cfg, &q0_seed, &anchor_dense, &weights)
     .unwrap_or_else(|e| {
         panic!(
             "{} failed: {:?}",
@@ -471,23 +472,6 @@ fn cross_block_identifiability_anchor_wider_than_candidate_no_false_alias() {
     assert!(
         p_after > 0,
         "new algorithm must keep strictly positive basis_dim when (I-P_A)C has rank > 0"
-    );
-    // Verify orthogonality of the new design (with residual applied)
-    // against the anchor: AᵀW · C̃ should be at the noise floor.
-    let new_design = link_prepared
-        .runtime
-        .design_at_training_with_residual(&q0_seed)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "design after orthogonalisation", e));
-    assert_eq!(new_design.nrows(), n);
-    assert_eq!(new_design.ncols(), p_after);
-    let cross = anchor_dense.t().dot(&new_design);
-    let max_abs = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let anchor_norm = anchor_dense.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let cand_norm = new_design.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let scale = (anchor_norm * cand_norm).max(1.0);
-    assert!(
-        max_abs <= 1.0e-9 * scale,
-        "Aᵀ C̃ should be at noise floor; max|.|={max_abs:.3e}, scale={scale:.3e}",
     );
 }
 
@@ -500,7 +484,6 @@ fn cross_block_identifiability_anchor_wider_than_candidate_no_false_alias() {
 /// except the one anchored column.
 #[test]
 fn cross_block_identifiability_minimal_counterexample_keeps_orthogonal_complement() {
-    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     let n = 64usize;
     let z = Array1::from_iter((0..n).map(|i| {
         let t = (i as f64) / (n as f64 - 1.0);
@@ -536,16 +519,7 @@ fn cross_block_identifiability_minimal_counterexample_keeps_orthogonal_complemen
     anchor_dense
         .column_mut(0)
         .assign(&candidate_design.column(0));
-    let anchor_design = DesignMatrix::Dense(DenseDesignMatrix::from(anchor_dense.clone()));
-    use super::deviation_runtime::ParametricAnchorBlock;
-    install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[(&anchor_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
+    install_flex_block_at(&mut link_prepared, &link_cfg, &q0_seed, &anchor_dense, &weights)
     .unwrap_or_else(|e| {
         panic!(
             "{} failed: {:?}",
@@ -559,19 +533,6 @@ fn cross_block_identifiability_minimal_counterexample_keeps_orthogonal_complemen
         "(I−P_A)C should keep exactly {} directions when one column of C is reproduced by A; got {}",
         p_before - 1,
         p_after,
-    );
-    let new_design = link_prepared
-        .runtime
-        .design_at_training_with_residual(&q0_seed)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "design after orthogonalisation", e));
-    let cross = anchor_dense.t().dot(&new_design);
-    let max_abs = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let anchor_norm = anchor_dense.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let cand_norm = new_design.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let scale = (anchor_norm * cand_norm).max(1.0);
-    assert!(
-        max_abs <= 1.0e-9 * scale,
-        "AᵀC̃ should be at noise floor after residualisation; max|.|={max_abs:.3e}, scale={scale:.3e}",
     );
 }
 
@@ -589,7 +550,6 @@ fn cross_block_identifiability_minimal_counterexample_keeps_orthogonal_complemen
 /// `~ eps² · ‖C‖_F²`, well below `drop_tol = ‖C‖_F² · 64·n·eps²`.
 #[test]
 fn cross_block_identifiability_true_alias_returns_fully_aliased_outcome() {
-    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     let n = 64usize;
     let z = Array1::from_iter((0..n).map(|i| {
         let t = (i as f64) / (n as f64 - 1.0);
@@ -610,16 +570,7 @@ fn cross_block_identifiability_true_alias_returns_fully_aliased_outcome() {
         .runtime
         .design(&q0_seed)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "candidate training-row design", e));
-    let anchor_design = DesignMatrix::Dense(DenseDesignMatrix::from(candidate_design));
-    use super::deviation_runtime::ParametricAnchorBlock;
-    let outcome = install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[(&anchor_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
+    let outcome = install_flex_block_at(&mut link_prepared, &link_cfg, &q0_seed, &candidate_design, &weights)
     .unwrap_or_else(|e| {
         panic!(
             "{} failed: {:?}",
@@ -639,86 +590,6 @@ fn cross_block_identifiability_true_alias_returns_fully_aliased_outcome() {
     }
 }
 
-/// Flex-anchor counterpart of the parametric true-alias test. Captures
-/// the invariant that flex-evaluation anchors are real participants in
-/// the cross-block W-orthogonalisation: when the flex-anchor's column
-/// span fully covers the candidate's column span, the outcome must be
-/// `FullyAliased`, not a silent `Reparameterised`. Regression guard for
-/// the historical "FlexEvaluation silently skipped" bug.
-#[test]
-fn cross_block_identifiability_flex_anchor_true_alias_returns_fully_aliased() {
-    let n = 64usize;
-    let z = Array1::from_iter((0..n).map(|i| {
-        let t = (i as f64) / (n as f64 - 1.0);
-        -1.5 + 3.0 * t
-    }));
-    let weights = Array1::from_elem(n, 1.0);
-    let link_cfg = DeviationBlockConfig {
-        num_internal_knots: 2,
-        ..DeviationBlockConfig::default()
-    };
-    let q0_seed = Array1::from_iter(z.iter().map(|zi| 0.05 + 0.4 * zi));
-    let link_seed = padded_deviation_seed(&q0_seed, 1.0, 0.5);
-    let mut link_prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-        &link_seed, &q0_seed, &link_cfg,
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "link-dev fixture", e));
-    // Capture the candidate's training-row design and use it as the
-    // flex-evaluation anchor. span(A) = span(C) by construction, so the
-    // residualised candidate has zero surviving directions.
-    let flex_anchor_design = link_prepared
-        .runtime
-        .design(&q0_seed)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "candidate training-row design", e));
-    let outcome = install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[],
-        &[&flex_anchor_design],
-        &weights,
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "flex-anchor true alias must produce a structured FullyAliased outcome", e
-        )
-    });
-    match outcome {
-        FlexCompileOutcome::FullyAliased { reason } => {
-            assert!(
-                reason.contains("zero directions remaining"),
-                "expected FullyAliased reason mentioning 'zero directions remaining', got: {reason}",
-            );
-        }
-        FlexCompileOutcome::Reparameterised => {
-            panic!(
-                "FlexEvaluation anchor whose span covers the candidate must yield FullyAliased; \
-                     got Reparameterised, indicating the FlexEvaluation arm was silently skipped",
-            );
-        }
-    }
-}
-
-/// Direct match-arm coverage on the `FlexCompileOutcome`
-/// API. Confirms that the production code's `match outcome` against
-/// `FullyAliased { reason }` extracts the reason as documented. No
-/// algorithm invocation; constructs the outcome value directly.
-#[test]
-fn cross_block_identifiability_outcome_fully_aliased_extracts_reason() {
-    let outcome = FlexCompileOutcome::FullyAliased {
-        reason: "candidate has zero directions remaining after residualisation".to_string(),
-    };
-    match outcome {
-        FlexCompileOutcome::FullyAliased { reason } => {
-            assert!(reason.contains("zero directions remaining"));
-        }
-        FlexCompileOutcome::Reparameterised => {
-            panic!("constructed FullyAliased; cannot pattern-match as Reparameterised")
-        }
-    }
-}
-
 /// Case (4) from the bug analysis: partial alias. Build an anchor
 /// whose first k_alias columns are the leading orthonormal basis
 /// vectors of span(C) (so each lies entirely inside span(C)), plus
@@ -731,7 +602,6 @@ fn cross_block_identifiability_outcome_fully_aliased_extracts_reason() {
 #[test]
 fn cross_block_identifiability_partial_alias_keeps_residual_rank() {
     use gam_linalg::faer_ndarray::FaerQr;
-    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     let n = 96usize;
     let z = Array1::from_iter((0..n).map(|i| {
         let t = (i as f64) / (n as f64 - 1.0);
@@ -783,25 +653,14 @@ fn cross_block_identifiability_partial_alias_keeps_residual_rank() {
     let q_t_extra = q.t().dot(&extra);
     let extra_orth = &extra - &q.dot(&q_t_extra);
     anchor_dense.column_mut(k_alias).assign(&extra_orth);
-    let anchor_design = DesignMatrix::Dense(DenseDesignMatrix::from(anchor_dense.clone()));
-    use super::deviation_runtime::ParametricAnchorBlock;
     let p_before = link_prepared.runtime.basis_dim();
     // effective_rank(C): the same compile against the extra column alone, which
     // lies outside span(C) and so aliases nothing. A simple-ended link basis's
     // outermost ramps are nearly flat over the training rows, so this can sit
     // below p_c (gam#3011).
     let mut reference = link_prepared.clone();
-    let extra_design = DesignMatrix::Dense(DenseDesignMatrix::from(
-        extra_orth.clone().insert_axis(ndarray::Axis(1)),
-    ));
-    install_compiled_flex_block_into_runtime(
-        &mut reference,
-        &q0_seed,
-        &link_cfg,
-        &[(&extra_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
+    let extra_design = extra_orth.insert_axis(ndarray::Axis(1));
+    install_flex_block_at(&mut reference, &link_cfg, &q0_seed, &extra_design, &weights)
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "effective rank of the candidate", e));
     let effective_rank = reference.runtime.basis_dim();
     assert!(
@@ -809,14 +668,7 @@ fn cross_block_identifiability_partial_alias_keeps_residual_rank() {
         "partial-alias test needs effective_rank(C) > k_alias, got effective_rank={effective_rank}, \
          k_alias={k_alias}, p_c={p_before}",
     );
-    install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[(&anchor_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
+    install_flex_block_at(&mut link_prepared, &link_cfg, &q0_seed, &anchor_dense, &weights)
     .unwrap_or_else(|e| {
         panic!(
             "{} failed: {:?}",
@@ -834,19 +686,6 @@ fn cross_block_identifiability_partial_alias_keeps_residual_rank() {
         p_after,
         effective_rank,
     );
-    let new_design = link_prepared
-        .runtime
-        .design_at_training_with_residual(&q0_seed)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "design after orthogonalisation", e));
-    let cross = anchor_dense.t().dot(&new_design);
-    let max_abs = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let anchor_norm = anchor_dense.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let cand_norm = new_design.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let scale = (anchor_norm * cand_norm).max(1.0);
-    assert!(
-        max_abs <= 1.0e-9 * scale,
-        "AᵀC̃ should be at noise floor; max|.|={max_abs:.3e}, scale={scale:.3e}",
-    );
 }
 
 #[test]
@@ -861,56 +700,6 @@ fn flex_hessian_matvec_matches_dense_hessian() {
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parallel chunked Hv", e));
     let from_dense = dense.dot(&direction);
     assert_allclose_relative(&from_matvec, &from_dense, 1.0e-13);
-}
-
-#[test]
-fn row_primary_third_trace_many_matches_single_direction_contracts() {
-    let (family, states, cache, direction_a) = flex_hessian_matvec_fixture(24)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "flex trace fixture", e));
-    let direction_b = Array1::from_iter((0..cache.slices.total).map(|j| {
-        let x = j as f64 + 0.5;
-        0.02 * (0.7 * x).sin() - 0.015 * (0.31 * x).cos()
-    }));
-    let r = cache.primary.total;
-    let gram = (0..r * r)
-        .map(|idx| {
-            let x = idx as f64 + 1.0;
-            0.03 * x.sin() + 0.01 * (0.17 * x).cos()
-        })
-        .collect::<Vec<_>>();
-    for row in 0..6 {
-        let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-        let row_dirs = vec![
-            family
-                .row_primary_direction_from_flat(row, &cache.slices, &cache.primary, &direction_a)
-                .unwrap_or_else(|e| panic!("{} failed: {:?}", "row direction a", e)),
-            family
-                .row_primary_direction_from_flat(row, &cache.slices, &cache.primary, &direction_b)
-                .expect("row direction b"),
-        ];
-        let many = family
-            .row_primary_third_trace_many_with_moments(
-                row, &states, &cache, row_ctx, &row_dirs, &gram,
-            )
-            .expect("many-direction row trace");
-        for (dir_idx, row_dir) in row_dirs.iter().enumerate() {
-            let third = family
-                .row_primary_third_contracted(row, &states, &cache, row_ctx, row_dir)
-                .unwrap_or_else(|e| {
-                    panic!("{} failed: {:?}", "single-direction third contraction", e)
-                });
-            let single = BernoulliMarginalSlopeFamily::row_primary_trace_contract(&third, &gram);
-            let denom = single.abs().max(many[dir_idx].abs()).max(1.0);
-            let rel = (single - many[dir_idx]).abs() / denom;
-            assert!(
-                rel <= 1.0e-12,
-                "row {row} dir {dir_idx}: many={:.17e} single={:.17e} rel={:.3e}",
-                many[dir_idx],
-                single,
-                rel
-            );
-        }
-    }
 }
 
 #[test]

@@ -27,9 +27,9 @@ were the residue of a real defect rather than working wiring: because
 `tests/src_modules/` is `mod`'d into no binary, the `mod` lines resolved to
 nothing and the guards they listed ran nowhere. Under #1601 the three
 `smooth_*` fixtures were re-homed into the `gam-models` drivers test tree
-(`design_assembly_constraint_tests.rs`, `adaptive_bounded_duchon_tests.rs`,
-`matern_nfree_rekey_topology_tests.rs`), where their cross-crate dependencies
-resolve, and the dead copies were deleted; the survivors were rewired to the
+(`design_assembly_constraint_tests.rs`, `adaptive_bounded_duchon_tests.rs`, and
+a Matérn re-key fixture since deleted with the code it tested), where their
+cross-crate dependencies resolve, and the dead copies were deleted; the survivors were rewired to the
 `include!`/`#[path]` sites tabulated above.
 
 The `mod.rs` stubs outlived that repair and were removed, since a `mod` list

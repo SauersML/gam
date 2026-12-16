@@ -1006,6 +1006,7 @@ fn reparameterize_slope_design_reduced(
         linear_ranges: Vec::new(),
         linear_function_masses: Vec::new(),
         random_effect_ranges: Vec::new(),
+        exchangeable_ranges: Vec::new(),
         random_effect_levels: Vec::new(),
         smooth: gam_terms::smooth::SmoothDesign {
             term_designs: Vec::new(),
@@ -1767,6 +1768,7 @@ mod runaway_tests {
             linear_ranges,
             linear_function_masses: Vec::new(),
             random_effect_ranges: Vec::new(),
+            exchangeable_ranges: Vec::new(),
             random_effect_levels: Vec::new(),
             smooth: gam_terms::smooth::SmoothDesign {
                 term_designs: Vec::new(),
@@ -3461,8 +3463,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             cell_moment_lru: Arc::clone(&cell_moment_lru),
             cell_moment_cache_stats: Arc::clone(&cell_moment_cache_stats),
             intercept_warm_starts: Some(Arc::clone(&intercept_warm_starts)),
-            auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            auto_subsample_last_rho: Arc::new(Mutex::new(None)),
             outer_start_levels: spec.outer_start_levels.clone(),
         }
     };

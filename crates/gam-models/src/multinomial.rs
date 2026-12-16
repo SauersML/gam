@@ -2791,6 +2791,9 @@ impl MultinomialSavedModel {
                     weighted_gram: information,
                     coeff_range,
                     structural_penalties,
+                    // The saved model does not record which spans are random effects,
+                    // so a term one of them spans is refused, not misjudged.
+                    random_effects: &[],
                     scale: ScoreTestScale::Known { covariance_scale: 1.0 },
                 },
                 working_score,
@@ -3285,6 +3288,8 @@ fn build_formula_design_for_multinomial(
              fixed and has no deviation to fit"
         );
     }
+    crate::fit_orchestration::check_smooths(&parsed, config)
+        .map_err(|err| EstimationError::InvalidInput(String::from(err)))?;
     let col_map = data.column_map();
     let y_col = resolve_role_col(&col_map, &parsed.response, "response")
         .map_err(|err| EstimationError::InvalidInput(format!("multinomial fit: {err}")))?;
@@ -3296,7 +3301,7 @@ fn build_formula_design_for_multinomial(
         &col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )
     .map_err(|err| {
@@ -4842,7 +4847,7 @@ pub fn posterior_predict_multinomial_formula(
     seed: u64,
 ) -> Result<Array2<u32>, EstimationError> {
     if n_draws == 0 {
-        crate::bail_invalid_estim!("multinomial posterior_predict: n_draws must be >= 1");
+        crate::bail_invalid_estim!("multinomial replicates: n_draws must be >= 1");
     }
     model.validate()?;
     let x_dense = build_multinomial_predict_design(model, data)?;

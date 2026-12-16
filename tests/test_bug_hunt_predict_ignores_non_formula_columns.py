@@ -202,3 +202,22 @@ def test_by_smooth_grouping_column_is_not_dropped() -> None:
     with pytest.raises(Exception) as excinfo:
         model.predict(pd.DataFrame({"x": grid_x}))
     assert "w" in str(excinfo.value)
+
+
+def test_a_column_of_dates_the_formula_never_names_blocks_nothing() -> None:
+    df = _make_frame(seed=5)
+    dated = df.assign(when=pd.date_range("2024-01-01", periods=len(df)))
+
+    model = gamfit.fit(dated, "y ~ s(x)")
+
+    np.testing.assert_array_equal(_mean(model.predict(dated)), _mean(model.predict(df)))
+    assert model.check(dated).ok
+    assert model.residuals(dated).shape == (len(df),)
+    draws = model.sample(dated, samples=4, seed=1)
+    assert draws.predict(dated)["posterior_mean"].shape == (len(df),)
+
+
+def test_an_intercept_only_model_counts_the_rows_of_any_table() -> None:
+    df = _make_frame(seed=6)
+    model = gamfit.fit(df, "y ~ 1")
+    assert _mean(model.predict(df[["x"]])).shape == (len(df),)

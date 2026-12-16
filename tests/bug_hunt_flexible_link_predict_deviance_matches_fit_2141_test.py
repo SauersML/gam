@@ -27,7 +27,6 @@ import os
 os.environ.setdefault("GAM_LOG", "off")
 
 import numpy as np
-import pytest
 
 import gamfit
 
@@ -36,13 +35,6 @@ def _binom_dev(y, mu):
     mu = np.clip(np.asarray(mu, dtype=float), 1e-12, 1.0 - 1e-12)
     y = np.asarray(y, dtype=float)
     return float(-2.0 * np.sum(y * np.log(mu) + (1.0 - y) * np.log(1.0 - mu)))
-
-
-def _reported_deviance(model):
-    summary = model.summary()
-    if isinstance(summary, dict):
-        return float(summary["deviance"])
-    return float(summary.deviance)
 
 
 def test_flexible_link_predict_deviance_matches_fit_2141():
@@ -58,7 +50,7 @@ def test_flexible_link_predict_deviance_matches_fit_2141():
     # must for any ordinary GLM. Anchors the comparison so the flexible-link arm
     # is judged against the same standard.
     fixed = gamfit.fit(data, "y ~ s(x)", family="binomial")
-    fixed_reported = _reported_deviance(fixed)
+    fixed_reported = fixed.deviance
     fixed_predicted = _binom_dev(y, np.asarray(fixed.predict(data), dtype=float))
     assert abs(fixed_predicted - fixed_reported) < 0.05 + 1e-3 * abs(fixed_reported), (
         f"fixed-link control diverged: reported {fixed_reported}, "
@@ -66,7 +58,7 @@ def test_flexible_link_predict_deviance_matches_fit_2141():
     )
 
     flex = gamfit.fit(data, "y ~ s(x)", family="binomial", flexible_link=True)
-    flex_reported = _reported_deviance(flex)
+    flex_reported = flex.deviance
     flex_mu = np.asarray(flex.predict(data), dtype=float)
     assert flex_mu.shape == (n,)
     assert np.all(np.isfinite(flex_mu))

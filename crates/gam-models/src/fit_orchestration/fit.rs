@@ -136,6 +136,13 @@ fn fit_standard_base(
 ) -> Result<StandardBaseFit, gam_solve::estimate::EstimationError> {
     let family = &request.family;
     let options = &request.options;
+    if request.wiggle.is_some() && !request.penalty_block_gamma_priors.is_empty() {
+        return Err(gam_solve::estimate::EstimationError::InvalidInput(
+            "precision_hyperpriors is not supported with a flexible link, whose joint fit does not \
+             read them"
+                .to_string(),
+        ));
+    }
     if let Some(latent_coord) = request.latent_coord.as_ref() {
         if !request.coefficient_groups.is_empty() || !request.penalty_block_gamma_priors.is_empty()
         {
@@ -155,9 +162,7 @@ fn fit_standard_base(
             family.clone(),
             options,
         )
-    } else if !request.coefficient_groups.is_empty()
-        || !request.penalty_block_gamma_priors.is_empty()
-    {
+    } else if !request.coefficient_groups.is_empty() {
         let fitted = fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
             request.data.view(),
             request.y.view(),
@@ -182,6 +187,25 @@ fn fit_standard_base(
             },
         )
     } else {
+        let mut options = options.clone();
+        let mut realized_design = realized_design;
+        if !request.penalty_block_gamma_priors.is_empty() {
+            // The labels of the priors name the penalties of the design.
+            let design = match realized_design {
+                Some(design) => design,
+                None => gam_terms::smooth::build_term_collection_design_with_policy(
+                    request.data.view(),
+                    &request.spec,
+                    &options.resource_policy,
+                )?,
+            };
+            options.rho_prior =
+                gam_terms::smooth::penalty_priors::realize_keyed_penalty_block_gamma_priors(
+                    &design,
+                    &request.penalty_block_gamma_priors,
+                )?;
+            realized_design = Some(design);
+        }
         fit_term_collectionwith_spatial_length_scale_optimization_on_design(
             request.data.view(),
             request.y.as_ref().clone(),
@@ -189,7 +213,7 @@ fn fit_standard_base(
             request.offset.as_ref().clone(),
             &request.spec,
             family.clone(),
-            options,
+            &options,
             &request.kappa_options,
             realized_design,
         )
@@ -1491,7 +1515,7 @@ fn publish_raw_gaussian_location_scale_predictors(
                 degree,
                 penalty_metadata: None,
                 beta: beta.clone(),
-                index_shift: None,
+                frozen_index_beta: None,
             };
             let share = runtime
                 .contribution(&eta_location)
@@ -3735,7 +3759,7 @@ pub(crate) fn fit_survival_transformation_model(
 
     let SurvivalTransformationFitRequest {
         data,
-        spec,
+        mut spec,
         persistent_warm_start_store,
     } = request;
     let mut baseline_cfg = spec.baseline_cfg.clone();
@@ -3752,6 +3776,10 @@ pub(crate) fn fit_survival_transformation_model(
         &covariate_design,
     )
     .map_err(FitFailure::from)?;
+    // An anchored smooth has a fixed part. It enters the predictor at entry and at
+    // exit, as the offset does, and not the time derivative.
+    spec.covariate_offset = covariate_design
+        .compose_offset(spec.covariate_offset.view(), "survival covariate block")?;
     // Densified once, on the governor's ledger, and shared by every working model
     // the baseline search builds rather than copied into each one (#2900).
     let dense_cov_design = std::sync::Arc::new(
@@ -3787,11 +3815,6 @@ pub(crate) fn fit_survival_transformation_model(
             let mut eta_offset_exit = prepared.eta_offset_exit.clone();
             eta_offset_entry += &spec.covariate_offset;
             eta_offset_exit += &spec.covariate_offset;
-            // Covariates enter both cumulative-hazard evaluations and are
-            // constant with respect to survival time. Their fixed affine lift
-            // therefore belongs in entry and exit, but not the time derivative.
-            eta_offset_entry += &covariate_design.affine_offset;
-            eta_offset_exit += &covariate_design.affine_offset;
             let p_time_total = prepared.time_design_exit.ncols();
             let p = p_time_total + p_cov;
             let mut penalty_blocks = Vec::<PenaltyBlock>::new();

@@ -1225,26 +1225,27 @@ fn temme_incomplete_gamma_pair(a: f64, x: f64) -> Option<(f64, f64)> {
 
 /// Inverse of the regularized lower incomplete gamma function: the `x ≥ 0` with
 /// `P(a, x) = p`, where `P(a, x) = γ(a, x) / Γ(a)` is the CDF of a unit-scale
-/// `Gamma(shape = a)` variate, `a > 0`, `p ∈ (0, 1)`.
+/// `Gamma(shape = a)` variate, `a > 0`, `p ∈ (0, 1)`. `NaN` where the search meets a
+/// tail below the normal floating range, which takes `p` below about `1e-295`.
 ///
-/// Uses the standard rational/Wilson–Hilferty initial estimate, except in the
-/// extreme lower tail where the exact small-`x` seed
-/// `exp((ln p + ln Γ(a + 1)) / a)` follows from `P(a, x) ~ x^a / Γ(a + 1)`.
-/// For `a ≤ 1` it keeps the Numerical Recipes series/log initial estimate. The
-/// seed is refined by Halley's method on the CDF residual — third order, a Newton
-/// step scaled by the local curvature of `P`. That residual is taken against
-/// whichever tail is small — `P(a,x) − p` below the median, `(1 − p) − Q(a,x)`
-/// above it — so it never subtracts two quantities of size 1; see the note at the
-/// iteration itself. Both tails come from the crate's own
-/// [`regularized_incomplete_gamma_pair`] (NOT `statrs::gamma_lr`, which clamps the
-/// residual to `−p` for tiny `x`; see that fn's note); the density
-/// `f(x) = x^{a−1} e^{−x} / Γ(a)` is the same pair's prefactor
-/// (`incomplete_gamma_prefactor`) over `x`, finite and free of the `a·ln a`
-/// cancellation for every `a`. A positivity step-halving guard keeps the
-/// iterate inside the support.
+/// Newton's method on `ln T(x) − ln t` in `ln x`, where `T` is the smaller tail (`P`
+/// for `p ≤ ½`, else `Q`) and `t` its target. `1 − p` is exact for `p ≥ ½`, so `t`
+/// keeps full relative accuracy in both tails. The slope is `±ρ`,
+/// `ρ = x f(x)/T(x)`, and since
+///
+/// `1/ρ = ∫₀¹ s^{a−1} e^{x(1−s)} ds` for `P`, `∫₁^∞ s^{a−1} e^{−x(s−1)} ds` for `Q`,
+///
+/// `ρ` is monotone in `x` and `ln T` is concave in `ln x` for every `a > 0`. A step
+/// `δ` that changes `ρ` by `Δρ` therefore lands with a residual in
+/// `[−|δ||Δρ|, 0]`: the search converges from one side from any start, and the first
+/// residual outside that interval is rounding.
+///
+/// The start is the larger of `exp((ln p + ln Γ(a + 1))/a)`, a lower bound because
+/// `P(a, x) ≤ x^a/Γ(a + 1)`, and an estimate. For `a ≤ 1` that is the Numerical
+/// Recipes logarithmic one above its split. For `a > 1` it is the larger of
+/// Wilson–Hilferty and the bound `x₀` moved to `x₀ e^{x₀/a}`, which restores the
+/// factor `e^{−x}` the bound drops; without it `P(a, x₀)` can underflow.
 pub fn inverse_regularized_lower_gamma(p: f64, a: f64) -> f64 {
-    use statrs::function::gamma::ln_gamma;
-
     if !(a.is_finite() && a > 0.0) {
         return f64::NAN;
     }
@@ -1254,102 +1255,48 @@ pub fn inverse_regularized_lower_gamma(p: f64, a: f64) -> f64 {
     if p >= 1.0 {
         return f64::INFINITY;
     }
-
-    let a1 = a - 1.0;
-
-    // Initial estimate. For `a > 1` a Wilson–Hilferty transform of a normal
-    // quantile works away from the extreme lower tail; there, the small-`x`
-    // analytic seed is essentially exact. Both seeds feed the same Halley polish,
-    // which starts from whichever the CDF places closer to `p`, measured in the
-    // same tail the polish measures its residual in.
-    let mut x = if a > 1.0 {
-        let pp = if p < 0.5 { p } else { 1.0 - p };
-        let t = (-2.0 * pp.ln()).sqrt();
-        let mut z = (2.30753 + t * 0.27061) / (1.0 + t * (0.99229 + t * 0.04481)) - t;
-        if p < 0.5 {
-            z = -z;
-        }
-        let wh_inner = 1.0 - 1.0 / (9.0 * a) - z / (3.0 * a.sqrt());
-        let wh_seed = if wh_inner > 0.0 {
-            a * wh_inner.powi(3)
-        } else {
-            f64::NAN
-        };
-        let analytic_seed = ((p.ln() + ln_gamma(a + 1.0)) / a).exp();
-        if analytic_seed == 0.0 {
-            return 0.0;
-        }
-        if !(wh_seed.is_finite() && wh_seed > 0.0) {
-            analytic_seed
-        } else {
-            let residual = |seed: f64| {
-                let (p_at_seed, q_at_seed) = regularized_incomplete_gamma_pair(a, seed);
-                if p > 0.5 {
-                    ((1.0 - p) - q_at_seed).abs()
-                } else {
-                    (p_at_seed - p).abs()
-                }
-            };
-            if residual(analytic_seed) < residual(wh_seed) {
-                analytic_seed
-            } else {
-                wh_seed
-            }
-        }
+    let lower_bound = ((p.ln() + statrs::function::gamma::ln_gamma(a + 1.0)) / a).exp();
+    if lower_bound == 0.0 {
+        return 0.0;
+    }
+    let estimate = if a > 1.0 {
+        let z = standard_normal_quantile(p).unwrap_or(f64::NAN);
+        let wilson_hilferty = a * (1.0 - 1.0 / (9.0 * a) + z / (3.0 * a.sqrt())).powi(3);
+        wilson_hilferty.max(lower_bound * (lower_bound / a).exp())
     } else {
-        let t = 1.0 - a * (0.253 + a * 0.12);
-        if p < t {
-            (p / t).powf(1.0 / a)
+        let split = 1.0 - a * (0.253 + a * 0.12);
+        if p > split {
+            1.0 - (1.0 - (p - split) / (1.0 - split)).ln()
         } else {
-            1.0 - (1.0 - (p - t) / (1.0 - t)).ln()
+            0.0
         }
     };
+    let mut x = lower_bound.max(estimate);
 
-    // Halley refinement of the seeded quantile. Halley's cubic convergence
-    // shrinks the step geometrically from the standard Wilson-Hilferty /
-    // asymptotic seed; once a step is no smaller than the one before it, or no
-    // longer moves the iterate, the quantile is at the resolution its residual's
-    // arithmetic has and no further step can improve it.
-    let mut previous_step = f64::INFINITY;
+    let lower = p <= 0.5;
+    let target = if lower { p } else { 1.0 - p };
+    let mut previous: Option<(f64, f64)> = None;
     loop {
-        if x <= 0.0 {
-            return 0.0;
-        }
-        // Residual in whichever tail is small. `P(a,x) − p` subtracts two
-        // quantities of size 1 once `p > 1/2`, pinning the residual's absolute
-        // error at one ulp of 1 however close the iterate is; since the step is
-        // `err / dens` and `dens ≈ 1 − p` out there, the returned quantile carries
-        // a relative error of `ε / ((1 − p)·x)`, which diverges as `p → 1`
-        // (7.8e-4 at `1 − p = 1e-15`). Against the complement the same Newton step
-        // is `(1 − p) − Q(a,x)`: `1 − p` is exact for `p ≥ 1/2` by Sterbenz and `Q`
-        // is computed directly, so the residual carries *relative* accuracy. The
-        // branch point is the Sterbenz domain itself, not a tuned constant.
         let (p_at_x, q_at_x) = regularized_incomplete_gamma_pair(a, x);
-        let err = if p > 0.5 {
-            (1.0 - p) - q_at_x
-        } else {
-            p_at_x - p
-        };
-        let dens = incomplete_gamma_prefactor(a, x) / x;
-        if !(dens.is_finite() && dens > 0.0) {
-            break;
+        let tail = if lower { p_at_x } else { q_at_x };
+        let slope = incomplete_gamma_prefactor(a, x) / tail;
+        if !(tail >= f64::MIN_POSITIVE && slope > 0.0) {
+            return f64::NAN;
         }
-        // Newton step `u = (P(a,x) − p) / f(x)`, then the Halley scaling by the
-        // local curvature `f'/f = (a−1)/x − 1`, capped (per NR) so the
-        // denominator never collapses below ½.
-        let u = err / dens;
-        let step = u / (1.0 - 0.5 * (u * (a1 / x - 1.0)).min(1.0));
-        if !(step.abs() < previous_step) || x - step == x {
-            break;
+        let residual = (tail / target).ln();
+        if let Some((step, previous_slope)) = previous
+            && !(-(step * (slope - previous_slope)).abs() <= residual && residual < 0.0)
+        {
+            return x;
         }
-        previous_step = step.abs();
-        x -= step;
-        if x <= 0.0 {
-            // Overshot the support floor: step back to half the prior iterate.
-            x = 0.5 * (x + step);
+        let step = if lower { -residual } else { residual } / slope;
+        let next = x * step.exp();
+        if next == x {
+            return x;
         }
+        previous = Some((step, slope));
+        x = next;
     }
-    x
 }
 
 /// Fisher-Snedecor survival probability `P(F_{d1,d2} > statistic)`.
@@ -1862,7 +1809,8 @@ pub fn normal_logcdf_derivatives(x: f64) -> [f64; 5] {
     }
 
     if x <= LEFT_CONTINUED_FRACTION_SWITCH {
-        return normal_logcdf_derivatives_left_tail(x);
+        let q = mills_correction::<4>(-x);
+        return [normal_logcdf(x), q[0] - x, -(1.0 + q[1]), q[2], -q[3]];
     }
     if x >= RIGHT_LOG_MAGNITUDE_SWITCH {
         return normal_logcdf_derivatives_right_tail(x);
@@ -1915,21 +1863,9 @@ pub fn normal_logcdf_derivatives(x: f64) -> [f64; 5] {
     ]
 }
 
-#[derive(Clone, Copy)]
-struct MillsCorrectionDerivatives {
-    value: f64,
-    first: f64,
-    second: f64,
-    third: f64,
-}
-
 /// `x` at or below which the left-tail Mills ratio is taken from the Laplace
 /// continued fraction rather than from `erfcx`. Equivalently `t = −x ≥ 4`.
 const LEFT_CONTINUED_FRACTION_SWITCH: f64 = -4.0;
-
-/// Levels of the Laplace continued fraction for the left-tail Mills correction, read by
-/// [`mills_correction_continued_fraction`] and [`normal_left_tail_ratios`].
-const LEFT_CONTINUED_FRACTION_DEPTH: u32 = 64;
 
 /// An upper bound on `√(π/2) = 1.2533…`, the largest Mills ratio `R(t)` over `t ≥ 0`.
 const HALF_PI_ROOT_UPPER: f64 = 1.26;
@@ -1938,83 +1874,64 @@ const HALF_PI_ROOT_UPPER: f64 = 1.26;
 ///
 /// `q(t) = λ(−t) − t = 1/(t + 2/(t + 3/(...)))`,   `λ(x) = φ(x)/Φ(x)`,
 ///
-/// together with its first three derivatives in `t`. Requires `t ≥ 4`.
+/// with its derivatives in `t` below order `ORDERS`. Requires `t ≥ 4`.
 ///
 /// `q` is the whole content of the left tail that is NOT the leading `t`: it
 /// decays like `1/t − 2/t³ + 10/t⁵ − ...`, and every operation building it is
 /// a division or an addition of positive quantities, so it carries full
-/// relative precision no matter how small it gets. That is the property its
-/// consumer [`normal_logcdf_derivatives_left_tail`] needs, and it is why the
-/// correction is returned separately instead of pre-added to `t`: that consumer
-/// needs `f'' = −(1 + q')` and the higher derivatives, which tend to `−1` and `0`
-/// and would be destroyed by differencing nearly equal `f64`s.
-///
-/// Recovering `q` from a separately computed `λ` — `q = λ − t` — is exactly the
-/// cancellation this exists to avoid, and it is not a small effect: at `t = 1e8`
-/// it costs every significant digit, and past `t ≈ 2e8` it returns the wrong
-/// SIGN. The reference itself has to be carried at ~120 decimal digits before it
-/// reproduces what this recursion gives in binary64.
+/// relative precision no matter how small it gets. The derivatives of `log Φ`
+/// are `λ = t + q`, `−(1 + q′)`, `q″`, `−q‴`, …, which tend to `−1` and `0` and
+/// would be destroyed by differencing nearly equal `f64`s; recovering `q` as
+/// `λ − t` costs every significant digit at `t = 1e8`, and past `t ≈ 2e8`
+/// returns the wrong SIGN. An order reads no higher one, so more orders leave
+/// the lower ones bit for bit.
 #[inline]
-fn mills_correction_continued_fraction(t: f64) -> MillsCorrectionDerivatives {
-    assert!(t.is_finite() && t >= 4.0);
-    let mut q = MillsCorrectionDerivatives {
-        value: 0.0,
-        first: 0.0,
-        second: 0.0,
-        third: 0.0,
-    };
-    // The truncation error is damped by a product of the continued-fraction
-    // sensitivities `n/(t + q)^2`, so the depth must be sized at `t = 4` — the
-    // LEAST converged point of the domain, and the one the log-CDF branch sits
-    // exactly on. Each successive derivative converges roughly 15x slower than
-    // the last, because differentiating the recursion multiplies each level's
-    // contribution by another factor of that same sensitivity. Measured against
-    // a 60-digit reference at `t = 4`:
-    //
-    // ```text
-    //            q         q'        q''       q'''
-    //   32   1.9e-15    7.0e-14    1.4e-12    2.1e-11
-    //   64   2.3e-23    1.4e-21    4.4e-20    1.0e-18
-    // ```
-    //
-    // 32 levels is enough for the VALUE and nothing else: it leaves `q'''` — the
-    // fourth log-CDF derivative — wrong in its eleventh digit. The depths that
-    // first reach `1e-17` at `t = 4` are 41, 47, 53 and 60 for the four
-    // channels, so 64 covers the worst of them with ~200x of margin, and the
-    // requirement falls off fast enough (33 levels at `t = 6`, 24 at `t = 8`,
-    // 12 at `t = 20`) that one constant sized for the edge is safe everywhere
-    // above it. The extra levels are pure convergence — every step divides
-    // positive quantities — so they cannot destabilise a large `t`.
-    for n in (1..=LEFT_CONTINUED_FRACTION_DEPTH).rev() {
-        let denominator = t + q.value;
-        let inv_denominator = denominator.recip();
-        let value = f64::from(n) / denominator;
-        let denominator_first = 1.0 + q.first;
-        let a = denominator_first * inv_denominator;
-        let b = q.second * inv_denominator;
-        let c = q.third * inv_denominator;
-        q = MillsCorrectionDerivatives {
-            value,
-            first: -value * denominator_first / denominator,
-            second: value * (2.0 * a * a - b),
-            third: value * (-6.0 * a * a * a + 6.0 * a * b - c),
-        };
-    }
-    q
+fn mills_correction<const ORDERS: usize>(t: f64) -> [f64; ORDERS] {
+    mills_correction_at_depth(t, mills_correction_depth(t))
+}
+
+/// The levels of the continued fraction [`mills_correction`] evaluates.
+///
+/// A level damps the truncation error by its sensitivity `n/(t + q)²`, and each
+/// derivative converges about 15 times slower than the last. The levels that
+/// first reach `1e-17` in the third derivative are 60 at `t = 4`, 33 at `t = 6`,
+/// 24 at `t = 8` and 12 at `t = 20`; 64 at `t = 4` leave `1.9e-17` in the fourth.
+#[inline]
+fn mills_correction_depth(t: f64) -> u32 {
+    6 + (232.0 / t) as u32
 }
 
 #[inline]
-fn normal_logcdf_derivatives_left_tail(x: f64) -> [f64; 5] {
-    assert!(x.is_finite() && x <= LEFT_CONTINUED_FRACTION_SWITCH);
-    let t = -x;
-    let q = mills_correction_continued_fraction(t);
-    [
-        normal_logcdf(x),
-        t + q.value,
-        -(1.0 + q.first),
-        q.second,
-        -q.third,
-    ]
+fn mills_correction_at_depth<const ORDERS: usize>(t: f64, depth: u32) -> [f64; ORDERS] {
+    const { assert!(ORDERS >= 2 && ORDERS <= 6) };
+    const BINOMIAL: [[f64; 6]; 6] = [
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 2.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 3.0, 3.0, 1.0, 0.0, 0.0],
+        [1.0, 4.0, 6.0, 4.0, 1.0, 0.0],
+        [1.0, 5.0, 10.0, 10.0, 5.0, 1.0],
+    ];
+    assert!(t.is_finite() && t >= -LEFT_CONTINUED_FRACTION_SWITCH);
+    let mut q = [0.0_f64; ORDERS];
+    for level in (1..=depth).rev() {
+        // With `s = t + q`, Leibniz on `s·(1/s) = 1` gives `(1/s)⁽ᵏ⁾ = p_k/s`,
+        // `p_k = −Σ_{j=1..k} C(k,j)·(s⁽ʲ⁾/s)·p_{k−j}`.
+        let inverse = (t + q[0]).recip();
+        let mut ratio = q.map(|derivative| derivative * inverse);
+        ratio[1] += inverse;
+        let mut p = [1.0_f64; ORDERS];
+        for k in 1..ORDERS {
+            let mut sum = 0.0;
+            for j in 1..=k {
+                sum += BINOMIAL[k][j] * ratio[j] * p[k - j];
+            }
+            p[k] = -sum;
+        }
+        let value = f64::from(level) * inverse;
+        q = p.map(|p| value * p);
+    }
+    q
 }
 
 /// Why [`normal_left_tail_ratios`] refused its arguments.
@@ -2124,13 +2041,15 @@ fn normal_logcdf_derivatives_right_tail(x: f64) -> [f64; 5] {
 /// drift needed by a Jeffreys-augmented outer Hessian. The existing order-four
 /// hot path does not pay for the additional derivative.
 pub fn normal_logcdf_derivatives_through_fifth(x: f64) -> [f64; 6] {
+    if x.is_finite() && x <= LEFT_CONTINUED_FRACTION_SWITCH {
+        let q = mills_correction::<5>(-x);
+        return [normal_logcdf(x), q[0] - x, -(1.0 + q[1]), q[2], -q[3], q[4]];
+    }
     let d = normal_logcdf_derivatives(x);
     let fifth = if x.is_nan() {
         f64::NAN
     } else if x.is_infinite() {
         0.0
-    } else if x <= LEFT_CONTINUED_FRACTION_SWITCH {
-        mills_correction_through_fifth_derivative(-x)[4]
     } else if x >= RIGHT_LOG_MAGNITUDE_SWITCH {
         right_tail_logcdf_fifth(RightTailLogScale::new(x, d[0]))
     } else {
@@ -2145,14 +2064,15 @@ pub fn normal_logcdf_derivatives_through_fifth(x: f64) -> [f64; 6] {
 /// Callers that need only the fifth keep calling
 /// [`normal_logcdf_derivatives_through_fifth`], which does not pay for this one.
 pub fn normal_logcdf_derivatives_through_sixth(x: f64) -> [f64; 7] {
+    if x.is_finite() && x <= LEFT_CONTINUED_FRACTION_SWITCH {
+        let q = mills_correction::<6>(-x);
+        return [normal_logcdf(x), q[0] - x, -(1.0 + q[1]), q[2], -q[3], q[4], -q[5]];
+    }
     let d = normal_logcdf_derivatives(x);
     let (fifth, sixth) = if x.is_nan() {
         (f64::NAN, f64::NAN)
     } else if x.is_infinite() {
         (0.0, 0.0)
-    } else if x <= LEFT_CONTINUED_FRACTION_SWITCH {
-        let q = mills_correction_through_fifth_derivative(-x);
-        (q[4], -q[5])
     } else if x >= RIGHT_LOG_MAGNITUDE_SWITCH {
         let scale = RightTailLogScale::new(x, d[0]);
         (right_tail_logcdf_fifth(scale), right_tail_logcdf_sixth(scale))
@@ -2164,38 +2084,6 @@ pub fn normal_logcdf_derivatives_through_sixth(x: f64) -> [f64; 7] {
         (fifth, sixth)
     };
     [d[0], d[1], d[2], d[3], d[4], fifth, sixth]
-}
-
-/// The Mills correction `q(t)` of the positive Laplace continued fraction and its
-/// first five derivatives. Differentiating `λ = −x + q(−x)` leaves `q''''` and
-/// `−q'''''` as the fifth and sixth derivatives of `log Φ`; recovering them from
-/// λ's recurrence would cancel their entire deep-tail signal. Where the level
-/// update needs only the fifth, nothing below `q[5]` reads `q[5]`, so the carried
-/// sixth does not move the fifth.
-#[inline]
-fn mills_correction_through_fifth_derivative(t: f64) -> [f64; 6] {
-    let mut q = [0.0_f64; 6];
-    // At the worst endpoint t=4 the same 64 levels as the order-four
-    // path leave 1.94e-17 relative truncation error in q'''' (100-digit
-    // reference); deeper in the tail convergence is faster.
-    for n in (1..=64).rev() {
-        let inverse = (t + q[0]).recip();
-        let value = f64::from(n) * inverse;
-        let a = (1.0 + q[1]) * inverse;
-        let b = q[2] * inverse;
-        let c = q[3] * inverse;
-        let e = q[4] * inverse;
-        let f = q[5] * inverse;
-        // Leibniz on `(t+q)·(1/(t+q)) = 1` gives each level derivative as `value`
-        // times `p_k = −Σ_{j=1..k} C(k,j)·(s^(j)/s)·p_{k−j}`.
-        let p1 = -a;
-        let p2 = 2.0 * a * a - b;
-        let p3 = -6.0 * a * a * a + 6.0 * a * b - c;
-        let p4 = 24.0 * a.powi(4) - 36.0 * a * a * b + 6.0 * b * b + 8.0 * a * c - e;
-        let p5 = -(5.0 * a * p4 + 10.0 * b * p3 + 10.0 * c * p2 + 5.0 * e * p1 + f);
-        q = [value, value * p1, value * p2, value * p3, value * p4, value * p5];
-    }
-    q
 }
 
 const RIGHT_LOG_MAGNITUDE_SWITCH: f64 = 8.0;
@@ -2474,6 +2362,27 @@ pub fn standard_normal_quantile_from_log_cdf(log_p: f64) -> Result<f64, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Far in the lower tail every start lies where `P(a, x)` is orders of magnitude
+    /// below `p`, and the quantile must still be the point whose tail is `p`.
+    #[test]
+    fn gamma_quantile_inverts_extreme_lower_tails() {
+        for a in [0.1, 0.9, 0.995, 1.0, 5.0, 100.0, 200.0, 500.0, 1000.0, 3000.0] {
+            for exponent in (1..=29).map(|k| -10 * k) {
+                let p = 10.0_f64.powi(exponent);
+                let x = inverse_regularized_lower_gamma(p, a);
+                if x < f64::MIN_POSITIVE {
+                    continue; // the quantile itself is subnormal or zero
+                }
+                let error = (regularized_incomplete_gamma_pair(a, x).0 / p).ln().abs();
+                assert!(error <= 1e-12, "a={a} p={p:e}: x={x:e}, |ln P(x) - ln p| = {error:e}");
+                if a == 1.0 {
+                    let exact = -(-p).ln_1p();
+                    assert!((x / exact - 1.0).abs() <= 1e-12, "p={p:e}: {x:e} against {exact:e}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn chi_square_quantile_matches_reference_values_and_inverts_the_tail() {
@@ -4162,6 +4071,22 @@ mod tests {
         let reference = -9.7773639908950781406e-317;
         assert!(actual < 0.0);
         assert!((actual - reference).abs() <= 4.0 * f64::from_bits(1));
+    }
+
+    /// Every order the left tail reads has converged at the depth its index
+    /// gets: four times the levels move it by rounding alone.
+    #[test]
+    fn mills_correction_depth_resolves_every_order() {
+        for step in 0..400 {
+            let t = 4.0 * 1.03_f64.powi(step);
+            let depth = mills_correction_depth(t);
+            let read = mills_correction_at_depth::<6>(t, depth);
+            let deep = mills_correction_at_depth::<6>(t, 4 * depth);
+            for order in 0..6 {
+                let relative = (read[order] - deep[order]).abs() / deep[order].abs();
+                assert!(relative <= 1e-13, "t={t}, order {order}: {relative:e} from {depth} levels");
+            }
+        }
     }
 
     #[test]

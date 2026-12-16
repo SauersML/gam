@@ -16,9 +16,9 @@ use super::*;
 
 use crate::fnv1a::Fnv1a;
 use crate::latent_anchor::{
-    AnchorGridOwned, AnchorTaylor, CalibrationTail, CalibrationUnit, anchor_derivatives_in_slot,
-    anchor_taylor_in_slot, linear_cell_tail_is_representable, smaller_tail_log_target,
-    solve_anchor, solve_log_tail_root, sum_calibration_tail, sum_denested_cells_in_log_space,
+    AnchorGridOwned, AnchorTaylor, CalibrationTail, CalibrationUnit, anchor_taylor_in_slot,
+    linear_cell_tail_is_representable, smaller_tail_log_target, solve_anchor, solve_anchor_in_slot,
+    solve_log_tail_root, sum_calibration_tail, sum_denested_cells_in_log_space,
 };
 
 /// Bounded same-β reuse store for the BMS per-row cell-moment exact-cache.
@@ -184,33 +184,6 @@ pub(super) fn fill_link_basis_cell_coeff_jet(
     cbb[idx] = scale_coeff4(dc_bbw_raw, scale);
 }
 
-pub(super) fn assemble_bms_block_local_s_psi(
-    deriv: &crate::custom_family::CustomFamilyBlockPsiDerivative,
-    per_block_lambdas: &Array1<f64>,
-    p_block: usize,
-) -> Array2<f64> {
-    if let Some(ref components) = deriv.s_psi_penalty_components {
-        let mut s_psi = Array2::<f64>::zeros((p_block, p_block));
-        for (penalty_idx, s_part) in components {
-            s_part.add_scaled_to(per_block_lambdas[*penalty_idx], &mut s_psi);
-        }
-        return s_psi;
-    }
-    if let Some(ref components) = deriv.s_psi_components {
-        let mut s_psi = Array2::<f64>::zeros((p_block, p_block));
-        for (penalty_idx, s_part) in components {
-            s_psi.scaled_add(per_block_lambdas[*penalty_idx], s_part);
-        }
-        s_psi
-    } else if let Some(penalty_idx) = deriv.penalty_index {
-        deriv
-            .s_psi
-            .mapv(|value| per_block_lambdas[penalty_idx] * value)
-    } else {
-        Array2::<f64>::zeros((p_block, p_block))
-    }
-}
-
 impl BernoulliMarginalSlopeFamily {
     #[inline]
     pub(super) fn probit_frailty_scale(&self) -> f64 {
@@ -226,24 +199,21 @@ impl BernoulliMarginalSlopeFamily {
         measure_weights: &[f64],
     ) -> Result<f64, String> {
         // The intercept is the anchoring equation's root at the OBSERVED slope
-        // (gam#2926). On the fit's law it is solved in the row's root slot and
-        // differentiated once, so the next iterate of the row starts from this
-        // root carried along its first derivatives instead of from the closed
-        // form (gam#2943 part 3(iii)).
+        // (gam#2926), on the fit's law read from the row's root slot.
         let observed_slope = rigid_observed_slope(slope, self.probit_frailty_scale());
         match self
             .intercept_warm_starts
             .as_ref()
             .and_then(|cache| cache.anchor_law.as_ref())
         {
-            Some(law) => anchor_derivatives_in_slot(
+            Some(law) => solve_anchor_in_slot(
                 marginal.q,
                 observed_slope,
                 law.row_context(row, nodes)?,
                 row,
                 0,
             )
-            .map(|derivatives| derivatives.alpha),
+            .map(|root| root.alpha),
             None => {
                 let grid = AnchorGridOwned::new(nodes.to_vec(), measure_weights.to_vec());
                 solve_anchor(marginal.q, observed_slope, grid.view())
@@ -597,8 +567,7 @@ impl BernoulliMarginalSlopeFamily {
             )?,
             None => {
                 let grid = AnchorGridOwned::new(nodes.to_vec(), measure_weights.to_vec());
-                let alpha = solve_anchor(marginal.q, observed_slope_value, grid.view())?;
-                AnchorTaylor::at(alpha, marginal.q, observed_slope_value, grid.view())?
+                AnchorTaylor::solve(marginal.q, observed_slope_value, grid.view())?
             }
         };
         let q_jet = m_jet.compose_unary([marginal.q, marginal.q1, marginal.q2, marginal.q3, marginal.q4]);
@@ -2688,9 +2657,8 @@ impl BernoulliMarginalSlopeFamily {
         //
         //   ℓ(η) = η + Φ_link_dev(η) · β_link
         //
-        // is the row-i link deviation. After
-        // `install_compiled_flex_block_into_runtime`
-        // reparameterised the link-deviation runtime against the
+        // is the row-i link deviation. After the
+        // cross-block install reparameterised the link-deviation runtime against the
         // marginal+slope parametric anchor union, the per-row
         // reparameterised basis is
         //
@@ -3133,8 +3101,6 @@ mod empirical_rigid_jet_oracle_tests {
             cell_moment_lru: new_cell_moment_lru_cache(&policy),
             cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
-            auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            auto_subsample_last_rho: Arc::new(Mutex::new(None)),
             outer_start_levels: None,
         }
     }
@@ -4068,8 +4034,6 @@ mod empirical_flex_jet_oracle_tests {
             cell_moment_lru: new_cell_moment_lru_cache(&policy),
             cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
-            auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            auto_subsample_last_rho: Arc::new(Mutex::new(None)),
             outer_start_levels: None,
         };
         // Primary layout: [q, slope, then the single active deviation block].
@@ -4659,8 +4623,7 @@ mod empirical_flex_jet_oracle_tests {
                         .family
                         .row_primary_third_contracted(0, &states, &cache, row_ctx, &basis)
                         .expect("basis empirical FLEX third contraction");
-                    expected_trace[axis] =
-                        BernoulliMarginalSlopeFamily::row_primary_trace_contract(&third, &gram);
+                    expected_trace[axis] = third.iter().zip(&gram).map(|(t, g)| t * g).sum();
                 }
                 let actual_trace = fixture
                     .family

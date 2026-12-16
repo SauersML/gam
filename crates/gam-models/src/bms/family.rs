@@ -53,31 +53,6 @@ pub(super) struct BernoulliMarginalSlopeFamily {
     /// pipeline; production paths go through `make_family` which initialises
     /// the cache to length-`n` NaN.
     pub(super) intercept_warm_starts: Option<Arc<BernoulliInterceptWarmStartCache>>,
-    /// Per-fit counter of outer rho-gradient evaluations. Increments
-    /// on every call to `batched_outer_gradient_terms`. Drives the
-    /// two-phase auto-subsample schedule: while
-    /// `count < AUTO_OUTER_PHASE1_BUDGET` and
-    /// `auto_outer_subsample` is enabled, the family installs a
-    /// stratified Horvitz–Thompson mask. Once the budget is
-    /// exhausted, every subsequent eval reverts to full data so the
-    /// final BFGS iterations satisfy the user's tight `outer_tol`
-    /// without paying any noise floor.
-    ///
-    /// Each new fit constructs a fresh family (the counter starts at
-    /// zero), so the schedule resets per fit without any cross-fit
-    /// leakage. Atomic so the field is safe to clone via Arc.
-    pub(super) auto_subsample_phase_counter: Arc<std::sync::atomic::AtomicUsize>,
-    /// Last ρ vector at which the auto-subsample phase counter was
-    /// bumped. BFGS line searches re-call `batched_outer_gradient_terms`
-    /// at the same ρ during step-size retries; without this guard the
-    /// per-call increment burns the Phase-1 budget on those retries
-    /// instead of on distinct outer iterations. We bump the counter only
-    /// when the incoming ρ differs (L2) from the last one we saw, so the
-    /// budget exactly counts distinct outer steps. The mutex is the
-    /// minimal coordination needed: the counter+last_rho pair must be
-    /// updated atomically so two threads cannot both decide "new ρ" and
-    /// double-bump.
-    pub(super) auto_subsample_last_rho: Arc<Mutex<Option<Array1<f64>>>>,
     /// The multistart's levels beside the derived start, when the request
     /// chose them (gnomon#2359); `None` is [`DEFAULT_OUTER_START_LEVELS`].
     pub(super) outer_start_levels: Option<Vec<f64>>,
@@ -731,34 +706,9 @@ pub(super) fn append_deviation_function_penalty(
 // breaks the constrained QP active-set iteration once `W = p(1−p)` further
 // degrades the data Hessian.
 //
-// The principled fix is the standard GAM identifiability convention
-// (Wood, §5.4 / mgcv `gam.side`) generalised to multi-anchor unions:
-// reparameterise each later block so its column span at training rows is
-// orthogonal — in the W-metric — to the union of every earlier block's
-// column span. Stack the parametric anchors into `A` (n × d) and project
-// the candidate basis `C` (n × p_c) onto the W-orthogonal complement of
-// span(A): `C̃ = (I − P_A^{(W)}) C` with `P_A^{(W)} = A (AᵀWA)⁻¹ AᵀW`.
-// Keep the columns of `C̃ V` whose `C̃ᵀ W C̃` eigenvalues are above the
-// numerical noise floor; absorb the projection into a residual `M = R K_w V`
-// stored alongside the runtime so each evaluated row computes
-// `design_row = pure_span_row · V − n_row · M`. The joint design then has
-// full numerical column rank under the W inner product (the actual row
-// metric of the Hessian build at large scale), `σ_min(joint H + S) ≥
-// λ_min(S₊)` regardless of how β shifts the linear-predictor distribution,
-// and the soft "+∞" / divergence-detection / trust-region-collapse-as-KKT
-// scaffolding in the inner solver becomes vestigial rather than
-// load-bearing.
-//
-// Subtle but important: the *old* algorithm computed `T = null(AᵀC)` —
-// candidate directions whose Gram with the anchor is exactly zero.
-// `null(AᵀC) ≠ ∅` is NOT the same as `span(C) ⊆ span(A)`. Counterexample:
-// `A = [e₁]`, `C = [e₁ + e₂]`. Then `AᵀC = [1] ≠ 0` so `null(AᵀC) = ∅`
-// and the old algorithm declared "fully aliased", even though
-// `(I − P_A) C = [e₂]` carries a full independent direction. The
-// residualisation theorem is `span(C) ⊆ span(A) ⇔ (I − P_A) C = 0`, and
-// that is what this code actually tests.
-//
-// `install_compiled_flex_block_into_runtime` is a thin wrapper:
-//
-//   1. `build_bms_flex_block_context` — densifies anchors, stacks N_train,
-//      and assembles the `BernoulliDenseDesignOperator` + `BlockOrder` vectors
+// The fix is the standard GAM identifiability convention (Wood, §5.4 / mgcv
+// `gam.side`) for a union of anchors: with the anchors stacked into `A` and
+// `P_A^{(W)} = A (AᵀWA)⁻¹ AᵀW`, a later block `C` keeps the directions `V` whose
+// residual `(I − P_A^{(W)}) C V` stands above the numerical noise floor. The
+// test is on that residual: `null(AᵀC) = ∅` does not imply `span(C) ⊆ span(A)`
+// (`A = e₁`, `C = e₁ + e₂`). See `install_bms_flex_block_on_total_jacobian`.
