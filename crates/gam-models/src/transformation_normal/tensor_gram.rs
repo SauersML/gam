@@ -27,8 +27,9 @@
 
 use super::*;
 use faer::linalg::matmul::triangular::{BlockStructure, matmul as triangular_matmul};
-use gam_linalg::faer_ndarray::{FaerArrayView, array2_to_matmut};
+use gam_linalg::faer_ndarray::{FaerArrayView, array2_to_matmut, pool_parallelism};
 use gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work;
+use gam_runtime::resource::byte_balanced_row_chunk;
 use std::ops::Range;
 
 /// Which response row a Gram is taken over.
@@ -139,7 +140,7 @@ impl ResponseWindows {
     /// dominate the `columns²` scatter, and shorter blocks stay in cache and
     /// divide evenly among the workers.
     fn block_rows(&self, columns: usize) -> usize {
-        gam_runtime::resource::byte_balanced_row_chunk(columns, self.order.len())
+        byte_balanced_row_chunk(columns, self.order.len())
             .min(8 * columns.max(1))
     }
 
@@ -210,10 +211,10 @@ impl ResponseWindows {
         let local_blocks = lead + self.width;
         let block_rows = self.block_rows(local_blocks * p_cov);
         let blocks = self.blocks(block_rows);
-        let accumulate = |range: Range<usize>| {
+        let accumulate = |range: Range<usize>, par: faer::Par| {
             let mut sum = Array2::<f64>::zeros((p_total, p_total));
             for (start, positions) in &blocks[range] {
-                let local = self.local_gram(channel, term, positions);
+                let local = self.local_gram(channel, term, positions, par);
                 // Increasing in the local index, so the lower triangle of the
                 // window lands in the lower triangle of the full matrix.
                 let column = |block: usize| {
@@ -236,16 +237,23 @@ impl ResponseWindows {
             }
             sum
         };
-        let mut gram = par_deterministic_block_fold_by_work(
-            blocks.len(),
-            block_rows,
-            accumulate,
-            |mut left: Array2<f64>, right: Array2<f64>| {
-                left += &right;
-                left
-            },
-        )
-        .unwrap_or_else(|| Array2::zeros((p_total, p_total)));
+        // Every partial sum of the fold holds the whole matrix. Where that is
+        // more than one row chunk, one sum is kept and each block's product is
+        // shared among the workers instead.
+        let mut gram = if byte_balanced_row_chunk(p_total, p_total) < p_total {
+            accumulate(0..blocks.len(), pool_parallelism())
+        } else {
+            par_deterministic_block_fold_by_work(
+                blocks.len(),
+                block_rows,
+                |range| accumulate(range, faer::Par::Seq),
+                |mut left: Array2<f64>, right: Array2<f64>| {
+                    left += &right;
+                    left
+                },
+            )
+            .unwrap_or_else(|| Array2::zeros((p_total, p_total)))
+        };
         mirror_lower_triangle(&mut gram);
         if channel == ResponseChannel::Value {
             self.steps_to_values(&mut gram, p_cov);
@@ -259,6 +267,7 @@ impl ResponseWindows {
         channel: ResponseChannel,
         term: CovariateTerm<'_>,
         positions: &Range<usize>,
+        par: faer::Par,
     ) -> Array2<f64> {
         let add_product = |out: &mut Array2<f64>, left: &Array2<f64>, right: &Array2<f64>| {
             triangular_matmul(
@@ -270,7 +279,7 @@ impl ResponseWindows {
                 FaerArrayView::new(right).as_ref(),
                 BlockStructure::Rectangular,
                 1.0,
-                faer::Par::Seq,
+                par,
             );
         };
         match term {
@@ -478,6 +487,32 @@ mod tests {
             });
             assert_close(&format!("{channel:?} symmetrized"), &mixed, &expected);
         }
+    }
+
+    #[test]
+    fn a_gram_larger_than_one_row_chunk_equals_the_lifted_product() {
+        let (value, slope) = response_rows();
+        let windows = ResponseWindows::new(&value, &slope);
+        let n = value.nrows();
+        let p_cov = (1..)
+            .find(|p| byte_balanced_row_chunk(value.ncols() * p, value.ncols() * p) < value.ncols() * p)
+            .expect("a width past one row chunk");
+        let rows = covariate_rows(n, p_cov, 0.4);
+        let weights = Array1::from_shape_fn(n, |i| (0.8 * i as f64).cos());
+        let gram = windows.gram(
+            ResponseChannel::Value,
+            CovariateTerm::Square {
+                weights: &weights,
+                rows: &rows,
+            },
+        );
+        let lifted = dense_rowwise_kronecker(value.view(), rows.view());
+        let directions = covariate_rows(lifted.ncols(), 2, 2.3);
+        let mut rates = lifted.dot(&directions);
+        for (mut rate, &weight) in rates.rows_mut().into_iter().zip(&weights) {
+            rate *= weight;
+        }
+        assert_close("wide Gram", &gram.dot(&directions), &lifted.t().dot(&rates));
     }
 
     #[test]
