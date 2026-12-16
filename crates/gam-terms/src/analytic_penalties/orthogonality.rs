@@ -1,6 +1,5 @@
 use super::*;
 use gam_linalg::roundoff::{symmetric_spectrum_rounding_band, weighted_gram_assembly_band};
-use ndarray::s;
 
 // ---------------------------------------------------------------------------
 // Certified spectral pieces shared by the Gram-penalty PSD majorizers
