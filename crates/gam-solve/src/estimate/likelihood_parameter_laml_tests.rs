@@ -127,7 +127,6 @@ fn fit_under(
     let weights = Array1::<f64>::ones(n);
     let offset = Array1::<f64>::zeros(n);
     let options = FitOptions {
-        compute_inference: true,
         nullspace_dims: vec![0],
         linear_constraints,
         ..FitOptions::default()

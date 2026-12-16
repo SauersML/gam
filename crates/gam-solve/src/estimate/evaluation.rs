@@ -135,7 +135,7 @@ where
     validate_penalty_specs(&specs, p, context)?;
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
-        &opts.nullspace_dims,
+        &opts.fit.nullspace_dims,
         p,
         context,
     )?;
@@ -171,7 +171,7 @@ where
         None,
         None,
     )?;
-    reml_state.set_rho_prior(opts.rho_prior.clone());
+    reml_state.set_rho_prior(opts.fit.rho_prior.clone());
     reml_state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
         cfg.link_kind.sas_state().copied(),

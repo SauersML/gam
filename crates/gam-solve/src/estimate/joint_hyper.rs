@@ -119,7 +119,7 @@ pub fn gaussian_identity_outer_response_conditioning(
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(x, &specs);
     let (cfg, _) = resolved_external_config(opts)?;
     let constraints =
-        conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
+        conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
     let units = super::optimizer::ResponseUnits::of(
         &cfg,
         &conditioning,
@@ -284,7 +284,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
                 PenaltySpec::Block { local, .. } => local.nrows(),
                 PenaltySpec::Dense(matrix) => matrix.nrows(),
             };
-            if let Some(&declared_nullity) = opts.nullspace_dims.get(idx) {
+            if let Some(&declared_nullity) = opts.fit.nullspace_dims.get(idx) {
                 let declared_rank = block_dim.saturating_sub(declared_nullity);
                 if declared_rank < *rank {
                     log::debug!(
@@ -299,7 +299,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         let (canonical, active_nullspace_dims) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,
-                &opts.nullspace_dims,
+                &opts.fit.nullspace_dims,
                 &frozen_penalty_ranks,
                 p,
                 context,
@@ -329,7 +329,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             None,
             None,
         )?;
-        reml_state.set_rho_prior(opts.rho_prior.clone());
+        reml_state.set_rho_prior(opts.fit.rho_prior.clone());
         reml_state.set_link_states(
             config.link_kind.mixture_state().cloned(),
             config.link_kind.sas_state().copied(),

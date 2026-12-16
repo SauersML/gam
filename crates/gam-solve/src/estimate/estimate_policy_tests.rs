@@ -123,18 +123,13 @@ fn non_gaussian_search_converges_in_newton_iterations() {
     for (name, family, y) in cases {
         let opts = ExternalOptimOptions {
             family,
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
-            compute_inference: false,
-            max_iter: 200,
-            tol: 1e-7,
-            nullspace_dims: vec![2, 2],
-            linear_constraints: None,
-            firth_bias_reduction: None,
-            rho_prior: Default::default(),
+            fit: FitOptions {
+                compute_inference: false,
+                max_iter: 200,
+                tol: 1e-7,
+                nullspace_dims: vec![2, 2],
+                ..FitOptions::default()
+            },
         };
         let fit = super::optimizer::optimize_external_design_with_specs(
             y.view(),
@@ -143,8 +138,6 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             offset.view(),
             penalties.iter().cloned().map(PenaltySpec::Dense).collect(),
             None,
-            false,
-            false,
             &opts,
         )
         .unwrap_or_else(|error| panic!("{name}: fit failed: {error:?}"));
@@ -460,18 +453,14 @@ fn prefit_binomial_logit_rejects_before_outer_solver() {
 fn binomial_arming_options(link: InverseLink, sas_link: Option<SasLinkSpec>) -> ExternalOptimOptions {
     ExternalOptimOptions {
         family: LikelihoodSpec::new(ResponseFamily::Binomial, link),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        optimize_sas: sas_link.is_some(),
-        sas_link,
-        compute_inference: false,
-        max_iter: 50,
-        tol: 1e-7,
-        nullspace_dims: Vec::new(),
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            optimize_sas: sas_link.is_some(),
+            sas_link,
+            compute_inference: false,
+            max_iter: 50,
+            tol: 1e-7,
+            ..FitOptions::default()
+        },
     }
 }
 
@@ -1312,7 +1301,7 @@ fn resolve_external_family_rejects_unsupported_firth_request() {
             ResponseFamily::Poisson,
             InverseLink::Standard(StandardLink::Log),
         ),
-        Some(true),
+        true,
     )
     .expect_err("Poisson fitting should reject unsupported Firth requests explicitly");
     assert!(
@@ -1334,7 +1323,7 @@ fn resolve_external_family_accepts_constant_precision_beta_regression() {
             ResponseFamily::Beta { phi: 5.0 },
             InverseLink::Standard(StandardLink::Logit),
         ),
-        None,
+        false,
     )
     .expect("external-design policy must accept constant-precision beta regression");
     assert!(
@@ -1355,7 +1344,7 @@ fn resolve_external_family_accepts_supported_nonlogit_firth_request() {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::CLogLog),
         ),
-        Some(true),
+        true,
     )
     .expect("CLogLog has a Fisher-weight jet");
     assert!(firth);
@@ -1615,21 +1604,17 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
                 .unwrap_or_else(|e| panic!("{} failed: {:?}", "valid SAS initial state", e)),
             ),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: Some(SasLinkSpec {
-            initial_epsilon: 0.0,
-            initial_log_delta: 0.0,
-        }),
-        optimize_sas: true,
-        compute_inference: true,
-        max_iter: 80,
-        tol: 1e-7,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            sas_link: Some(SasLinkSpec {
+                initial_epsilon: 0.0,
+                initial_log_delta: 0.0,
+            }),
+            optimize_sas: true,
+            max_iter: 80,
+            tol: 1e-7,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     };
 
     let theta = array![0.10, 0.12, -0.18];
@@ -1853,21 +1838,17 @@ fn sas_true_score_beta_jacobian_matchesfd_at_seed19() {
                 .unwrap_or_else(|e| panic!("{} failed: {:?}", "valid SAS initial state", e)),
             ),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: Some(SasLinkSpec {
-            initial_epsilon: 0.0,
-            initial_log_delta: 0.0,
-        }),
-        optimize_sas: true,
-        compute_inference: true,
-        max_iter: 80,
-        tol: 1e-7,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            sas_link: Some(SasLinkSpec {
+                initial_epsilon: 0.0,
+                initial_log_delta: 0.0,
+            }),
+            optimize_sas: true,
+            max_iter: 80,
+            tol: 1e-7,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     };
 
     let theta = array![0.10, 0.12, -0.18];
@@ -2014,21 +1995,17 @@ fn sas_pirlshessian_matches_true_score_jacobian_at_seed19() {
                 .unwrap_or_else(|e| panic!("{} failed: {:?}", "valid SAS initial state", e)),
             ),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: Some(SasLinkSpec {
-            initial_epsilon: 0.0,
-            initial_log_delta: 0.0,
-        }),
-        optimize_sas: true,
-        compute_inference: true,
-        max_iter: 80,
-        tol: 1e-7,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            sas_link: Some(SasLinkSpec {
+                initial_epsilon: 0.0,
+                initial_log_delta: 0.0,
+            }),
+            optimize_sas: true,
+            max_iter: 80,
+            tol: 1e-7,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     };
 
     let theta = array![0.10, 0.12, -0.18];

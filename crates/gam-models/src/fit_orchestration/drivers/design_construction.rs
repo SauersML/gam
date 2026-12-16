@@ -3743,18 +3743,7 @@ fn external_opts_for_design(
 ) -> ExternalOptimOptions {
     ExternalOptimOptions {
         family: family.clone(),
-        latent_cloglog: options.latent_cloglog,
-        mixture_link: options.mixture_link.clone(),
-        optimize_mixture: options.optimize_mixture,
-        sas_link: options.sas_link,
-        optimize_sas: options.optimize_sas,
-        compute_inference: options.compute_inference,
-        max_iter: options.max_iter,
-        tol: options.tol,
-        nullspace_dims: design.nullspace_dims.clone(),
-        linear_constraints: design.linear_constraints.clone(),
-        firth_bias_reduction: Some(options.firth_bias_reduction),
-        rho_prior: options.rho_prior.clone(),
+        fit: adaptive_fit_options_base(options, design),
     }
 }
 

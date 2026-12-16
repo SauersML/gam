@@ -201,21 +201,16 @@ mod tests {
         });
         let options = ExternalOptimOptions {
             family: LikelihoodSpec::gaussian_identity(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
-            compute_inference: true,
-            max_iter: 100,
-            tol: 1e-10,
-            nullspace_dims: vec![0],
-            linear_constraints: bound.map(|bound| pirls::LinearInequalityConstraints {
-                a: ndarray::array![[0.0, 0.0, 1.0, 0.0, 0.0]],
-                b: ndarray::array![bound],
-            }),
-            firth_bias_reduction: None,
-            rho_prior: Default::default(),
+            fit: FitOptions {
+                max_iter: 100,
+                tol: 1e-10,
+                nullspace_dims: vec![0],
+                linear_constraints: bound.map(|bound| pirls::LinearInequalityConstraints {
+                    a: ndarray::array![[0.0, 0.0, 1.0, 0.0, 0.0]],
+                    b: ndarray::array![bound],
+                }),
+                ..FitOptions::default()
+            },
         };
         optimize_external_designwith_heuristic_log_lambdas(
             y.view(),

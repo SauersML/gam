@@ -122,21 +122,16 @@ where
     }
 }
 
-fn options(family: ResponseFamily, link: StandardLink, firth: Option<bool>) -> ExternalOptimOptions {
+fn options(family: ResponseFamily, link: StandardLink, firth: bool) -> ExternalOptimOptions {
     ExternalOptimOptions {
         family: LikelihoodSpec::new(family, InverseLink::Standard(link)),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        max_iter: 300,
-        tol: 1.0e-12,
-        nullspace_dims: vec![0, 0],
-        linear_constraints: None,
-        firth_bias_reduction: firth,
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1.0e-12,
+            nullspace_dims: vec![0, 0],
+            firth_bias_reduction: firth,
+            ..FitOptions::default()
+        },
     }
 }
 
@@ -211,7 +206,7 @@ fn binomial_fixture() -> Fixture {
 #[test]
 fn a_firth_fit_declines_the_correction_before_its_diagnostic_784() {
     let fixture = binomial_fixture();
-    for (firth, consulted) in [(None, 1), (Some(true), 0)] {
+    for (firth, consulted) in [(false, 1), (true, 0)] {
         let calls = Mutex::new(0);
         let rules = StandIn {
             skewness: |eigenvalues: &Array1<f64>| {
@@ -224,7 +219,7 @@ fn a_firth_fit_declines_the_correction_before_its_diagnostic_784() {
         };
         let options = options(ResponseFamily::Binomial, StandardLink::Logit, firth);
         correct(&fixture, &options, &[0.0, 0.5], &rules);
-        assert_eq!(*calls.lock().expect("the call count"), consulted, "firth {firth:?}");
+        assert_eq!(*calls.lock().expect("the call count"), consulted, "firth {firth}");
     }
 }
 
@@ -254,7 +249,7 @@ fn a_truncated_axis_keeps_the_gauss_hermite_rule_and_an_open_axis_takes_the_comp
                 pieces.lock().expect("the pieces").push(piece);
             },
         };
-        let options = options(ResponseFamily::Gamma, link, None);
+        let options = options(ResponseFamily::Gamma, link, false);
         correct(&(y, x.clone(), two_ridges()), &options, &[0.0, 0.5], &rules);
         let pieces = pieces.into_inner().expect("the pieces");
         assert_eq!(pieces, [(cut, cut)], "(truncated, Gauss–Hermite) on the {link:?} link");
@@ -288,8 +283,8 @@ fn the_remainder_has_no_quadratic_term_at_the_mode_784() {
         BlockwisePenalty::new(1..1 + k, roughness()),
         BlockwisePenalty::new(1 + k..1 + 2 * k, roughness()),
     ];
-    let mut options = options(ResponseFamily::Gamma, StandardLink::Log, None);
-    options.nullspace_dims = vec![2, 2];
+    let mut options = options(ResponseFamily::Gamma, StandardLink::Log, false);
+    options.fit.nullspace_dims = vec![2, 2];
 
     let axes = Mutex::new(0);
     let rules = StandIn {

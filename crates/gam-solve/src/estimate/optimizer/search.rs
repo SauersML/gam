@@ -338,10 +338,11 @@ impl ShapeSearch {
         w: ArrayView1<'_, f64>,
     ) -> Result<Option<Self>, EstimationError> {
         let mixture = opts
+            .fit
             .mixture_link
             .clone()
-            .filter(|spec| opts.optimize_mixture && !spec.initial_rho.is_empty());
-        let sas = sas_link.filter(|_| opts.optimize_sas);
+            .filter(|spec| opts.fit.optimize_mixture && !spec.initial_rho.is_empty());
+        let sas = sas_link.filter(|_| opts.fit.optimize_sas);
         Ok(if let Some(spec) = mixture {
             Some(Self::Mixture(spec))
         } else if let Some(spec) = sas {
@@ -693,18 +694,15 @@ mod certified_shape_tests {
                 ResponseFamily::Binomial,
                 InverseLink::Sas(state_from_sasspec(start).expect("a valid start")),
             ),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: Some(start),
-            optimize_sas,
-            compute_inference: false,
-            max_iter: 200,
-            tol: 1e-8,
-            nullspace_dims: vec![0],
-            linear_constraints: None,
-            firth_bias_reduction: None,
-            rho_prior: Default::default(),
+            fit: FitOptions {
+                sas_link: Some(start),
+                optimize_sas,
+                compute_inference: false,
+                max_iter: 200,
+                tol: 1e-8,
+                nullspace_dims: vec![0],
+                ..FitOptions::default()
+            },
         };
         let fit = optimize_external_designwith_heuristic_log_lambdas(
             y.view(),
