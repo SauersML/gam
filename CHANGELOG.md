@@ -13,7 +13,8 @@
 - **Default smooths are refitted with a larger basis only when the fit in hand gives a reason.** A
   model whose first basis was already large enough used to be fitted up to four more times, each time
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
-  the next size would have the better criterion, and a `te(x, z)` splits a margin only when the
+  the next size would have the better criterion, with free, flat (`bc=clamped`) or fixed
+  (`bc=anchored`) ends, and a `te(x, z)` splits a margin only when the
   residuals follow the columns this would add. Whether a larger basis is kept is decided by the
   refit's criterion, as before. A `te(x, z)` can therefore end with a smaller basis than before, and
   its fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
