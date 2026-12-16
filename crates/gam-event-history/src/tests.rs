@@ -194,10 +194,11 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     // and a linear function wherever the inner point lies inside the hull.
     let transitions = [transition];
     let backward = BackwardKernel::new(&gh, &to, &transitions);
+    let (inner, _) = gh.normal_rule(q.sqrt() / to.factor[0]);
     let ones = vec![1.0; to.size()];
     for i in 0..from.size() {
         let at_inner = backward.read(&from.state(i), &ones);
-        assert_eq!(at_inner.len(), to.size());
+        assert_eq!(at_inner.len(), inner.len());
         for v in at_inner {
             assert!((v - 1.0).abs() < 1e-9, "constant at inner point {i}: {v}");
         }
@@ -209,7 +210,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     let hull = gh.nodes[gh.order - 1] * std::f64::consts::SQRT_2 * to.factor[0];
     for i in 0..from.size() {
         let at_inner = backward.read(&from.state(i), &linear);
-        for (l, &x) in gh.nodes.iter().enumerate() {
+        for (l, &x) in inner.iter().enumerate() {
             let zeta = phi * from.coordinate(i, 0) + spread * x;
             if (zeta - to.centre[0]).abs() < hull {
                 let exact = 0.5 + 0.3 * zeta;
@@ -2311,6 +2312,30 @@ fn a_long_chain_converges_to_the_dense_integral_as_the_order_grows_4594() {
     }
 }
 
+/// The shorter inner rule of a small spread gives the expectation the full rule
+/// gives, on the kind of function a gap integrates: an exponential of the state
+/// inside a Poisson term.
+#[test]
+fn a_small_spread_takes_fewer_points_and_loses_nothing() {
+    let gh = GaussHermite::new(21).expect("rule");
+    let mut fewest = gh.order;
+    for spread in [0.02, 0.1, 0.3, 0.7, 1.0] {
+        let expectation = |(nodes, weights): (&[f64], &[f64])| -> f64 {
+            let integrand = |x: f64| {
+                let eta = 0.4 + 2.0 * spread * std::f64::consts::SQRT_2 * x;
+                (eta - 0.1 * eta.exp()).exp()
+            };
+            nodes.iter().zip(weights).map(|(&x, w)| w * integrand(x)).sum()
+        };
+        let short = gh.normal_rule(spread);
+        fewest = fewest.min(short.0.len());
+        let full = &gh.normal_rules[gh.order - 1];
+        let (short, full) = (expectation(short), expectation((&full.0, &full.1)));
+        assert!((short / full - 1.0).abs() < 1e-10, "spread {spread}: {short} against {full}");
+    }
+    assert!(fewest < gh.order / 2, "the smallest spread took {fewest} points");
+}
+
 /// Atoms of one rate that load on one mark are, together, one atom of loading
 /// `|a|`. The events pin their weighted sum and leave the rest free, so their
 /// joint law is a ridge. Axes of the atoms' own spreads step over it, and a higher order
@@ -3308,9 +3333,10 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
         let gh = GaussHermite::new(order).expect("reference rule");
         (0..2)
             .map(|d| {
-                gh.nodes
+                let (nodes, weights) = &gh.normal_rules[order - 1];
+                nodes
                     .iter()
-                    .zip(&gh.normal_weights)
+                    .zip(weights)
                     .map(|(x, w)| w * (-rates[d] * (sds[d] * std::f64::consts::SQRT_2 * x).exp() * t).exp())
                     .sum::<f64>()
             })

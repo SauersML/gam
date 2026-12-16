@@ -51,9 +51,10 @@ pub(crate) struct GaussHermite {
     pub order: usize,
     /// Nodes `x_l` of `∫ e^{-x²} f(x) dx ≈ Σ w_l f(x_l)`.
     pub nodes: Vec<f64>,
-    /// `w_l / √π`: weights of the standard-normal expectation
-    /// `E[f(Z)] = Σ (w_l/√π) f(√2 x_l)`.
-    pub normal_weights: Vec<f64>,
+    /// The nodes and the weights `w_l / √π` of the standard-normal expectation
+    /// `E[f(Z)] = Σ (w_l/√π) f(√2 x_l)`, for every rule of one point up to this
+    /// one's order ([`Self::normal_rule`]).
+    pub normal_rules: Vec<(Vec<f64>, Vec<f64>)>,
     /// `w_l e^{x_l²}`: weights of plain integration `∫ g(x) dx ≈ Σ (w_l e^{x_l²}) g(x_l)`.
     pub plain_weights: Vec<f64>,
     /// Lagrange weights `1 / Π_{m≠i} (x_i − x_m)`, so that
@@ -78,14 +79,20 @@ impl GaussHermite {
                 reason: "Gauss-Hermite order must be positive".to_string(),
             });
         }
-        let rule = gam_math::quadrature::gauss_hermite_rule(order).map_err(|error| {
-            EventHistoryError::NumericalFailure {
+        let rule_of = |order: usize| {
+            gam_math::quadrature::gauss_hermite_rule(order).map_err(|error| EventHistoryError::NumericalFailure {
                 reason: format!("Gauss-Hermite rule of order {order} failed: {error}"),
-            }
-        })?;
+            })
+        };
         let sqrt_pi = std::f64::consts::PI.sqrt();
+        let normal_rules = (1..=order)
+            .map(|points| {
+                let rule = rule_of(points)?;
+                Ok((rule.nodes.clone(), rule.weights.iter().map(|w| w / sqrt_pi).collect()))
+            })
+            .collect::<Result<Vec<_>, EventHistoryError>>()?;
+        let rule = rule_of(order)?;
         let nodes = rule.nodes.clone();
-        let normal_weights: Vec<f64> = rule.weights.iter().map(|w| w / sqrt_pi).collect();
         let plain_weights: Vec<f64> = rule
             .weights
             .iter()
@@ -168,7 +175,7 @@ impl GaussHermite {
         let mut rule = Self {
             order,
             nodes,
-            normal_weights,
+            normal_rules,
             plain_weights,
             lagrange_weights,
             spline_second,
@@ -214,14 +221,25 @@ impl GaussHermite {
         maximum
     }
 
-    /// The nodes and weights of the inner rule over a transition's innovation:
-    /// this rule, or one point where the state does not move.
-    pub(crate) fn innovation_rule<S: JetField>(&self, transition: &AtomTransition<S>) -> (&[f64], &[f64]) {
-        if transition.innovation.value() == 0.0 {
-            (&[0.0], &[1.0])
-        } else {
-            (&self.nodes, &self.normal_weights)
+    /// The nodes and weights of the standard-normal rule for a function carried on a
+    /// grid, over a law `spread` times as wide as the grid's own: one point where the
+    /// state does not move, and at most this rule's.
+    ///
+    /// After `m` points the error is `m!/(2m)! · spread^{2m}` times the function's
+    /// derivative of order `2m`. The rule is the shortest that leaves no more than
+    /// this one does at unit spread, and no more than a rounding. Three points are
+    /// the fewest that integrate the degree-four innovation moments.
+    pub(crate) fn normal_rule(&self, spread: f64) -> (&[f64], &[f64]) {
+        if spread == 0.0 {
+            return (&[0.0], &[1.0]);
         }
+        let left = |points: usize, spread: f64| {
+            (1..=points).map(|m| spread * spread / (2 * (2 * m - 1)) as f64).product::<f64>()
+        };
+        let allowed = left(self.order, 1.0).min(f64::EPSILON);
+        let points = (3..self.order).find(|&m| left(m, spread) <= allowed).unwrap_or(self.order);
+        let (nodes, weights) = &self.normal_rules[points - 1];
+        (nodes, weights)
     }
 
     /// Cardinal not-a-knot cubic spline basis: `Σ_j S_j(x) f_j` is the not-a-knot
@@ -877,15 +895,17 @@ impl<S: Jet> InnerPoints<S> {
     }
 }
 
-/// The inner rule over a gap's innovations, one axis at a time in the order
-/// `atoms`: its nodes, and `Σ_c ln(w_{l_c}/√π)` of every flat inner point.
-fn innovation_rules<'a, S: JetField>(
-    gh: &'a GaussHermite,
-    atoms: &[usize],
-    transitions: &[AtomTransition<S>],
-) -> (Vec<&'a [f64]>, Vec<f64>) {
-    atoms.iter().fold((Vec::new(), vec![0.0]), |(mut rules, log_weights), &k| {
-        let (nodes, weights) = gh.innovation_rule(&transitions[k]);
+/// The inner rules for a law of factor `factor` in a grid's standardised
+/// coordinates, axes by axes: each axis's nodes, and `Σ_c ln(w_{l_c}/√π)` of every
+/// flat inner point.
+///
+/// The spread is read in the grid's units, not the state's. A density's ratio to
+/// its envelope varies on the envelope's scale, which informative nodes make much
+/// narrower than the stationary law.
+fn inner_rules<'a, S: JetField>(gh: &'a GaussHermite, factor: &[S], axes: usize) -> (Vec<&'a [f64]>, Vec<f64>) {
+    (0..axes).fold((Vec::new(), vec![0.0]), |(mut rules, log_weights), c| {
+        let spread = (0..axes).map(|r| factor[r * axes + c].value().powi(2)).sum::<f64>().sqrt();
+        let (nodes, weights) = gh.normal_rule(spread);
         rules.push(nodes);
         let log_weights = weights.iter().flat_map(|w| log_weights.iter().map(|acc| acc + w.ln())).collect();
         (rules, log_weights)
@@ -1240,7 +1260,7 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
                 }
             })
             .collect();
-        let (rules, log_inner_weights) = innovation_rules(gh, &from.atoms, transitions);
+        let (rules, log_inner_weights) = inner_rules(gh, &given, axes);
         Self {
             gh,
             log_ratio,
@@ -1325,7 +1345,7 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
             state_factor[k * axes + c] = innovation_root(&transitions[k]);
         }
         let standardised_factor = product(&inverse, &state_factor, axes);
-        let (rules, log_inner_weights) = innovation_rules(gh, &to.atoms, transitions);
+        let (rules, log_inner_weights) = inner_rules(gh, &standardised_factor, axes);
         Self { gh, to, transitions, rules, log_inner_weights, inverse, state_factor, standardised_factor }
     }
 
