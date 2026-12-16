@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **An event-history fit no longer diverges at a high Gauss-Hermite order** (gam#4594). The filter
+  carries the latent density between nodes as a polynomial in its logarithm, whose error grows like
+  `exp(x²/2)` towards the edge of the grid and is then exponentiated. At order 33 ordinary cohorts
+  reached densities of 1e96. The log density relative to the stationary law is concave, which bounds
+  the interpolant from both sides between and beyond the nodes, and the filter now holds it there.
+  The order ladder no longer stops at a rounding bound that this makes obsolete: it stops where the
+  next order does not fit in memory, and reports the rank's growth as unresolved.
+
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
   normwise rounding bound, which grows when one coefficient is rescaled although the criterion does
