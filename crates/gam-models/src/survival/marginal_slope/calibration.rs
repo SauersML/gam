@@ -319,57 +319,6 @@ impl SurvivalMarginalSlopeFamily {
         };
         Ok([anchor(values.q1, &exit_slopes)?, anchor(values.q0, &entry_slopes)?])
     }
-
-    pub(crate) fn evaluate_denested_survival_calibration(
-        &self,
-        a: f64,
-        q: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<(f64, f64, f64), String> {
-        let cells = self.denested_partition_cells(a, slope, beta_h, beta_w)?;
-        let scale = self.probit_frailty_scale();
-        let mut f = -crate::probability::normal_cdf(-q);
-        let mut f_a = 0.0;
-        let mut f_aa = 0.0;
-        for partition_cell in cells {
-            let pos_cell = partition_cell.cell;
-            let neg_cell = exact_kernel::DenestedCubicCell {
-                left: pos_cell.left,
-                right: pos_cell.right,
-                c0: -pos_cell.c0,
-                c1: -pos_cell.c1,
-                c2: -pos_cell.c2,
-                c3: -pos_cell.c3,
-            };
-            let state = exact_kernel::evaluate_cell_moments(neg_cell, 9)?;
-            f += state.value;
-            let (dc_da_pos, _) = exact_kernel::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                slope,
-            );
-            let (dc_daa_pos, _, _) = exact_kernel::denested_cell_second_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                slope,
-            );
-            let dc_da = scale_coeff4(dc_da_pos, -scale);
-            let dc_daa = scale_coeff4(dc_daa_pos, -scale);
-            f_a += exact_kernel::cell_first_derivative_from_moments(&dc_da, &state.moments)?;
-            f_aa += exact_kernel::cell_second_derivative_from_moments(
-                neg_cell,
-                &dc_da,
-                &dc_da,
-                &dc_daa,
-                &state.moments,
-            )?;
-        }
-        Ok((f, f_a, f_aa))
-    }
 }
 
 /// Scratch for [`SurvivalMarginalSlopeFamily::closed_form_joint_certificate_anchors`],

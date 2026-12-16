@@ -64,11 +64,9 @@ impl SurvivalMarginalSlopeFamily {
         beta_h: Option<&Array1<f64>>,
         beta_w: Option<&Array1<f64>>,
     ) -> Result<f64, String> {
-        let (_, f_a, _) = match self.flex_law_grid(Some(row))? {
-            Some(grid) => self.evaluate_law_survival_tail(grid, a, b, beta_h, beta_w, true)?,
-            None => self.evaluate_denested_survival_calibration(a, 0.0, b, beta_h, beta_w)?,
-        };
-        Ok(f_a.abs())
+        let law = self.flex_law_grid(Some(row))?;
+        let (_, tail_a, _) = self.calibration_smaller_tail(law, a, b, beta_h, beta_w, true)?;
+        Ok(tail_a.abs())
     }
 
     /// The derivatives of a flexible row through order `ORDER` at the block states.

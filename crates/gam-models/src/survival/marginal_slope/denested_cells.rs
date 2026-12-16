@@ -215,8 +215,7 @@ impl SurvivalMarginalSlopeFamily {
 
     /// The smaller tail `T(a)` of the flex calibration on a declared finite law
     /// and its first two `a`-derivatives: the node sum that replaces the
-    /// Gaussian integral of [`Self::evaluate_denested_survival_calibration`]
-    /// (gam#2948). At node `u_k`, with `U = a + b·u_k`,
+    /// Gaussian integral over the de-nested cells (gam#2948). At node `u_k`, with `U = a + b·u_k`,
     /// `η_k = s·(U + b·h(u_k) + w(U))` and `χ_k = ∂η_k/∂a = s·(1 + w′(U))`.
     ///
     /// On the survival side (`q ≥ 0`) the tail is the marginal survival
