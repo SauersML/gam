@@ -3,7 +3,8 @@
     python tests/quality/report.py quality.json [earlier.json]
 
 A known loss stays a failure. With an earlier run at hand, the report says which
-cases started to fail since then and which stopped.
+cases started to fail since then, which stopped, and which numbers got worse. The
+last list also covers cases that failed before, where a new fault would not show.
 """
 
 from __future__ import annotations
@@ -14,6 +15,31 @@ from pathlib import Path
 from typing import Any
 
 from scipy.stats import binomtest
+
+
+def worsened(run: dict[str, Any], earlier: dict[str, Any]) -> list[str]:
+    """Scores that got worse by more than 5 %, bars by more than a fifth of their limit.
+
+    The data are drawn from fixed seeds, so the other tool's scores are the same
+    in both runs and a changed log ratio is a change in gam.
+    """
+
+    def numbers(one: dict[str, Any]) -> dict[tuple[str, ...], float]:
+        found = {}
+        for case in one["cases"]:
+            for r in case["records"]:
+                key = (case["case"].split("::", 1)[-1], r["metric"], r.get("tool", ""))
+                if r["kind"] == "versus":
+                    found[key] = r["log_ratio"]
+                elif r["most"]:
+                    found[key] = r["gam"] / r["most"]
+                elif r["least"]:
+                    found[key] = -r["gam"] / r["least"]
+        return found
+
+    now, then = numbers(run), numbers(earlier)
+    changes = sorted(((now[key] - then[key], key) for key in now.keys() & then.keys()), reverse=True)
+    return [f"{case} {metric}{f' against {tool}' if tool else ''} ({change:+.2f})" for change, (case, metric, tool) in changes if change > (0.05 if tool else 0.2)]
 
 
 def report(run: dict[str, Any], earlier: dict[str, Any] | None = None) -> tuple[list[str], bool]:
@@ -28,6 +54,7 @@ def report(run: dict[str, Any], earlier: dict[str, Any] | None = None) -> tuple[
             ("Stopped failing", [name for name, ok in now.items() if ok and not then.get(name, True)]),
         ):
             lines.append(f"{what} since the engine of {earlier['engine'] or 'an unknown commit'}: {', '.join(names) or 'none'}.\n")
+        lines.append(f"Got worse, also among the failing: {', '.join(worsened(run, earlier)) or 'none'}.\n")
     lines.append(f"{len(cases)} cases, {len(failed)} failed, {run['seconds']:.0f} s. Engine built from {run['engine'] or 'an unknown commit'}.")
     if not run["complete"]:
         lines.append(f"**The run did not finish.** Not measured: {', '.join(run['unfinished']) or 'unknown'}.")
