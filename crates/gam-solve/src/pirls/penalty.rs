@@ -34,6 +34,14 @@ impl WorkingReparamTransform {
         }
     }
 
+    /// Bounds on the columns of `X Qs` from the norms of those of `X`, without the cancellation
+    /// between them: the scale of the rounding in [`Self::conjugate_matrix`] of their Gram.
+    pub(super) fn column_norms(&self, norms: &Array1<f64>) -> Array1<f64> {
+        match self {
+            Self::Dense(qs) => fast_atv(&qs.mapv(f64::abs), norms),
+        }
+    }
+
     pub(super) fn conjugate_matrix(&self, matrix: &Array2<f64>) -> Array2<f64> {
         match self {
             Self::Dense(qs) => {

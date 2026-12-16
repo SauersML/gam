@@ -702,35 +702,30 @@ impl<'a> GamWorkingModel<'a> {
             && self.offset.len() > 5 * self.penalty.dim()
     }
 
-    /// The undamped root of the state at `beta` from its data Gram and data score, if they carry
-    /// enough digits and there is memory for it.
+    /// The undamped root of the state at `beta` from its data Gram, the norms of the columns that
+    /// Gram was summed from, and its data score, if they carry enough digits.
     fn state_root(
         &self,
         beta: &Coefficients,
         gram: &Array2<f64>,
+        column_norms: &Array1<f64>,
         score: &Array1<f64>,
     ) -> Option<ReducedRoot> {
-        let p = self.penalty.dim();
-        let reserved = gam_runtime::resource::MemoryGovernor::global()
-            .try_reserve_dense_f64_copies(2 * p, p + 1, 3, "PIRLS square root of a state")
-            .ok()?;
-        let penalty_residual = self.penalty.root_residual(beta.as_ref());
-        let root = ReducedRoot::from_normal_equations(
+        ReducedRoot::from_normal_equations(
             gram,
+            column_norms,
             score,
             self.penalty.root(),
-            &penalty_residual,
-        );
-        drop(reserved);
-        root
+            &self.penalty.root_residual(beta.as_ref()),
+        )
     }
 
-    /// `XᵀWX + S_λ` in the working coordinates, and `XᵀWX` by itself for a state that
-    /// gets its own root.
+    /// `XᵀWX + S_λ` in the working coordinates, and for a state that gets its own root
+    /// `XᵀWX` by itself with the norms of the columns it was summed from.
     fn penalized_hessian(
         &mut self,
         weights: &Array1<f64>,
-    ) -> Result<(Array2<f64>, Option<Array2<f64>>), EstimationError> {
+    ) -> Result<(Array2<f64>, Option<(Array2<f64>, Array1<f64>)>), EstimationError> {
         // #1111 / #1033 mechanism (c): the frozen-weight Gram `XᵀWX`, in the frame of
         // `x_original`, serves the first build without a pass over the rows. It was
         // made from the Fisher weights at the warm β, so it holds for that build and
@@ -748,13 +743,15 @@ impl<'a> GamWorkingModel<'a> {
             Some(xtwx) => xtwx,
             None => Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?,
         };
-        let mut h = match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                transform.conjugate_matrix(&xtwx)
-            }
-            WorkingCoordinateDesign::OriginalSparseNative => xtwx,
+        let norms = self.keeps_state_root().then(|| gram_column_norms(&xtwx));
+        let (mut h, norms) = match &self.coordinate_design {
+            WorkingCoordinateDesign::TransformedImplicit { transform } => (
+                transform.conjugate_matrix(&xtwx),
+                norms.map(|norms| transform.column_norms(&norms)),
+            ),
+            WorkingCoordinateDesign::OriginalSparseNative => (xtwx, norms),
         };
-        let data_gram = self.keeps_state_root().then(|| h.clone());
+        let data_gram = norms.map(|norms| (h.clone(), norms));
         self.penalty.add_to_hessian(&mut h);
         Ok((h, data_gram))
     }
@@ -1172,7 +1169,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             let h_sparse = add_symmetric_upper(&xtwx, s_lambda);
             if self.keeps_state_root() {
                 let gram = gam_linalg::matrix::SymmetricMatrix::Sparse(xtwx).to_dense();
-                state_root = self.state_root(beta, &gram, &data_score);
+                state_root = self.state_root(beta, &gram, &gram_column_norms(&gram), &data_score);
             }
             let h_sparse = match hessian_curvature {
                 // `XᵀWX + S_λ` with `W ≥ 0` is SPD by construction, so a
@@ -1200,8 +1197,8 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             (Array2::zeros((0, 0)), Some(h_sparse))
         } else {
             let (penalized_hessian, data_gram) = self.penalized_hessian(&solver_weights)?;
-            if let Some(gram) = data_gram {
-                state_root = self.state_root(beta, &gram, &data_score);
+            if let Some((gram, column_norms)) = data_gram {
+                state_root = self.state_root(beta, &gram, &column_norms, &data_score);
             }
             // Asymmetry within the assembly's rounding is arithmetic: `n` row
             // products and `p²` penalty and conjugation products at the matrix's

@@ -1326,7 +1326,6 @@ where
                 {
                     return Ok((actual_reduction, rho, None));
                 }
-                min_penalized_deviance = min_penalized_deviance.min(candidate_penalized);
                 let accepted_state = match candidate {
                     CandidateEvaluation::Full(state) => state,
                     CandidateEvaluation::Rows(..) => {
@@ -1337,6 +1336,7 @@ where
                         assembled
                     }
                 };
+                min_penalized_deviance = min_penalized_deviance.min(candidate_penalized);
                 Ok((actual_reduction, rho, Some(accepted_state)))
             });
             match evaluated {

@@ -423,12 +423,6 @@ pub enum FaerLinalgError {
     StrictSelfAdjointEigenInvalidInput { reason: String },
     #[error("Self-adjoint eigendecomposition failed: {0:?}")]
     SelfAdjointEigen(solvers::EvdError),
-    #[error("General eigendecomposition failed: {0:?}")]
-    GeneralEigen(solvers::EvdError),
-    #[error(
-        "General eigendecomposition certificate refused: {arm} at slot {slot} measured {measured:.3e} against band {band:.3e}"
-    )]
-    GeneralEigenCertificateRefused { arm: &'static str, slot: usize, measured: f64, band: f64 },
     #[error("Cholesky factorization failed: {0:?}")]
     Cholesky(solvers::LltError),
 }
