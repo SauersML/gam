@@ -12,10 +12,8 @@
 //! The local model cannot tell the two signs apart, so the criterion has to: walk every
 //! level coordinate inward together until each shows its sign.
 
-use super::objective::{OuterEvalOrder, OuterObjective};
-use super::run::{
-    OuterConfig, OuterResult, outer_dominance_band, outer_model_domain_bounds_template,
-};
+use super::run::{OuterConfig, outer_dominance_band, outer_model_domain_bounds_template};
+use super::{OuterEvalOrder, OuterObjective, OuterResult};
 use crate::estimate::EstimationError;
 use ndarray::Array1;
 
