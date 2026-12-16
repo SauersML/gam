@@ -300,9 +300,9 @@ pub fn factorize_sparse_spd_strict(
 /// Sorted upper storage is canonical as it is and comes back borrowed, its stored
 /// zeros included, so that the ordering and the fill follow from the pattern alone.
 ///
-/// The predicate must stay identical to the one
-/// [`sparse_spd_factor_nnz`] sees, since that function's `nnz(L)` prediction is
-/// what a memory budget is stated in; both reach it through this function.
+/// The predicate must stay identical to the one [`SparseFactorPlan`] sees, since
+/// its `nnz(L)` is what a memory budget is stated in; both reach it through this
+/// function.
 fn canonicalize_sparse_symmetric_upper(
     matrix: &SparseColMat<usize, f64>,
 ) -> Result<Cow<'_, SparseColMat<usize, f64>>, LinalgError> {
@@ -636,7 +636,7 @@ pub fn assemble_sparse_factor_h_dense(
 // Takahashi selected inversion via simplicial Cholesky
 // ---------------------------------------------------------------------------
 
-use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::ldlt::factor::LdltRegularization;
 use faer::linalg::cholesky::llt::factor::LltRegularization;
 use faer::sparse::linalg::amd;
@@ -672,33 +672,130 @@ pub fn factorize_simplicial(h: &SparseColMat<usize, f64>) -> Result<SimplicialFa
     factorize_simplicial_canonical_upper(&h_upper)
 }
 
-/// Nonzero count of the AMD-ordered Cholesky factor `L` WITHOUT computing it.
+/// The fill-reducing order of a sparse symmetric matrix and the column counts of
+/// its Cholesky factor `L`.
 ///
-/// Only the symbolic phase runs (AMD ordering, elimination tree, column counts),
-/// so this costs `O(nnz(H))` and allocates nothing of `L`'s size. Callers that
-/// must respect a memory budget before committing to a sparse direct
-/// factorization ask this first: `nnz(L)` is the fill-in, is not predictable
-/// from `nnz(H)`, and is the quantity a budget has to be stated in.
-pub fn sparse_spd_factor_nnz(h: &SparseColMat<usize, f64>) -> Result<usize, LinalgError> {
-    let h_upper = canonicalize_sparse_symmetric_upper(h)?;
-    if h_upper.ncols() == 0 {
-        return Ok(0);
-    }
-    Ok(analyze_canonical_upper(&h_upper)?.symbolic.len_val())
-}
-
-/// The symbolic half of a simplicial Cholesky: AMD ordering, the permuted
-/// self-adjoint upper matrix, and the factor's sparsity structure.
-struct SparseCholeskyAnalysis {
+/// `nnz(L)` is the fill-in: it does not follow from `nnz(H)`, and it is what a
+/// memory budget has to be stated in. The counts give it before anything of `L`'s
+/// size is allocated, and a factorization that fits the budget goes on from here
+/// without ordering the matrix again.
+pub struct SparseFactorPlan {
     perm_inv: Vec<usize>,
     a_perm_upper: SparseColMat<usize, f64>,
-    symbolic: simplicial::SymbolicSimplicialCholesky<usize>,
+    etree: Vec<isize>,
+    col_counts: Vec<usize>,
 }
 
-fn analyze_canonical_upper(
+impl SparseFactorPlan {
+    pub fn new(h: &SparseColMat<usize, f64>) -> Result<Self, LinalgError> {
+        plan_canonical_upper(&canonicalize_sparse_symmetric_upper(h)?)
+    }
+
+    /// `nnz(L)`, the diagonal included.
+    pub fn factor_nnz(&self) -> usize {
+        self.col_counts.iter().sum()
+    }
+
+    /// The sparsity structure of `L`.
+    fn symbolic(&self) -> Result<simplicial::SymbolicSimplicialCholesky<usize>, LinalgError> {
+        let n = self.col_counts.len();
+        // SAFETY: `etree` was filled by `prefactorize_symbolic_cholesky` in
+        // `plan_canonical_upper` for this very matrix and never written since.
+        let etree = unsafe { simplicial::EliminationTreeRef::from_inner(&self.etree) };
+        simplicial::factorize_simplicial_symbolic_cholesky(
+            self.a_perm_upper.symbolic(),
+            etree,
+            &self.col_counts,
+            MemStack::new(&mut MemBuffer::new(
+                simplicial::factorize_simplicial_symbolic_cholesky_scratch::<usize>(n),
+            )),
+        )
+        .map_err(|_| LinalgError::SymbolicFactorizationFailed {
+            stage: "symbolic Cholesky",
+        })
+    }
+
+    /// The inertia of a sparse symmetric matrix from its simplicial `LDLᵀ` factor, on the
+    /// order and column counts of this plan (#2901).
+    ///
+    /// `P A Pᵀ = L D Lᵀ` with `L` unit lower triangular is a congruence, so by Sylvester's
+    /// law of inertia `A` has as many negative, zero and positive eigenvalues as `D` has
+    /// pivots of each sign. The factorization does not pivot, so an exactly zero pivot
+    /// stops it before the inertia is known, and `None` is returned. `factor_magnitude` is
+    /// `‖L̂‖_F²·max|D̂|`.
+    pub fn inertia(&self) -> Result<Option<crate::faer_ndarray::SymmetricInertia>, LinalgError> {
+        let n = self.col_counts.len();
+        let mut inertia = crate::faer_ndarray::SymmetricInertia {
+            negative: 0,
+            zero: 0,
+            positive: 0,
+            smallest_pivot: f64::INFINITY,
+            factor_magnitude: 0.0,
+        };
+        if n == 0 {
+            return Ok(Some(inertia));
+        }
+        let symbolic = self.symbolic()?;
+        let mut l_values = vec![0.0f64; symbolic.len_val()];
+        let mut mem = MemBuffer::new(simplicial::factorize_simplicial_numeric_ldlt_scratch::<
+            usize,
+            f64,
+        >(n));
+        if simplicial::factorize_simplicial_numeric_ldlt::<usize, f64>(
+            &mut l_values,
+            self.a_perm_upper.as_ref(),
+            LdltRegularization::default(),
+            &symbolic,
+            MemStack::new(&mut mem),
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        // Each column of `L` stores its pivot `D_jj` first, in place of the unit diagonal.
+        let col_ptr = symbolic.col_ptr();
+        let mut lower_frobenius_sq = 0.0_f64;
+        let mut pivot_norm = 0.0_f64;
+        let mut finite = true;
+        for j in 0..n {
+            let start = col_ptr[j];
+            let pivot = l_values[start];
+            if !pivot.is_finite() {
+                finite = false;
+            } else if pivot < 0.0 {
+                inertia.negative += 1;
+            } else if pivot > 0.0 {
+                inertia.positive += 1;
+            } else {
+                inertia.zero += 1;
+            }
+            inertia.smallest_pivot = inertia.smallest_pivot.min(pivot);
+            pivot_norm = pivot_norm.max(pivot.abs());
+            lower_frobenius_sq += 1.0;
+            for value in &l_values[start + 1..col_ptr[j + 1]] {
+                lower_frobenius_sq += value * value;
+            }
+        }
+        if !finite {
+            return Ok(None);
+        }
+        inertia.factor_magnitude = lower_frobenius_sq * pivot_norm;
+        Ok(Some(inertia))
+    }
+}
+
+fn plan_canonical_upper(
     h_upper: &SparseColMat<usize, f64>,
-) -> Result<SparseCholeskyAnalysis, LinalgError> {
+) -> Result<SparseFactorPlan, LinalgError> {
     let n = h_upper.ncols();
+    if n == 0 {
+        return Ok(SparseFactorPlan {
+            perm_inv: Vec::new(),
+            a_perm_upper: h_upper.clone(),
+            etree: Vec::new(),
+            col_counts: Vec::new(),
+        });
+    }
     let a_nnz = h_upper.compute_nnz();
 
     // 1. AMD ordering
@@ -757,36 +854,23 @@ fn analyze_canonical_upper(
         )
     };
 
-    // 3. Symbolic analysis
-    let symbolic = {
-        let mut mem = MemBuffer::new(StackReq::any_of(&[
+    // 3. Elimination tree and column counts
+    let mut etree = vec![0isize; n];
+    let mut col_counts = vec![0usize; n];
+    simplicial::prefactorize_symbolic_cholesky(
+        &mut etree,
+        &mut col_counts,
+        a_perm_upper.symbolic(),
+        MemStack::new(&mut MemBuffer::new(
             simplicial::prefactorize_symbolic_cholesky_scratch::<usize>(n, a_nnz),
-            simplicial::factorize_simplicial_symbolic_cholesky_scratch::<usize>(n),
-        ]));
-        let stack = MemStack::new(&mut mem);
-        let mut etree = vec![0isize; n];
-        let mut col_counts = vec![0usize; n];
-        let etree_ref = simplicial::prefactorize_symbolic_cholesky(
-            &mut etree,
-            &mut col_counts,
-            a_perm_upper.symbolic(),
-            stack,
-        );
-        simplicial::factorize_simplicial_symbolic_cholesky(
-            a_perm_upper.symbolic(),
-            etree_ref,
-            &col_counts,
-            stack,
-        )
-        .map_err(|_| LinalgError::SymbolicFactorizationFailed {
-            stage: "symbolic Cholesky",
-        })?
-    };
+        )),
+    );
 
-    Ok(SparseCholeskyAnalysis {
+    Ok(SparseFactorPlan {
         perm_inv,
         a_perm_upper,
-        symbolic,
+        etree,
+        col_counts,
     })
 }
 
@@ -805,11 +889,8 @@ fn factorize_simplicial_canonical_upper(
         });
     }
 
-    let SparseCholeskyAnalysis {
-        perm_inv,
-        a_perm_upper,
-        symbolic,
-    } = analyze_canonical_upper(h_upper)?;
+    let plan = plan_canonical_upper(h_upper)?;
+    let symbolic = plan.symbolic()?;
 
     // 4. Numeric LLᵀ factorization
     let mut l_values = vec![0.0f64; symbolic.len_val()];
@@ -820,7 +901,7 @@ fn factorize_simplicial_canonical_upper(
         >(n));
         simplicial::factorize_simplicial_numeric_llt::<usize, f64>(
             &mut l_values,
-            a_perm_upper.as_ref(),
+            plan.a_perm_upper.as_ref(),
             LltRegularization::default(),
             &symbolic,
             MemStack::new(&mut mem),
@@ -853,85 +934,10 @@ fn factorize_simplicial_canonical_upper(
         l_col_ptr,
         l_row_idx,
         l_values,
-        perm_inv,
+        perm_inv: plan.perm_inv,
         n,
         logdet,
     })
-}
-
-/// The inertia of a sparse symmetric matrix from its simplicial `LDLᵀ` factor, on the
-/// AMD ordering and symbolic analysis the sparse Cholesky here uses (#2901).
-///
-/// `P A Pᵀ = L D Lᵀ` with `L` unit lower triangular is a congruence, so by Sylvester's
-/// law of inertia `A` has as many negative, zero and positive eigenvalues as `D` has
-/// pivots of each sign. The factorization does not pivot, so an exactly zero pivot
-/// stops it before the inertia is known, and `None` is returned. `factor_magnitude` is
-/// `‖L̂‖_F²·max|D̂|`.
-pub fn sparse_symmetric_inertia(
-    h: &SparseColMat<usize, f64>,
-) -> Result<Option<crate::faer_ndarray::SymmetricInertia>, LinalgError> {
-    let h_upper = canonicalize_sparse_symmetric_upper(h)?;
-    let n = h_upper.ncols();
-    let mut inertia = crate::faer_ndarray::SymmetricInertia {
-        negative: 0,
-        zero: 0,
-        positive: 0,
-        smallest_pivot: f64::INFINITY,
-        factor_magnitude: 0.0,
-    };
-    if n == 0 {
-        return Ok(Some(inertia));
-    }
-    let SparseCholeskyAnalysis {
-        a_perm_upper,
-        symbolic,
-        ..
-    } = analyze_canonical_upper(&h_upper)?;
-    let mut l_values = vec![0.0f64; symbolic.len_val()];
-    let mut mem = MemBuffer::new(simplicial::factorize_simplicial_numeric_ldlt_scratch::<
-        usize,
-        f64,
-    >(n));
-    if simplicial::factorize_simplicial_numeric_ldlt::<usize, f64>(
-        &mut l_values,
-        a_perm_upper.as_ref(),
-        LdltRegularization::default(),
-        &symbolic,
-        MemStack::new(&mut mem),
-    )
-    .is_err()
-    {
-        return Ok(None);
-    }
-    // Each column of `L` stores its pivot `D_jj` first, in place of the unit diagonal.
-    let col_ptr = symbolic.col_ptr();
-    let mut lower_frobenius_sq = 0.0_f64;
-    let mut pivot_norm = 0.0_f64;
-    let mut finite = true;
-    for j in 0..n {
-        let start = col_ptr[j];
-        let pivot = l_values[start];
-        if !pivot.is_finite() {
-            finite = false;
-        } else if pivot < 0.0 {
-            inertia.negative += 1;
-        } else if pivot > 0.0 {
-            inertia.positive += 1;
-        } else {
-            inertia.zero += 1;
-        }
-        inertia.smallest_pivot = inertia.smallest_pivot.min(pivot);
-        pivot_norm = pivot_norm.max(pivot.abs());
-        lower_frobenius_sq += 1.0;
-        for value in &l_values[start + 1..col_ptr[j + 1]] {
-            lower_frobenius_sq += value * value;
-        }
-    }
-    if !finite {
-        return Ok(None);
-    }
-    inertia.factor_magnitude = lower_frobenius_sq * pivot_norm;
-    Ok(Some(inertia))
 }
 
 impl SimplicialFactor {
@@ -1518,12 +1524,8 @@ mod tests {
                     "{label} {bad:?}: factorized as a different matrix"
                 );
                 assert!(
-                    sparse_symmetric_inertia(h).is_err(),
-                    "{label} {bad:?}: inertia reported for a different matrix"
-                );
-                assert!(
-                    sparse_spd_factor_nnz(h).is_err(),
-                    "{label} {bad:?}: fill counted for a different pattern"
+                    SparseFactorPlan::new(h).is_err(),
+                    "{label} {bad:?}: planned as a different matrix"
                 );
             }
         }
@@ -1560,7 +1562,7 @@ mod tests {
         assert!(values[1].is_nan());
         assert_eq!(values[3], 1.0e-20);
         assert!(factorize_sparse_spd(&s).is_err());
-        assert!(sparse_symmetric_inertia(&s).is_err());
+        assert!(SparseFactorPlan::new(&s).is_err());
     }
 
     /// The sum stores the union of both patterns and every diagonal entry, last in
@@ -1625,6 +1627,24 @@ mod tests {
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let rhs = array![1.0, 2.0, 3.0]; // wrong length
         assert!(solve_sparse_spd(&factor, &rhs).is_err());
+    }
+
+    /// Eliminating a ring of `n` nodes adds `n − 3` entries in every order of
+    /// smallest degree. The plan counts them before the factor exists.
+    #[test]
+    fn plan_counts_the_fill_of_the_factor() {
+        let n = 8;
+        let mut ring = Array2::<f64>::eye(n) * 3.0;
+        for i in 0..n {
+            ring[[i, (i + 1) % n]] = -1.0;
+            ring[[(i + 1) % n, i]] = -1.0;
+        }
+        let ring = dense_to_sparse_symmetric_upper(&ring);
+        let plan = SparseFactorPlan::new(&ring).unwrap();
+        assert_eq!(plan.factor_nnz(), 2 * n + (n - 3));
+        assert_eq!(factorize_simplicial(&ring).unwrap().l_values.len(), plan.factor_nnz());
+        let inertia = plan.inertia().unwrap().unwrap();
+        assert_eq!((inertia.negative, inertia.zero, inertia.positive), (0, 0, n));
     }
 
     #[test]
