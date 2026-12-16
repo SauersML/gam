@@ -125,16 +125,31 @@ fn formula() -> String {
     format!("y ~ {linear} + s(x, k=6) + s(z, f, bs='fs', k=4) + group(g1) + group(g2) + group(g3)")
 }
 
-#[test]
-fn grouped_binomial_fit_of_the_2569_shape_is_minted() {
+fn assert_fits(seed: u64) {
     init_parallelism();
     let config = FitConfig {
         family: Some("binomial-logit".to_string()),
         weight_column: Some("w".to_string()),
         ..FitConfig::default()
     };
-    let data = dataset(&synthetic_rows(0x2569_0001));
+    let data = dataset(&synthetic_rows(seed));
     if let Err(error) = fit_from_formula(&formula(), &data, &config) {
-        panic!("#2569: the outer optimization must converge: {error}");
+        panic!("draw {seed:#x}: the outer optimization must converge: {error}");
     }
+}
+
+// The failure came and went with the draw, so there are three, each a test of its own.
+#[test]
+fn grouped_binomial_fit_of_the_2569_shape_is_minted_for_draw_1() {
+    assert_fits(0x2569_0001);
+}
+
+#[test]
+fn grouped_binomial_fit_of_the_2569_shape_is_minted_for_draw_2() {
+    assert_fits(0x2569_0002);
+}
+
+#[test]
+fn grouped_binomial_fit_of_the_2569_shape_is_minted_for_draw_3() {
+    assert_fits(0x2569_0003);
 }
