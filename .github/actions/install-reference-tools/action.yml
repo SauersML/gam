@@ -6,13 +6,24 @@ description: >
 runs:
   using: composite
   steps:
-    # Brings mgcv and nnet.
     - uses: ./.github/actions/setup-bench-r
 
-    - name: Install INLA
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+
+    - name: Install the required packages
       shell: bash
       run: |
-        set -euo pipefail
+        Rscript -e 'library(mgcv); library(nnet)'
+        python -m pip install -q numpy interpret
+        python -c "from interpret.glassbox import ExplainableBoostingRegressor"
+
+    # INLA's server does not always answer a runner. The one test that uses INLA
+    # says so when it is missing, and still checks gam against the truth.
+    - name: Install INLA if its server answers
+      shell: bash
+      run: |
         # Shared libraries of INLA's prebuilt programs and of its R dependencies.
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends libgfortran5 libquadmath0 libgomp1 \
@@ -27,17 +38,6 @@ runs:
           install.packages("INLA")
           library(INLA)
           inla.binary.install(os = paste0("Ubuntu-", Sys.getenv("VERSION_ID")))
-          for (package in c("mgcv", "nnet")) library(package, character.only = TRUE)
           x <- seq(0, 1, length.out = 50)
           stopifnot(inla(y ~ x, data = data.frame(x = x, y = x))$ok)
-        '
-
-    - uses: actions/setup-python@v6
-      with:
-        python-version: "3.12"
-
-    - name: Install Python packages
-      shell: bash
-      run: |
-        python -m pip install -q numpy interpret
-        python -c "from interpret.glassbox import ExplainableBoostingRegressor"
+        ' || echo "::warning::INLA is not available; its comparison will not be measured"
