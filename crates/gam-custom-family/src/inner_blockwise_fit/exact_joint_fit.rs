@@ -296,6 +296,28 @@ mod descending_ray_reading_4592_tests {
         assert!(matches!(read(0.0, -0.1, 1.0e-2), DescendingRayReading::NoRay));
     }
 
+    /// From 1e6 times its target a residual that loses 1 % per cycle needs about 1,375
+    /// cycles, and one that halves needs 20 (gam#979). One that settles just below its
+    /// target slows down all the way and still arrives.
+    #[test]
+    fn only_a_rate_that_misses_the_budget_is_too_slow_979() {
+        let too_slow = |oldest: f64, now: f64, remaining: usize| {
+            contracts_too_slowly(&[oldest, 0.0, 0.0], &[now, 0.0, 0.0], &[1.0, 0.0, 0.0], remaining)
+        };
+        let window = RATE_WINDOW as i32;
+        assert!(too_slow(1e6, 1e6 * 0.99_f64.powi(window), 1000));
+        assert!(!too_slow(1e6, 1e6 * 0.5_f64.powi(window), 1000));
+        assert!(too_slow(150.0, 150.0, 1000));
+        assert!(!too_slow(10.0, 1.0, 0), "a target that is met is not missed");
+        let settling = |cycle: i32| 0.98 + 0.52 * 0.98_f64.powi(cycle);
+        let above = (window..).take_while(|&cycle| settling(cycle) > 1.0).collect::<Vec<_>>();
+        assert!(above.len() > 100, "the residual must stay above its target for long");
+        for cycle in above {
+            let remaining = 400 - cycle as usize;
+            assert!(!too_slow(settling(cycle - window), settling(cycle), remaining), "{cycle}");
+        }
+    }
+
     /// Newton on `n·h + ½S·exp(−2h)`, the log scale of `n` residuals, from far
     /// below the scale: the gradient falls by `e²` per cycle for longer than a
     /// window before the root is near. That is progress, a flat gradient is not.
@@ -382,7 +404,7 @@ fn certificate_distance(reading: &[f64; 3], targets: &[f64; 3]) -> f64 {
 }
 
 /// Whether a solve that read `oldest` one window ago cannot meet `targets` in the
-/// cycles left. The targets scale with the gradient and the objective, so both ends
+/// cycles left at the rate it held since. The targets scale with the gradient and the objective, so both ends
 /// are measured against the current ones: against its own, an iterate whose gradient
 /// falls by a constant factor per cycle would show no progress.
 fn contracts_too_slowly(
@@ -391,13 +413,13 @@ fn contracts_too_slowly(
     targets: &[f64; 3],
     remaining_cycles: usize,
 ) -> bool {
-    gam_solve::loop_guard::slow_geometric_rate_exceeds_projection_cap(
-        certificate_distance(reading, targets),
-        certificate_distance(oldest, targets),
-        RATE_WINDOW,
-        1.0,
-        remaining_cycles,
-    )
+    let now = certificate_distance(reading, targets);
+    let then = certificate_distance(oldest, targets);
+    if !now.is_finite() || now <= 1.0 {
+        return false;
+    }
+    let cycles_needed = RATE_WINDOW as f64 * now.ln() / (then / now).ln();
+    !then.is_finite() || now >= then || cycles_needed > remaining_cycles as f64
 }
 
 /// The Jeffreys information at `states`, `None` where the conditioning gate holds the term at
