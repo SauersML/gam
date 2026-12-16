@@ -878,9 +878,10 @@ fn parse_call_pair(call: Pair<'_, Rule>) -> Result<FunctionCallSpec, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CallArgSpec, ParsedTerm, formula_response_column, parse_formula, parse_formula_dsl,
-        parse_function_call, parse_linkwiggle_formulaspec, parsed_term_column_names,
-        parsed_terms_reference_column, validate_marginal_slope_z_alias_exclusion,
+        CallArgSpec, ParsedTerm, column_reference, formula_response_column, formula_text,
+        formula_with_response, parse_formula, parse_formula_dsl, parse_function_call,
+        parse_linkwiggle_formulaspec, parse_matching_auxiliary_formula, parsed_term_column_names,
+        parsed_terms_reference_column, unquote_column, validate_marginal_slope_z_alias_exclusion,
         validate_marginal_slope_z_column_exclusion,
     };
     use std::collections::{BTreeMap, BTreeSet, HashMap};

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib
-import math
 import sys
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -127,10 +126,9 @@ def _column_payload(name: str, values: Any) -> Any:
 
 def _reject_unsupported_dtype(name: str, dtype: Any) -> None:
     if dtype.kind not in _NUMERIC_DTYPE_KINDS + _CELL_DTYPE_KINDS:
-
         raise DataError(
-            f"unsupported column dtype {dtype} for column '{name}'; "
-            "columns must hold numbers, strings or categories"
+            f"column '{name}' has the dtype {dtype}, which a formula cannot read; convert it to "
+            "numbers (a date to days since a start date) or strings, or drop it from the data"
         )
 
 
@@ -373,21 +371,6 @@ def collect_record_headers(rows: list[Mapping[str, Any]]) -> tuple[list[str], di
                 headers.append(key_str)
                 key_map[key] = key_str
     return headers, key_map
-
-
-def coerce_numeric_vector(values: Sequence[Any], *, label: str) -> list[float]:
-    numeric: list[float] = []
-    for index, value in enumerate(values):
-        try:
-            numeric_value = float(value)
-        except (TypeError, ValueError) as exc:
-            raise DataError(
-                f"{label} contains a non-numeric value at position {index + 1}: {value!r}"
-            ) from exc
-        if not math.isfinite(numeric_value):
-            raise DataError(f"{label} contains non-finite value at position {index + 1}")
-        numeric.append(numeric_value)
-    return numeric
 
 
 def table_column_names(data: Any) -> list[str] | None:

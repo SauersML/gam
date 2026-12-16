@@ -1260,9 +1260,22 @@ def test_diagnose_reports_no_classes_for_proportions() -> None:
     assert metrics["rmse"] < 0.05
 
 
+def test_diagnose_reads_a_response_of_labels_as_the_fit_did() -> None:
+    rng = np.random.default_rng(5)
+    x = rng.normal(size=300)
+    case = rng.random(300) < 1.0 / (1.0 + np.exp(-x))
+    text = pd.DataFrame({"x": x, "sick": np.where(case, "yes", "no")})
+    number = text.assign(sick=case.astype(float))
+    from_text, from_number = (
+        gamfit.fit(frame, "sick ~ x", family="binomial").diagnose(frame) for frame in (text, number)
+    )
+    assert from_text.metrics == from_number.metrics
+    assert from_text.observed == number["sick"].tolist()
+
+
 def test_diagnose_needs_a_response_column() -> None:
     model = gamfit.fit(training_frame(), "y ~ x")
-    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'y' is missing"):
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'y'"):
         model.diagnose(training_frame().drop(columns="y"))
 
 

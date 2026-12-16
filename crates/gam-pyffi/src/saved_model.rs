@@ -208,6 +208,23 @@ impl PyFittedModel {
         gam::terms::inference::formula_dsl::formula_response_column(&self.model.payload().formula)
     }
 
+    /// The response of `rows` as the fit codes it: a class is its number.
+    fn observed_response(
+        &self,
+        py: Python<'_>,
+        rows: PyRef<'_, PyEncodedTable>,
+    ) -> PyResult<Vec<f64>> {
+        let Some(name) = self.response_name() else {
+            return Err(py_value_error(format!(
+                "{:?} has no single response column to compare predictions with; score a survival \
+                 model with SurvivalPrediction.concordance",
+                self.model.payload().formula
+            )));
+        };
+        let table = rows.labelled_rows(py, &self.model)?;
+        Ok(table.values.column(table.column_map()[&name]).to_vec())
+    }
+
     /// Whether `observed` are classes, 0 or 1, that the model gives the probability of. A
     /// binomial model of proportions has no classes.
     fn predicts_classes(&self, observed: Vec<f64>) -> bool {

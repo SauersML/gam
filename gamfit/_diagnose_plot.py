@@ -6,33 +6,18 @@ from typing import Any, TYPE_CHECKING
 
 from ._binding import rust_module
 from ._diagnostics import Diagnostics
-from .errors import FormulaError, SchemaMismatchError
+from .errors import FormulaError
 from ._matplotlib import pyplot
-from ._tables import coerce_numeric_vector, table_columns
+from ._tables import table_columns
 
 if TYPE_CHECKING:
     from ._model import Model
 
 
 def diagnose(model: "Model", data: Any, *, interval: float | None) -> Diagnostics:
-    columns, _kind = table_columns(data)
-    response_name = model.response_name
-    if response_name is None:
-        raise FormulaError(
-            f"{model.formula!r} has no single response column to compare predictions with; score a "
-            "survival model with SurvivalPrediction.concordance"
-        )
-    if response_name not in columns:
-        raise SchemaMismatchError(f"response column {response_name!r} is missing from the table")
-    prediction_columns = {
-        name: values for name, values in columns.items() if name != response_name
-    }
-    predicted = model.predict(
-        prediction_columns,
-        interval=interval,
-        return_type="dict",
-    )
-    observed = coerce_numeric_vector(columns[response_name], label=response_name)
+    rows, _ = model._table(data)
+    observed = model._prediction_model.observed_response(rows)
+    predicted = model.predict(data, interval=interval, return_type="dict")
     fitted = model._prediction_model
     point = predicted[fitted.point_column]
     scored = rust_module().diagnostics_from_predictions(observed, point)
@@ -44,7 +29,7 @@ def diagnose(model: "Model", data: Any, *, interval: float | None) -> Diagnostic
         }
     return Diagnostics(
         formula=model.formula,
-        response_name=response_name,
+        response_name=fitted.response_name,
         observed=observed,
         residuals=scored["residuals"],
         predicted=predicted,
@@ -77,7 +62,7 @@ def plot(model: "Model", data: Any, *, interval: float | None, kind: str, ax: An
                 "model.plot_terms() to draw each term's partial effect"
             )
         x_name = candidate_columns[0]
-        x_values = coerce_numeric_vector(columns[x_name], label=x_name)
+        x_values = columns[x_name]
         ordering = sorted(range(len(x_values)), key=lambda index: x_values[index])
         x_sorted = [x_values[index] for index in ordering]
         point = diagnostics.predicted[diagnostics.point_column]

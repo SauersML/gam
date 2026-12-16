@@ -314,6 +314,12 @@ impl PyEncodedTable {
             .map_err(frame_error_to_pyerr)
     }
 
+    /// These rows with the response, for a call that reads no prior weights.
+    fn labelled_rows(&self, py: Python<'_>, model: &FittedModel) -> PyResult<EncodedDataset> {
+        py.detach_on_pool(|| project_labelled_to_model_schema(model, &self.dataset))
+            .map_err(frame_error_to_pyerr)
+    }
+
     /// The first row as the model codes it, by column. It may lack columns of the model.
     fn first_row(&self, model: &FittedModel) -> Result<BTreeMap<String, f64>, ModelFrameError> {
         let table = &self.dataset;
@@ -516,10 +522,7 @@ fn predict_table_conformal(
     let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let source = &calibration_rows.dataset;
-    let calibration = py
-        .detach_on_pool(|| gam_predict::model_frame::project_labelled_to_model_schema(&model, source))
-        .map_err(frame_error_to_pyerr)?;
+    let calibration = calibration_rows.labelled_rows(py, &model)?;
     let payload = detach_py_result(py, "predict_table_conformal", move || {
         predict_encoded_table_conformal_impl(
             &model,

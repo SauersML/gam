@@ -18,8 +18,8 @@ pub(crate) use gam_predict::posterior_bands;
 
 pub(crate) use gam_predict::FittedModelPredictExt;
 pub(crate) use gam_predict::model_frame::{
-    ModelFrameError, project_columns_to_model_schema, project_observed_to_model_schema,
-    project_to_model_schema,
+    ModelFrameError, project_columns_to_model_schema, project_labelled_to_model_schema,
+    project_observed_to_model_schema, project_to_model_schema,
 };
 pub(crate) use gam_predict::input::build_predict_input_for_model;
 

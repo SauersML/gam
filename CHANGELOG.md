@@ -38,7 +38,8 @@
     refuses all of them now.
   - **Diagnostics.** `diagnose` and `plot` take no `y=`: they read the response of the model. For a
     binomial model of proportions `diagnose` reported classification scores, with every response
-    above one half as a positive case; it reports the regression scores now.
+    above one half as a positive case; it reports the regression scores now. A binomial response of
+    labels, such as `"yes"` and `"no"`, was refused although the fit reads it; it is scored now.
   - **Tables without names.** Every model reads an array or a list of rows by what it was fitted
     from: such a table gives `x0`, `x1`, …, and a named one gives its predictors in their order.
     The names `x0`, `x1`, … won before whenever a named table had columns called so, and columns
