@@ -324,7 +324,7 @@ fn build_saved_marginal_slope_survival_alo_input(
             })
             .collect::<Result<Vec<_>, String>>()?,
     );
-    let z_name = model.z_column.as_ref().ok_or_else(|| {
+    let z_name = model.z_column().ok_or_else(|| {
         "saved survival marginal-slope ALO model is missing its latent z column".to_string()
     })?;
     let z_col = resolve_role_col(col_map, z_name, "z")?;
@@ -360,7 +360,7 @@ fn build_saved_marginal_slope_survival_alo_input(
         )
         .map_err(|error| error.to_string())?;
     let slopespec = resolve_termspec_for_prediction(
-        &model.resolved_slopespec.as_ref().cloned(),
+        &model.resolved_slopespec().cloned(),
         training_headers,
         col_map,
         "resolved_slopespec",

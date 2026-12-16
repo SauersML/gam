@@ -421,13 +421,14 @@ fn saved_standard_payload_carries_no_per_row_training_data() {
         .get("full_conformal")
         .and_then(serde_json::Value::as_object)
         .expect("an eligible gaussian fit persists its exact full-conformal penalty");
-    // The field holds the p × p frozen penalty and the fit's smoothing-parameter
-    // count (a scalar, gam#3296), and nothing else: no labeled rows.
+    // The field holds the p × p frozen penalty, the fit's smoothing-parameter
+    // count (a scalar, gam#3296) and no component blocks: no labeled rows.
     assert_eq!(
         conformal.keys().collect::<Vec<_>>(),
-        vec!["penalty_count", "s_lambda"],
+        vec!["components", "penalty_count", "s_lambda"],
         "the exact full-conformal field must persist only the frozen penalty and its count"
     );
+    assert_eq!(conformal["components"], serde_json::json!([]));
     assert_eq!(
         conformal.get("penalty_count").and_then(serde_json::Value::as_u64),
         Some(4),
@@ -446,53 +447,6 @@ fn saved_standard_payload_carries_no_per_row_training_data() {
         longest_array(&large),
         "the longest array in the saved payload must not depend on the training rows"
     );
-
-    // A v28 payload of the same fit carried the per-row data this version no
-    // longer writes: the conformal training `x` and `y`, and the working PIRLS
-    // geometry under every fit geometry. It must still load.
-    fn insert_working_geometry(value: &mut serde_json::Value, rows: usize) -> usize {
-        match value {
-            serde_json::Value::Object(fields) => {
-                let mut inserted = 0;
-                if fields.contains_key("coefficient_gauge") && fields.contains_key("penalized_hessian")
-                {
-                    fields.insert(
-                        "working".to_string(),
-                        serde_json::json!({
-                            "weights": vec![1.0; rows],
-                            "working_response": vec![0.5; rows],
-                        }),
-                    );
-                    inserted += 1;
-                }
-                inserted + fields.values_mut().map(|v| insert_working_geometry(v, rows)).sum::<usize>()
-            }
-            serde_json::Value::Array(items) => {
-                items.iter_mut().map(|v| insert_working_geometry(v, rows)).sum()
-            }
-            _ => 0,
-        }
-    }
-    let rows = large_rows as usize;
-    let mut legacy = large.clone();
-    legacy["version"] = serde_json::json!(28);
-    let p = conformal["s_lambda"]["dim"][0].as_u64().expect("s_lambda dim") as usize;
-    legacy["full_conformal"]["x"] = serde_json::to_value(Array2::<f64>::zeros((rows, p))).expect("x");
-    legacy["full_conformal"]["y"] = serde_json::to_value(ndarray::Array1::<f64>::zeros(rows)).expect("y");
-    assert!(
-        insert_working_geometry(&mut legacy, rows) > 0,
-        "the fit payload must carry a fit geometry to plant the v28 working rows in"
-    );
-    let loaded: crate::inference::model::FittedModelPayload =
-        serde_json::from_value(legacy).expect("a v28 standard payload with training rows must load");
-    let penalty = loaded
-        .full_conformal
-        .as_ref()
-        .expect("the v28 conformal field loads as the frozen penalty");
-    assert_eq!(penalty.p(), p);
-    crate::inference::model::FittedModel::from_payload(loaded)
-        .validate_for_persistence()
-        .expect("a loaded v28 standard payload passes the saved-model gate");
 }
 
 #[test]

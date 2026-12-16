@@ -32,10 +32,8 @@ use crate::gamlss::{
 };
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    ModelKind, SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
+    SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
     SavedResidualCascade, SavedSurvivalLocationScaleStructure,
-    SavedTransformationNormalGeometry, TransformationNormalParameterization,
-    TransformationScoreCalibration,
 };
 use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, survival_baseline_targetname,
@@ -383,17 +381,8 @@ fn glm_conformal_penalty(
         &penalized,
         scale,
     )?;
-    // v40 (#4103): carry the COMPONENTS beside the sum. `s_lambda` above is
-    // `Σ_k λ_k S_k` recovered by cancellation from the normal matrix, and the
-    // honest map cannot re-select against a sum -- its criterion carries
-    // `log|Σ_k e^{ρ_k}S_k|₊`, which a sum has already lost (#2644).
-    //
-    // The blocks carried are the DESIGN's own penalties, unscaled, paired with
-    // the `λ_k` the criterion selected. The Gamma dispersion `scale` above
-    // belongs to the P-IRLS weights the Gram was formed with, not to the
-    // criterion's penalties, so applying it here would pair a scaled block with
-    // an unscaled strength. The pair carried is the one the fit actually
-    // optimised.
+    // The blocks are the design's own penalties. The Gamma dispersion `scale`
+    // belongs to the P-IRLS weights the Gram was formed with, not to them.
     let p = design.design.ncols();
     let mut components = Vec::with_capacity(design.penalties.len());
     for (index, penalty) in design.penalties.iter().enumerate() {
@@ -420,21 +409,9 @@ fn glm_conformal_penalty(
             components.len()
         ));
     }
-    let mut log_strengths = Vec::with_capacity(components.len());
-    for (index, &lambda) in fit.lambdas.iter().enumerate() {
-        if !(lambda.is_finite() && lambda > 0.0) {
-            return Err(format!(
-                "full conformal penalty: fitted smoothing parameter {index} is {lambda}, which \
-                 has no log-strength"
-            ));
-        }
-        log_strengths.push(lambda.ln());
-    }
-    crate::inference::full_conformal::ExactFullConformalPenalty::from_s_lambda(
-        s_lambda,
-        fit.lambdas.len(),
-    )?
-    .with_components(components, log_strengths)
+    crate::inference::full_conformal::ExactFullConformalPenalty::from_components(
+        s_lambda, components,
+    )
 }
 
 /// The comparable REML/LAML criterion of a standard fit: its raw criterion
@@ -539,7 +516,6 @@ pub fn assemble_standard_payload(
     };
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: family.clone(),
             link: StandardLink::try_from(family.link_function()).ok(),
@@ -562,7 +538,6 @@ pub fn assemble_standard_payload(
     payload.basis_adequacy = basis_adequacy;
     payload.offset_column = fit_config.offset_column.clone();
     payload.noise_offset_column = fit_config.noise_offset_column.clone();
-    payload.weight_column = fit_config.weight_column.clone();
     payload.full_conformal = full_conformal;
     Ok(payload)
 }
@@ -785,7 +760,6 @@ pub fn assemble_residual_cascade_payload(
 ) -> Result<FittedModelPayload, String> {
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: gam_problem::types::LikelihoodSpec::gaussian_identity(),
             link: None,
@@ -808,10 +782,8 @@ pub fn assemble_residual_cascade_payload(
 
 /// Assemble the canonical Bernoulli marginal-slope payload.
 ///
-/// This is the single place that decides which payload fields a marginal-slope
-/// model carries and how the singular/vector mirror fields
-/// (`z_column(s)`, `resolved_slopespec(s)`) are kept consistent — so the CLI and FFI
-/// saved models are byte-equivalent for identical semantic content.
+/// The CLI and FFI both save through here, so their models are byte-equivalent for
+/// identical semantic content.
 pub fn assemble_bernoulli_marginal_slope_payload(
     inputs: BernoulliMarginalSlopeInputs<'_>,
     source: SavedModelSourceMetadata,
@@ -848,7 +820,6 @@ pub fn assemble_bernoulli_marginal_slope_payload(
 
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::MarginalSlope,
         FittedFamily::MarginalSlope {
             likelihood: marginal_likelihood_spec,
             base_link: base_link.clone(),
@@ -859,8 +830,7 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.fit_result = Some(fit_result);
     payload.data_schema = Some(data_schema);
     payload.slope_formula = Some(slope_formula);
-    payload.z_column = Some(z_column.clone());
-    payload.z_columns = Some(vec![z_column]);
+    payload.z_columns = vec![z_column];
     payload.latent_z_normalization = Some(latent_z_normalization);
     payload.latent_measure = Some(latent_measure);
     latent_law_consumed.require_recorded("bernoulli marginal-slope payload")?;
@@ -870,8 +840,7 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.baseline_slope = Some(baseline_slope);
     payload.link = Some(base_link);
     payload.resolved_termspec = Some(resolved_marginalspec);
-    payload.resolved_slopespecs = Some(vec![resolved_slopespec.clone()]);
-    payload.resolved_slopespec = Some(resolved_slopespec);
+    payload.resolved_slopespecs = vec![resolved_slopespec];
     payload.score_warp_runtime = score_warp_runtime.map(serialize_anchored_deviation_runtime);
     payload.link_deviation_runtime = link_dev_runtime.map(serialize_anchored_deviation_runtime);
     payload.residual_repair = residual_repair;
@@ -891,14 +860,12 @@ pub struct TransformationNormalInputs<'a> {
     pub resolved_covariate_spec: TermCollectionSpec,
     pub fit_result: UnifiedFitResult,
     pub family: &'a TransformationNormalFamily,
-    pub score_calibration: TransformationScoreCalibration,
 }
 
 /// Assemble the canonical transformation-normal payload.
 ///
-/// Centralizing the response-transform snapshot (`knots`, `transform`,
-/// `degree`, `median`) and the fixed Gaussian-identity likelihood means the CLI
-/// and FFI cannot encode a transformation-normal model two different ways.
+/// The CLI and FFI both save a transformation-normal model through here, so they
+/// cannot encode it two different ways.
 pub fn assemble_transformation_normal_payload(
     inputs: TransformationNormalInputs<'_>,
     source: SavedModelSourceMetadata,
@@ -909,7 +876,6 @@ pub fn assemble_transformation_normal_payload(
         resolved_covariate_spec,
         fit_result,
         family,
-        score_calibration,
     } = inputs;
 
     fit_result.require_posterior_mean("transformation-normal saved-model assembly")
@@ -917,7 +883,6 @@ pub fn assemble_transformation_normal_payload(
 
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::TransformationNormal,
         FittedFamily::TransformationNormal {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Gaussian,
@@ -929,55 +894,16 @@ pub fn assemble_transformation_normal_payload(
     payload.fit_result = Some(fit_result);
     payload.data_schema = Some(data_schema);
     payload.resolved_termspec = Some(resolved_covariate_spec);
-    payload.transformation_response_knots = Some(family.response_knots().to_vec());
-    payload.transformation_response_transform = Some(
-        family
-            .response_transform()
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-    );
-    payload.transformation_response_degree = Some(family.response_degree());
-    payload.transformation_response_median = Some(family.response_median());
-    payload.transformation_geometry = Some(transformation_normal_geometry(family));
-    payload.transformation_score_calibration = Some(score_calibration);
+    payload.transformation_chart = Some(family.response_chart().clone());
     source.apply_to(&mut payload);
     Ok(payload)
-}
-
-/// Snapshot the direct-α CTN geometry (gam#2306) a saved model needs to replay
-/// the transform and the certified-domain prediction refusal.
-///
-/// The response value basis is `[1, I_1, …, I_K]` (`p_resp` columns), so the
-/// shape-coordinate count is `p_resp − 1` (column 0 is the unconstrained
-/// location field). The Khatri-Rao positivity-cone carrier is the `n × p_cov`
-/// covariate design, and the certified response support is the clamped-knot
-/// span `[knots.first, knots.last]` the endpoint bases were evaluated at.
-fn transformation_normal_geometry(
-    family: &TransformationNormalFamily,
-) -> SavedTransformationNormalGeometry {
-    let knots = family.response_knots();
-    let lo = knots.iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = knots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    SavedTransformationNormalGeometry {
-        parameterization: TransformationNormalParameterization::DirectAlpha,
-        response_degree: family.response_degree(),
-        response_knot_count: knots.len(),
-        shape_coordinate_count: family.p_resp().saturating_sub(1),
-        cone_carrier_covariate_width: family.p_cov(),
-        cone_carrier_row_count: family.n_obs(),
-        certified_response_support: (lo, hi),
-        response_median: family.response_median(),
-    }
 }
 
 /// Which likelihood a (non-survival) location-scale model carries: Gaussian
 /// (residual response scale) or binomial (likelihood resolved from the inverse
 /// link). The assembler resolves the `FittedFamily` from this once, rather than
 /// each save path stamping a (potentially wrong) likelihood and patching it
-/// afterwards. No location-scale fit residualizes its noise design, so none
-/// persists a scale-deviation transform (#3015).
+/// afterwards.
 pub enum LocationScaleResponse {
     /// Gaussian identity; `base_link` is the optional resolved base link the CLI
     /// may pass through from `link(...)` (the FFI leaves it `None`).
@@ -1081,7 +1007,6 @@ pub fn assemble_location_scale_payload(
 
     let mut payload = FittedModelPayload::new(
         inputs.formula,
-        ModelKind::LocationScale,
         FittedFamily::LocationScale {
             likelihood,
             base_link,
@@ -1194,7 +1119,6 @@ fn new_royston_parmar_survival_payload(
     }
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -1236,16 +1160,12 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.link = Some(InverseLink::Standard(StandardLink::Probit));
     payload.resolved_termspec = Some(inputs.resolved_marginalspec);
-    payload.resolved_slopespecs = Some(vec![inputs.resolved_slopespec.clone()]);
-    payload.resolved_slopespec = Some(inputs.resolved_slopespec);
+    payload.resolved_slopespecs = vec![inputs.resolved_slopespec];
     payload.slope_time_basis = inputs.slope_time_basis;
     payload.slope_formula = Some(inputs.slope_formula);
-    payload.z_column = Some(inputs.z_column.clone());
-    payload.z_columns = Some(vec![inputs.z_column]);
+    payload.z_columns = vec![inputs.z_column];
     payload.latent_z_normalization = Some(inputs.latent_z_normalization);
     // The measure the fit integrated against (gam#2923): the closed form's
     // standard-normal law, or the declared finite law the anchored frame solved
@@ -1356,7 +1276,6 @@ pub fn assemble_survival_transformation_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
     payload.resolved_termspec = Some(inputs.resolved_termspec);
     source.apply_to(&mut payload);
     Ok(payload)
@@ -1426,14 +1345,12 @@ pub fn assemble_survival_location_scale_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
     payload.survival_location_scale_structure = Some(SavedSurvivalLocationScaleStructure {
         time_parameterization: inputs.time_parameterization,
         threshold_time_basis: inputs.threshold_time_basis,
         log_sigma_time_basis: inputs.log_sigma_time_basis,
     });
     payload.formula_noise = inputs.formula_noise;
-    payload.survival_distribution = survival_distribution;
     payload.resolved_termspec = Some(inputs.resolved_thresholdspec);
     payload.resolved_termspec_noise = Some(inputs.resolved_log_sigmaspec);
     source.apply_to(&mut payload);
@@ -1442,14 +1359,13 @@ pub fn assemble_survival_location_scale_payload(
 
 /// Source-agnostic semantic content of a latent survival / latent binary saved
 /// model. The caller resolves the family (splicing the learned latent SD into
-/// the persisted frailty for survival) and the model-class / likelihood labels.
+/// the persisted frailty for survival) and the model-class label.
 pub struct LatentWindowInputs {
     pub formula: String,
     pub data_schema: DataSchema,
     pub fit_result: UnifiedFitResult,
     pub family: FittedFamily,
     pub model_class_label: String,
-    pub likelihood_label: String,
     pub survival_entry: Option<String>,
     pub survival_exit: String,
     pub survival_event: String,
@@ -1465,7 +1381,6 @@ pub fn assemble_latent_window_payload(
 ) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         inputs.formula,
-        ModelKind::Survival,
         inputs.family,
         inputs.model_class_label,
     );
@@ -1482,7 +1397,6 @@ pub fn assemble_latent_window_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.likelihood_label);
     payload.resolved_termspec = Some(inputs.resolved_termspec);
     source.apply_to(&mut payload);
     payload
@@ -1490,18 +1404,8 @@ pub fn assemble_latent_window_payload(
 
 /// Copy the frontend-neutral request metadata onto a freshly assembled payload.
 ///
-/// These three fields are *request* metadata, not fit output: nothing in the
-/// fitted result can reconstruct them, so every save route has to copy them
-/// across by hand, and a route that copies two of the three silently persists a
-/// different model than its sibling front end does for the same canonical
-/// `gam.fit-request` document. `training_table_kind` was exactly that hole: the
-/// shared `fit_formula_to_payload` service (Python FFI) copied it, while every
-/// `gam fit --out` save route in the CLI copied only `group_metadata` and
-/// `inference_notes`, so a request document carrying `"polars"` persisted as
-/// `"polars"` from Python and as the `"unknown"` default from the CLI. This
-/// function is the single owner of that copy so the two cannot drift again;
-/// `frontend_request_metadata_parity_2470` is the executable statement of it.
-/// (#2470)
+/// Nothing in the fitted result can reconstruct these fields, so every save
+/// route of every family copies them here and nowhere else (#2470).
 ///
 /// A covariance the fit declined to publish joins the advisories, so the user
 /// hears of it with the fit and not at the first interval they ask for.
@@ -1511,6 +1415,7 @@ pub fn apply_request_metadata(
     notes: FitNotes,
 ) {
     payload.group_metadata = fit_config.group_metadata.clone();
+    payload.weight_column = fit_config.weight_column.clone();
     payload.training_table_kind = fit_config.training_table_kind.clone();
     payload.inference_notes = notes.advisories;
     payload.informational_notes = notes.informational;
@@ -2021,7 +1926,6 @@ fn payload_for_transformation_normal(
             resolved_covariate_spec: frozen_covariate,
             fit_result: tn_result.fit.clone(),
             family: &tn_result.family,
-            score_calibration: tn_result.score_calibration.clone(),
         },
         SavedModelSourceMetadata {
             training_headers: dataset.headers.clone(),
@@ -2358,8 +2262,8 @@ fn payload_for_survival_marginal_slope(
         },
     )?;
     if let Some((law, z_columns, surface_specs)) = joint_state {
-        payload.z_columns = Some(z_columns);
-        payload.resolved_slopespecs = Some(surface_specs);
+        payload.z_columns = z_columns;
+        payload.resolved_slopespecs = surface_specs;
         payload.survival_marginal_slope_joint_latent_law = Some(law);
     }
     Ok(payload)
@@ -2889,11 +2793,6 @@ fn payload_for_latent_window(
     } else {
         "latent-binary".to_string()
     };
-    let likelihood_label = if is_survival {
-        "latent".to_string()
-    } else {
-        "latent-binary".to_string()
-    };
 
     let resolved_termspec = freeze_term_collection_from_design(&resolvedspec, &cov_design)
         .map_err(|err| err.to_string())?;
@@ -2905,7 +2804,6 @@ fn payload_for_latent_window(
             fit_result: fit,
             family: saved_family,
             model_class_label,
-            likelihood_label,
             survival_entry: entryname,
             survival_exit: exitname,
             survival_event: eventname,
