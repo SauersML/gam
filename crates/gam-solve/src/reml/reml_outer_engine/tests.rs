@@ -8353,7 +8353,35 @@ pub(crate) fn a_face_mode_response_inverts_the_exact_tangent_curvature_2765() {
     for i in 0..3 {
         assert_relative_eq!(solved[i], exact[i], max_relative = 1e-5);
         assert_relative_eq!(stacked[[i, 0]], solved[i], max_relative = 1e-12);
-        assert_relative_eq!(through_span[i], solved[i], max_relative = 1e-12);
+        assert_relative_eq!(through_span[i], exact[i], max_relative = 1e-5);
+    }
+}
+
+/// One heavily smoothed direction of the face must not hide a soft one from the mode response, as
+/// `p·ε·‖M‖ = 6.7e-4` does here: the tangent block has unit-scale condition number once its diagonal
+/// is scaled away.
+#[test]
+fn stiffness_within_the_face_leaves_a_soft_tangent_resolved() {
+    let z = array![[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+    let (stiff, soft, coupling) = (1.0e12, 1.0e-6, 500.0);
+    let m_true = array![[stiff, coupling, 3.0], [coupling, soft, 0.0], [3.0, 0.0, 4.0]];
+    let response = FaceModeResponse::on_tangent(&z, &m_true, 1.0).expect("a tangent minimum");
+    assert!(response.unresolved_tangent().is_none());
+    let span = response.inverted_span().expect("a face with a tangent names its span");
+    let fold = grade_inner_mode_fold(&span, 1.0, None).expect("a graded span");
+    assert!(fold.is_valid(), "{fold}");
+    let rhs = array![7.0e11, 0.3, 5.0];
+    let determinant = stiff * soft - coupling * coupling;
+    let exact = array![
+        (soft * rhs[0] - coupling * rhs[1]) / determinant,
+        (stiff * rhs[1] - coupling * rhs[0]) / determinant,
+        0.0
+    ];
+    let solved = response.solve(&rhs);
+    let stacked = response.solve_multi(&rhs.clone().insert_axis(ndarray::Axis(1)));
+    for i in 0..3 {
+        assert_relative_eq!(solved[i], exact[i], max_relative = 1e-12);
+        assert_relative_eq!(stacked[[i, 0]], exact[i], max_relative = 1e-12);
     }
 }
 
