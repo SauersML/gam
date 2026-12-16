@@ -301,6 +301,38 @@ pub(crate) struct ObservedDenestedCellPartials {
     pub(crate) dc_dbbb: [f64; 4],
 }
 
+impl ObservedDenestedCellPartials {
+    /// The index's coefficient cubic on a score span and a link span, with its
+    /// partials in `(a, b)`.
+    pub(crate) fn on_spans(
+        score_span: LocalSpanCubic,
+        link_span: LocalSpanCubic,
+        a: f64,
+        b: f64,
+        scale: f64,
+    ) -> Self {
+        let scaled = |cubic| scale_coeff4(cubic, scale);
+        let (dc_da, dc_db) =
+            cubic_cell_kernel::denested_cell_coefficient_partials(score_span, link_span, a, b);
+        let (dc_daa, dc_dab, dc_dbb) =
+            cubic_cell_kernel::denested_cell_second_partials(score_span, link_span, a, b);
+        let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) =
+            cubic_cell_kernel::denested_cell_third_partials(link_span);
+        Self {
+            coeff: scaled(cubic_cell_kernel::denested_cell_coefficients(score_span, link_span, a, b)),
+            dc_da: scaled(dc_da),
+            dc_db: scaled(dc_db),
+            dc_daa: scaled(dc_daa),
+            dc_dab: scaled(dc_dab),
+            dc_dbb: scaled(dc_dbb),
+            dc_daaa: scaled(dc_daaa),
+            dc_daab: scaled(dc_daab),
+            dc_dabb: scaled(dc_dabb),
+            dc_dbbb: scaled(dc_dbbb),
+        }
+    }
+}
+
 pub(crate) fn observed_denested_cell_partials(
     z_obs: f64,
     a: f64,
@@ -311,30 +343,9 @@ pub(crate) fn observed_denested_cell_partials(
     beta_w: Option<&Array1<f64>>,
     scale: f64,
 ) -> Result<ObservedDenestedCellPartials, String> {
-    let (score_span_obs, link_span_obs) =
+    let (score_span, link_span) =
         observed_denested_spans(z_obs, a, b, score_warp, beta_h, link_dev, beta_w)?;
-    let coeff = scale_coeff4(
-        cubic_cell_kernel::denested_cell_coefficients(score_span_obs, link_span_obs, a, b),
-        scale,
-    );
-    let (dc_da_raw, dc_db_raw) =
-        cubic_cell_kernel::denested_cell_coefficient_partials(score_span_obs, link_span_obs, a, b);
-    let (dc_daa_raw, dc_dab_raw, dc_dbb_raw) =
-        cubic_cell_kernel::denested_cell_second_partials(score_span_obs, link_span_obs, a, b);
-    let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) =
-        cubic_cell_kernel::denested_cell_third_partials(link_span_obs);
-    Ok(ObservedDenestedCellPartials {
-        coeff,
-        dc_da: scale_coeff4(dc_da_raw, scale),
-        dc_db: scale_coeff4(dc_db_raw, scale),
-        dc_daa: scale_coeff4(dc_daa_raw, scale),
-        dc_dab: scale_coeff4(dc_dab_raw, scale),
-        dc_dbb: scale_coeff4(dc_dbb_raw, scale),
-        dc_daaa: scale_coeff4(dc_daaa, scale),
-        dc_daab: scale_coeff4(dc_daab, scale),
-        dc_dabb: scale_coeff4(dc_dabb, scale),
-        dc_dbbb: scale_coeff4(dc_dbbb, scale),
-    })
+    Ok(ObservedDenestedCellPartials::on_spans(score_span, link_span, a, b, scale))
 }
 
 /// The observed score-warp span at `z_obs` and link-deviation span at `a + b·z_obs`,

@@ -1,8 +1,8 @@
 use super::cell_moment_assembly::{
     BernoulliInterceptSolveStats, fill_link_basis_cell_coeff_gradient,
-    fill_link_basis_cell_coeff_jet, fill_score_basis_cell_coeff_jet,
+    fill_score_basis_cell_coeff_jet,
 };
-use super::calibration_cells::sorted_active_primaries;
+use super::calibration_cells::{CalibrationSums, DirectedSums, IndexCoefficients};
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::gradient_paths::*;
@@ -13,6 +13,27 @@ use crate::latent_anchor::{
     anchor_residual_resolution, smaller_tail_log_target, solve_log_tail_root,
 };
 use gam_math::probability::normal_logcdf_derivatives;
+
+/// What the third and fourth contractions of a standard-normal FLEX row
+/// differentiate: the intercept's derivatives in the primaries, the observed
+/// index's in both (`g_*`), and the observed index's total ones.
+struct FlexOrderTwo {
+    observed: IndexCoefficients,
+    /// The reciprocal of the calibration's intercept derivative.
+    inv_f_a: f64,
+    a_u: Array1<f64>,
+    a_uv: Array2<f64>,
+    g_a: f64,
+    g_aa: f64,
+    g_aaa: f64,
+    g_au: Array1<f64>,
+    g_aau: Array1<f64>,
+    g_auv: Array2<f64>,
+    eta_u: Array1<f64>,
+    eta_uv: Array2<f64>,
+    /// The loss's derivatives in the observed index, orders one to four.
+    loss: [f64; 4],
+}
 
 #[inline]
 fn eval_coeff4_derivative_at(coefficients: &[f64; 4], z: f64) -> f64 {
@@ -3512,6 +3533,117 @@ impl BernoulliMarginalSlopeFamily {
         self.flex_row_thirds(row, block_states, cache, row_ctx, row_dirs)
     }
 
+    /// The order-two state of a standard-normal FLEX row at its root, from the
+    /// calibration's sums. The marginal enters the calibration as `−μ(q)` alone,
+    /// which this adds to `sums`.
+    fn flex_order_two(
+        &self,
+        row: usize,
+        primary: &PrimarySlices,
+        marginal: &BernoulliMarginalLinkMap,
+        a: f64,
+        b: f64,
+        beta_h: Option<&Array1<f64>>,
+        beta_w: Option<&Array1<f64>>,
+        sums: &mut CalibrationSums,
+    ) -> Result<FlexOrderTwo, String> {
+        let r = primary.total;
+        sums.u[0] = -marginal.mu1;
+        sums.uv[[0, 0]] = -marginal.mu2;
+        let CalibrationSums {
+            a: f_a,
+            aa: f_aa,
+            u: f_u,
+            au: f_au,
+            uv: f_uv,
+            ..
+        } = &*sums;
+        let inv_f_a = 1.0 / f_a;
+        let mut a_u = Array1::<f64>::zeros(r);
+        for u in 0..r {
+            a_u[u] = -f_u[u] * inv_f_a;
+        }
+        let mut a_uv = Array2::<f64>::zeros((r, r));
+        for u in 0..r {
+            for v in u..r {
+                let val =
+                    -(f_uv[[u, v]] + f_au[u] * a_u[v] + f_au[v] * a_u[u] + f_aa * a_u[u] * a_u[v])
+                        * inv_f_a;
+                a_uv[[u, v]] = val;
+                a_uv[[v, u]] = val;
+            }
+        }
+
+        let z_obs = self.z[row];
+        let obs = self.observed_denested_cell_partials(row, a, b, beta_h, beta_w)?;
+        let eta_val = eval_coeff4_at(&obs.coeff, z_obs);
+
+        let observed = self.index_coefficients(primary, &obs, z_obs, a, b)?;
+        let g_jet = observed.view();
+
+        let g_a = eval_coeff4_at(&obs.dc_da, z_obs);
+        let g_aa = eval_coeff4_at(&obs.dc_daa, z_obs);
+        let g_aaa = eval_coeff4_at(&obs.dc_daaa, z_obs);
+        let mut g_u = Array1::<f64>::zeros(r);
+        let mut g_au = Array1::<f64>::zeros(r);
+        let mut g_aau = Array1::<f64>::zeros(r);
+        let mut g_uv = Array2::<f64>::zeros((r, r));
+        let mut g_auv = Array2::<f64>::zeros((r, r));
+        for u in 1..r {
+            g_u[u] = eval_coeff4_at(&g_jet.first[u], z_obs);
+            g_au[u] = eval_coeff4_at(&g_jet.a_first[u], z_obs);
+            g_aau[u] = eval_coeff4_at(&g_jet.aa_first[u], z_obs);
+        }
+        for u in 1..r {
+            for v in u..r {
+                let second_coeff = g_jet.pair_from_b_family(g_jet.b_first, u, v, COEFF_SUPPORT_BHW);
+                let val = eval_coeff4_at(&second_coeff, z_obs);
+                g_uv[[u, v]] = val;
+                g_uv[[v, u]] = val;
+
+                let third_coeff = g_jet.pair_from_b_family(g_jet.ab_first, u, v, COEFF_SUPPORT_BW);
+                let third_val = eval_coeff4_at(&third_coeff, z_obs);
+                g_auv[[u, v]] = third_val;
+                g_auv[[v, u]] = third_val;
+            }
+        }
+
+        let eta_u = g_a * &a_u + &g_u;
+        let mut eta_uv = Array2::<f64>::zeros((r, r));
+        for u in 0..r {
+            for v in u..r {
+                let val = g_a * a_uv[[u, v]]
+                    + g_aa * a_u[u] * a_u[v]
+                    + g_au[u] * a_u[v]
+                    + g_au[v] * a_u[u]
+                    + g_uv[[u, v]];
+                eta_uv[[u, v]] = val;
+                eta_uv[[v, u]] = val;
+            }
+        }
+
+        let y_i = self.y[row];
+        let w_i = self.weights[row];
+        let s_y = 2.0 * y_i - 1.0;
+        let m = s_y * eta_val;
+        let (k1, k2, k3, k4) = signed_probit_neglog_derivatives_up_to_fourth(m, w_i)?;
+        Ok(FlexOrderTwo {
+            observed,
+            inv_f_a,
+            a_u,
+            a_uv,
+            g_a,
+            g_aa,
+            g_aaa,
+            g_au,
+            g_aau,
+            g_auv,
+            eta_u,
+            eta_uv,
+            loss: [s_y * k1, k2, s_y * k3, k4],
+        })
+    }
+
     /// The third contractions of an active FLEX row along `row_dirs`, one
     /// lowering for every direction count.
     fn flex_row_thirds(
@@ -3567,223 +3699,58 @@ impl BernoulliMarginalSlopeFamily {
         let beta_w = beta_w_owned.as_ref();
         let a = row_ctx.intercept;
         let marginal = self.marginal_link_map(q)?;
-        let h_range = primary.h.as_ref();
-        let w_range = primary.w.as_ref();
-        let score_runtime = self.score_warp.as_ref();
-        let link_runtime = self.link_dev.as_ref();
-        let scale = self.probit_frailty_scale();
-        let zero_family = vec![[0.0; 4]; r];
         let n_dirs = row_dirs.len();
 
-        let mut f_a = 0.0;
-        let mut f_aa = 0.0;
-        let mut f_u = Array1::<f64>::zeros(r);
-        let mut f_au = Array1::<f64>::zeros(r);
-        let mut f_uv = Array2::<f64>::zeros((r, r));
-        let mut f_a_dir = vec![0.0; n_dirs];
-        let mut f_aa_dir = vec![0.0; n_dirs];
-        let mut f_au_dir = vec![0.0; n_dirs * r];
-        let mut f_uv_dir = vec![0.0; n_dirs * r * r];
-        // Intercept a-chain of the second-order calibration moments; these are
-        // direction-independent and promote the explicit directional moments to
-        // TOTAL derivatives through the moving intercept root (#2347).
-        let mut f_aaa = 0.0;
-        let mut f_aau = Array1::<f64>::zeros(r);
-        let mut f_auv = Array2::<f64>::zeros((r, r));
-
-        let cells =
-            self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 15)?;
-
-        Self::accumulate_primary_third_cell_moments(
-            &cells,
-            a,
-            b,
-            scale,
-            r,
-            h_range,
-            w_range,
-            score_runtime,
-            link_runtime,
-            &zero_family,
-            row_dirs,
-            &mut f_a,
-            &mut f_aa,
-            &mut f_u,
-            &mut f_au,
-            &mut f_uv,
-            &mut f_a_dir,
-            &mut f_aa_dir,
-            &mut f_au_dir,
-            &mut f_uv_dir,
-            &mut f_aaa,
-            &mut f_aau,
-            &mut f_auv,
-        )?;
+        let mut sums = CalibrationSums::zero(r);
+        let mut directed = DirectedSums::zero(n_dirs, r);
+        let cells = self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 15)?;
+        for cell in cells.iter() {
+            let at = self.cell_coefficients(primary, &cell.partition_cell, a, b)?;
+            sums.add_cell(cell, &at)?;
+            for (index, dir) in row_dirs.iter().enumerate() {
+                directed.add_cell(index, dir, cell, &at, &at.along(dir))?;
+            }
+        }
         self.add_standard_normal_flex_third_calibration_crossings(
             primary,
             a,
             b,
             &cells,
             row_dirs,
-            &mut f_aa,
-            &mut f_au,
-            &mut f_uv,
-            &mut f_a_dir,
-            &mut f_aa_dir,
-            &mut f_au_dir,
-            &mut f_uv_dir,
-            &mut f_aaa,
-            &mut f_aau,
-            &mut f_auv,
+            &mut sums,
+            &mut directed,
         )?;
-
-        f_u[0] = -marginal.mu1;
-        f_uv[[0, 0]] = -marginal.mu2;
-
-        let inv_f_a = 1.0 / f_a;
-        let mut a_u = Array1::<f64>::zeros(r);
-        for u in 0..r {
-            a_u[u] = -f_u[u] * inv_f_a;
-        }
-        let mut a_uv = Array2::<f64>::zeros((r, r));
-        for u in 0..r {
-            for v in u..r {
-                let val =
-                    -(f_uv[[u, v]] + f_au[u] * a_u[v] + f_au[v] * a_u[u] + f_aa * a_u[u] * a_u[v])
-                        * inv_f_a;
-                a_uv[[u, v]] = val;
-                a_uv[[v, u]] = val;
-            }
-        }
-
+        let FlexOrderTwo {
+            observed,
+            inv_f_a,
+            a_u,
+            a_uv,
+            g_a,
+            g_aa,
+            g_aaa,
+            g_au,
+            g_aau,
+            g_auv,
+            eta_u,
+            eta_uv,
+            loss: [u1, k2, u3, _],
+        } = self.flex_order_two(row, primary, &marginal, a, b, beta_h, beta_w, &mut sums)?;
+        let g_jet = observed.view();
         let z_obs = self.z[row];
-        let u_obs = a + b * z_obs;
-        let obs = self.observed_denested_cell_partials(row, a, b, beta_h, beta_w)?;
-        let eta_val = eval_coeff4_at(&obs.coeff, z_obs);
-
-        let mut g_u_fixed = vec![[0.0; 4]; r];
-        let mut g_au_fixed = vec![[0.0; 4]; r];
-        let mut g_bu_fixed = vec![[0.0; 4]; r];
-        let mut g_aau_fixed = vec![[0.0; 4]; r];
-        let mut g_abu_fixed = vec![[0.0; 4]; r];
-        let mut g_bbu_fixed = vec![[0.0; 4]; r];
-
-        g_u_fixed[1] = obs.dc_db;
-        g_au_fixed[1] = obs.dc_dab;
-        g_bu_fixed[1] = obs.dc_dbb;
-        g_aau_fixed[1] = obs.dc_daab;
-        g_abu_fixed[1] = obs.dc_dabb;
-        g_bbu_fixed[1] = obs.dc_dbbb;
-
-        if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                h_range,
-                z_obs,
-                "score-warp batched third observed",
-                |_, idx, basis_span| {
-                    fill_score_basis_cell_coeff_jet(
-                        idx,
-                        basis_span,
-                        b,
-                        scale,
-                        &mut g_u_fixed,
-                        &mut g_bu_fixed,
-                    );
-                    Ok(())
-                },
-            )?;
-        }
-
-        if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                w_range,
-                u_obs,
-                "link-wiggle batched third observed",
-                |_, idx, basis_span| {
-                    fill_link_basis_cell_coeff_jet(
-                        idx,
-                        basis_span,
-                        a,
-                        b,
-                        scale,
-                        &mut g_u_fixed,
-                        &mut g_au_fixed,
-                        &mut g_bu_fixed,
-                        &mut g_aau_fixed,
-                        &mut g_abu_fixed,
-                        &mut g_bbu_fixed,
-                    );
-                    Ok(())
-                },
-            )?;
-        }
-
-        let g_jet = SparsePrimaryCoeffJetView::new(
-            1,
-            h_range,
-            w_range,
-            &g_u_fixed,
-            &g_au_fixed,
-            &g_bu_fixed,
-            &g_aau_fixed,
-            &g_abu_fixed,
-            &g_bbu_fixed,
-            &zero_family,
-            &zero_family,
-            &zero_family,
-            &zero_family,
-        );
-
-        let g_a = eval_coeff4_at(&obs.dc_da, z_obs);
-        let g_aa = eval_coeff4_at(&obs.dc_daa, z_obs);
-        let g_aaa = eval_coeff4_at(&obs.dc_daaa, z_obs);
-        let mut g_u = Array1::<f64>::zeros(r);
-        let mut g_au = Array1::<f64>::zeros(r);
-        let mut g_aau = Array1::<f64>::zeros(r);
-        let mut g_uv = Array2::<f64>::zeros((r, r));
-        let mut g_auv = Array2::<f64>::zeros((r, r));
-        for u in 1..r {
-            g_u[u] = eval_coeff4_at(&g_jet.first[u], z_obs);
-            g_au[u] = eval_coeff4_at(&g_jet.a_first[u], z_obs);
-            g_aau[u] = eval_coeff4_at(&g_jet.aa_first[u], z_obs);
-        }
-        for u in 1..r {
-            for v in u..r {
-                let second_coeff = g_jet.pair_from_b_family(g_jet.b_first, u, v, COEFF_SUPPORT_BHW);
-                let val = eval_coeff4_at(&second_coeff, z_obs);
-                g_uv[[u, v]] = val;
-                g_uv[[v, u]] = val;
-
-                let third_coeff = g_jet.pair_from_b_family(g_jet.ab_first, u, v, COEFF_SUPPORT_BW);
-                let third_val = eval_coeff4_at(&third_coeff, z_obs);
-                g_auv[[u, v]] = third_val;
-                g_auv[[v, u]] = third_val;
-            }
-        }
-
-        let eta_u = g_a * &a_u + &g_u;
-        let mut eta_uv = Array2::<f64>::zeros((r, r));
-        for u in 0..r {
-            for v in u..r {
-                let val = g_a * a_uv[[u, v]]
-                    + g_aa * a_u[u] * a_u[v]
-                    + g_au[u] * a_u[v]
-                    + g_au[v] * a_u[u]
-                    + g_uv[[u, v]];
-                eta_uv[[u, v]] = val;
-                eta_uv[[v, u]] = val;
-            }
-        }
-
-        let y_i = self.y[row];
-        let w_i = self.weights[row];
-        let s_y = 2.0 * y_i - 1.0;
-        let m = s_y * eta_val;
-        let (k1, k2, k3, _) = signed_probit_neglog_derivatives_up_to_fourth(m, w_i)?;
-        let u1 = s_y * k1;
-        let u3 = s_y * k3;
+        let CalibrationSums {
+            aa: f_aa,
+            aaa: f_aaa,
+            au: f_au,
+            aau: f_aau,
+            auv: f_auv,
+            ..
+        } = sums;
+        let DirectedSums {
+            a: f_a_dir,
+            aa: f_aa_dir,
+            au: f_au_dir,
+            uv: mut f_uv_dir,
+        } = directed;
         let mut out = (0..n_dirs)
             .map(|_| Array2::<f64>::zeros((r, r)))
             .collect::<Vec<_>>();
@@ -3983,362 +3950,45 @@ impl BernoulliMarginalSlopeFamily {
         let (q, b, beta_h_owned, beta_w_owned) = self.primary_point_components(&point, primary);
         let beta_h = beta_h_owned.as_ref();
         let beta_w = beta_w_owned.as_ref();
-        use super::exact_kernel as exact;
-
         let a = row_ctx.intercept;
         let marginal = self.marginal_link_map(q)?;
-        let h_range = primary.h.as_ref();
-        let w_range = primary.w.as_ref();
-        let score_runtime = self.score_warp.as_ref();
-        let link_runtime = self.link_dev.as_ref();
-        let scale = self.probit_frailty_scale();
-        let zero_family = vec![[0.0; 4]; r];
-
-        let mut f_a = 0.0;
-        let mut f_aa = 0.0;
-        let mut f_u = Array1::<f64>::zeros(r);
-        let mut f_au = Array1::<f64>::zeros(r);
-        let mut f_uv = Array2::<f64>::zeros((r, r));
-        // Intercept a-chain moments (#2347): a-derivatives of the second-order
-        // calibration moments, needed to promote the reverse-mode directional
-        // moment adjoints to TOTAL derivatives through the moving intercept root.
-        let mut f_aaa = 0.0;
-        let mut f_aau = Array1::<f64>::zeros(r);
-        let mut f_auv = Array2::<f64>::zeros((r, r));
-
-        let cells =
-            self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 15)?;
-
-        for entry in cells.iter() {
-            let partition_cell = entry.partition_cell;
-            let cell = partition_cell.cell;
-            let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
-            let u_mid = a + b * z_mid;
-
-            let (dc_da_raw, dc_db_raw) = exact::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                b,
-            );
-            let (dc_daa_raw, dc_dab_raw, dc_dbb_raw) = exact::denested_cell_second_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                b,
-            );
-            let denested_third = exact::denested_cell_third_partials(partition_cell.link_span);
-            let dc_da = scale_coeff4(dc_da_raw, scale);
-            let dc_db = scale_coeff4(dc_db_raw, scale);
-            let dc_daa = scale_coeff4(dc_daa_raw, scale);
-            let dc_dab = scale_coeff4(dc_dab_raw, scale);
-            let dc_dbb = scale_coeff4(dc_dbb_raw, scale);
-            let dc_daaa = scale_coeff4(denested_third.0, scale);
-            let dc_daab = scale_coeff4(denested_third.1, scale);
-            let dc_dabb = scale_coeff4(denested_third.2, scale);
-            let dc_dbbb = scale_coeff4(denested_third.3, scale);
-
-            let mut coeff_u = vec![[0.0; 4]; r];
-            let mut coeff_au = vec![[0.0; 4]; r];
-            let mut coeff_bu = vec![[0.0; 4]; r];
-            let mut coeff_aau = vec![[0.0; 4]; r];
-            let mut coeff_abu = vec![[0.0; 4]; r];
-            let mut coeff_bbu = vec![[0.0; 4]; r];
-
-            coeff_u[1] = dc_db;
-            coeff_au[1] = dc_dab;
-            coeff_bu[1] = dc_dbb;
-            coeff_aau[1] = dc_daab;
-            coeff_abu[1] = dc_dabb;
-            coeff_bbu[1] = dc_dbbb;
-
-            if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    h_range,
-                    z_mid,
-                    "score-warp trace-gradient base",
-                    |_, idx, basis_span| {
-                        fill_score_basis_cell_coeff_jet(
-                            idx,
-                            basis_span,
-                            b,
-                            scale,
-                            &mut coeff_u,
-                            &mut coeff_bu,
-                        );
-                        Ok(())
-                    },
-                )?;
-            }
-
-            if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    w_range,
-                    u_mid,
-                    "link-wiggle trace-gradient base",
-                    |_, idx, basis_span| {
-                        fill_link_basis_cell_coeff_jet(
-                            idx,
-                            basis_span,
-                            a,
-                            b,
-                            scale,
-                            &mut coeff_u,
-                            &mut coeff_au,
-                            &mut coeff_bu,
-                            &mut coeff_aau,
-                            &mut coeff_abu,
-                            &mut coeff_bbu,
-                        );
-                        Ok(())
-                    },
-                )?;
-            }
-
-            let coeff_jet = SparsePrimaryCoeffJetView::new(
-                1,
-                h_range,
-                w_range,
-                &coeff_u,
-                &coeff_au,
-                &coeff_bu,
-                &coeff_aau,
-                &coeff_abu,
-                &coeff_bbu,
-                &zero_family,
-                &zero_family,
-                &zero_family,
-                &zero_family,
-            );
-
-            f_a += entry.first(&dc_da)?;
-            f_aa += entry.second(&dc_da,
-                &dc_da,
-                &dc_daa,
-            )?;
-            for u in 1..r {
-                f_u[u] +=
-                    entry.first(&coeff_jet.first[u])?;
-                f_au[u] += entry.second(&dc_da,
-                    &coeff_jet.first[u],
-                    &coeff_jet.a_first[u],
-                )?;
-            }
-            for u in 1..r {
-                for v in u..r {
-                    let second_coeff =
-                        coeff_jet.pair_from_b_family(coeff_jet.b_first, u, v, COEFF_SUPPORT_BHW);
-                    let val = entry.second(&coeff_jet.first[u],
-                        &coeff_jet.first[v],
-                        &second_coeff,
-                    )?;
-                    f_uv[[u, v]] += val;
-                    if u != v {
-                        f_uv[[v, u]] += val;
-                    }
-                }
-            }
-            // Intercept a-chain moments (#2347): ∂ₐ of the second-order moments.
-            f_aaa += entry.third(&dc_da,
-                &dc_da,
-                &dc_da,
-                &dc_daa,
-                &dc_daa,
-                &dc_daa,
-                &dc_daaa,
-            )?;
-            for u in 1..r {
-                f_aau[u] += entry.third(&dc_da,
-                    &dc_da,
-                    &coeff_jet.first[u],
-                    &dc_daa,
-                    &coeff_jet.a_first[u],
-                    &coeff_jet.a_first[u],
-                    &coeff_jet.aa_first[u],
-                )?;
-            }
-            for u in 1..r {
-                for v in u..r {
-                    let second_lr =
-                        coeff_jet.pair_from_b_family(coeff_jet.b_first, u, v, COEFF_SUPPORT_BHW);
-                    let third_alr =
-                        coeff_jet.pair_from_b_family(coeff_jet.ab_first, u, v, COEFF_SUPPORT_BW);
-                    let val = entry.third(&dc_da,
-                        &coeff_jet.first[u],
-                        &coeff_jet.first[v],
-                        &coeff_jet.a_first[u],
-                        &coeff_jet.a_first[v],
-                        &second_lr,
-                        &third_alr,
-                    )?;
-                    f_auv[[u, v]] += val;
-                    if u != v {
-                        f_auv[[v, u]] += val;
-                    }
-                }
-            }
+        let mut sums = CalibrationSums::zero(r);
+        let cells = self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 15)?;
+        let coefficients = cells
+            .iter()
+            .map(|cell| self.cell_coefficients(primary, &cell.partition_cell, a, b))
+            .collect::<Result<Vec<_>, String>>()?;
+        for (cell, at) in cells.iter().zip(&coefficients) {
+            sums.add_cell(cell, at)?;
         }
-
         let crossings =
             self.standard_normal_flex_third_calibration_crossings(primary, a, b, &cells)?;
-        crossings.add_base(
-            &mut f_aa,
-            &mut f_au,
-            &mut f_uv,
-            &mut f_aaa,
-            &mut f_aau,
-            &mut f_auv,
-        );
-
-        f_u[0] = -marginal.mu1;
-        f_uv[[0, 0]] = -marginal.mu2;
-
-        let inv_f_a = 1.0 / f_a;
-        let mut a_u = Array1::<f64>::zeros(r);
-        for u in 0..r {
-            a_u[u] = -f_u[u] * inv_f_a;
-        }
-        let mut a_uv = Array2::<f64>::zeros((r, r));
-        for u in 0..r {
-            for v in u..r {
-                let val =
-                    -(f_uv[[u, v]] + f_au[u] * a_u[v] + f_au[v] * a_u[u] + f_aa * a_u[u] * a_u[v])
-                        * inv_f_a;
-                a_uv[[u, v]] = val;
-                a_uv[[v, u]] = val;
-            }
-        }
-
+        crossings.add_base(&mut sums);
+        let FlexOrderTwo {
+            observed,
+            inv_f_a,
+            a_u,
+            a_uv,
+            g_a,
+            g_aa,
+            g_aaa,
+            g_au,
+            g_aau,
+            g_auv,
+            eta_u,
+            eta_uv,
+            loss: [u1, k2, u3, _],
+        } = self.flex_order_two(row, primary, &marginal, a, b, beta_h, beta_w, &mut sums)?;
+        let g_jet = observed.view();
         let z_obs = self.z[row];
-        let u_obs = a + b * z_obs;
-        let obs = self.observed_denested_cell_partials(row, a, b, beta_h, beta_w)?;
-        let eta_val = eval_coeff4_at(&obs.coeff, z_obs);
-
-        let mut g_u_fixed = vec![[0.0; 4]; r];
-        let mut g_au_fixed = vec![[0.0; 4]; r];
-        let mut g_bu_fixed = vec![[0.0; 4]; r];
-        let mut g_aau_fixed = vec![[0.0; 4]; r];
-        let mut g_abu_fixed = vec![[0.0; 4]; r];
-        let mut g_bbu_fixed = vec![[0.0; 4]; r];
-
-        g_u_fixed[1] = obs.dc_db;
-        g_au_fixed[1] = obs.dc_dab;
-        g_bu_fixed[1] = obs.dc_dbb;
-        g_aau_fixed[1] = obs.dc_daab;
-        g_abu_fixed[1] = obs.dc_dabb;
-        g_bbu_fixed[1] = obs.dc_dbbb;
-
-        if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                h_range,
-                z_obs,
-                "score-warp trace-gradient observed",
-                |_, idx, basis_span| {
-                    fill_score_basis_cell_coeff_jet(
-                        idx,
-                        basis_span,
-                        b,
-                        scale,
-                        &mut g_u_fixed,
-                        &mut g_bu_fixed,
-                    );
-                    Ok(())
-                },
-            )?;
-        }
-
-        if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                w_range,
-                u_obs,
-                "link-wiggle trace-gradient observed",
-                |_, idx, basis_span| {
-                    fill_link_basis_cell_coeff_jet(
-                        idx,
-                        basis_span,
-                        a,
-                        b,
-                        scale,
-                        &mut g_u_fixed,
-                        &mut g_au_fixed,
-                        &mut g_bu_fixed,
-                        &mut g_aau_fixed,
-                        &mut g_abu_fixed,
-                        &mut g_bbu_fixed,
-                    );
-                    Ok(())
-                },
-            )?;
-        }
-
-        let g_jet = SparsePrimaryCoeffJetView::new(
-            1,
-            h_range,
-            w_range,
-            &g_u_fixed,
-            &g_au_fixed,
-            &g_bu_fixed,
-            &g_aau_fixed,
-            &g_abu_fixed,
-            &g_bbu_fixed,
-            &zero_family,
-            &zero_family,
-            &zero_family,
-            &zero_family,
-        );
-
-        let g_a = eval_coeff4_at(&obs.dc_da, z_obs);
-        let g_aa = eval_coeff4_at(&obs.dc_daa, z_obs);
-        let g_aaa = eval_coeff4_at(&obs.dc_daaa, z_obs);
-        let mut g_u = Array1::<f64>::zeros(r);
-        let mut g_au = Array1::<f64>::zeros(r);
-        let mut g_aau = Array1::<f64>::zeros(r);
-        let mut g_uv = Array2::<f64>::zeros((r, r));
-        let mut g_auv = Array2::<f64>::zeros((r, r));
-        for u in 1..r {
-            g_u[u] = eval_coeff4_at(&g_jet.first[u], z_obs);
-            g_au[u] = eval_coeff4_at(&g_jet.a_first[u], z_obs);
-            g_aau[u] = eval_coeff4_at(&g_jet.aa_first[u], z_obs);
-        }
-        for u in 1..r {
-            for v in u..r {
-                let second_coeff = g_jet.pair_from_b_family(g_jet.b_first, u, v, COEFF_SUPPORT_BHW);
-                let val = eval_coeff4_at(&second_coeff, z_obs);
-                g_uv[[u, v]] = val;
-                g_uv[[v, u]] = val;
-
-                let third_coeff = g_jet.pair_from_b_family(g_jet.ab_first, u, v, COEFF_SUPPORT_BW);
-                let third_val = eval_coeff4_at(&third_coeff, z_obs);
-                g_auv[[u, v]] = third_val;
-                g_auv[[v, u]] = third_val;
-            }
-        }
-
-        let eta_u = g_a * &a_u + &g_u;
-        let mut eta_uv = Array2::<f64>::zeros((r, r));
-        for u in 0..r {
-            for v in u..r {
-                let val = g_a * a_uv[[u, v]]
-                    + g_aa * a_u[u] * a_u[v]
-                    + g_au[u] * a_u[v]
-                    + g_au[v] * a_u[u]
-                    + g_uv[[u, v]];
-                eta_uv[[u, v]] = val;
-                eta_uv[[v, u]] = val;
-            }
-        }
-
-        let y_i = self.y[row];
-        let w_i = self.weights[row];
-        let s_y = 2.0 * y_i - 1.0;
-        let m = s_y * eta_val;
-        let (k1, k2, k3, _) = signed_probit_neglog_derivatives_up_to_fourth(m, w_i)?;
-        let u1 = s_y * k1;
-        let u3 = s_y * k3;
+        let CalibrationSums {
+            aa: f_aa,
+            aaa: f_aaa,
+            au: f_au,
+            aau: f_aau,
+            auv: f_auv,
+            ..
+        } = sums;
 
         let mut direction_adjoint = vec![0.0; r];
         let mut adj_eta_dir = 0.0;
@@ -4493,109 +4143,8 @@ impl BernoulliMarginalSlopeFamily {
             }
         }
 
-        for entry in cells.iter() {
-            let partition_cell = entry.partition_cell;
-            let cell = partition_cell.cell;
-            let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
-            let u_mid = a + b * z_mid;
-
-            let (dc_da_raw, dc_db_raw) = exact::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                b,
-            );
-            let (dc_daa_raw, dc_dab_raw, dc_dbb_raw) = exact::denested_cell_second_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                b,
-            );
-            let denested_third = exact::denested_cell_third_partials(partition_cell.link_span);
-            let dc_da = scale_coeff4(dc_da_raw, scale);
-            let dc_db = scale_coeff4(dc_db_raw, scale);
-            let dc_daa = scale_coeff4(dc_daa_raw, scale);
-            let dc_dab = scale_coeff4(dc_dab_raw, scale);
-            let dc_dbb = scale_coeff4(dc_dbb_raw, scale);
-            let dc_daab = scale_coeff4(denested_third.1, scale);
-            let dc_dabb = scale_coeff4(denested_third.2, scale);
-            let dc_dbbb = scale_coeff4(denested_third.3, scale);
-
-            let mut coeff_u = vec![[0.0; 4]; r];
-            let mut coeff_au = vec![[0.0; 4]; r];
-            let mut coeff_bu = vec![[0.0; 4]; r];
-            let mut coeff_aau = vec![[0.0; 4]; r];
-            let mut coeff_abu = vec![[0.0; 4]; r];
-            let mut coeff_bbu = vec![[0.0; 4]; r];
-
-            coeff_u[1] = dc_db;
-            coeff_au[1] = dc_dab;
-            coeff_bu[1] = dc_dbb;
-            coeff_aau[1] = dc_daab;
-            coeff_abu[1] = dc_dabb;
-            coeff_bbu[1] = dc_dbbb;
-
-            if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    h_range,
-                    z_mid,
-                    "score-warp trace-gradient adjoint",
-                    |_, idx, basis_span| {
-                        fill_score_basis_cell_coeff_jet(
-                            idx,
-                            basis_span,
-                            b,
-                            scale,
-                            &mut coeff_u,
-                            &mut coeff_bu,
-                        );
-                        Ok(())
-                    },
-                )?;
-            }
-
-            if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    w_range,
-                    u_mid,
-                    "link-wiggle trace-gradient adjoint",
-                    |_, idx, basis_span| {
-                        fill_link_basis_cell_coeff_jet(
-                            idx,
-                            basis_span,
-                            a,
-                            b,
-                            scale,
-                            &mut coeff_u,
-                            &mut coeff_au,
-                            &mut coeff_bu,
-                            &mut coeff_aau,
-                            &mut coeff_abu,
-                            &mut coeff_bbu,
-                        );
-                        Ok(())
-                    },
-                )?;
-            }
-
-            let coeff_jet = SparsePrimaryCoeffJetView::new(
-                1,
-                h_range,
-                w_range,
-                &coeff_u,
-                &coeff_au,
-                &coeff_bu,
-                &coeff_aau,
-                &coeff_abu,
-                &coeff_bbu,
-                &zero_family,
-                &zero_family,
-                &zero_family,
-                &zero_family,
-            );
-
+        for (entry, at) in cells.iter().zip(&coefficients) {
+            let coeff_jet = at.view();
             let mut coeff_dir_adj = [0.0; 4];
             let mut coeff_a_dir_adj = [0.0; 4];
             let mut coeff_aa_dir_adj = [0.0; 4];
@@ -4603,7 +4152,8 @@ impl BernoulliMarginalSlopeFamily {
             let mut coeff_au_dir_adj = vec![[0.0; 4]; r];
 
             if adj_f_a_dir != 0.0 {
-                entry.second_direction_adjoint(                    &dc_da,
+                entry.second_direction_adjoint(
+                    &at.a,
                     adj_f_a_dir,
                     &mut coeff_dir_adj,
                     &mut coeff_a_dir_adj,
@@ -4612,9 +4162,10 @@ impl BernoulliMarginalSlopeFamily {
             if adj_f_aa_dir != 0.0 {
                 let mut a_rt_adj = [0.0; 4];
                 let mut a_st_adj = [0.0; 4];
-                entry.third_direction_adjoint(                    &dc_da,
-                    &dc_da,
-                    &dc_daa,
+                entry.third_direction_adjoint(
+                    &at.a,
+                    &at.a,
+                    &at.aa,
                     adj_f_aa_dir,
                     &mut coeff_dir_adj,
                     &mut a_rt_adj,
@@ -4624,12 +4175,13 @@ impl BernoulliMarginalSlopeFamily {
                 Self::add_coeff4_adjoint(&mut coeff_a_dir_adj, &a_rt_adj);
                 Self::add_coeff4_adjoint(&mut coeff_a_dir_adj, &a_st_adj);
             }
-            for u in 1..r {
+            for &u in &at.active {
                 let adj = adj_f_au_dir[u];
                 if adj == 0.0 {
                     continue;
                 }
-                entry.third_direction_adjoint(                    &dc_da,
+                entry.third_direction_adjoint(
+                    &at.a,
                     &coeff_jet.first[u],
                     &coeff_jet.a_first[u],
                     adj,
@@ -4639,8 +4191,8 @@ impl BernoulliMarginalSlopeFamily {
                     &mut coeff_au_dir_adj[u],
                 )?;
             }
-            for u in 1..r {
-                for v in u..r {
+            for (position, &u) in at.active.iter().enumerate() {
+                for &v in &at.active[position..] {
                     let adj = adj_f_uv_dir[[u, v]];
                     if adj == 0.0 {
                         continue;
@@ -4650,7 +4202,8 @@ impl BernoulliMarginalSlopeFamily {
                     let mut u_dir_adj = [0.0; 4];
                     let mut v_dir_adj = [0.0; 4];
                     let mut third_coeff_adj = [0.0; 4];
-                    entry.third_direction_adjoint(                        &coeff_jet.first[u],
+                    entry.third_direction_adjoint(
+                        &coeff_jet.first[u],
                         &coeff_jet.first[v],
                         &second_coeff,
                         adj,
@@ -4690,7 +4243,7 @@ impl BernoulliMarginalSlopeFamily {
                 COEFF_SUPPORT_BW,
                 &mut direction_adjoint,
             );
-            for u in 1..r {
+            for &u in &at.active {
                 coeff_jet.add_param_directional_from_b_family_adjoint(
                     coeff_jet.b_first,
                     u,
@@ -4716,343 +4269,6 @@ impl BernoulliMarginalSlopeFamily {
             &mut direction_adjoint,
         );
         Ok(Array1::from_vec(direction_adjoint))
-    }
-
-    /// The per-cell calibration moments of [`Self::flex_row_thirds`]: the
-    /// second-order ones, their intercept derivatives, and their derivatives
-    /// along each direction, from one Order2/Order3 node stream.
-    fn accumulate_primary_third_cell_moments(
-        cells: &[CachedDenestedCellMoments],
-        a: f64,
-        b: f64,
-        scale: f64,
-        r: usize,
-        h_range: Option<&std::ops::Range<usize>>,
-        w_range: Option<&std::ops::Range<usize>>,
-        score_runtime: Option<&DeviationRuntime>,
-        link_runtime: Option<&DeviationRuntime>,
-        zero_family: &[[f64; 4]],
-        row_dirs: &[Array1<f64>],
-        f_a: &mut f64,
-        f_aa: &mut f64,
-        f_u: &mut Array1<f64>,
-        f_au: &mut Array1<f64>,
-        f_uv: &mut Array2<f64>,
-        f_a_dir: &mut [f64],
-        f_aa_dir: &mut [f64],
-        f_au_dir: &mut [f64],
-        f_uv_dir: &mut [f64],
-        f_aaa: &mut f64,
-        f_aau: &mut Array1<f64>,
-        f_auv: &mut Array2<f64>,
-    ) -> Result<(), String> {
-        use super::exact_kernel as exact;
-
-        for entry in cells {
-            let partition_cell = entry.partition_cell;
-            let cell = partition_cell.cell;
-            let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
-            let u_mid = a + b * z_mid;
-
-            let (dc_da_raw, dc_db_raw) = exact::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                b,
-            );
-            let (dc_daa_raw, dc_dab_raw, dc_dbb_raw) = exact::denested_cell_second_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                b,
-            );
-            let denested_third = exact::denested_cell_third_partials(partition_cell.link_span);
-            let dc_da = scale_coeff4(dc_da_raw, scale);
-            let dc_db = scale_coeff4(dc_db_raw, scale);
-            let dc_daa = scale_coeff4(dc_daa_raw, scale);
-            let dc_dab = scale_coeff4(dc_dab_raw, scale);
-            let dc_dbb = scale_coeff4(dc_dbb_raw, scale);
-            // `denested_third.0` is `∂³coeff/∂a³` (`dc_daaa`); the intercept
-            // a-chain of the second-order moments (below) needs it.
-            let dc_daaa = scale_coeff4(denested_third.0, scale);
-            let dc_daab = scale_coeff4(denested_third.1, scale);
-            let dc_dabb = scale_coeff4(denested_third.2, scale);
-            let dc_dbbb = scale_coeff4(denested_third.3, scale);
-
-            let mut coeff_u = vec![[0.0; 4]; r];
-            let mut coeff_au = vec![[0.0; 4]; r];
-            let mut coeff_bu = vec![[0.0; 4]; r];
-            let mut coeff_aau = vec![[0.0; 4]; r];
-            let mut coeff_abu = vec![[0.0; 4]; r];
-            let mut coeff_bbu = vec![[0.0; 4]; r];
-
-            // The slope, then every column whose span covers the cell
-            // (`sorted_active_primaries`).
-            let mut active = vec![1usize];
-            coeff_u[1] = dc_db;
-            coeff_au[1] = dc_dab;
-            coeff_bu[1] = dc_dbb;
-            coeff_aau[1] = dc_daab;
-            coeff_abu[1] = dc_dabb;
-            coeff_bbu[1] = dc_dbbb;
-
-            if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    h_range,
-                    z_mid,
-                    "score-warp third direction",
-                    |_, idx, basis_span| {
-                        active.push(idx);
-                        fill_score_basis_cell_coeff_jet(
-                            idx,
-                            basis_span,
-                            b,
-                            scale,
-                            &mut coeff_u,
-                            &mut coeff_bu,
-                        );
-                        Ok(())
-                    },
-                )?;
-            }
-
-            if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    w_range,
-                    u_mid,
-                    "link-wiggle third direction",
-                    |_, idx, basis_span| {
-                        active.push(idx);
-                        fill_link_basis_cell_coeff_jet(
-                            idx,
-                            basis_span,
-                            a,
-                            b,
-                            scale,
-                            &mut coeff_u,
-                            &mut coeff_au,
-                            &mut coeff_bu,
-                            &mut coeff_aau,
-                            &mut coeff_abu,
-                            &mut coeff_bbu,
-                        );
-                        Ok(())
-                    },
-                )?;
-            }
-
-            sorted_active_primaries(&mut active);
-
-            let coeff_jet = SparsePrimaryCoeffJetView::new(
-                1,
-                h_range,
-                w_range,
-                &coeff_u,
-                &coeff_au,
-                &coeff_bu,
-                &coeff_aau,
-                &coeff_abu,
-                &coeff_bbu,
-                zero_family,
-                zero_family,
-                zero_family,
-                zero_family,
-            );
-
-            *f_a +=
-                entry.first(&dc_da)?;
-
-            *f_aa += entry.second(&dc_da,
-                &dc_da,
-                &dc_daa,
-            )?;
-
-            for &primary in active.iter() {
-                f_u[primary] += entry.first(
-                    &coeff_jet.first[primary],
-                )?;
-
-                f_au[primary] += entry.second(&dc_da,
-                    &coeff_jet.first[primary],
-                    &coeff_jet.a_first[primary],
-                )?;
-            }
-            for (position, &left) in active.iter().enumerate() {
-                for &right in &active[position..] {
-                    let second_coeff = coeff_jet.pair_from_b_family(
-                        coeff_jet.b_first,
-                        left,
-                        right,
-                        COEFF_SUPPORT_BHW,
-                    );
-                    let value = entry.second(&coeff_jet.first[left],
-                        &coeff_jet.first[right],
-                        &second_coeff,
-                    )?;
-                    f_uv[[left, right]] += value;
-                    if left != right {
-                        f_uv[[right, left]] += value;
-                    }
-                }
-            }
-            // Intercept a-chain of the second-order calibration moments:
-            // `f_aaa = ∂³M/∂a³`, `f_aau[p] = ∂³M/∂a²∂θp`, `f_auv[l,r] = ∂³M/∂a∂θl∂θr`,
-            // where `M(a, θ)` is the calibration moment `∫ μ(η) φ`. These are the
-            // pieces the third-order intercept IFT needs to promote the (a-fixed)
-            // explicit directional moments `f_*_dir` into TOTAL directional
-            // derivatives: the intercept `a(θ)` moves with every primary
-            // direction, so `d/d_dir f_uv = f_uv_dir_explicit + f_auv·a_dir`
-            // (and likewise for `f_a`, `f_aa`, `f_au`). Dropping this a-chain is
-            // the #2347 defect (pure-q third off by the whole `f_aaa·a_q³ +
-            // f_aa·a_q·a_qq` block). Only `a` moves here, so these are ordinary
-            // third moments with the intercept coefficient `dc_da` occupying one,
-            // two, or three of the derivative slots. Index 0 (the marginal `q`)
-            // enters `M` only through `a`, so its rows/entries stay zero — the
-            // `1..r` loops below leave them untouched, matching the manual
-            // `-mu*` q-corrections applied by the callers.
-            *f_aaa += entry.third(&dc_da,
-                &dc_da,
-                &dc_da,
-                &dc_daa,
-                &dc_daa,
-                &dc_daa,
-                &dc_daaa,
-            )?;
-            for &primary in &active {
-                f_aau[primary] += entry.third(&dc_da,
-                    &dc_da,
-                    &coeff_jet.first[primary],
-                    &dc_daa,
-                    &coeff_jet.a_first[primary],
-                    &coeff_jet.a_first[primary],
-                    &coeff_jet.aa_first[primary],
-                )?;
-            }
-            for (position, &left) in active.iter().enumerate() {
-                for &right in &active[position..] {
-                    let second_lr = coeff_jet.pair_from_b_family(
-                        coeff_jet.b_first,
-                        left,
-                        right,
-                        COEFF_SUPPORT_BHW,
-                    );
-                    let third_alr = coeff_jet.pair_from_b_family(
-                        coeff_jet.ab_first,
-                        left,
-                        right,
-                        COEFF_SUPPORT_BW,
-                    );
-                    let value = entry.third(&dc_da,
-                        &coeff_jet.first[left],
-                        &coeff_jet.first[right],
-                        &coeff_jet.a_first[left],
-                        &coeff_jet.a_first[right],
-                        &second_lr,
-                        &third_alr,
-                    )?;
-                    f_auv[[left, right]] += value;
-                    if left != right {
-                        f_auv[[right, left]] += value;
-                    }
-                }
-            }
-
-            let mut coeff_u_dir = vec![[0.0; 4]; r];
-            let mut coeff_au_dir = vec![[0.0; 4]; r];
-            for direction in 0..row_dirs.len() {
-                let dir = &row_dirs[direction];
-                let coeff_dir = coeff_jet.directional_family(
-                    coeff_jet.first,
-                    dir,
-                    COEFF_SUPPORT_BHW,
-                );
-                let coeff_a_dir = coeff_jet.directional_family(
-                    coeff_jet.a_first,
-                    dir,
-                    COEFF_SUPPORT_BW,
-                );
-                let coeff_aa_dir = coeff_jet.directional_family(
-                    coeff_jet.aa_first,
-                    dir,
-                    COEFF_SUPPORT_BW,
-                );
-                for &primary in &active {
-                    coeff_u_dir[primary] = coeff_jet.param_directional_from_b_family(
-                        coeff_jet.b_first,
-                        primary,
-                        dir,
-                        COEFF_SUPPORT_BHW,
-                    );
-                    coeff_au_dir[primary] = coeff_jet.param_directional_from_b_family(
-                        coeff_jet.ab_first,
-                        primary,
-                        dir,
-                        COEFF_SUPPORT_BW,
-                    );
-                }
-
-                f_a_dir[direction] += entry.second(&dc_da,
-                    &coeff_dir,
-                    &coeff_a_dir,
-                )?;
-
-                f_aa_dir[direction] += entry.third(&dc_da,
-                    &dc_da,
-                    &coeff_dir,
-                    &dc_daa,
-                    &coeff_a_dir,
-                    &coeff_a_dir,
-                    &coeff_aa_dir,
-                )?;
-
-                for &primary in active.iter() {
-                    f_au_dir[direction * r + primary] +=
-                        entry.third(&dc_da,
-                            &coeff_jet.first[primary],
-                            &coeff_dir,
-                            &coeff_jet.a_first[primary],
-                            &coeff_a_dir,
-                            &coeff_u_dir[primary],
-                            &coeff_au_dir[primary],
-                        )?;
-                }
-                for (position, &left) in active.iter().enumerate() {
-                    for &right in &active[position..] {
-                        let dir = &row_dirs[direction];
-                        let second_coeff = coeff_jet.pair_from_b_family(
-                            coeff_jet.b_first,
-                            left,
-                            right,
-                            COEFF_SUPPORT_BHW,
-                        );
-                        let third_coeff = coeff_jet.pair_directional_from_bb_family(
-                            coeff_jet.bb_first,
-                            left,
-                            right,
-                            dir,
-                            COEFF_SUPPORT_BW,
-                        );
-                        let value = entry.third(&coeff_jet.first[left],
-                            &coeff_jet.first[right],
-                            &coeff_dir,
-                            &second_coeff,
-                            &coeff_u_dir[left],
-                            &coeff_u_dir[right],
-                            &third_coeff,
-                        )?;
-                        let base = direction * r * r;
-                        f_uv_dir[base + left * r + right] += value;
-                        if left != right {
-                            f_uv_dir[base + right * r + left] += value;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
     }
 
     /// Fourth-derivative tensor contracted with two directions dir_u, dir_v:
@@ -5116,7 +4332,6 @@ impl BernoulliMarginalSlopeFamily {
         )? {
             return Ok(fourths.remove(0));
         }
-        use super::exact_kernel as exact;
 
         let primary = &cache.primary;
         let point = self.primary_point_from_block_states(row, block_states, primary)?;
@@ -5126,258 +4341,62 @@ impl BernoulliMarginalSlopeFamily {
         let a = row_ctx.intercept;
         let r = primary.total;
         let marginal = self.marginal_link_map(q)?;
-        let h_range = primary.h.as_ref();
-        let w_range = primary.w.as_ref();
-        let score_runtime = self.score_warp.as_ref();
-        let link_runtime = self.link_dev.as_ref();
-        let scale = self.probit_frailty_scale();
-
-        let mut f_a = 0.0;
-        let mut f_aa = 0.0;
-        let mut f_u = Array1::<f64>::zeros(r);
-        let mut f_au = Array1::<f64>::zeros(r);
-        let mut f_uv = Array2::<f64>::zeros((r, r));
-
         let directions = [dir_u, dir_v];
         let direction_pairs = [(0usize, 1usize)];
-        let mut f_a_dir = [0.0; 2];
-        let mut f_aa_dir = [0.0; 2];
-        let mut f_au_dir = vec![0.0; 2 * r];
-        let mut f_uv_dir = vec![0.0; 2 * r * r];
         let mut f_a_mixed = [0.0];
         let mut f_aa_mixed = [0.0];
         let mut f_au_mixed = vec![0.0; r];
         let mut f_uv_mixed = vec![0.0; r * r];
-        // Intercept a-chain moments (#2347). The calibrated intercept a(theta)
-        // moves with every primary direction, so the explicit (a-fixed)
-        // directional/mixed calibration moments above must be promoted to TOTAL
-        // directional derivatives in the finalizer. Order-3 a-derivatives of the
-        // second-order moments (for a_uv_dir):
-        //   f_aaa = d^3 M/da^3, f_aau[p] = d^3 M/da^2 dp, f_auv[l,r] = d^3 M/da dl dr.
-        // Order-4 a-derivatives (for the mixed a_uv_mixed):
-        //   f_aaaa = d^4 M/da^4, f_aaau[p] = d^4 M/da^3 dp,
-        //   f_aauv[l,r] = d^4 M/da^2 dl dr, and f_auv_dir[d][l,r] =
-        //   d^4 M/da dl dr d(dir_d) (the explicit directional of f_auv).
-        let mut f_aaa = 0.0;
-        let mut f_aau = Array1::<f64>::zeros(r);
-        let mut f_auv = Array2::<f64>::zeros((r, r));
+        // The intercept moves with every primary direction, so the finalizer
+        // promotes the explicit directional and mixed sums to total derivatives
+        // with the calibration's higher `a`-partials (#2347); `f_auv_dir` is
+        // `f_auv`'s explicit derivative along each direction.
         let mut f_aaaa = 0.0;
         let mut f_aaau = Array1::<f64>::zeros(r);
         let mut f_aauv = Array2::<f64>::zeros((r, r));
         let mut f_auv_dir = vec![0.0; directions.len() * r * r];
 
-        let cells =
-            self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 21)?;
+        let mut sums = CalibrationSums::zero(r);
+        let mut directed = DirectedSums::zero(directions.len(), r);
+        let cells = self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 21)?;
         for entry in cells.iter() {
-            let partition_cell = entry.partition_cell;
-            let cell = partition_cell.cell;
-            let z_mid = exact::interval_probe_point(cell.left, cell.right)?;
-            let u_mid = a + b * z_mid;
-
-            let (dc_da_raw, dc_db_raw) = exact::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                b,
-            );
-            let (dc_daa_raw, dc_dab_raw, dc_dbb_raw) = exact::denested_cell_second_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                b,
-            );
-            let denested_third = exact::denested_cell_third_partials(partition_cell.link_span);
-            let dc_da = scale_coeff4(dc_da_raw, scale);
-            let dc_db = scale_coeff4(dc_db_raw, scale);
-            let dc_daa = scale_coeff4(dc_daa_raw, scale);
-            let dc_dab = scale_coeff4(dc_dab_raw, scale);
-            let dc_dbb = scale_coeff4(dc_dbb_raw, scale);
-            // `denested_third.0 = dc_daaa = d^3 coeff/da^3`; the intercept
-            // a-chain moments need it (and d^4 coeff/da^4 vanishes: the coeff is
-            // cubic in the intercept shift).
-            let dc_daaa = scale_coeff4(denested_third.0, scale);
-            let dc_daaaa = [0.0; 4];
-            let dc_daab = scale_coeff4(denested_third.1, scale);
-            let dc_dabb = scale_coeff4(denested_third.2, scale);
-            let dc_dbbb = scale_coeff4(denested_third.3, scale);
-
-            let mut coeff_u = vec![[0.0; 4]; r];
-            let mut coeff_au = vec![[0.0; 4]; r];
-            let mut coeff_bu = vec![[0.0; 4]; r];
-            let mut coeff_aau = vec![[0.0; 4]; r];
-            let mut coeff_abu = vec![[0.0; 4]; r];
-            let mut coeff_bbu = vec![[0.0; 4]; r];
-            let mut coeff_aaau = vec![[0.0; 4]; r];
-            let mut coeff_aabu = vec![[0.0; 4]; r];
-            let mut coeff_abbu = vec![[0.0; 4]; r];
-            let mut coeff_bbbu = vec![[0.0; 4]; r];
-
-            // The slope, then every column whose span covers the cell
-            // (`sorted_active_primaries`).
-            let mut active = vec![1usize];
-            coeff_u[1] = dc_db;
-            coeff_au[1] = dc_dab;
-            coeff_bu[1] = dc_dbb;
-            coeff_aau[1] = dc_daab;
-            coeff_abu[1] = dc_dabb;
-            coeff_bbu[1] = dc_dbbb;
-
-            if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    h_range,
-                    z_mid,
-                    "score-warp fourth-direction",
-                    |_, idx, basis_span| {
-                        active.push(idx);
-                        fill_score_basis_cell_coeff_jet(
-                            idx,
-                            basis_span,
-                            b,
-                            scale,
-                            &mut coeff_u,
-                            &mut coeff_bu,
-                        );
-                        Ok(())
-                    },
-                )?;
+            let at = self.cell_coefficients(primary, &entry.partition_cell, a, b)?;
+            let (coeff_jet, active) = (at.view(), &at.active);
+            let along = directions.map(|dir| at.along(dir));
+            sums.add_cell(entry, &at)?;
+            for (index, dir) in directions.into_iter().enumerate() {
+                directed.add_cell(index, dir, entry, &at, &along[index])?;
             }
-
-            if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
-                Self::for_each_deviation_basis_cubic_at(
-                    runtime,
-                    w_range,
-                    u_mid,
-                    "link-wiggle fourth-direction",
-                    |_, idx, basis_span| {
-                        active.push(idx);
-                        fill_link_basis_cell_coeff_jet(
-                            idx,
-                            basis_span,
-                            a,
-                            b,
-                            scale,
-                            &mut coeff_u,
-                            &mut coeff_au,
-                            &mut coeff_bu,
-                            &mut coeff_aau,
-                            &mut coeff_abu,
-                            &mut coeff_bbu,
-                        );
-                        let (dc_aaaw, dc_aabw, dc_abbw, dc_bbbw) =
-                            exact::link_basis_cell_third_partials(basis_span);
-                        coeff_aaau[idx] = scale_coeff4(dc_aaaw, scale);
-                        coeff_aabu[idx] = scale_coeff4(dc_aabw, scale);
-                        coeff_abbu[idx] = scale_coeff4(dc_abbw, scale);
-                        coeff_bbbu[idx] = scale_coeff4(dc_bbbw, scale);
-                        Ok(())
-                    },
-                )?;
-            }
-
-            sorted_active_primaries(&mut active);
-
-            let coeff_jet = SparsePrimaryCoeffJetView::new(
-                1,
-                h_range,
-                w_range,
-                &coeff_u,
-                &coeff_au,
-                &coeff_bu,
-                &coeff_aau,
-                &coeff_abu,
-                &coeff_bbu,
-                &coeff_aaau,
-                &coeff_aabu,
-                &coeff_abbu,
-                &coeff_bbbu,
-            );
-
-            f_a +=
-                entry.first(&dc_da)?;
-
-            f_aa += entry.second(&dc_da,
-                &dc_da,
-                &dc_daa,
+            f_aaaa += entry.fourth(
+                &at.a,
+                &at.a,
+                &at.a,
+                &at.a,
+                &at.aa,
+                &at.aa,
+                &at.aa,
+                &at.aa,
+                &at.aa,
+                &at.aa,
+                &at.aaa,
+                &at.aaa,
+                &at.aaa,
+                &at.aaa,
+                &[0.0; 4],
             )?;
-
-            for &primary in active.iter() {
-                f_u[primary] += entry.first(
+            for &primary in active {
+                f_aaau[primary] += entry.fourth(
+                    &at.a,
+                    &at.a,
+                    &at.a,
                     &coeff_jet.first[primary],
-                )?;
-
-                f_au[primary] += entry.second(&dc_da,
-                    &coeff_jet.first[primary],
+                    &at.aa,
+                    &at.aa,
                     &coeff_jet.a_first[primary],
-                )?;
-            }
-            for (position, &left) in active.iter().enumerate() {
-                for &right in &active[position..] {
-                    let second_coeff = coeff_jet.pair_from_b_family(
-                        coeff_jet.b_first,
-                        left,
-                        right,
-                        COEFF_SUPPORT_BHW,
-                    );
-                    let value = entry.second(&coeff_jet.first[left],
-                        &coeff_jet.first[right],
-                        &second_coeff,
-                    )?;
-                    f_uv[[left, right]] += value;
-                    if left != right {
-                        f_uv[[right, left]] += value;
-                    }
-                }
-            }
-            // Direction-independent intercept a-chain moments (#2347): the a-th
-            // derivatives of the second-order calibration moments, needed to
-            // promote the directional/mixed moments to TOTAL derivatives through
-            // the moving intercept root. Same cell moments, with the intercept
-            // coefficient jet (dc_da / dc_daa / dc_daaa) in the extra slots.
-            f_aaa += entry.third(&dc_da,
-                &dc_da,
-                &dc_da,
-                &dc_daa,
-                &dc_daa,
-                &dc_daa,
-                &dc_daaa,
-            )?;
-            f_aaaa += entry.fourth(&dc_da,
-                &dc_da,
-                &dc_da,
-                &dc_da,
-                &dc_daa,
-                &dc_daa,
-                &dc_daa,
-                &dc_daa,
-                &dc_daa,
-                &dc_daa,
-                &dc_daaa,
-                &dc_daaa,
-                &dc_daaa,
-                &dc_daaa,
-                &dc_daaaa,
-            )?;
-            for &primary in &active {
-                f_aau[primary] += entry.third(&dc_da,
-                    &dc_da,
-                    &coeff_jet.first[primary],
-                    &dc_daa,
+                    &at.aa,
                     &coeff_jet.a_first[primary],
                     &coeff_jet.a_first[primary],
-                    &coeff_jet.aa_first[primary],
-                )?;
-                f_aaau[primary] += entry.fourth(&dc_da,
-                    &dc_da,
-                    &dc_da,
-                    &coeff_jet.first[primary],
-                    &dc_daa,
-                    &dc_daa,
-                    &coeff_jet.a_first[primary],
-                    &dc_daa,
-                    &coeff_jet.a_first[primary],
-                    &coeff_jet.a_first[primary],
-                    &dc_daaa,
+                    &at.aaa,
                     &coeff_jet.aa_first[primary],
                     &coeff_jet.aa_first[primary],
                     &coeff_jet.aa_first[primary],
@@ -5404,19 +4423,12 @@ impl BernoulliMarginalSlopeFamily {
                         right,
                         COEFF_SUPPORT_W,
                     );
-                    let auv = entry.third(&dc_da,
+                    let aauv = entry.fourth(
+                        &at.a,
+                        &at.a,
                         &coeff_jet.first[left],
                         &coeff_jet.first[right],
-                        &coeff_jet.a_first[left],
-                        &coeff_jet.a_first[right],
-                        &second_lr,
-                        &third_alr,
-                    )?;
-                    let aauv = entry.fourth(&dc_da,
-                        &dc_da,
-                        &coeff_jet.first[left],
-                        &coeff_jet.first[right],
-                        &dc_daa,
+                        &at.aa,
                         &coeff_jet.a_first[left],
                         &coeff_jet.a_first[right],
                         &coeff_jet.a_first[left],
@@ -5428,122 +4440,15 @@ impl BernoulliMarginalSlopeFamily {
                         &third_alr,
                         &fourth_aalr,
                     )?;
-                    f_auv[[left, right]] += auv;
                     f_aauv[[left, right]] += aauv;
                     if left != right {
-                        f_auv[[right, left]] += auv;
                         f_aauv[[right, left]] += aauv;
                     }
                 }
             }
 
-            let mut coeff_dirs = [[0.0; 4]; 2];
-            let mut coeff_a_dirs = [[0.0; 4]; 2];
-            let mut coeff_aa_dirs = [[0.0; 4]; 2];
-            let mut coeff_u_dirs = vec![[0.0; 4]; 2 * r];
-            let mut coeff_au_dirs = vec![[0.0; 4]; 2 * r];
             for direction in 0..directions.len() {
                 let dir = directions[direction];
-                coeff_dirs[direction] = coeff_jet.directional_family(
-                    coeff_jet.first,
-                    dir,
-                    COEFF_SUPPORT_BHW,
-                );
-                coeff_a_dirs[direction] = coeff_jet.directional_family(
-                    coeff_jet.a_first,
-                    dir,
-                    COEFF_SUPPORT_BW,
-                );
-                coeff_aa_dirs[direction] = coeff_jet.directional_family(
-                    coeff_jet.aa_first,
-                    dir,
-                    COEFF_SUPPORT_BW,
-                );
-                let base = direction * r;
-                for &primary in &active {
-                    coeff_u_dirs[base + primary] = coeff_jet
-                        .param_directional_from_b_family(
-                            coeff_jet.b_first,
-                            primary,
-                            dir,
-                            COEFF_SUPPORT_BHW,
-                        );
-                    coeff_au_dirs[base + primary] = coeff_jet
-                        .param_directional_from_b_family(
-                            coeff_jet.ab_first,
-                            primary,
-                            dir,
-                            COEFF_SUPPORT_BW,
-                        );
-                }
-
-                f_a_dir[direction] += entry.second(&dc_da,
-                    &coeff_dirs[direction],
-                    &coeff_a_dirs[direction],
-                )?;
-
-                f_aa_dir[direction] += entry.third(&dc_da,
-                    &dc_da,
-                    &coeff_dirs[direction],
-                    &dc_daa,
-                    &coeff_a_dirs[direction],
-                    &coeff_a_dirs[direction],
-                    &coeff_aa_dirs[direction],
-                )?;
-
-                for &primary in active.iter() {
-                    let base = direction * r;
-                    f_au_dir[base + primary] += entry.third(&dc_da,
-                        &coeff_jet.first[primary],
-                        &coeff_dirs[direction],
-                        &coeff_jet.a_first[primary],
-                        &coeff_a_dirs[direction],
-                        &coeff_u_dirs[base + primary],
-                        &coeff_au_dirs[base + primary],
-                    )?;
-                }
-                for (position, &left) in active.iter().enumerate() {
-                    for &right in &active[position..] {
-                        let second_coeff = coeff_jet.pair_from_b_family(
-                            coeff_jet.b_first,
-                            left,
-                            right,
-                            COEFF_SUPPORT_BHW,
-                        );
-                        let third_coeff = coeff_jet.pair_directional_from_bb_family(
-                            coeff_jet.bb_first,
-                            left,
-                            right,
-                            directions[direction],
-                            COEFF_SUPPORT_BW,
-                        );
-                        let vector_base = direction * r;
-                        let value = entry.third(&coeff_jet.first[left],
-                            &coeff_jet.first[right],
-                            &coeff_dirs[direction],
-                            &second_coeff,
-                            &coeff_u_dirs[vector_base + left],
-                            &coeff_u_dirs[vector_base + right],
-                            &third_coeff,
-                        )?;
-                        let matrix_base = direction * r * r;
-                        f_uv_dir[matrix_base + left * r + right] += value;
-                        if left != right {
-                            f_uv_dir[matrix_base + right * r + left] += value;
-                        }
-                    }
-                }
-            }
-            // f_auv_dir[d][l,r] = d^4 M/da dl dr d(dir_d): the explicit
-            // directional derivative of f_auv, i.e. the a-chain contribution to
-            // the mixed f_uv total. Same shape as f_uv_dir but with the intercept
-            // occupying one derivative slot. `d^4 eta/da dl dr d(dir)` is
-            // `pair_directional_from_bb_family(abb_first, ..)` (the a-prefixed
-            // analogue of the l,r,dir third coefficient). Reuses the directional
-            // coefficient jets built by the order-3 block above.
-            for direction in 0..directions.len() {
-                let dir = directions[direction];
-                let vector_base = direction * r;
                 let matrix_base = direction * r * r;
                 for (position, &left) in active.iter().enumerate() {
                     for &right in &active[position..] {
@@ -5573,19 +4478,20 @@ impl BernoulliMarginalSlopeFamily {
                             dir,
                             COEFF_SUPPORT_W,
                         );
-                        let value = entry.fourth(&dc_da,
+                        let value = entry.fourth(
+                            &at.a,
                             &coeff_jet.first[left],
                             &coeff_jet.first[right],
-                            &coeff_dirs[direction],
+                            &along[direction].c,
                             &coeff_jet.a_first[left],
                             &coeff_jet.a_first[right],
-                            &coeff_a_dirs[direction],
+                            &along[direction].a,
                             &second_lr,
-                            &coeff_u_dirs[vector_base + left],
-                            &coeff_u_dirs[vector_base + right],
+                            &along[direction].u[left],
+                            &along[direction].u[right],
                             &third_alr,
-                            &coeff_au_dirs[vector_base + left],
-                            &coeff_au_dirs[vector_base + right],
+                            &along[direction].au[left],
+                            &along[direction].au[right],
                             &third_lrd,
                             &fourth_alrd,
                         )?;
@@ -5620,7 +4526,7 @@ impl BernoulliMarginalSlopeFamily {
                     right_dir,
                     COEFF_SUPPORT_W,
                 );
-                for &primary in &active {
+                for &primary in active {
                     coeff_u_mixed[primary] = coeff_jet.param_mixed_from_bb_family(
                         coeff_jet.bb_first,
                         primary,
@@ -5637,52 +4543,52 @@ impl BernoulliMarginalSlopeFamily {
                     );
                 }
 
-                f_a_mixed[pair] += entry.third(&dc_da,
-                    &coeff_dirs[left_direction],
-                    &coeff_dirs[right_direction],
-                    &coeff_a_dirs[left_direction],
-                    &coeff_a_dirs[right_direction],
+                f_a_mixed[pair] += entry.third(
+                    &at.a,
+                    &along[left_direction].c,
+                    &along[right_direction].c,
+                    &along[left_direction].a,
+                    &along[right_direction].a,
                     &coeff_dir_mixed,
                     &coeff_a_dir_mixed,
                 )?;
 
-                f_aa_mixed[pair] += entry.fourth(&dc_da,
-                    &dc_da,
-                    &coeff_dirs[left_direction],
-                    &coeff_dirs[right_direction],
-                    &dc_daa,
-                    &coeff_a_dirs[left_direction],
-                    &coeff_a_dirs[right_direction],
-                    &coeff_a_dirs[left_direction],
-                    &coeff_a_dirs[right_direction],
+                f_aa_mixed[pair] += entry.fourth(
+                    &at.a,
+                    &at.a,
+                    &along[left_direction].c,
+                    &along[right_direction].c,
+                    &at.aa,
+                    &along[left_direction].a,
+                    &along[right_direction].a,
+                    &along[left_direction].a,
+                    &along[right_direction].a,
                     &coeff_dir_mixed,
-                    &coeff_aa_dirs[left_direction],
-                    &coeff_aa_dirs[right_direction],
+                    &along[left_direction].aa,
+                    &along[right_direction].aa,
                     &coeff_a_dir_mixed,
                     &coeff_a_dir_mixed,
                     &coeff_aa_dir_mixed,
                 )?;
 
-                for &primary in active.iter() {
-                    let left_base = left_direction * r;
-                    let right_base = right_direction * r;
-                    f_au_mixed[pair * r + primary] +=
-                        entry.fourth(&dc_da,
-                            &coeff_jet.first[primary],
-                            &coeff_dirs[left_direction],
-                            &coeff_dirs[right_direction],
-                            &coeff_jet.a_first[primary],
-                            &coeff_a_dirs[left_direction],
-                            &coeff_a_dirs[right_direction],
-                            &coeff_u_dirs[left_base + primary],
-                            &coeff_u_dirs[right_base + primary],
-                            &coeff_dir_mixed,
-                            &coeff_au_dirs[left_base + primary],
-                            &coeff_au_dirs[right_base + primary],
-                            &coeff_a_dir_mixed,
-                            &coeff_u_mixed[primary],
-                            &coeff_au_mixed[primary],
-                        )?;
+                for &primary in active {
+                    f_au_mixed[pair * r + primary] += entry.fourth(
+                        &at.a,
+                        &coeff_jet.first[primary],
+                        &along[left_direction].c,
+                        &along[right_direction].c,
+                        &coeff_jet.a_first[primary],
+                        &along[left_direction].a,
+                        &along[right_direction].a,
+                        &along[left_direction].u[primary],
+                        &along[right_direction].u[primary],
+                        &coeff_dir_mixed,
+                        &along[left_direction].au[primary],
+                        &along[right_direction].au[primary],
+                        &coeff_a_dir_mixed,
+                        &coeff_u_mixed[primary],
+                        &coeff_au_mixed[primary],
+                    )?;
                 }
                 for (position, &left) in active.iter().enumerate() {
                     for &right in &active[position..] {
@@ -5716,17 +4622,16 @@ impl BernoulliMarginalSlopeFamily {
                             right_dir,
                             COEFF_SUPPORT_W,
                         );
-                        let left_base = left_direction * r;
-                        let right_base = right_direction * r;
-                        let value = entry.fourth(&coeff_jet.first[left],
+                        let value = entry.fourth(
+                            &coeff_jet.first[left],
                             &coeff_jet.first[right],
-                            &coeff_dirs[left_direction],
-                            &coeff_dirs[right_direction],
+                            &along[left_direction].c,
+                            &along[right_direction].c,
                             &second_coeff,
-                            &coeff_u_dirs[left_base + left],
-                            &coeff_u_dirs[right_base + left],
-                            &coeff_u_dirs[left_base + right],
-                            &coeff_u_dirs[right_base + right],
+                            &along[left_direction].u[left],
+                            &along[right_direction].u[left],
+                            &along[left_direction].u[right],
+                            &along[right_direction].u[right],
                             &coeff_dir_mixed,
                             &third_left,
                             &third_right,
@@ -5751,30 +4656,30 @@ impl BernoulliMarginalSlopeFamily {
         // turn constant, so an edge crossing adds terms from order two up and an
         // interior knot from order four up.
         use super::standard_normal_flex_fifth::ExplicitSlot::{Coordinate, Intercept, U, V};
-        let partition: Vec<exact::DenestedPartitionCell> = cells
+        let partition: Vec<super::exact_kernel::DenestedPartitionCell> = cells
             .iter()
             .map(|entry| entry.partition_cell)
             .collect();
         let crossings = self
             .standard_normal_flex_calibration_crossings(primary, a, b, &partition, directions)?;
         let direction_slots = [U, V];
-        f_aa += crossings.partial(&[Intercept, Intercept]);
-        f_aaa += crossings.partial(&[Intercept, Intercept, Intercept]);
+        sums.aa += crossings.partial(&[Intercept, Intercept]);
+        sums.aaa += crossings.partial(&[Intercept, Intercept, Intercept]);
         f_aaaa += crossings.partial(&[Intercept, Intercept, Intercept, Intercept]);
         f_a_mixed[0] += crossings.partial(&[Intercept, U, V]);
         f_aa_mixed[0] += crossings.partial(&[Intercept, Intercept, U, V]);
         for (direction, &slot) in direction_slots.iter().enumerate() {
-            f_a_dir[direction] += crossings.partial(&[Intercept, slot]);
-            f_aa_dir[direction] += crossings.partial(&[Intercept, Intercept, slot]);
+            directed.a[direction] += crossings.partial(&[Intercept, slot]);
+            directed.aa[direction] += crossings.partial(&[Intercept, Intercept, slot]);
         }
         for left in 1..r {
             let lc = Coordinate(left);
-            f_au[left] += crossings.partial(&[Intercept, lc]);
-            f_aau[left] += crossings.partial(&[Intercept, Intercept, lc]);
+            sums.au[left] += crossings.partial(&[Intercept, lc]);
+            sums.aau[left] += crossings.partial(&[Intercept, Intercept, lc]);
             f_aaau[left] += crossings.partial(&[Intercept, Intercept, Intercept, lc]);
             f_au_mixed[left] += crossings.partial(&[Intercept, lc, U, V]);
             for (direction, &slot) in direction_slots.iter().enumerate() {
-                f_au_dir[direction * r + left] += crossings.partial(&[Intercept, lc, slot]);
+                directed.au[direction * r + left] += crossings.partial(&[Intercept, lc, slot]);
             }
             for right in left..r {
                 let rc = Coordinate(right);
@@ -5796,127 +4701,51 @@ impl BernoulliMarginalSlopeFamily {
                     &[(left, right), (right, left)]
                 };
                 for &(k, l) in orderings {
-                    f_uv[[k, l]] += uv;
-                    f_auv[[k, l]] += auv;
+                    sums.uv[[k, l]] += uv;
+                    sums.auv[[k, l]] += auv;
                     f_aauv[[k, l]] += aauv;
                     f_uv_mixed[k * r + l] += uv_mixed;
                     for direction in 0..direction_slots.len() {
-                        f_uv_dir[direction * r * r + k * r + l] += uv_dirs[direction];
+                        directed.uv[direction * r * r + k * r + l] += uv_dirs[direction];
                         f_auv_dir[direction * r * r + k * r + l] += auv_dirs[direction];
                     }
                 }
             }
         }
 
-        f_u[0] = -marginal.mu1;
-        f_uv[[0, 0]] = -marginal.mu2;
-
-        let inv_f_a = 1.0 / f_a;
+        let FlexOrderTwo {
+            observed,
+            inv_f_a,
+            a_u,
+            a_uv,
+            g_a,
+            g_aa,
+            g_aaa,
+            g_au,
+            g_aau,
+            g_auv,
+            eta_u,
+            eta_uv,
+            loss: [u1, k2, u3, k4],
+        } = self.flex_order_two(row, primary, &marginal, a, b, beta_h, beta_w, &mut sums)?;
+        let g_jet = observed.view();
         let z_obs = self.z[row];
-        let u_obs = a + b * z_obs;
-        let obs = self.observed_denested_cell_partials(row, a, b, beta_h, beta_w)?;
-        let eta_val = eval_coeff4_at(&obs.coeff, z_obs);
-
-        let mut g_u_fixed = vec![[0.0; 4]; r];
-        let mut g_au_fixed = vec![[0.0; 4]; r];
-        let mut g_bu_fixed = vec![[0.0; 4]; r];
-        let mut g_aau_fixed = vec![[0.0; 4]; r];
-        let mut g_abu_fixed = vec![[0.0; 4]; r];
-        let mut g_bbu_fixed = vec![[0.0; 4]; r];
-        let mut g_aaau_fixed = vec![[0.0; 4]; r];
-        let mut g_aabu_fixed = vec![[0.0; 4]; r];
-        let mut g_abbu_fixed = vec![[0.0; 4]; r];
-        let mut g_bbbu_fixed = vec![[0.0; 4]; r];
-
-        g_u_fixed[1] = obs.dc_db;
-        g_au_fixed[1] = obs.dc_dab;
-        g_bu_fixed[1] = obs.dc_dbb;
-        g_aau_fixed[1] = obs.dc_daab;
-        g_abu_fixed[1] = obs.dc_dabb;
-        g_bbu_fixed[1] = obs.dc_dbbb;
-
-        if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                h_range,
-                z_obs,
-                "score-warp fourth-direction observed",
-                |_, idx, basis_span| {
-                    fill_score_basis_cell_coeff_jet(
-                        idx,
-                        basis_span,
-                        b,
-                        scale,
-                        &mut g_u_fixed,
-                        &mut g_bu_fixed,
-                    );
-                    Ok(())
-                },
-            )?;
-        }
-        if let (Some(w_range), Some(runtime)) = (w_range, link_runtime) {
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                w_range,
-                u_obs,
-                "link-wiggle fourth-direction observed",
-                |_, idx, basis_span| {
-                    fill_link_basis_cell_coeff_jet(
-                        idx,
-                        basis_span,
-                        a,
-                        b,
-                        scale,
-                        &mut g_u_fixed,
-                        &mut g_au_fixed,
-                        &mut g_bu_fixed,
-                        &mut g_aau_fixed,
-                        &mut g_abu_fixed,
-                        &mut g_bbu_fixed,
-                    );
-                    let (dc_aaaw, dc_aabw, dc_abbw, dc_bbbw) =
-                        exact::link_basis_cell_third_partials(basis_span);
-                    g_aaau_fixed[idx] = scale_coeff4(dc_aaaw, scale);
-                    g_aabu_fixed[idx] = scale_coeff4(dc_aabw, scale);
-                    g_abbu_fixed[idx] = scale_coeff4(dc_abbw, scale);
-                    g_bbbu_fixed[idx] = scale_coeff4(dc_bbbw, scale);
-                    Ok(())
-                },
-            )?;
-        }
-
-        let g_jet = SparsePrimaryCoeffJetView::new(
-            1,
-            h_range,
-            w_range,
-            &g_u_fixed,
-            &g_au_fixed,
-            &g_bu_fixed,
-            &g_aau_fixed,
-            &g_abu_fixed,
-            &g_bbu_fixed,
-            &g_aaau_fixed,
-            &g_aabu_fixed,
-            &g_abbu_fixed,
-            &g_bbbu_fixed,
-        );
-
-        let g_a = eval_coeff4_at(&obs.dc_da, z_obs);
-        let g_aa = eval_coeff4_at(&obs.dc_daa, z_obs);
-        let g_aaa = eval_coeff4_at(&obs.dc_daaa, z_obs);
-
-        let y_i = self.y[row];
-        let w_i = self.weights[row];
-        let s_y = 2.0 * y_i - 1.0;
-        let m = s_y * eta_val;
-        let (k1, k2, k3, k4) = signed_probit_neglog_derivatives_up_to_fourth(m, w_i)?;
-        let u1 = s_y * k1;
-        let u3 = s_y * k3;
-
+        let CalibrationSums {
+            aa: f_aa,
+            aaa: f_aaa,
+            au: f_au,
+            aau: f_aau,
+            auv: f_auv,
+            ..
+        } = sums;
+        let DirectedSums {
+            a: f_a_dir,
+            aa: f_aa_dir,
+            au: f_au_dir,
+            uv: mut f_uv_dir,
+        } = directed;
         let direction_count = directions.len();
         let pair_count = direction_pairs.len();
-        let mut a_u = Array1::<f64>::zeros(r);
-        let mut a_uv = Array2::<f64>::zeros((r, r));
         let mut a_dirs = vec![0.0; direction_count];
         let mut a_u_dirs = (0..direction_count)
             .map(|_| Array1::<f64>::zeros(r))
@@ -5931,15 +4760,16 @@ impl BernoulliMarginalSlopeFamily {
             .map(|_| Array2::<f64>::zeros((r, r)))
             .collect::<Vec<_>>();
 
-        let mut g_u = Array1::<f64>::zeros(r);
-        let mut g_au = Array1::<f64>::zeros(r);
-        let mut g_aau = Array1::<f64>::zeros(r);
         let mut g_aaau = Array1::<f64>::zeros(r);
-        let mut g_uv = Array2::<f64>::zeros((r, r));
-        let mut g_auv = Array2::<f64>::zeros((r, r));
         let mut g_aauv = Array2::<f64>::zeros((r, r));
-        let mut eta_u = Array1::<f64>::zeros(r);
-        let mut eta_uv = Array2::<f64>::zeros((r, r));
+        for left in 1..r {
+            g_aaau[left] = eval_coeff4_at(&g_jet.aaa_first[left], z_obs);
+            for right in left..r {
+                let fourth = g_jet.pair_from_b_family(g_jet.aab_first, left, right, COEFF_SUPPORT_W);
+                g_aauv[[left, right]] = eval_coeff4_at(&fourth, z_obs);
+                g_aauv[[right, left]] = g_aauv[[left, right]];
+            }
+        }
 
         let mut g_a_fixed_dirs = vec![0.0; direction_count];
         let mut g_aa_fixed_dirs = vec![0.0; direction_count];
@@ -5970,68 +4800,6 @@ impl BernoulliMarginalSlopeFamily {
             .collect::<Vec<_>>();
         let mut out = Array2::<f64>::zeros((r, r));
 
-        for primary in 0..r {
-            a_u[primary] = -f_u[primary] * inv_f_a;
-        }
-        for left in 0..r {
-            for right in left..r {
-                let value = -(f_uv[[left, right]]
-                    + f_au[left] * a_u[right]
-                    + f_au[right] * a_u[left]
-                    + f_aa * a_u[left] * a_u[right])
-                    * inv_f_a;
-                a_uv[[left, right]] = value;
-                a_uv[[right, left]] = value;
-            }
-        }
-        for primary in 0..r {
-            if primary > 0 {
-                g_u[primary] = eval_coeff4_at(&g_jet.first[primary], z_obs);
-                g_au[primary] = eval_coeff4_at(&g_jet.a_first[primary], z_obs);
-                g_aau[primary] =
-                    eval_coeff4_at(&g_jet.aa_first[primary], z_obs);
-                g_aaau[primary] =
-                    eval_coeff4_at(&g_jet.aaa_first[primary], z_obs);
-            }
-            eta_u[primary] = g_a * a_u[primary] + g_u[primary];
-        }
-        for left in 0..r {
-            for right in left..r {
-                if left > 0 {
-                    let second = g_jet.pair_from_b_family(
-                        g_jet.b_first,
-                        left,
-                        right,
-                        COEFF_SUPPORT_BHW,
-                    );
-                    let third = g_jet.pair_from_b_family(
-                        g_jet.ab_first,
-                        left,
-                        right,
-                        COEFF_SUPPORT_BW,
-                    );
-                    let fourth = g_jet.pair_from_b_family(
-                        g_jet.aab_first,
-                        left,
-                        right,
-                        COEFF_SUPPORT_W,
-                    );
-                    g_uv[[left, right]] = eval_coeff4_at(&second, z_obs);
-                    g_auv[[left, right]] = eval_coeff4_at(&third, z_obs);
-                    g_aauv[[left, right]] = eval_coeff4_at(&fourth, z_obs);
-                    g_uv[[right, left]] = g_uv[[left, right]];
-                    g_auv[[right, left]] = g_auv[[left, right]];
-                    g_aauv[[right, left]] = g_aauv[[left, right]];
-                }
-                let value = g_a * a_uv[[left, right]]
-                    + g_aa * a_u[left] * a_u[right]
-                    + g_au[left] * a_u[right]
-                    + g_au[right] * a_u[left]
-                    + g_uv[[left, right]];
-                eta_uv[[left, right]] = value;
-                eta_uv[[right, left]] = value;
-            }
-        }
         for direction in 0..direction_count {
             let dir = directions[direction];
             let matrix_base = direction * r * r;

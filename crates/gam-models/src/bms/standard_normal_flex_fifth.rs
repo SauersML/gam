@@ -10,6 +10,7 @@
 //! lowerings: the order-two crossing partials of the V/G/H lowering and the
 //! order-three calibration crossings of the third-order lowerings.
 
+use super::calibration_cells::{CalibrationSums, DirectedSums};
 use super::family::*;
 use super::hessian_paths::{CachedDenestedCellMoments, PrimarySlices};
 use super::*;
@@ -902,7 +903,7 @@ impl BernoulliMarginalSlopeFamily {
 
     /// Every link-knot crossing's moving-boundary terms of orders two and three
     /// over the intercept and the primary coordinates: the terms
-    /// `accumulate_primary_third_cell_moments` misses when it sums cell by cell.
+    /// `CalibrationSums` misses when it sums cell by cell.
     pub(super) fn standard_normal_flex_third_calibration_crossings(
         &self,
         primary: &PrimarySlices,
@@ -960,7 +961,7 @@ impl BernoulliMarginalSlopeFamily {
 
     /// Adds every link-knot crossing's moving-boundary terms to the explicit
     /// calibration partials of orders two and three that
-    /// `accumulate_primary_third_cell_moments` sums cell by cell. A directional
+    /// `CalibrationSums` and `DirectedSums` sum cell by cell. A directional
     /// partial is linear in its direction, so it contracts the coordinate terms.
     pub(super) fn add_standard_normal_flex_third_calibration_crossings(
         &self,
@@ -969,19 +970,11 @@ impl BernoulliMarginalSlopeFamily {
         b: f64,
         cells: &[CachedDenestedCellMoments],
         row_dirs: &[Array1<f64>],
-        f_aa: &mut f64,
-        f_au: &mut Array1<f64>,
-        f_uv: &mut Array2<f64>,
-        f_a_dir: &mut [f64],
-        f_aa_dir: &mut [f64],
-        f_au_dir: &mut [f64],
-        f_uv_dir: &mut [f64],
-        f_aaa: &mut f64,
-        f_aau: &mut Array1<f64>,
-        f_auv: &mut Array2<f64>,
+        sums: &mut CalibrationSums,
+        directed: &mut DirectedSums,
     ) -> Result<(), String> {
         let terms = self.standard_normal_flex_third_calibration_crossings(primary, a, b, cells)?;
-        terms.add_base(f_aa, f_au, f_uv, f_aaa, f_aau, f_auv);
+        terms.add_base(sums);
         let r = terms.r;
         for (direction, dir) in row_dirs.iter().enumerate() {
             for s in 1..r {
@@ -989,12 +982,12 @@ impl BernoulliMarginalSlopeFamily {
                 if weight == 0.0 {
                     continue;
                 }
-                f_a_dir[direction] += weight * terms.au[s];
-                f_aa_dir[direction] += weight * terms.aau[s];
+                directed.a[direction] += weight * terms.au[s];
+                directed.aa[direction] += weight * terms.aau[s];
                 for p in 1..r {
-                    f_au_dir[direction * r + p] += weight * terms.auv[p * r + s];
+                    directed.au[direction * r + p] += weight * terms.auv[p * r + s];
                     for q in 1..r {
-                        f_uv_dir[(direction * r + p) * r + q] +=
+                        directed.uv[(direction * r + p) * r + q] +=
                             weight * terms.uvw[(p * r + q) * r + s];
                     }
                 }
@@ -1022,24 +1015,16 @@ pub(super) struct ThirdCalibrationCrossings {
 
 impl ThirdCalibrationCrossings {
     /// Adds the direction-free terms to the accumulated partials.
-    pub(super) fn add_base(
-        &self,
-        f_aa: &mut f64,
-        f_au: &mut Array1<f64>,
-        f_uv: &mut Array2<f64>,
-        f_aaa: &mut f64,
-        f_aau: &mut Array1<f64>,
-        f_auv: &mut Array2<f64>,
-    ) {
+    pub(super) fn add_base(&self, sums: &mut CalibrationSums) {
         let r = self.r;
-        *f_aa += self.aa;
-        *f_aaa += self.aaa;
+        sums.aa += self.aa;
+        sums.aaa += self.aaa;
         for p in 1..r {
-            f_au[p] += self.au[p];
-            f_aau[p] += self.aau[p];
+            sums.au[p] += self.au[p];
+            sums.aau[p] += self.aau[p];
             for q in 1..r {
-                f_uv[[p, q]] += self.uv[p * r + q];
-                f_auv[[p, q]] += self.auv[p * r + q];
+                sums.uv[[p, q]] += self.uv[p * r + q];
+                sums.auv[[p, q]] += self.auv[p * r + q];
             }
         }
     }
