@@ -260,7 +260,7 @@ unknown option instead of being ignored. `factor(site)` is the only
 spelling of the level effect: `C(site)` is rejected with an error that
 points to `factor(site)`. A categorical column is also
 refused inside a term that treats its inputs as numeric axes (`linear()`,
-`s()`, `te()`, `thinplate()`, `matern()`, cyclic smooths and the other
+`s()`, `te()`, `tps()`, `matern()`, cyclic smooths and the other
 non-factor bases): the error points to `factor(site)` or `group(site)` for
 the level effect, or `s(x, by=site)` / `fs(x, site)` for a per-level
 smooth of a numeric `x`.
@@ -279,7 +279,6 @@ tuning, the same rule every smooth in the model uses.
 
 ```
 y ~ s(x)                    # penalized B-spline (exact derivative roughness penalty)
-y ~ smooth(x)               # alias of s()
 y ~ s(x, k=15)              # basis dimension 15
 y ~ s(x, knots=10)          # 10 interior knots
 y ~ s(x, degree=3, penalty_order=2)
@@ -373,7 +372,7 @@ B-spline coefficient chart).
 
 The vocabulary is not identical on every smooth kind, and each one refuses a
 token it does not know. `te()`/`ti()` take `none`, `sum_tozero` and
-`marginal_sum_tozero`; `thinplate()` / multivariate `s(x1, x2, ...)`,
+`marginal_sum_tozero`; `tps()` / multivariate `s(x1, x2, ...)`,
 `duchon()` and the other radial smooths take `none` and
 `orthogonal_to_parametric`.
 
@@ -566,15 +565,13 @@ the end it names is not anchored.
 
 ```
 y ~ s(x1, x2)                # thin-plate (default for >=2 args)
-y ~ tps(x1, x2)              # alias of thin-plate
-y ~ thinplate(x1, x2)        # alias
-y ~ thin_plate(x1, x2)       # alias
+y ~ tps(x1, x2)              # the same
 y ~ matern(x1, x2, x3)
 y ~ duchon(x1, x2, x3)
 y ~ sphere(lat, lon)                # intrinsic S² smooth
 ```
 
-### Thin-plate (`tps`, `thinplate`, multivariate `s(...)`)
+### Thin-plate (`tps`, multivariate `s(...)`)
 
 Radial-basis surface smooth with thin-plate kernel.
 
@@ -639,7 +636,7 @@ periodic form; use `cyclic(x, period=...)` or `te(x, y, period=[2*pi, None])`.
 trend + mass + tension) is built in, each block with its own REML smoothing
 parameter, and REML deselects unhelpful ones.
 
-### Sphere (`sphere`, `sos`, `spherical`, `s2`) {#intrinsic-s2-sphere-smooth}
+### Sphere (`sphere`) {#intrinsic-s2-sphere-smooth}
 
 Intrinsic S² smooth for latitude/longitude data on a sphere. The default
 implementation uses Wahba/Sobolev spherical spline kernels with radial centers.
@@ -985,7 +982,7 @@ Pair it with `survival_likelihood=` on `fit()`. See
 "Surv(entry, exit, event) ~ s(age) + bmi"
 
 # Random intercept per site
-"y ~ smooth(x) + group(site)"
+"y ~ s(x) + group(site)"
 ```
 
 ## Difference smooths

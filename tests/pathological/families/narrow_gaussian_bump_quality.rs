@@ -73,7 +73,7 @@ fn narrow_gaussian_bump_peak_and_baseline() {
         ("matern", "matern(x)"),
         ("matern_nu52", "matern(x, nu=5/2)"),
         ("duchon", "duchon(x)"),
-        ("smooth", "smooth(x)"),
+        ("smooth", "s(x)"),
     ];
 
     let mut violations = Vec::<String>::new();

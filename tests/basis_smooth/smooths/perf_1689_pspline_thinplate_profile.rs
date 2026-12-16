@@ -124,7 +124,7 @@ fn profile_pspline_1d_n400() {
         grid[[i, x_idx]] = x;
     }
 
-    let (fit, fitted, fs, ps) = fit_and_predict("y ~ smooth(x)", &ds, &grid);
+    let (fit, fitted, fs, ps) = fit_and_predict("y ~ s(x)", &ds, &grid);
     let r = rmse(&fitted, &ft);
     report("ps-1d-n400", &fit, fs, ps, r);
 
@@ -198,7 +198,7 @@ fn profile_thinplate_2d_n1200() {
         grid[[i, z_idx]] = gz[i];
     }
 
-    let (fit, fitted, fs, ps) = fit_and_predict("y ~ thinplate(x, z)", &ds, &grid);
+    let (fit, fitted, fs, ps) = fit_and_predict("y ~ tps(x, z)", &ds, &grid);
     let r = rmse(&fitted, &ft);
     report("tp-2d-n1200", &fit, fs, ps, r);
 

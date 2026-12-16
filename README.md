@@ -121,7 +121,7 @@ preds = model.predict(test, interval=0.95)
 CLI:
 
 ```bash
-gam fit data.csv 'y ~ smooth(x) + group(site)' --out model.json
+gam fit data.csv 'y ~ s(x) + group(site)' --out model.json
 gam predict model.json new_data.csv --out predictions.csv --uncertainty
 gam report model.json data.csv
 ```

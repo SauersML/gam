@@ -78,7 +78,7 @@ fn negative_binomial_generative_noise_uses_estimated_theta_not_seed() {
         ..FitConfig::default()
     };
     let FitResult::Standard(fit) =
-        fit_from_formula("y ~ smooth(x)", &ds, &cfg).expect("gam negbin fit should succeed")
+        fit_from_formula("y ~ s(x)", &ds, &cfg).expect("gam negbin fit should succeed")
     else {
         panic!("negative-binomial GLM should produce a Standard fit");
     };

@@ -68,7 +68,7 @@ fn constant_truth_predicted_span_is_tight() {
     let cases: &[(&str, &str)] = &[
         ("matern", "matern(x)"),
         ("duchon", "duchon(x)"),
-        ("smooth", "smooth(x)"),
+        ("smooth", "s(x)"),
         ("s_default", "s(x)"),
     ];
     // Truth has span 0. Predicted span should be at most a few times σ; we

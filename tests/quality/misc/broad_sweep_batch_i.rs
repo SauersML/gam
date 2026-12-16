@@ -497,6 +497,6 @@ fn sphere_with_method_alias_sos() {
         ..FitConfig::default()
     };
     // sos is an alias for sphere
-    fit_from_formula("y ~ sos(lat, lon, k=15)", &data, &cfg)
+    fit_from_formula("y ~ sphere(lat, lon, k=15)", &data, &cfg)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "fit ok", e));
 }

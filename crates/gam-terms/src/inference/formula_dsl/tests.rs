@@ -237,35 +237,6 @@ fn parses_cyclic_formula_function() {
 }
 
 #[test]
-fn sphere_aliases_all_dispatch_to_intrinsic_s2_basis() {
-    // Regression for #383: `s2(lat, lon)` must build the same intrinsic
-    // S² (sphere) basis as `sphere()`/`sos()`/`spherical()`. Previously the
-    // `s2` arm returned a Smooth without `bs=sphere`, so it silently fell
-    // back to a generic Euclidean 2-D smooth and diverged in the
-    // spatial-kappa optimizer. All four must be byte-for-byte
-    // equivalent in their dispatch (vars + `bs=sphere`).
-    for alias in ["sphere", "sos", "spherical", "s2"] {
-        let parsed = parse_formula(&format!("y ~ {alias}(lat, lon)"))
-            .unwrap_or_else(|e| panic!("parse {alias}: {e}"));
-        match &parsed.terms[0] {
-            ParsedTerm::Smooth { vars, options, .. } => {
-                assert_eq!(
-                    vars,
-                    &vec!["lat".to_string(), "lon".to_string()],
-                    "{alias} should keep (lat, lon) as its variables"
-                );
-                assert_eq!(
-                    options.get("bs").map(String::as_str),
-                    Some("sphere"),
-                    "{alias} must dispatch to the intrinsic sphere basis (bs=sphere)"
-                );
-            }
-            other => panic!("expected sphere smooth term for {alias}, got {other:?}"),
-        }
-    }
-}
-
-#[test]
 fn a_function_call_keeps_list_and_tuple_values_whole() {
     let call = parse_function_call(
         "te(day, hour, period=[none, 24], K=(20, 24), bs=\"tps\")",

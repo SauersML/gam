@@ -1,7 +1,7 @@
-//! Regression: a plain `thinplate(x1, x2)` smooth cannot be
+//! Regression: a plain `tps(x1, x2)` smooth cannot be
 //! fit through the formula entry point on ordinary 2-D data.
 //!
-//! `thinplate(...)` is advertised in the README ("radial smooths in arbitrary
+//! `tps(...)` is advertised in the README ("radial smooths in arbitrary
 //! dimension (`matern`, `duchon`, `thinplate`, ...)" and the `gam fit --help`
 //! term list) and the sibling families `matern(...)` / `duchon(...)` fit the
 //! same data without complaint. But `thinplate` aborts every fit with
@@ -92,11 +92,11 @@ fn thinplate_formula_fit_succeeds_on_ordinary_2d_data() {
 
     // This currently returns Err with the radial-collision message described
     // in the module docs. A working thin-plate fit returns Ok.
-    let result = fit_from_formula("y ~ thinplate(x1, x2)", &data, &cfg).unwrap_or_else(|e| {
-        panic!("thinplate(x1, x2) failed to fit ordinary 2-D data (matern/duchon fit it fine): {e}")
+    let result = fit_from_formula("y ~ tps(x1, x2)", &data, &cfg).unwrap_or_else(|e| {
+        panic!("tps(x1, x2) failed to fit ordinary 2-D data (matern/duchon fit it fine): {e}")
     });
     let FitResult::Standard(fit) = result else {
-        panic!("expected a standard fit for thinplate(x1, x2)");
+        panic!("expected a standard fit for tps(x1, x2)");
     };
 
     // Predict on an interior grid and sanity-check the fit is finite and not

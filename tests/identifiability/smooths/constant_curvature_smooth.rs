@@ -555,7 +555,7 @@ fn kappa_one_fit_recovers_planted_spherical_signal() {
 /// | `curv(kappa=0, centers=30)` | 0.8744 |
 /// | `curv(kappa=2, centers=30)` | 0.9348 |
 /// | **`matern(centers=30)`** | **0.99988** |
-/// | **`thinplate(...)`** | **0.99987** |
+/// | **`tps(...)`** | **0.99987** |
 ///
 /// Three things the fixture's 0.6% miss was hiding:
 ///
@@ -628,7 +628,7 @@ fn measure_2687_kappa_one_spherical_recovery_against_capacity_and_baselines() {
         "y ~ curv(x1, x2, kappa=0, centers=30)",
         "y ~ curv(x1, x2, kappa=2, centers=30)",
         "y ~ matern(x1, x2, centers=30)",
-        "y ~ thinplate(x1, x2)",
+        "y ~ tps(x1, x2)",
     ] {
         let r2 = fit_and_score(f, &rows);
         eprintln!("[2687-measure] {f:<52} R2 = {r2:.6}");

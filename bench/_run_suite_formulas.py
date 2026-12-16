@@ -377,7 +377,7 @@ def _emit_joint_pc_term(
     if backend == "rust":
         dp = ", double_penalty=true" if double_penalty else ", double_penalty=false"
         if pc_basis in {"thinplate", "tps"}:
-            return f"thinplate({cols}, centers={knot_count}{dp})"
+            return f"tps({cols}, centers={knot_count}{dp})"
         if pc_basis == "duchon":
             # `length_scale` would opt gam into a hybrid Duchon-Matérn
             # estimator with an additional learned kappa axis.  mgcv's
@@ -443,7 +443,7 @@ def _rust_joint_spatial_term(basis: str, smooth_cols: list[str], knot_count: int
     basis = _canonical_smooth_basis(basis)
     cols = ", ".join(str(c) for c in smooth_cols)
     if basis in {"thinplate", "tps"}:
-        return f"thinplate({cols}, centers={knot_count}{dp_opt})"
+        return f"tps({cols}, centers={knot_count}{dp_opt})"
     if basis == "duchon":
         return f"duchon({cols}, rank={knot_count}{_rust_duchon_options_for_dimension(len(smooth_cols))})"
     if basis == "matern":

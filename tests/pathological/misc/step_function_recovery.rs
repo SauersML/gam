@@ -88,7 +88,7 @@ fn step_function_max_error_within_50pct_budget() {
     let cases: &[(&str, &str)] = &[
         ("matern", "matern(x)"),
         ("duchon", "duchon(x)"),
-        ("smooth", "smooth(x)"),
+        ("smooth", "s(x)"),
     ];
 
     let mut violations = Vec::<String>::new();

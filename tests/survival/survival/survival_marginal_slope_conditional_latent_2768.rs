@@ -197,8 +197,8 @@ fn slope_on_x(values: &Array1<f64>, x: &Array1<f64>) -> f64 {
 /// fixture before the shape was changed). The truth is linear in `x` and so lies
 /// inside both smooths' spans, which is what lets the projection below read it
 /// back without assuming a coefficient index.
-const MARGINAL_FORMULA: &str = "Surv(time, event) ~ smooth(x)";
-const SLOPE_FORMULA: &str = "smooth(x)";
+const MARGINAL_FORMULA: &str = "Surv(time, event) ~ s(x)";
+const SLOPE_FORMULA: &str = "s(x)";
 
 fn fit_arm(fixture: &Fixture, z_column: &str, latent_measure: Option<&str>) -> ArmSummary {
     let cfg = FitConfig {

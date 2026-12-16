@@ -506,7 +506,7 @@ fn tps_reml_fit_must_not_oversmooth_seed118_style_additive_signal() {
 /// **TEST F — high-d low-k thin-plate must not collapse onto the parametric block (gam#1091).**
 ///
 /// The `geo_latlon_*_tp_k6` benchmark scenarios fit a 6-D thin-plate smooth
-/// (`thinplate(pc1..pc6, centers=6)`) on n≈767 binomial data. Canonical TPS in
+/// (`tps(pc1..pc6, centers=6)`) on n≈767 binomial data. Canonical TPS in
 /// d=6 needs a degree-3 polynomial nullspace of size C(9,3)=84 ≫ 6 centers, so
 /// the builder auto-promotes to the hybrid Duchon spline. With the Matérn-style
 /// auto-init length_scale (`max_range / sqrt(n)`, here ≈ data_range/27.7 ≪ the

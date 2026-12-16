@@ -1,5 +1,5 @@
 //! Regression repro for #2299: the dense outer-REML plateau stall on a
-//! near-linear `y ~ smooth(x)` Gaussian fit with a nonzero model offset.
+//! near-linear `y ~ s(x)` Gaussian fit with a nonzero model offset.
 //!
 //! ROOT CAUSE (see the #2299 entrance-diff investigation): the Python and CLI
 //! entrances build a byte-identical `StandardFitRequest` and both reach the same
@@ -49,7 +49,7 @@ use rand_distr::{Distribution, Normal, Uniform};
 /// The #2299 fixture, structurally mirroring the Python repro
 /// (`bug_hunt_2299_affine_design_link_wiggle_test.py`): a near-linear signal
 /// `0.6 + 1.2·x` plus a small non-linear model offset `0.35·sin(1.7·x) − 0.1`,
-/// low Gaussian noise, fit `y ~ smooth(x)` with the offset threaded as a model
+/// low Gaussian noise, fit `y ~ s(x)` with the offset threaded as a model
 /// offset. The exact numpy PCG64 stream is not reproducible under `StdRng`, but
 /// the plateau pathology is a STRUCTURAL property of the near-null-space signal,
 /// not of one seed — so a deterministic near-linear fixture reproduces it and is
@@ -81,7 +81,7 @@ fn fit_near_linear_with_offset(n: usize, seed: u64) -> Result<StandardFitResult,
     // The nonzero offset routes this to the dense outer-REML path (the exact O(n)
     // spline scan bails on any nonzero offset), so this exercises exactly the
     // stalling surface — no explicit forcing needed.
-    match fit_from_formula("y ~ smooth(x)", &ds, &cfg).map_err(|error| error.to_string())? {
+    match fit_from_formula("y ~ s(x)", &ds, &cfg).map_err(|error| error.to_string())? {
         FitResult::Standard(standard) => Ok(standard),
         _ => Err("expected a Standard fit from a single-smooth Gaussian formula".to_string()),
     }

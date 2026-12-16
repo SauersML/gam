@@ -67,7 +67,7 @@ fn small_extrapolation_predictions_are_bounded() {
     let cases: &[(&str, &str)] = &[
         ("matern", "matern(x)"),
         ("duchon", "duchon(x)"),
-        ("smooth", "smooth(x)"),
+        ("smooth", "s(x)"),
         ("s_default", "s(x)"),
     ];
 

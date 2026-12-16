@@ -5,7 +5,7 @@
 //!
 //! ## What is measured
 //!
-//! Each replicate fits `y ~ smooth(x)` to `sin(2πx) + N(0, σ²)` and records its
+//! Each replicate fits `y ~ s(x)` to `sin(2πx) + N(0, σ²)` and records its
 //! across-the-function coverage (ACP): the fraction of 200 held-out interior
 //! grid points whose `mean ± 1.96·SE` interval contains the truth. For the
 //! Bayesian (conditional) covariance of a penalized smoother, ACP is nominal in
@@ -74,7 +74,7 @@ fn replicate_acp(seed: u64) -> f64 {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ smooth(x)", &data, &cfg)
+    let result = fit_from_formula("y ~ s(x)", &data, &cfg)
         .unwrap_or_else(|e| panic!("seed {seed}: Gaussian smooth fit must succeed: {e}"));
     let FitResult::Standard(fit) = result else {
         panic!("seed {seed}: expected a standard fit")

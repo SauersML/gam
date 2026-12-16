@@ -89,7 +89,7 @@ fn small_n_linear_truth_recovers_slope_or_errors_loudly() {
     let families: &[(&str, &str)] = &[
         ("matern", "matern(x)"),
         ("duchon", "duchon(x)"),
-        ("smooth", "smooth(x)"),
+        ("smooth", "s(x)"),
         ("s_default", "s(x)"),
     ];
 

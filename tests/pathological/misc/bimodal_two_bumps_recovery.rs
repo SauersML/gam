@@ -69,7 +69,7 @@ fn two_bumps_positive_and_negative_peaks_recovered() {
     let cases: &[(&str, &str)] = &[
         ("matern", "matern(x)"),
         ("duchon", "duchon(x)"),
-        ("smooth", "smooth(x)"),
+        ("smooth", "s(x)"),
         ("s_default", "s(x)"),
     ];
 

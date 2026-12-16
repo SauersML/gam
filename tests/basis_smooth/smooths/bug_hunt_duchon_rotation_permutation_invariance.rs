@@ -344,7 +344,7 @@ fn assert_spatial_formulas_rotation_invariant_on_anisotropic_cloud(formulas: &[&
 fn spatial_smooths_rotation_invariant_on_anisotropic_cloud_1818() {
     assert_spatial_formulas_rotation_invariant_on_anisotropic_cloud(&[
         "y ~ duchon(x, z)",
-        "y ~ thinplate(x, z)",
+        "y ~ tps(x, z)",
         "y ~ matern(x, z)",
     ]);
 }

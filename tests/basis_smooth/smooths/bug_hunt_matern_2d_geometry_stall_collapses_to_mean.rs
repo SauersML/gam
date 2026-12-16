@@ -1,6 +1,6 @@
 //! Bug hunt (#2122): a 2-D `matern(x, z)` radial smooth SILENTLY COLLAPSES to a
 //! near-constant (mean-only) fit on ordinary Gaussian data, while its siblings
-//! `thinplate(x, z)` and `duchon(x, z)` recover the same signal almost perfectly
+//! `tps(x, z)` and `duchon(x, z)` recover the same signal almost perfectly
 //! on the IDENTICAL frame. The fit reports success (no error) but returns
 //! essentially the response mean.
 //!
@@ -13,11 +13,11 @@
 //! coefficient to ~0 and the surface degenerates to the intercept (the mean).
 //!
 //! Observed before the fix (n=400, truth std ≈ 0.705):
-//!   thinplate(x,z): R²_vs_truth = +0.976  pred_std = 0.683
+//!   tps(x,z): R²_vs_truth = +0.976  pred_std = 0.683
 //!   duchon(x,z):    R²_vs_truth = +0.983  pred_std = 0.683
 //!   matern(x,z):    R²_vs_truth = +0.008  pred_std = 0.023   <-- mean-only collapse
 //!
-//! The test fits `thinplate(x, z)` as an ANCHOR (proves the frame carries
+//! The test fits `tps(x, z)` as an ANCHOR (proves the frame carries
 //! recoverable signal), then asserts `matern(x, z)` on the SAME data does NOT
 //! collapse: fitted-value std > 0.3 · truth-std AND R² vs truth > 0.5. It is RED
 //! before the fix (matern fitted std ≈ 0.023 vs truth std ≈ 0.705) and GREEN
@@ -159,15 +159,15 @@ fn matern_2d_geometry_stall_does_not_collapse_to_mean() {
     // ANCHOR: thinplate — no enrolled kernel-range hyperparameter, so no joint
     // solve to stall — recovers the surface. This proves the frame carries
     // recoverable signal, so a matern collapse is a defect, not missing signal.
-    let tp = fit_and_predict("y ~ thinplate(x, z)", &data, &pts);
+    let tp = fit_and_predict("y ~ tps(x, z)", &data, &pts);
     let tp_r2 = r2_vs_truth(&tp, &truth);
     eprintln!(
-        "[#2122] thinplate(x,z): R²_vs_truth={tp_r2:.3} pred_std={:.3} (truth_std={truth_std:.3})",
+        "[#2122] tps(x,z): R²_vs_truth={tp_r2:.3} pred_std={:.3} (truth_std={truth_std:.3})",
         std(&tp)
     );
     assert!(
         tp_r2 > 0.7,
-        "anchor thinplate(x,z) failed to recover the surface (R²={tp_r2:.3}); the frame does \
+        "anchor tps(x,z) failed to recover the surface (R²={tp_r2:.3}); the frame does \
          not carry recoverable signal, so the matern invariant would be vacuous"
     );
 

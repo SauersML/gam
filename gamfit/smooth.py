@@ -197,7 +197,7 @@ class Smooth(_BasisDescriptor):
         Returns a plain JSON-able dict consumed by ``FitConfig.smooths`` on
         the Rust side. The same canonical lowering produces a
         ``SmoothBasisSpec`` bit-identical to what the formula DSL would
-        produce for the equivalent ``smooth(...)`` invocation — only the
+        produce for the equivalent ``s(...)`` invocation — only the
         ``CenterStrategy::UserProvided`` array is threaded in addition.
 
         The base implementation handles the universal ``Smooth`` fields

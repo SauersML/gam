@@ -5,7 +5,7 @@
 //!
 //! Before the fix, `select_thin_plate_knots` refused a regular grid whenever a
 //! maximin symmetry orbit exceeded the remaining knot budget, so
-//! `y ~ thinplate(x, z, k=15)` / `k=20` (and the Duchon analogues) errored on a
+//! `y ~ tps(x, z, k=15)` / `k=20` (and the Duchon analogues) errored on a
 //! 7x7 grid with "tie class has N distinct points but only M of the exact
 //! k-knot budget remain".
 
@@ -52,7 +52,7 @@ fn regular_grid_fits_at_standard_knot_budgets() {
     }
     let data = dataset(&points, &y);
     let cfg = gaussian_cfg();
-    for term in ["thinplate", "duchon"] {
+    for term in ["tps", "duchon"] {
         for k in [8usize, 10, 12, 15, 20, 25, 30] {
             let formula = format!("y ~ {term}(x, z, k={k})");
             fit_from_formula(&formula, &data, &cfg)
@@ -139,7 +139,7 @@ fn rotation_drift(term: &str) -> f64 {
 fn duchon_is_rotation_equivariant_on_isotropic_data() {
     // Reporter measured 0.195 drift for duchon vs 0.025 for thinplate; the
     // acceptance band is 0.06. Both must now sit far below it.
-    let tp = rotation_drift("thinplate");
+    let tp = rotation_drift("tps");
     let du = rotation_drift("duchon");
     assert!(tp < 0.06, "thinplate rotation drift {tp:.4} exceeds 0.06");
     assert!(du < 0.06, "duchon rotation drift {du:.4} exceeds 0.06");

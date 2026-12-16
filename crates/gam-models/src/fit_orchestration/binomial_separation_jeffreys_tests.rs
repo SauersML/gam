@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! Separated and rare-event binomial smooths must fit, not fail.
 //!
-//! A flat prior on the unpenalized block of `y ~ smooth(x)` (the intercept and
+//! A flat prior on the unpenalized block of `y ~ s(x)` (the intercept and
 //! the smooth's linear null-space direction) gives an improper posterior as
 //! soon as that block admits a (quasi-)separating direction, and the
 //! null-space shrinkage ridge does not cure it: REML drives the ridge's λ to 0
@@ -94,7 +94,7 @@ fn assert_certified_proper_fit(label: &str, xs: &[f64], ys: &[f64], firth: bool)
         firth,
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ smooth(x)", &ds, &cfg).unwrap_or_else(|err| {
+    let result = fit_from_formula("y ~ s(x)", &ds, &cfg).unwrap_or_else(|err| {
         panic!("{label} (firth={firth}): binomial smooth must mint a certified fit: {err}")
     });
     let StandardFitResult { fit, design, .. } = match result {

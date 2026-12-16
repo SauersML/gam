@@ -55,7 +55,7 @@ fn assert_near_separation_converges(n: usize, slope: f64, seed: u64) {
     };
 
     let t0 = std::time::Instant::now();
-    let result = fit_from_formula("y ~ smooth(x)", &ds, &cfg)
+    let result = fit_from_formula("y ~ s(x)", &ds, &cfg)
         .expect("near-separated binomial fit must not error");
     let elapsed = t0.elapsed();
 

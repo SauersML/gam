@@ -69,7 +69,7 @@ fn smooth_predictions_just_outside_training_range_stay_bounded() {
     let x_test = vec![-0.05, -0.02, 1.02, 1.05];
 
     let cases: &[(&str, &str)] = &[
-        ("smooth", "smooth(x)"),
+        ("smooth", "s(x)"),
         ("matern", "matern(x)"),
         ("duchon", "duchon(x)"),
     ];

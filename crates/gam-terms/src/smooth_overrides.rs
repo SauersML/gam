@@ -7,7 +7,7 @@
 //! patches per-term tunables (explicit center matrices, knot vectors, kernel
 //! hyperparameters) into the spec in place. The output is bit-identical to
 //! what the formula DSL would have produced for an equivalent
-//! `smooth(..., centers=..., length_scale=..., ...)` invocation —
+//! `s(..., centers=..., length_scale=..., ...)` invocation —
 //! the only difference is that user-provided `centers` arrays travel as
 //! `CenterStrategy::UserProvided(...)` rather than a data-driven strategy.
 //!

@@ -829,7 +829,7 @@ fn build_duchon_basis_uncached(
         // so carry it forward instead of rebuilding it below (#1718). This
         // halves the cold-build kernel work for explicit native-only Duchon
         // configurations (`all_disabled()`, no frozen reparam), closing their
-        // wall-time gap to `thinplate(x, z)` without changing default terms.
+        // wall-time gap to `tps(x, z)` without changing default terms.
         // The chart resolution itself lives in `duchon_resolve_radial_chart`, so
         // the ψ-derivative context resolves the IDENTICAL frame from the same
         // `(data, spec)` instead of assuming the raw `Z` (#2638).
@@ -1893,7 +1893,7 @@ fn select_thin_plate_knot_rows(
     // rotation changes which row is "lexicographically smallest", reseeding the
     // recursion at a different physical point and selecting a genuinely
     // different knot set — a 90° rotation about the centroid drifted the
-    // default `thinplate(x, z)` surface by ~2% of its range while a pure row
+    // default `tps(x, z)` surface by ~2% of its range while a pure row
     // permutation was bit-stable.
     //
     // Seed at the row nearest the data centroid instead. The centroid is

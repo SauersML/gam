@@ -142,8 +142,8 @@ gam transformation-score model.gam labelled.csv --out scores.csv
 
 The CLI and Python API share the same formula DSL:
 
-- `s(...)`, `smooth(...)`, `cyclic(...)`, `te(...)`, `ti(...)`,
-  `matern(...)`, `duchon(...)`, `thinplate(...)`, `sphere(...)`,
+- `s(...)`, `cyclic(...)`, `te(...)`, `ti(...)`, `tps(...)`,
+  `matern(...)`, `duchon(...)`, `sphere(...)`,
   `group(...)`, `linear(...)`, `bounded(...)`.
 - `link(type=...)`, `linkwiggle(...)`, `timewiggle(...)`, and
   `survmodel(...)` are formula-level configuration terms.

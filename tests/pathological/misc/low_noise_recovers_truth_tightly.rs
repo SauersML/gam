@@ -72,7 +72,7 @@ fn low_noise_smooth_truth_recovered_tightly() {
     let cases: &[(&str, &str)] = &[
         ("matern", "matern(x)"),
         ("duchon", "duchon(x)"),
-        ("smooth", "smooth(x)"),
+        ("smooth", "s(x)"),
         ("s_default", "s(x)"),
     ];
 

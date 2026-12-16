@@ -217,8 +217,8 @@ fn explicit_zero_kernel_range_or_order_is_rejected_not_read_as_auto_3764() {
     };
 
     for body in [
-        "thinplate(x1, x2, length_scale=0)",
-        "thinplate(x1, x2, length_scale=-1)",
+        "tps(x1, x2, length_scale=0)",
+        "tps(x1, x2, length_scale=-1)",
         "curv(x1, x2, centers=8, length_scale=0)",
         "curv(x1, x2, centers=8, length_scale=-0.5)",
         "mjs(x1, x2, centers=8, length_scale=0)",
@@ -253,7 +253,7 @@ fn explicit_zero_kernel_range_or_order_is_rejected_not_read_as_auto_3764() {
     assert_eq!((spec.order_s, spec.length_scale), (0.0, 0.0));
     assert!(spec.learn_length_scale);
 
-    let terms = build("thinplate(x1, x2)").expect("auto-range thin-plate smooth");
+    let terms = build("tps(x1, x2)").expect("auto-range thin-plate smooth");
     let SmoothBasisSpec::ThinPlate { spec, .. } = &terms.smooth_terms[0].basis else {
         panic!("expected a thin-plate smooth");
     };
@@ -2654,7 +2654,7 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
         ("cyclic", "cyclic(x", CYCLIC_SMOOTH_OPTION_KEYS),
         (
             "thinplate",
-            "thinplate(x, zbig",
+            "tps(x, zbig",
             THINPLATE_SMOOTH_OPTION_KEYS,
         ),
         ("matern", "matern(x, zbig", MATERN_SMOOTH_OPTION_KEYS),
@@ -5932,7 +5932,7 @@ fn categorical_column_in_a_numeric_axis_term_is_rejected() {
         "y ~ linear(g)",
         "y ~ te(x, g)",
         "y ~ s(g, bs=\"cyclic\")",
-        "y ~ thinplate(x, g)",
+        "y ~ tps(x, g)",
         "y ~ matern(g)",
     ] {
         let parsed = parse_formula(formula).expect("parse numeric-axis formula");
@@ -6362,7 +6362,7 @@ fn a_periodic_duchon_smooth_wraps_at_its_period_or_the_observed_range() {
 fn a_radial_smooth_that_cannot_wrap_says_what_can() {
     for (term, instead) in [
         ("matern(x, periodic=true)", "cyclic(x, period=<length>)"),
-        ("thinplate(x, period=8)", "cyclic(x, period=<length>)"),
+        ("tps(x, period=8)", "cyclic(x, period=<length>)"),
         ("matern(x, z, period=[8, none])", "te(x, z, period=[...])"),
         ("s(x, z, bs=tps, period=[8, none])", "te(x, z, period=[...])"),
         ("duchon(x, z, period=[8, none], power=0)", "te(x, z, period=[...])"),

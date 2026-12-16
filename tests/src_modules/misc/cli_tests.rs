@@ -1354,7 +1354,7 @@ fn required_columns_for_fit_includes_auxiliary_formula_columns() {
         PathBuf::from("train.csv"),
         PathBuf::from("model.json"),
         "y ~ x + te(pc1, pc2)",
-        "z + smooth(w)",
+        "z + s(w)",
     );
     args.slope_formula = Some("slope_x + slope_z".to_string());
     args.z_column = Some("z_anchor".to_string());
@@ -4232,9 +4232,9 @@ fn warns_for_repeated_univariate_thinplate_spatial_terms() {
     let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
 
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("2 separate 1D thinplate/tps spatial smooths"));
+    assert!(warnings[0].contains("2 separate 1D tps spatial smooths"));
     assert!(warnings[0].contains("s(pc1, bs=tps) + s(pc2, bs=tps)"));
-    assert!(warnings[0].contains("thinplate(pc1, pc2)"));
+    assert!(warnings[0].contains("tps(pc1, pc2)"));
 }
 
 #[test]
@@ -4467,7 +4467,7 @@ fn parametric_double_penalty_is_the_default_with_an_explicit_opt_out() {
 fn build_termspec_accepts_joint_thinplate_above_three_dimensions() {
     // TPS supports arbitrary dimensions via the general polyharmonic kernel
     // with auto-selected penalty order m = floor(d/2) + 1.
-    let parsed = parse_formula("y ~ thinplate(pc1, pc2, pc3, pc4, centers=6)")
+    let parsed = parse_formula("y ~ tps(pc1, pc2, pc3, pc4, centers=6)")
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
     let n = 20;
     let mut rng = 42u64;

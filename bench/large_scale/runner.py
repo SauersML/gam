@@ -672,7 +672,7 @@ def _large_scale_pc_smooth_term(spatial_basis: str, pc_count: int, centers: int)
     if spatial_basis == "duchon":
         return _large_scale_duchon_pc_term(pc_count, centers)
     if spatial_basis == "thinplate":
-        return f"thinplate({pc_cols}, centers={centers})"
+        return f"tps({pc_cols}, centers={centers})"
     if spatial_basis == "matern":
         return f"matern({pc_cols}, centers={centers})"
     raise RuntimeError(
@@ -2618,13 +2618,13 @@ def rust_formula_classification(spec: MethodSpec) -> tuple[str, str]:
     mean_terms = [
         "pgs_std",
         "sex",
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     if spec.include_sigma:
         mean_terms.append("link(type=probit)")
     sigma_terms = [
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     return "phenotype ~ " + " + ".join(mean_terms), " + ".join(sigma_terms)
@@ -2640,11 +2640,11 @@ def rust_marginal_slope_formula_classification(spec: MethodSpec, centers: int) -
     mean_terms = [
         "link(type=probit)",
         "sex",
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     slope_terms = [
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     if spec.mean_linkwiggle_knots is not None:
@@ -2733,12 +2733,12 @@ def run_rust_marginal_slope_classification(
 
 def rust_survival_marginal_slope_formula_parts(spec: MethodSpec, centers: int) -> tuple[str, str]:
     spatial = _large_scale_pc_smooth_term(spec.spatial_basis, int(spec.pc_count), centers)
-    mean_terms = ["sex", "smooth(age_entry_std)", spatial]
+    mean_terms = ["sex", "s(age_entry_std)", spatial]
     if spec.timewiggle_knots is not None:
         mean_terms.append(f"timewiggle(internal_knots={int(spec.timewiggle_knots)})")
     if spec.mean_linkwiggle_knots is not None:
         mean_terms.append(f"linkwiggle(internal_knots={int(spec.mean_linkwiggle_knots)})")
-    slope_terms = ["smooth(age_entry_std)", spatial]
+    slope_terms = ["s(age_entry_std)", spatial]
     if spec.slope_linkwiggle_knots is not None:
         slope_terms.append(
             f"linkwiggle(internal_knots={int(spec.slope_linkwiggle_knots)})"
@@ -2767,7 +2767,7 @@ def rust_survival_formula_rhs(spec: MethodSpec) -> str:
     terms = [
         "pgs_std",
         "sex",
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         pc_term,
         f"survmodel(spec=net, distribution={distribution})",
     ]

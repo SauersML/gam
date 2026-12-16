@@ -97,7 +97,7 @@ fn negative_binomial_smooth_recovers_true_mean_surface() {
     let fit = Command::new(gam::gam_binary!())
         .arg("fit")
         .arg(&train)
-        .arg("y ~ smooth(x)")
+        .arg("y ~ s(x)")
         .args(["--family", "negative-binomial"])
         .arg("--out")
         .arg(&model)

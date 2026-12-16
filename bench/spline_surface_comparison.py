@@ -68,7 +68,7 @@ def main() -> None:
         xy,
         z_obs,
         grid_xy,
-        f"z ~ thinplate(x, y, centers={centers}, double_penalty=true)",
+        f"z ~ tps(x, y, centers={centers}, double_penalty=true)",
     ).reshape(xx.shape)
     zz_mat = gamfit_surface_predict(
         xy,

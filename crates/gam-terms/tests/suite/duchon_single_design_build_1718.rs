@@ -3,14 +3,14 @@
 //! `n×k` kernel design ONCE, not twice.
 //!
 //! #1718 reported a 2-D `duchon(x, z)` fit running 1.5–2.5x slower than its own
-//! `thinplate(x, z)` on identical data with essentially identical accuracy. Both
+//! `tps(x, z)` on identical data with essentially identical accuracy. Both
 //! are isotropic polyharmonic splines with the same REML loop. Part of the
 //! avoidable work: on the branch that computes a FRESH mgcv-TPRS-style radial
 //! reparam `V` (`#1355`), the builder materialized the full un-rotated design
 //! `[K·Z | P]` (`build_duchon_basis_designwithworkspace` — a full kernel
 //! evaluation over every (data-row, center) pair) ONLY to read its realized
 //! Gram `G_c = (K·Z)ᵀ(K·Z)`, then threw that design away and materialized the
-//! design a SECOND time with `V` folded in. `thinplate(x, z)` already reuses its
+//! design a SECOND time with `V` folded in. `tps(x, z)` already reuses its
 //! single materialized `K·Z` block (`fast_ab(&kernel_constrained, &V)`) and
 //! never re-evaluates the kernel.
 //!
@@ -29,7 +29,7 @@
 //! `duchon(x, z)` from the formula front-end keeps the mass + tension operator
 //! penalties ACTIVE (the Hilbert scale), so it takes the operators-active branch
 //! which already builds the design exactly once; its remaining gap versus
-//! `thinplate(x, z)` is the collocation quadrature for those extra penalties,
+//! `tps(x, z)` is the collocation quadrature for those extra penalties,
 //! which is intended modeling work rather than redundancy. The redundant SECOND
 //! full kernel materialization this fix removes is on the operators-OFF path
 //! (e.g. `duchon(..., operators=off)` and scale-block Duchon smooths per #1561).

@@ -78,7 +78,7 @@ fn ridge_2d_truth_recovered_by_2d_families() {
         ("te_k10", "te(x1, x2, k=10)"),
         ("matern_2d", "matern(x1, x2)"),
         ("duchon_2d", "duchon(x1, x2)"),
-        ("thinplate", "thinplate(x1, x2)"),
+        ("thinplate", "tps(x1, x2)"),
     ];
     // Budget: peak ≈ 1, so 0.20 = 20% peak. Capable 2D smoothers should
     // achieve much better; this is a loose lower-bound budget.

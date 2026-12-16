@@ -163,7 +163,7 @@ fn find_auto_smooth_call(formula: &str) -> Result<Option<AutoSpan>, String> {
     Ok(None)
 }
 
-/// Find the next `s(` or `smooth(` call at or after `from`. Returns the byte
+/// Find the next `s(` call at or after `from`. Returns the byte
 /// index of the leading identifier, or `None` if there is no further match.
 fn find_smooth_call(formula: &str, from: usize) -> Option<usize> {
     let bytes = formula.as_bytes();
@@ -195,8 +195,7 @@ fn find_smooth_call(formula: &str, from: usize) -> Option<usize> {
         while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
             k += 1;
         }
-        let lower = ident.to_ascii_lowercase();
-        if (lower == "s" || lower == "smooth") && k < bytes.len() && bytes[k] == b'(' {
+        if ident.eq_ignore_ascii_case("s") && k < bytes.len() && bytes[k] == b'(' {
             return Some(start);
         }
         i = j;
@@ -750,7 +749,7 @@ mod tests {
         for (formula, present) in [
             ("y ~ s(t, type=AUTO)", true),
             ("y ~ s(t, type = 'auto')", true),
-            ("y ~ x + smooth(t, k=8, type=\"AUTO\")", true),
+            ("y ~ x + s(t, k=8, type=\"AUTO\")", true),
             ("y ~ s(t, k=8)", false),
             ("y ~ te(t, u, type=AUTO)", false),
             ("y ~ s(t, type=\nAUTO)", false),

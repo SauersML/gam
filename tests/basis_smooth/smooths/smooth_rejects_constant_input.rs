@@ -1,4 +1,4 @@
-//! `smooth(x)`, `matern(x)`, `duchon(x)`, etc., previously silently fit a
+//! `s(x)`, `matern(x)`, `duchon(x)`, etc., previously silently fit a
 //! constant predictor `x` (only one unique value) to the mean of `y`,
 //! returning identical predictions for all `x_new`. That's mathematically
 //! meaningless and a quiet bug — the user sees a "successful fit" with no
@@ -30,7 +30,7 @@ fn try_fit(formula: &str) -> Result<(), String> {
 fn smooth_on_constant_column_errors_with_clear_message() {
     init_parallelism();
     let formulas = &[
-        "y ~ smooth(x)",
+        "y ~ s(x)",
         "y ~ s(x)",
         "y ~ matern(x)",
         "y ~ duchon(x)",

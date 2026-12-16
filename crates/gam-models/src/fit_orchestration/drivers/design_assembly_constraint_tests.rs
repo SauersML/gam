@@ -755,7 +755,7 @@ fn freeze_term_collection_handles_thin_plate_auto_promotion_to_duchon() {
         random_effect_terms: vec![],
         smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
-            name: "thinplate(pc1, pc2, pc3, pc4, pc5)".to_string(),
+            name: "tps(pc1, pc2, pc3, pc4, pc5)".to_string(),
             basis: SmoothBasisSpec::ThinPlate {
                 feature_cols: vec![0, 1, 2, 3, 4],
                 spec: ThinPlateBasisSpec {

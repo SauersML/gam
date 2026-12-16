@@ -174,7 +174,7 @@ fn cyclic_duchon_centers_80_fit_stays_within_envelope() {
     let y_truth_test: Vec<f64> = clean_test.column(2).to_vec();
 
     let cases: &[(&str, &str)] = &[
-        ("thinplate", "thinplate(ct, st)"),
+        ("thinplate", "tps(ct, st)"),
         ("matern", "matern(ct, st)"),
         ("duchon default", "duchon(ct, st)"),
         ("duchon 80", "duchon(ct, st, centers=80)"),

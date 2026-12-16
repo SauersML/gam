@@ -67,7 +67,7 @@ fn symmetric_data_yields_symmetric_predictions() {
     let cases: &[(&str, &str)] = &[
         ("matern", "matern(x)"),
         ("duchon", "duchon(x)"),
-        ("smooth", "smooth(x)"),
+        ("smooth", "s(x)"),
     ];
 
     let mut violations = Vec::<String>::new();

@@ -102,6 +102,12 @@ pub(crate) const SPHERE_METHODS: &[RemovedSpelling] = &[
 
 /// Formula term functions.
 pub(crate) const TERM_FUNCTIONS: &[RemovedSpelling] = &[
+    ("smooth", "s"),
+    ("thinplate", "tps"),
+    ("thin_plate", "tps"),
+    ("sos", "sphere"),
+    ("spherical", "sphere"),
+    ("s2", "sphere"),
     ("constrain", "linear"),
     ("constraint", "linear"),
     ("box", "linear"),

@@ -44,7 +44,7 @@ fn gaussian_smooth_fit_exposes_conditional_covariance() {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ smooth(x)", &data, &cfg).expect("gaussian fit ok");
+    let result = fit_from_formula("y ~ s(x)", &data, &cfg).expect("gaussian fit ok");
     let FitResult::Standard(fit) = result else {
         panic!("expected standard fit")
     };

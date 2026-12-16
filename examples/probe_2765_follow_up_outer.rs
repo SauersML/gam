@@ -191,7 +191,7 @@ fn main() {
     //   dynamic — the shipped fixture's shape, with the margin
     //   static  — the same shape WITHOUT the margin (the control that showed
     //             the refusal is not the margin's)
-    //   smooth  — a marginal formula carrying a penalized `smooth(x)` and the
+    //   smooth  — a marginal formula carrying a penalized `s(x)` and the
     //             DEFAULT linear baseline, which is the shape every passing
     //             survival marginal-slope fixture in the tree uses, plus the
     //             margin. If this converges, the refusal belongs to the
@@ -203,7 +203,7 @@ fn main() {
 
     let (data, times, _scores) = build_dataset(n, smooth_arm);
     let formula = if smooth_arm {
-        "Surv(time, event) ~ smooth(x)"
+        "Surv(time, event) ~ s(x)"
     } else {
         "Surv(time, event) ~ 1"
     };

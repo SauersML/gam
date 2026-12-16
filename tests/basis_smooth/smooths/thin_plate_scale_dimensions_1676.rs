@@ -204,7 +204,7 @@ fn thin_plate_without_scale_dimensions_stays_canonical_thin_plate() {
 /// is a `gamfit.fit(..., scale_dimensions=True)` on a strongly anisotropic
 /// surface (fast in `x1`, near-linear in `x2`) that came back *bit-for-bit
 /// identical* to the default fit (`max|pred_on − pred_off| = 0.000e+00`) for
-/// `thinplate(...)` while `duchon()`/`matern()` changed materially.
+/// `tps(...)` while `duchon()`/`matern()` changed materially.
 ///
 /// This test reproduces that at the Rust core behind the kwarg
 /// (`enable_scale_dimensions` → `fit_term_collection_forspec`): the same 2-D

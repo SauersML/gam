@@ -1447,14 +1447,14 @@ type SmoothForm = (SmoothKind, Option<&'static str>, usize, usize);
 fn smooth_form(name: &str) -> Option<SmoothForm> {
     const ANY: usize = usize::MAX;
     Some(match name {
-        "s" | "smooth" => (SmoothKind::S, None, 1, ANY),
+        "s" => (SmoothKind::S, None, 1, ANY),
         "te" => (SmoothKind::Te, None, 2, ANY),
         "t2" => (SmoothKind::T2, None, 2, ANY),
         "ti" => (SmoothKind::Ti, None, 2, ANY),
         "fs" => (SmoothKind::S, Some("fs"), 2, 2),
         "sz" => (SmoothKind::S, Some("sz"), 2, 2),
-        "tps" | "thinplate" | "thin_plate" => (SmoothKind::S, Some("tps"), 2, ANY),
-        "sphere" | "sos" | "spherical" | "s2" => (SmoothKind::S, Some("sphere"), 2, 2),
+        "tps" => (SmoothKind::S, Some("tps"), 2, ANY),
+        "sphere" => (SmoothKind::S, Some("sphere"), 2, 2),
         "cyclic" => (SmoothKind::S, Some("cyclic"), 1, ANY),
         "matern" => (SmoothKind::S, Some("matern"), 1, ANY),
         "duchon" => (SmoothKind::S, Some("duchon"), 1, ANY),
@@ -1669,11 +1669,10 @@ fn parse_term(raw: &str) -> Result<FormulaPart, String> {
             return Err(format!(
                 "unknown term function `{name}` in '{raw}'. A formula has no functions of a \
                  column such as log(x) or I(x^2): compute the column in the data and use its \
-                 name, or use s(x). Supported: s()/smooth(), te(), t2(), ti(), fs(), sz(), \
-                 tps()/thinplate()/thin_plate(), cyclic(), matern(), duchon(), \
-                 sphere()/sos()/spherical()/s2(), mjs(), curv(), pca(), linear(), nonnegative(), \
-                 nonpositive(), bounded(), group(), factor(), slope(), linkwiggle(), \
-                 timewiggle(), link(), survmodel()"
+                 name, or use s(x). Supported: s(), te(), t2(), ti(), fs(), sz(), tps(), \
+                 cyclic(), matern(), duchon(), sphere(), mjs(), curv(), pca(), linear(), \
+                 nonnegative(), nonpositive(), bounded(), group(), factor(), slope(), \
+                 linkwiggle(), timewiggle(), link(), survmodel()"
             ));
         }
     })
