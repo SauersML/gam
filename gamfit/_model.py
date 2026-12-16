@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterator, Literal, Sequence, cast, overload
 
@@ -33,11 +34,8 @@ from ._survival import (
     term_blocks_for_model,
 )
 from ._tables import (
-    detect_table_kind,
     normalize_table,
-    numpy_table_width,
     restore_output_table,
-    table_columns,
 )
 
 
@@ -55,18 +53,14 @@ class AffineDesign:
     covariance definition remains separately optional: an unavailable
     smoothing-corrected covariance is never replaced by a conditional one.
 
-    ``eta_gradient`` is ``d eta / d coefficients`` in that same frame, and it --
-    not ``matrix`` -- is what pairs with the covariances::
+    ``matrix`` is also ``d eta / d coefficients``, so it pairs with the
+    covariances::
 
-        eta_variance = np.einsum("ij,jk,ik->i", a.eta_gradient, V, a.eta_gradient)
+        eta_variance = np.einsum("ij,jk,ik->i", a.matrix, V, a.matrix)
 
-    The two are the SAME array whenever the fitted predictor is linear in its
-    coefficients (``coefficient_frame == "full"``). They differ for a
-    ``link_wiggle_joint`` fit: the warp basis is evaluated at an index that
-    itself moves with the mean coefficients, so ``matrix`` reproduces the
-    fitted ``eta`` exactly while ``eta_gradient`` carries the extra warp slope
-    on the mean block. Using ``matrix`` for variance there would silently
-    disagree with the standard errors :meth:`Model.predict` reports.
+    That holds for a ``link_wiggle_joint`` fit too: the fit holds the index of
+    its warp basis fixed, so the predictor is linear in the joint coefficients.
+    ``eta_gradient`` is the same array under a second name.
     """
 
     offset: NDArray[np.float64]
@@ -169,10 +163,10 @@ class Model:
             (``pandas.DataFrame``, ``pyarrow.Table``, ``polars.DataFrame``,
             ``dict`` of columns, ``list`` of record dicts, ...). Columns must
             cover every predictor referenced by the fitted formula. A 2-D
-            NumPy array is positional: a model fitted from an array reads its
-            columns as ``x0, x1, ...``; a model fitted from a named table binds
-            them to its predictor columns in training-table order, and needs
-            exactly that many columns.
+            NumPy array or a list of rows is positional: a model fitted from
+            one reads its columns as ``x0, x1, ...``; a model fitted from a
+            named table binds them to its predictor columns in training-table
+            order, and needs exactly that many columns.
         interval : float, "conformal", or None, default None
             Single uncertainty knob. ``None`` returns the point prediction(s)
             only. A float in ``(0, 1)`` (e.g. ``0.95``) requests the full
@@ -352,16 +346,12 @@ class Model:
         required = rust_module().required_model_columns(self._prediction_model, False)
         if required is not None and id_column is not None:
             required = sorted(set(required) | {id_column})
-        positional_headers = None
-        if detect_table_kind(data) == "numpy":
-            try:
-                positional_headers = rust_module().positional_prediction_headers(
-                    self._prediction_model, numpy_table_width(data)
-                )
-            except Exception as exc:
-                raise map_exception(exc) from exc
         headers, rows, table_kind = normalize_table(
-            data, required_columns=required, positional_headers=positional_headers
+            data,
+            required_columns=required,
+            positional_headers=partial(
+                rust_module().positional_prediction_headers, self._prediction_model
+            ),
         )
         row_ids = extract_row_ids(headers, rows, id_column)
         # interval='conformal' runs the gam_predict::conformal_routes column
@@ -1224,12 +1214,9 @@ class Model:
         In both cases, ``offset + matrix @ coefficients`` reproduces the fitted
         linear predictor. Available conditional, smoothing-corrected, and
         frequentist covariances are returned separately in the same frame, and
-        ``eta_gradient @ covariance @ eta_gradient.T`` includes all cross-block
-        terms. ``eta_gradient`` is the same array as ``matrix`` for the
-        ``"full"`` frame and carries the extra warp slope for
-        ``"link_wiggle_joint"``; see :class:`AffineDesign`. Scan-routed and
-        coupled multi-surface models have no finite single-frame affine
-        representation and are rejected explicitly.
+        ``matrix @ covariance @ matrix.T`` includes all cross-block terms.
+        Scan-routed and coupled multi-surface models have no finite
+        single-frame affine representation and are rejected explicitly.
         """
         headers, rows, _ = normalize_table(data)
         try:

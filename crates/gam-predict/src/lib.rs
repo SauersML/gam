@@ -58,7 +58,7 @@ use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_linalg::utils::predict_gam_dimension_mismatch_message;
 use gam_math::probability::{is_binomial_trial_count, normal_cdf};
 use gam_models::family_runtime::{
-    FamilyStrategy, ResolvedFamilyStrategy, strategy_for_family, strategy_for_spec,
+    ResolvedFamilyStrategy, strategy_for_family, strategy_for_spec,
     strategy_from_fit,
 };
 use gam_models::inference::model::{
@@ -921,102 +921,20 @@ where
     Ok(local[0][0].mapv(|v| v.max(0.0).sqrt()))
 }
 
-#[derive(Clone, Copy)]
-struct LinkWiggleGradientLayout {
-    p_main: usize,
-    p_total: usize,
-    wiggle_col_start: usize,
-}
-
-/// Rows of `∂η/∂β` for a fitted link-wiggle predictor, in the joint
+/// `[X, B(u)]`: the design of a standard link-wiggle fit in its joint
 /// `[Mean, LinkWiggle]` coefficient frame.
 ///
-/// The fitted predictor is `η = X·β_m + offset + B(u)·β_w`, and the warp index
-/// is `u = X·β_m + offset + X·s` (#2141) — so `u` itself moves with `β_m` and
-/// the chain rule gives
-///
-/// ```text
-/// ∂η/∂β_m = diag(1 + B'(u)·β_w) · X = diag(dq/dq0) · X
-/// ∂η/∂β_w = B(u)
-/// ```
-///
-/// The joint VALUE operator `[X, B(u)]` reproduces `η̂` exactly at the fitted
-/// coefficients but is NOT this derivative: its Mean block is missing the warp
-/// slope `dq/dq0`. Pairing the value operator with a coefficient covariance
-/// therefore mis-states `Var(η)` by exactly that factor, so the standard-error
-/// path and the public affine export must share ONE gradient authority — this
-/// function. `runtime.design` and `runtime.derivative_q0` are both evaluated at
-/// the frozen index, so the value block returned here is bit-identical to the
-/// `B(u)` the value operator carries.
-fn link_wiggle_eta_gradient_rows(
-    design_rows: &Array2<f64>,
-    warp_index_rows: &Array1<f64>,
+/// The fit held the warp index `u` fixed (#2141), so its predictor
+/// `η = X·β + offset + B(u)·β_w` is linear in the joint coefficients. This one
+/// matrix is therefore its value operator and its derivative, and the operator
+/// the fit's covariances belong to.
+fn frozen_warp_design(
     runtime: &SavedLinkWiggleRuntime,
-    layout: LinkWiggleGradientLayout,
-) -> Result<Array2<f64>, String> {
-    let p_w = runtime.beta.len();
-    let rows_in_chunk = warp_index_rows.len();
-    if design_rows.nrows() != rows_in_chunk {
-        return Err(format!(
-            "link-wiggle eta gradient: mean design has {} rows but the warp index has {rows_in_chunk}",
-            design_rows.nrows()
-        ));
-    }
-    if design_rows.ncols() != layout.p_main {
-        return Err(format!(
-            "link-wiggle eta gradient: mean design has {} columns but the Mean block has {}",
-            design_rows.ncols(),
-            layout.p_main
-        ));
-    }
-    if layout.wiggle_col_start + p_w != layout.p_total {
-        return Err(format!(
-            "link-wiggle eta gradient: wiggle block [{}, {}) does not fill the {}-wide joint frame",
-            layout.wiggle_col_start,
-            layout.wiggle_col_start + p_w,
-            layout.p_total
-        ));
-    }
-    let wiggle_design = runtime.design(warp_index_rows)?;
-    let dq_dq0 = runtime.derivative_q0(warp_index_rows)?;
-    let mut grad = Array2::<f64>::zeros((rows_in_chunk, layout.p_total));
-    for i in 0..rows_in_chunk {
-        let dqi = dq_dq0[i];
-        for j in 0..layout.p_main {
-            grad[[i, j]] = dqi * design_rows[[i, j]];
-        }
-    }
-    grad.slice_mut(ndarray::s![
-        ..,
-        layout.wiggle_col_start..layout.wiggle_col_start + p_w
-    ])
-    .assign(&wiggle_design);
-    Ok(grad)
-}
-
-fn link_wiggle_eta_se_from_backend(
-    backend: &PredictionCovarianceBackend<'_>,
-    n_rows: usize,
-    design: &DesignMatrix,
-    q0_base: &Array1<f64>,
-    runtime: &SavedLinkWiggleRuntime,
-    layout: LinkWiggleGradientLayout,
-    dimension_label: &str,
-) -> Result<Array1<f64>, EstimationError> {
-    if backend.nrows() != layout.p_total {
-        return Err(EstimationError::InvalidInput(format!(
-            "{dimension_label}: expected parameter dimension {}, got {}",
-            layout.p_total,
-            backend.nrows()
-        )));
-    }
-    linear_predictor_se_from_backend(backend, n_rows, |rows| {
-        let q0_chunk = q0_base.slice(ndarray::s![rows.clone()]).to_owned();
-        let x_main = design_row_chunk(design, rows)?;
-        Ok(vec![link_wiggle_eta_gradient_rows(
-            &x_main, &q0_chunk, runtime, layout,
-        )?])
-    })
+    input: &PredictInput,
+) -> Result<DesignMatrix, EstimationError> {
+    let index = runtime.frozen_index(&input.design, &input.offset)?;
+    let warp = DesignMatrix::from(runtime.design(&index)?);
+    DesignMatrix::hstack(vec![input.design.clone(), warp]).map_err(EstimationError::InvalidInput)
 }
 
 fn padded_design_standard_errors_from_backend(
@@ -1485,7 +1403,7 @@ fn eta_standard_errors_from_backend(
 /// the cached `d1` array instead of re-evaluating the (often nonlinear)
 /// inverse-link jet a second time.
 fn inverse_link_mean_and_d1(
-    strategy: &(dyn FamilyStrategy + Sync),
+    strategy: &ResolvedFamilyStrategy,
     eta: ndarray::ArrayView1<'_, f64>,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -1808,7 +1726,7 @@ fn predict_gam_posterior_mean_from_backend(
     beta: ArrayView1<'_, f64>,
     offset: ArrayView1<'_, f64>,
     backend: &PredictionCovarianceBackend<'_>,
-    strategy: &(dyn FamilyStrategy + Sync),
+    strategy: &ResolvedFamilyStrategy,
     label: &str,
 ) -> Result<PredictPosteriorMeanResult, EstimationError> {
     if x.ncols() != beta.len() {
@@ -2998,7 +2916,10 @@ where
     let z_lower_per_row = Array1::<f64>::from_elem(n_rows, z_central);
     let z_upper_per_row = Array1::<f64>::from_elem(n_rows, z_central);
     let (eta_lower, eta_upper) = if let Some(fit) = constrained_fit {
-        constrained_linear_predictor_intervals(fit, &x, offset, level, requested_mode)?
+        // The truncated law is normal. It gets the tails that `z_central` cuts off the normal, so a
+        // bound out of reach leaves the interval of the free fit.
+        let normal_level = 1.0 - 2.0 * gam_math::probability::normal_cdf(-z_central);
+        constrained_linear_predictor_intervals(fit, &x, offset, normal_level, requested_mode)?
     } else {
         (
             Array1::from_iter(
@@ -4941,6 +4862,55 @@ mod tests {
             pred.eta_upper[0],
             expected_upper
         );
+    }
+
+    /// A bound out of reach is no information. Such a fit took the normal quantile where the free
+    /// one takes Student's: 12 % too narrow on the ten residual degrees of freedom here.
+    #[test]
+    fn a_bound_out_of_reach_keeps_the_interval_of_the_free_fit() {
+        use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
+        let noise = [0.3, -0.2, 0.1, 0.4, -0.5, 0.2, -0.1, -0.3, 0.5, 0.0, -0.4, 0.1];
+        let records = (0..12)
+            .map(|row| {
+                let x = row as f64 / 11.0;
+                vec![(x + noise[row]).to_string(), x.to_string()].into()
+            })
+            .collect();
+        let columns = ["y", "x"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(columns, records)
+            .expect("encode twelve rows");
+        let config = FitConfig { family: Some("gaussian".to_string()), ..FitConfig::default() };
+        let options = PredictUncertaintyOptions {
+            confidence_level: 0.95,
+            covariance_mode: InferenceCovarianceMode::Conditional,
+            includeobservation_interval: false,
+            ..PredictUncertaintyOptions::default()
+        };
+        let [free, bounded] = ["", "min=-100, max=100, "].map(|bounds| {
+            let formula = format!("y ~ linear(x, {bounds}double_penalty=false)");
+            let Ok(FitResult::Standard(fitted)) = fit_from_formula(&formula, &data, &config) else {
+                panic!("`{formula}` is a standard Gaussian fit");
+            };
+            let fit = &fitted.fit;
+            let geometry = fit.geometry.as_ref();
+            assert_eq!(
+                geometry.is_some_and(|geometry| geometry.constrained_posterior.is_some()),
+                !bounds.is_empty(),
+            );
+            let family = fit.likelihood_family.clone().expect("the fit names its family");
+            let offset = Array1::zeros(12);
+            let design = fitted.design.design.clone();
+            predict_gamwith_uncertainty(design, fit.beta.view(), offset.view(), family, fit, &options)
+                .expect("an interval at the fitted rows")
+        });
+        for (free, bounded) in [
+            (&free.mean_lower, &bounded.mean_lower),
+            (&free.mean_upper, &bounded.mean_upper),
+        ] {
+            for (free, bounded) in free.iter().zip(bounded) {
+                assert!((free - bounded).abs() < 1e-8, "free {free}, bounded {bounded}");
+            }
+        }
     }
 
     #[test]
