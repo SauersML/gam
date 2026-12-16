@@ -1233,6 +1233,7 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
         (array![[2.0], [2.0], [2.0], [2.0]], 1),
         (array![[0.2, 0.8], [0.4, 0.6], [0.7, 0.3], [0.9, 0.1]], 1),
         (array![[0.2], [0.4], [0.7], [0.9]], 0),
+        (array![[2e-17], [4e-17], [7e-17], [9e-17]], 0),
     ] {
         let mut baseline_spec = spec.clone();
         baseline_spec.baseline_theta_tangents = Some(Arc::new(SurvivalBaselineThetaTangents {
