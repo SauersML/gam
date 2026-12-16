@@ -762,10 +762,6 @@ impl OuterObjective for ReleasableSeed<'_> {
         self.inner.outer_domain_lower_bound()
     }
 
-    fn outer_device_admission(&self) -> Option<gam_gpu::policy::RemlOuterAdmission> {
-        self.inner.outer_device_admission()
-    }
-
     fn reactive_domain_scalar_contract(
         &self,
     ) -> Result<Option<crate::continuation_path::ContinuationScalarContract>, EstimationError> {

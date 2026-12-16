@@ -8,7 +8,6 @@
 
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
-use gam_linalg::matrix::symmetrize_in_place;
 use crate::interval_reference::IntervalReference;
 use gam_math::quantile::quantile_from_sorted;
 use gam_solve::estimate::UnifiedFitResult;
@@ -461,65 +460,42 @@ fn pointwise_standard_errors(
     contrast_design: ArrayView2<'_, f64>,
     covariance: ArrayView2<'_, f64>,
 ) -> Result<Array1<f64>, EffectError> {
-    let p = covariance.nrows();
     let mut se = Array1::<f64>::zeros(contrast_design.nrows());
-    let mut product = vec![0.0_f64; p];
-    for (row_index, row) in contrast_design.rows().into_iter().enumerate() {
-        product.fill(0.0);
-        for covariance_row in 0..p {
-            for column in 0..p {
-                product[covariance_row] += covariance[[covariance_row, column]] * row[column];
+    for (row, se) in contrast_design.rows().into_iter().zip(&mut se) {
+        let variance = row.dot(&covariance.dot(&row));
+        if variance < 0.0 {
+            // The products cancel from `|c| |V| |c|'`, whatever is left of them.
+            let loading = row.mapv(f64::abs);
+            let scale = loading.dot(&covariance.mapv(f64::abs).dot(&loading));
+            let tolerance = roundoff_tolerance(scale, covariance.nrows());
+            if variance < -tolerance {
+                return Err(EffectError::IndefiniteCovariance {
+                    matrix: "projected curve covariance",
+                    minimum_eigenvalue: variance,
+                    tolerance,
+                });
             }
         }
-        let variance = row
-            .iter()
-            .zip(&product)
-            .map(|(&loading, &projected)| loading * projected)
-            .sum::<f64>();
-        let scale = row
-            .iter()
-            .zip(&product)
-            .map(|(&loading, &projected)| (loading * projected).abs())
-            .sum::<f64>();
-        let tolerance = roundoff_tolerance(scale, p);
-        if variance < -tolerance {
-            return Err(EffectError::IndefiniteCovariance {
-                matrix: "projected curve covariance",
-                minimum_eigenvalue: variance,
-                tolerance,
-            });
-        }
-        se[row_index] = variance.max(0.0).sqrt();
+        *se = variance.max(0.0).sqrt();
     }
     Ok(se)
 }
 
+/// `C F` with `V = F F'`, a factor of `C V C'`. Forming `C V C'` and factoring that
+/// would leave the rounding of `|C| |V| |C|'` in its spectrum, which for a
+/// contrast of nearly equal rows is far above the spectrum itself.
 fn simultaneous_curve_factor(
     contrast_design: ArrayView2<'_, f64>,
     covariance: ArrayView2<'_, f64>,
 ) -> Result<Array2<f64>, EffectError> {
-    if covariance.nrows() <= contrast_design.nrows() {
-        let coefficient_eigen = psd_eigendecomposition(covariance, "coefficient covariance")?;
-        let coefficient_factor = covariance_factor(&coefficient_eigen);
-        let factor = contrast_design.dot(&coefficient_factor);
-        if factor.iter().any(|value| !value.is_finite()) {
-            return Err(EffectError::NonFiniteInput {
-                input: "projected curve factor",
-            });
-        }
-        return Ok(factor);
-    }
-
-    let mut curve_covariance = contrast_design.dot(&covariance).dot(&contrast_design.t());
-    if curve_covariance.iter().any(|value| !value.is_finite()) {
+    let eigen = psd_eigendecomposition(covariance, "coefficient covariance")?;
+    let factor = contrast_design.dot(&covariance_factor(&eigen));
+    if factor.iter().any(|value| !value.is_finite()) {
         return Err(EffectError::NonFiniteInput {
-            input: "projected curve covariance",
+            input: "projected curve factor",
         });
     }
-    symmetrize_in_place(&mut curve_covariance);
-    let curve_eigen =
-        psd_eigendecomposition(curve_covariance.view(), "projected curve covariance")?;
-    Ok(covariance_factor(&curve_eigen))
+    Ok(factor)
 }
 
 fn validate_inputs(
@@ -874,6 +850,26 @@ mod tests {
         assert_abs_diff_eq!(first.se[1], 1.0, epsilon = 1e-14);
         assert_eq!(first.se[2], 0.0);
         assert!(first.critical.is_finite());
+    }
+
+    /// Five contrasts in a plane that removes a shared variance of `10¹²`. The
+    /// rounding of `C V C'` leaves an eigenvalue of `−4·10⁻⁹` where the largest is
+    /// about six, so factoring that matrix refused the band as indefinite.
+    #[test]
+    fn a_contrast_that_cancels_a_large_shared_variance_keeps_its_spread() {
+        let covariance =
+            Array2::from_shape_fn((6, 6), |(i, j)| 1.0e12 + f64::from(u8::from(i == j)));
+        let loadings = [(0.1, 0.3), (0.7, -0.2), (-0.4, 0.9), (0.6, 0.35), (1.1, -0.8)];
+        let contrast = Array2::from_shape_fn((loadings.len(), 6), |(row, column)| {
+            let (a, b) = loadings[row];
+            [a, -a, b, -b, 0.0, 0.0][column]
+        });
+        let factor = simultaneous_curve_factor(contrast.view(), covariance.view()).unwrap();
+        let se = factor_standard_errors(&factor);
+        for (row, &se) in contrast.rows().into_iter().zip(&se) {
+            // The unit eigenvalues carry the rounding of `6·10¹²`, about `10⁻³`.
+            assert_abs_diff_eq!(se, row.dot(&row).sqrt(), epsilon = 1.0e-2);
+        }
     }
 
     #[test]

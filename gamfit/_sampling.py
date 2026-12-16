@@ -1,4 +1,4 @@
-"""Posterior draws from gamfit's NUTS / Laplace sampler.
+"""Posterior draws from gamfit's HMC and Laplace samplers.
 
 Numpy-first surface: the raw ``(n_draws, n_coeffs)`` matrix is exposed as a
 numpy array; every derived statistic dispatches to the Rust engine. Python
@@ -105,9 +105,8 @@ class PosteriorSamples:
     def shape(self) -> tuple[int, int]: return (self.n_draws, self.n_coeffs)
     @property
     def is_exact(self) -> bool:
-        """Whether the draws target the exact posterior (NUTS, Polya-Gamma
-        Gibbs, Polya-Gamma Gibbs with a Jeffreys Metropolis step) rather than
-        a Gaussian approximation of it (any Laplace form). Decided by the
+        """Whether the draws target the exact posterior (HMC) rather than a
+        Gaussian approximation of it (any Laplace form). Decided by the
         sampler that ran, not by the model class."""
         return self.exact
 

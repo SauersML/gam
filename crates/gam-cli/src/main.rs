@@ -38,7 +38,7 @@ pub(crate) use gam::inference::model::{
 pub(crate) use gam::inference::model_payload_builders::{
     StandardPayloadInputs,
     apply_request_metadata,
-    assemble_residual_cascade_payload, assemble_spline_scan_payload, assemble_standard_payload,
+    assemble_residual_cascade_payload, assemble_standard_payload,
     };
 
 pub(crate) use gam_predict::input::{

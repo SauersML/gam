@@ -417,8 +417,6 @@ fn saved_standard_payload_carries_no_per_row_training_data() {
     let small = fit_at(small_rows);
     let large = fit_at(large_rows);
 
-    // Two smooths, so the single-smooth spline-scan path is not taken and the
-    // payload is the standard one that carries the conformal penalty.
     let conformal = large
         .get("full_conformal")
         .and_then(serde_json::Value::as_object)
@@ -1954,13 +1952,13 @@ fn workflow_survival_marginal_slope_routes_slope_linkwiggle_into_score_warp_only
     assert!(
         inference_notes
             .iter()
-            .any(|note| note.contains("link-deviation block")),
+            .any(|note| note.contains("bends the link")),
         "workflow notes should mention main-formula linkwiggle routing"
     );
     assert!(
         inference_notes
             .iter()
-            .any(|note| note.contains("score-warp block")),
+            .any(|note| note.contains("bends the score")),
         "workflow notes should mention slope_formula linkwiggle routing"
     );
 }
@@ -3853,9 +3851,8 @@ fn monotone_parity_dataset() -> Dataset {
 /// with the CLI's request-specific inputs and asserts the resulting options are
 /// byte-for-byte identical (Debug form, since `FitOptions` is not `PartialEq`)
 /// to the options `materialize` actually puts on the `StandardFitRequest`.
-/// Before #1196 the CLI used `tol: 1e-6` / `skip_rho_posterior_inference:
-/// false` while the formula path used `1e-10`/`true`, so this would have
-/// diverged — the exact class of defect #1191 exposed.
+/// Before #1196 the CLI used `tol: 1e-6` while the formula path used `1e-10`,
+/// so this would have diverged — the exact class of defect #1191 exposed.
 #[test]
 fn issue_1196_cli_and_formula_standard_fit_options_match() {
     let data = monotone_parity_dataset();
@@ -3885,12 +3882,8 @@ fn issue_1196_cli_and_formula_standard_fit_options_match() {
         "CLI and formula entry points must build identical standard FitOptions (#1196)"
     );
 
-    // The policy fields that diverged pre-#1196 are now the single-sourced
-    // canonical values for BOTH paths.
-    assert!(
-        request.options.skip_rho_posterior_inference,
-        "canonical formula/CLI policy skips the live-rho posterior path"
-    );
+    // The tolerance that diverged pre-#1196 is now the single-sourced canonical
+    // value for BOTH paths.
     assert_eq!(
         request.options.tol, 1e-10,
         "canonical outer-REML tolerance is the gam#893 value, not the stale CLI 1e-6"

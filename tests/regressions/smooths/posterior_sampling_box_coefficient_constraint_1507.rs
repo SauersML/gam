@@ -100,7 +100,6 @@ fn slope_draws(
     let cfg = NutsConfig {
         n_samples: 1500,
         seed: 1507,
-        ..NutsConfig::for_dimension(p)
     };
     let result = sample_saved_model(
         model,
