@@ -6614,6 +6614,28 @@ impl UnifiedFitResult {
         }
     }
 
+    /// The optimizer's mode, where the curvature and the working residual were
+    /// taken, and the solution `c` of `H·c = XᵀWz`, both measured from the
+    /// gauge's shift as [`Self::beta_from_gauge_shift`] is.
+    ///
+    /// Both are that vector on a free fit. Under inequality constraints `beta` is
+    /// the truncated posterior's mean, `H` times the mode misses `XᵀWz` by the
+    /// multipliers, and `c` is the posterior's ambient centre.
+    pub fn mode_and_working_solution(
+        &self,
+    ) -> Result<[std::borrow::Cow<'_, Array1<f64>>; 2], String> {
+        if let Some(geometry) = self.geometry.as_ref()
+            && let Some(constrained) = geometry.constrained_posterior.as_ref()
+        {
+            let lift = |theta: &Array1<f64>| {
+                std::borrow::Cow::Owned(geometry.coefficient_gauge.t_full.dot(theta))
+            };
+            return Ok([lift(&constrained.mode), lift(constrained.unconstrained_center()?)]);
+        }
+        let beta = self.beta_from_gauge_shift()?;
+        Ok([beta.clone(), beta])
+    }
+
     fn active_quadratic_form_in_saved_frame<'a>(
         &self,
         form: &'a Array2<f64>,

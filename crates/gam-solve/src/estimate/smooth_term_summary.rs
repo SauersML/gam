@@ -50,7 +50,7 @@ use crate::model_types::result_types::UnifiedFitResult;
 use gam_terms::basis::{BasisMetadata, PenaltySource};
 use gam_terms::inference::random_effect_test::RandomEffectTestOutcome;
 use gam_terms::inference::smooth_score_test::{
-    ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
+    ScoreTestScale, SmoothScoreTestInput, smooth_score_test_at_working_score,
 };
 use gam_terms::inference::smooth_test::SmoothTestResult;
 use gam_terms::smooth::{
@@ -260,8 +260,10 @@ pub fn smooth_term_summary_rows(
 
 /// The fit-level inputs of the smooth score test, shared by every term.
 struct ScoreTestFit<'a> {
-    /// `β̂ − a`: the fitted coefficients measured from the penalty's centre.
-    beta: std::borrow::Cow<'a, ndarray::Array1<f64>>,
+    /// The mode, measured from the penalty's centre `a`.
+    mode: std::borrow::Cow<'a, ndarray::Array1<f64>>,
+    /// `b = XᵀWz` at that mode.
+    working_score: ndarray::Array1<f64>,
     penalized_hessian: std::borrow::Cow<'a, Array2<f64>>,
     weighted_gram: std::borrow::Cow<'a, Array2<f64>>,
     scale: ScoreTestScale,
@@ -282,13 +284,12 @@ impl<'a> ScoreTestFit<'a> {
         };
         let penalized_hessian = saved(fit.saved_frame_penalized_hessian())?;
         let weighted_gram = saved(fit.saved_frame_weighted_gram())?;
-        // The score is read off `b = H·β` through the stationarity identity
-        // `H·β = XᵀWz`. Every penalty is centred at the origin, so the
-        // identity holds at every converged fit (gam#3443); under an affine
-        // gauge the origin is the shift (gam#3346).
-        let beta = fit
-            .beta_from_gauge_shift()
+        // Every penalty is centred at the origin (gam#3443), which under an
+        // affine gauge is the shift (gam#3346).
+        let [mode, solution] = fit
+            .mode_and_working_solution()
             .map_err(|_| SmoothPValueUnavailable::FitCurvatureUnavailable)?;
+        let working_score = penalized_hessian.dot(&*solution);
         // A known scale is the fit's; an estimated one is re-estimated from the
         // full model's unpenalized residual, which the fit's working residual
         // carries (gam#3832). Both are fit-owned, so no presentation surface
@@ -304,7 +305,7 @@ impl<'a> ScoreTestFit<'a> {
                     .map_err(|_| SmoothPValueUnavailable::DispersionUnavailable)?,
             }
         };
-        Ok(Self { beta, penalized_hessian, weighted_gram, scale })
+        Ok(Self { mode, working_score, penalized_hessian, weighted_gram, scale })
     }
 
     /// The score test of one smooth term against its active structural
@@ -339,14 +340,17 @@ impl<'a> ScoreTestFit<'a> {
             }
             structural_penalties.push(matrix);
         }
-        smooth_score_test(SmoothScoreTestInput {
-            beta: self.beta.view(),
-            penalized_hessian: &self.penalized_hessian,
-            weighted_gram: &self.weighted_gram,
-            coeff_range,
-            structural_penalties: &structural_penalties,
-            scale: self.scale,
-        })
+        smooth_score_test_at_working_score(
+            SmoothScoreTestInput {
+                beta: self.mode.view(),
+                penalized_hessian: &self.penalized_hessian,
+                weighted_gram: &self.weighted_gram,
+                coeff_range,
+                structural_penalties: &structural_penalties,
+                scale: self.scale,
+            },
+            self.working_score.view(),
+        )
         .map_err(SmoothPValueUnavailable::from)
     }
 }
