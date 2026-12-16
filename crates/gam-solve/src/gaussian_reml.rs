@@ -727,12 +727,7 @@ pub fn gaussian_reml_fit_blocks_exact(
 
     let n_effective = effective_observation_count(weight.view());
     let nullity = domain.nullspace_dims.iter().sum::<usize>();
-    if n_effective <= nullity {
-        return Err(EstimationError::InvalidInput(format!(
-            "exact block Gaussian REML requires more positive-weight rows than total penalty \
-             nullity; got n_effective={n_effective}, nullity={nullity}"
-        )));
-    }
+    let nu = residual_degrees_of_freedom(n_effective, nullity)?;
 
     if f_blocks == 1 {
         // The scalar solver whitens by X'WX.  Certify that exact matrix before
@@ -796,7 +791,7 @@ pub fn gaussian_reml_fit_blocks_exact(
         y: y_owned,
         xtwx: rotated_gram,
         xtwy: rotated_rhs,
-        nu: (n_effective - nullity) as f64,
+        nu,
         penalty_basis,
         penalty_spectrum,
     };
@@ -1970,12 +1965,7 @@ pub fn gaussian_reml_blocks_orthogonal_shared_scale(
         .map(|cache| cache.nullity)
         .sum::<usize>();
     let n_effective = effective_observation_count(weight.view());
-    if n_effective <= nullity_total {
-        crate::bail_invalid_estim!(
-            "block-orthogonal Gaussian REML requires more positive-weight rows than the total penalty nullity; got n_effective={n_effective}, nullity={nullity_total}"
-        );
-    }
-    let nu = (n_effective - nullity_total) as f64;
+    let nu = residual_degrees_of_freedom(n_effective, nullity_total)?;
     let seed = match init_rhos {
         Some(values) => Array1::from_vec(values.to_vec()),
         None => Array1::zeros(designs.len()),
@@ -2124,13 +2114,7 @@ pub fn gaussian_reml_free_b_score(
     let n_effective = effective_observation_count(weight.view());
     let cache =
         build_gaussian_reml_eigen_cache(x, penalty, Some(weight.view()))?;
-    if n_effective <= cache.nullity {
-        crate::bail_invalid_estim!(
-            "Gaussian REML requires more positive-weight rows than the nullspace dimension; got n_effective={n_effective}, nullity={}",
-            cache.nullity
-        );
-    }
-    let nu = n_effective as f64 - cache.nullity as f64;
+    let nu = residual_degrees_of_freedom(n_effective, cache.nullity)?;
     let fitted = dense_ab(x, coefficients);
     let residual = y.to_owned() - &fitted;
     let xtw_residual = dense_xt_diag_y(x, weight.view(), residual.view());
@@ -3497,6 +3481,17 @@ fn effective_observation_count(weight: ArrayView1<'_, f64>) -> usize {
     weight.iter().filter(|&&w| w > 0.0).count()
 }
 
+/// `ν = rows − dim null(S)`. Without a residual degree of freedom the unpenalized
+/// directions reproduce the response at every `λ`, and there is no scale to profile.
+fn residual_degrees_of_freedom(rows: usize, nullity: usize) -> Result<f64, EstimationError> {
+    if rows <= nullity {
+        return Err(EstimationError::ModelIsUnidentified {
+            context: "there are no more rows of positive weight than unpenalized directions",
+        });
+    }
+    Ok((rows - nullity) as f64)
+}
+
 fn gaussian_reml_weights(
     n: usize,
     weights: Option<ArrayView1<'_, f64>>,
@@ -3742,12 +3737,7 @@ fn prepare_gaussian_reml(
         )?,
     };
     let factor = range.factor;
-    if n_effective <= cache.nullity {
-        crate::bail_invalid_estim!(
-            "Gaussian REML requires more positive-weight rows than the nullspace dimension; got n_effective={n_effective}, nullity={}",
-            cache.nullity
-        );
-    }
+    residual_degrees_of_freedom(n_effective, cache.nullity)?;
     // `c = Vᵀ·(D·R)⁻ᵀ·XᵀWy`, read off the rotated response rather than solved for.
     let (rotated_head, unpenalized_residual) = rotated_weighted_response(&factor, weight.view(), y);
     let projected_rhs = dense_atb(cache.eigenvectors.view(), rotated_head.view());

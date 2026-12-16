@@ -922,13 +922,16 @@ pub enum EstimationError {
     InnerSolveUnresolvedAtRho { context: &'static str },
 
     /// The model is not identified by its design and its penalty together, at
-    /// any smoothing strength: the weighted design has no rank, or the penalty
+    /// any smoothing strength: the weighted design has no rank, the penalty
     /// leaves a direction of the design's null space unpenalized, so
-    /// `XᵀWX + λS` is singular for EVERY `λ`. Moving ρ cannot change that, so
+    /// `XᵀWX + λS` is singular for EVERY `λ`, or the unpenalized directions
+    /// use up the rows. Moving ρ cannot change that, so
     /// it is fatal, and it is the one class for which "reduce the number of
     /// knots or increase regularization" is the right advice (#3310, #4468).
     #[error(
-        "The model is not identified by its design and penalty together ({context}): the          penalized Hessian is singular at every smoothing strength, so no smoothing          parameter can be scored. Reduce the number of basis functions, or penalize the          direction the design does not identify."
+        "The model is not identified by its design and penalty together ({context}), so no \
+         smoothing parameter can be scored. Reduce the number of basis functions, or penalize \
+         the direction the design does not identify."
     )]
     ModelIsUnidentified { context: &'static str },
 
