@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
+  replaced the gradient of the smoothing search with one of its own, which did not belong to the
+  value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
+  gap grew with the smoothing parameter. Searches from most starts then ended without a
+  certificate, and the start with the heaviest smoothing won with a value hundreds above a point
+  another start had reached. On three of four generated tables with 20,000 rows and six covariates
+  in one smooth, the error of the fitted risk was 0.116 to 0.117; with the gradient of the
+  evaluation itself all four are at 0.011 to 0.012. The four fits took 44 to 98 s and now take 8 to
+  15 s, one run each on 16 cores. Which term of the replaced gradient was wrong is not known; the
+  code is deleted. Fits of this family made before should be made again.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
