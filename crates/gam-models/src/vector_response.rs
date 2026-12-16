@@ -1,8 +1,4 @@
-//! Vector-valued response support.
-//!
-//! This module defines the connector trait the shared
-//! [`crate::penalized_vector_glm`] engine consumes, the shared input
-//! validation every implementation runs, and the multinomial-logit likelihood.
+//! The multinomial-logit likelihood and the validation of its inputs.
 //!
 //! Conventions:
 //! - `Y` is shape `(N, M)`: `N` rows, `M` output dimensions.
@@ -81,66 +77,6 @@ fn validate_row_weights(weights: &Array1<f64>, n: usize) -> Result<(), Estimatio
     Ok(())
 }
 
-/// What the shared [`crate::penalized_vector_glm`] engine needs of a likelihood.
-///
-/// `eta` is the `(N, M)` linear predictor. The implementation owns its inverse link and the
-/// column count of the response `y`.
-pub trait VectorLikelihood {
-    /// `log p(Y | η)`.
-    fn log_lik(&self, eta: ArrayView2<f64>, y: ArrayView2<f64>) -> Result<f64, EstimationError>;
-
-    /// A bound on the rounding error of [`Self::log_lik`]. The default is for a sum of row terms
-    /// that all have one sign.
-    fn log_lik_rounding(
-        &self,
-        eta: ArrayView2<f64>,
-        y: ArrayView2<f64>,
-    ) -> Result<f64, EstimationError> {
-        let growth = gam_linalg::roundoff::accumulation_growth(eta.len() + y.len());
-        Ok(growth * self.log_lik(eta, y)?.abs())
-    }
-
-    /// `log p(Y | η)`, its gradient `(N, M)` and its negative Hessian, one `(M, M)` block per
-    /// row, all in `η`.
-    fn value_gradient_hessian(
-        &self,
-        eta: ArrayView2<f64>,
-        y: ArrayView2<f64>,
-    ) -> Result<(f64, Array2<f64>, Array3<f64>), EstimationError>;
-}
-
-pub(crate) fn validate_vector_likelihood_inputs(
-    context: &str,
-    eta: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    expected_columns: Option<usize>,
-) -> Result<(), EstimationError> {
-    if eta.dim() != y.dim() {
-        crate::bail_invalid_estim!(
-            "{context}: eta shape {:?} does not match response shape {:?}",
-            eta.dim(),
-            y.dim()
-        );
-    }
-    if let Some(expected) = expected_columns
-        && eta.ncols() != expected
-    {
-        crate::bail_invalid_estim!(
-            "{context}: eta has {} columns; expected {expected}",
-            eta.ncols()
-        );
-    }
-    if let Some(((row, column), value)) = eta.indexed_iter().find(|(_, value)| !value.is_finite()) {
-        crate::bail_invalid_estim!("{context}: eta[{row},{column}] must be finite, got {value}");
-    }
-    if let Some(((row, column), value)) = y.indexed_iter().find(|(_, value)| !value.is_finite()) {
-        crate::bail_invalid_estim!(
-            "{context}: response[{row},{column}] must be finite, got {value}"
-        );
-    }
-    Ok(())
-}
-
 /// Multinomial-logit (softmax) likelihood with explicit reference class.
 ///
 /// Conventions:
@@ -184,7 +120,7 @@ pub(crate) fn validate_vector_likelihood_inputs(
 /// ```
 ///
 /// This is the standard reference-coded multinomial-logit GLM. The dense
-/// per-row block flows through [`VectorLikelihood::value_gradient_hessian`] into
+/// per-row block flows through [`Self::value_gradient_hessian`] into
 /// [`gam_solve::pirls::dense_block_xtwx`], which builds the stacked
 /// `XᵀWX` in output-major coefficient ordering `β = [β_0; β_1; …; β_{K-2}]`
 /// with each per-class block of size `(P, P)`.
@@ -224,7 +160,7 @@ impl MultinomialLogitLikelihood {
     }
 
     #[inline]
-    pub(crate) fn row_weight(&self, n: usize) -> f64 {
+    fn row_weight(&self, n: usize) -> f64 {
         self.row_weights.as_ref().map_or(1.0, |w| w[n])
     }
 
@@ -302,12 +238,21 @@ impl MultinomialLogitLikelihood {
                 y.dim()
             );
         }
-        validate_vector_likelihood_inputs(
-            "MultinomialLogitLikelihood active response",
-            eta,
-            y.slice(ndarray::s![.., ..m]),
-            Some(m),
-        )?;
+        if eta.ncols() != m {
+            crate::bail_invalid_estim!(
+                "MultinomialLogitLikelihood: eta has {} columns; expected {m}",
+                eta.ncols()
+            );
+        }
+        for (name, values) in [("eta", eta), ("response", y)] {
+            if let Some(((row, column), value)) =
+                values.indexed_iter().find(|(_, value)| !value.is_finite())
+            {
+                crate::bail_invalid_estim!(
+                    "MultinomialLogitLikelihood: {name}[{row},{column}] must be finite, got {value}"
+                );
+            }
+        }
         let eta = eta.as_standard_layout();
         let eta_values = eta
             .as_slice()
@@ -348,14 +293,12 @@ impl MultinomialLogitLikelihood {
         }
         Ok((-negative_log_likelihood, gradient_log_likelihood))
     }
-}
 
-impl VectorLikelihood for MultinomialLogitLikelihood {
-    fn log_lik(&self, eta: ArrayView2<f64>, y: ArrayView2<f64>) -> Result<f64, EstimationError> {
+    pub(crate) fn log_lik(&self, eta: ArrayView2<f64>, y: ArrayView2<f64>) -> Result<f64, EstimationError> {
         Ok(self.value_gradient(eta, y)?.0)
     }
 
-    fn value_gradient_hessian(
+    pub(crate) fn value_gradient_hessian(
         &self,
         eta: ArrayView2<f64>,
         y: ArrayView2<f64>,

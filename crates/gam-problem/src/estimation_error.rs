@@ -267,186 +267,6 @@ impl std::fmt::Display for DominanceRefusalKind {
     }
 }
 
-/// The fixed-lambda solve a coefficient checkpoint comes from. The multinomial fitter has two
-/// objectives: the penalized softmax likelihood, and the same with the Firth/Jeffreys term for
-/// separated data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FixedLambdaSolverStage {
-    BinomialMultiNewton,
-    MultinomialNewton,
-    MultinomialFirth,
-}
-
-impl core::fmt::Display for FixedLambdaSolverStage {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::BinomialMultiNewton => "binomial-multi Newton",
-            Self::MultinomialNewton => "multinomial Newton",
-            Self::MultinomialFirth => "multinomial Firth/Jeffreys Newton",
-        })
-    }
-}
-
-/// Exhaustive terminal reason for a fixed-lambda solve without a certificate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FixedLambdaStallReason {
-    IterationBudgetExhausted,
-    LineSearchExhausted,
-    StationarityCertificateFailed,
-}
-
-impl core::fmt::Display for FixedLambdaStallReason {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::IterationBudgetExhausted => "iteration budget exhausted",
-            Self::LineSearchExhausted => "line search exhausted without an accepted step",
-            Self::StationarityCertificateFailed => "stationarity certificate failed",
-        })
-    }
-}
-
-/// Solver-native first-order residual carried by a fixed-lambda stall.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FixedLambdaResidualKind {
-    /// Half the squared Newton decrement `0.5 * score' H^+ score`, in
-    /// objective units (Firth/Jeffreys and penalized vector-GLM solves).
-    NewtonDecrement,
-}
-
-impl core::fmt::Display for FixedLambdaResidualKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::NewtonDecrement => "Newton decrement",
-        })
-    }
-}
-
-/// Evidence from the exact stationarity check at the last accepted iterate.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FixedLambdaStationarityEvidence {
-    pub kind: FixedLambdaResidualKind,
-    pub residual: f64,
-    pub bound: f64,
-}
-
-impl core::fmt::Display for FixedLambdaStationarityEvidence {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{} {:.6e} against bound {:.6e}",
-            self.kind, self.residual, self.bound
-        )
-    }
-}
-
-/// Owned, serde-safe coefficient checkpoint for a fixed-lambda Newton solve.
-///
-/// Coefficients are row-major with shape `(rows, cols)`, where rows are the
-/// per-output coefficient count and columns are active outputs/classes. The
-/// values are private so that a diagnostic cannot dump a large coefficient
-/// vector by accident; [`Self::values`] gives them.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct FixedLambdaCheckpoint {
-    stage: FixedLambdaSolverStage,
-    coefficients_row_major: Vec<f64>,
-    rows: usize,
-    cols: usize,
-    completed_iterations: usize,
-}
-
-impl FixedLambdaCheckpoint {
-    pub fn new(
-        stage: FixedLambdaSolverStage,
-        coefficients_row_major: Vec<f64>,
-        rows: usize,
-        cols: usize,
-        completed_iterations: usize,
-    ) -> Result<Self, String> {
-        let checkpoint = Self {
-            stage,
-            coefficients_row_major,
-            rows,
-            cols,
-            completed_iterations,
-        };
-        checkpoint.validate()?;
-        Ok(checkpoint)
-    }
-
-    /// Check that the shape matches the coefficient count and that every coefficient is finite.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.rows == 0 || self.cols == 0 {
-            return Err(format!(
-                "fixed-lambda checkpoint shape must be nonempty, got {}x{}",
-                self.rows, self.cols
-            ));
-        }
-        let expected = self.rows.checked_mul(self.cols).ok_or_else(|| {
-            format!(
-                "fixed-lambda checkpoint shape {}x{} overflows usize",
-                self.rows, self.cols
-            )
-        })?;
-        if self.coefficients_row_major.len() != expected {
-            return Err(format!(
-                "fixed-lambda checkpoint has {} coefficient values, expected {} for shape {}x{}",
-                self.coefficients_row_major.len(),
-                expected,
-                self.rows,
-                self.cols
-            ));
-        }
-        if let Some((index, _)) = self
-            .coefficients_row_major
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(format!(
-                "fixed-lambda checkpoint coefficient {index} must be finite"
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn stage(&self) -> FixedLambdaSolverStage {
-        self.stage
-    }
-
-    pub fn values(&self) -> &[f64] {
-        &self.coefficients_row_major
-    }
-
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    pub fn cols(&self) -> usize {
-        self.cols
-    }
-
-    pub fn completed_iterations(&self) -> usize {
-        self.completed_iterations
-    }
-}
-
-impl core::fmt::Display for FixedLambdaCheckpoint {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{} checkpoint {}x{} after {} iteration(s)",
-            self.stage, self.rows, self.cols, self.completed_iterations
-        )
-    }
-}
-
-impl core::fmt::Debug for FixedLambdaCheckpoint {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(self, f)
-    }
-}
-
 /// The exact error thrown across a fatal outer-objective boundary.
 ///
 /// Outer orchestration receives failures through two APIs. Direct evaluators
@@ -538,30 +358,6 @@ pub enum EstimationError {
         /// Why the solve stopped without a convergence certificate.
         stop: String,
         last_change: f64,
-    },
-
-    #[error(
-        "{context} did not certify a stationary fixed-lambda optimum after {} iteration(s): \
-         {reason}; final minimized objective {objective_value:.6e}; {stationarity} \
-         ({checkpoint}). A fit is only minted from a converged optimization.",
-        .checkpoint.completed_iterations()
-    )]
-    FixedLambdaNewtonDidNotConverge {
-        /// Which fixed-λ Newton entry stalled (e.g. the multinomial softmax or
-        /// independent-binomial vector-GLM solve, or the Firth refit lane).
-        context: String,
-        /// Why the solver stopped without its convergence certificate.
-        reason: FixedLambdaStallReason,
-        /// Final value of the solver's minimized criterion. For ordinary vector
-        /// GLMs this is `-log L + penalty`; for the Firth lane it also includes
-        /// the negative Jeffreys `0.5 log det(I)` contribution.
-        objective_value: f64,
-        /// Exact first-order residual and the bound it failed to clear.
-        stationarity: FixedLambdaStationarityEvidence,
-        /// Last accepted coefficients and cumulative iteration count. This is
-        /// work-preservation state, not a fitted model, and carries no covariance
-        /// or prediction surface.
-        checkpoint: FixedLambdaCheckpoint,
     },
 
     #[error(
@@ -1328,8 +1124,7 @@ impl EstimationError {
             Self::InnerSolveUnresolvedAtRho { .. }
             | Self::PerfectSeparationDetected { .. }
             | Self::MultinomialSeparationDetected { .. }
-            | Self::PirlsDidNotConverge { .. }
-            | Self::FixedLambdaNewtonDidNotConverge { .. } => true,
+            | Self::PirlsDidNotConverge { .. } => true,
             // The inner maximum at THIS rho is on the link's feasibility
             // boundary; a heavier penalty can pull it inside, as it can pull a
             // quasi-separated fit back from infinity.
@@ -1536,7 +1331,6 @@ impl EstimationError {
                 }
             }
             Self::PirlsDidNotConverge { .. }
-            | Self::FixedLambdaNewtonDidNotConverge { .. }
             | Self::BlockRemlDidNotConverge { .. }
             | Self::NegativeBinomialAlternationDidNotConverge { .. }
             | Self::BetaPrecisionRefinementDidNotConverge { .. }
@@ -1628,9 +1422,6 @@ impl EstimationError {
                 "EstimationError::ParameterConstraintViolation"
             }
             Self::PirlsDidNotConverge { .. } => "EstimationError::PirlsDidNotConverge",
-            Self::FixedLambdaNewtonDidNotConverge { .. } => {
-                "EstimationError::FixedLambdaNewtonDidNotConverge"
-            }
             Self::BlockRemlDidNotConverge { .. } => {
                 "EstimationError::BlockRemlDidNotConverge"
             }
@@ -1812,30 +1603,6 @@ mod trial_point_classification_tests {
                 budget: 40,
                 stop: "max iterations reached".to_string(),
                 last_change: 1.0e-2,
-            },
-            // The fifth shape. The fixture carried four while the table it
-            // covers -- and this test's own doc, five lines up -- says five, so
-            // the fixed-lambda Newton stall was the one arm nothing pinned.
-            // That is the retreat the multinomial and independent-binomial
-            // vector-GLM lanes actually emit, and it is the arm a regression
-            // flipping to `false` would have slipped past unnoticed.
-            EstimationError::FixedLambdaNewtonDidNotConverge {
-                context: "trial-point classification fixture".to_string(),
-                reason: FixedLambdaStallReason::IterationBudgetExhausted,
-                objective_value: 12.5,
-                stationarity: FixedLambdaStationarityEvidence {
-                    kind: FixedLambdaResidualKind::NewtonDecrement,
-                    residual: 1.0e-3,
-                    bound: 1.0e-8,
-                },
-                checkpoint: FixedLambdaCheckpoint::new(
-                    FixedLambdaSolverStage::MultinomialNewton,
-                    vec![0.0, 0.0],
-                    2,
-                    1,
-                    40,
-                )
-                .expect("fixture checkpoint geometry is valid"),
             },
         ];
         for error in retreats {
@@ -2216,100 +1983,6 @@ mod tests {
         assert!(message.contains("after 3 of 42 iteration(s)"), "{message}");
         assert!(message.contains("LM step search exhausted"), "{message}");
         assert!(!message.contains("within 42 iterations"), "{message}");
-    }
-
-    #[test]
-    fn fixed_lambda_checkpoint_validates_shape_and_values() {
-        let checkpoint = FixedLambdaCheckpoint::new(
-            FixedLambdaSolverStage::MultinomialNewton,
-            vec![1.0, 2.0, 3.0, 4.0],
-            2,
-            2,
-            7,
-        )
-        .expect("well-shaped finite checkpoint");
-        assert_eq!(
-            checkpoint.stage(),
-            FixedLambdaSolverStage::MultinomialNewton
-        );
-        assert_eq!(checkpoint.values(), &[1.0, 2.0, 3.0, 4.0]);
-        assert_eq!((checkpoint.rows(), checkpoint.cols()), (2, 2));
-        assert_eq!(checkpoint.completed_iterations(), 7);
-
-        assert!(
-            FixedLambdaCheckpoint::new(
-                FixedLambdaSolverStage::BinomialMultiNewton,
-                vec![1.0],
-                2,
-                1,
-                0,
-            )
-            .is_err(),
-            "coefficient length must match rows * cols"
-        );
-        assert!(
-            FixedLambdaCheckpoint::new(
-                FixedLambdaSolverStage::BinomialMultiNewton,
-                vec![f64::NAN],
-                1,
-                1,
-                0,
-            )
-            .is_err(),
-            "checkpoint coefficients must be finite"
-        );
-        assert!(
-            FixedLambdaCheckpoint::new(
-                FixedLambdaSolverStage::MultinomialFirth,
-                Vec::new(),
-                usize::MAX,
-                2,
-                0,
-            )
-            .is_err(),
-            "checkpoint shape multiplication must not overflow"
-        );
-    }
-
-    #[test]
-    fn fixed_lambda_error_displays_evidence_but_never_coefficients() {
-        let checkpoint = FixedLambdaCheckpoint::new(
-            FixedLambdaSolverStage::MultinomialFirth,
-            vec![12_345.678_9, -98_765.432_1],
-            2,
-            1,
-            11,
-        )
-        .expect("valid checkpoint");
-        let checkpoint_debug = format!("{checkpoint:?}");
-        assert!(!checkpoint_debug.contains("12345.6789"));
-        assert!(!checkpoint_debug.contains("98765.4321"));
-        let err = EstimationError::FixedLambdaNewtonDidNotConverge {
-            context: "test Firth solve".to_string(),
-            reason: FixedLambdaStallReason::LineSearchExhausted,
-            objective_value: 3.25,
-            stationarity: FixedLambdaStationarityEvidence {
-                kind: FixedLambdaResidualKind::NewtonDecrement,
-                residual: 0.125,
-                bound: 1.0e-7,
-            },
-            checkpoint,
-        };
-
-        let display = err.to_string();
-        assert!(display.contains("test Firth solve"));
-        assert!(display.contains("line search exhausted"));
-        assert!(display.contains("Newton decrement"));
-        assert!(display.contains("2x1"));
-        assert!(display.contains("11 iteration"));
-        assert!(!display.contains("12345.6789"));
-        assert!(!display.contains("98765.4321"));
-        assert_eq!(
-            format!("{err:?}"),
-            display,
-            "Debug delegates to safe Display"
-        );
-        assert!(err.is_inner_solve_retreat());
     }
 
     // ── From<LinalgError> ─────────────────────────────────────────────────────

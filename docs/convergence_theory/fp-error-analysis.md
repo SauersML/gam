@@ -428,7 +428,7 @@ Paths are relative to `SP/main_src/crates/`. Items are ordered by impact on the 
   - **Kronecker sums**: the closed form (Thm 5);
   - **other overlap**: Algorithm R with the complement identity.
 
-  The callers to migrate are `objective.rs:3298` (`positive_penalty_rank_and_logdet`), `sparse_cholesky_backends.rs:1304` and `:1360`, and in gam-models `bms/block_specs.rs:754`, `gradient_paths.rs:567`, `deviation_runtime.rs:298` and `:1136`, `survival/marginal_slope/row_math.rs:414`, `penalized_vector_glm.rs:636` and `:955`, `inference/full_conformal.rs:938`, plus the gam-sae manifold code.
+  The callers to migrate are `objective.rs:3298` (`positive_penalty_rank_and_logdet`), `sparse_cholesky_backends.rs:1304` and `:1360`, and in gam-models `bms/block_specs.rs:754`, `gradient_paths.rs:567`, `deviation_runtime.rs:298` and `:1136`, `survival/marginal_slope/row_math.rs:414`, `inference/full_conformal.rs:938`, plus the gam-sae manifold code.
 - **`gam-solve/src/reml/penalty_logdet.rs:770–859` (`eigensystem_from_scaled_roots`).** The plain SVD of the stacked scaled roots obeys the √κ law (Prop. 6). Replace it with Algorithm R, or with Thm 4/5 when the structure allows.
 - **Consistency requirement.** V, g and 𝓗 must be derived from the *same* factorization and the same log|S| route. The three log-det modules are equivalent in exact arithmetic but not in floating point: they differ by up to O(1) at spans of e^{±30}. Mixing them makes g inconsistent with differences of V, which by itself stalls line searches.
 

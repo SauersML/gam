@@ -172,7 +172,7 @@ pub use gam_data as data;
 pub use gam_data::{encode_recordswith_inferred_schema, load_csvwith_inferred_schema};
 pub use gam_linalg::{faer_ndarray, matrix, utils};
 pub use gam_problem::{
-    ErrorCategory, FailureCategory, InverseLink, SeparableCellMeasure, StandardLink,
+    ErrorCategory, FailureCategory, InverseLink, StandardLink,
     TerminalInnerModeEvidence, checked_exp_log_strength, checked_log_strength,
 };
 pub use gam_runtime::resource::{MatrixMaterializationError, ResourcePolicy};

@@ -68,7 +68,7 @@ use crate::custom_family::{
     ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
 };
 use crate::vector_response::{
-    MultinomialLogitLikelihood, VectorLikelihood, validate_multinomial_simplex,
+    MultinomialLogitLikelihood, validate_multinomial_simplex,
 };
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};

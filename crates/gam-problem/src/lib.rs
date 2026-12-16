@@ -33,7 +33,6 @@ pub mod finite_validation;
 pub mod fisher_rao;
 pub mod gauge;
 pub mod identifiability_audit;
-pub mod indexed_response;
 pub mod jeffreys_arming;
 pub mod joint_penalty;
 mod linear_constraints;
@@ -117,11 +116,6 @@ pub use dispersion_cov::{
 pub use estimation_error::{
     DominanceRefusalKind,
     EstimationError,
-    FixedLambdaCheckpoint,
-    FixedLambdaResidualKind,
-    FixedLambdaSolverStage,
-    FixedLambdaStallReason,
-    FixedLambdaStationarityEvidence,
     NegbinRootDisplacementGap,
     NegbinThetaRootDisplacement,
     StationarityRung,
@@ -153,7 +147,6 @@ pub use identifiability_audit::{
     JointRankCertificate,
     MapUniquenessError,
 };
-pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};
 pub use joint_penalty::{
     JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
     structural_penalty_root,
