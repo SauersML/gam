@@ -2284,6 +2284,37 @@ fn latent_survival_row_primary_value(
     }
 }
 
+/// Log-probability of staying event-free from entry to exit under a frailty of
+/// standard deviation `sigma`: the value of the right-censored row the latent
+/// families fit, at `q = log` loaded cumulative mass.
+pub fn latent_window_log_survival(
+    quadctx: &QuadratureContext,
+    (q_entry, q_exit): (f64, f64),
+    (unloaded_mass_entry, unloaded_mass_exit): (f64, f64),
+    mu: f64,
+    sigma: f64,
+) -> Result<f64, LatentSurvivalError> {
+    let row = LatentSurvivalRow::right_censored(
+        q_entry.exp(),
+        q_exit.exp(),
+        unloaded_mass_entry,
+        unloaded_mass_exit,
+    );
+    row.validate()
+        .map_err(|error| LatentSurvivalError::InvalidDataset {
+            reason: error.to_string(),
+        })?;
+    let point = LatentSurvivalPrimaryPoint {
+        q_entry,
+        q_exit,
+        qdot_exit: 1.0,
+        q_right: q_exit,
+        mu,
+        sigma,
+    };
+    latent_survival_row_primary_value(quadctx, &row, point, false)
+}
+
 fn latent_survival_row_primary_one_seed_fixed_sigma(
     quadctx: &QuadratureContext,
     row: &LatentSurvivalRow,
