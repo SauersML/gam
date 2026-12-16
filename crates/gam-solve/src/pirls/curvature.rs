@@ -1,6 +1,7 @@
 //! The observed-information weights of the Laplace Hessian.
 
 use super::*;
+use ndarray::Zip;
 
 /// Certify and return the exact statistical `(W, dW/deta, d2W/deta2)` surface.
 /// Positive-definiteness stabilization belongs to the assembled matrix/ridge
