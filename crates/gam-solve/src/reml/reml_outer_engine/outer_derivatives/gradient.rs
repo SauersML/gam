@@ -212,28 +212,23 @@ impl<'a> OuterFirstOrder<'a> {
                 visited[member] = true;
                 let criterion_rate = self.solution.penalty_logdet.first[member];
                 let drift = penalty_root_drift(&coords[member], self.curvature_lambdas[member]);
-                let (difference, own_rate, whitening_error) = match &whitening {
+                let (difference, own_rate) = match &whitening {
                     None => (
                         spectral.fused_logdet_gradient_minus_rank(member, &drift),
                         coords[member].rank() as f64,
-                        0.0,
                     ),
-                    Some(Some((whitening, start, error))) => {
-                        let (difference, weight_sum) = spectral
-                            .fused_logdet_gradient_weighted_block(
-                                member, &drift, whitening, *start,
-                            );
-                        (difference, weight_sum, *error)
-                    }
+                    Some(Some((whitening, start))) => spectral
+                        .fused_logdet_gradient_weighted_block(member, &drift, whitening, *start),
                     Some(None) => continue,
                 };
-                // Both sides are sums of `p` terms of one sign. A band of a whole unit of rank could
-                // not tell a direction one side lost from rounding.
+                // The difference is off by `own_rate − criterion_rate`, and the finished sums
+                // subtracted are off by their rounding only. So it counts where the two rates agree
+                // to the rounding of their `p²` products, however ill-conditioned `S_λ` is.
                 let band = gam_linalg::roundoff::accumulation_band(
-                    p,
+                    p * p,
                     own_rate.abs() + criterion_rate.abs(),
-                ) + whitening_error * criterion_rate.abs();
-                if band < 1.0 && (own_rate - criterion_rate).abs() <= band {
+                );
+                if (own_rate - criterion_rate).abs() <= band {
                     rates[member] = Some(difference);
                 }
             }
@@ -397,8 +392,8 @@ fn overlapping_group(supports: &[Vec<bool>], idx: usize) -> Vec<usize> {
 }
 
 /// `W` with `W·Wᵀ = S_λ⁺` over the coefficients the penalties in `members` cover, with
-/// the first of those coefficients and the relative error of a squared norm taken
-/// through `W`. `members` must hold every penalty that overlaps one of its own.
+/// the first of those coefficients. `members` must hold every penalty that overlaps one
+/// of its own.
 ///
 /// It comes from the SVD of the stacked roots `√λ_l·R_l`, as the cost's `log|S_λ|₊`
 /// does, so a direction of weight `s` is resolved while `√s` clears the root's rounding
@@ -410,7 +405,7 @@ pub(crate) fn overlapping_penalty_whitening(
     coords: &[PenaltyCoordinate],
     lambdas: &[f64],
     members: &[usize],
-) -> Option<(Array2<f64>, usize, f64)> {
+) -> Option<(Array2<f64>, usize)> {
     let roots: Vec<(Array2<f64>, usize, usize)> = members
         .iter()
         .map(|&l| coords[l].scaled_block_root(lambdas[l]))
@@ -431,9 +426,8 @@ pub(crate) fn overlapping_penalty_whitening(
     let largest = sigma.iter().copied().fold(0.0_f64, f64::max);
     let band = row_count.max(last - first) as f64 * f64::EPSILON * largest;
     let kept: Vec<usize> = (0..sigma.len()).filter(|&i| sigma[i] > band).collect();
-    let weakest = kept.iter().map(|&i| sigma[i]).fold(f64::INFINITY, f64::min);
     let whitening = Array2::from_shape_fn((last - first, kept.len()), |(col, mode)| {
         right[[kept[mode], col]] / sigma[kept[mode]]
     });
-    Some((whitening, first, 2.0 * band / weakest))
+    Some((whitening, first))
 }

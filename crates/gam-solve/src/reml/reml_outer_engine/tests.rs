@@ -1294,10 +1294,9 @@ fn an_overlapping_penalty_whitening_keeps_the_direction_the_assembled_matrix_los
         PenaltyCoordinate::from_block_root(root(&[(2, 1.0)]), 2, 6, 7),
     ];
     let lambdas = [1.0, 4.3e10];
-    let (whitening, first, error) = overlapping_penalty_whitening(&coords, &lambdas, &[0, 1])
+    let (whitening, first) = overlapping_penalty_whitening(&coords, &lambdas, &[0, 1])
         .expect("both penalties have roots");
     assert_eq!((first, whitening.dim()), (2, (4, 3)));
-    assert!(error < 1.0e-6, "{error:e}");
     let mut assembled = Array2::<f64>::zeros((4, 4));
     for (coord, lambda) in coords.iter().zip(lambdas) {
         assembled += &coord.scaled_block_local(lambda).0;
@@ -1310,7 +1309,7 @@ fn an_overlapping_penalty_whitening_keeps_the_direction_the_assembled_matrix_los
     };
     for (k, rank) in [2.0, 1.0].into_iter().enumerate() {
         let got = det1(k, &whitening);
-        assert!((got - rank).abs() <= error * rank, "penalty {k}: {got} against {rank}");
+        assert!((got - rank).abs() <= 1.0e-6 * rank, "penalty {k}: {got} against {rank}");
     }
     let short = det1(0, &lossy.w_factor);
     assert!((short - 1.0).abs() < 1.0e-3, "the assembled whitening kept the direction: {short}");
