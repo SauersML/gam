@@ -2,7 +2,7 @@
 //! response cannot be borrowed from the canonical link.
 
 use gam::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState};
-use gam::matrix::{DenseDesignMatrix, DesignMatrix, LinearOperator};
+use gam::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam::init_parallelism;
 use ndarray::{Array1, Array2};
 

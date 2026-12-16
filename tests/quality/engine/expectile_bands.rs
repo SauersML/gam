@@ -43,6 +43,7 @@
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::LikelihoodSpec;
+use gam_linalg::faer_ndarray::FaerEigh;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
 use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};

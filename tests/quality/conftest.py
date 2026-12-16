@@ -72,6 +72,8 @@ class _Account:
         if report.outcome != "passed":
             case["outcome"] = "failed"
             case["message"] = str(report.longrepr)[-4000:]
+            if "crashed while running" in case["message"]:
+                case["message"] += "\n(a case over --timeout ends its worker the same way)"
         # A worker that died reports its case once, as "???".
         if report.when in ("teardown", "???"):
             case["finished"] = True

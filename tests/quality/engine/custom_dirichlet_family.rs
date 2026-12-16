@@ -710,7 +710,6 @@ fn dirichlet_regression_recovers_truth() {
     let mut x_all = x.clone();
     x_all.extend_from_slice(&grid);
     let (train_design, penalties, nullspace_dims, grid_design) = pspline_parts(&x_all);
-    let p_cols = train_design.ncols();
 
     // ---- gam: K-block Dirichlet common-parameterization custom family ------
     let log_y: Vec<Array1<f64>> = (0..K)
@@ -910,7 +909,6 @@ fn dirichlet_regression_beats_a_constant_on_real_data() {
     t_concat.extend_from_slice(&t_test);
     let (train_design, penalties, nullspace_dims, test_design) =
         pspline_real_parts(&t_concat, n_train);
-    let p_cols = train_design.ncols();
 
     // ---- gam: K-block Dirichlet common-parameterization custom family ------
     let log_y: Vec<Array1<f64>> = (0..K)

@@ -4,8 +4,7 @@
 use csv::StringRecord;
 use gam::families::multinomial::{MultinomialFitRequest, fit_penalized_multinomial_formula, predict_multinomial_formula_with_se};
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
-use ndarray::{Array1, Array2};
-
+use ndarray::Array2;
 
 /// `1.959963984540054 = Φ⁻¹(0.975)`, the two-sided 95% normal Wald multiplier.
 const Z_95: f64 = 1.959_963_984_540_054;

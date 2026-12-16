@@ -20,11 +20,16 @@ from scipy import stats
 PI = np.pi
 
 
+def unseen(data: pd.DataFrame, times: np.ndarray) -> pd.DataFrame:
+    """`data` with its outcome hidden. gam requires the time columns, so they hold the last grid time."""
+    return data.assign(t=times[-1], left=times[-1], right=times[-1], event=0)
+
+
 def curves(model: Any, data: pd.DataFrame, times: np.ndarray) -> np.ndarray:
     """S(t | x), one row per row of `data`: within [0, 1] and never increasing."""
-    surface = np.asarray(model.predict(data).survival_at(times), float)
+    surface = np.asarray(model.predict(unseen(data, times)).survival_at(times), float)
     assert surface.shape == (len(data), times.size) and np.isfinite(surface).all()
-    assert surface.min() >= 0 and surface.max() <= 1 and np.diff(surface, axis=1).max() <= 1e-9
+    assert surface.min() >= 0 and surface.max() <= 1 and np.diff(surface, axis=1).max(initial=0) <= 1e-9
     return surface
 
 
@@ -213,7 +218,7 @@ def test_competing_risks(quality: Quality) -> None:
     splits = replicates(simulate, 6, seed=11)
     gam = []
     for split in splits:
-        prediction = fit(split, "Surv(t, event) ~ x", survival_likelihood="transformation").predict(grid, time_grid=times)
+        prediction = fit(split, "Surv(t, event) ~ x", survival_likelihood="transformation").predict(unseen(grid, times), time_grid=times)
         cif, alive = np.asarray(prediction.cif, float), np.asarray(prediction.overall_survival, float)
         cif = cif if cif.shape == truth.shape else np.moveaxis(cif, -1, 0) if cif.shape[-1] == 2 else np.moveaxis(cif, 1, 0)
         quality.bar("probabilities_sum_to_one", float(np.abs(cif.sum(axis=0) + alive - 1).max()), most=1e-3)

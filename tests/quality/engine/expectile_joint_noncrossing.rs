@@ -25,7 +25,7 @@ use csv::StringRecord;
 use gam::inference::model::{FittedEstimator, FittedModel};
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::predict::input::build_predict_input_for_model;
-use gam::predict::{InferenceCovarianceMode, PosteriorMeanOptions, joint_expectile_curves};
+use gam::predict::{FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions, joint_expectile_curves};
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;

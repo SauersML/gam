@@ -86,13 +86,13 @@ def fit(split: Split, formula: str, **options: Any) -> Any:
 
 
 def predict(model: Any, data: pd.DataFrame, **options: Any) -> dict[str, np.ndarray]:
-    """Every prediction column of a non-survival model, as arrays.
+    """Every numeric prediction column of a non-survival model, as arrays.
 
     `eta` and `mean` alias the plug-in linear predictor and its inverse-link
     image: the estimand a reference tool's `predict()` returns.
     """
     table = model.predict(data, return_type="dict", **options)
-    out = {name: finite(name, values) for name, values in dict(table).items()}
+    out = {name: finite(name, values) for name, values in dict(table).items() if np.asarray(values).dtype.kind in "fiu"}
     if "linear_predictor_plugin" in out:
         out["eta"] = out["linear_predictor_plugin"]
         out["mean"] = out["mean_plugin"]
@@ -193,7 +193,7 @@ class Quality:
         """An absolute requirement on gam alone, such as error against the truth."""
         assert (most is None) != (least is None), "give exactly one of most= and least="
         value = float(value)
-        ok = math.isfinite(value) and (value <= most if most is not None else value >= least)  # type: ignore[operator]
+        ok = bool(math.isfinite(value) and (value <= most if most is not None else value >= least))  # type: ignore[operator]
         self.records.append({"kind": "bar", "metric": metric, "gam": value, "most": most, "least": least, "ok": ok})
         if not ok:
             limit = f"at most {most:.6g}" if most is not None else f"at least {least:.6g}"
@@ -245,7 +245,7 @@ class Quality:
                 "sem": None if n == 1 else sem,
                 "gam_wins": int(np.sum(effect < 0)),
                 "splits": n,
-                "ok": ok,
+                "ok": bool(ok),
             }
         )
         if not ok:
