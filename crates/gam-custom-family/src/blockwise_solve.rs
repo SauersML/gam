@@ -2011,8 +2011,9 @@ pub(crate) fn check_linear_feasibility(
     Ok(())
 }
 
-/// One additive term `½·λ·‖R·β‖²` of the custom-family penalty (#2954), with
+/// One additive term `½·λ·‖R·β − c‖²` of the custom-family penalty (#2954), with
 /// `S = RᵀR` the structural root [`gam_problem::structural_penalty_root`] forms.
+/// `c` is zero but for a direction held at a place ([`gam_problem::HeldDirection`]).
 ///
 /// A block-local penalty reads its block's coefficients (`block = Some(b)`); a
 /// joint-bundle penalty reads every block's coefficients concatenated in block
@@ -2024,9 +2025,15 @@ pub struct PenaltyRootTerm {
     pub columns: std::ops::Range<usize>,
     pub lambda: f64,
     pub root: Arc<Array2<f64>>,
+    pub target: f64,
 }
 
 impl PenaltyRootTerm {
+    /// The number of terms each row of `Rβ − c` adds up.
+    fn row_terms(&self) -> usize {
+        self.root.ncols() + usize::from(self.target != 0.0)
+    }
+
     /// `RᵀR` embedded at [`Self::columns`] of a `width × width` matrix: the penalty
     /// matrix this term's root defines, in its block's (or the joint vector's)
     /// coordinates.
@@ -2134,6 +2141,16 @@ impl BlockPenaltyRoots {
                     columns: 0..total,
                     lambda,
                     root: Arc::new(root.clone()),
+                    target: 0.0,
+                });
+            }
+            if let Some(held) = bundle.held() {
+                terms.push(PenaltyRootTerm {
+                    block: None,
+                    columns: 0..total,
+                    lambda: held.strength,
+                    root: Arc::new(held.direction.clone().insert_axis(ndarray::Axis(0))),
+                    target: held.place,
                 });
             }
         }
@@ -2164,7 +2181,7 @@ impl BlockPenaltyRoots {
     pub fn accumulation_depth(&self) -> usize {
         self.terms
             .iter()
-            .map(|term| term.root.ncols() + term.root.nrows() + 2)
+            .map(|term| term.row_terms() + term.root.nrows() + 2)
             .max()
             .unwrap_or(0)
             + self.terms.len()
@@ -2283,11 +2300,11 @@ impl BlockPenaltyRoots {
             let beta = beta.slice(ndarray::s![term.columns.clone()]);
             let delta = delta.slice(ndarray::s![term.columns.clone()]);
             let root = term.root.as_ref();
-            let growth_q = gam_linalg::roundoff::accumulation_growth(root.ncols());
+            let growth_q = gam_linalg::roundoff::accumulation_growth(term.row_terms());
             let abs_root = root.mapv(f64::abs);
-            let a = root.dot(&beta);
+            let a = root.dot(&beta) - term.target;
             let d = root.dot(&delta);
-            let e_a = abs_root.dot(&beta.mapv(f64::abs)) * growth_q;
+            let e_a = (abs_root.dot(&beta.mapv(f64::abs)) + term.target.abs()) * growth_q;
             let e_d = abs_root.dot(&delta.mapv(f64::abs)) * growth_q;
             let abs_a = a.mapv(f64::abs);
             let abs_d = d.mapv(f64::abs);
@@ -2361,6 +2378,7 @@ pub(crate) fn block_penalty_roots(
             columns,
             lambda: lambdas[k],
             root: Arc::new(root),
+            target: 0.0,
         });
     }
     Ok((s_lambda, terms))
@@ -2426,14 +2444,14 @@ pub(crate) fn penalty_pseudologdets(
     blocks.into_iter().collect()
 }
 
-/// `½λ‖Rβ‖²` for one term, with its accumulation, by the error model at
+/// `½λ‖Rβ − c‖²` for one term, with its accumulation, by the error model at
 /// [`BlockPenaltyRoots::value`].
 fn root_term_value(term: &PenaltyRootTerm, beta: ndarray::ArrayView1<'_, f64>) -> PenaltyValue {
     let root = term.root.as_ref();
-    let (r, q) = root.dim();
-    let y = root.dot(&beta);
-    // `m = |R||β|`: the magnitude each `q`-term row product accumulates.
-    let m = root.mapv(f64::abs).dot(&beta.mapv(f64::abs));
+    let (r, q) = (root.nrows(), term.row_terms());
+    let y = root.dot(&beta) - term.target;
+    // `m = |R||β| + |c|`: the magnitude each `q`-term row accumulates.
+    let m = root.mapv(f64::abs).dot(&beta.mapv(f64::abs)) + term.target.abs();
     let squares = y.dot(&y);
     PenaltyValue {
         value: 0.5 * term.lambda * squares,
@@ -3389,6 +3407,43 @@ mod block_penalty_roots_tests {
         );
     }
 
+    /// A direction held at a place is one more term: value, increment and gradient over the joint
+    /// coefficients are those of `½λ‖Rβ‖² + ½τ(vᵀβ − c)²`.
+    #[test]
+    fn a_held_direction_is_one_more_term_of_the_penalty() {
+        let (specs, log_lambdas) = reweighted_difference_block(2.0);
+        let beta = near_null_beta();
+        let direction = Array1::from_iter((0..7).map(|j| if j % 2 == 0 { 0.5 } else { 0.0 }));
+        let held = gam_problem::HeldDirection {
+            direction: direction.clone(),
+            strength: 40.0,
+            place: 3.0,
+        };
+        let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), 7)
+            .and_then(|bundle| bundle.holding(held))
+            .expect("a held direction");
+        let free = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
+        let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, Some(&bundle)).expect("roots");
+        let at = |beta: &Array1<f64>| {
+            let value = roots.value(std::slice::from_ref(beta));
+            let expected = free.value(std::slice::from_ref(beta)).value
+                + 20.0 * (direction.dot(beta) - 3.0).powi(2);
+            assert!((value.value - expected).abs() <= 2.0 * value.band(), "{value:?} against {expected}");
+            value
+        };
+        let delta = Array1::from_iter((0..7).map(|j| 0.01 * ((j * j) as f64 - 5.0)));
+        let (here, there) = (at(&beta), at(&(&beta + &delta)));
+        let increment =
+            roots.penalty_increment(std::slice::from_ref(&beta), std::slice::from_ref(&delta));
+        let bands = increment.band + here.band() + there.band();
+        assert!((increment.increment - (there.value - here.value)).abs() <= bands);
+        let gradient = |beta: &Array1<f64>| {
+            crate::covariance::joint_penalty_gradient(&[(0, 7)], roots.s_lambdas(), beta, Some(&bundle))
+        };
+        let mean_slope = 0.5 * (&gradient(&beta) + &gradient(&(&beta + &delta))).dot(&delta);
+        assert!((increment.increment - mean_slope).abs() <= 1e-12 * here.value);
+    }
+
     /// #2954: value, gradient and curvature are one function. For a quadratic,
     /// `value(β + δ) − value(β) = gᵀδ + ½δᵀHδ` exactly, with `g = S_λβ` and `H =
     /// S_λ` from [`BlockPenaltyRoots::s_lambdas`]. At `λ = e³⁰` the two sides agree
@@ -3604,6 +3659,7 @@ mod penalty_logdet_unify_tests {
                 columns: 0..width,
                 lambda,
                 root: Arc::new(reflection.slice(ndarray::s![rows, ..]).to_owned()),
+                target: 0.0,
             };
             let terms = [term(0..18, bend), term(18..width, shrink)];
             let mut s_psi = Array2::<f64>::zeros((width, width));

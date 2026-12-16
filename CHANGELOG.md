@@ -1,13 +1,29 @@
 ## Unreleased
 
+- **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
+  The saved deviation block was checked again for every evaluated value, which took 94 % of the
+  time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
+  predicted on one core and now uses all of them. No predicted value changes.
+- **A fit searched from several starts publishes the same result on every run.** Which searches
+  were released early depended on which finished first, and so could the published fit. The runs
+  are now read in the order of their starts, and a confirmed optimum is replaced only by a value
+  below it by more than the certificate's tolerance. A warm start from other data is searched last.
+- **A binary marginal-slope fit says when it drops a requested deviation block.** A score warp or
+  link deviation that the other terms already reproduce is left out of the fit. Since the fit moved
+  into the library nothing reported that, so the fitted model was smaller than the requested one
+  without a word. The fit's advisories now name the block and the reason, in the program's output,
+  in the saved model and in its summary.
+
 - **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
   start for all causes, where the marginal likelihood can have no value, and were then refused.
 
-- **Survival marginal-slope fits are refused as "not identified" on the fitted model only.** The check
-  also refused smoothing parameters that the search only passed through, most often its first point,
-  so fits whose optimum passes the check easily were never reached. Of 40 simulated fits with two
-  event types and 300 or 3,000 people, 2 were accepted before and 12 are now. Most of the others
-  stop before their search begins.
+- **Survival marginal-slope fits are refused less often.** The check for a model that is "not
+  identified" now reads the fitted model only. It also refused smoothing parameters that the search
+  only passed through, most often its first point. And a fresh fit starts its coefficients at a
+  log-normal fit without covariates; the old start ignored that events need a rising time trend. Of
+  40 simulated fits with two event types and 300 or 3,000 people, 2 were accepted before, 12 with
+  the first change and 17 with both. Of the other 23, 10 find no optimum of the coefficients, 7 take
+  over five minutes, and 6 end at a point that is no valid fit.
 
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
@@ -251,6 +267,15 @@
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
   71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
+
+- **Binary marginal-slope fits with `linkwiggle()` are many times faster when the score's
+  distribution is taken from the data** (gam#3290, gam#4564). Every row built derivatives of the
+  deviations' full width at every node of that distribution. A node now adds to a few sums whose
+  size does not depend on the width, and the columns are filled once per span of a deviation. Two
+  small fits with deviations in both formulas went from 96 s to 3 s (64 rows) and from 24 s to
+  0.9 s (50 rows), three runs each on the same 16 cores, with the same objective and the same mean
+  fitted risk to the digits printed.
+
 
 - **A fit with a flexible link says where its link falls.** The learned link can turn downwards, so
   that a larger linear predictor gives a smaller probability. The fit now looks for this, exactly
