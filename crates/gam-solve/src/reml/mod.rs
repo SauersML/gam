@@ -4141,13 +4141,24 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
 #[derive(Clone)]
 pub struct HyperDesignDerivative {
     pub(crate) storage: DerivativeMatrixStorage,
+    token: u64,
 }
 
 impl HyperDesignDerivative {
+    fn new(storage: DerivativeMatrixStorage) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { storage, token }
+    }
+
+    /// The name of this derivative in a cache of products with it. Its clones share it and no other
+    /// derivative of the process has it, while an address comes back once its owner is dropped.
+    pub(crate) fn token(&self) -> u64 {
+        self.token
+    }
+
     pub fn zero(nrows: usize, ncols: usize) -> Self {
-        Self {
-            storage: DerivativeMatrixStorage::Zero(ZeroDerivativeMatrix::new(nrows, ncols)),
-        }
+        Self::new(DerivativeMatrixStorage::Zero(ZeroDerivativeMatrix::new(nrows, ncols)))
     }
 
     pub fn from_embedded(
@@ -4155,13 +4166,11 @@ impl HyperDesignDerivative {
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
-        Self {
-            storage: DerivativeMatrixStorage::Embedded(EmbeddedDerivativeMatrix::new(
-                local,
-                global_range,
-                total_cols,
-            )),
-        }
+        Self::new(DerivativeMatrixStorage::Embedded(EmbeddedDerivativeMatrix::new(
+            local,
+            global_range,
+            total_cols,
+        )))
     }
 
     pub fn from_implicit(
@@ -4170,15 +4179,13 @@ impl HyperDesignDerivative {
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
-        Self {
-            storage: DerivativeMatrixStorage::Implicit(ImplicitDerivativeOp {
-                operator,
-                level,
-                global_range,
-                total_dim: total_cols,
-                cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
-            }),
-        }
+        Self::new(DerivativeMatrixStorage::Implicit(ImplicitDerivativeOp {
+            operator,
+            level,
+            global_range,
+            total_dim: total_cols,
+            cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
+        }))
     }
 
     pub fn from_latent_coord(
@@ -4187,15 +4194,13 @@ impl HyperDesignDerivative {
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
-        Self {
-            storage: DerivativeMatrixStorage::LatentCoord(LatentCoordDerivativeOp {
-                operator,
-                flat_axis,
-                global_range,
-                total_dim: total_cols,
-                cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
-            }),
-        }
+        Self::new(DerivativeMatrixStorage::LatentCoord(LatentCoordDerivativeOp {
+            operator,
+            flat_axis,
+            global_range,
+            total_dim: total_cols,
+            cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
+        }))
     }
 
     pub(crate) fn resident_byte_count(&self) -> usize {
@@ -4297,9 +4302,7 @@ impl HyperDesignDerivative {
 
 impl From<Array2<f64>> for HyperDesignDerivative {
     fn from(value: Array2<f64>) -> Self {
-        Self {
-            storage: DerivativeMatrixStorage::Dense(value),
-        }
+        Self::new(DerivativeMatrixStorage::Dense(value))
     }
 }
 

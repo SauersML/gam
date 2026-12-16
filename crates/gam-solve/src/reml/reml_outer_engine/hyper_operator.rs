@@ -365,10 +365,10 @@ fn for_each_shared_projected_row_chunk(
     }
 }
 
-/// Cache slot of `product(X, F)`: a function of the design alone, so every
-/// operator built on a clone of one design resolves to the same slot.
+/// Cache slot of `product(X, F)`: every operator built on a clone of one design
+/// resolves to the same slot.
 fn design_product_key(
-    product: &'static str,
+    product: impl std::hash::Hash,
     x_design: &DesignMatrix,
     factor: &Array2<f64>,
 ) -> ProjectedFactorKey {
@@ -404,6 +404,11 @@ fn add_weighted_rows(
 /// design-moving coordinate has this form in the original coefficient basis: the
 /// first drift, its motion along the coefficients, and the second drift of a pair.
 /// The weights are signed: a non-canonical link has negative observed curvature.
+///
+/// The correction `DᵦH[v] = Xᵀ diag(c ⊙ Xv) X` of a GLM is the case without a `D_k`. It has to be
+/// traced through `XF` and never as a dense matrix (#901): on a soft eigenvector `u` of `H`,
+/// `‖Xu‖²` is tiny, and a formed `B` gets it by cancelling entries of the size of `‖B‖`, whose
+/// rounding the trace then divides by the small eigenvalue. Squared rows of `XF` keep it small.
 pub(crate) struct DesignDriftOperator {
     pub(crate) x: Arc<DesignMatrix>,
     /// `(D_k, w_k)`; an absent weight is zero.
@@ -463,6 +468,44 @@ impl HyperOperator for DesignDriftOperator {
         out
     }
 
+    /// `B·F` by columns, except where `X` alone is multiplied and is dense: then it takes two
+    /// products per row chunk. A row chunk of a sparse design is mostly zeros.
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        if !self.moved.is_empty() || matches!(&*self.x, DesignMatrix::Sparse(_)) {
+            return gam_problem::mul_mat_by_columns(self, factor);
+        }
+        let mut out = self.dense.as_ref().map_or_else(
+            || Array2::zeros(factor.raw_dim()),
+            |dense| dense.dot(factor),
+        );
+        if let Some(c) = self.curvature.as_ref() {
+            for_each_projected_row_chunk(&self.x, factor, |rows, xf, start| {
+                let mut weighted = Array2::<f64>::zeros(xf.raw_dim());
+                let c = c.slice(ndarray::s![start..start + xf.nrows()]);
+                add_weighted_rows(&mut weighted, 1.0, c, xf.view());
+                out += &gam_linalg::faer_ndarray::fast_atb(&rows, &weighted);
+            });
+        }
+        out
+    }
+
+    /// Without a `D_k` it is one weighted Gram of the design in its own storage.
+    fn to_dense(&self) -> Array2<f64> {
+        let Some(c) = self.curvature.as_ref().filter(|_| self.moved.is_empty()) else {
+            return self.mul_mat(&Array2::eye(self.dim()));
+        };
+        let gram = FiniteSignedWeightsView::try_from_array(c)
+            .and_then(|weights| self.x.xt_diag_x_signed_op(weights))
+            // SAFETY: the weights are finite, and there is one for each row of the design.
+            .unwrap_or_else(|error| {
+                reml_contract_panic(format!("Gram of a design drift failed: {error}"))
+            });
+        match self.dense.as_ref() {
+            Some(dense) => gram + &**dense,
+            None => gram,
+        }
+    }
+
     fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
         self.trace_over_rows(factor, None)
     }
@@ -493,19 +536,20 @@ impl HyperOperator for DesignDriftOperator {
 }
 
 impl DesignDriftOperator {
-    /// Visit row blocks `(L, R)` with `Fᵀ(B − S)F = Σ (LᵀR + RᵀL)`, one row
-    /// chunk at a time. `None` when one of the `D_k` is a latent-coordinate
-    /// derivative, whose rows exist only through its matvecs.
-    fn for_each_half(
+    /// Whether every `D_k` can form its rows. A latent-coordinate derivative has them only through
+    /// its matvecs, so its products go by columns.
+    fn has_rows(&self) -> bool {
+        self.moved.iter().all(|(derivative, _)| derivative.has_rows())
+    }
+
+    /// Visit `(rows, [D_kF], XF)` one row chunk at a time.
+    fn for_each_projected_chunk(
         &self,
         factor: &Array2<f64>,
         cache: Option<&ProjectedFactorCache>,
-        mut visit: impl FnMut(ArrayView2<'_, f64>, ArrayView2<'_, f64>),
-    ) -> Option<()> {
+        mut visit: impl FnMut(std::ops::Range<usize>, &[Array2<f64>], ArrayView2<'_, f64>),
+    ) {
         assert_eq!(factor.nrows(), self.dim());
-        if !self.moved.iter().all(|(derivative, _)| derivative.has_rows()) {
-            return None;
-        }
         for_each_shared_projected_row_chunk(&self.x, factor, cache, |rows, xf| {
             let moved: Vec<Array2<f64>> = self
                 .moved
@@ -516,13 +560,90 @@ impl DesignDriftOperator {
                         .expect("a derivative with rows has every row")
                 })
                 .collect();
+            visit(rows, &moved, xf);
+        });
+    }
+
+    /// For every row `i`: `⟨(D_kF)_i, (XF)_i⟩` by `k`, then `‖(XF)_i‖²`, and for a pair
+    /// `⟨(D_aF)_i, (D_bF)_i⟩`.
+    fn row_products(
+        &self,
+        factor: &Array2<f64>,
+        cache: Option<&ProjectedFactorCache>,
+    ) -> Array2<f64> {
+        let energy = self.moved.len();
+        let columns = energy + 1 + usize::from(self.cross.is_some());
+        let mut products = Array2::<f64>::zeros((self.x.nrows(), columns));
+        self.for_each_projected_chunk(factor, cache, |rows, moved, xf| {
+            let mut chunk = products.slice_mut(ndarray::s![rows, ..]);
+            for (local, mut out) in chunk.rows_mut().into_iter().enumerate() {
+                let xf_row = xf.row(local);
+                for (k, values) in moved.iter().enumerate() {
+                    out[k] = values.row(local).dot(&xf_row);
+                }
+                out[energy] = xf_row.dot(&xf_row);
+                if let Some((a, b, _)) = self.cross.as_ref() {
+                    out[energy + 1] = moved[*a].row(local).dot(&moved[*b].row(local));
+                }
+            }
+        });
+        products
+    }
+
+    /// `tr(FᵀBF)`, a contraction of the weights with [`Self::row_products`].
+    ///
+    /// The products do not depend on the weights. Every coordinate of the outer Hessian moves the
+    /// drift of a `D_k` along its own mode response, and all those traces, with the first-order
+    /// one, share a single pass over the rows. The products of a pair are read once and not kept.
+    fn trace_over_rows(&self, factor: &Array2<f64>, cache: Option<&ProjectedFactorCache>) -> f64 {
+        if !self.has_rows() {
+            return (factor * &self.mul_mat(factor)).sum();
+        }
+        // `XF` is worth keeping only where a `D_k` reads it again.
+        let shared = cache.filter(|_| !self.moved.is_empty());
+        let products = match cache.filter(|_| self.cross.is_none()) {
+            Some(cache) => {
+                let tokens: Vec<u64> =
+                    self.moved.iter().map(|(derivative, _)| derivative.token()).collect();
+                let key = design_product_key(("row products", tokens), &self.x, factor);
+                cache.get_or_insert_with(key, || self.row_products(factor, shared))
+            }
+            None => Arc::new(self.row_products(factor, shared)),
+        };
+        let energy = self.moved.len();
+        let mut trace =
+            self.dense.as_ref().map_or(0.0, |dense| dense_trace_projected_factor(dense, factor));
+        for (k, (_, w)) in self.moved.iter().enumerate() {
+            trace += w.as_ref().map_or(0.0, |w| 2.0 * w.dot(&products.column(k)));
+        }
+        if let Some(c) = self.curvature.as_ref() {
+            trace += c.dot(&products.column(energy));
+        }
+        if let Some((_, _, w)) = self.cross.as_ref() {
+            trace += 2.0 * w.dot(&products.column(energy + 1));
+        }
+        trace
+    }
+
+    /// `FᵀBF = M + Mᵀ + FᵀSF`, with
+    /// `M = (Σ_k w_k⊙D_kF + ½c⊙XF)ᵀ XF + (w⊙D_aF)ᵀ D_bF`.
+    fn project_over_rows(
+        &self,
+        factor: &Array2<f64>,
+        cache: Option<&ProjectedFactorCache>,
+    ) -> Array2<f64> {
+        if !self.has_rows() {
+            return gam_linalg::faer_ndarray::fast_atb(factor, &self.mul_mat(factor));
+        }
+        let mut half = Array2::<f64>::zeros((factor.ncols(), factor.ncols()));
+        self.for_each_projected_chunk(factor, cache, |rows, moved, xf| {
+            let mut left = Array2::<f64>::zeros(xf.raw_dim());
             if let Some((a, b, w)) = self.cross.as_ref() {
-                let mut left = Array2::<f64>::zeros(xf.raw_dim());
                 let w = w.slice(ndarray::s![rows.clone()]);
                 add_weighted_rows(&mut left, 1.0, w, moved[*a].view());
-                visit(left.view(), moved[*b].view());
+                half += &gam_linalg::faer_ndarray::fast_atb(&left, &moved[*b]);
+                left.fill(0.0);
             }
-            let mut left = Array2::<f64>::zeros(xf.raw_dim());
             for (values, (_, w)) in moved.iter().zip(&self.moved) {
                 if let Some(w) = w {
                     let w = w.slice(ndarray::s![rows.clone()]);
@@ -532,206 +653,12 @@ impl DesignDriftOperator {
             if let Some(c) = self.curvature.as_ref() {
                 add_weighted_rows(&mut left, 0.5, c.slice(ndarray::s![rows]), xf);
             }
-            visit(left.view(), xf);
+            half += &gam_linalg::faer_ndarray::fast_atb(&left, &xf);
         });
-        Some(())
-    }
-
-    /// `tr(FᵀBF) = 2 Σ ⟨L, R⟩ + tr(FᵀSF)`. The trait default applies `mul_vec`
-    /// once per factor column, two or more `n × p` level-2 products for each
-    /// derivative of the design (#2735).
-    fn trace_over_rows(&self, factor: &Array2<f64>, cache: Option<&ProjectedFactorCache>) -> f64 {
-        let mut half = 0.0_f64;
-        self.for_each_half(factor, cache, |left, right| {
-            half += Zip::from(left)
-                .and(right)
-                .fold(0.0, |sum, &l, &r| sum + l * r);
-        })
-        .map_or_else(
-            || (factor * &self.mul_mat(factor)).sum(),
-            |()| {
-                let dense = self.dense.as_ref();
-                2.0 * half + dense.map_or(0.0, |s| dense_trace_projected_factor(s, factor))
-            },
-        )
-    }
-
-    /// `FᵀBF = M + Mᵀ + FᵀSF`, with `M = Σ LᵀR`.
-    fn project_over_rows(
-        &self,
-        factor: &Array2<f64>,
-        cache: Option<&ProjectedFactorCache>,
-    ) -> Array2<f64> {
-        let mut half = Array2::<f64>::zeros((factor.ncols(), factor.ncols()));
-        self.for_each_half(factor, cache, |left, right| {
-            half += &gam_linalg::faer_ndarray::fast_atb(&left, &right);
-        })
-        .map_or_else(
-            || gam_linalg::faer_ndarray::fast_atb(factor, &self.mul_mat(factor)),
-            |()| {
-                let mut out = &half + &half.t();
-                if let Some(dense) = self.dense.as_ref() {
-                    out += &dense_projected_matrix(dense, factor);
-                }
-                out
-            },
-        )
-    }
-}
-
-/// Matrix-free GLM cubic-correction drift `C[v] = −Xᵀ diag(c ⊙ X v) X`
-/// on the exact represented Hessian-curvature surface (sign folded into the
-/// stored diagonal).
-///
-/// # Why this must stay an operator (#901 layer 2)
-///
-/// The spectral logdet kernel evaluates `tr(H⁺ · C)` as
-/// `Σ_a (1/σ_a) · u_aᵀ C u_a` over the eigenpairs of `H_pen`. For a
-/// near-null eigenvector (`σ_min ~ 1e−4` on the Duchon fixtures) the true
-/// quadratic form is tiny — `‖X u_a‖² ≲ σ_a / w_min` — but a DENSE
-/// materialization of `C` computes it as a cancellation across entries of
-/// magnitude `‖C‖`, leaving roundoff `~ ε‖C‖p` that the kernel then
-/// amplifies by `1/σ_min`. On the iso-κ Duchon binomial FD drivers this
-/// turned a true cubic trace of `−0.30` into `+39.0`, and `~−7.7e5` on the
-/// κ-scaled ψ arms where `‖C‖ ~ λ · ∂S/∂ψ` — the dominant #901 blow-up.
-///
-/// In operator form the kernel probes `C · u_a = −Xᵀ(d ⊙ (X u_a))`: the
-/// cancellation happens inside the `X u_a` matvec (error `~ ε‖X‖‖u_a‖`),
-/// and the quadratic form is the *square* of that already-small vector —
-/// tiny² stays tiny, so the `1/σ_a` amplification acts on a relatively
-/// accurate value. This is the same stability argument as evaluating
-/// leverages via `(X u)ᵀ d (X u)` instead of `uᵀ (XᵀdX) u`.
-pub struct GlmCurvatureCorrectionOperator {
-    /// Design matrix X in the transformed basis (matrix-free capable).
-    pub(crate) x_design: DesignMatrix,
-    /// Pre-masked, sign-folded diagonal `−(c ⊙ X v)` over active rows.
-    pub(crate) neg_c_xv: Array1<f64>,
-    /// Total coefficient dimension.
-    pub(crate) p: usize,
-}
-
-impl HyperOperator for GlmCurvatureCorrectionOperator {
-    fn dim(&self) -> usize {
-        self.p
-    }
-
-    fn mul_vec(&self, v: &Array1<f64>) -> Array1<f64> {
-        assert_eq!(v.len(), self.p);
-        let x_v = self.x_design.matrixvectormultiply(v);
-        let weighted = &self.neg_c_xv * &x_v;
-        self.x_design.transpose_vector_multiply(&weighted)
-    }
-
-    /// `C · F = Xᵀ (d ⊙ X F)` as two row-chunked GEMMs instead of `2·rank`
-    /// design matvecs; the association (and so the #901 stability) is the
-    /// per-column one.
-    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
-        assert_eq!(factor.nrows(), self.p);
-        if matches!(self.x_design, DesignMatrix::Sparse(_)) {
-            // A row chunk of a sparse design is mostly zeros; its own products skip them.
-            return gam_problem::mul_mat_by_columns(self, factor);
+        let mut out = &half + &half.t();
+        if let Some(dense) = self.dense.as_ref() {
+            out += &dense_projected_matrix(dense, factor);
         }
-        let mut out = Array2::<f64>::zeros((self.p, factor.ncols()));
-        for_each_projected_row_chunk(&self.x_design, factor, |rows, xf, start| {
-            let mut weighted = xf;
-            for (mut row, &d) in weighted
-                .rows_mut()
-                .into_iter()
-                .zip(self.neg_c_xv.slice(ndarray::s![start..]).iter())
-            {
-                row *= d;
-            }
-            out += &gam_linalg::faer_ndarray::fast_atb(&rows, &weighted);
-        });
         out
     }
-
-    /// `tr(Fᵀ C F) = Σ_i d_i ‖(X F)_i‖²`: the same squared `X u` probes the
-    /// per-column trace sums (see the type docs), contracted against `d`.
-    fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
-        self.neg_c_xv.dot(&self.projected_row_energy(factor))
-    }
-
-    /// The row energies `‖(X F)_i‖²` depend only on the design and the factor,
-    /// not on `d`, so every coordinate's correction built on one design shares
-    /// them: one `X · F` pass per outer evaluation, then an `O(n)` contraction
-    /// per coordinate instead of an `O(n · p · rank)` projection each.
-    fn trace_projected_factor_cached(
-        &self,
-        factor: &Array2<f64>,
-        factor_cache: &ProjectedFactorCache,
-    ) -> f64 {
-        let key = design_product_key("row energies of XF", &self.x_design, factor);
-        let energy = factor_cache.get_or_insert_with(key, || {
-            self.projected_row_energy(factor).insert_axis(ndarray::Axis(1))
-        });
-        self.neg_c_xv.dot(&energy.column(0))
-    }
-
-    fn projected_matrix(&self, factor: &Array2<f64>) -> Array2<f64> {
-        self.project_over_rows(factor, None)
-    }
-
-    fn projected_matrix_cached(
-        &self,
-        factor: &Array2<f64>,
-        cache: &ProjectedFactorCache,
-    ) -> Array2<f64> {
-        self.project_over_rows(factor, Some(cache))
-    }
-
-    /// One weighted Gram of the design in its own storage, sparse or streamed.
-    fn to_dense(&self) -> Array2<f64> {
-        FiniteSignedWeightsView::try_from_array(&self.neg_c_xv)
-            .and_then(|weights| self.x_design.xt_diag_x_signed_op(weights))
-            // SAFETY: the provider checked `neg_c_xv` and took it over the design's own rows.
-            .unwrap_or_else(|error| {
-                reml_contract_panic(format!("GLM curvature correction Gram failed: {error}"))
-            })
-    }
-
-    fn as_any(&self) -> &(dyn std::any::Any + 'static) {
-        self
-    }
-
-    fn is_implicit(&self) -> bool {
-        false
-    }
 }
-
-impl GlmCurvatureCorrectionOperator {
-    /// `Fᵀ C F = (XF)ᵀ diag(d) XF`.
-    fn project_over_rows(
-        &self,
-        factor: &Array2<f64>,
-        cache: Option<&ProjectedFactorCache>,
-    ) -> Array2<f64> {
-        assert_eq!(factor.nrows(), self.p);
-        let rank = factor.ncols();
-        let mut projected = Array2::<f64>::zeros((rank, rank));
-        for_each_shared_projected_row_chunk(&self.x_design, factor, cache, |rows, xf| {
-            let mut weighted = xf.to_owned();
-            for (mut row, i) in weighted.rows_mut().into_iter().zip(rows) {
-                row *= self.neg_c_xv[i];
-            }
-            projected += &gam_linalg::faer_ndarray::fast_atb(&xf, &weighted);
-        });
-        projected
-    }
-
-    /// Row energies `e_i = ‖(X F)_i‖²`.
-    fn projected_row_energy(&self, factor: &Array2<f64>) -> Array1<f64> {
-        assert_eq!(factor.nrows(), self.p);
-        let mut energy = Array1::<f64>::zeros(self.x_design.nrows());
-        for_each_projected_row_chunk(&self.x_design, factor, |_, xf, start| {
-            for (local, row) in xf.rows().into_iter().enumerate() {
-                energy[start + local] = row.dot(&row);
-            }
-        });
-        energy
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  Data structures
-// ═══════════════════════════════════════════════════════════════════════════

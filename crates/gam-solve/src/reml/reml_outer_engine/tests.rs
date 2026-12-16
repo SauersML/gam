@@ -6062,12 +6062,12 @@ fn assert_design_drift_projections_agree(
     factor: &Array2<f64>,
     column_products: &Array2<f64>,
     band: f64,
+    cache: &ProjectedFactorCache,
 ) {
     let want = factor.t().dot(column_products);
-    let cache = ProjectedFactorCache::default();
     for got in [
         op.projected_matrix(factor),
-        op.projected_matrix_cached(factor, &cache),
+        op.projected_matrix_cached(factor, cache),
     ] {
         for (index, &value) in got.indexed_iter() {
             assert!(
@@ -6077,8 +6077,12 @@ fn assert_design_drift_projections_agree(
             );
         }
     }
-    let trace = op.trace_projected_factor_cached(factor, &cache);
-    assert!((trace - want.diag().sum()).abs() <= band);
+    for trace in [
+        op.trace_projected_factor(factor),
+        op.trace_projected_factor_cached(factor, cache),
+    ] {
+        assert!((trace - want.diag().sum()).abs() <= band);
+    }
 }
 
 /// Contract: `DesignDriftOperator::trace_projected_factor`, which
@@ -6126,13 +6130,15 @@ pub(crate) fn design_drift_trace_projected_factor_matches_column_matvecs() {
         (got - want).abs() <= band,
         "fused trace {got:.15e} vs column matvecs {want:.15e} (band {band:.3e})"
     );
-    assert_design_drift_projections_agree(&op, &factor, &column_products, band);
+    let cache = ProjectedFactorCache::default();
+    assert_design_drift_projections_agree(&op, &factor, &column_products, band, &cache);
 }
 
 /// Contract: a drift through implicit derivatives of a term spanning global
 /// columns 1..4 of 5 equals the matrix written out from their dense rows, both by
-/// columns and by row chunks (#2735). The three cases are one moving derivative,
-/// a pair with its mixed second derivative, and a derivative paired with itself.
+/// columns and by row chunks (#2735): one moving derivative along either axis, a
+/// pair with its mixed second derivative, and a derivative paired with itself. The
+/// cases share a cache, so products kept for one of them must not reach another.
 #[test]
 pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_2735() {
     use crate::estimate::reml::{HyperDesignDerivative, ImplicitDerivLevel};
@@ -6178,7 +6184,9 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
         &half + &half.t()
     };
 
-    let one = vec![(derivative(ImplicitDerivLevel::First(1)), Some(weights(0.8, 0.1, 0.5)))];
+    let one = |axis: usize| {
+        vec![(derivative(ImplicitDerivLevel::First(axis)), Some(weights(0.8, 0.1, 0.5)))]
+    };
     let mixed = vec![
         (derivative(ImplicitDerivLevel::First(0)), Some(weights(-0.1, 0.3, 0.7))),
         (derivative(ImplicitDerivLevel::First(1)), Some(weights(0.2, 0.4, 0.3))),
@@ -6188,9 +6196,13 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
         (derivative(ImplicitDerivLevel::First(1)), None),
         (derivative(ImplicitDerivLevel::SecondDiag(1)), Some(weights(0.8, 0.1, 0.5))),
     ];
-    for (name, moved, cross) in
-        [("one", one, None), ("mixed", mixed, Some((0, 1))), ("square", square, Some((0, 0)))]
-    {
+    let cache = ProjectedFactorCache::default();
+    for (name, moved, cross) in [
+        ("first axis", one(0), None),
+        ("second axis", one(1), None),
+        ("mixed", mixed, Some((0, 1))),
+        ("square", square, Some((0, 0))),
+    ] {
         let mut want = &penalty + &(gram(&x, &curvature, &x) * 0.5);
         for (moving, w) in &moved {
             if let Some(w) = w {
@@ -6218,7 +6230,8 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
                 want[index]
             );
         }
-        assert_design_drift_projections_agree(&op, &factor, &want.dot(&factor), band);
+        let columns = want.dot(&factor);
+        assert_design_drift_projections_agree(&op, &factor, &columns, band, &cache);
     }
 }
 

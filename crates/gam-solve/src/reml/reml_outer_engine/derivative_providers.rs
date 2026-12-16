@@ -312,39 +312,13 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
         &self,
         v_k: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        // The Hessian derivative is dH/dρₖ = Aₖ + D_β(X'W_HX)[−vₖ].
-        // Since vₖ = H⁻¹(Aₖβ̂) = −dβ̂/dρₖ, the β-direction is −vₖ, giving:
-        //   D_β(X'W_HX)[−vₖ] = X' diag(c · X(−vₖ)) X
-        //                     = −X' diag(c ⊙ Xvₖ) X
-        // where c = dW_H/dη (the Hessian-side third-derivative weight array).
-        //
-        // This method returns the correction (dH/dρₖ − Aₖ), which is NEGATIVE.
-        // Stays matrix-free: `matrixvectormultiply` and `xt_diag_x_signed_op`
-        // route through the operator-backed design's chunked kernels at large-scale
-        // scale, so we never materialize the full (n×p) dense block.
-        let x_v = self.x_transformed.matrixvectormultiply(v_k); // X vₖ: n-vector
-
-        let crate::pirls::DirectionalWorkingCurvature::Diagonal(mut neg_c_xv) =
-            crate::pirls::directionalworking_curvature_from_c_array(&self.c_array, &x_v);
-        neg_c_xv.mapv_inplace(|value| -value);
-
-        // −Xᵀ diag(c ⊙ Xvₖ) X via the design's matrix-free weighted gram.
-        let result = self
-            .x_transformed
-            .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(&neg_c_xv)?)
-            .map_err(|e| format!("hessian_derivative_correction xtwx: {e}"))?;
-
-        Ok(Some(result))
+        let drift = self.hessian_derivative_correction_result(v_k)?;
+        Ok(drift.map(|drift| drift.into_operator().to_dense()))
     }
 
-    /// #901 layer-2 fix: the first-order correction stays in OPERATOR form.
-    ///
-    /// [`OuterFirstOrder::corrections`] (the ρ AND ψ logdet-gradient drifts) are built
-    /// through this method; returning `DriftDerivResult::Operator` routes
-    /// every downstream spectral-kernel trace through
-    /// `reduce_operator`/`trace_operator`, whose `C·u_a` probes evaluate the
-    /// near-null quadratic forms stably (see
-    /// [`GlmCurvatureCorrectionOperator`]).
+    /// `D_β(XᵀWX)[−vₖ] = −Xᵀ diag(c ⊙ Xvₖ) X`, since `vₖ = H⁻¹(Aₖβ̂) = −dβ̂/dρₖ`. It stays an
+    /// operator because the log-determinant's traces must not read it from a dense matrix: see
+    /// [`DesignDriftOperator`].
     fn hessian_derivative_correction_result(
         &self,
         v_k: &Array1<f64>,
@@ -354,13 +328,13 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
             crate::pirls::directionalworking_curvature_from_c_array(&self.c_array, &x_v);
         neg_c_xv.mapv_inplace(|value| -value);
         FiniteSignedWeightsView::try_from_array(&neg_c_xv)?;
-        Ok(Some(DriftDerivResult::Operator(Arc::new(
-            GlmCurvatureCorrectionOperator {
-                x_design: self.x_transformed.clone(),
-                neg_c_xv,
-                p: self.x_transformed.ncols(),
-            },
-        ))))
+        Ok(Some(DriftDerivResult::Operator(Arc::new(DesignDriftOperator {
+            x: Arc::new(self.x_transformed.clone()),
+            moved: Vec::new(),
+            cross: None,
+            curvature: Some(gam_linalg::matrix::SignedWeightsArc::from_array(neg_c_xv)),
+            dense: None,
+        }))))
     }
 
     fn hessian_second_derivative_correction(
