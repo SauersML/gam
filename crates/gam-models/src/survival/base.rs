@@ -3953,8 +3953,10 @@ fn assemble_competing_risks_cif_banded(
     rounding_bands: Option<&[Array2<f64>]>,
 ) -> Result<CompetingRisksCifResult, SurvivalError> {
     let n_endpoints = cumulative_hazards.len();
-    if n_endpoints == 0 || times.is_empty() {
-        return Err(SurvivalError::DimensionMismatch);
+    if n_endpoints == 0 {
+        return Err(SurvivalError::InvalidInput {
+            reason: "a cumulative incidence needs at least one endpoint".to_string(),
+        });
     }
     let (n_rows, n_times) = cumulative_hazards[0].dim();
     if n_rows == 0 || n_times == 0 || times.len() != n_times {
@@ -3972,7 +3974,9 @@ fn assemble_competing_risks_cif_banded(
     }
     for endpoint_hazard in cumulative_hazards {
         if endpoint_hazard.dim() != (n_rows, n_times) {
-            return Err(SurvivalError::DimensionMismatch);
+            return Err(SurvivalError::InvalidInput {
+                reason: "every endpoint must have the same rows and times".to_string(),
+            });
         }
         if endpoint_hazard.iter().any(|value| !value.is_finite()) {
             return Err(SurvivalError::NonFiniteInput);

@@ -1,8 +1,6 @@
-"""The curves of a survival prediction: at any time, in tiles, as CSV, as an interval."""
+"""The curves of a survival prediction: at any time and as an interval."""
 
 from __future__ import annotations
-
-import csv
 
 import numpy as np
 import pandas as pd
@@ -31,7 +29,7 @@ def _constant_hazard(rates, grid, **fields) -> SurvivalPrediction:
 
 
 @pytest.fixture(scope="module")
-def weibull() -> tuple[gamfit.Model, pd.DataFrame]:
+def weibull_fit() -> tuple[gamfit.Model, pd.DataFrame]:
     rng = np.random.default_rng(42)
     age = rng.uniform(40.0, 75.0, 400)
     event_time = 20.0 * rng.weibull(1.5, 400) * np.exp(-0.03 * (age - 55.0))
@@ -46,7 +44,22 @@ def weibull() -> tuple[gamfit.Model, pd.DataFrame]:
         }
     )
     model = gamfit.fit(data, "Surv(entry, exit, event) ~ age", survival_likelihood="weibull")
+    return model, data
+
+
+@pytest.fixture
+def weibull(weibull_fit) -> tuple[gamfit.Model, pd.DataFrame]:
+    model, data = weibull_fit
     return model, data.head(4)
+
+
+def test_the_posterior_of_a_survival_model_reads_its_events(weibull_fit) -> None:
+    model, data = weibull_fit
+    draws = model.sample(data, samples=100, seed=1)
+    assert draws.samples.shape[1] == len(model.coefficients)
+    assert np.all(np.abs(draws.mean - model.coefficients) < 5.0 * draws.std)
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'event'"):
+        model.sample(data.drop(columns="event"))
 
 
 def test_every_real_time_has_a_value() -> None:
@@ -62,34 +75,6 @@ def test_every_real_time_has_a_value() -> None:
     for refused in ([np.nan], []):
         with pytest.raises(ValueError, match="NaN|at least one time"):
             curve.survival_at(refused)
-
-
-def test_tiles_and_csv_hold_the_same_numbers(tmp_path) -> None:
-    curves = _constant_hazard(
-        [0.1, 0.2, 0.3],
-        [0.0, 5.0, 10.0],
-        id_column="who",
-        row_ids=['plain', 'with, comma', 'with "quote"'],
-    )
-    times = np.linspace(0.0, 12.0, 7)
-    for kind in ("survival", "hazard", "cumulative_hazard"):
-        dense = getattr(curves, f"{kind}_at")(times)
-        tiled = np.full_like(dense, np.nan)
-        for rows, columns, block in getattr(curves, f"{kind}_at_chunks")(
-            times, people_chunk=2, time_grid_chunk=3
-        ):
-            assert block.shape[0] <= 2 and block.shape[1] <= 3
-            tiled[rows, columns] = block
-        np.testing.assert_array_equal(tiled, dense)
-
-    curves.write_survival_at_csv(tmp_path / "curves.csv", times)
-    with open(tmp_path / "curves.csv", newline="") as handle:
-        header, *lines = csv.reader(handle)
-    assert header == ["row", "who", "time", "survival"]
-    assert [line[1] for line in lines] == np.repeat(curves.row_ids, len(times)).tolist()
-    written = np.array([[float(line[2]), float(line[3])] for line in lines])
-    np.testing.assert_array_equal(written[:, 0], np.tile(times, 3))
-    np.testing.assert_array_equal(written[:, 1], curves.survival_at(times).ravel())
 
 
 def test_competing_risks_match_the_constant_hazard_closed_form() -> None:
@@ -111,16 +96,14 @@ def test_competing_risks_refuse_endpoints_that_do_not_fit_together() -> None:
     one, two = _constant_hazard([0.1], [0.0, 1.0]), _constant_hazard([0.1, 0.2], [0.0, 1.0])
     cif = gamfit.competing_risks_cif
     for times in ([0.0, 1.0, 1.0], [-1.0, 1.0]):
-        with pytest.raises(ValueError, match="time grid"):
-            cif([one], times=times)
-    with pytest.raises(ValueError, match=r"same \(n_rows, n_times\) shape"):
-        cif([one, two], times=[0.0, 1.0])
-    with pytest.raises(ValueError, match="endpoint_names must match"):
-        cif([one, one], times=[0.0, 1.0], endpoint_names=["a"])
-    with pytest.raises(ValueError, match="endpoint_names must be unique"):
-        cif([one, one], times=[0.0, 1.0], endpoint_names=["a", "a"])
+        with pytest.raises(gamfit.errors.DataError, match="time grid"):
+            cif({"a": one}, times=times)
+    with pytest.raises(gamfit.errors.DataError, match="same rows and times"):
+        cif({"a": one, "b": two}, times=[0.0, 1.0])
+    with pytest.raises(gamfit.errors.DataError, match="at least one endpoint"):
+        cif({}, times=[0.0, 1.0])
     with pytest.raises(TypeError, match="SurvivalPrediction"):
-        cif([object()], times=[0.0, 1.0])
+        cif({"a": object()}, times=[0.0, 1.0])
 
 
 def test_concordance_scores_the_risk_order() -> None:
@@ -129,10 +112,19 @@ def test_concordance_scores_the_risk_order() -> None:
     assert curves.concordance([5.0, 15.0, 25.0], events) == 1.0
     assert curves.concordance([25.0, 15.0, 5.0], events) == 0.0
     assert curves.concordance([5.0, 15.0, 25.0], events, risk_score=np.ones(3)) == 0.5
+    early = curves.cumulative_hazard_at(10.0)
+    assert curves.concordance([5.0, 15.0, 25.0], events, risk_score=early) == 1.0
     assert np.isnan(curves.concordance([5.0, 15.0, 25.0], np.zeros(3)))
 
 
-def test_an_interval_request_returns_the_posterior_interval(weibull, tmp_path) -> None:
+def test_diagnose_refuses_a_model_without_one_response_column(weibull) -> None:
+    model, rows = weibull
+    assert model.response_name is None
+    with pytest.raises(ValueError, match="no single response column"):
+        model.diagnose(rows)
+
+
+def test_an_interval_request_returns_the_posterior_interval(weibull) -> None:
     model, rows = weibull
     point = model.predict(rows)
     assert point.survival_lower is None and point.survival_interval_at([5.0]) is None
@@ -150,8 +142,4 @@ def test_an_interval_request_returns_the_posterior_interval(weibull, tmp_path) -
     middle = banded.times[len(banded.times) // 2]
     lower, upper = banded.survival_interval_at(middle)
     assert np.all(lower < upper) and lower.shape == (len(rows), 1)
-
-    banded.write_survival_at_csv(tmp_path / "fit.csv", middle)
-    table = pd.read_csv(tmp_path / "fit.csv")
-    assert table["who"].tolist() == rows["who"].tolist()
-    np.testing.assert_allclose(table["survival"], banded.survival_at(middle)[:, 0])
+    assert list(banded.row_ids) == rows["who"].tolist()

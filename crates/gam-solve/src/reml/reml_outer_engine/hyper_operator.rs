@@ -1387,11 +1387,9 @@ impl HyperOperator for SparseDirectionalHyperOperator {
         let c_opt = self.c_x_tau_beta.as_ref();
         let mut design_total = 0.0_f64;
         let mut correction_total = 0.0_f64;
-        // `X_τ β̂`, and so the correction, is zero where the rows of `X_τ` are.
-        let support = self.x_tau.row_support();
-        let mut start = support.start;
-        while start < support.end {
-            let end = (start + chunk_rows).min(support.end);
+        let mut start = 0usize;
+        while start < n_obs {
+            let end = (start + chunk_rows).min(n_obs);
             let x_tau_f_chunk = self.x_tau.dense_rows_times(start..end, factor);
             let rows = self
                 .x_design

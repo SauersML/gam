@@ -12,8 +12,10 @@ def test_standalone_ctn_schema_uses_fit_request(tmp_path):
     data = pd.DataFrame({"pgs": 2 + .4 * x + rng.normal(size=160), "x": x,
                          "irrelevant_date": pd.Timestamp("2020-01-01")})
     config = {"transformation_normal_config": {"response_num_internal_knots": 2}}
-    model = gamfit.fit(data, "pgs ~ x", config=config, transformation_normal=True)
+    model = gamfit.fit(data, "pgs ~ x", config=config, family="transformation-normal")
     assert np.isfinite(model.transformation_score(data)).all()
+    with pytest.raises(gamfit.errors.GamfitError, match="every basis function of the response"):
+        model.term_blocks
     posterior = json.loads(model.dumps())["model"]["fit_result"]["geometry"]["constrained_posterior"]
     assert posterior["moment_status"] == "Available"
     declined = json.loads(model.dumps())
