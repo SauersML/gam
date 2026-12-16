@@ -175,6 +175,24 @@ impl RandomEffectTermSpec {
         (0..cells.len()).filter(|&at| named[at]).collect()
     }
 
+    /// Refuses an interaction whose effects take more than `limit` bytes. They are kept as a matrix
+    /// of the cells by the named ones where the parents connect all cells, as `a` and `b` do for
+    /// `a:b`, and the penalty is one of the named cells by themselves in any case.
+    fn fits_in(&self, limit: usize, cells: usize, named: usize) -> Result<(), BasisError> {
+        let bytes = crate::basis::dense_design_bytes(cells, named);
+        if self.parents.is_empty() || bytes <= limit {
+            return Ok(());
+        }
+        crate::bail_invalid_basis!(
+            "`{}` has {named} coefficients. As deviations from the other terms with the same \
+             factors they need a matrix of {:.1} GB, and this machine allows {:.1} GB for one. Put \
+             the combinations into one column and use group() on it, or leave those terms out",
+            self.name,
+            bytes as f64 / 1e9,
+            limit as f64 / 1e9
+        );
+    }
+
     /// The effect of every cell as a combination of the coefficients, given by their places in
     /// `named` and their weights. `None` when each cell has a coefficient of its own.
     ///
@@ -412,6 +430,8 @@ pub fn build_random_effect_block(
         );
     }
     let named = spec.named_cells(&frozen.cells);
+    let policy = gam_runtime::resource::ResourcePolicy::default_library();
+    spec.fits_in(policy.max_single_materialization_bytes, frozen.cells.len(), named.len())?;
     let effects = spec.effects(&frozen.cells, &named);
     Ok(RandomEffectBlock { cell_of_row, width: named.len(), named, frozen, product, effects })
 }
@@ -592,6 +612,16 @@ mod tests {
                 assert_eq!(spec.named_cells(&cells), wanted, "{parents:?} without 1 of {skip}");
             }
         }
+    }
+
+    #[test]
+    fn an_interaction_that_does_not_fit_into_memory_is_refused_before_it_is_built() {
+        let beside = cells_of(&[0, 1], &[], &[vec![0], vec![1]]);
+        assert!(beside.fits_in(8 * 100 * 81, 100, 81).is_ok());
+        let refusal = beside.fits_in(8 * 100 * 81 - 1, 100, 81).unwrap_err().to_string();
+        assert!(refusal.contains("81 coefficients") && refusal.contains("group()"), "{refusal}");
+        // Without parents each cell has a coefficient of its own, and there is no matrix.
+        assert!(cells_of(&[0, 1], &[], &[]).fits_in(0, 10_000, 10_000).is_ok());
     }
 
     /// The classes of a school are connected with each other only, so that a row of the design has
