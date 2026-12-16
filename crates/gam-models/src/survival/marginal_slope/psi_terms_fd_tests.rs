@@ -1984,6 +1984,7 @@ fn design_contracted_trace_hessian_psi_matches_column_contraction_2930() {
                 layout.design_derivative_blocks(),
                 0,
                 &weight,
+                None,
                 &options,
             )
             .expect("one-pass design contraction")
@@ -2035,12 +2036,12 @@ fn design_contracted_trace_hessian_psi_directional_matches_finite_difference_293
                 let mut unit = Array1::<f64>::zeros(total);
                 unit[coefficient_axis] = 1.0;
                 family
-                    .design_contracted_trace_hessian_psi_directional_with_options(
+                    .design_contracted_trace_hessian_psi_with_options(
                         &states,
                         layout.design_derivative_blocks(),
                         0,
                         &weight,
-                        &unit,
+                        Some(&unit),
                         &options,
                     )
                     .expect("directional design contraction")
@@ -2060,6 +2061,7 @@ fn design_contracted_trace_hessian_psi_directional_matches_finite_difference_293
                         layout.design_derivative_blocks(),
                         0,
                         &weight,
+                        None,
                         &options,
                     )
                     .expect("displaced design contraction")
@@ -2270,8 +2272,8 @@ fn baseline_contracted_trace_hessian_psi_directional_matches_finite_difference_2
                 let mut unit = Array1::<f64>::zeros(total);
                 unit[coefficient_axis] = 1.0;
                 family
-                    .baseline_contracted_trace_hessian_psi_directional_with_options(
-                        &states, axis, &weight, &unit, &options,
+                    .baseline_contracted_trace_hessian_psi_with_options(
+                        &states, axis, &weight, Some(&unit), &options,
                     )
                     .expect("directional chart contraction")
                     .expect("a chart axis on the rigid frame serves the directional contraction")
@@ -2289,6 +2291,7 @@ fn baseline_contracted_trace_hessian_psi_directional_matches_finite_difference_2
                         &states_at_beta(&family, displaced),
                         axis,
                         &weight,
+                        None,
                         &options,
                     )
                     .expect("displaced chart contraction")
@@ -2359,16 +2362,11 @@ fn baseline_psi_pair_gate_rejects_a_dropped_second_chart_shift_2930() {
                 family.clone(),
                 states.clone(),
             )
-            .contracted_trace_hessian_primary_shift_pair(&weight, &row_weights, |row| {
-                Ok((
-                    SurvivalMarginalSlopeFamily::rigid_baseline_primary_first::<
-                        STATIC_SLOPE_PRIMARIES,
-                    >(geometry, row, axis)?,
-                    SurvivalMarginalSlopeFamily::rigid_baseline_primary_first::<
-                        STATIC_SLOPE_PRIMARIES,
-                    >(geometry, row, other_axis)?,
-                    [0.0; STATIC_SLOPE_PRIMARIES],
-                ))
+            .contracted_trace_hessian_along(&weight, &row_weights, |row| {
+                let shifts = SurvivalMarginalSlopeFamily::rigid_baseline_pair_shifts(
+                    geometry, row, axis, other_axis,
+                )?;
+                Ok(RowDirections { single: None, ..shifts })
             })
             .expect("pair contraction with the second chart shift dropped");
         let contracted_at = |displaced: &Array1<f64>| {
@@ -2531,11 +2529,10 @@ fn anchored_third_information_matches_differenced_second_directional_2945() {
 /// anchoring and the order the on-demand table adds.
 #[test]
 fn anchored_third_information_gate_rejects_the_closed_form_and_a_dropped_sixth_order_2945() {
-    use super::information_third::{
-        anchored_row_fifth_from_tables, anchored_row_tables, static_row_fifth,
-    };
     use super::row_kernel::SurvivalMarginalSlopeRowKernel;
-    use super::slope_geometry::{AnchoredStaticSlopeGeometry, STATIC_SLOPE_PRIMARIES};
+    use super::slope_geometry::{
+        AnchoredStaticSlopeGeometry, STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry,
+    };
 
     let (family, beta) = drift_family_and_states(SlopeFrame::Anchored);
     let (u, v) = anchored_directions();
@@ -2551,21 +2548,49 @@ fn anchored_third_information_gate_rejects_the_closed_form_and_a_dropped_sixth_o
     let exact = kernel
         .third_information_all_axes(u_slice, v_slice)
         .expect("anchored third information derivative");
-    let closed_form = kernel
-        .third_information_all_axes_from(u_slice, v_slice, static_row_fifth)
-        .expect("the closed form on the anchored rows");
-    let sixth_dropped = kernel
-        .third_information_all_axes_from(u_slice, v_slice, |primaries, inputs| {
-            let mut tables = anchored_row_tables(primaries, inputs)?;
-            if let Some(sixth) = tables.exit_sixth.as_mut() {
-                let top = sixth.len() - 1;
-                for i in 0..=top {
-                    sixth[i][top - i] = 0.0;
-                }
-            }
-            Ok(anchored_row_fifth_from_tables(primaries, inputs, &tables))
-        })
-        .expect("the anchored kernel without its sixth order");
+    type RowPoint<'a> = ([f64; STATIC_SLOPE_PRIMARIES], RigidRowInputs<'a>);
+    let from_fifth = |fifth: &dyn Fn(&RowPoint<'_>) -> TimeConstantDerivative| {
+        let tensors: Vec<_> = (0..family.n)
+            .map(|row| {
+                let (u, v) = (kernel.jacobian_action(row, u_slice), kernel.jacobian_action(row, v_slice));
+                let point = kernel.row_point(row).expect("anchored row point");
+                fifth(&point).contract(&u).contract(&v).tensor()
+            })
+            .collect();
+        kernel
+            .all_axes_primary_tensor_pullback(&crate::row_kernel::RowSet::All, &tensors)
+            .expect("all-axes pullback")
+    };
+    let closed_form = from_fifth(&|(primaries, inputs)| {
+        rigid_row_derivative::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(5, primaries, inputs)
+            .expect("the closed form on an anchored row")
+    });
+    let sixth_dropped = from_fifth(&|(primaries, inputs)| {
+        let mut fifth =
+            rigid_row_derivative::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(
+                5, primaries, inputs,
+            )
+            .expect("anchored fifth derivatives");
+        // The order-six coefficients enter through `−w·d·log ∂_qα` alone.
+        let [_, q1, _, g] = *primaries;
+        let slope = inputs.probit_scale * g;
+        let context = inputs.anchor.expect("an anchored row has a law");
+        let slot = survival_anchor_slot(SurvivalInterceptSlotKind::Exit);
+        let table = anchor_taylor_in_slot(q1, slope, context, inputs.row, slot).expect("anchor");
+        let alpha = table.coefficients();
+        let sixth = anchor_taylor_through_sixth(alpha[0][0], q1, slope, context.grid)
+            .expect("anchor through order six");
+        let factorial = |n: usize| (1..=n).product::<usize>() as f64;
+        for (m, value) in fifth.exit.iter_mut().take(6).enumerate() {
+            let k = 5 - m;
+            *value += inputs.wi * inputs.di / alpha[1][0]
+                * factorial(m + 1)
+                * factorial(k)
+                * sixth[m + 1][k]
+                * inputs.probit_scale.powi(k as i32);
+        }
+        fifth
+    });
     let scale = exact
         .iter()
         .fold(0.0_f64, |acc, matrix| acc.max(max_abs(matrix.iter())));
@@ -2865,6 +2890,7 @@ fn design_psi_pair_completion_inputs_match_their_psi_differences_2627() {
                     &blocks,
                     psi_i,
                     &weight,
+                    None,
                     &options,
                 )
                 .expect("displaced design contraction")

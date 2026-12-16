@@ -7060,29 +7060,9 @@ fn rigid_survival_dense_overrides_match_generic_on_every_row_set_3035() {
     }
 }
 
-/// gam#979 build-once equality contract for the rigid survival marginal-slope
-/// kernel.
-///
-/// The inner-Newton Jeffreys/Firth term needs, each cycle, the directional
-/// derivative of the joint Hessian for every canonical axis `e_a` (and the
-/// outer-REML `H_Φ` drift needs the second-directional analogue). Before this
-/// fix the rigid survival kernel implemented NEITHER
-/// `directional_derivative_all_axes_dense_override` NOR its second-order
-/// sibling, so `row_kernel_directional_derivative_all_axes` fell into the
-/// generic per-axis fall-back — `p` independent full-data sweeps, each
-/// rebuilding the per-row `Tower4<4>` for every row (`n·p` tower evaluations).
-/// That redundant tower rebuild is the survival #979 hot path.
-///
-/// The new overrides build each row's tower ONCE and contract every axis off
-/// that single build. A batched override is only a valid optimisation if it is
-/// bit-for-bit what the per-axis sweep returns. This gate builds a
-/// representative rigid fixture (non-trivial time / marginal / slope designs,
-/// `n = 300` rows so the `ARROW_ROW_CHUNK = 256` chunked reduction spans more
-/// than one tile, mixed event / censored, with and without Gaussian frailty so
-/// the probit scale ≠ 1) and asserts, for EVERY coefficient axis, that the
-/// build-once override equals the per-axis sweep to machine precision — the
-/// exact contract a wrong override would silently violate while corrupting
-/// survival derivatives.
+/// gam#979: the all-axes directional derivatives equal the per-axis sweeps for
+/// every coefficient axis, with and without Gaussian frailty, on enough rows for
+/// the chunked reduction to span more than one tile.
 #[test]
 fn rigid_survival_all_axes_build_once_equals_per_axis_sweep_979() {
     use crate::row_kernel::{
@@ -7942,17 +7922,16 @@ fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
     // that no achievable `h` removes. So the FD can only catch an O(1) formula
     // blunder; it cannot pin the assembly.
     //
-    // This block pins the hook's FULL assembly (`primary_trace_weight`
-    // W-projection + full-`t4` contraction + `add_pullback_hessian`) to machine
+    // This block pins the hook's FULL assembly (projection of `W`, trace of the
+    // fourth derivatives, pullback) to machine
     // precision with NO finite-difference truncation, using the identity
     //     uᵀ · (∇²_β tr(W·H)) · u  ==  tr(W · ∂²H/∂β_u²).
     // The right-hand side is built by
     // `exact_newton_joint_hessiansecond_directional_derivative` — the rank-1
     // `fourth_contracted` second-directional path that the outer-REML Jeffreys
-    // drift already relies on. It shares neither `primary_trace_weight` nor the
-    // direct full-`t4` read with the hook: it assembles the whole `∂²H` matrix
-    // first and contracts `W` in COEFFICIENT space, whereas the hook projects
-    // `W` into PRIMARY space per row before contracting `t4`. Their agreement
+    // drift already relies on. It assembles the whole `∂²H` matrix first and
+    // contracts `W` in COEFFICIENT space, whereas the hook projects `W` into
+    // PRIMARY space per row before contracting. Their agreement
     // therefore validates that the primary-space trace projection and the
     // Jacobian pullback commute with the coefficient-space trace. Both sides are
     // exact (no `h`), so the tolerance is tight (1e-9), and this — not the FD —
@@ -8005,10 +7984,9 @@ fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
         // `f⁽⁸⁾` large enough (≳1e11 on the fixture's high-magnitude directions,
         // e.g. direction 0 at analytic≈1.06e3) that even the extrapolated FD
         // floors near ~3e-4 relative — a pure truncation artifact, not an
-        // analytic error. The EXACT correctness of the contracted-trace tower is
-        // pinned to machine precision by `survival_sparse_tower4_full_t4_matches_
-        // dense_oracle_979` (dense-oracle agreement to 1e-9); this FD gate only
-        // guards against an O(1) formula blunder, for which 1e-3 is ample.
+        // analytic error. The fourth derivatives themselves are compared with the
+        // dense tower beside `rigid_row_derivative`; this FD gate only guards
+        // against an O(1) formula blunder, for which 1e-3 is ample.
         assert!(
             rel < 1e-3,
             "direction {idx}: survival contracted trace-Hessian FD mismatch: \
@@ -8192,146 +8170,6 @@ fn survival_jeffreys_contracted_trace_hook_beats_pairwise_979() {
         "pairwise",
     );
     gate.finish();
-}
-
-/// gam#979 isolation gate: does `SurvivalMarginalSlopeRowKernel`'s
-/// static-sparsity `SparseTower4<STATIC_SLOPE_PRIMARIES, RIGID_LINEAR_MASK>` build the SAME full
-/// `t4` (all 256 entries, not just the 3 `fourth_contracted(u,v)` direction
-/// pairs `rigid_row_kernel_agrees_with_jet_tower_program_all_channels`
-/// checks) as the dense `Tower4<4>` oracle, on the EXACT fixture/row the
-/// contracted-trace-Hessian FD gate above exercises?
-///
-/// My `contracted_trace_hessian` hook is the FIRST production consumer to
-/// read `t4[a][b][c][d]` directly for every `(a,b)` pair (a genuine
-/// non-rank-1 bilinear contraction against a full 4×4 weight matrix,
-/// `Σ_ab w_row[a,b]·t4[a][b][c][d]`) rather than through a single
-/// `fourth_contracted(u, v)` rank-1 direction pair — every prior consumer
-/// only ever exercised the latter. This test empirically checks whether that
-/// previously-untested full-tensor read path agrees with the dense oracle,
-/// independent of whether the contracted-trace-Hessian FD gate above passes
-/// or fails.
-#[test]
-fn survival_sparse_tower4_full_t4_matches_dense_oracle_979() {
-    use super::row_kernel::{
-        SparseTower4, rigid_row_inputs, rigid_row_kernel_primaries, rigid_row_nll,
-    };
-    use super::slope_geometry::{RIGID_LINEAR_MASK, STATIC_SLOPE_PRIMARIES};
-    use gam_math::jet_scalar::JetScalar;
-    use gam_math::jet_tower::program_full_tower;
-
-    let n = 120usize;
-    let z: Vec<f64> = (0..n).map(|r| ((r as f64) * 0.29).sin() * 0.9).collect();
-    let weights: Vec<f64> = (0..n).map(|r| 0.6 + 0.4 * ((r % 5) as f64) / 5.0).collect();
-    let event: Vec<f64> = (0..n).map(|r| ((r % 3 == 0) as u8) as f64).collect();
-
-    let p_m = 2usize;
-    let p_g = 2usize;
-    let marginal_design = Array2::from_shape_fn((n, p_m), |(r, j)| {
-        0.2 + 0.05 * (r as f64).cos() + 0.11 * (j as f64) - 0.013 * (r as f64) / (n as f64)
-    });
-    let slope_design = Array2::from_shape_fn((n, p_g), |(r, j)| {
-        0.1 + 0.07 * (r as f64).sin() - 0.09 * (j as f64) + 0.004 * (r as f64) / (n as f64)
-    });
-
-    let mut family = oracle_rigid_family(n, &z, &weights, &event, None);
-    family.marginal_design = DesignMatrix::from(marginal_design.clone());
-    family
-        .slope_layout
-        .replace_coefficient_design(DesignMatrix::from(slope_design.clone()));
-
-    let beta_time = array![0.6];
-    let beta_marginal = array![0.18, -0.12];
-    let beta_slope = array![-0.2, 0.13];
-    let marginal_eta = marginal_design.dot(&beta_marginal);
-    let slope_eta = slope_design.dot(&beta_slope);
-    let block_states = vec![
-        ParameterBlockState {
-            beta: beta_time.clone(),
-            eta: Array1::zeros(n),
-        },
-        ParameterBlockState {
-            beta: beta_marginal.clone(),
-            eta: marginal_eta.clone(),
-        },
-        ParameterBlockState {
-            beta: beta_slope.clone(),
-            eta: slope_eta.clone(),
-        },
-    ];
-    let probit_scale = family.probit_frailty_scale();
-
-    let mut primaries = Vec::with_capacity(n);
-    for row in 0..n {
-        let q0 = family.design_entry.dot_row(row, &beta_time)
-            + family.offset_entry[row]
-            + marginal_eta[row];
-        let q1 = family.design_exit.dot_row(row, &beta_time)
-            + family.offset_exit[row]
-            + marginal_eta[row];
-        let qd1 = family.design_derivative_exit.dot_row(row, &beta_time)
-            + family.derivative_offset_exit[row];
-        let g = slope_eta[row];
-        primaries.push([q0, q1, qd1, g]);
-    }
-    let program = SurvivalMarginalSlopeRigidNllProgram {
-        primaries,
-        z: z.clone(),
-        w: weights.clone(),
-        d: event.clone(),
-        probit_scale,
-    };
-
-    let mut max_abs_gap = 0.0_f64;
-    let mut max_rel_gap = 0.0_f64;
-    for row in 0..n {
-        let dense = program_full_tower(&program, row).expect("dense tower4 oracle");
-
-        let p = rigid_row_kernel_primaries::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
-            &family,
-            &block_states,
-            row,
-        )
-        .expect("primaries");
-        let inputs = rigid_row_inputs(
-            &family,
-            &block_states,
-            row,
-            "sparse-vs-dense t4 isolation test",
-        )
-        .expect("rigid row inputs");
-        let vars: [SparseTower4<STATIC_SLOPE_PRIMARIES, RIGID_LINEAR_MASK>;
-            STATIC_SLOPE_PRIMARIES] = std::array::from_fn(|a| SparseTower4::variable(p[a], a));
-        let sparse =
-            rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&vars, &inputs)
-                .expect("sparse tower4");
-
-        for a in 0..4 {
-            for b in 0..4 {
-                for c in 0..4 {
-                    for d in 0..4 {
-                        let dv = dense.t4[a][b][c][d];
-                        let sv = sparse.t4[a][b][c][d];
-                        let abs_gap = (dv - sv).abs();
-                        let rel_gap = abs_gap / dv.abs().max(1.0);
-                        if abs_gap > max_abs_gap {
-                            max_abs_gap = abs_gap;
-                        }
-                        if rel_gap > max_rel_gap {
-                            max_rel_gap = rel_gap;
-                        }
-                        assert!(
-                            rel_gap < 1e-9,
-                            "row {row} t4[{a}][{b}][{c}][{d}]: sparse={sv:.12e} dense={dv:.12e} \
-                             abs_gap={abs_gap:e} rel_gap={rel_gap:e}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    println!(
-        "[979 isolation] full t4 max_abs_gap={max_abs_gap:e} max_rel_gap={max_rel_gap:e} over {n} rows"
-    );
 }
 
 // ── #2352 ports: slope block-jacobian production contract ────────────────
@@ -9091,215 +8929,84 @@ fn time_penalties_are_seeded_against_the_part_they_act_on_3061() {
     assert!(refused.contains("couples the base columns"), "{refused}");
 }
 
-/// #932 single-source pin, restored (#2818): the SPECIALIZED rigid-row
-/// contractions must equal the INDEPENDENT dense `Tower4<4>`'s own contractions
-/// on the exact inputs the release measurement is taken at, and — in release —
-/// must be measurably faster than that dense tower.
-///
-/// ─── What was deleted, and what it cost ───
-///
-/// `c0a21b554` deleted this gate because it no longer compiled, and it no longer
-/// compiled because `d484a091a` had deleted `Tower4::third_contracted` and
-/// `Tower4::fourth_contracted` from `gam-math` — two `pub` Rust-library methods
-/// whose only callers were tests, so no symbol for them appears in the CLI or
-/// pyffi binary and the sweep's criterion held vacuously. `program_full_tower`,
-/// `rigid_row_nll`, `RigidRowInputs` and `SurvivalMarginalSlopeRigidNllProgram`
-/// were all untouched: only the two-line contraction of the dense tensor went.
-///
-/// The rebuild therefore performs that contraction here, from the `pub` `t3` /
-/// `t4` fields, in the DEFINITIONAL full-nest form
-/// `out[a][b] = Σ_c t3[a][b][c]·u[c]` / `Σ_{c,d} t4[a][b][c][d]·u[c]·v[d]`.
-/// That is strictly better than what was lost: the oracle no longer routes
-/// through a shared helper that the code under test could have been co-wrong
-/// with, and the gate now owns nothing a symbol-table sweep can name.
+/// #932: a contracted third or fourth derivative of a rigid row costs less from
+/// its derivative list than from the dense `Tower4` it equals.
+#[cfg(not(debug_assertions))]
 #[test]
-fn release_measure_rigid_contracted_towers_vs_generic_tower_932() {
-    use super::row_kernel::{RigidRowInputs, rigid_row_nll};
-    use gam_math::jet_scalar::{OneSeed, TwoSeed};
-    use gam_math::jet_tower::program_full_tower;
+fn release_measure_rigid_contractions_vs_generic_tower_932() {
+    use gam_math::jet_tower::Tower4;
     use gam_math::paired_timing::{SpeedGate, paired_interleaved};
 
-    // The dense tower's contractions, written from its `pub` tensors. Closures,
-    // not `fn`s: a reachability sweep computed from a stripped symbol table is
-    // vacuously true of any test-only item, which is what orphaned this gate.
-    let dense_third = |tower: &gam_math::jet_tower::Tower4<4>, dir: &[f64; 4]| {
-        let mut out = [[0.0_f64; 4]; 4];
-        for a in 0..4 {
-            for b in 0..4 {
-                let mut acc = 0.0;
-                for c in 0..4 {
-                    acc += tower.t3[a][b][c] * dir[c];
-                }
-                out[a][b] = acc;
-            }
-        }
-        out
-    };
-    let dense_fourth = |tower: &gam_math::jet_tower::Tower4<4>, u: &[f64; 4], v: &[f64; 4]| {
-        let mut out = [[0.0_f64; 4]; 4];
-        for a in 0..4 {
-            for b in 0..4 {
-                let mut acc = 0.0;
-                for c in 0..4 {
-                    for d in 0..4 {
-                        acc += tower.t4[a][b][c][d] * u[c] * v[d];
-                    }
-                }
-                out[a][b] = acc;
-            }
-        }
-        out
-    };
-
-    // One ordinary interior row per event branch (censored / event are
-    // distinct live derivative stacks).
-    let cases: [[f64; 8]; 2] = [
-        [-0.7, 0.4, 0.8, -0.3, 0.6, 1.0, 0.0, 0.75],
-        [0.2, -0.5, 1.4, 0.9, -1.1, 0.8, 1.0, 1.0],
-    ];
     let dir_u = [0.7_f64, -1.3, 0.4, 0.6];
     let dir_v = [-0.4_f64, 0.6, 1.1, -0.2];
-
-    // Non-vacuity: the parity assertions below must be judged against a tower
-    // that is genuinely third- and fourth-order live. A fixture whose t3/t4
-    // contractions were numerically zero would agree with anything.
-    let mut max_dense_third = 0.0_f64;
-    let mut max_dense_fourth = 0.0_f64;
-
-    let mut gate = (!cfg!(debug_assertions)).then(|| SpeedGate::open("RIGID-CONTRACTED-932"));
-    for &[q0, q1, qd1, g, z, w, d, probit_scale] in &cases {
+    let mut gate = SpeedGate::open("RIGID-CONTRACTED-932");
+    // One interior row per event branch, whose derivative stacks differ.
+    for (point, z_sum, di, probit_scale) in [
+        ([-0.7, 0.4, 0.8, -0.3], 0.6, 0.0, 0.75),
+        ([0.2, -0.5, 1.4, 0.9], -1.1, 1.0, 1.0),
+    ] {
         let inputs = RigidRowInputs {
             row: 0,
-            wi: w,
-            wi_entry: w,
-            di: d,
-            z_sum: z,
+            wi: 1.0,
+            wi_entry: 1.0,
+            di,
+            z_sum,
             covariance_ones: 1.0,
             probit_scale,
             qd1_lower: 1.0e-8,
             anchor: None,
         };
-        let mut program = SurvivalMarginalSlopeRigidNllProgram {
-            primaries: vec![[q0, q1, qd1, g]],
-            z: vec![z],
-            w: vec![w],
-            d: vec![d],
-            probit_scale,
+        // The nudge moves the slope primary, so no evaluation is loop-invariant.
+        let nudged = |nudge: f64| [point[0], point[1], point[2], point[3] + nudge];
+        let tower = |nudge: f64| {
+            let point = nudged(nudge);
+            let vars: [Tower4<4>; 4] = std::array::from_fn(|a| {
+                gam_math::jet_scalar::JetScalar::variable(point[a], a)
+            });
+            rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&vars, &inputs)
+                .expect("dense tower")
         };
-
-        // Parity pin on the exact benchmarked inputs: the specialized
-        // contractions must equal the dense tower's contractions.
-        let dense = program_full_tower(&program, 0).expect("dense tower");
-        let third_vars: [OneSeed<4>; 4] =
-            std::array::from_fn(|a| OneSeed::seed_direction([q0, q1, qd1, g][a], a, dir_u[a]));
-        let third =
-            rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&third_vars, &inputs)
-                .expect("specialized third")
-                .contracted_third();
-        let fourth_vars: [TwoSeed<4>; 4] =
-            std::array::from_fn(|a| TwoSeed::seed([q0, q1, qd1, g][a], a, dir_u[a], dir_v[a]));
-        let fourth =
-            rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&fourth_vars, &inputs)
-                .expect("specialized fourth")
-                .contracted_fourth();
-        let dense_third_row = dense_third(&*dense, &dir_u);
-        let dense_fourth_row = dense_fourth(&*dense, &dir_u, &dir_v);
-        for a in 0..4 {
-            for b in 0..4 {
-                max_dense_third = max_dense_third.max(dense_third_row[a][b].abs());
-                max_dense_fourth = max_dense_fourth.max(dense_fourth_row[a][b].abs());
-                let band = 1e-11 * third[a][b].abs().max(dense_third_row[a][b].abs()).max(1.0);
-                assert!(
-                    (third[a][b] - dense_third_row[a][b]).abs() <= band,
-                    "event={d:.0} third[{a}][{b}]: specialized {:+.15e} vs dense {:+.15e}",
-                    third[a][b],
-                    dense_third_row[a][b],
-                );
-                let band = 1e-11
-                    * fourth[a][b]
-                        .abs()
-                        .max(dense_fourth_row[a][b].abs())
-                        .max(1.0);
-                assert!(
-                    (fourth[a][b] - dense_fourth_row[a][b]).abs() <= band,
-                    "event={d:.0} fourth[{a}][{b}]: specialized {:+.15e} vs dense {:+.15e}",
-                    fourth[a][b],
-                    dense_fourth_row[a][b],
-                );
-            }
-        }
-
-        let Some(gate) = gate.as_mut() else {
-            continue;
+        let list = |nudge: f64, order: usize| {
+            rigid_row_derivative::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
+                order,
+                &nudged(nudge),
+                &inputs,
+            )
+            .expect("derivative list")
         };
-        // The nudge perturbs the slope primary, so no tower evaluation is
-        // loop-invariant across calls.
         let third = paired_interleaved(
             15,
             20_000,
-            0x9320_C0_03 ^ (d.to_bits() >> 60),
-            |perturbation| {
-                let perturbed_g = g + perturbation;
-                let vars: [OneSeed<4>; 4] = std::array::from_fn(|a| {
-                    OneSeed::seed_direction([q0, q1, qd1, perturbed_g][a], a, dir_u[a])
-                });
-                let t =
-                    rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&vars, &inputs)
-                        .expect("specialized third")
-                        .contracted_third();
+            0x9320_C003 ^ (di.to_bits() >> 60),
+            |nudge| {
+                let t = list(nudge, 3).contract(&dir_u).matrix();
                 t[0][0] + t[3][3]
             },
-            |perturbation| {
-                program.primaries[0][3] = g + perturbation;
-                let tower = program_full_tower(&program, 0).expect("dense tower");
-                let t = dense_third(&*tower, &dir_u);
-                t[0][0] + t[3][3]
+            |nudge| {
+                let t3 = tower(nudge).t3;
+                (0..4).map(|c| (t3[0][0][c] + t3[3][3][c]) * dir_u[c]).sum()
             },
         );
-        gate.faster(
-            &format!("order=3 event={d:.0}"),
-            &third,
-            "production",
-            "generic_tower",
-        );
+        gate.faster(&format!("order=3 event={di:.0}"), &third, "production", "generic_tower");
         let fourth = paired_interleaved(
             15,
             20_000,
-            0x9320_C0_04 ^ (d.to_bits() >> 60),
-            |perturbation| {
-                let perturbed_g = g + perturbation;
-                let vars: [TwoSeed<4>; 4] = std::array::from_fn(|a| {
-                    TwoSeed::seed([q0, q1, qd1, perturbed_g][a], a, dir_u[a], dir_v[a])
-                });
-                let t =
-                    rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&vars, &inputs)
-                        .expect("specialized fourth")
-                        .contracted_fourth();
+            0x9320_C004 ^ (di.to_bits() >> 60),
+            |nudge| {
+                let t = list(nudge, 4).contract(&dir_u).contract(&dir_v).matrix();
                 t[0][0] + t[3][3]
             },
-            |perturbation| {
-                program.primaries[0][3] = g + perturbation;
-                let tower = program_full_tower(&program, 0).expect("dense tower");
-                let t = dense_fourth(&*tower, &dir_u, &dir_v);
-                t[0][0] + t[3][3]
+            |nudge| {
+                let t4 = tower(nudge).t4;
+                (0..16)
+                    .map(|i| (i / 4, i % 4))
+                    .map(|(c, d)| (t4[0][0][c][d] + t4[3][3][c][d]) * dir_u[c] * dir_v[d])
+                    .sum()
             },
         );
-        gate.faster(
-            &format!("order=4 event={d:.0}"),
-            &fourth,
-            "production",
-            "generic_tower",
-        );
+        gate.faster(&format!("order=4 event={di:.0}"), &fourth, "production", "generic_tower");
     }
-    assert!(
-        max_dense_third > 1e-3 && max_dense_fourth > 1e-3,
-        "the fixture's dense third/fourth contractions are numerically dead \
-         (max|third|={max_dense_third:.3e}, max|fourth|={max_dense_fourth:.3e}), so the \
-         parity assertions above would agree with anything"
-    );
-    if let Some(gate) = gate {
-        gate.finish();
-    }
+    gate.finish();
 }
 
 /// The dense joint Hessian, and the default Jeffreys information built on it,

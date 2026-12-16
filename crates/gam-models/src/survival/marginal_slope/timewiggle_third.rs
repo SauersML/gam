@@ -20,8 +20,6 @@
 //! derivatives. Every ℓ contraction is linear in the ζ-axis direction. So each row contracts
 //! once per primary axis, assembles once per ζ axis, and pulls back once per coefficient axis.
 
-use super::information_third::static_row_fifth;
-use super::information_third_dynamic::{contract_fifth_all_primary_axes, dynamic_row_fifth};
 use super::*;
 
 /// z-block positions of the entry index, the exit index and the raw derivative index; the
@@ -672,26 +670,11 @@ enum ZetaRowProgram<'a> {
 }
 
 /// A rigid row's program point, resolved once per row: its scalar inputs and its primaries in the
-/// family's slope frame, and, where the composition reaches order five, its fifth likelihood
-/// derivative tensor. Resolving the primaries rebuilds the row's time-wiggle I-spline geometry,
-/// and the ζ composition contracts ℓ once per primary axis and direction, so re-resolving them
-/// per contraction rebuilt that basis per row, per axis (gam#3304). Every contraction here runs
-/// only the jet at this point, and the direction-free fifth tensor is contracted per `(u, v)`.
+/// family's slope frame. Resolving the primaries rebuilds the row's time-wiggle I-spline geometry,
+/// and the ζ composition contracts ℓ once per primary axis and direction (gam#3304).
 struct RigidRowPoint<'a> {
     inputs: RigidRowInputs<'a>,
     primaries: Vec<f64>,
-    fifth: Option<RigidRowFifth>,
-}
-
-/// The fifth likelihood derivatives `ℓ_{abcde}` of a rigid row, in its slope frame.
-enum RigidRowFifth {
-    Static(Box<[[[[[f64; STATIC_SLOPE_PRIMARIES]; STATIC_SLOPE_PRIMARIES]; STATIC_SLOPE_PRIMARIES]; STATIC_SLOPE_PRIMARIES]; STATIC_SLOPE_PRIMARIES]>),
-    Dynamic(Box<[[[[[f64; DYNAMIC_SLOPE_PRIMARIES]; DYNAMIC_SLOPE_PRIMARIES]; DYNAMIC_SLOPE_PRIMARIES]; DYNAMIC_SLOPE_PRIMARIES]; DYNAMIC_SLOPE_PRIMARIES]>),
-}
-
-/// A stack `P × P` primary tensor as an `Array2`.
-fn primary_square_array<const P: usize>(tensor: [[f64; P]; P]) -> Array2<f64> {
-    Array2::from_shape_fn((P, P), |(a, b)| tensor[a][b])
 }
 
 /// `primaries` in the frame of width `P` it was resolved in.
@@ -750,7 +733,7 @@ fn order_three_axes(
 }
 
 /// The flat coefficient vector of `block_states`, in block order.
-fn flat_beta(block_states: &[ParameterBlockState]) -> Result<Array1<f64>, String> {
+pub(super) fn flat_beta(block_states: &[ParameterBlockState]) -> Result<Array1<f64>, String> {
     let views: Vec<ArrayView1<'_, f64>> = block_states.iter().map(|state| state.beta.view()).collect();
     ndarray::concatenate(Axis(0), &views).map_err(|error| error.to_string())
 }
@@ -996,7 +979,7 @@ impl SurvivalMarginalSlopeFamily {
             };
             (gradient, hessian, ZetaRowProgram::Flex(base))
         } else {
-            let point = self.rigid_row_point(block_states, row, fifth_order)?;
+            let point = self.rigid_row_point(block_states, row)?;
             let (gradient, hessian) = self.rigid_row_point_gradient_hessian(&point)?;
             (gradient, hessian, ZetaRowProgram::Rigid(point))
         };
@@ -1710,7 +1693,7 @@ impl SurvivalMarginalSlopeFamily {
         options: &BlockwiseFitOptions,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
         let Some((block_idx, psi_map)) =
-            self.timewiggle_design_psi_map(derivative_blocks, design_psi_index)?
+            self.design_psi_map(derivative_blocks, design_psi_index)?
         else {
             return Ok(None);
         };
@@ -1987,16 +1970,12 @@ impl SurvivalMarginalSlopeFamily {
         psi_j: usize,
         row_weights: &[f64],
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let Some((block_i, local_i, p_psi_i, label_i)) =
-            self.psi_block_info(derivative_blocks, psi_i)?
+        let Some(((block_i, map_i), (block_j, map_j), axis_ij)) =
+            self.design_psi_pair_maps(derivative_blocks, psi_i, psi_j)?
         else {
             return Ok(None);
         };
-        let Some((block_j, local_j, p_psi_j, label_j)) =
-            self.psi_block_info(derivative_blocks, psi_j)?
-        else {
-            return Ok(None);
-        };
+        let map_ij = axis_ij.map(|(_, map)| map);
         let frame = self.timewiggle_zeta_frame(block_states)?;
         let width = frame.layout.width;
         let p_total = frame.slices.total;
@@ -2009,42 +1988,6 @@ impl SurvivalMarginalSlopeFamily {
             ));
         }
         let beta = flat_beta(block_states)?;
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
-        let map_i = crate::custom_family::resolve_custom_family_x_psi_map(
-            &derivative_blocks[block_i][local_i],
-            n,
-            p_psi_i,
-            0..n,
-            label_i,
-            &policy,
-        )
-        .map_err(|error| error.to_string())?;
-        let map_j = crate::custom_family::resolve_custom_family_x_psi_map(
-            &derivative_blocks[block_j][local_j],
-            n,
-            p_psi_j,
-            0..n,
-            label_j,
-            &policy,
-        )
-        .map_err(|error| error.to_string())?;
-        let map_ij = if block_i == block_j {
-            Some(
-                crate::custom_family::resolve_custom_family_x_psi_psi_map(
-                    &derivative_blocks[block_i][local_i],
-                    &derivative_blocks[block_j][local_j],
-                    local_j,
-                    n,
-                    p_psi_i,
-                    0..n,
-                    label_i,
-                    &policy,
-                )
-                .map_err(|error| error.to_string())?,
-            )
-        } else {
-            None
-        };
         let row_error = |error| format!("time-wiggle design ψ-pair third information row: {error}");
         let zeros = || vec![Array2::<f64>::zeros((p_total, p_total)); p_total];
         let result = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
@@ -2159,8 +2102,8 @@ impl SurvivalMarginalSlopeFamily {
 
     /// Whether the ζ composition serves the order-five sweeps: the Jeffreys third information
     /// derivative and the ψ-mixed third information derivatives. The FLEX base carries a declared
-    /// latent law through its anchored timepoints (gam#2948); the rigid row reads the Gaussian
-    /// lowering's closed-form fifth tensor, which a declared law does not have (gam#3304).
+    /// latent law through its anchored timepoints (gam#2948); the rigid composition is offered on
+    /// the standard-normal law only (gam#3304).
     pub(crate) fn timewiggle_zeta_fifth_available(&self) -> bool {
         self.timewiggle_zeta_available() && (self.flex_active() || !self.anchored_law_active())
     }
@@ -2190,7 +2133,7 @@ impl SurvivalMarginalSlopeFamily {
                 self.build_row_flex_third_base_with_states(row, block_states, &frame.primary)?;
             (gradient, hessian, ZetaRowProgram::Flex(base))
         } else {
-            let point = self.rigid_row_point(block_states, row, false)?;
+            let point = self.rigid_row_point(block_states, row)?;
             let (gradient, hessian) = self.rigid_row_point_gradient_hessian(&point)?;
             (gradient, hessian, ZetaRowProgram::Rigid(point))
         };
@@ -2204,39 +2147,17 @@ impl SurvivalMarginalSlopeFamily {
         })
     }
 
-    /// Row `row`'s rigid program point, with its fifth likelihood derivatives where `fifth_order`
-    /// holds.
+    /// Row `row`'s rigid program point.
     fn rigid_row_point(
         &self,
         block_states: &[ParameterBlockState],
         row: usize,
-        fifth_order: bool,
     ) -> Result<RigidRowPoint<'_>, String> {
         let inputs = rigid_row_inputs(self, block_states, row, "survival marginal-slope ζ rigid row")?;
         let primaries = in_slope_frame!(self, P, Frame, {
             rigid_row_kernel_primaries::<P, Frame>(self, block_states, row)?.to_vec()
         });
-        let fifth = if !fifth_order {
-            None
-        } else if self.anchored_law_active() {
-            // The anchor is an implicit function of the declared law; its derivatives exist only
-            // through the jet lift, which stops at order four (gam#2923).
-            return Err(format!(
-                "survival marginal-slope ζ rigid row {row}: the fifth likelihood derivatives are \
-                 the Gaussian lowering's closed form, which a declared latent law does not have"
-            ));
-        } else if self.slope_is_follow_up_varying() {
-            let point = rigid_frame_point::<DYNAMIC_SLOPE_PRIMARIES>(&primaries)?;
-            Some(RigidRowFifth::Dynamic(Box::new(dynamic_row_fifth(&point, &inputs)?)))
-        } else {
-            let point = rigid_frame_point::<STATIC_SLOPE_PRIMARIES>(&primaries)?;
-            Some(RigidRowFifth::Static(Box::new(static_row_fifth(&point, &inputs)?)))
-        };
-        Ok(RigidRowPoint {
-            inputs,
-            primaries,
-            fifth,
-        })
+        Ok(RigidRowPoint { inputs, primaries })
     }
 
     /// The rigid row program's primary gradient and Hessian at `point`.
@@ -2262,11 +2183,8 @@ impl SurvivalMarginalSlopeFamily {
             ZetaRowProgram::Flex(base) => self.row_flex_third_contract_from_base(base, dir),
             ZetaRowProgram::Rigid(point) => in_slope_frame!(self, P, Frame, {
                 let primaries = rigid_frame_point::<P>(&point.primaries)?;
-                Ok(primary_square_array(Self::rigid_third_contracted_at::<P, Frame>(
-                    &primaries,
-                    &point.inputs,
-                    dir.view(),
-                )?))
+                let third = rigid_row_derivative::<P, Frame>(3, &primaries, &point.inputs)?;
+                Ok(primary_matrix(third.contract(&primary_direction(dir.view())?).matrix()))
             }),
         }
     }
@@ -2283,15 +2201,13 @@ impl SurvivalMarginalSlopeFamily {
             ZetaRowProgram::Flex(base) => {
                 self.row_flex_fifth_contract_all_primary_axes_from_base(base, u, v)
             }
-            ZetaRowProgram::Rigid(point) => match &point.fifth {
-                Some(RigidRowFifth::Static(fifth)) => contract_fifth_all_primary_axes(fifth, u, v),
-                Some(RigidRowFifth::Dynamic(fifth)) => contract_fifth_all_primary_axes(fifth, u, v),
-                None => Err(format!(
-                    "survival marginal-slope ζ rigid row {}: a fifth contraction reads a row \
-                     point resolved without its fifth likelihood derivatives",
-                    point.inputs.row
-                )),
-            },
+            ZetaRowProgram::Rigid(point) => in_slope_frame!(self, P, Frame, {
+                let primaries = rigid_frame_point::<P>(&point.primaries)?;
+                let fifth = rigid_row_derivative::<P, Frame>(5, &primaries, &point.inputs)?;
+                let along_u = fifth.contract(&primary_direction(u.view())?);
+                let axes = along_u.contract(&primary_direction(v.view())?).tensor();
+                Ok(axes.into_iter().map(primary_matrix).collect())
+            }),
         }
     }
 
@@ -2306,39 +2222,11 @@ impl SurvivalMarginalSlopeFamily {
             ZetaRowProgram::Flex(base) => self.row_flex_fourth_contract_from_base(base, u, v),
             ZetaRowProgram::Rigid(point) => in_slope_frame!(self, P, Frame, {
                 let primaries = rigid_frame_point::<P>(&point.primaries)?;
-                Ok(primary_square_array(Self::rigid_fourth_contracted_at::<P, Frame>(
-                    &primaries,
-                    &point.inputs,
-                    u.view(),
-                    v.view(),
-                )?))
+                let fourth = rigid_row_derivative::<P, Frame>(4, &primaries, &point.inputs)?;
+                let along_u = fourth.contract(&primary_direction(u.view())?);
+                Ok(primary_matrix(along_u.contract(&primary_direction(v.view())?).matrix()))
             }),
         }
-    }
-
-    /// The block of design ψ `psi_index` and its design-derivative row map, or `None` where the
-    /// family has no ψ block for the axis.
-    fn timewiggle_design_psi_map(
-        &self,
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-    ) -> Result<Option<(usize, crate::custom_family::PsiDesignMap)>, String> {
-        let Some((block_idx, local_idx, p_psi, label)) =
-            self.psi_block_info(derivative_blocks, psi_index)?
-        else {
-            return Ok(None);
-        };
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
-        let map = crate::custom_family::resolve_custom_family_x_psi_map(
-            &derivative_blocks[block_idx][local_idx],
-            self.n,
-            p_psi,
-            0..self.n,
-            label,
-            &policy,
-        )
-        .map_err(|error| error.to_string())?;
-        Ok(Some((block_idx, map)))
     }
 
     /// `∂_ψ ℓ̄`, `∂_ψ ∇_β ℓ̄` and `∂_ψ H` for a design ψ under the row measure of `options`
@@ -2354,7 +2242,7 @@ impl SurvivalMarginalSlopeFamily {
         options: &BlockwiseFitOptions,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
         let Some((block_idx, psi_map)) =
-            self.timewiggle_design_psi_map(derivative_blocks, psi_index)?
+            self.design_psi_map(derivative_blocks, psi_index)?
         else {
             return Ok(None);
         };
@@ -2433,7 +2321,7 @@ impl SurvivalMarginalSlopeFamily {
         options: &BlockwiseFitOptions,
     ) -> Result<Option<Array2<f64>>, String> {
         let Some((block_idx, psi_map)) =
-            self.timewiggle_design_psi_map(derivative_blocks, psi_index)?
+            self.design_psi_map(derivative_blocks, psi_index)?
         else {
             return Ok(None);
         };
@@ -2507,16 +2395,12 @@ impl SurvivalMarginalSlopeFamily {
         psi_j: usize,
         options: &BlockwiseFitOptions,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let Some((block_i, local_i, p_psi_i, label_i)) =
-            self.psi_block_info(derivative_blocks, psi_i)?
+        let Some(((block_i, map_i), (block_j, map_j), axis_ij)) =
+            self.design_psi_pair_maps(derivative_blocks, psi_i, psi_j)?
         else {
             return Ok(None);
         };
-        let Some((block_j, local_j, p_psi_j, label_j)) =
-            self.psi_block_info(derivative_blocks, psi_j)?
-        else {
-            return Ok(None);
-        };
+        let map_ij = axis_ij.map(|(_, map)| map);
         let frame = self.timewiggle_zeta_frame(block_states)?;
         let flex = self.effective_flex_active(block_states)?;
         let row_weights = self.rigid_third_row_weights(options);
@@ -2524,42 +2408,6 @@ impl SurvivalMarginalSlopeFamily {
         let p_total = frame.slices.total;
         let n = self.n;
         let beta = flat_beta(block_states)?;
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
-        let map_i = crate::custom_family::resolve_custom_family_x_psi_map(
-            &derivative_blocks[block_i][local_i],
-            n,
-            p_psi_i,
-            0..n,
-            label_i,
-            &policy,
-        )
-        .map_err(|error| error.to_string())?;
-        let map_j = crate::custom_family::resolve_custom_family_x_psi_map(
-            &derivative_blocks[block_j][local_j],
-            n,
-            p_psi_j,
-            0..n,
-            label_j,
-            &policy,
-        )
-        .map_err(|error| error.to_string())?;
-        let map_ij = if block_i == block_j {
-            Some(
-                crate::custom_family::resolve_custom_family_x_psi_psi_map(
-                    &derivative_blocks[block_i][local_i],
-                    &derivative_blocks[block_j][local_j],
-                    local_j,
-                    n,
-                    p_psi_i,
-                    0..n,
-                    label_i,
-                    &policy,
-                )
-                .map_err(|error| error.to_string())?,
-            )
-        } else {
-            None
-        };
         let zeros = || {
             (
                 0.0,

@@ -274,6 +274,42 @@ impl SurvivalMarginalSlopePsiWorkspace {
     }
 }
 
+impl SurvivalMarginalSlopePsiWorkspace {
+    /// `⟨W, ∂_ψ H²⟩`, or `⟨W, ∂_ψ H³[v]⟩` along a coefficient direction `v`.
+    fn contracted_trace_hessian_psi_along(
+        &self,
+        psi_index: usize,
+        weight: &Array2<f64>,
+        direction: Option<&Array1<f64>>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        match self
+            .family
+            .family_hyper_role(&self.hyper_layout, psi_index)?
+        {
+            Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)) => self
+                .family
+                .baseline_contracted_trace_hessian_psi_with_options(
+                    &self.block_states,
+                    axis,
+                    weight,
+                    direction,
+                    &self.options,
+                ),
+            None => self
+                .family
+                .design_contracted_trace_hessian_psi_with_options(
+                    &self.block_states,
+                    self.hyper_layout.design_derivative_blocks(),
+                    psi_index,
+                    weight,
+                    direction,
+                    &self.options,
+                ),
+            Some(SurvivalMarginalSlopeFamilyHyperAxis::LogSigma) => Ok(None),
+        }
+    }
+}
+
 impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
     fn first_order_terms(
         &self,
@@ -554,29 +590,7 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
         psi_index: usize,
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        match self
-            .family
-            .family_hyper_role(&self.hyper_layout, psi_index)?
-        {
-            Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)) => self
-                .family
-                .baseline_contracted_trace_hessian_psi_with_options(
-                    &self.block_states,
-                    axis,
-                    weight,
-                    &self.options,
-                ),
-            None => self
-                .family
-                .design_contracted_trace_hessian_psi_with_options(
-                    &self.block_states,
-                    self.hyper_layout.design_derivative_blocks(),
-                    psi_index,
-                    weight,
-                    &self.options,
-                ),
-            Some(SurvivalMarginalSlopeFamilyHyperAxis::LogSigma) => Ok(None),
-        }
+        self.contracted_trace_hessian_psi_along(psi_index, weight, None)
     }
 
     fn contracted_trace_hessian_psi_directional(
@@ -585,31 +599,7 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
         weight: &Array2<f64>,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        match self
-            .family
-            .family_hyper_role(&self.hyper_layout, psi_index)?
-        {
-            Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)) => self
-                .family
-                .baseline_contracted_trace_hessian_psi_directional_with_options(
-                    &self.block_states,
-                    axis,
-                    weight,
-                    d_beta_flat,
-                    &self.options,
-                ),
-            None => self
-                .family
-                .design_contracted_trace_hessian_psi_directional_with_options(
-                    &self.block_states,
-                    self.hyper_layout.design_derivative_blocks(),
-                    psi_index,
-                    weight,
-                    d_beta_flat,
-                    &self.options,
-                ),
-            Some(SurvivalMarginalSlopeFamilyHyperAxis::LogSigma) => Ok(None),
-        }
+        self.contracted_trace_hessian_psi_along(psi_index, weight, Some(d_beta_flat))
     }
 
     fn contracted_trace_hessian_psi_pair(

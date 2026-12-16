@@ -737,29 +737,10 @@ impl SurvivalMarginalSlopeFamily {
         dir_u: ArrayView1<'_, f64>,
         dir_v: ArrayView1<'_, f64>,
     ) -> Result<Array2<f64>, String> {
-        // Batched path delegating to the shared k=6 jet helper, in the family's
-        // OWN slope frame. Pinning this to `STATIC_SLOPE_PRIMARIES` evaluated
-        // the time-constant row program — a different model — whenever the slope
-        // varies along follow-up, and truncated the six-primary directions it
-        // was handed to four (#2765); dispatching on follow-up variation alone
-        // evaluated the unanchored program under a declared latent law (#3123).
-        // Mirrors `row_primary_third_contracted`.
-        fn to_array<const P: usize>(r: [[f64; P]; P]) -> Array2<f64> {
-            let mut out = Array2::<f64>::zeros((P, P));
-            for a in 0..P {
-                for b in 0..P {
-                    out[[a, b]] = r[a][b];
-                }
-            }
-            out
-        }
         in_slope_frame!(self, P, Frame, {
-            Ok(to_array(self.row_primary_fourth_contracted_tower::<P, Frame>(
-                row,
-                block_states,
-                dir_u,
-                dir_v,
-            )?))
+            let fourth = self.row_derivative::<P, Frame>(row, block_states, 4)?;
+            let along_u = fourth.contract(&primary_direction(dir_u)?);
+            Ok(primary_matrix(along_u.contract(&primary_direction(dir_v)?).matrix()))
         })
     }
 

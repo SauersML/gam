@@ -7,50 +7,26 @@ use super::*;
 use gam_model_api::families::custom_family::CoefficientModeRefusal;
 use gam_problem::ConstraintSet;
 
-/// [`SurvivalMarginalSlopeFamily`]'s contracted trace Hessian prepared at ONE coefficient
-/// snapshot (gam#2979): the rigid row kernel that contracts it, and that kernel's order-4 row
-/// towers.
-///
-/// The towers are the row program's fourth derivative at the snapshot's `β`; the trace weight is
-/// projected into each row's primary space and contracted against them afterwards. They are
-/// therefore what a batch of weights at one snapshot shares, and the kernel owns the snapshot,
-/// so this handle cannot be asked about any other `β`.
-///
-/// The build happens on the FIRST contraction, not at preparation: a completion drift that is
-/// prepared and never asked for a weight pays nothing, which is what the per-weight entry point
-/// costs today. Two threads that race the first contraction may both build; the build is a pure
-/// function of the owned snapshot, so the loser's towers are bit-identical to the winner's and
-/// are dropped.
+/// The rigid contracted trace Hessian at one coefficient snapshot (gam#2979). The
+/// fourth derivatives of the rows do not depend on the trace weight, so every
+/// weight shares them; the first contraction forms them.
 struct SurvivalSnapshotTraceHessian<const P: usize, G: SlopeRowGeometry<P>> {
     kernel: SurvivalMarginalSlopeRowKernel<P, G>,
-    towers: std::sync::OnceLock<Vec<G::Tower4>>,
-}
-
-impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalSnapshotTraceHessian<P, G> {
-    /// This snapshot's row towers, built once.
-    fn towers(&self) -> Result<&[G::Tower4], String> {
-        if let Some(towers) = self.towers.get() {
-            return Ok(towers.as_slice());
-        }
-        let built = self.kernel.all_row_primary_towers()?;
-        if self.towers.set(built).is_err() {
-            log::trace!(
-                "[2979] a concurrent contraction built this snapshot's row towers first; the first set stands"
-            );
-        }
-        self.towers.get().map(Vec::as_slice).ok_or_else(|| {
-            "survival marginal-slope snapshot trace Hessian lost its row towers".to_string()
-        })
-    }
+    fourth: std::sync::OnceLock<Vec<G::Derivative>>,
 }
 
 impl<const P: usize, G: SlopeRowGeometry<P>> crate::custom_family::ContractedTraceHessianAtSnapshot
     for SurvivalSnapshotTraceHessian<P, G>
 {
     fn contract(&self, weight: &Array2<f64>) -> Result<Option<Array2<f64>>, String> {
-        self.kernel
-            .contracted_trace_hessian_from_towers(weight, self.towers()?)
-            .map(Some)
+        let fourth = match self.fourth.get() {
+            Some(fourth) => fourth,
+            None => {
+                let built = self.kernel.row_derivatives(&crate::row_kernel::RowSet::All, 4)?;
+                self.fourth.get_or_init(|| built)
+            }
+        };
+        self.kernel.contracted_trace_hessian(weight, fourth).map(Some)
     }
 }
 
@@ -135,12 +111,11 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
                 self.clone(),
                 states.to_vec(),
             );
+        let u = self.finite_flat_direction(states, u)?;
         kernel
-            .contracted_trace_hessian_directional(
-                weight,
-                u.as_slice()
-                    .ok_or("non-contiguous contracted trace Hessian direction u")?,
-            )
+            .contracted_trace_hessian_along(weight, &vec![1.0; self.n], |row| {
+                Ok(RowDirections { pair: None, single: Some(kernel.jacobian_action(row, u)) })
+            })
             .map(Some)
     }
 
@@ -175,14 +150,13 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
                 self.clone(),
                 states.to_vec(),
             );
+        let u = self.finite_flat_direction(states, u)?;
+        let w = self.finite_flat_direction(states, w)?;
         kernel
-            .contracted_trace_hessian_second_directional(
-                weight,
-                u.as_slice()
-                    .ok_or("non-contiguous contracted trace Hessian direction u")?,
-                w.as_slice()
-                    .ok_or("non-contiguous contracted trace Hessian direction w")?,
-            )
+            .contracted_trace_hessian_along(weight, &vec![1.0; self.n], |row| {
+                let pair = (kernel.jacobian_action(row, u), kernel.jacobian_action(row, w));
+                Ok(RowDirections { pair: Some(pair), single: None })
+            })
             .map(Some)
     }
 }
@@ -776,15 +750,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             return Ok(None);
         }
 
-        // Rigid (non-flex, non-timewiggle, non-per-z) path: route the all-axes
-        // second-directional sweep through the shared batched row-kernel API,
-        // mirroring the first-order hook above. The per-axis loop below rebuilds
-        // a `SurvivalMarginalSlopeRowKernel` (cloning the whole family) AND its
-        // per-row `Tower4<4>` for every axis — the `p`-fold tower rebuild the
-        // #979 outer-REML Jeffreys `H_Φ` drift pays. The batched API builds the
-        // kernel once and dispatches to the kernel's build-once all-axes override
-        // (which builds each row's tower once and contracts every axis off it),
-        // falling back to the bit-identical per-axis sweep otherwise.
+        // The rigid path reads the kernel's batched all-axes sweep.
         if !self.per_z_slope_active()
             && !self.effective_flex_active(block_states)?
             && !self.flex_timewiggle_active()
@@ -869,10 +835,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         {
             return Ok(false);
         }
-        // Rigid path: the row towers depend only on the coefficient snapshot, so one
-        // build serves every direction of the batch (#979). The single-direction hook
-        // above reaches the same towers through the kernel's build-once override, so
-        // each direction's object is unchanged.
+        // Rigid path: the batch shares one list of fourth derivatives per row (#979).
         if !self.per_z_slope_active()
             && !self.effective_flex_active(block_states)?
             && !self.flex_timewiggle_active()
@@ -922,9 +885,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         if served { Some(self) } else { None }
     }
 
-    /// The closed-form fifth and sixth likelihood derivatives cover the rigid, time-constant
-    /// slope frame only. Every configuration without the third information derivative, and a
-    /// follow-up-varying slope, has neither contraction.
+    /// Served on the rigid, time-constant slope frame of the standard-normal law only.
     fn jeffreys_completion_outer_derivatives(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysCompletionOuterDerivatives> {
@@ -940,44 +901,18 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         }
     }
 
-    /// gam#979 wide-p Jeffreys completion: `∇²_β tr(W · H(β))` for a
-    /// caller-supplied full-joint trace weight `W`, in ONE `O(n · p_block²)`
-    /// pass instead of the `p(p+1)/2` pairwise `H''[e_a, e_b]` fallback.
-    /// Survival twin of BMS's
-    /// `joint_jeffreys_information_contracted_trace_hessian_with_specs`.
-    /// Survival declares Jeffreys information == observed Hessian (the trait
-    /// default `joint_jeffreys_information_matches_observed_hessian` stays
-    /// `true` here), so this contracts the OBSERVED joint Newton Hessian.
-    /// Only the rigid (non-per-z, non-flex, non-timewiggle) path has the
-    /// closed-form fourth-order primary tensor this needs
-    /// (`SurvivalMarginalSlopeRowKernel::contracted_trace_hessian`); every
-    /// other configuration falls back to `Ok(None)` (the generic pairwise
-    /// `H''` completion), matching the same gate order used by
-    /// `exact_newton_joint_hessian_directional_derivative` above.
+    /// `∇²_β tr(W · H(β))` for a caller-supplied full-joint trace weight `W`, on
+    /// the rigid path (gam#979).
     fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
+        match self.joint_jeffreys_information_contracted_trace_hessian_at_snapshot(block_states, specs)? {
+            Some(snapshot) => snapshot.contract(weight),
+            None => Ok(None),
         }
-        if self.per_z_slope_active()
-            || self.effective_flex_active(block_states)?
-            || self.flex_timewiggle_active()
-        {
-            return Ok(None);
-        }
-        in_slope_frame!(self, P, Frame, {
-            let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                self.clone(),
-                block_states.to_vec(),
-            );
-            kern.contracted_trace_hessian(weight).map(Some)
-        })
     }
 
     /// See [`Self::joint_jeffreys_information_contracted_trace_hessian_with_specs`]:
@@ -990,16 +925,8 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         true
     }
 
-    /// gam#2979: the rigid path's contracted trace Hessian builds every row's order-4 primary
-    /// tower, and the tower reads the coefficient snapshot ALONE. The completion drifts ask for
-    /// the contraction once per outer coordinate and once per coordinate pair at one snapshot
-    /// (gam#2894), so handing out a snapshot handle turns those `k + k(k+1)/2` builds into one.
-    ///
-    /// The gate is
-    /// [`Self::joint_jeffreys_information_contracted_trace_hessian_with_specs`]'s own, in its
-    /// order, so a configuration that refuses the contraction per weight also has no handle and
-    /// the caller falls back to that same refusal. On the rigid path the handle's `contract`
-    /// returns exactly what the per-weight entry point returns for the same weight.
+    /// The completion drifts ask for the contraction once per outer coordinate and once per
+    /// coordinate pair at one snapshot (gam#2894); see [`SurvivalSnapshotTraceHessian`].
     fn joint_jeffreys_information_contracted_trace_hessian_at_snapshot(
         &self,
         block_states: &[ParameterBlockState],
@@ -1025,7 +952,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             let prepared: Arc<dyn crate::custom_family::ContractedTraceHessianAtSnapshot> =
                 Arc::new(SurvivalSnapshotTraceHessian::<P, Frame> {
                     kernel,
-                    towers: std::sync::OnceLock::new(),
+                    fourth: std::sync::OnceLock::new(),
                 });
             Ok(Some(prepared))
         })

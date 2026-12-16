@@ -776,6 +776,20 @@ impl SurvivalMarginalSlopeFamily {
         .map(Some)
     }
 
+    /// The primary motions of a pair of baseline-chart coordinates: the first
+    /// motion of each and their second motion.
+    pub(crate) fn rigid_baseline_pair_shifts<const P: usize>(
+        geometry: &crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry,
+        row: usize,
+        axis: usize,
+        other_axis: usize,
+    ) -> Result<RowDirections<P>, String> {
+        let first = Self::rigid_baseline_primary_first(geometry, row, axis)?;
+        let other = Self::rigid_baseline_primary_first(geometry, row, other_axis)?;
+        let second = Self::rigid_baseline_primary_second(geometry, row, axis, other_axis)?;
+        Ok(RowDirections { pair: Some((first, other)), single: Some(second) })
+    }
+
     /// The outer row measure as one weight per row: a retained row carries its
     /// Horvitz–Thompson weight and a row the measure leaves out carries zero.
     pub(crate) fn rigid_third_row_weights(&self, options: &BlockwiseFitOptions) -> Vec<f64> {
@@ -788,9 +802,7 @@ impl SurvivalMarginalSlopeFamily {
 
     /// Exact fifth likelihood derivatives exist for the rigid shared-slope row
     /// program only: no per-score slope, score warp, link deviation, influence
-    /// absorber or time wiggle. On a declared latent law they come through the
-    /// anchor's Taylor tables (gam#2945), on the standard-normal law from the
-    /// Gaussian lowering's closed form.
+    /// absorber or time wiggle. A declared latent law has them too (gam#2945).
     pub(crate) fn rigid_third_information_available(&self) -> bool {
         !(self.per_z_slope_active() || self.flex_active() || self.flex_timewiggle_active())
     }
@@ -809,60 +821,46 @@ impl SurvivalMarginalSlopeFamily {
             && !self.effective_flex_active(block_states)?)
     }
 
-    /// `⟨W, ∂_θ H²[e_a, e_b]⟩` for a baseline-chart coordinate `θ` under the outer row measure
-    /// (gam#2930); see `SurvivalMarginalSlopeRowKernel::contracted_trace_hessian_primary_shift`.
-    /// `None` on a frame [`Self::baseline_contracted_trace_hessian_psi_available`] declines.
+    /// `⟨W, ∂_θ H²[e_a, e_b]⟩` for a baseline-chart coordinate `θ` under the outer row measure, or
+    /// `⟨W, ∂_θ H³[v, e_a, e_b]⟩` with a coefficient direction `v` (gam#2930). The chart moves the
+    /// offsets of the location index and leaves the row Jacobian fixed. `None` on a frame
+    /// [`Self::baseline_contracted_trace_hessian_psi_available`] declines.
     pub(crate) fn baseline_contracted_trace_hessian_psi_with_options(
         &self,
         block_states: &[ParameterBlockState],
         axis: usize,
         weight: &Array2<f64>,
+        direction: Option<&Array1<f64>>,
         options: &BlockwiseFitOptions,
     ) -> Result<Option<Array2<f64>>, String> {
         if !self.baseline_contracted_trace_hessian_psi_available(block_states)? {
             return Ok(None);
         }
         let geometry = self.rigid_baseline_geometry()?;
+        let direction =
+            direction.map(|v| self.finite_flat_direction(block_states, v)).transpose()?;
         let row_weights = self.rigid_third_row_weights(options);
-        SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-            self.clone(),
-            block_states.to_vec(),
-        )
-        .contracted_trace_hessian_primary_shift(weight, &row_weights, |row| {
-            Self::rigid_baseline_primary_first::<STATIC_SLOPE_PRIMARIES>(geometry, row, axis)
-        })
-        .map(Some)
-    }
-
-    /// `⟨W, ∂_θ H³[v, e_a, e_b]⟩` for a baseline-chart coordinate `θ` and coefficient direction
-    /// `v` under the outer row measure (gam#2930); see
-    /// `SurvivalMarginalSlopeRowKernel::contracted_trace_hessian_primary_shift_directional`.
-    pub(crate) fn baseline_contracted_trace_hessian_psi_directional_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        axis: usize,
-        weight: &Array2<f64>,
-        d_beta_flat: &Array1<f64>,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if !self.baseline_contracted_trace_hessian_psi_available(block_states)? {
-            return Ok(None);
-        }
-        let geometry = self.rigid_baseline_geometry()?;
-        let d_beta = self.finite_flat_direction(block_states, d_beta_flat)?;
-        let row_weights = self.rigid_third_row_weights(options);
-        SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-            self.clone(),
-            block_states.to_vec(),
-        )
-        .contracted_trace_hessian_primary_shift_directional(weight, &row_weights, d_beta, |row| {
-            Self::rigid_baseline_primary_first::<STATIC_SLOPE_PRIMARIES>(geometry, row, axis)
-        })
-        .map(Some)
+        let kernel =
+            SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
+                self.clone(),
+                block_states.to_vec(),
+            );
+        kernel
+            .contracted_trace_hessian_along(weight, &row_weights, |row| {
+                let shift = Self::rigid_baseline_primary_first(geometry, row, axis)?;
+                Ok(match direction {
+                    Some(v) => RowDirections {
+                        pair: Some((kernel.jacobian_action(row, v), shift)),
+                        single: None,
+                    },
+                    None => RowDirections { pair: None, single: Some(shift) },
+                })
+            })
+            .map(Some)
     }
 
     /// `⟨W, ∂²_θθ' H²[e_a, e_b]⟩` for a pair of baseline-chart coordinates under the outer row
-    /// measure (gam#2930); see `SurvivalMarginalSlopeRowKernel::contracted_trace_hessian_primary_shift_pair`.
+    /// measure (gam#2930).
     pub(crate) fn baseline_contracted_trace_hessian_psi_pair_with_options(
         &self,
         block_states: &[ParameterBlockState],
@@ -880,16 +878,8 @@ impl SurvivalMarginalSlopeFamily {
             self.clone(),
             block_states.to_vec(),
         )
-        .contracted_trace_hessian_primary_shift_pair(weight, &row_weights, |row| {
-            Ok((
-                Self::rigid_baseline_primary_first::<STATIC_SLOPE_PRIMARIES>(geometry, row, axis)?,
-                Self::rigid_baseline_primary_first::<STATIC_SLOPE_PRIMARIES>(
-                    geometry, row, other_axis,
-                )?,
-                Self::rigid_baseline_primary_second::<STATIC_SLOPE_PRIMARIES>(
-                    geometry, row, axis, other_axis,
-                )?,
-            ))
+        .contracted_trace_hessian_along(weight, &row_weights, |row| {
+            Self::rigid_baseline_pair_shifts(geometry, row, axis, other_axis)
         })
         .map(Some)
     }
@@ -907,60 +897,39 @@ impl SurvivalMarginalSlopeFamily {
             && self.psi_block_info(derivative_blocks, psi_index)?.is_some())
     }
 
-    /// `⟨W, ∂_ψ H²[e_a, e_b]⟩` for a design coordinate ψ under the outer row measure (gam#2930);
-    /// see `SurvivalMarginalSlopeRowKernel::design_contracted_trace_hessian_psi_from`. `None` on a
-    /// frame or axis [`Self::design_contracted_trace_hessian_psi_available`] declines.
+    /// `⟨W, ∂_ψ H²[e_a, e_b]⟩` for a design coordinate ψ under the outer row measure, or
+    /// `⟨W, ∂_ψ H³[v, e_a, e_b]⟩` with a coefficient direction `v` (gam#2930). `None` on a frame or
+    /// axis [`Self::design_contracted_trace_hessian_psi_available`] declines.
     pub(crate) fn design_contracted_trace_hessian_psi_with_options(
         &self,
         block_states: &[ParameterBlockState],
         derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
         psi_index: usize,
         weight: &Array2<f64>,
+        direction: Option<&Array1<f64>>,
         options: &BlockwiseFitOptions,
     ) -> Result<Option<Array2<f64>>, String> {
         if !self.baseline_contracted_trace_hessian_psi_available(block_states)? {
             return Ok(None);
         }
+        let direction =
+            direction.map(|v| self.finite_flat_direction(block_states, v)).transpose()?;
         let row_weights = self.rigid_third_row_weights(options);
         SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
             self.clone(),
             block_states.to_vec(),
         )
-        .design_contracted_trace_hessian_psi(derivative_blocks, psi_index, weight, &row_weights)
-    }
-
-    /// `⟨W, ∂_ψ H³[v, e_a, e_b]⟩` for a design coordinate ψ and coefficient direction `v` under
-    /// the outer row measure (gam#2930); see
-    /// `SurvivalMarginalSlopeRowKernel::design_contracted_trace_hessian_psi_directional_from`.
-    pub(crate) fn design_contracted_trace_hessian_psi_directional_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        weight: &Array2<f64>,
-        d_beta_flat: &Array1<f64>,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if !self.baseline_contracted_trace_hessian_psi_available(block_states)? {
-            return Ok(None);
-        }
-        let d_beta = self.finite_flat_direction(block_states, d_beta_flat)?;
-        let row_weights = self.rigid_third_row_weights(options);
-        SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-            self.clone(),
-            block_states.to_vec(),
-        )
-        .design_contracted_trace_hessian_psi_directional(
+        .design_contracted_trace_hessian_psi(
             derivative_blocks,
             psi_index,
             weight,
             &row_weights,
-            d_beta,
+            direction,
         )
     }
 
     /// `⟨W, ∂²_ψψ' H²[e_a, e_b]⟩` for a pair of design coordinates under the outer row measure
-    /// (gam#2930); see `SurvivalMarginalSlopeRowKernel::design_contracted_trace_hessian_psi_pair_from`.
+    /// (gam#2930).
     pub(crate) fn design_contracted_trace_hessian_psi_pair_with_options(
         &self,
         block_states: &[ParameterBlockState],
@@ -1031,11 +1000,11 @@ impl SurvivalMarginalSlopeFamily {
                 block_states.to_vec(),
             );
             kernel.primary_third_information_all_axes(&row_weights, |row| {
-                Ok((
-                    Self::rigid_baseline_primary_first::<P>(geometry, row, axis)?,
-                    kernel.jacobian_action(row, d_beta),
-                    None,
-                ))
+                let shift = Self::rigid_baseline_primary_first(geometry, row, axis)?;
+                Ok(RowDirections {
+                    pair: Some((shift, kernel.jacobian_action(row, d_beta))),
+                    single: None,
+                })
             })
         })
     }
@@ -1069,21 +1038,13 @@ impl SurvivalMarginalSlopeFamily {
                 block_states.to_vec(),
             );
             kernel.primary_third_information_all_axes(&row_weights, |row| {
-                Ok((
-                    Self::rigid_baseline_primary_first::<P>(geometry, row, axis)?,
-                    Self::rigid_baseline_primary_first::<P>(geometry, row, other_axis)?,
-                    Some(Self::rigid_baseline_primary_second::<P>(
-                        geometry, row, axis, other_axis,
-                    )?),
-                ))
+                Self::rigid_baseline_pair_shifts(geometry, row, axis, other_axis)
             })
         })
     }
 
     /// `{D_β_a D_β ∂_ψ H[v]}` along every coefficient axis `a` for a design
-    /// hyperparameter ψ (gam#2765); see
-    /// `SurvivalMarginalSlopeRowKernel::design_psi_third_information_all_axes_from`, and
-    /// `timewiggle_third` for every time-wiggle frame the ζ composition serves (gam#2893).
+    /// hyperparameter ψ (gam#2765); see `timewiggle_third` for every time-wiggle frame the ζ composition serves (gam#2893).
     pub(crate) fn design_psi_hessian_second_directional_derivative_all_beta_axes_with_options(
         &self,
         block_states: &[ParameterBlockState],
@@ -1119,9 +1080,7 @@ impl SurvivalMarginalSlopeFamily {
     }
 
     /// `{D_β_a ∂²_ψiψj H}` along every coefficient axis `a` for a pair of design
-    /// hyperparameters (gam#2765); see
-    /// `SurvivalMarginalSlopeRowKernel::design_psi_pair_third_information_all_axes_from`, and
-    /// `timewiggle_third` for every time-wiggle frame the ζ composition serves (gam#2893).
+    /// hyperparameters (gam#2765); see `timewiggle_third` for every time-wiggle frame the ζ composition serves (gam#2893).
     pub(crate) fn design_psi_pair_hessian_directional_derivative_all_beta_axes_with_options(
         &self,
         block_states: &[ParameterBlockState],
@@ -1153,7 +1112,7 @@ impl SurvivalMarginalSlopeFamily {
     }
 
     /// A flat coefficient direction as a finite contiguous slice of the joint width.
-    fn finite_flat_direction<'direction>(
+    pub(super) fn finite_flat_direction<'direction>(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_flat: &'direction Array1<f64>,
