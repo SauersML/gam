@@ -18,11 +18,7 @@ pub(super) fn truncated_survival_posterior_draws(
         .map_err(|error| SurvivalPredictError::PosteriorCovariance {
             reason: error.to_string(),
         })?;
-    let covariance = select_survival_prediction_covariance(
-        fit.beta_covariance(),
-        fit.beta_covariance_corrected(),
-        covariance_mode,
-    )?;
+    let covariance = survival_posterior_covariance(&fit, covariance_mode)?;
     build_truncated_coefficient_draws(&fit, covariance)
         .map_err(|reason| SurvivalPredictError::PosteriorCovariance { reason })
 }

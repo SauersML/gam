@@ -12,6 +12,8 @@ family (pyGAM audit robustness F5 / inference G3).
 * ``posterior_mean_lower`` / ``posterior_mean_upper`` — the inverse link of the
   η credible quantiles.
 
+All of them stand on the centre of the posterior, not on its mode η̂.
+
 ``Model.sample`` draws carry the smoothing-parameter uncertainty for every
 family (non-Gaussian draws used to be conditional on ρ̂), and its μ draws are
 the inverse link of its η draws.
@@ -62,6 +64,14 @@ def _predict(model: Any, grid: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     return {key: np.asarray(table[key]) for key in table.keys()}
 
 
+def _center(model: Any, grid: dict[str, Any]) -> Any:
+    """The centre of the posterior of η."""
+    design = model.design_matrix(grid)
+    return np.asarray(design.offset) + np.asarray(design.matrix) @ np.asarray(
+        design.posterior_center
+    )
+
+
 def _gauss_hermite_moments(link: Any, mean: Any, sd: Any) -> tuple[Any, Any]:
     """``E[g⁻¹(η)]`` and ``Var[g⁻¹(η)]`` for ``η ~ N(mean, sd²)`` per row."""
     nodes, weights = np.polynomial.hermite_e.hermegauss(200)
@@ -108,8 +118,9 @@ def test_eta_standard_error_is_the_covariance_quadratic_form(family: str) -> Non
 @pytest.mark.parametrize("family", ["poisson", "binomial"])
 def test_response_band_is_the_inverse_link_of_the_eta_quantiles(family: str) -> None:
     model = gamfit.fit(_simulate(family, seed=12), "y ~ s(x, k=10)", family=family)
-    out = _predict(model, {"x": np.linspace(0.02, 0.98, 25)})
-    eta = out["linear_predictor_plugin"].astype(float)
+    grid = {"x": np.linspace(0.02, 0.98, 25)}
+    out = _predict(model, grid)
+    eta = _center(model, grid)
     sd = out["linear_predictor_standard_error"].astype(float)
     link = _INVERSE_LINK[family]
     np.testing.assert_allclose(out["posterior_mean_lower"], link(eta - _Z * sd), rtol=1e-9)
@@ -121,8 +132,9 @@ def test_posterior_sd_of_mean_is_the_same_integral_as_the_mean(family: str) -> N
     model = gamfit.fit(_simulate(family, seed=13), "y ~ s(x, k=10)", family=family)
     # Conditional mode: the band and the posterior-mean point integrate one
     # covariance, so both moments come from one η posterior.
-    out = _predict(model, {"x": np.linspace(0.02, 0.98, 25)}, covariance_mode="conditional")
-    eta = out["linear_predictor_plugin"].astype(float)
+    grid = {"x": np.linspace(0.02, 0.98, 25)}
+    out = _predict(model, grid, covariance_mode="conditional")
+    eta = _center(model, grid)
     sd = out["linear_predictor_standard_error"].astype(float)
     mean, variance = _gauss_hermite_moments(_INVERSE_LINK[family], eta, sd)
     np.testing.assert_allclose(out["posterior_mean"], mean, rtol=1e-7)
@@ -157,10 +169,9 @@ def test_saturated_logit_posterior_sd_does_not_collapse() -> None:
     x = rng.uniform(0.0, 1.0, 300)
     y = (rng.uniform(size=300) < _expit(4.0 * x - 2.0)).astype(float)
     model = gamfit.fit({"x": x, "y": y}, "y ~ s(x)", family="binomial")
-    out = _predict(
-        model, {"x": np.array([-100.0, 0.5, 100.0])}, covariance_mode="conditional"
-    )
-    eta = out["linear_predictor_plugin"].astype(float)
+    grid = {"x": np.array([-100.0, 0.5, 100.0])}
+    out = _predict(model, grid, covariance_mode="conditional")
+    eta = _center(model, grid)
     sd = out["linear_predictor_standard_error"].astype(float)
     assert np.all(sd[[0, 2]] > 10.0), sd
     mean, variance = _logistic_normal_moments(eta, sd)

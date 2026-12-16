@@ -58,6 +58,11 @@ class AffineDesign:
     covariance definition remains separately optional: an unavailable
     smoothing-corrected covariance is never replaced by a conditional one.
 
+    ``posterior_center`` is the centre of the posterior they are the covariances
+    of. ``coefficients`` are its mode, and under a curved link the two differ:
+    :meth:`Model.predict` averages around the centre. It is ``None`` where the
+    data say too little for one, and ``predict`` refuses there.
+
     ``matrix`` is also ``d eta / d coefficients``, so it pairs with the
     covariances::
 
@@ -74,6 +79,7 @@ class AffineDesign:
     coefficient_frame: AffineCoefficientFrame
     coefficient_start: int
     coefficient_stop: int
+    posterior_center: NDArray[np.float64] | None
     covariance_conditional: NDArray[np.float64] | None
     covariance_smoothing_corrected: NDArray[np.float64] | None
     covariance_frequentist: NDArray[np.float64] | None
@@ -94,6 +100,7 @@ def _affine_design_from_payload(payload: Any) -> AffineDesign:
         coefficient_frame=cast(AffineCoefficientFrame, payload["coefficient_frame"]),
         coefficient_start=int(payload["coefficient_start"]),
         coefficient_stop=int(payload["coefficient_stop"]),
+        posterior_center=payload["posterior_center"],
         covariance_conditional=payload["covariance_conditional"],
         covariance_smoothing_corrected=payload[
             "covariance_smoothing_corrected"
@@ -337,7 +344,9 @@ class Model:
         ``link^{-1}(linear_predictor_plugin)``. For Gaussian / identity-link
         GLMs all three explicit estimands are numerically identical. For a
         curved inverse link, ``posterior_mean`` generally differs from
-        ``mean_plugin`` by Jensen's term. The names intentionally expose that
+        ``mean_plugin`` by a term of the order of the posterior variance, and the
+        averages of the training rows add up to their responses as the plug-in
+        values do under a canonical link. The names intentionally expose that
         distinction instead of presenting two different estimands as a generic
         ``linear_predictor`` / ``mean`` pair (#2785).
         """

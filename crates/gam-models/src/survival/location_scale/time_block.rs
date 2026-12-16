@@ -1,18 +1,6 @@
 use super::*;
 use gam_solve::gauge::Gauge;
 
-pub(crate) fn structural_time_coefficient_constraints(
-    design_derivative_exit: &DesignMatrix,
-    derivative_offset_exit: &Array1<f64>,
-    derivative_guard: f64,
-) -> Result<Option<LinearInequalityConstraints>, String> {
-    time_derivative_guard_constraints(
-        design_derivative_exit,
-        derivative_offset_exit,
-        derivative_guard,
-    )
-}
-
 pub(crate) fn time_derivative_guard_constraints(
     design_derivative_exit: &DesignMatrix,
     derivative_offset_exit: &Array1<f64>,

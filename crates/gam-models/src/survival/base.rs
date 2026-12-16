@@ -707,10 +707,12 @@ fn cause_specific_pullback_hessian(
     hessian
 }
 
-fn evaluate_cause_specific_block(
+/// The block's log-likelihood at `beta`, with the row weights of its score and of its
+/// negative Hessian on the three primary channels ([`CAUSE_SPECIFIC_PRIMARY_PAIRS`]).
+fn cause_specific_block_rows(
     block: &CauseSpecificRoystonParmarBlock,
     beta: &Array1<f64>,
-) -> Result<(f64, Array1<f64>, Array2<f64>), SurvivalError> {
+) -> Result<(f64, [Array1<f64>; 3], [Array1<f64>; 6]), SurvivalError> {
     let n = block.event_target.len();
     let p = block.x_exit.ncols();
     if beta.len() != p {
@@ -748,16 +750,23 @@ fn evaluate_cause_specific_block(
             hessian_weights[slot][i] = atom.hessian_at(left, right);
         }
     }
+    Ok((log_likelihood, gradient_weights, hessian_weights))
+}
 
+fn evaluate_cause_specific_block(
+    block: &CauseSpecificRoystonParmarBlock,
+    beta: &Array1<f64>,
+) -> Result<(f64, Array1<f64>, Array2<f64>), SurvivalError> {
+    let (log_likelihood, gradient_weights, hessian_weights) =
+        cause_specific_block_rows(block, beta)?;
     let designs = [&*block.x_exit, &*block.x_entry, &*block.x_derivative];
-    let mut gradient = Array1::<f64>::zeros(p);
+    let mut gradient = Array1::<f64>::zeros(block.x_exit.ncols());
     for axis in 0..3 {
         gradient += &fast_atv(designs[axis], &gradient_weights[axis]);
     }
     let hessian = cause_specific_pullback_hessian(block, &hessian_weights);
     Ok((log_likelihood, gradient, hessian))
 }
-
 
 /// The linear inequality system `A·β ≥ b` a cause-specific time block imposes:
 /// the per-row derivative guard `q'(t_i) ≥ floor` at every training row, plus
@@ -888,8 +897,7 @@ impl CustomFamily for CauseSpecificRoystonParmarFamily {
         )?;
         let mut log_likelihood = 0.0;
         for (block, state) in self.blocks.iter().zip(block_states.iter()) {
-            let (ll, _, _) = evaluate_cause_specific_block(block, &state.beta)?;
-            log_likelihood += ll;
+            log_likelihood += cause_specific_block_rows(block, &state.beta)?.0;
         }
         Ok(log_likelihood)
     }
@@ -2390,6 +2398,14 @@ impl WorkingModelSurvival {
     /// The number of survival records the likelihood sums over.
     pub fn n_observations(&self) -> usize {
         self.age_exit.len()
+    }
+
+    /// This model with other event indicators, one per row: a competing-risks fit takes
+    /// one cause's events and treats the rest as censored.
+    pub(crate) fn with_events(&self, event_target: Array1<u8>) -> Self {
+        let mut model = self.clone();
+        model.event_target = event_target;
+        model
     }
 
     /// Whether any weighted row enters after the time origin (left truncation).

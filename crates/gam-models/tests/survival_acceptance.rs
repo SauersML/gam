@@ -12,6 +12,8 @@ mod joint_latent_law_2929;
 mod finite_law_score_units_3477;
 #[path = "survival_acceptance/finite_law_score_units_4331.rs"]
 mod finite_law_score_units_4331;
+#[path = "survival_acceptance/flex_blocks_predict_the_fit.rs"]
+mod flex_blocks_predict_the_fit;
 #[path = "survival_acceptance/follow_up_mode_response_fd_2765.rs"]
 mod follow_up_mode_response_fd_2765;
 #[path = "survival_acceptance/follow_up_varying_slope_2765.rs"]
