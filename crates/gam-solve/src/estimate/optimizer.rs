@@ -952,7 +952,6 @@ where
         specs,
         heuristic_log_lambdas,
         None,
-        false,
         opts,
     )
 }
@@ -1470,7 +1469,6 @@ pub(crate) fn optimize_external_designwith_heuristic_log_lambdas_andwarm_start<X
     s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
     warm_start_beta: Option<ArrayView1<'_, f64>>,
-    evidence_only: bool,
     opts: &ExternalOptimOptions,
 ) -> Result<ExternalOptimResult, EstimationError>
 where
@@ -2636,8 +2634,7 @@ where
                 );
                 // #1082: the certified joint Laplace optimum decides the #784
                 // correction's admission, as for the rho-only search below.
-                if !evidence_only
-                    && mixture_dim == 0
+                if mixture_dim == 0
                     && sas_dim == 0
                     && reml_state.block_correction_admission_deferred()
                     && reml_state.decide_block_correction_admission(
@@ -2724,8 +2721,7 @@ where
         // admission. An admitted correction changes the criterion, so the search
         // continues from this optimum under it. A search that did not certify
         // never decides, and the certificate gate after the loop refuses it typed.
-        if !evidence_only
-            && mixture_dim == 0
+        if mixture_dim == 0
             && sas_dim == 0
             && student_t_dim == 0
             && outer_result.converged()
