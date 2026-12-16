@@ -1,4 +1,4 @@
-//! Every scalar projection `cᵀβ` of an inequality-truncated Gaussian posterior,
+//! Every scalar projection `cᵀβ` of an inequality-constrained Gaussian posterior,
 //! or of an equally weighted mixture of them, prepared once and read for many
 //! contrasts.
 //!
@@ -11,8 +11,8 @@
 //! cᵀβ = cᵀβ_unc + cᵀt + (Gᵀc)ᵀ(u − E_untrunc[u]),
 //! ```
 //!
-//! where `cᵀt` is an independent scalar Gaussian and `u` is the retained
-//! orthant-truncated Gaussian. An interval comes from the quantiles of that
+//! where `cᵀt` is an independent scalar Gaussian and `u` are the retained
+//! constraint normals under the posterior's [`ConstraintLaw`]. An interval comes from the quantiles of that
 //! convolution, not from `posterior_mean ± z·posterior_sd`. A mixture's CDF is
 //! the mean of its components' CDFs, so its quantiles are settled on that mean.
 //!
@@ -28,8 +28,8 @@
 
 use super::orthant_rule::{MomentAccuracy, OrthantRule, certified_orthant_moments};
 use super::{
-    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, scalar_truncated_moments,
-    scalar_truncated_quantile,
+    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstraintLaw, ProjectedFace,
+    constraint_face_candidates, scalar_truncated_moments, scalar_truncated_quantile,
 };
 use gam_math::probability::{normal_cdf_and_pdf, normal_logsf, standard_normal_quantile};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
@@ -56,7 +56,7 @@ pub struct ConstrainedProjectionLaw<'a> {
     components: Vec<TruncatedLaw<'a>>,
 }
 
-/// One inequality-truncated Gaussian, as its projections read it.
+/// One inequality-constrained Gaussian, as its projections read it.
 struct TruncatedLaw<'a> {
     ambient_covariance: &'a Array2<f64>,
     unconstrained_center: &'a Array1<f64>,
@@ -65,8 +65,10 @@ struct TruncatedLaw<'a> {
     truncation: Option<ProjectionTruncation<'a>>,
 }
 
-/// The retained constraint-normal coordinates `u` of a truncated law.
+/// The retained constraint-normal coordinates `u` of a constrained law.
 struct ProjectionTruncation<'a> {
+    geometry: &'a ConstrainedPosteriorGeometry,
+    ambient_covariance: &'a Array2<f64>,
     correction: &'a ConstrainedPosteriorCorrection,
     normal_center: Array1<f64>,
     normal_covariance: Array2<f64>,
@@ -91,8 +93,15 @@ enum ProjectedLaw {
     /// `[0, upper]`: a projection carried entirely by the one retained normal.
     Scalar { ambient_mean: f64, lift: f64, center: f64, variance: f64, upper: f64 },
     /// The orthant nodes' conditional means convolved with an independent
-    /// `N(0, residual_sd²)`.
-    Nodes { histogram: NodeHistogram, residual_sd: f64, mean: f64, variance: f64 },
+    /// `N(0, residual_sd²)`. A value within `end_resolution` of an end of the nodes'
+    /// range is that end, where the law puts mass on its bounds.
+    Nodes {
+        histogram: NodeHistogram,
+        residual_sd: f64,
+        mean: f64,
+        variance: f64,
+        end_resolution: f64,
+    },
 }
 
 /// A projection that still has to be read off the nodes.
@@ -188,11 +197,15 @@ fn equal_tailed_interval(
     let mut mean = 0.0;
     let mut second = 0.0;
     let mut support = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut resolution = 0.0f64;
     for law in laws {
         let (law_mean, variance) = law.mean_and_variance()?;
         mean += weight * law_mean;
         second += weight * (variance + law_mean * law_mean);
         let (low, high) = law.support();
+        if let ProjectedLaw::Nodes { end_resolution, .. } = law {
+            resolution = resolution.max(*end_resolution);
+        }
         support = (support.0.min(low), support.1.max(high));
     }
     // The moment-matched normal's quantiles start the iteration; its spread sets
@@ -205,7 +218,13 @@ fn equal_tailed_interval(
         let mut quantile = MixtureQuantile::new(probability, start, spread);
         loop {
             if let Some(value) = quantile.value {
-                return Ok(value.clamp(support.0, support.1));
+                return Ok(if value < support.0 + resolution {
+                    support.0
+                } else if value > support.1 - resolution {
+                    support.1
+                } else {
+                    value
+                });
             }
             let (mut cdf, mut density) = (0.0, 0.0);
             for law in laws {
@@ -257,6 +276,8 @@ impl<'a> TruncatedLaw<'a> {
                     ));
                 }
                 Some(ProjectionTruncation {
+                    geometry,
+                    ambient_covariance,
                     correction,
                     normal_center,
                     normal_covariance,
@@ -323,7 +344,11 @@ impl<'a> TruncatedLaw<'a> {
                 ambient_variance,
                 removable[row],
             )?;
-            if lift.len() == 1 && residual_variance == 0.0 && lift[0] != 0.0 {
+            if truncation.geometry.law == ConstraintLaw::Truncated
+                && lift.len() == 1
+                && residual_variance == 0.0
+                && lift[0] != 0.0
+            {
                 laws.push(ProjectedLaw::Scalar {
                     ambient_mean,
                     lift: lift[0],
@@ -353,6 +378,10 @@ impl<'a> TruncatedLaw<'a> {
             let histograms = cubature.histograms(&truncation.normal_center, &pending)?;
             for (projection, histogram) in pending.into_iter().zip(histograms) {
                 laws[projection.row] = ProjectedLaw::Nodes {
+                    end_resolution: match truncation.geometry.law {
+                        ConstraintLaw::Truncated => 0.0,
+                        ConstraintLaw::Projected => histogram.width,
+                    },
                     histogram,
                     residual_sd: projection.residual_sd,
                     mean: projection.mean,
@@ -416,13 +445,21 @@ impl ProjectionTruncation<'_> {
     fn cubature(&self, accuracy: MomentAccuracy) -> Result<&ProjectionCubature, String> {
         self.cubature
             .get_or_init(|| {
-                let rule = OrthantRule::new(
-                    &self.normal_center,
-                    &self.upper_limits,
-                    &self.normal_covariance,
-                    0,
-                    accuracy,
-                )?;
+                let rule = match self.geometry.law {
+                    ConstraintLaw::Truncated => OrthantRule::new(
+                        &self.normal_center,
+                        &self.upper_limits,
+                        &self.normal_covariance,
+                        0,
+                        accuracy,
+                    )?,
+                    ConstraintLaw::Projected => {
+                        OrthantRule::projected(self.geometry.projected_face(
+                            self.ambient_covariance,
+                            &self.correction.rows,
+                        )?)
+                    }
+                };
                 let certified = certified_orthant_moments(&rule, &self.normal_covariance)?;
                 Ok(ProjectionCubature {
                     rule,

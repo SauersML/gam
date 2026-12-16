@@ -28,20 +28,26 @@ impl OrthantRule {
             upper: upper.to_vec(),
             factor,
         };
-        Ok(Self::from_face(
+        let nodes = NodeLaw::Truncated(TiltedFace {
             face,
-            None,
-            TiltStatus::Untilted {
+            tilt: Array1::zeros(q),
+            tilt_status: TiltStatus::Untilted {
                 reason: "test rule".to_string(),
             },
-            0,
-            MomentAccuracy::SINGLE,
-        ))
+        });
+        Ok(Self::over(nodes, q, 0, MomentAccuracy::SINGLE))
     }
 
     /// The caller's index of the coordinate integrated at `position`.
     fn original_index(&self, position: usize) -> usize {
-        self.face.order[position]
+        self.tilted().face.order[position]
+    }
+
+    fn tilted(&self) -> &TiltedFace {
+        match &self.nodes {
+            NodeLaw::Truncated(face) => face,
+            NodeLaw::Projected(_) => panic!("a projected face has no tilt"),
+        }
     }
 }
 
@@ -190,9 +196,9 @@ fn the_tilt_turns_a_monte_carlo_draw_back_into_a_cubature_2601() {
     let (untilted_ess, untilted_decades) = weight_efficiency(&previous, 1 << 16);
     let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
     assert!(
-        matches!(rule.tilt_status, TiltStatus::Converged { .. }),
+        matches!(rule.tilted().tilt_status, TiltStatus::Converged { .. }),
         "this face is tilted: {}",
-        rule.tilt_status
+        rule.tilted().tilt_status
     );
     let (tilted_ess, tilted_decades) = weight_efficiency(&rule, 1 << 16);
 
@@ -203,7 +209,7 @@ fn the_tilt_turns_a_monte_carlo_draw_back_into_a_cubature_2601() {
         untilted_decades,
         100.0 * tilted_ess,
         tilted_decades,
-        rule.tilt_status
+        rule.tilted().tilt_status
     );
     assert!(
         untilted_ess < 0.05,
@@ -311,7 +317,7 @@ fn the_tilt_resolves_every_correlated_face_the_sweep_could_not() {
                     100.0 * ess,
                     100.0 * tilted_ess,
                     if outcome.is_ok() { "converged" } else { "REFUSED" },
-                    rule.tilt_status
+                    rule.tilted().tilt_status
                 );
                 assert!(
                     outcome.is_ok(),
@@ -413,7 +419,7 @@ fn the_979_face_is_certified_and_matches_an_independent_reference() {
          ordered tilted ess={:.2}% over {decades:.0} decades; tilt {}",
         100.0 * previous_ess,
         100.0 * ess,
-        rule.tilt_status
+        rule.tilted().tilt_status
     );
     assert!(
         previous_ess < 1e-3,
@@ -421,9 +427,9 @@ fn the_979_face_is_certified_and_matches_an_independent_reference() {
         100.0 * previous_ess
     );
     assert!(
-        matches!(rule.tilt_status, TiltStatus::Converged { .. }),
+        matches!(rule.tilted().tilt_status, TiltStatus::Converged { .. }),
         "the saddle point must be reached on this face: {}",
-        rule.tilt_status
+        rule.tilted().tilt_status
     );
     assert!(
         ess > 0.10,
@@ -479,7 +485,7 @@ fn the_saddle_point_is_stationary_on_the_captured_faces() {
     let (mean, w, _) = face_979();
     let upper = vec![f64::INFINITY; mean.len()];
     let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
-    match rule.tilt_status {
+    match rule.tilted().tilt_status {
         TiltStatus::Converged {
             iterations,
             residual,
@@ -494,9 +500,9 @@ fn the_saddle_point_is_stationary_on_the_captured_faces() {
     let upper = vec![f64::INFINITY; mean.len()];
     let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
     assert!(
-        matches!(rule.tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
+        matches!(rule.tilted().tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
         "the #2601 face must be tilted: {}",
-        rule.tilt_status
+        rule.tilted().tilt_status
     );
 }
 
@@ -509,14 +515,14 @@ fn a_box_face_is_tilted() {
     let upper = vec![1.0, f64::INFINITY, 2.5];
     let rule = OrthantRule::new(&mean, &upper, &w, 0, MomentAccuracy::SINGLE).expect("rule");
     assert!(
-        matches!(rule.tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
+        matches!(rule.tilted().tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
         "a box face reaches its saddle point: {}",
-        rule.tilt_status
+        rule.tilted().tilt_status
     );
     assert!(
-        rule.tilt.iter().any(|value| value.abs() > 1e-3),
+        rule.tilted().tilt.iter().any(|value| value.abs() > 1e-3),
         "a face with infeasible ambient centre carries a nonzero tilt, got {:?}",
-        rule.tilt
+        rule.tilted().tilt
     );
     let untilted = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
     let (plain, _) = weight_efficiency(&untilted, 1 << 14);
