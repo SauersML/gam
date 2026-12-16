@@ -5351,3 +5351,31 @@ fn wiggle_face_criterion_value_scale_3228() {
         eprintln!("{line}");
     }
 }
+
+/// The gradient of a latent coordinate knows no period, so a periodic Duchon smooth of one
+/// is refused by name before anything is fitted. The same smooth without a period is not.
+#[test]
+fn a_periodic_duchon_smooth_of_a_latent_coordinate_is_refused() {
+    let td = tempdir().expect("tempdir");
+    let path = td.path().join("latent.csv");
+    let rows: String = (0..12).map(|i| format!("{}\n", (i as f64).sin())).collect();
+    fs::write(&path, format!("y\n{rows}")).expect("write the data");
+    let data = load_dataset_projected(&path, &["y".to_string()]).expect("load the data");
+    let start: Vec<[f64; 1]> = (0..12).map(|i| [i as f64 / 12.0]).collect();
+    let config = FitConfig {
+        latents: Some(serde_json::json!({ "t": { "n": 12, "d": 1, "init": start } })),
+        ..FitConfig::default()
+    };
+    for (formula, periodic) in [
+        ("y ~ duchon(t, centers=6)", false),
+        ("y ~ duchon(t, centers=6, periodic=true, period=1)", true),
+    ] {
+        let refusal = materialize(formula, &data, &config).err().map(|error| error.to_string());
+        assert_eq!(
+            refusal.as_deref().is_some_and(|text| text.contains("periodic Duchon")),
+            periodic,
+            "{formula}: {refusal:?}"
+        );
+        assert!(periodic || refusal.is_none(), "{formula}: {refusal:?}");
+    }
+}
