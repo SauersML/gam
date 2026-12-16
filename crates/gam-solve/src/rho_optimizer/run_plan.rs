@@ -320,76 +320,6 @@ fn eval_seed_restoring_rays(
     }
 }
 
-/// Evaluate a seed, walking it in from where the criterion has no value.
-///
-/// A refusal that names no ray says only that the criterion has no value at this ρ: the inner solve
-/// found no mode, or one where the Laplace approximation does not exist. The search retreats from
-/// such a point once it has a value to retreat to, and the seed is the one point where it has none.
-/// So every log strength below a finite ceiling is raised by one e-fold at a time until the
-/// criterion evaluates. The first point where it does is the start, not a heavier one: far above it
-/// the criterion is flat, and a search started there stays there.
-///
-/// Each step starts from a reset objective, so the value at the start does not depend on the
-/// refused solves before it. When the criterion evaluates nowhere up to the ceiling, or a point on
-/// the walk is refused for a reason no strength changes, the seed and its own refusal come back.
-fn eval_seed_walking_in(
-    obj: &mut dyn OuterObjective,
-    config: &OuterConfig,
-    seed: &mut Array1<f64>,
-    order: OuterEvalOrder,
-    domain: RayRestorationDomain<'_>,
-    context: &str,
-    seed_idx: usize,
-) -> Result<(OuterEval, crate::estimate::outer_eval_capture::CertificateEvidence), EstimationError> {
-    let mut refused_seed: Option<(Array1<f64>, EstimationError)> = None;
-    let mut steps = 0usize;
-    loop {
-        let err =
-            match eval_seed_restoring_rays(obj, config, seed, order, domain, context, seed_idx) {
-                Ok(evaluated) => {
-                    if steps > 0 {
-                        log::info!(
-                            "[OUTER] {context}: seed {seed_idx} has a criterion value {steps} \
-                             e-fold(s) above its refused start, at {seed:.4}"
-                        );
-                    }
-                    return Ok(evaluated);
-                }
-                Err(err) => err,
-            };
-        // The restoration has already done what a strength can do about a ray.
-        let descends_a_ray = matches!(
-            &err,
-            EstimationError::CustomFamily(error) if error.descending_ray_exit().is_some()
-        );
-        let raised = Array1::from_shape_fn(seed.len(), |j| match domain.upper.get(j) {
-            Some(&ceiling) if j < domain.rho_dim && ceiling.is_finite() => {
-                (seed[j] + 1.0).min(ceiling.max(seed[j]))
-            }
-            _ => seed[j],
-        });
-        if descends_a_ray || !err.is_trial_point_infeasible() || raised == *seed {
-            let Some((original, refusal)) = refused_seed else {
-                return Err(err);
-            };
-            log::info!(
-                "[OUTER] {context}: seed {seed_idx} has no criterion value within {steps} \
-                 e-fold(s) above it; the last refusal was: {err}"
-            );
-            *seed = original;
-            return Err(refusal);
-        }
-        log::debug!(
-            "[OUTER] {context}: seed {seed_idx} has no criterion value at {seed:.4}, raising every \
-             strength by one e-fold: {err}"
-        );
-        let refused = std::mem::replace(seed, raised);
-        refused_seed.get_or_insert((refused, err));
-        steps += 1;
-        obj.reset();
-    }
-}
-
 /// Require a continuation arrival to certify the literal outer seed itself.
 ///
 /// Only a state whose rho is bit-identical to the bounded literal seed and
@@ -981,7 +911,7 @@ pub(crate) fn run_outer_with_plan(
         let t_seed_start = std::time::Instant::now();
         let result: Result<OuterResult, EstimationError> = match the_plan.solver {
             Solver::Arc => {
-                let seed_eval = eval_seed_walking_in(
+                let seed_eval = eval_seed_restoring_rays(
                     obj,
                     config,
                     seed,
@@ -1762,7 +1692,7 @@ pub(crate) fn run_outer_with_plan(
                     // the device input below carries it as a raw `usize`, so we
                     // only need the wrapper for its bail-on-invalid behaviour.
                     outer_max_iterations(config.max_iter)?;
-                    let seed_eval_dev = match eval_seed_walking_in(
+                    let seed_eval_dev = match eval_seed_restoring_rays(
                             obj,
                             config,
                             seed,
@@ -1870,7 +1800,7 @@ pub(crate) fn run_outer_with_plan(
                             // re-running the seed evaluation; the
                             // existing branch will re-validate it and
                             // proceed.
-                            let seed_eval = eval_seed_walking_in(
+                            let seed_eval = eval_seed_restoring_rays(
                             obj,
                             config,
                             seed,
@@ -1921,7 +1851,7 @@ pub(crate) fn run_outer_with_plan(
                         }
                     }
                 } else {
-                    let seed_eval = eval_seed_walking_in(
+                    let seed_eval = eval_seed_restoring_rays(
                             obj,
                             config,
                             seed,
@@ -3004,10 +2934,6 @@ fn objective_failure_from_publication(
 #[cfg(test)]
 #[path = "zz_ray_restoration_reasons_2695_tests.rs"]
 mod zz_ray_restoration_reasons_2695_tests;
-
-#[cfg(test)]
-#[path = "start_without_a_value_tests.rs"]
-mod start_without_a_value_tests;
 
 #[cfg(test)]
 #[path = "run_plan_tests.rs"]
