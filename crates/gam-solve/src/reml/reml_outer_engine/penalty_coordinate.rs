@@ -425,8 +425,7 @@ impl PenaltySubspaceTrace {
     where
         O: HyperOperator + ?Sized,
     {
-        let au = a.mul_mat(&self.u_s);
-        gam_linalg::faer_ndarray::fast_atb(&self.u_s, &au)
+        a.projected_matrix(&self.u_s)
     }
 
     /// `tr(K · A)` for `A` exposed only as a `HyperOperator`.  Mirrors

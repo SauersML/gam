@@ -6383,206 +6383,30 @@ pub(crate) fn test_pseudoinverse_times_vec_singular() {
     assert!((result[1] - 0.5).abs() < 1e-10);
 }
 
-#[test]
-pub(crate) fn batched_implicit_trace_matches_per_operator_trace() {
-    use gam_terms::basis::ImplicitDesignPsiDerivative;
-    use std::sync::Arc;
-
-    let n = 5usize;
-    let p = 3usize;
-    let n_axes = 2usize;
-    let len = n * p;
-    let phi_values = Array1::from_vec((0..len).map(|i| 0.2 + 0.03 * i as f64).collect());
-    let q_values = Array1::from_vec((0..len).map(|i| -0.4 + 0.05 * i as f64).collect());
-    let t_values = Array1::zeros(len);
-    let axis_components = Array2::from_shape_vec(
-        (len, n_axes),
-        (0..len)
-            .flat_map(|i| [0.1 + 0.02 * i as f64, -0.3 + 0.015 * i as f64])
-            .collect(),
-    )
-    .unwrap();
-    let implicit = Arc::new(ImplicitDesignPsiDerivative::new(
-        phi_values,
-        q_values,
-        t_values,
-        axis_components,
-        None,
-        None,
-        n,
-        p,
-        0,
-        n_axes,
-    ));
-    let x_data = array![
-        [1.0, 0.4, -0.2],
-        [0.5, 1.1, 0.3],
-        [-0.3, 0.9, 0.6],
-        [0.8, -0.5, 1.2],
-        [0.2, 0.7, -0.4],
-    ];
-    let x_design = Arc::new(DesignMatrix::Dense(
-        gam_linalg::matrix::DenseDesignMatrix::from(x_data),
-    ));
-    let w_diag = Arc::new(array![1.0, 0.7, 1.3, 0.9, 1.1]);
-    let h = Array2::<f64>::eye(p);
-    let ds = DenseSpectralOperator::from_symmetric(&h).unwrap();
-    // The batched trace groups axes that share one coefficient map.
-    let coefficient_map = Arc::new(Array2::<f64>::eye(p));
-    let make_op = |axis: usize, scale: f64| -> Arc<dyn HyperOperator> {
-        Arc::new(ImplicitHyperOperator {
-            implicit_deriv: Arc::clone(&implicit),
-            axis,
-            x_design: Arc::clone(&x_design),
-            w_diag: gam_linalg::matrix::SignedWeightsArc::from_arc(Arc::clone(&w_diag)),
-            s_psi: Array2::<f64>::eye(p) * scale,
-            p,
-            coefficient_map: Arc::clone(&coefficient_map),
-            c_x_psi_beta: Some(Arc::new(Array1::from_vec(
-                (0..n).map(|i| scale * (i as f64 + 1.0)).collect(),
-            ))),
-        })
-    };
-    let ops = vec![make_op(0, 0.05), make_op(1, 0.07)];
+/// `Fᵀ B_τ F` by row chunks, streamed and from the shared `XF`, against the
+/// column products `B_τ F`; and the cached trace against the matrix's.
+fn assert_sparse_directional_projections_agree(
+    op: &SparseDirectionalHyperOperator,
+    factor: &Array2<f64>,
+    column_products: &Array2<f64>,
+    band: f64,
+) {
+    let want = factor.t().dot(column_products);
     let cache = ProjectedFactorCache::default();
-    let per_operator: Vec<f64> = ops
-        .iter()
-        .map(|op| op.trace_projected_factor_cached(&ds.g_factor, &cache))
-        .collect();
-    let batched = dense_spectral_trace_logdet_operators_batched(&ds, &ops);
-    assert_eq!(batched.len(), per_operator.len());
-    for (want, got) in per_operator.iter().zip(batched.iter()) {
-        assert_relative_eq!(got, want, epsilon = 1.0e-10, max_relative = 1.0e-10);
-    }
-}
-
-/// Contract: an `ImplicitHyperOperator` for a term spanning only some global
-/// columns, in a reparametrized (`Qs`) and constrained (`Z`) active basis,
-/// multiplies through its coefficient map. `mul_vec`, `mul_basis_columns_into`,
-/// `bilinear` and `trace_projected_factor` equal the dense drift
-/// `B = X_τᵀ W X + Xᵀ W X_τ + Xᵀ diag(c) X + S_ψ` with
-/// `X_τ = embed(∂X_term/∂ψ_d) · Qs · Z` (#2735). Without the map the term's
-/// operator received active-basis vectors of the wrong length and frame.
-#[test]
-pub(crate) fn implicit_hyper_operator_multiplies_through_the_active_basis_map_2735() {
-    use gam_terms::basis::ImplicitDesignPsiDerivative;
-    use std::sync::Arc;
-
-    let n = 6usize;
-    let n_knots = 3usize;
-    let n_axes = 2usize;
-    let axis = 1usize;
-    let p_full = 5usize;
-    let term = 1..4usize;
-    let p = 4usize;
-
-    let pairs = n * n_knots;
-    let implicit = Arc::new(ImplicitDesignPsiDerivative::new(
-        Array1::from_shape_fn(pairs, |k| 0.4 + 0.3 * (k as f64 * 0.7).cos()),
-        Array1::from_shape_fn(pairs, |k| (k as f64 * 0.53).sin()),
-        Array1::zeros(pairs),
-        Array2::from_shape_fn((pairs, n_axes), |(k, a)| {
-            0.2 + ((k + 3 * a) as f64 * 0.41).cos()
-        }),
-        None,
-        None,
-        n,
-        n_knots,
-        0,
-        n_axes,
-    ));
-    let qs = Array2::from_shape_fn((p_full, p_full), |(i, j)| {
-        if i == j {
-            1.0
-        } else {
-            0.3 * ((i * p_full + j) as f64 * 0.37).sin()
-        }
-    });
-    let z = Array2::from_shape_fn((p_full, p), |(i, j)| ((i + 2 * j) as f64 * 0.29).cos());
-    let x_original =
-        Array2::from_shape_fn((n, p_full), |(i, j)| ((i * p_full + j) as f64 * 0.61).sin());
-    let dx_term = implicit
-        .materialize_first(axis)
-        .expect("materialize_first should succeed on the tiny fixture");
-    let mut x_tau_original = Array2::<f64>::zeros((n, p_full));
-    x_tau_original
-        .slice_mut(ndarray::s![.., term.clone()])
-        .assign(&dx_term);
-    let qs_z = qs.dot(&z);
-    let x_active = x_original.dot(&qs_z);
-    let x_tau_active = x_tau_original.dot(&qs_z);
-    let weights = Array1::from_shape_fn(n, |i| 0.7 + 0.1 * i as f64);
-    let c_x_psi_beta = Array1::from_shape_fn(n, |i| 0.15 * (i as f64 * 0.83).sin());
-    let s_psi = Array2::from_shape_fn((p, p), |(i, j)| if i == j { 0.25 } else { 0.04 });
-
-    let op = ImplicitHyperOperator {
-        implicit_deriv: Arc::clone(&implicit),
-        axis,
-        x_design: Arc::new(DesignMatrix::Dense(
-            gam_linalg::matrix::DenseDesignMatrix::from(x_active.clone()),
-        )),
-        w_diag: gam_linalg::matrix::SignedWeightsArc::from_array(weights.clone()),
-        s_psi: s_psi.clone(),
-        p,
-        coefficient_map: Arc::new(qs_z.slice(ndarray::s![term.clone(), ..]).to_owned()),
-        c_x_psi_beta: Some(Arc::new(c_x_psi_beta.clone())),
-    };
-
-    let weighted_x = Array2::from_shape_fn((n, p), |(i, j)| weights[i] * x_active[[i, j]]);
-    let weighted_x_tau =
-        Array2::from_shape_fn((n, p), |(i, j)| weights[i] * x_tau_active[[i, j]]);
-    let corrected_x = Array2::from_shape_fn((n, p), |(i, j)| c_x_psi_beta[i] * x_active[[i, j]]);
-    let drift = x_tau_active.t().dot(&weighted_x)
-        + x_active.t().dot(&weighted_x_tau)
-        + x_active.t().dot(&corrected_x)
-        + &s_psi;
-    let magnitude = drift.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    // Each entry accumulates a few hundred rounded products along either route.
-    let band = 1.0e3 * f64::EPSILON * magnitude.max(1.0);
-
-    let mut columns = Array2::<f64>::zeros((p, p));
-    op.mul_basis_columns_into(0, columns.view_mut());
-    for j in 0..p {
-        let mut e_j = Array1::<f64>::zeros(p);
-        e_j[j] = 1.0;
-        let column = op.mul_vec(&e_j);
-        for i in 0..p {
-            let want = drift[[i, j]];
+    for got in [
+        op.projected_matrix(factor),
+        op.projected_matrix_cached(factor, &cache),
+    ] {
+        for (index, &value) in got.indexed_iter() {
             assert!(
-                (column[i] - want).abs() <= band,
-                "mul_vec B[{i},{j}] = {:.15e}, dense {want:.15e}",
-                column[i]
-            );
-            assert!(
-                (columns[[i, j]] - want).abs() <= band,
-                "mul_basis_columns_into B[{i},{j}] = {:.15e}, dense {want:.15e}",
-                columns[[i, j]]
+                (value - want[index]).abs() <= band,
+                "projected entry {index:?}: {value:.15e} vs {:.15e} (band {band:.3e})",
+                want[index]
             );
         }
     }
-
-    let v = Array1::from_shape_fn(p, |i| (i as f64 * 0.9).sin() + 0.2);
-    let u = Array1::from_shape_fn(p, |i| (i as f64 * 1.3).cos());
-    let bilinear_want = v.dot(&drift.dot(&u));
-    let bilinear_got = op.bilinear(&v, &u);
-    assert!(
-        (bilinear_got - bilinear_want).abs() <= band * p as f64,
-        "bilinear {bilinear_got:.15e}, dense {bilinear_want:.15e}"
-    );
-
-    let rank = 2usize;
-    let factor = Array2::from_shape_fn((p, rank), |(i, k)| ((i * rank + k) as f64 * 0.47).sin());
-    let trace_want: f64 = (0..rank)
-        .map(|k| {
-            let f = factor.column(k);
-            f.dot(&drift.dot(&f))
-        })
-        .sum();
-    let trace_got = op.trace_projected_factor(&factor);
-    assert!(
-        (trace_got - trace_want).abs() <= band * (p * p) as f64,
-        "trace_projected_factor {trace_got:.15e}, dense {trace_want:.15e}"
-    );
+    let trace = op.trace_projected_factor_cached(factor, &cache);
+    assert!((trace - want.diag().sum()).abs() <= band);
 }
 
 /// Contract: `SparseDirectionalHyperOperator::trace_projected_factor`, which
@@ -6611,9 +6435,8 @@ pub(crate) fn sparse_directional_trace_projected_factor_matches_column_matvecs()
         x_tau: std::sync::Arc::new(crate::estimate::reml::HyperDesignDerivative::from(x_tau_data)),
         x_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_data)),
         w_diag: gam_linalg::matrix::SignedWeightsArc::from_array(weights),
-        s_tau,
+        dense: s_tau - hphi,
         c_x_tau_beta: Some(c_x_tau_beta),
-        firth_hphi_tau_partial: Some(hphi),
         p,
     };
     let column_products = op.mul_mat(&factor);
@@ -6629,6 +6452,7 @@ pub(crate) fn sparse_directional_trace_projected_factor_matches_column_matvecs()
         (got - want).abs() <= band,
         "fused trace {got:.15e} vs column matvecs {want:.15e} (band {band:.3e})"
     );
+    assert_sparse_directional_projections_agree(&op, &factor, &column_products, band);
 }
 
 /// Contract: an implicit `X_τ` for a term spanning global columns 1..4 of 5
@@ -6673,9 +6497,8 @@ pub(crate) fn sparse_directional_trace_projected_factor_reads_implicit_rows_2735
         w_diag: gam_linalg::matrix::SignedWeightsArc::from_array(Array1::from_shape_fn(n, |i| {
             0.8 + 0.05 * i as f64
         })),
-        s_tau: Array2::from_shape_fn((p, p), |(i, j)| if i == j { 0.2 } else { 0.03 }),
+        dense: Array2::from_shape_fn((p, p), |(i, j)| if i == j { 0.2 } else { 0.03 }),
         c_x_tau_beta: Some(Array1::from_shape_fn(n, |i| 0.1 * (i as f64 * 0.7).cos())),
-        firth_hphi_tau_partial: None,
         p,
     };
     let factor = Array2::from_shape_fn((p, rank), |(i, k)| ((i * rank + k) as f64 * 0.31).sin());
@@ -6692,247 +6515,7 @@ pub(crate) fn sparse_directional_trace_projected_factor_reads_implicit_rows_2735
         (got - want).abs() <= band,
         "row-chunk trace {got:.15e} vs column matvecs {want:.15e} (band {band:.3e})"
     );
-}
-
-/// Contract: `ImplicitHyperOperator::mul_vec(v)` reproduces the analytic
-/// first-order spatial drift
-///   `B_d v = (∂X/∂ψ_d)ᵀ W X v + Xᵀ W (∂X/∂ψ_d) v + Xᵀ diag(c·X_{ψ_d}β̂) X v + S_{ψ_d} v`.
-///
-/// The third (non-Gaussian) term is the part that landed under task #7 —
-/// it must agree with the dense reference computed from
-/// `materialize_first(axis)`. We build a tiny `ImplicitDesignPsiDerivative`
-/// (n=4, n_knots=2, n_axes=1, no identifiability transform), assemble a
-/// known X / W / S_ψ / c_x_psi_beta, and check `mul_vec(v)` against the
-/// fully-dense formula above for several probe vectors v.
-///
-/// Also runs once with `c_x_psi_beta = None` to lock in the Gaussian
-/// fast-path: the third term must drop out cleanly.
-#[test]
-pub(crate) fn implicit_hyper_operator_third_derivative_term_matches_dense_reference() {
-    use gam_terms::basis::ImplicitDesignPsiDerivative;
-    use std::sync::Arc;
-
-    let n = 4usize;
-    let n_knots = 2usize;
-    let n_axes = 1usize;
-    let p = n_knots; // no polynomial padding, no identifiability transform
-
-    // Implicit operator: deliberately non-trivial radial scalars so the
-    // resulting (∂X/∂ψ_0) is dense and not accidentally zero.
-    // First-axis kernel value (no transform path) is `q_ij·s_b[axis] + c·phi_ij`
-    // with `c = psi_scale_share = 0.0` — so the kernel is `q_ij · s_{0,ij}`.
-    let phi_values = array![1.0, 0.5, 0.7, 0.9, 0.3, 0.4, 0.6, 0.8];
-    let q_values = array![0.5, -0.2, 0.3, 0.1, -0.4, 0.2, 0.6, -0.1];
-    let t_values = array![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    // axis_components is (n*n_knots, n_axes) row-major: rows = (i, j) pair.
-    let axis_components = array![[0.7], [0.3], [-0.4], [0.5], [0.2], [-0.1], [0.6], [0.8]];
-    let implicit = Arc::new(ImplicitDesignPsiDerivative::new(
-        phi_values,
-        q_values,
-        t_values,
-        axis_components,
-        None,
-        None,
-        n,
-        n_knots,
-        0,
-        n_axes,
-    ));
-
-    // Active-basis design X (n × p): chosen so Xᵀ X is well-conditioned.
-    let x_data = array![[1.0, 0.30], [0.50, 1.20], [-0.20, 0.80], [0.90, -0.40],];
-    let x_design = Arc::new(DesignMatrix::Dense(
-        gam_linalg::matrix::DenseDesignMatrix::from(x_data.clone()),
-    ));
-    let w_diag = Arc::new(array![0.8, 1.2, 0.6, 1.5]);
-
-    // S_psi (p × p): symmetric, dense.
-    let s_psi = array![[0.40, 0.05], [0.05, 0.25]];
-
-    // β̂ used to fold c · (∂X/∂ψ_0) β̂ into the per-row kernel.
-    let beta_eval = array![0.30, -0.20];
-    // c_array (length n) — the GLM third-derivative weight.
-    let c_array = array![0.10, -0.05, 0.20, 0.15];
-
-    // Reference dense (∂X/∂ψ_0).
-    let dx_dpsi = implicit
-        .materialize_first(0)
-        .expect("materialize_first should succeed on tiny fixture");
-    assert_eq!(dx_dpsi.shape(), &[n, p]);
-
-    // c_x_psi_beta[i] = c[i] · (∂X/∂ψ_0 · β̂)[i].
-    let dx_beta = dx_dpsi.dot(&beta_eval);
-    let c_x_psi_beta_dense = &c_array * &dx_beta;
-    let c_x_psi_beta = Some(Arc::new(c_x_psi_beta_dense.clone()));
-
-    let op = ImplicitHyperOperator {
-        implicit_deriv: Arc::clone(&implicit),
-        axis: 0,
-        x_design: Arc::clone(&x_design),
-        w_diag: gam_linalg::matrix::SignedWeightsArc::from_arc(Arc::clone(&w_diag)),
-        s_psi: s_psi.clone(),
-        p,
-        coefficient_map: Arc::new(Array2::<f64>::eye(p)),
-        c_x_psi_beta,
-    };
-
-    let probes = [
-        array![1.0, 0.0],
-        array![0.0, 1.0],
-        array![0.7, -0.4],
-        array![-0.25, 1.10],
-    ];
-    for (k, v) in probes.iter().enumerate() {
-        // Analytic dense reference.
-        //   t1 = (∂X/∂ψ_0)ᵀ · diag(W) · X · v
-        //   t2 = Xᵀ · diag(W) · (∂X/∂ψ_0) · v
-        //   t3 = Xᵀ · diag(c_x_psi_beta) · X · v
-        //   t4 = S_psi · v
-        let xv = x_data.dot(v);
-        let dxv = dx_dpsi.dot(v);
-        let w_xv = &*w_diag * &xv;
-        let w_dxv = &*w_diag * &dxv;
-        let t1 = dx_dpsi.t().dot(&w_xv);
-        let t2 = x_data.t().dot(&w_dxv);
-        let weighted = &c_x_psi_beta_dense * &xv;
-        let t3 = x_data.t().dot(&weighted);
-        let t4 = s_psi.dot(v);
-        let want = &t1 + &t2 + &t3 + &t4;
-
-        let got = op.mul_vec(v);
-        assert_eq!(got.len(), p);
-        for i in 0..p {
-            let tol = 1e-12 * want[i].abs().max(1.0) + 1e-12;
-            assert!(
-                (want[i] - got[i]).abs() <= tol,
-                "B_d·v mismatch at probe {k}, comp {i}: want={:.6e}, got={:.6e}",
-                want[i],
-                got[i],
-            );
-        }
-    }
-
-    // Gaussian path: c_x_psi_beta = None must drop the third term cleanly.
-    let op_gauss = ImplicitHyperOperator {
-        implicit_deriv: Arc::clone(&implicit),
-        axis: 0,
-        x_design,
-        w_diag: gam_linalg::matrix::SignedWeightsArc::from_arc(Arc::clone(&w_diag)),
-        s_psi: s_psi.clone(),
-        p,
-        coefficient_map: Arc::new(Array2::<f64>::eye(p)),
-        c_x_psi_beta: None,
-    };
-    let v = array![0.7, -0.4];
-    let xv = x_data.dot(&v);
-    let dxv = dx_dpsi.dot(&v);
-    let w_xv = &*w_diag * &xv;
-    let w_dxv = &*w_diag * &dxv;
-    let want = &dx_dpsi.t().dot(&w_xv) + &x_data.t().dot(&w_dxv) + &s_psi.dot(&v);
-    let got = op_gauss.mul_vec(&v);
-    for i in 0..p {
-        let tol = 1e-12 * want[i].abs().max(1.0) + 1e-12;
-        assert!(
-            (want[i] - got[i]).abs() <= tol,
-            "Gaussian B_d·v mismatch at comp {i}: want={:.6e}, got={:.6e}",
-            want[i],
-            got[i],
-        );
-    }
-}
-
-/// Centered finite-difference check on the third-derivative term in
-/// isolation: at fixed (X, W, S_ψ, β̂) the term `Xᵀ diag(c · X_ψ β̂) X v` is
-/// linear in `v`, so the *correctness* check is a comparison against the
-/// analytic action. To exercise the FD route the spec asks for, we
-/// finite-difference along v using the operator's `mul_vec` and confirm
-/// the operator is exactly the linear map encoded by its kernel — i.e. the
-/// difference quotient `(op.mul_vec(v + ε e_j) − op.mul_vec(v − ε e_j))/(2ε)`
-/// equals the j-th column of `Xᵀ diag(c_x_psi_beta) X` at any v.
-#[test]
-pub(crate) fn implicit_hyper_operator_third_derivative_term_centered_fd_matches_jacobian_column() {
-    use gam_terms::basis::ImplicitDesignPsiDerivative;
-    use std::sync::Arc;
-
-    let n = 5usize;
-    let n_knots = 3usize;
-    let n_axes = 1usize;
-    let p = n_knots;
-
-    let phi_values = Array1::from_vec((0..n * n_knots).map(|k| 0.1 + 0.05 * (k as f64)).collect());
-    let q_values = Array1::from_vec((0..n * n_knots).map(|k| -0.2 + 0.07 * (k as f64)).collect());
-    let t_values = Array1::zeros(n * n_knots);
-    let axis_components = Array2::from_shape_vec(
-        (n * n_knots, n_axes),
-        (0..n * n_knots).map(|k| 0.3 + 0.04 * (k as f64)).collect(),
-    )
-    .unwrap();
-    let implicit = Arc::new(ImplicitDesignPsiDerivative::new(
-        phi_values,
-        q_values,
-        t_values,
-        axis_components,
-        None,
-        None,
-        n,
-        n_knots,
-        0,
-        n_axes,
-    ));
-
-    let x_data = array![
-        [1.0, 0.4, -0.2],
-        [0.5, 1.1, 0.3],
-        [-0.3, 0.9, 0.6],
-        [0.8, -0.5, 1.2],
-        [0.2, 0.7, -0.4],
-    ];
-    let x_design = Arc::new(DesignMatrix::Dense(
-        gam_linalg::matrix::DenseDesignMatrix::from(x_data.clone()),
-    ));
-    let w_diag = Arc::new(array![1.0, 0.7, 1.3, 0.9, 1.1]);
-    let s_psi = Array2::<f64>::eye(p) * 0.05;
-
-    let beta_eval = array![0.20, -0.10, 0.30];
-    let c_array = array![0.15, -0.08, 0.22, 0.05, -0.12];
-    let dx_dpsi = implicit.materialize_first(0).expect("materialize_first");
-    let dx_beta = dx_dpsi.dot(&beta_eval);
-    let c_x_psi_beta_dense = &c_array * &dx_beta;
-
-    let op = ImplicitHyperOperator {
-        implicit_deriv: Arc::clone(&implicit),
-        axis: 0,
-        x_design,
-        w_diag: gam_linalg::matrix::SignedWeightsArc::from_arc(w_diag),
-        s_psi,
-        p,
-        coefficient_map: Arc::new(Array2::<f64>::eye(p)),
-        c_x_psi_beta: Some(Arc::new(c_x_psi_beta_dense.clone())),
-    };
-
-    // Dense Jacobian column j: B_d e_j.
-    let v_base = array![0.10, -0.05, 0.20];
-    let eps = 1e-6;
-    for j in 0..p {
-        let mut e_j = Array1::<f64>::zeros(p);
-        e_j[j] = 1.0;
-        // Centered FD on mul_vec along e_j gives B_d e_j (operator is linear in v).
-        let mut v_plus = v_base.clone();
-        v_plus[j] += eps;
-        let mut v_minus = v_base.clone();
-        v_minus[j] -= eps;
-        let fd = (&op.mul_vec(&v_plus) - &op.mul_vec(&v_minus)).mapv(|x| x / (2.0 * eps));
-        let analytic = op.mul_vec(&e_j);
-        for i in 0..p {
-            let tol = 1e-7 * analytic[i].abs().max(1.0) + 1e-7;
-            assert!(
-                (analytic[i] - fd[i]).abs() <= tol,
-                "FD col {j} mismatch at row {i}: analytic={:.6e}, fd={:.6e}",
-                analytic[i],
-                fd[i],
-            );
-        }
-    }
+    assert_sparse_directional_projections_agree(&op, &factor, &column_products, band);
 }
 
 #[test]

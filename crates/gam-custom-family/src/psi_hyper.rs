@@ -3322,7 +3322,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     None,
                     None,
                     None,
-                    None,
                     robust_jeffreys_hphi.clone(),
                     None,
                 )?;
@@ -3655,7 +3654,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_compute_d2h_many,
             owned_second_correction_traces,
             ext_bundle,
-            None,
             custom_family_batched_outer_hessian_operator(
                 family,
                 synced_joint_states.as_ref(),
@@ -3827,7 +3825,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                         None,
                         None,
                         None,
-                        None,
                         robust_jeffreys_hphi.clone(),
                         // ValueOnly: the gradient is supplied separately below, so
                         // the H_Φ mode-response drift (a gradient-only term) is not
@@ -3926,7 +3923,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_compute_d2h_many,
             owned_second_correction_traces,
             None, // no ext_coords when psi_dim == 0
-            None,
             custom_family_batched_outer_hessian_operator(
                 family,
                 &inner.block_states,
@@ -4235,7 +4231,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         None,
         None,
         None, // no ext_coords for generic single-block fallback
-        None,
         custom_family_batched_outer_hessian_operator(
             family,
             &inner.block_states,

@@ -716,15 +716,16 @@ impl<'a> RemlState<'a> {
                 ),
             };
             let mut firth_g = None;
-            let mut firth_hphi_tau_partial = None;
+            let mut dense_drift = direction.s_tau.clone();
             if let (Some(op), Some(rows)) = (geometry.firth.as_ref(), direction.rows.as_ref()) {
                 let partials =
                     Self::firth_exact_tau_kernel(op, rows, beta, dir.x_tau_original.any_nonzero());
                 a -= partials.phi_tau_partial;
                 g -= &partials.gphi_tau;
-                firth_hphi_tau_partial = partials.tau_kernel.as_ref().map(|kernel| {
-                    Self::firth_hphi_tau_partial_apply(op, rows, kernel, &Array2::eye(p))
-                });
+                if let Some(kernel) = partials.tau_kernel.as_ref() {
+                    dense_drift -=
+                        &Self::firth_hphi_tau_partial_apply(op, rows, kernel, &Array2::eye(p));
+                }
                 firth_g = Some(partials.gphi_tau);
             }
             coords.push(HyperCoord {
@@ -734,9 +735,8 @@ impl<'a> RemlState<'a> {
                     x_tau: Arc::clone(&direction.x_tau),
                     x_design: self.x().clone(),
                     w_diag: geometry.weights.clone(),
-                    s_tau: direction.s_tau.clone(),
+                    dense: dense_drift,
                     c_x_tau_beta: direction.c_eta_tau.clone(),
-                    firth_hphi_tau_partial,
                     p,
                 })),
                 ld_s: geometry.pld.tau_gradient_component(&direction.s_tau),

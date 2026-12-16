@@ -411,39 +411,17 @@ pub fn compute_hybrid_efs_update(
             let parallel_gram_pairs = pair_count >= HYBRID_EFS_GRAM_PAIR_PAR_THRESHOLD
                 && gam_runtime::parallel::at_top_level();
             if let Some(dense_hop) = hop.as_dense_spectral() {
-                // Batch the operator-backed drifts so the chunked X·F sweep
-                // is shared across all matching axes (compute_xf runs once,
-                // kernel scalars are batched).
-                let mut projected_drifts: Vec<Option<Array2<f64>>> =
-                    (0..n_psi).map(|_| None).collect();
-                let mut op_terms: Vec<(usize, f64, &dyn HyperOperator)> = Vec::new();
-                for idx in 0..n_psi {
-                    if let Some(op) = drift_ops[idx].as_ref() {
-                        op_terms.push((idx, 1.0, op.as_ref()));
-                    } else {
-                        projected_drifts[idx] = Some(
-                            dense_hop.projected_matrix(
-                                dense_drifts[idx]
-                                    .as_ref()
-                                    .expect("dense drift should be cached"),
-                            ),
-                        );
-                    }
-                }
-                if !op_terms.is_empty() {
-                    let batched = projected_operator_terms_batched(
-                        n_psi,
-                        &op_terms,
-                        &dense_hop.w_factor,
-                        &dense_hop.projected_factor_cache,
-                    );
-                    for (idx, _, _) in &op_terms {
-                        projected_drifts[*idx] = Some(batched[*idx].clone());
-                    }
-                }
-                let projected_drifts: Vec<Array2<f64>> = projected_drifts
-                    .into_iter()
-                    .map(|m| m.expect("projected drift filled"))
+                let projected_drifts: Vec<Array2<f64>> = drift_ops
+                    .iter()
+                    .zip(&dense_drifts)
+                    .map(|(op, dense)| match (op, dense) {
+                        (Some(op), _) => op.projected_matrix_cached(
+                            &dense_hop.w_factor,
+                            &dense_hop.projected_factor_cache,
+                        ),
+                        (None, dense) => dense_hop
+                            .projected_matrix(dense.as_ref().expect("dense drift should be cached")),
+                    })
                     .collect();
                 if parallel_gram_pairs {
                     use rayon::iter::{IntoParallelIterator, ParallelIterator};

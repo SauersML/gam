@@ -200,7 +200,7 @@ impl<'a> PsdWeightsView<'a> {
 ///
 /// A handful of long-lived hyper-derivative operator structs in
 /// `solver/reml/{hyper,unified}.rs` (`TauTauPairHyperOperator`,
-/// `ImplicitHyperOperator`, `SparseDirectionalHyperOperator`) cache the
+/// `SparseDirectionalHyperOperator`) cache the
 /// observed-Hessian working weight diagonal as `Arc<Array1<f64>>` and consume
 /// it via several distinct signed kernels inside their `mul_vec` bodies
 /// (`Wᵀ X v`, `Wᵀ X_τ v`, ...). Encoding the sign character at the struct

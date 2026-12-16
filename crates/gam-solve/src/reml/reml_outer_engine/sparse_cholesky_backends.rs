@@ -1287,10 +1287,6 @@ impl HessianFactorization for DenseCholeskyOperator {
             p as f64 * gam_linalg::roundoff::accumulation_growth(p + 1) * scaled_inverse_root;
         (bound.is_finite() && bound > 0.0).then_some(bound)
     }
-
-    fn is_dense(&self) -> bool {
-        true
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1410,16 +1406,6 @@ impl HessianFactorization for BlockCoupledOperator {
         self.inner.as_factorization().xt_logdet_kernel_x_diagonal(x)
     }
 
-    fn trace_logdet_h_k(
-        &self,
-        a_k: &Array2<f64>,
-        third_deriv_correction: Option<&Array2<f64>>,
-    ) -> f64 {
-        self.inner
-            .as_factorization()
-            .trace_logdet_h_k(a_k, third_deriv_correction)
-    }
-
     fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
         self.inner.as_factorization().trace_logdet_operator(op)
     }
@@ -1500,10 +1486,6 @@ impl HessianFactorization for BlockCoupledOperator {
 
     fn dim(&self) -> usize {
         self.inner.as_factorization().dim()
-    }
-
-    fn is_dense(&self) -> bool {
-        true
     }
 
     fn logdet_traces_match_hinv_kernel(&self) -> bool {

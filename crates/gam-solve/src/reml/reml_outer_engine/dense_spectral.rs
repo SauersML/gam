@@ -1632,10 +1632,6 @@ impl HessianFactorization for DenseSpectralOperator {
         bound.is_finite().then_some(bound)
     }
 
-    fn is_dense(&self) -> bool {
-        true
-    }
-
     fn logdet_traces_match_hinv_kernel(&self) -> bool {
         false
     }

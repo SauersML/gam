@@ -209,7 +209,7 @@ impl PsiModel {
         let h = self.hessian_at(psi);
         let hop = DenseSpectralOperator::from_symmetric(&h).expect("synthetic H factorizes");
         let drift = self.hessian_dot_at(psi);
-        0.5 * hop.trace_logdet_h_k(&drift, None)
+        0.5 * hop.trace_logdet_gradient(&drift)
     }
 
     /// The same model, pinned onto an active inequality face, with the

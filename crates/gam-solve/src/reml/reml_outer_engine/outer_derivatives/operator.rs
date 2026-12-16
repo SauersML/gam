@@ -1242,27 +1242,13 @@ pub(crate) fn build_outer_hessian_operator(
                         })
                     })
                     .collect();
-            let mut terms: Vec<(usize, f64, &dyn HyperOperator)> = Vec::new();
-            for (idx, coord) in coords.iter().enumerate() {
+            for (dst, coord) in rotated.iter_mut().zip(coords.iter()) {
                 for op in &coord.total_drift.operators {
-                    collect_projected_matrix_terms(
-                        idx,
-                        1.0,
-                        op.as_ref(),
+                    *dst += &op.projected_matrix_cached(
                         &dense_hop.eigenvectors,
-                        &mut rotated,
-                        &mut terms,
+                        &dense_hop.projected_factor_cache,
                     );
                 }
-            }
-            let projected_ops = project_hyper_operators_batched(
-                total,
-                &terms,
-                &dense_hop.eigenvectors,
-                &dense_hop.projected_factor_cache,
-            );
-            for (dst, projected) in rotated.iter_mut().zip(projected_ops.iter()) {
-                *dst += projected;
             }
 
             let ct = dense_hop.trace_logdet_hessian_crosses_rotated(&rotated);

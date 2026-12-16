@@ -48,7 +48,7 @@ fn penalty_supports_overlap(supports: &[Vec<bool>], idx: usize) -> bool {
     })
 }
 
-/// `tr(G_ε(H) · λ_k S_k)` from the coordinate's penalty ROOT, when it has one.
+/// `tr(G_ε(H) · λ_k S_k)` from the coordinate's penalty ROOT.
 ///
 /// `S_k = R_kᵀR_k`, so this is `‖√λ_k R_k · G_block‖_F²`. The equivalent
 /// contraction against the SQUARED block is `O(ε·κ(H))` on a trace the theory
@@ -59,35 +59,25 @@ fn penalty_supports_overlap(supports: &[Vec<bool>], idx: usize) -> bool {
 /// trace off that root's left singular vectors instead (#2959 D2); see
 /// [`DenseSpectralOperator::root_penalty_mode_terms`].
 ///
-/// `None` only when `lambda` is negative or not finite.
-fn penalty_logdet_trace_from_root_opt(
-    hop: &dyn HessianFactorization,
-    penalty: usize,
-    coord: &gam_problem::PenaltyCoordinate,
-    lambda: f64,
-) -> Option<f64> {
-    if let Some(terms) = hop
-        .as_exact_dense_spectral()
-        .and_then(|ds| ds.root_penalty_mode_terms(penalty, lambda))
-    {
-        return Some(terms.sum());
-    }
-    let (root, start, end) = coord.scaled_block_root(lambda)?;
-    Some(hop.trace_logdet_block_root(root.view(), start, end))
-}
-
-/// [`penalty_logdet_trace_from_root_opt`] with the squared-block fallback for a
-/// scale that admits no real root.
-fn penalty_logdet_trace_from_root(
+/// A scale that admits no real root (`lambda` negative or not finite) is priced
+/// from the squared block.
+fn penalty_logdet_trace(
     hop: &dyn HessianFactorization,
     penalty: usize,
     coord: &gam_problem::PenaltyCoordinate,
     lambda: f64,
 ) -> f64 {
-    penalty_logdet_trace_from_root_opt(hop, penalty, coord, lambda).unwrap_or_else(|| {
+    if let Some(terms) = hop
+        .as_exact_dense_spectral()
+        .and_then(|ds| ds.root_penalty_mode_terms(penalty, lambda))
+    {
+        terms.sum()
+    } else if let Some((root, start, end)) = coord.scaled_block_root(lambda) {
+        hop.trace_logdet_block_root(root.view(), start, end)
+    } else {
         let (block, start, end) = coord.scaled_block_local(1.0);
         hop.trace_logdet_block_local(&block, lambda, start, end)
-    })
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1004,51 +994,6 @@ pub(crate) fn reml_laml_evaluate(
             None
         };
 
-    let exact_dense_trace_values: Option<Vec<f64>> =
-        if incl_logdet_h && projected_trace_values.is_none() {
-            hop.as_exact_dense_spectral()
-                .map(|ds| dense_spectral_trace_logdet_drifts_batched(ds, &build_trace_drifts()))
-        } else {
-            None
-        };
-
-    // Exact trace batching for operator-backed ρ corrections.  The hot large-scale
-    // GAMLSS path has many Duchon smoothing coordinates whose correction
-    // operators share the same design and spectral factor.  Evaluating them one
-    // by one repeats the same `X·F` projection and row-kernel setup for every
-    // coordinate.  The trace is linear, so split `tr(K·(A_i + C_i))` into the
-    // cheap penalty part plus a batched exact vector of `tr(K·C_i)` values.
-    // This preserves the full first-order gradient (no iteration caps or
-    // stochastic approximation) while collapsing the per-coordinate trace pass.
-    let rho_operator_correction_traces: Option<Vec<Option<f64>>> = if incl_logdet_h
-        && solution.penalty_subspace_trace.is_none()
-    {
-        let pairs: Vec<(usize, Arc<dyn HyperOperator>)> = rho_corrections
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, correction)| match correction {
-                Some(DriftDerivResult::Operator(op)) => Some((idx, Arc::clone(op))),
-                _ => None,
-            })
-            .collect();
-        if pairs.len() >= 2 {
-            hop.as_exact_dense_spectral().map(|ds| {
-                let ops: Vec<Arc<dyn HyperOperator>> =
-                    pairs.iter().map(|(_, op)| Arc::clone(op)).collect();
-                let values = dense_spectral_trace_logdet_operators_batched(ds, &ops);
-                let mut traces = vec![None; k];
-                for ((idx, _), value) in pairs.into_iter().zip(values) {
-                    traces[idx] = Some(value);
-                }
-                traces
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     // Cancellation-free fused logdet gradient for singleton penalty blocks (a2).
     //
     // On the exact-dense-spectral path the ρ_k-gradient of `½·log|H|` subtracts
@@ -1142,13 +1087,9 @@ pub(crate) fn reml_laml_evaluate(
                         // The family curvature correction C[v_k] has no paired det
                         // term; add its logdet trace back so the fused value equals
                         // `tr(G_ε·(λ_k S_k + C)) − det1[k]`.
-                        // Reuses the batched `tr(G_ε·C_k)` when it was formed
-                        // above rather than tracing each correction a second time.
-                        let correction_trace = rho_operator_correction_traces
+                        let correction_trace = rho_corrections[idx]
                             .as_ref()
-                            .and_then(|traces| traces[idx])
-                            .or_else(|| rho_corrections[idx].as_ref().map(|c| c.trace_logdet(hop)))
-                            .unwrap_or(0.0);
+                            .map_or(0.0, |c| c.trace_logdet(hop));
                         // Integer det derivative ⇒ PROPORTIONAL SINGLETON block
                         // (`log|λ_k S_k|₊ = rank·ρ_k + const`), det term is exactly
                         // `−rank`: fuse against the block-coordinate identity
@@ -1285,7 +1226,7 @@ pub(crate) fn reml_laml_evaluate(
                 kernel.trace_projected_logdet(matrix)
             }
             (Some(kernel), DriftDerivResult::Operator(op)) => kernel.trace_operator(op.as_ref()),
-            (None, DriftDerivResult::Dense(matrix)) => hop.trace_logdet_h_k(matrix, None),
+            (None, DriftDerivResult::Dense(matrix)) => hop.trace_logdet_gradient(matrix),
             (None, DriftDerivResult::Operator(op)) => hop.trace_logdet_operator(op.as_ref()),
         };
     // The drift split is audit-only. The parts themselves are also published to
@@ -1338,49 +1279,11 @@ pub(crate) fn reml_laml_evaluate(
                     0.0
                 } else if let Some(ref projected_traces) = projected_trace_values {
                     projected_traces[idx]
-                } else if let Some(ref exact_traces) = exact_dense_trace_values {
-                    exact_traces[idx]
-                } else if let Some(kernel) = solution.penalty_subspace_trace.as_ref() {
-                    let drift = penalty_total_drift_result(
-                        coord,
-                        curvature_lambdas[idx],
-                        rho_corrections[idx].as_ref(),
-                    );
-                    match drift {
-                        DriftDerivResult::Dense(matrix) => kernel.trace_projected_logdet(&matrix),
-                        DriftDerivResult::Operator(op) => kernel.trace_operator(op.as_ref()),
-                    }
-                } else if let Some(correction_trace) = rho_operator_correction_traces
-                    .as_ref()
-                    .and_then(|traces| traces[idx])
-                {
-                    // The PURE-PENALTY half of the drift trace, `tr(G_ε·λ_kS_k)`,
-                    // is taken from the coordinate's ROOT (#2644): the squared
-                    // block carries `S_k`'s roundoff linearly through a metric
-                    // scaled by `σ(H)^{-1}`, i.e. `O(ε·κ(H))` on a trace bounded
-                    // by `rank(S_k)`. The moving-curvature half `C[v_k]` is not
-                    // PSD and has no root, so it keeps its own path and is added
-                    // here unchanged.
-                    penalty_logdet_trace_from_root(hop, idx, coord, curvature_lambdas[idx])
-                        + correction_trace
-                } else if rho_corrections[idx].is_none()
-                    && let Some(trace) =
-                        penalty_logdet_trace_from_root_opt(hop, idx, coord, curvature_lambdas[idx])
-                {
-                    // No moving-curvature correction, so the whole drift IS the
-                    // penalty and the root form prices all of it (#2644).
-                    trace
-                } else if coord.is_block_local() && rho_corrections[idx].is_none() {
-                    // Reached only when the scale admits no real root to price from.
-                    let (block, start, end) = coord.scaled_block_local(1.0);
-                    hop.trace_logdet_block_local(&block, curvature_lambdas[idx], start, end)
                 } else {
-                    penalty_total_drift_result(
-                        coord,
-                        curvature_lambdas[idx],
-                        rho_corrections[idx].as_ref(),
-                    )
-                    .trace_logdet(hop)
+                    penalty_logdet_trace(hop, idx, coord, curvature_lambdas[idx])
+                        + rho_corrections[idx]
+                            .as_ref()
+                            .map_or(0.0, |correction| correction.trace_logdet(hop))
                 };
                 (trace, solution.penalty_logdet.first[idx])
             };
@@ -1649,29 +1552,14 @@ pub(crate) fn reml_laml_evaluate(
             // flips) and the moving-subspace ψ term (~1e5 FD blow-ups).
             // `build_dense_assembly` installs no `penalty_subspace_trace`: its
             // operator is exact on H's identified subspace (#2901 V22), so its own
-            // `G_ε(H)` with `ε = 0` on the kept eigenpairs IS `H⁺`, and it drops
-            // into the `None` arm below.
+            // `G_ε(H)` with `ε = 0` on the kept eigenpairs IS `H⁺`.
             let trace_logdet_i = if !incl_logdet_h {
                 0.0
             } else if let Some(ref projected_traces) = projected_trace_values {
                 projected_traces[k + ext_idx]
-            } else if let Some(ref exact_traces) = exact_dense_trace_values {
-                exact_traces[k + ext_idx]
             } else {
                 let correction = ext_corrections[ext_idx].as_ref();
-                let drift = hyper_coord_total_drift_result(&coord.drift, correction, hop.dim());
-                match (&solution.penalty_subspace_trace, &drift) {
-                    (Some(kernel), DriftDerivResult::Dense(matrix)) => {
-                        kernel.trace_projected_logdet(matrix)
-                    }
-                    (Some(kernel), DriftDerivResult::Operator(op)) => {
-                        kernel.trace_operator(op.as_ref())
-                    }
-                    (None, DriftDerivResult::Dense(matrix)) => hop.trace_logdet_h_k(matrix, None),
-                    (None, DriftDerivResult::Operator(op)) => {
-                        hop.trace_logdet_operator(op.as_ref())
-                    }
-                }
+                hyper_coord_total_drift_result(&coord.drift, correction, hop.dim()).trace_logdet(hop)
             };
 
             let value = outer_gradient_entry(

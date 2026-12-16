@@ -285,61 +285,29 @@ pub(crate) fn compute_base_h2_traces(
     if pairs.is_empty() {
         return Vec::new();
     }
+    let trace_through = |factor: &Array2<f64>, cache: &ProjectedFactorCache| {
+        pairs
+            .iter()
+            .map(|pair| match pair.b_operator.as_deref() {
+                Some(op) => op.trace_projected_factor_cached(factor, cache),
+                None if pair.b_mat.nrows() > 0 => dense_trace_projected_factor(&pair.b_mat, factor),
+                None => 0.0,
+            })
+            .collect()
+    };
     if let Some(kernel) = subspace {
-        let factor = penalty_subspace_trace_factor(kernel);
-        let cache = ProjectedFactorCache::default();
-        let mut out = vec![0.0_f64; pairs.len()];
-        let mut op_terms: Vec<(usize, f64, &dyn HyperOperator)> = Vec::new();
-        for (idx, pair) in pairs.iter().enumerate() {
-            if let Some(op) = pair.b_operator.as_deref() {
-                collect_projected_trace_terms(idx, 1.0, op, &factor, &mut out, &mut op_terms);
-            } else if pair.b_mat.nrows() > 0 {
-                out[idx] = dense_trace_projected_factor(&pair.b_mat, &factor);
-            }
-        }
-        if !op_terms.is_empty() {
-            let batched =
-                trace_projected_operator_terms_batched(pairs.len(), &op_terms, &factor, &cache);
-            for (idx, val) in batched.into_iter().enumerate() {
-                out[idx] += val;
-            }
-        }
-        return out;
+        trace_through(
+            &penalty_subspace_trace_factor(kernel),
+            &ProjectedFactorCache::default(),
+        )
+    } else if let Some(ds) = hop.as_exact_dense_spectral() {
+        trace_through(&ds.g_factor, &ds.projected_factor_cache)
+    } else {
+        pairs
+            .iter()
+            .map(|pair| compute_base_h2_trace(hop, &pair.b_mat, pair.b_operator.as_deref(), None))
+            .collect()
     }
-    // Dense-spectral batched path: collect every operator-backed pair into a
-    // single chunked sweep so the implicit design (compute_xf + per-axis
-    // kernel scalars) is traversed once instead of `pairs.len()` times. At
-    // large scale this turns the 16+ per-call `trace_logdet_operator`
-    // hot spots into a single batched evaluation.
-    if subspace.is_none()
-        && let Some(ds) = hop.as_exact_dense_spectral()
-    {
-        let mut out = vec![0.0_f64; pairs.len()];
-        let mut op_terms: Vec<(usize, f64, &dyn HyperOperator)> = Vec::new();
-        for (idx, pair) in pairs.iter().enumerate() {
-            if let Some(op) = pair.b_operator.as_deref() {
-                op_terms.push((idx, 1.0, op));
-            } else if pair.b_mat.nrows() > 0 {
-                out[idx] = hop.trace_logdet_gradient(&pair.b_mat);
-            }
-        }
-        if !op_terms.is_empty() {
-            let batched = trace_projected_operator_terms_batched(
-                pairs.len(),
-                &op_terms,
-                &ds.g_factor,
-                &ds.projected_factor_cache,
-            );
-            for (idx, val) in batched.into_iter().enumerate() {
-                out[idx] += val;
-            }
-        }
-        return out;
-    }
-    pairs
-        .iter()
-        .map(|pair| compute_base_h2_trace(hop, &pair.b_mat, pair.b_operator.as_deref(), subspace))
-        .collect()
 }
 
 pub(crate) fn trace_logdet_hessian_cross_dense_drift(
@@ -355,47 +323,21 @@ pub(crate) fn trace_logdet_hessian_cross_dense_drift(
     }
 }
 
-/// Every logdet cross trace over the ρ drifts `rho_drifts` (in order) followed
+/// Every logdet cross trace over the ρ drifts `drifts` (in order) followed
 /// by the ext drifts, through [`DenseSpectralOperator::trace_logdet_hessian_crosses`].
 pub(crate) fn trace_logdet_hessian_crosses_dense_spectral_drifts(
     dense_hop: &DenseSpectralOperator,
-    rho_drifts: Vec<EigenbasisDrift<'_>>,
+    mut drifts: Vec<EigenbasisDrift<'_>>,
     ext_drifts: &[DriftDerivResult],
 ) -> Array2<f64> {
-    let mut drifts = rho_drifts;
-    drifts.reserve(ext_drifts.len());
-
-    // Batch the projected_operator calls for implicit operator drifts so the
-    // chunked design sweep (kernel scalars + GEMMs) is traversed once and
-    // shared across all matching axes.
-    let mut ext_rotated: Vec<Option<Array2<f64>>> = (0..ext_drifts.len()).map(|_| None).collect();
-    let mut op_terms: Vec<(usize, f64, &dyn HyperOperator)> = Vec::new();
-    for (i, drift) in ext_drifts.iter().enumerate() {
-        match drift {
-            DriftDerivResult::Dense(matrix) => {
-                ext_rotated[i] = Some(dense_hop.rotate_to_eigenbasis(matrix));
-            }
-            DriftDerivResult::Operator(operator) => {
-                op_terms.push((i, 1.0, operator.as_ref()));
-            }
-        }
-    }
-    if !op_terms.is_empty() {
-        let batched = projected_operator_terms_batched(
-            ext_drifts.len(),
-            &op_terms,
-            &dense_hop.eigenvectors,
-            &dense_hop.projected_factor_cache,
-        );
-        for (i, _, _) in &op_terms {
-            ext_rotated[*i] = Some(batched[*i].clone());
-        }
-    }
-    for r in ext_rotated {
-        drifts.push(EigenbasisDrift::Rotated(
-            r.expect("every ext drift contributes a rotation"),
-        ));
-    }
-
+    drifts.extend(ext_drifts.iter().map(|drift| {
+        EigenbasisDrift::Rotated(match drift {
+            DriftDerivResult::Dense(matrix) => dense_hop.rotate_to_eigenbasis(matrix),
+            DriftDerivResult::Operator(op) => op.projected_matrix_cached(
+                &dense_hop.eigenvectors,
+                &dense_hop.projected_factor_cache,
+            ),
+        })
+    }));
     dense_hop.trace_logdet_hessian_crosses(drifts)
 }
