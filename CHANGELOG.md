@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A low-rank Duchon smooth treats its variables alike when its centres form a grid.** On a grid
+  the kernel has repeated eigenvalues, and the search for the leading ones started from one vector,
+  which can miss one function of a repeated pair. With `rank=10` on a 6 x 6 grid, exchanging the two
+  variables changed the functions the smooth can represent. All leading functions are kept now.
+  Fits on scattered centres move by at most 3.1e-10.
+
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
