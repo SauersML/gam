@@ -1078,10 +1078,9 @@ struct ObjectiveEval {
     hess: f64,
     edf: f64,
     /// Forward-error bound on `cost`: the accumulated floating-point roundoff of
-    /// the very additions and cancellations that produced it (#2729). Carried
-    /// alongside the cost for the same reason `pairwise_mean_with_roundoff`
-    /// carries one — a score compared against another score is only a decision
-    /// above this magnitude; below it the comparison has no digits left.
+    /// the very additions and cancellations that produced it (#2729). A score
+    /// compared against another score is only a decision above this magnitude;
+    /// below it the comparison has no digits left.
     cost_roundoff: f64,
     /// Forward-error bound on `hess`, accumulated in lock-step with it from the
     /// same term bounds. A ρ-curvature at or below this magnitude was not

@@ -76,9 +76,7 @@ impl GpuDeviceInfo {
     const MEMORY_BUDGET_TOTAL_DIVISOR: usize = 2;
 
     /// Per-device byte budget a dispatch may size its buffers against:
-    /// `min(free_mem, total_mem / MEMORY_BUDGET_TOTAL_DIVISOR)`. Single source
-    /// of truth for both the primary-device budget (`device_runtime::probe`) and the
-    /// per-ordinal pool budget (`GpuRuntime::memory_budget_for`).
+    /// `min(free_mem, total_mem / MEMORY_BUDGET_TOTAL_DIVISOR)`.
     #[must_use]
     pub const fn memory_budget_bytes(&self) -> usize {
         let half_total = self.total_mem_bytes / Self::MEMORY_BUDGET_TOTAL_DIVISOR;

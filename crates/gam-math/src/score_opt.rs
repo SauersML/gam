@@ -2842,8 +2842,8 @@ impl<'a> AffineRemlProfile<'a> {
     /// three, and both are now centred too. Measured on the cascade design this
     /// was built for: the search returns `Stationary(0)` at every requested
     /// resolution from `1.49e-8` to `1e-3`, never `ResolutionFlat`, and
-    /// `auto_reml_certifies_a_design_the_data_cannot_identify` asserts exactly
-    /// that so the trade cannot creep in unnoticed.
+    /// `auto_reml_certifies_across_the_identifiability_frontier` fits that design,
+    /// which fails on a flat optimum, so the trade cannot creep in unnoticed.
     pub fn enclose(&self, lo: f64, hi: f64) -> Result<DerivativeEnclosure, AffineRemlError> {
         let (direct, direct_third) = self.enclose_direct(lo, hi)?;
         if lo == hi {
@@ -5732,12 +5732,9 @@ mod tests {
         }
     }
 
-    /// The 33 kept Schur modes and response energies of the cascade design in
-    /// `gam_solve::residual_cascade`'s
-    /// `auto_reml_certifies_a_design_the_data_cannot_identify` — 36 rows against
-    /// 1725 columns — printed by that crate's `zz_probe_rank_deficient_` probe and
-    /// carried here as literals so these gates need no design build and no
-    /// dependency on gam-solve.
+    /// The 33 kept Schur modes and response energies of a residual cascade with 36
+    /// rows against 1725 columns, carried here as literals so these gates need no
+    /// design build and no dependency on gam-solve.
     ///
     /// A synthetic stand-in was tried first, twice, and neither reproduced the
     /// defect: it needs BOTH the multiscale spectrum and the near-interpolating

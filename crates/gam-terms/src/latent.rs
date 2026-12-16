@@ -1952,9 +1952,9 @@ mod tests {
             .preserves_isometry_cross_block_coherence()
         );
 
-        // Grounding invariant: on the Circle chart the geometry transform that
-        // `apply_riemannian_latent_geometry` applies — gradient projection and
-        // the Euclidean→Riemannian Hessian conversion — is the EXACT identity,
+        // Grounding invariant: on the Circle chart the geometry transform —
+        // gradient projection and the Euclidean→Riemannian Hessian conversion —
+        // is the EXACT identity,
         // so the coupled `μ AᵀA` block survives intact and the cross-block must
         // be kept.
         let circle = LatentManifold::Circle {

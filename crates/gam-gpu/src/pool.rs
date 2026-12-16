@@ -5,10 +5,7 @@
 //! but every dispatch path historically pinned its work to the single primary
 //! `GpuRuntime::device`. This module turns that pool into usable parallelism:
 //!
-//!   * [`GpuRuntime::device_ordinals`] / [`GpuRuntime::device_count`] expose the
-//!     full set of usable ordinals (highest-score first).
-//!   * [`GpuRuntime::memory_budget_for`] gives a per-device byte budget so each
-//!     tile can size its device buffers against the device it actually runs on.
+//!   * [`GpuRuntime::device_count`] is the number of usable devices.
 //!   * [`balanced_partition`] splits `n` independent work items across the pool
 //!     weighted by each device's `GpuDeviceInfo::score`.
 //!   * [`scatter_batched`] runs an independent-per-item closure across every
@@ -33,7 +30,6 @@ impl GpuRuntime {
     pub fn device_count(&self) -> usize {
         self.devices.len()
     }
-
 }
 
 /// Partition `n_units` independent work items across all usable devices,

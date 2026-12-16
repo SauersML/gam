@@ -226,8 +226,8 @@ fn tridiagonalize_packed_with_probe(
         // and `0 · inf` on the row's exact zeros writes NaN into the reflector.
         // The whole trailing block is NaN from there, the tridiagonal comes out
         // NaN, and QL then spins to its sweep limit on an eigenvalue that never
-        // existed. Measured: `the_spectral_residual_carries_no_null_modes`, NaN
-        // at index 1454 of 1722, reported as a non-convergence.
+        // existed. Measured on that design: NaN at index 1454 of 1722, reported
+        // as a non-convergence.
         //
         // After normalization `|alpha_s - beta_s| = |alpha_s| + hypot(...) >= 1`
         // by construction, so the reciprocal cannot overflow at any input scale,
