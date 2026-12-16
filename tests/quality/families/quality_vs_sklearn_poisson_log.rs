@@ -372,6 +372,7 @@ fn gam_poisson_log_recovers_truth_on_real_data() {
         r#"
 import numpy as np
 from sklearn.linear_model import PoissonRegressor
+from sklearn.model_selection import GridSearchCV, KFold
 from sklearn.preprocessing import SplineTransformer
 
 age   = np.asarray(df["age"],   dtype=float)
@@ -390,8 +391,14 @@ Xtr = np.column_stack([spl.transform(age.reshape(-1, 1)), badh])
 Xte = np.column_stack([spl.transform(test_age.reshape(-1, 1)), test_badh])
 
 # Penalized (ridge) Poisson GLM with the log link; alpha is the L2 smoothing
-# strength, playing the role of gam's penalty.
-glm = PoissonRegressor(alpha=1.0, max_iter=1000)
+# strength, playing the role of gam's penalty. gam learns its penalty from the
+# training rows, so sklearn does too, by cross-validated Poisson deviance.
+glm = GridSearchCV(
+    PoissonRegressor(max_iter=1000),
+    {"alpha": np.logspace(-4, 2, 13)},
+    scoring="neg_mean_poisson_deviance",
+    cv=KFold(5, shuffle=True, random_state=0),
+)
 glm.fit(Xtr, y)
 mu_test = np.asarray(glm.predict(Xte), dtype=float)
 emit("test_mu", mu_test)
