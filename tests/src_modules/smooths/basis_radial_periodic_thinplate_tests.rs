@@ -289,6 +289,77 @@ fn duchon_sae_atom_basis_matches_build_duchon_design() {
     }
 }
 
+/// Each jet of the Duchon atom is the derivative of the one below it, in every
+/// column, and its penalty is a norm of the kernel columns alone.
+#[test]
+fn duchon_sae_atom_higher_jets_and_penalty_match_the_design() {
+    let scattered = |rows: usize, dim: usize, shift: f64| {
+        Array2::from_shape_fn((rows, dim), |(row, axis)| {
+            let step = [0.618_034, 0.754_878, 0.569_840][axis];
+            2.0 * ((row as f64 + 1.0) * step + shift).fract() - 1.0
+        })
+    };
+    for (dim, order) in [
+        (1, DuchonNullspaceOrder::Linear),
+        (1, DuchonNullspaceOrder::Degree(3)),
+        (2, DuchonNullspaceOrder::Linear),
+        (2, DuchonNullspaceOrder::Degree(3)),
+        (3, DuchonNullspaceOrder::Degree(2)),
+    ] {
+        let centers = scattered(14, dim, 0.0);
+        let mut t = scattered(5, dim, 0.29);
+        if matches!(order, DuchonNullspaceOrder::Degree(3)) {
+            // These kernels are smooth enough for differences at a center.
+            t.row_mut(0).assign(&centers.row(3));
+        }
+        let first = |t: &Array2<f64>| {
+            duchon_sae_atom_basis_with_jet(t.view(), centers.view(), order)
+                .unwrap()
+                .1
+        };
+        let second =
+            |t: &Array2<f64>| duchon_sae_atom_second_jet(t.view(), centers.view(), order).unwrap();
+        let second_jet = second(&t);
+        let third_jet = duchon_sae_atom_third_jet(t.view(), centers.view(), order).unwrap();
+        assert_eq!(second_jet.shape()[1], first(&t).shape()[1]);
+        let largest = |values: &mut dyn Iterator<Item = &f64>| {
+            values.fold(0.0_f64, |most, value| most.max(value.abs()))
+        };
+        let second_scale = largest(&mut second_jet.iter());
+        let third_scale = largest(&mut third_jet.iter());
+        assert!(second_scale > 0.0 && third_scale > 0.0);
+        let step = 1e-5;
+        for axis in 0..dim {
+            let (mut above, mut below) = (t.clone(), t.clone());
+            above.column_mut(axis).mapv_inplace(|x| x + step);
+            below.column_mut(axis).mapv_inplace(|x| x - step);
+            let slope = (first(&above) - first(&below)) / (2.0 * step);
+            for ((n, i, a), &want) in slope.indexed_iter() {
+                let got = second_jet[[n, i, a, axis]];
+                assert_abs_diff_eq!(got, want, epsilon = 1e-5 * second_scale);
+            }
+            let slope = (second(&above) - second(&below)) / (2.0 * step);
+            for ((n, i, a, c), &want) in slope.indexed_iter() {
+                let got = third_jet[[n, i, a, c, axis]];
+                assert_abs_diff_eq!(got, want, epsilon = 1e-5 * third_scale);
+            }
+        }
+
+        let penalty = duchon_sae_atom_penalty(centers.view(), order).unwrap();
+        assert_eq!(penalty.nrows(), second_jet.shape()[1]);
+        assert_eq!(penalty, penalty.t());
+        let n_poly = duchon_polynomial_first_derivative_nd(t.view(), order).shape()[1];
+        let n_kernel = penalty.nrows() - n_poly;
+        assert!(penalty.slice(s![n_kernel.., ..]).iter().all(|&x| x == 0.0));
+        let kernel_block = penalty.slice(s![..n_kernel, ..n_kernel]).to_owned();
+        let (values, _) = kernel_block.eigh(Side::Lower).unwrap();
+        assert!(
+            values.iter().all(|&value| value > 0.0),
+            "dim={dim}, {order:?}: {values}"
+        );
+    }
+}
+
 fn evaluate_splines_at_point(x: f64, degree: usize, knots: ArrayView1<f64>) -> Array1<f64> {
     let num_knots = knots.len();
     let num_basis = num_knots - degree - 1;
