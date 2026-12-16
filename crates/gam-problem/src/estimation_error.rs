@@ -1310,7 +1310,7 @@ impl EstimationError {
     /// trial point it was produced at.
     ///
     /// The outer optimizer can survive an infeasible trial: it maps the
-    /// point to `OuterEval::infeasible`, backs off, and continues. It
+    /// point to a recoverable error, backs off, and continues. It
     /// cannot survive a structural failure. Deciding which is which is
     /// the producer's job, and the answer must travel with the error
     /// rather than be reconstructed downstream from its rendered text
@@ -1336,13 +1336,8 @@ impl EstimationError {
             Self::TrialPointRefused { .. } => true,
             // The #784 correction's stage says whether it is a fact about this rho.
             Self::BlockQuadratureCorrectionRefused { stage } => stage.is_trial_point_local(),
-            // "The inner problem at THIS rho is too hard to evaluate, try a
-            // different rho" — [`Self::is_inner_solve_retreat`]'s own words for
-            // exactly these five, and verbatim this predicate's definition. The
-            // two used to disagree, so a P-IRLS budget exhaustion was a retreat
-            // at one layer and a fatal at this one; #2593 unified them, and
-            // `is_inner_solve_retreat` now reads this table rather than keeping
-            // a second one.
+            // The inner problem at THIS rho is too hard to evaluate: try a
+            // different rho (#2593).
             Self::InnerSolveUnresolvedAtRho { .. }
             | Self::PerfectSeparationDetected { .. }
             | Self::MultinomialSeparationDetected { .. }
@@ -1483,31 +1478,6 @@ impl EstimationError {
                 source: OuterObjectiveErrorSource::Estimation(Box::new(self)),
             }
         }
-    }
-
-    /// Classifies inner-solve failures that the outer REML loop should
-    /// treat as a soft retreat (return +inf cost / infeasible outer-eval)
-    /// rather than propagate as a hard error.
-    ///
-    /// Why: when the penalised Hessian becomes effectively singular at the
-    /// current rho, when P-IRLS hits a perfect-separation diagnostic, or when
-    /// it exhausts its iteration budget, the outer optimiser's correct
-    /// response is to back away from this rho — not to terminate the fit.
-    /// Each of them encodes "the inner problem at this rho is too hard
-    /// to evaluate, try a different rho".
-    pub fn is_inner_solve_retreat(&self) -> bool {
-        // ONE table. This method and `is_trial_point_infeasible` ask the same
-        // question -- "is this a statement about this rho, or about the
-        // problem?" -- and used to answer it from two separate variant lists
-        // that had drifted apart. Keeping a second list here is what let them
-        // drift, so there is no longer a second list (#2593).
-        //
-        // The relation is delegation, not equality: `is_trial_point_infeasible`
-        // is strictly wider, because it also asks the producer through
-        // `CustomFamily(..)` and honours the typed `TrialPointRefused`. Every
-        // retreat is an infeasibility; not every infeasibility arrives as one
-        // of the five inner-solve shapes.
-        self.is_trial_point_infeasible()
     }
 
     /// The typed error that decided this failure: the innermost engine error a
@@ -1857,14 +1827,7 @@ mod trial_point_classification_tests {
             },
         ];
         for error in retreats {
-            assert!(
-                error.is_inner_solve_retreat(),
-                "fixture must be a retreat: {error}"
-            );
-            assert!(
-                error.is_trial_point_infeasible(),
-                "a retreat is by its own definition a trial-point infeasibility: {error}"
-            );
+            assert!(error.is_trial_point_infeasible(), "fixture must be a retreat: {error}");
         }
     }
 
@@ -2036,7 +1999,7 @@ mod tests {
         );
     }
 
-    // ── is_inner_solve_retreat ────────────────────────────────────────────────
+    // ── is_trial_point_infeasible ─────────────────────────────────────────────
 
     /// The penalized object carries λ, so its failure is a fact about this ρ
     /// and the search retreats; the λ-free classes it was split from do not
@@ -2047,7 +2010,7 @@ mod tests {
             EstimationError::InnerSolveUnresolvedAtRho {
                 context: "penalized Hessian factorization"
             }
-            .is_inner_solve_retreat()
+            .is_trial_point_infeasible()
         );
         for fatal in [
             EstimationError::ModelIsUnidentified {
@@ -2063,11 +2026,10 @@ mod tests {
             },
         ] {
             assert!(
-                !fatal.is_inner_solve_retreat(),
+                !fatal.is_trial_point_infeasible(),
                 "{} is λ-free, so no ρ repairs it",
                 fatal.variant_name()
             );
-            assert!(!fatal.is_trial_point_infeasible());
         }
     }
 
@@ -2078,7 +2040,7 @@ mod tests {
                 iteration: 3,
                 max_abs_eta: 50.0
             }
-            .is_inner_solve_retreat()
+            .is_trial_point_infeasible()
         );
     }
 
@@ -2091,7 +2053,7 @@ mod tests {
                 active_class_index: 2,
                 row_index: 7
             }
-            .is_inner_solve_retreat()
+            .is_trial_point_infeasible()
         );
     }
 
@@ -2104,20 +2066,20 @@ mod tests {
                 stop: "LM step search exhausted".to_string(),
                 last_change: 1e-3
             }
-            .is_inner_solve_retreat()
+            .is_trial_point_infeasible()
         );
     }
 
     #[test]
     fn invalid_input_is_not_retreat() {
-        assert!(!EstimationError::InvalidInput("bad".to_string()).is_inner_solve_retreat());
+        assert!(!EstimationError::InvalidInput("bad".to_string()).is_trial_point_infeasible());
     }
 
     #[test]
     fn reml_optimization_failed_is_not_retreat() {
         assert!(
             !EstimationError::RemlOptimizationFailed("outer fail".to_string())
-                .is_inner_solve_retreat()
+                .is_trial_point_infeasible()
         );
     }
 
@@ -2336,7 +2298,7 @@ mod tests {
             display,
             "Debug delegates to safe Display"
         );
-        assert!(err.is_inner_solve_retreat());
+        assert!(err.is_trial_point_infeasible());
     }
 
     // ── From<LinalgError> ─────────────────────────────────────────────────────
@@ -2399,7 +2361,7 @@ mod tests {
         for stage in rho_local {
             let error = EstimationError::BlockQuadratureCorrectionRefused { stage };
             assert!(
-                error.is_trial_point_infeasible() && error.is_inner_solve_retreat(),
+                error.is_trial_point_infeasible(),
                 "a rho-local correction stage must back the outer search off: {error}"
             );
             assert!(
