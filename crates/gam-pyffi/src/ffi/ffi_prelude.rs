@@ -64,7 +64,7 @@ pub(crate) use gam::inference::model::{
 
 pub(crate) use gam::inference::model_extension::ExtendGroupRequest;
 
-pub(crate) use gam_predict::posterior_bands::{self, PosteriorPredictBandsPayload};
+pub(crate) use gam_predict::posterior_bands;
 
 pub(crate) use gam_predict::FittedModelPredictExt;
 pub(crate) use gam_predict::model_frame::prediction_consumable_columns;
@@ -192,7 +192,7 @@ pub(crate) use pyo3::exceptions::{PyTypeError, PyValueError};
 
 pub(crate) use pyo3::prelude::*;
 
-pub(crate) use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
+pub(crate) use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyType};
 
 pub(crate) use serde::{Deserialize, Serialize};
 

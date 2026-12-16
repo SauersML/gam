@@ -77,35 +77,15 @@ class Diagnostics:
         observed: list[float],
         predicted: dict[str, list[float]],
         point_column: str = "posterior_mean",
+        binary_response: bool = False,
     ) -> "Diagnostics":
-        """Construct a :class:`Diagnostics` from raw observed and predicted series.
+        """Residuals and metrics of ``observed`` against ``predicted[point_column]``.
 
-        Computes residuals and aggregate fit metrics (n, MAE, RMSE, bias, and
-        :math:`R^2` when the response variance is positive) from the inputs.
-
-        Parameters
-        ----------
-        formula : str
-            Model formula associated with the predictions.
-        response_name : str
-            Name of the response column.
-        observed : list of float
-            Observed response values.
-        predicted : dict of str to list of float
-            Prediction series, as returned by ``predict(..., return_type="dict")``.
-            Must contain ``point_column``; may contain ``f"{point_column}_lower"``
-            and ``f"{point_column}_upper"`` for interval bands.
-        point_column : str
-            Name of the response-scale point series in ``predicted``:
-            ``"posterior_mean"`` (the default, and the standard / location-scale
-            predict schema) or ``"mean"`` for the transformation-normal and
-            Bernoulli marginal-slope classes. The Rust extension's
-            ``saved_model_class_traits`` resolves it from a model's class.
-
-        Returns
-        -------
-        Diagnostics
-            Populated diagnostics record with computed residuals and metrics.
+        ``predicted`` holds the columns of ``predict(..., return_type="dict")``; its
+        ``{point_column}_lower`` and ``_upper`` become the interval. The metrics are
+        MAE, RMSE, bias and, when the response varies, :math:`R^2`. For a
+        ``binary_response`` the point is :math:`P(y=1)` and the metrics are ``auc``,
+        ``pr_auc``, ``brier``, ``logloss``, ``nagelkerke_r2`` and ``ece``.
 
         Examples
         --------
@@ -119,88 +99,21 @@ class Diagnostics:
         """
         point = _point_series(predicted, point_column)
         try:
-            diagnostics = rust_module().diagnostics_from_predictions(observed, point)
-        except Exception as exc:
-            raise map_exception(exc) from exc
-        residuals = list(diagnostics["residuals"])
-        metrics = dict(diagnostics["metrics"])
-        return cls(
-            formula=formula,
-            response_name=response_name,
-            observed=observed,
-            residuals=residuals,
-            predicted=predicted,
-            metrics=metrics,
-            interval_lower=predicted.get(f"{point_column}_lower"),
-            interval_upper=predicted.get(f"{point_column}_upper"),
-            point_column=point_column,
-        )
-
-    @classmethod
-    def from_binary_classification(
-        cls,
-        *,
-        formula: str,
-        response_name: str,
-        observed: list[float],
-        predicted: dict[str, list[float]],
-        point_column: str = "posterior_mean",
-    ) -> "Diagnostics":
-        """Construct a :class:`Diagnostics` for a binary-classification fit.
-
-        Unlike :meth:`from_predictions`, which reports regression metrics
-        (MAE / RMSE / bias) that are meaningless on a ``{0, 1}`` response,
-        this populates ``metrics`` with the classification panel computed by
-        the Rust ``classification_metrics`` routine: ``auc``, ``pr_auc``,
-        ``brier``, ``logloss``, ``nagelkerke_r2`` (against the observed base
-        rate as the null model), and ``ece``. The ``predicted[point_column]``
-        series is the model-implied :math:`P(y=1)`.
-
-        Parameters
-        ----------
-        formula : str
-            Model formula associated with the predictions.
-        response_name : str
-            Name of the response column.
-        observed : list of float
-            Observed ``{0, 1}`` labels.
-        predicted : dict of str to list of float
-            Prediction series. Must contain ``point_column`` (the predicted
-            positive-class probability); may carry interval bands.
-        point_column : str
-            Name of the probability series in ``predicted``: ``"posterior_mean"``
-            for a standard binomial fit (the default), ``"mean"`` for the
-            Bernoulli marginal-slope class.
-
-        Returns
-        -------
-        Diagnostics
-            Diagnostics record whose ``metrics`` hold the classification
-            panel and whose ``residuals`` are ``observed - P(y=1)``.
-
-        Examples
-        --------
-        >>> Diagnostics.from_binary_classification(
-        ...     formula="y ~ s(x)",
-        ...     response_name="y",
-        ...     observed=[0.0, 0.0, 1.0, 1.0],
-        ...     predicted={"posterior_mean": [0.1, 0.3, 0.7, 0.9]},
-        ... ).metrics["auc"]
-        1.0
-        """
-        mean = _point_series(predicted, point_column)
-        try:
             rust = rust_module()
-            metrics = dict(rust.classification_metrics(observed, mean))
-            metrics["n_obs"] = float(len(observed))
-            residuals = list(rust.diagnostics_from_predictions(observed, mean)["residuals"])
+            scored = rust.diagnostics_from_predictions(observed, point)
+            metrics = dict(scored["metrics"])
+            if binary_response:
+                metrics = {
+                    **rust.classification_metrics(observed, point),
+                    "n_obs": metrics["n_obs"],
+                }
         except Exception as exc:
             raise map_exception(exc) from exc
         return cls(
             formula=formula,
             response_name=response_name,
             observed=observed,
-            residuals=residuals,
+            residuals=list(scored["residuals"]),
             predicted=predicted,
             metrics=metrics,
             interval_lower=predicted.get(f"{point_column}_lower"),

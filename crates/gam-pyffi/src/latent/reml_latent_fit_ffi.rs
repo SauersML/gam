@@ -2877,38 +2877,25 @@ fn owned_row_major_f64(values: ArrayView2<'_, f64>) -> Array2<f64> {
     Array2::from_shape_fn(values.dim(), |index| values[index])
 }
 
-fn posterior_bands_payload_to_py(
+/// The posterior mean and credible band of each row's draws, on the link and the
+/// response scale. The names are those of `Model.predict`: one estimand, one name.
+fn posterior_bands_to_py(
     py: Python<'_>,
-    payload: PosteriorPredictBandsPayload,
+    context: &'static str,
+    draws: impl FnOnce() -> Result<(Array2<f64>, Array2<f64>), String> + Send + 'static,
+    level: f64,
 ) -> PyResult<Py<PyDict>> {
+    let bands = detach_py_result(py, context, move || {
+        let (eta, mean) = draws()?;
+        posterior_bands::draw_bands_from_matrices(eta.view(), mean.view(), level)
+    })?;
     let out = PyDict::new(py);
-    out.set_item(
-        "linear_predictor",
-        payload.linear_predictor.into_pyarray(py),
-    )?;
-    out.set_item(
-        "linear_predictor_lower",
-        payload.linear_predictor_lower.into_pyarray(py),
-    )?;
-    out.set_item(
-        "linear_predictor_upper",
-        payload.linear_predictor_upper.into_pyarray(py),
-    )?;
-    // The draw-averaged response is the posterior mean of the response and its
-    // quantiles are that estimand's credible band, so the band table carries
-    // the same names as `Model.predict`'s estimand-explicit schema (#2785):
-    // one estimand, one name, on both surfaces.
-    out.set_item("posterior_mean", payload.mean.into_pyarray(py))?;
-    out.set_item(
-        "posterior_mean_lower",
-        payload.mean_lower.into_pyarray(py),
-    )?;
-    out.set_item(
-        "posterior_mean_upper",
-        payload.mean_upper.into_pyarray(py),
-    )?;
-    out.set_item("model_class", payload.model_class)?;
-    out.set_item("family_kind", payload.family_kind)?;
+    out.set_item("linear_predictor", bands.0.into_pyarray(py))?;
+    out.set_item("linear_predictor_lower", bands.1.into_pyarray(py))?;
+    out.set_item("linear_predictor_upper", bands.2.into_pyarray(py))?;
+    out.set_item("posterior_mean", bands.3.into_pyarray(py))?;
+    out.set_item("posterior_mean_lower", bands.4.into_pyarray(py))?;
+    out.set_item("posterior_mean_upper", bands.5.into_pyarray(py))?;
     Ok(out.unbind())
 }
 
@@ -2921,7 +2908,6 @@ fn posterior_predict_result_to_py(
     out.set_item("mean", result.mean.into_pyarray(py))?;
     out.set_item("model_class", result.model_class)?;
     out.set_item("family_kind", result.family_kind)?;
-    out.set_item("link_spec", result.link_spec)?;
     Ok(out.unbind())
 }
 
@@ -2956,10 +2942,15 @@ fn posterior_predict_bands_table(
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     let samples = owned_row_major_f64(samples.as_array());
-    let payload = detach_py_result(py, "posterior_predict_bands_table", move || {
-        posterior_predict_bands_encoded_table_impl(&model, dataset, samples, level)
-    })?;
-    posterior_bands_payload_to_py(py, payload)
+    posterior_bands_to_py(
+        py,
+        "posterior_predict_bands_table",
+        move || {
+            posterior_predict_encoded_table_impl(&model, dataset, samples)
+                .map(|draws| (draws.eta, draws.mean))
+        },
+        level,
+    )
 }
 
 #[pyfunction]
@@ -2971,10 +2962,7 @@ fn posterior_draw_bands(
 ) -> PyResult<Py<PyDict>> {
     let eta = owned_row_major_f64(eta.as_array());
     let mean = owned_row_major_f64(mean.as_array());
-    let payload = detach_py_result(py, "posterior_draw_bands", move || {
-        posterior_draw_bands_impl(eta, mean, level)
-    })?;
-    posterior_bands_payload_to_py(py, payload)
+    posterior_bands_to_py(py, "posterior_draw_bands", move || Ok((eta, mean)), level)
 }
 
 #[pyfunction]
@@ -2988,16 +2976,6 @@ fn posterior_credible_interval(
         posterior_credible_interval_impl(samples, level)
     })?;
     Ok(intervals.into_pyarray(py).unbind())
-}
-
-#[pyfunction]
-fn posterior_coefficient_names_json(request_json: &str) -> PyResult<String> {
-    posterior_coefficient_names_json_impl(request_json).map_err(py_value_error)
-}
-
-#[pyfunction]
-fn posterior_trace_selection_json(request_json: &str) -> PyResult<String> {
-    posterior_trace_selection_json_impl(request_json).map_err(py_value_error)
 }
 
 /// #944 curvature-as-an-estimand report for every `curv(...)` constant-curvature

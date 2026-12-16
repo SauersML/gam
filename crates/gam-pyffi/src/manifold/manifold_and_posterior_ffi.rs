@@ -1,118 +1,3 @@
-fn normalize_coefficient_names_value(
-    names: Option<&serde_json::Value>,
-    n_coeffs: usize,
-) -> Vec<String> {
-    match names.and_then(|value| value.as_array()) {
-        Some(raw) if raw.len() == n_coeffs => raw.iter().map(coefficient_name_from_json).collect(),
-        _ => default_coefficient_names(n_coeffs),
-    }
-}
-
-fn posterior_coefficient_names_json_impl(request_json: &str) -> Result<String, String> {
-    let request: PosteriorCoefficientNamesRequest = serde_json::from_str(request_json)
-        .map_err(|err| format!("posterior_coefficient_names_json: parse request: {err}"))?;
-    let names =
-        normalize_coefficient_names_value(request.coefficient_names.as_ref(), request.n_coeffs);
-    serde_json::to_string(&names)
-        .map_err(|err| format!("posterior_coefficient_names_json: serialise names: {err}"))
-}
-
-#[derive(Deserialize)]
-struct PosteriorTraceSelectionRequest {
-    coefficient_names: Vec<String>,
-    coefficients: Option<serde_json::Value>,
-    max_panels: usize,
-}
-
-#[derive(Serialize)]
-struct PosteriorTraceSelectionPayload {
-    indices: Vec<usize>,
-    labels: Vec<String>,
-}
-
-fn trace_index_from_value(
-    value: &serde_json::Value,
-    names: &[String],
-    n_coeffs: usize,
-) -> Result<usize, String> {
-    match value {
-        serde_json::Value::String(name) => names
-            .iter()
-            .position(|entry| entry == name)
-            .ok_or_else(|| format!("unknown coefficient {name:?}; known: {names:?}")),
-        serde_json::Value::Number(number) => {
-            let raw = number
-                .as_i64()
-                .ok_or_else(|| format!("coefficient index must be an integer, got {number}"))?;
-            if raw < 0 || raw as usize >= n_coeffs {
-                return Err(format!(
-                    "coefficient index {raw} out of range for {n_coeffs} coefficients"
-                ));
-            }
-            Ok(raw as usize)
-        }
-        other => Err(format!(
-            "coefficient selector must be a name, index, or list of names/indices; got {other}"
-        )),
-    }
-}
-
-fn posterior_trace_selection_json_impl(request_json: &str) -> Result<String, String> {
-    let request: PosteriorTraceSelectionRequest = serde_json::from_str(request_json)
-        .map_err(|err| format!("posterior_trace_selection_json: parse request: {err}"))?;
-    let n_coeffs = request.coefficient_names.len();
-    let indices = match request.coefficients.as_ref() {
-        None | Some(serde_json::Value::Null) => (0..request.max_panels.min(n_coeffs)).collect(),
-        Some(serde_json::Value::Array(items)) => items
-            .iter()
-            .map(|item| trace_index_from_value(item, &request.coefficient_names, n_coeffs))
-            .collect::<Result<Vec<_>, _>>()?,
-        Some(value) => vec![trace_index_from_value(
-            value,
-            &request.coefficient_names,
-            n_coeffs,
-        )?],
-    };
-    if indices.is_empty() {
-        return Err("plot_trace: no coefficients selected".to_string());
-    }
-    let labels = indices
-        .iter()
-        .map(|index| request.coefficient_names[*index].clone())
-        .collect();
-    let payload = PosteriorTraceSelectionPayload { indices, labels };
-    serde_json::to_string(&payload)
-        .map_err(|err| format!("posterior_trace_selection_json: serialise payload: {err}"))
-}
-
-fn posterior_draw_bands_impl(
-    eta: Array2<f64>,
-    mean: Array2<f64>,
-    level: f64,
-) -> Result<PosteriorPredictBandsPayload, String> {
-    let (n_draws, n_rows) = eta.dim();
-    let (
-        linear_predictor,
-        linear_predictor_lower,
-        linear_predictor_upper,
-        mean,
-        mean_lower,
-        mean_upper,
-    ) = posterior_bands::draw_bands_from_matrices(eta.view(), mean.view(), level)?;
-    Ok(PosteriorPredictBandsPayload {
-        linear_predictor,
-        linear_predictor_lower,
-        linear_predictor_upper,
-        mean,
-        mean_lower,
-        mean_upper,
-        n_rows,
-        n_draws,
-        model_class: String::new(),
-        family_kind: String::new(),
-    })
-}
-
 /// Typed result of a posterior-predictive η evaluation. Carried as ndarray /
 /// plain fields between the predict and bands paths and converted to numpy at
 /// the pyfunction edge; the `(n_draws, n_rows)` matrix never rides JSON.
@@ -121,37 +6,6 @@ struct PosteriorPredictResult {
     mean: Array2<f64>,
     model_class: String,
     family_kind: String,
-    /// Serialized parameterized `InverseLink` metadata for callers that inspect
-    /// the fitted link. Response draws themselves come from the polymorphic core
-    /// predictor and never reconstruct a mean from this metadata.
-    link_spec: String,
-}
-
-fn posterior_predict_bands_encoded_table_impl(
-    model: &FittedModel,
-    source: EncodedDataset,
-    samples: Array2<f64>,
-    level: f64,
-) -> Result<PosteriorPredictBandsPayload, String> {
-    // Reuse the polymorphic core prediction pipeline, then collapse both its
-    // canonical-predictor and response-mean matrices inside Rust so predict()
-    // never materializes either draw matrix on the Python side.
-    let result = posterior_predict_encoded_table_impl(model, source, samples)?;
-    let (n_draws, n_rows) = result.eta.dim();
-    let (eta_mean, eta_lower, eta_upper, mean, mean_lower, mean_upper) =
-        posterior_bands::draw_bands_from_matrices(result.eta.view(), result.mean.view(), level)?;
-    Ok(PosteriorPredictBandsPayload {
-        linear_predictor: eta_mean,
-        linear_predictor_lower: eta_lower,
-        linear_predictor_upper: eta_upper,
-        mean,
-        mean_lower,
-        mean_upper,
-        n_rows,
-        n_draws,
-        model_class: result.model_class,
-        family_kind: result.family_kind,
-    })
 }
 
 fn posterior_predict_encoded_table_impl(
@@ -175,7 +29,6 @@ fn posterior_predict_encoded_table_impl(
         mean: matrices.mean,
         model_class: prediction_model_class_label(&model),
         family_kind: family_link_kind(&model_likelihood_spec(&model)).to_string(),
-        link_spec: model_link_spec_json(&model)?,
     })
 }
 
@@ -216,19 +69,6 @@ fn family_link_kind(family: &LikelihoodSpec) -> &'static str {
         (ResponseFamily::Binomial, InverseLink::BetaLogistic(_)) => "beta-logistic",
         _ => family.link_function().name(),
     }
-}
-
-/// Serialize the fully parameterized [`InverseLink`] of a model's likelihood to
-/// JSON so the Python wrapper can carry it back into the response-scale
-/// transform (`apply_inverse_link_array`) as a typed
-/// `link_spec` rather than a lossy `family_kind` tag. The parameterized links
-/// (`Sas`, `Mixture`, `LatentCLogLog`, `BetaLogistic`) carry per-fit state that
-/// the bare string tag cannot represent; this is the seam that wires their
-/// response-scale draws (issue #1133).
-fn model_link_spec_json(model: &FittedModel) -> Result<String, String> {
-    let spec = model_likelihood_spec(model);
-    serde_json::to_string(&spec.link)
-        .map_err(|error| format!("failed to serialize fitted inverse-link identity: {error}"))
 }
 
 /// Extract the `LikelihoodSpec` carried by the saved model's `family_state`.
@@ -274,7 +114,6 @@ fn build_sample_payload(
         },
         model_class: prediction_model_class_label(model),
         family_kind: family_link_kind(&model_likelihood_spec(&model)).to_string(),
-        link_spec: model_link_spec_json(model)?,
         // The badge is a property of the draws, stamped by the sampler that
         // produced them (gam#2778); nothing here re-derives it from the
         // model class.

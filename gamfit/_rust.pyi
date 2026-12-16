@@ -280,13 +280,11 @@ __all__ = [
     "poincare_tangent_decode_forward",
     "poincare_to_lorentz",
     "positional_prediction_headers",
-    "posterior_coefficient_names_json",
     "posterior_credible_interval",
     "posterior_draw_bands",
     "posterior_predict_bands_table",
     "posterior_predict_multinomial_pyfunc",
     "posterior_predict_table",
-    "posterior_trace_selection_json",
     "predict_array",
     "predict_multinomial_formula_pyfunc",
     "predict_multinomial_intervals_pyfunc",
@@ -1491,6 +1489,8 @@ class _FittedModel:
     @property
     def predict_class_name(self) -> str: ...
     @property
+    def prediction_columns(self) -> list[str]: ...
+    @property
     def training_headers(self) -> list[str] | None: ...
     @property
     def training_table_kind(self) -> str: ...
@@ -1890,8 +1890,6 @@ def poincare_to_lorentz(y: NDArray[np.float64], curvature: float) -> NDArray[np.
 
 def positional_prediction_headers(model: _FittedModel, width: int) -> list[str]: ...
 
-def posterior_coefficient_names_json(request_json: str) -> str: ...
-
 def posterior_credible_interval(samples: NDArray[np.float64], level: float) -> NDArray[np.float64]: ...
 
 def posterior_draw_bands(eta: NDArray[np.float64], mean: NDArray[np.float64], level: float) -> dict[Any, Any]: ...
@@ -1901,8 +1899,6 @@ def posterior_predict_bands_table(model: _FittedModel, headers: Sequence[str], r
 def posterior_predict_multinomial_pyfunc(model_bytes: Sequence[int], headers: Sequence[str], rows: _EncodedTable, n_draws: int, seed: int = ...) -> dict[Any, Any]: ...
 
 def posterior_predict_table(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, samples: NDArray[np.float64]) -> dict[Any, Any]: ...
-
-def posterior_trace_selection_json(request_json: str) -> str: ...
 
 def predict_array(model: _FittedModel, x: NDArray[np.float64], interval: float | None, covariance_mode: str | None, observation_interval: bool) -> NDArray[np.float64]: ...
 

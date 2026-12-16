@@ -4674,8 +4674,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(posterior_predict_bands_table, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_draw_bands, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_credible_interval, module)?)?;
-    module.add_function(wrap_pyfunction!(posterior_coefficient_names_json, module)?)?;
-    module.add_function(wrap_pyfunction!(posterior_trace_selection_json, module)?)?;
     module.add_function(wrap_pyfunction!(curvature_inference_json, module)?)?;
     module.add_function(wrap_pyfunction!(smooth_term_lr_inference_json, module)?)?;
     module.add_function(wrap_pyfunction!(basis_adequacy_json, module)?)?;
@@ -7676,19 +7674,3 @@ fn posterior_credible_interval_impl(
         .map_err(|err| format!("failed to shape posterior credible intervals: {err}"))
 }
 
-#[derive(Deserialize)]
-struct PosteriorCoefficientNamesRequest {
-    coefficient_names: Option<serde_json::Value>,
-    n_coeffs: usize,
-}
-
-fn coefficient_name_from_json(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(name) => name.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn default_coefficient_names(n_coeffs: usize) -> Vec<String> {
-    (0..n_coeffs).map(|j| format!("beta_{j}")).collect()
-}

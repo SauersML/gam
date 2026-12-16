@@ -143,6 +143,13 @@ impl PyFittedModel {
         self.model.payload().used_device
     }
 
+    /// The columns a prediction reads.
+    #[getter]
+    fn prediction_columns(&self) -> PyResult<Vec<String>> {
+        let columns = self.model.prediction_required_columns().map_err(py_value_error)?;
+        Ok(columns.into_iter().collect())
+    }
+
     /// The columns of the table the model was fitted from.
     #[getter]
     fn training_headers(&self) -> Option<Vec<String>> {
@@ -281,12 +288,6 @@ struct SamplePayload {
     /// correct response-scale transform (`identity`, `logit`, `probit`,
     /// `cloglog`, `log`, ...).
     family_kind: String,
-    /// Serialized parameterized [`gam::types::InverseLink`] (JSON). The bare
-    /// `family_kind` tag cannot represent the per-fit state of the
-    /// parameterized links (`Sas`, `Mixture`, `LatentCLogLog`, `BetaLogistic`),
-    /// so every payload carries the full fitted link identity back into the
-    /// response-scale transforms (issue #1133).
-    link_spec: String,
     /// The sampler that produced the draws, stamped by that sampler itself
     /// (`PosteriorSampler::label`): `"nuts"`, `"polya-gamma"`,
     /// `"polya-gamma-jeffreys"`, `"laplace"`, `"truncated-laplace"`, or
@@ -1538,7 +1539,6 @@ fn sample_table(
     out.set_item("config", config)?;
     out.set_item("model_class", payload.model_class)?;
     out.set_item("family_kind", payload.family_kind)?;
-    out.set_item("link_spec", payload.link_spec)?;
     out.set_item("method", payload.method)?;
     out.set_item("acceptance_rate", payload.acceptance_rate)?;
     out.set_item("exact", payload.exact)?;
