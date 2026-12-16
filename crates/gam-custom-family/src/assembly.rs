@@ -2355,6 +2355,8 @@ pub struct BlockwiseInnerResult {
     pub active_sets: Vec<Option<Vec<usize>>>,
     pub log_likelihood: f64,
     pub penalty_value: f64,
+    /// The objective the solve minimized, at `block_states`.
+    pub(crate) objective: PenalizedObjective,
     pub cycles: usize,
     pub converged: bool,
     /// The solve's terminal decision variables. Unlike `kkt_residual`

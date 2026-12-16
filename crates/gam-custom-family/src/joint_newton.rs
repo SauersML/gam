@@ -128,9 +128,7 @@ pub(crate) fn joint_hessian_source_curvature_is_finite(source: &JointHessianSour
 
 /// Loud contract-boundary variant of [`joint_hessian_source_curvature_is_finite`].
 /// Where the boolean probe answers "does the joint curvature carry a non-finite
-/// entry", this returns the canonical smooth-regularized logdet-boundary error
-/// (the same phrasing `exact_newton_hessian_finite_check` emits for a per-block
-/// exact-Newton Hessian) locating the first offending entry. It is used at the
+/// entry", this returns an error that locates the first offending entry. It is used at the
 /// initial-iterate (cycle 0) boundary: a non-finite entry in the family's
 /// analytic joint curvature *at the starting β* is a contract violation against
 /// the family's second derivative — the solve cannot even begin — so it is a

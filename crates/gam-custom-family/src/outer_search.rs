@@ -114,6 +114,40 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
     }
 }
 
+/// [`evaluate_lowest_mode`] at the smoothing coordinates `rho` of `layout`.
+pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    layout: &PenaltyLabelLayout,
+    rho: &Array1<f64>,
+    starts: &[Option<&ConstrainedWarmStart>],
+    rho_prior: &gam_problem::RhoPrior,
+    eval_mode: EvalMode,
+) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    let criterion_options = criterion_inner_solve_options(family, options, 0);
+    let solve_options = criterion_options.as_ref().unwrap_or(options);
+    let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
+    let rho_dim = layout.penalty_counts.iter().sum::<usize>();
+    evaluate_lowest_mode(
+        family,
+        rho,
+        starts,
+        |start| {
+            let (mut inner, _) =
+                correct_labeled_laplace_mode(family, specs, solve_options, layout, rho, start)?;
+            certify_inner_mode(family, specs, &labeled_options, &mut inner, rho_dim, 0)?;
+            Ok(inner)
+        },
+        |inner| {
+            outerobjective_from_coefficient_mode_labeled(
+                family, specs, options, layout, rho, rho_prior, inner, eval_mode,
+            )
+        },
+    )
+    .map(|published| published.evaluation)
+}
+
 /// The outer criterion of one fit. The search's own history is in [`CustomOuterState`].
 pub(crate) struct OuterCriterion<'a> {
     pub(crate) specs: &'a [ParameterBlockSpec],
@@ -161,13 +195,13 @@ impl OuterCriterion<'_> {
         } else {
             outer.mode_starts_for(rho)
         };
-        let eval = match evaluate_on_branch(
+        let eval = match evaluate_labeled_lowest_mode(
             family,
             self.specs,
             self.options,
             self.layout,
             rho,
-            starts,
+            &starts,
             self.rho_prior,
             mode,
         ) {
@@ -393,7 +427,7 @@ pub(crate) struct CustomOuterState {
     /// evaluation published (gam#3173), through `OuterObjective::incumbent_mode_excess`.
     pub(crate) last_incumbent_mode_excess: Option<f64>,
     /// The fit's fixed starts (gam#3173): every evaluation also solves a mode from each, and
-    /// publishes the certified mode with the lowest penalized objective ([`evaluate_on_branch`]).
+    /// publishes the certified mode with the lowest penalized objective ([`evaluate_lowest_mode`]).
     pub(crate) fixed_starts: Vec<Option<ConstrainedWarmStart>>,
 }
 
@@ -472,12 +506,15 @@ impl CustomOuterState {
     }
 
     /// The starts of one outer evaluation at `theta` (gam#3173): the incumbent's
-    /// ([`Self::warm_start_for`]) and the fit's fixed starts.
+    /// ([`Self::warm_start_for`]), then the fit's fixed starts.
     ///
     /// A start that is already this rule's published mode at bitwise `theta` (a value probe's, a
     /// walk's, or the evaluated incumbent's own) was selected there against the same fixed
     /// starts, and solving them again at `theta` reproduces that selection, so they are left out.
-    pub(crate) fn mode_starts_for(&self, theta: &Array1<f64>) -> ModeStarts<'_> {
+    pub(crate) fn mode_starts_for(
+        &self,
+        theta: &Array1<f64>,
+    ) -> Vec<Option<&ConstrainedWarmStart>> {
         let key = theta_bits(theta);
         let seed = self.seed_for(theta);
         let published_here = self.walk_endpoints.iter().any(|(bits, _)| *bits == key)
@@ -495,10 +532,9 @@ impl CustomOuterState {
         } else {
             &self.fixed_starts
         };
-        ModeStarts {
-            incumbent: self.warm_start_for(theta),
-            fixed,
-        }
+        std::iter::once(self.warm_start_for(theta))
+            .chain(fixed.iter().map(Option::as_ref))
+            .collect()
     }
 
     /// The starts of one outer evaluation at `theta` once the cold-reeval latch holds
@@ -516,21 +552,17 @@ impl CustomOuterState {
         &'a self,
         theta: &Array1<f64>,
         canonical: Option<&'a ConstrainedWarmStart>,
-    ) -> ModeStarts<'a> {
+    ) -> Vec<Option<&'a ConstrainedWarmStart>> {
         match &self.value_probe {
             Some(probe)
                 if probe.theta == theta_bits(theta)
                     && probe.seed == SeedIdentity::of(canonical) =>
             {
-                ModeStarts {
-                    incumbent: Some(&probe.mode),
-                    fixed: &[],
-                }
+                vec![Some(&probe.mode)]
             }
-            _ => ModeStarts {
-                incumbent: canonical,
-                fixed: &self.fixed_starts,
-            },
+            _ => std::iter::once(canonical)
+                .chain(self.fixed_starts.iter().map(Option::as_ref))
+                .collect(),
         }
     }
 

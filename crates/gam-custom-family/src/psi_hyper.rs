@@ -3491,96 +3491,11 @@ fn canonicalize_screened_objective(
     Ok(screened)
 }
 
-/// The verdict a mode profile reports when no coefficient-mode candidate
-/// survived screening.
+/// Evaluate the outer criterion at the published mode ([`evaluate_lowest_mode`], gam#3173).
 ///
-/// It used to be [`CustomFamilyError::UnsupportedConfiguration`] unconditionally,
-/// with every candidate's typed error already rendered to prose. That is the
-/// discard [`CustomFamilyError::into_trial_point`] and the [`From<String>`]
-/// impl next to it both document: `UnsupportedConfiguration` is what
-/// `is_trial_point_infeasible()` answers `false` for, so a profile whose
-/// candidates all said "this theta is infeasible" told the outer search the
-/// PROBLEM was unsupported. The seed loop then had nothing recoverable to
-/// step to and the fit aborted.
-///
-/// Measured on gam#979's large-scale CTN preprocessor: 25 minutes in, with a
-/// certified incumbent already recorded (`best=5.3059e5`), the only candidate
-/// refused with `h' has non-positive values` — a monotonicity refusal at one
-/// trial β, true or false by moving theta — and the whole fit died. The same
-/// mistake is recorded twice before, at #2553 and #2590; this is the third.
-///
-/// So the aggregate carries the aggregate of the verdicts: rho-local only if
-/// EVERY rejection was rho-local. One structural failure among them keeps the
-/// whole profile structural, because a configuration error does not become
-/// true or false by moving theta and must not be retried at every seed.
-fn mode_profile_exhausted_error(
-    rejected_candidates: &[Option<String>],
-    every_rejection_is_rho_local: bool,
-) -> CustomFamilyError {
-    let reasons = rejected_candidates
-        .iter()
-        .enumerate()
-        .map(|(idx, reason)| {
-            format!(
-                "candidate {idx}: {}",
-                reason.as_deref().unwrap_or("no finite converged result")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    let reason = format!(
-        "no coefficient-mode candidate produced a finite converged profile objective: {reasons}"
-    );
-    if every_rejection_is_rho_local {
-        CustomFamilyError::trial_point(reason)
-    } else {
-        CustomFamilyError::UnsupportedConfiguration { reason }
-    }
-}
-
-/// The starts one exact-joint evaluation solves its candidate modes from (gam#3173).
-///
-/// The caller is the driver's coefficient-mode branch (gam-models'
-/// `ExactCoefficientModeBranch`), and it carries ONE start: the certified mode of the
-/// accepted outer iterate. Which basin that start reaches is chosen by the walk, so `V(θ)`
-/// is not a function of `θ`, and where the tracked mode runs into a saddle-node fold the
-/// criterion's `½log σ` falls without bound at a `θ` that no longer moves, with no mode
-/// below it to hand over to (gam#3173, gam#3209, gam#3005).
-///
-/// The rule's other half is the fit's fixed starts, whose modes at `θ` are a function of
-/// `θ`. These drivers rebuild their blocks at every `θ` from the fit's coefficient hints and
-/// solve no branch continuation, so the one start the walk does not choose is the blocks'
-/// own seed: the cold candidate. It is completed here for a family whose inner objective may
-/// have more than one mode. A family that certifies one mode keeps its single start, and
-/// [`fixed_mode_starts`] takes each distinct seed once, so a caller that already carries the
-/// cold start keeps the list it passed.
-fn joint_mode_starts<F: CustomFamily + ?Sized>(
-    family: &F,
-    candidates: &[Option<CustomFamilyWarmStart>],
-) -> Vec<Option<CustomFamilyWarmStart>> {
-    let completed = fixed_mode_starts(
-        family,
-        candidates
-            .iter()
-            .map(|start| start.as_ref().map(|start| start.inner.clone()))
-            .chain(std::iter::once(None)),
-    );
-    if completed.is_empty() {
-        return candidates.to_vec();
-    }
-    completed
-        .into_iter()
-        .map(|start| start.map(|inner| CustomFamilyWarmStart { inner }))
-        .collect()
-}
-
-/// Evaluate the outer criterion at the published mode (gam#3173).
-///
-/// The starts are the caller's, completed with the fit's fixed start
-/// (`joint_mode_starts`). Each is solved once, and the certified mode with the
-/// lowest penalized objective (`lowest_penalized_index`) is the one priced, in
-/// `eval_mode`. A published mode that cannot be priced refuses the evaluation: a
-/// higher mode in its place would change the profiled objective.
+/// A caller carries the mode of its accepted iterate, which its search chose. The blocks' own
+/// coefficients are the one start it did not choose, so they are added for a family whose inner
+/// objective may have several modes.
 pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -3592,17 +3507,13 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     candidates: &[Option<CustomFamilyWarmStart>],
     eval_mode: EvalMode,
 ) -> Result<CustomFamilyJointHyperModeSelection, CustomFamilyError> {
-    if candidates.is_empty() {
-        return Err(CustomFamilyError::InvalidInput {
-            context: "evaluate_custom_family_joint_hyper_best_mode_shared",
-            reason: "at least one coefficient-mode candidate is required".to_string(),
-        });
+    let mut starts: Vec<Option<&ConstrainedWarmStart>> = candidates
+        .iter()
+        .map(|start| start.as_ref().map(|start| &start.inner))
+        .collect();
+    if starts.is_empty() || inner_objective_may_have_several_modes(family) {
+        starts.push(None);
     }
-    // gam#3173: the published mode is the lowest-`f` certified mode over a set of starts the walk
-    // did not choose, so the caller's starts carry the fit's fixed start beside the incumbent's.
-    let starts = joint_mode_starts(family, candidates);
-    let candidates = starts.as_slice();
-
     let penalty_counts = validate_blockspecs(specs)?;
     let per_block = split_log_lambdas(rho_current, &penalty_counts)?;
     let has_psi_derivatives = !hyper_layout.is_empty();
@@ -3611,7 +3522,7 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
         derivative_quality_options_and_warm_start(options, None, has_psi_derivatives);
     let criterion_options = criterion_inner_solve_options(family, &eval_options, psi_dim);
     let solve_options = criterion_options.as_ref().unwrap_or(&eval_options);
-    let certified_mode = |start: Option<&ConstrainedWarmStart>| {
+    let certify = |start: Option<&ConstrainedWarmStart>| {
         let uncached =
             warm_start_without_cached_inner_for_psi_derivatives(start, has_psi_derivatives);
         let mut inner = inner_blockwise_fit(
@@ -3629,9 +3540,9 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
             rho_current.len(),
             psi_dim,
         )?;
-        Ok::<_, CustomFamilyError>(inner)
+        Ok(inner)
     };
-    let priced = |inner: BlockwiseInnerResult| {
+    let price = |inner: BlockwiseInnerResult| {
         evaluate_custom_family_hyper_internal_shared(
             family,
             specs,
@@ -3645,99 +3556,11 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
             Some(inner),
         )
     };
-    // The penalty roots at this θ, for comparing candidates' penalized objectives (#2954,
-    // gam#3173). One candidate is its own selection.
-    let roots = if candidates.len() > 1 {
-        Some(BlockPenaltyRoots::new(
-            specs,
-            &per_block,
-            options.joint_penalties.as_deref(),
-        )?)
-    } else {
-        None
-    };
-    let mut modes = Vec::with_capacity(candidates.len());
-    let mut penalized_objectives = Vec::with_capacity(candidates.len());
-    let mut rejected_candidates = Vec::with_capacity(candidates.len());
-    let mut every_rejection_is_rho_local = true;
-    for start in candidates {
-        match certified_mode(start.as_ref().map(|start| &start.inner)) {
-            Ok(inner) => {
-                penalized_objectives.push(match roots.as_ref() {
-                    Some(roots) => Some(penalized_objective_at_mode(family, specs, roots, &inner)?),
-                    None => None,
-                });
-                modes.push(Some(inner));
-                rejected_candidates.push(None);
-            }
-            Err(error) => {
-                every_rejection_is_rho_local &= error.is_trial_point_infeasible();
-                penalized_objectives.push(None);
-                modes.push(None);
-                rejected_candidates.push(Some(error.to_string()));
-            }
-        }
-    }
-    let selected = if roots.is_some() {
-        lowest_penalized_index(&penalized_objectives)
-    } else {
-        modes.iter().position(Option::is_some)
-    };
-    let Some((mut selected_candidate, published)) =
-        selected.and_then(|index| Some((index, modes[index].take()?)))
-    else {
-        return Err(mode_profile_exhausted_error(
-            &rejected_candidates,
-            every_rejection_is_rho_local,
-        ));
-    };
-    let mut evaluation = priced(published)?;
-
-    // gam#3173: one start past the saddle, spent only where the published mode's fold record says
-    // the barrier to the next basin is below the correction the Laplace series makes for it
-    // ([`fold_crossing_seed`]). It can only lower the published `f`, and a probe that certifies no
-    // mode discovers nothing.
-    if let Some(roots) = roots.as_ref()
-        && let Some(seed) = fold_crossing_seed(rho_current, &evaluation)
-    {
-        match certified_mode(Some(&seed)) {
-            Ok(crossed) => {
-                penalized_objectives
-                    .push(Some(penalized_objective_at_mode(family, specs, roots, &crossed)?));
-                rejected_candidates.push(None);
-                let probe = penalized_objectives.len() - 1;
-                if lowest_penalized_index(&penalized_objectives) == Some(probe) {
-                    selected_candidate = probe;
-                    evaluation = priced(crossed)?;
-                }
-            }
-            Err(error) => log::debug!(
-                "[mode selection #3173] the start past the saddle certified no mode: {error}"
-            ),
-        }
-    }
-
-    // The one line that shows a basin change between two evaluations at one θ: which start the
-    // rule published, and how far the nearest rival's `f` sat above it (gam#3173). A single
-    // start is its own selection and prices no penalized objective, so it writes no line.
-    if let Some(published) = penalized_objectives[selected_candidate].as_ref() {
-        let runner_up_gap = penalized_objectives
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != selected_candidate)
-            .filter_map(|(_, penalized)| penalized.as_ref().map(|penalized| penalized.value))
-            .reduce(f64::min)
-            .map(|rival| rival - published.value);
-        log::debug!(
-            "[mode selection #3173] exact-joint rho=[{}]: {} of {} start(s) certified a mode; \
-             published start {selected_candidate}, f={:.9e}; runner-up gap {}",
-            join_rho(rho_current),
-            penalized_objectives.iter().flatten().count(),
-            penalized_objectives.len(),
-            published.value,
-            runner_up_gap.map_or_else(|| "none".to_string(), |gap| format!("{gap:.3e}")),
-        );
-    }
+    let PublishedMode {
+        evaluation,
+        start: selected_candidate,
+        refusals,
+    } = evaluate_lowest_mode(family, rho_current, &starts, certify, price)?;
 
     if !matches!(eval_mode, EvalMode::ValueOnly) {
         validate_requested_best_mode_derivatives(
@@ -3755,7 +3578,10 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     Ok(CustomFamilyJointHyperModeSelection {
         result: owned.result,
         selected_candidate,
-        rejected_candidates,
+        rejected_candidates: refusals
+            .iter()
+            .map(|refusal| refusal.as_ref().map(ToString::to_string))
+            .collect(),
         mode: owned.mode,
     })
 }
@@ -3922,6 +3748,7 @@ mod mode_selection_value_tests {
                 active_sets: Vec::new(),
                 log_likelihood: 0.0,
                 penalty_value: 0.0,
+                objective: PenalizedObjective::default(),
                 cycles: 1,
                 converged: inner_converged,
                 terminal_convergence_state: None,
@@ -4471,70 +4298,4 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_owned_shared<
         ),
         mode,
     })
-}
-
-#[cfg(test)]
-mod mode_profile_exhausted_verdict_tests {
-    use super::mode_profile_exhausted_error;
-    use gam_problem::CustomFamilyError;
-
-    /// gam#979. The aggregate of "this theta is infeasible" is "this theta is
-    /// infeasible". `UnsupportedConfiguration` is the variant
-    /// `is_trial_point_infeasible()` answers `false` for, so reporting it here
-    /// tells the seed loop the PROBLEM is unsupported and it aborts the fit —
-    /// which is what killed the large-scale CTN preprocessor 25 minutes in,
-    /// with a certified incumbent already in hand, on a single candidate's
-    /// monotonicity refusal.
-    #[test]
-    fn every_rejection_rho_local_makes_the_profile_rho_local_979() {
-        let rejected = vec![
-            Some("evaluator error: inner solve refused this trial point: h' <= 0".to_string()),
-            Some("inner coefficient solve did not converge".to_string()),
-        ];
-        let error = mode_profile_exhausted_error(&rejected, true);
-        assert!(
-            error.is_trial_point_infeasible(),
-            "a profile whose candidates all refused THIS theta must let the outer \
-             search step away, not abort the fit: {error}"
-        );
-        // The reasons still reach the message; the verdict is what changed.
-        let rendered = error.to_string();
-        assert!(rendered.contains("candidate 0"), "{rendered}");
-        assert!(rendered.contains("candidate 1"), "{rendered}");
-        assert!(rendered.contains("h' <= 0"), "{rendered}");
-    }
-
-    /// The mirror, and the reason this is not simply "always rho-local": a
-    /// structural failure does not become true or false by moving theta, so
-    /// one of them among the candidates keeps the whole profile structural and
-    /// the seed loop stops instead of retrying it at every seed.
-    #[test]
-    fn one_structural_rejection_keeps_the_profile_structural_979() {
-        let rejected = vec![
-            Some("evaluator error: inner solve refused this trial point: h' <= 0".to_string()),
-            Some("evaluator error: block layout is over-parameterized".to_string()),
-        ];
-        let error = mode_profile_exhausted_error(&rejected, false);
-        assert!(
-            !error.is_trial_point_infeasible(),
-            "a structural rejection must not be graded rho-local: {error}"
-        );
-        assert!(matches!(
-            error,
-            CustomFamilyError::UnsupportedConfiguration { .. }
-        ));
-    }
-
-    /// A candidate list with no recorded reason still has to produce a verdict,
-    /// and the type system forces a guess there. The guess is the one
-    /// `CustomFamilyError`'s own `From<String>` documents: trial point, because
-    /// grading a rho-local refusal structural aborts a fit that was fittable
-    /// one rho away, while the reverse only costs a bounded number of cheap
-    /// identical failures.
-    #[test]
-    fn a_reasonless_rejection_defaults_to_the_trial_point_verdict_979() {
-        let error = mode_profile_exhausted_error(&[None], true);
-        assert!(error.is_trial_point_infeasible(), "{error}");
-        assert!(error.to_string().contains("no finite converged result"));
-    }
 }

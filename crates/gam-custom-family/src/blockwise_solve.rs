@@ -1166,67 +1166,6 @@ fn root_term_value(term: &PenaltyRootTerm, beta: ndarray::ArrayView1<'_, f64>) -
                 + squares),
     }
 }
-/// Locate the first non-finite entry in a Hessian and report it as a
-/// canonical "smooth-regularized logdet boundary" error. The same
-/// message is used at every site that refuses to factor or iterate on
-/// a non-finite Hessian — the logdet computation itself, and the
-/// inner-fit entry where exact-Newton block Hessians arrive from the
-/// family. A single canonical phrasing means callers and tests
-/// recognise this as one mathematical event regardless of where it
-/// was caught: a NaN entry is a contract violation against the
-/// family's analytic second derivative, full stop.
-pub(crate) fn smooth_regularized_logdet_hessian_finite_check(
-    matrix: &Array2<f64>,
-    block: Option<usize>,
-) -> Result<(), CustomFamilyError> {
-    let Some((row, col, value)) = matrix
-        .indexed_iter()
-        .find_map(|((row, col), &value)| (!value.is_finite()).then_some((row, col, value)))
-    else {
-        return Ok(());
-    };
-    let block_context = match block {
-        Some(b) => format!(" for block {b}"),
-        None => String::new(),
-    };
-    Err(CustomFamilyError::NumericalFailure { reason: format!(
-        "smooth-regularized logdet Hessian contains non-finite entry at ({row}, {col}): {value}{block_context}"
-    ) })
-}
-
-/// Refuse a single exact-Newton block Hessian carrying a non-finite entry,
-/// using the canonical smooth-regularized logdet boundary message with the
-/// offending block index appended: such an entry is a contract violation, not a
-/// solver contingency to be absorbed by a ridge or a no-op step (gam#1088).
-pub(crate) fn exact_newton_hessian_finite_check(
-    hessian: &SymmetricMatrix,
-    block: usize,
-) -> Result<(), CustomFamilyError> {
-    match hessian {
-        SymmetricMatrix::Dense(matrix) => {
-            smooth_regularized_logdet_hessian_finite_check(matrix, Some(block))?;
-        }
-        SymmetricMatrix::Sparse(matrix) => {
-            let (symbolic, values) = matrix.parts();
-            let col_ptr = symbolic.col_ptr();
-            let row_idx = symbolic.row_idx();
-            for col in 0..matrix.ncols() {
-                let start = col_ptr[col];
-                let end = col_ptr[col + 1];
-                for idx in start..end {
-                    let row = row_idx[idx];
-                    let value = values[idx];
-                    if !value.is_finite() {
-                        return Err(CustomFamilyError::NumericalFailure { reason: format!(
-                            "smooth-regularized logdet Hessian contains non-finite entry at ({row}, {col}): {value} for block {block}"
-                        ) });
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
 
 pub(crate) fn stable_logdet(matrix: &Array2<f64>) -> Result<f64, CustomFamilyError> {
     let mut a = matrix.clone();

@@ -77,8 +77,9 @@ pub(crate) use gam_linalg::matrix::{
     DesignMatrix,
     FiniteSignedWeightsView,
     LinearOperator,
-    SymmetricMatrix,
 };
+#[cfg(test)]
+pub(crate) use gam_linalg::matrix::SymmetricMatrix;
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
 pub(crate) use std::any::Any;
 pub(crate) use std::cell::RefCell;
@@ -145,7 +146,6 @@ mod anchored_continuation;
 mod assembly;
 mod block_spec;
 mod blockwise_solve;
-mod branch_continuation;
 mod covariance;
 mod face_model;
 mod fit;
@@ -171,7 +171,6 @@ pub use self::block_spec::validate_blockspecs;
 pub(crate) use anchored_continuation::*;
 pub use assembly::*;
 pub(crate) use blockwise_solve::*;
-pub(crate) use branch_continuation::*;
 pub(crate) use covariance::*;
 // Covariance helpers that are part of the public flat-namespace API: one consumed
 // by the relocated families (`crate::projected_linear_constraint_stationarity_vector`),

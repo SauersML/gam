@@ -1017,13 +1017,14 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             Some(jeffreys) => &gradient + &jeffreys.term.gradient,
             None => gradient.clone(),
         };
-        let phi_here = match (basis, phi.take()) {
+        let phi_here = match (basis, phi) {
             (None, _) => JointJeffreysValue::default(),
             (Some(_), Some(value)) => value,
             (Some(basis), None) => {
                 custom_family_joint_jeffreys_value(family, &states, specs, &ranges, basis)?
             }
         };
+        phi = basis.map(|_| phi_here);
         let objective = -log_likelihood + penalty.value - phi_here.phi;
         let penalty_score =
             apply_joint_block_penalty(&ranges, &s_lambdas, &beta, joint_bundle);
@@ -1403,7 +1404,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let Some((trial, trial_workspace, trial_penalty, trial_phi, decrease)) = accepted else {
             if resolution_rose {
                 hessian_source = Some(source);
-                phi = basis.map(|_| phi_here);
                 continue;
             }
             reason = Reason::FullyRejectedAtTrustRegionFloor {
@@ -1519,6 +1519,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         active_sets: normalize_active_sets(active_sets),
         log_likelihood,
         penalty_value: penalty.value,
+        objective: PenalizedObjective::new(
+            log_likelihood,
+            total_n,
+            &penalty,
+            phi.unwrap_or_default(),
+        ),
         cycles,
         converged,
         terminal_convergence_state: terminal,

@@ -184,30 +184,6 @@ impl FaceModel {
         }
     }
 
-    /// The largest Euclidean length rounding alone can give Newton's step on the face,
-    /// for a right-hand side known to within `rhs_band` per coordinate: with `W = D^{-1/2}V`
-    /// the step is `WΓ⁻¹Wᵀrhs`, so coordinate `j` moves by at most
-    /// `Σ_k |w_jk| Σ_i |w_ik| band_i / γ_k` for any signs of the errors. The step takes no
-    /// part of a null mode. A negative one leaves no Newton step to resolve, and the
-    /// length is infinite.
-    pub(crate) fn step_resolution(&self, rhs_band: &Array1<f64>) -> f64 {
-        let spectrum = &self.spectrum;
-        if spectrum.has_resolvable_negative_curvature() {
-            return f64::INFINITY;
-        }
-        let modes = spectrum.evecs.mapv(f64::abs);
-        let mut amplitudes = modes.t().dot(&(rhs_band * &spectrum.d_inv_sqrt));
-        for (amplitude, &gamma) in amplitudes.iter_mut().zip(&spectrum.gamma) {
-            *amplitude = if gamma > spectrum.numerical_floor {
-                *amplitude / gamma
-            } else {
-                0.0
-            };
-        }
-        let image = modes.dot(&amplitudes) * &spectrum.d_inv_sqrt;
-        image.dot(&image).sqrt()
-    }
-
     fn reduction(&self, delta: &Array1<f64>) -> f64 {
         joint_quadratic_predicted_reduction(&self.rhs, &self.curvature_along(delta), delta)
     }
@@ -583,15 +559,12 @@ mod tests {
             let beta = Array1::zeros(rhs.len());
             let model = FaceModel::new(hessian, rhs, &Array1::ones(beta.len()), &beta, None)
                 .expect("model");
-            let step = model.step(&beta, None, f64::INFINITY).expect("step");
-            (step, model.step_resolution(&array![1e-9, 1e-9]))
+            model.step(&beta, None, f64::INFINITY).expect("step")
         };
-        let (step, resolution) = free(array![[1.0, 1.0], [1.0, 1.0]], array![3.0, 1.0]);
+        let step = free(array![[1.0, 1.0], [1.0, 1.0]], array![3.0, 1.0]);
         assert_close(&step, &[1.0, 1.0], 1e-12);
-        assert!((resolution / (0.5 * 2.0_f64.sqrt() * 1e-9) - 1.0).abs() < 1e-6, "{resolution}");
-        let (step, resolution) = free(array![[3.0, 0.0], [0.0, -2.0]], array![3.0, 2.0]);
+        let step = free(array![[3.0, 0.0], [0.0, -2.0]], array![3.0, 2.0]);
         assert_close(&step, &[1.0, 1.0], 1e-12);
-        assert_eq!(resolution, f64::INFINITY);
 
         let set = walls(array![[1.0]], array![1.0]);
         let beta = array![1.5];

@@ -32,6 +32,7 @@ fn filed_warm_start_retains_no_joint_workspace_2996() {
         }],
         terminal_working_sets: None,
         terminal_likelihood_score: None,
+        objective: PenalizedObjective::default(),
         active_sets: vec![None],
         log_likelihood: 0.0,
         penalty_value: 0.0,

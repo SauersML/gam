@@ -37,10 +37,9 @@ pub(crate) fn outerobjectivegradienthessian<F: CustomFamily + Clone + Send + Syn
     ))
 }
 
-/// One outer evaluation solved directly from one seed and priced in `eval_mode`, with no
-/// continuation and no other start. Production evaluations publish the mode the gam#3173 rule
-/// selects among their starts ([`evaluate_on_branch`]); tests that price the criterion at a mode
-/// they chose use this.
+/// One outer evaluation solved from one seed and priced in `eval_mode`. Production evaluations
+/// publish the lowest mode among several starts ([`evaluate_lowest_mode`], gam#3173); tests that
+/// price the criterion at a mode they chose use this.
 pub(crate) fn outerobjectivegradienthessian_internal<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(

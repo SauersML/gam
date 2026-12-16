@@ -2355,7 +2355,7 @@ pub(crate) fn rank_reduce_preserves_full_rank_matrix() {
 }
 
 /// gam#1088. A NaN in an exact-Newton block Hessian breaks the family's own contract. The
-/// block's Newton model refuses it by name before it takes a step on it.
+/// solve refuses it by name before it takes a step on it.
 #[test]
 pub(crate) fn a_constrained_block_refuses_a_non_finite_hessian_by_name_1088() {
     let spec = ParameterBlockSpec {
@@ -2371,12 +2371,12 @@ pub(crate) fn a_constrained_block_refuses_a_non_finite_hessian_by_name_1088() {
         stacked_design: None,
         stacked_offset: None,
     };
-    let refusal = single_block_simplified_newton_corrections(
+    let refusal = inner_blockwise_fit(
         &OneBlockConstrainedNaNHessianFamily,
         &[spec],
         &[Array1::zeros(0)],
         &BlockwiseFitOptions::default(),
-        &[array![0.0]],
+        None,
     )
     .err()
     .expect("a NaN Hessian has no Newton step");

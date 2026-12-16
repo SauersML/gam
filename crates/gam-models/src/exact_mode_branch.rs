@@ -90,8 +90,7 @@ impl OuterWalkSignals {
 /// The anchor is the evaluation's INCUMBENT start, not its only one. A driver
 /// that publishes through `evaluate_custom_family_joint_hyper_best_mode_shared`
 /// has that start completed there with the fit's fixed start, and the certified
-/// mode with the lowest penalized objective `f` is published (gam#3173,
-/// `joint_mode_starts` in gam-custom-family). Without that completion the anchor
+/// mode with the lowest penalized objective `f` is published (gam#3173). Without that completion the anchor
 /// alone names the basin: an outer walk that follows a mode into its saddle-node
 /// fold prices `½log σ → −∞` at a `θ` that no longer moves, with no lower mode to
 /// hand over to, and the search does not terminate (gam#3173, gam#3209,
