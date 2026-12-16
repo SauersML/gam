@@ -5935,18 +5935,6 @@ impl UnifiedFitResult {
             .filter(|_| !self.at_zero_dispersion_boundary())
     }
 
-    /// Replace the criterion with the value a later outer solve produced at
-    /// this same fit.
-    ///
-    /// Sets both faces of the objective at once: the constructor requires them
-    /// to be present or absent together, and two independent setters would let
-    /// a caller satisfy one and not the other on an already-built result, where
-    /// nothing re-validates.
-    pub fn set_criterion(&mut self, value: Option<f64>) {
-        self.reml_score = value;
-        self.penalized_objective = value;
-    }
-
     /// Shift the criterion by an additive constant — a response-rescaling
     /// Jacobian, a normalizer, any term that moves the objective without
     /// re-solving it.
