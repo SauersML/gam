@@ -490,6 +490,7 @@ jobs:
           path: release-src
           sparse-checkout: |
             scripts/release_footprint.py
+            scripts/wheel_smoke.py
           sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v5
         with:
@@ -501,6 +502,12 @@ jobs:
           merge-multiple: true
       - name: Show what will be uploaded
         run: ls -la dist
+      # A build job that GitHub never gives a machine ends without failing the jobs
+      # that need it, so the job results above don't prove that every wheel is here.
+      - name: Refuse an incomplete set
+        env:
+          SCOPE: ${{ inputs.scope }}
+        run: python release-src/scripts/wheel_smoke.py complete dist --scope "$SCOPE"
       - name: Install twine
         run: python -m pip install --upgrade twine
       # PyPI renders the long description and validates the metadata only at

@@ -30,6 +30,11 @@ pyGAM audit):
     built. The Python versions come from the trove classifiers in
     pyproject.toml, so the versions the package advertises and the versions
     CI installs it on cannot drift apart.
+
+``complete``
+    Refuse a directory that is not one source package plus one wheel for each
+    family of the scope, all of one version. The upload runs it last: a build
+    job that never got a machine leaves no file and need not fail its workflow.
 """
 
 from __future__ import annotations
@@ -48,16 +53,17 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PYPROJECT = ROOT / "pyproject.toml"
 
 # One entry per wheel artifact pypi-wheels.yml uploads (`wheels-<family>`):
-# the runner that can execute it, and for musl families the Alpine image the
-# check runs in (a glibc runner cannot load a musllinux extension).
+# the runner that can execute it, for musl families the Alpine image the
+# check runs in (a glibc runner cannot load a musllinux extension), and the
+# pattern of the platform tag in the wheel's name.
 FAMILIES: dict[str, dict[str, object]] = {
-    "linux-x86_64": {"runner": "ubuntu-24.04", "musl": False},
-    "linux-aarch64": {"runner": "ubuntu-24.04-arm", "musl": False},
-    "musllinux-x86_64": {"runner": "ubuntu-24.04", "musl": True},
-    "musllinux-aarch64": {"runner": "ubuntu-24.04-arm", "musl": True},
-    "macos-x86_64": {"runner": "macos-15-intel", "musl": False},
-    "macos-aarch64": {"runner": "macos-15", "musl": False},
-    "windows-x64": {"runner": "windows-latest", "musl": False},
+    "linux-x86_64": {"runner": "ubuntu-24.04", "musl": False, "tag": r"manylinux.*_x86_64"},
+    "linux-aarch64": {"runner": "ubuntu-24.04-arm", "musl": False, "tag": r"manylinux.*_aarch64"},
+    "musllinux-x86_64": {"runner": "ubuntu-24.04", "musl": True, "tag": r"musllinux.*_x86_64"},
+    "musllinux-aarch64": {"runner": "ubuntu-24.04-arm", "musl": True, "tag": r"musllinux.*_aarch64"},
+    "macos-x86_64": {"runner": "macos-15-intel", "musl": False, "tag": r"macosx_.*_x86_64"},
+    "macos-aarch64": {"runner": "macos-15", "musl": False, "tag": r"macosx_.*_arm64"},
+    "windows-x64": {"runner": "windows-latest", "musl": False, "tag": r"win_amd64"},
 }
 
 # The pypi-wheels.yml `scope` input names which families a run builds.
@@ -130,6 +136,25 @@ def build_matrix(families: list[str], project: dict) -> dict[str, list[dict[str,
                 }
             )
     return {"include": include}
+
+
+# -------------------------------------------------------------------- complete
+def incomplete_set(names: list[str], scope: str) -> list[str]:
+    """What keeps these file names from being the whole upload of a scope."""
+    problems = []
+    expected = {"source package": r"gamfit-([^-]+)\.tar\.gz"}
+    for family in SCOPES[scope]:
+        expected[f"{family} wheel"] = rf"gamfit-([^-]+)-[^-]+-[^-]+-{FAMILIES[family]['tag']}\.whl"
+    versions, unexpected = set(), set(names)
+    for what, pattern in expected.items():
+        found = [match for name in names if (match := re.fullmatch(pattern, name))]
+        if len(found) != 1:
+            problems.append(f"expected one {what}, found {len(found)}")
+        versions |= {match[1] for match in found}
+        unexpected -= {match[0] for match in found}
+    if len(versions) > 1:
+        problems.append(f"files of several versions: {sorted(versions)}")
+    return problems + [f"unexpected file {name}" for name in sorted(unexpected)]
 
 
 # --------------------------------------------------------------------- metadata
@@ -326,10 +351,18 @@ def main(argv: list[str] | None = None) -> None:
     selector = matrix_parser.add_mutually_exclusive_group(required=True)
     selector.add_argument("--scope", choices=sorted(SCOPES))
     selector.add_argument("--families", nargs="+", choices=sorted(FAMILIES))
+    complete_parser = sub.add_parser("complete", help="refuse a directory that is not the whole upload of a scope")
+    complete_parser.add_argument("dist", type=pathlib.Path)
+    complete_parser.add_argument("--scope", choices=sorted(SCOPES), required=True)
     args = parser.parse_args(argv)
 
     if args.command == "run":
         run(args.wheel_dir, args.resolution)
+    elif args.command == "complete":
+        problems = incomplete_set([path.name for path in args.dist.iterdir()], args.scope)
+        if problems:
+            raise SystemExit("\n".join([f"{args.dist} is not a complete {args.scope} release:", *problems]))
+        print(f"{args.dist} holds the source package and {len(SCOPES[args.scope])} wheels")
     elif args.command == "check":
         check()
     else:

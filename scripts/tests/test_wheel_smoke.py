@@ -18,6 +18,42 @@ EXT = [".cpython-312-x86_64-linux-gnu.so", ".abi3.so", ".so"]
 DIST_INFO = "gamfit-0.1.276.dist-info"
 
 
+class CompleteSetTests(unittest.TestCase):
+    FULL = [
+        "gamfit-0.1.277.tar.gz",
+        "gamfit-0.1.277-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "gamfit-0.1.277-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+        "gamfit-0.1.277-cp310-abi3-musllinux_1_2_x86_64.whl",
+        "gamfit-0.1.277-cp310-abi3-musllinux_1_2_aarch64.whl",
+        "gamfit-0.1.277-cp310-abi3-macosx_10_12_x86_64.whl",
+        "gamfit-0.1.277-cp310-abi3-macosx_11_0_arm64.whl",
+        "gamfit-0.1.277-cp310-abi3-win_amd64.whl",
+    ]
+
+    def test_the_whole_set_of_each_scope_passes(self):
+        self.assertEqual(wheel_smoke.incomplete_set(self.FULL, "full"), [])
+        self.assertEqual(wheel_smoke.incomplete_set(self.FULL[:5], "linux"), [])
+        self.assertEqual(wheel_smoke.incomplete_set(self.FULL[:2], "x86"), [])
+
+    def test_each_missing_file_is_named(self):
+        for missing in self.FULL:
+            names = [name for name in self.FULL if name != missing]
+            self.assertEqual(len(wheel_smoke.incomplete_set(names, "full")), 1, missing)
+        without_mac = [name for name in self.FULL if "arm64" not in name]
+        self.assertEqual(wheel_smoke.incomplete_set(without_mac, "full"), ["expected one macos-aarch64 wheel, found 0"])
+
+    def test_a_second_wheel_a_stray_file_and_a_second_version_are_refused(self):
+        second = "gamfit-0.1.277-cp314-cp314t-win_amd64.whl"
+        self.assertIn("expected one windows-x64 wheel, found 2", wheel_smoke.incomplete_set([*self.FULL, second], "full"))
+        self.assertEqual(wheel_smoke.incomplete_set([*self.FULL, "notes.txt"], "full"), ["unexpected file notes.txt"])
+        mixed = [name.replace("277-cp310-abi3-win", "276-cp310-abi3-win") for name in self.FULL]
+        self.assertEqual(wheel_smoke.incomplete_set(mixed, "full"), ["files of several versions: ['0.1.276', '0.1.277']"])
+
+    def test_the_upload_runs_it_before_twine_uploads(self):
+        workflow = (ROOT / ".github/workflows/pypi-wheels.yml").read_text()
+        self.assertLess(workflow.index("wheel_smoke.py complete dist"), workflow.index("twine upload"))
+
+
 class PyprojectMatrixTests(unittest.TestCase):
     def setUp(self):
         self.project = wheel_smoke._pyproject()["project"]
