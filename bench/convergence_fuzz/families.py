@@ -427,10 +427,9 @@ def scale_z(record: dict[str, Any]) -> float | None:
 
 def refused_constant_response(record: dict[str, Any]) -> bool:
     """Whether the rep's draw has a constant response (a binomial at the edge
-    regime can draw no events at all) and the fit refused it as an invalid
-    configuration. There the maximum-likelihood mean sits on the boundary, so
+    regime can draw no events at all) and the fit refused the data. There the maximum-likelihood mean sits on the boundary, so
     the typed refusal is the correct outcome, not a failure."""
-    if record.get("error_types", {}).get("fit") != "InvalidConfigurationError":
+    if record.get("error_types", {}).get("fit") != "DataError":
         return False
     label, regime = str(record["family"]), str(record["case"])
     y = draw(label, int(record["n"]), regime, int(record["seed"])).train["y"]
