@@ -988,8 +988,8 @@ mod block_penalty_roots_tests {
 
     /// Two penalties with the disjoint ranges of 18 and 2 rotated directions, moving as `1 + 4ψ`
     /// and `1 + 2ψ`: at every strength the derivatives of `log|S_λ|₊` at `ψ = 0` are `4·18 + 2·2`
-    /// and `−(4²·18 + 2²·2)`. The band is the rounding of the assembled `∂S_λ/∂ψ`, which the ratio
-    /// of the strengths magnifies.
+    /// and `−(4²·18 + 2²·2)`. The ratio of the strengths magnifies the rounding of the assembled
+    /// `∂S_λ/∂ψ`, and its square root that of the roots.
     #[test]
     fn the_pseudologdet_of_a_block_keeps_every_penalized_mode() {
         let width = 20;
@@ -1012,9 +1012,11 @@ mod block_penalty_roots_tests {
             let logdet = &roots.pseudologdets().expect("block log-determinant")[0];
             let moved = &penalties[0] * (4.0 * f64::exp(bend))
                 + &penalties[1] * (2.0 * f64::exp(shrink));
-            let band = 1e-10 + 100.0 * f64::EPSILON * f64::abs(bend - shrink).exp();
+            let ratio = f64::abs(bend - shrink).exp();
+            let band = 1e-10 + 100.0 * f64::EPSILON * ratio;
+            let root_band = 1e-9 + 1000.0 * f64::EPSILON * ratio.sqrt();
             for (name, found, exact, band) in [
-                ("value", logdet.value(), 18.0 * bend + 2.0 * shrink, band),
+                ("value", logdet.value(), 18.0 * bend + 2.0 * shrink, root_band),
                 ("first derivative", logdet.tau_gradient_component(&moved), 76.0, band),
                 (
                     "second derivative",
