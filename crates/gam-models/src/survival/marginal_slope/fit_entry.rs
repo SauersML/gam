@@ -144,8 +144,15 @@ fn solve_once(
     };
     let (problem, pilot) =
         SurvivalFitProblem::new(data, spec, kappa_options, compression_design, chosen_law)?;
+    // A fresh fit starts at the pooled baseline where the data have one, else at the pilot.
+    let start = match pooled_baseline_start(&problem.spec, &problem.marginal_design)
+        .map_err(FitFailure::numerical)?
+    {
+        Some([time, marginal]) => [time, marginal, Array1::zeros(pilot[2].len())],
+        None => pilot,
+    };
     let solved =
-        SurvivalFitSearch::new(&problem, data, options, kappa_options, hints, pilot).solve();
+        SurvivalFitSearch::new(&problem, data, options, kappa_options, hints, start).solve();
     let n = problem.spec.age_entry.len();
     let elapsed = started.elapsed().as_secs_f64();
     let mut solved = solved.inspect_err(|error| {

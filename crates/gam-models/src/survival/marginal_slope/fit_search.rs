@@ -8,7 +8,7 @@ use crate::exact_mode_branch::{ExactCoefficientModeBranch, OuterWalkSignals};
 use crate::fit_orchestration::FitFailure;
 use std::cell::Cell;
 
-/// Installs the one-step pilot's `[time, marginal, slope]` coefficients into each
+/// Installs a fresh fit's start, its `[time, marginal, slope]` coefficients, into each
 /// of those blocks `hints` does not already carry, and returns which it seeded.
 ///
 /// At the default `g = 0` the slope block has no curvature, and the objective is
@@ -16,14 +16,14 @@ use std::cell::Cell;
 /// zero can leave the inner solve stalled or in another basin (gam#808, gam#2627). A
 /// re-solve carries its converged fit's mode, the nearby problem's operating point,
 /// which is kept (gam#2926). A seed that is not finite is not installed.
-pub(super) fn seed_uncarried_blocks(hints: &mut ThetaHints, pilot: [Array1<f64>; 3]) -> [bool; 3] {
+pub(super) fn seed_uncarried_blocks(hints: &mut ThetaHints, start: [Array1<f64>; 3]) -> [bool; 3] {
     let slots = [
         &mut hints.time_beta,
         &mut hints.marginal_beta,
         &mut hints.slope_beta,
     ];
     let mut seeded = [false; 3];
-    for ((slot, seed), seeded) in slots.into_iter().zip(pilot).zip(&mut seeded) {
+    for ((slot, seed), seeded) in slots.into_iter().zip(start).zip(&mut seeded) {
         if slot.is_none() && seed.iter().all(|v| v.is_finite()) {
             *slot = Some(seed);
             *seeded = true;
@@ -59,7 +59,7 @@ impl<'a> SurvivalFitSearch<'a> {
         options: &'a BlockwiseFitOptions,
         kappa_options: &'a SpatialLengthScaleOptimizationOptions,
         re_solve_hints: Option<ThetaHints>,
-        pilot: [Array1<f64>; 3],
+        start: [Array1<f64>; 3],
     ) -> Self {
         // The outer optimizer's own validity rule: a cached entry it would refuse is
         // no seed, and skipping the pilot for it would leave the search without one.
@@ -75,9 +75,9 @@ impl<'a> SurvivalFitSearch<'a> {
             });
         let pilot_is_moot = Cell::new(cached || re_solve_hints.is_some());
         let mut hints = re_solve_hints.unwrap_or_default();
-        let seeded = seed_uncarried_blocks(&mut hints, pilot);
+        let seeded = seed_uncarried_blocks(&mut hints, start);
         log::debug!(
-            "[survival-marginal-slope/pilot] the one-step pilot seeded [time, marginal, slope]={seeded:?}"
+            "[survival-marginal-slope/start] the start seeded [time, marginal, slope]={seeded:?}"
         );
         Self {
             problem,
