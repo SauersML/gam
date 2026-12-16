@@ -911,14 +911,24 @@ pub fn expm1_minus_x(x: f64) -> f64 {
 /// cancels. Beyond it `ln_1p` is accurate on its own.
 #[inline]
 pub fn log1p_minus_x(x: f64) -> f64 {
+    ln_1p_and_remainder(x).1
+}
+
+/// `(ln(1 + x), ln(1 + x) − x)` for one logarithm or one series; see
+/// [`log1p_minus_x`]. In the series branch the remainder is at most `0.4 |x|`, so
+/// adding it to `x` is accurate.
+#[inline]
+pub fn ln_1p_and_remainder(x: f64) -> (f64, f64) {
     if x.is_nan() || x == f64::INFINITY {
-        return -x;
+        return (x, -x);
     }
     if x.abs() > 0.5 {
-        return x.ln_1p() - x;
+        let log = x.ln_1p();
+        return (log, log - x);
     }
     let u = x / (2.0 + x);
-    -u * (x - 2.0 * atanh_excess(u * u))
+    let remainder = -u * (x - 2.0 * atanh_excess(u * u));
+    (x + remainder, remainder)
 }
 
 /// `atanh(√z)/√z − 1 = Σ_{j≥1} z^j/(2j + 1)` for `0 ≤ z ≤ 1/9`.
@@ -926,7 +936,9 @@ pub fn log1p_minus_x(x: f64) -> f64 {
 /// Every term is positive. The terms past `j = 16` add at most
 /// `z^17/(35(1 − z))`, below half a unit roundoff of the sum, which is at least
 /// `z/3`. The sixteen kept terms are summed in Estrin's order, whose dependency
-/// chain is four steps long where Horner's is sixteen.
+/// chain is four steps long where Horner's is sixteen. Up to `z = 1/81` the
+/// terms past `j = 8` add at most `z^9/(19(1 − z))`, again below half a unit
+/// roundoff, and are left out.
 #[inline(always)]
 pub(crate) fn atanh_excess(z: f64) -> f64 {
     const TERMS: [f64; 16] = {
@@ -944,7 +956,11 @@ pub(crate) fn atanh_excess(z: f64) -> f64 {
     let pair = |i: usize| TERMS[i] + TERMS[i + 1] * z;
     let quad = |i: usize| pair(i) + pair(i + 2) * z2;
     let octet = |i: usize| quad(i) + quad(i + 4) * z4;
-    z * (octet(0) + octet(8) * z8)
+    if z <= 1.0 / 81.0 {
+        z * octet(0)
+    } else {
+        z * (octet(0) + octet(8) * z8)
+    }
 }
 
 /// The nonconstant Taylor terms of exprel for finite `|x| <= 1/2`.

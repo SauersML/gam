@@ -467,8 +467,8 @@ pub fn stirling_gap_stack(x: f64, orders: usize) -> (f64, [f64; 5]) {
 ///   `t⁽⁵⁾ = −6 p² s (2v² + p + 2v′²)`, each one product of positive terms.
 ///
 /// Below `x = 1`, where `u²` leaves the series' range, `t` and `t′` are formed from
-/// `ln(1 + 1/x) = ln(1 + x) − ln x` itself (finite down to the smallest subnormal
-/// `x`). Next to `x = 1` that `t` cancels to a twenty-fifth of its terms, which costs
+/// `ln(1 + 1/x) = −ln(x v′)` itself (finite down to the smallest subnormal `x`).
+/// Next to `x = 1` that `t` cancels to a twenty-fifth of its terms, which costs
 /// `r` about 15 ulps there; the derivatives' `1/(2x)` keeps them to a few.
 ///
 /// From the asymptotic switch on, `r` is its Bernoulli series. The derivatives of
@@ -491,7 +491,7 @@ fn binet_walk(x: f64, orders: usize) -> (f64, [f64; STACK_ORDERS]) {
         let product = near * far;
         let sum = near + far;
         let (step, slope) = if shifted < 1.0 {
-            let log_ratio = shifted.ln_1p() - shifted.ln();
+            let log_ratio = -(shifted * far).ln();
             ((shifted + 0.5) * log_ratio - 1.0, 0.5 * sum - log_ratio)
         } else {
             let u = 1.0 / (shifted + next);

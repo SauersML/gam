@@ -22,7 +22,7 @@ use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, TermCollectionDesign, TermCollectionSpec,
 };
 use gam_row_macros::row_program;
-use gam_math::special::{log1p_minus_x, stirling_gap};
+use gam_math::special::{ln_1p_and_remainder, log1p_minus_x, stirling_gap};
 use ndarray::{Array1, Array2, s};
 use statrs::function::gamma::ln_gamma;
 
@@ -677,11 +677,13 @@ fn beta_divergence(yi: f64, mu: f64, one_minus_mu: f64) -> f64 {
 #[inline]
 fn beta_divergence_stack(yi: f64, mu: f64, one_minus_mu: f64) -> [f64; 5] {
     let (t, s) = beta_divergence_ratios(yi, mu, one_minus_mu);
+    let (log_mean_ratio, mean_remainder) = ln_1p_and_remainder(t);
+    let (log_complement_ratio, complement_remainder) = ln_1p_and_remainder(s);
     let inverse_mean = 1.0 / mu;
     let inverse_complement = 1.0 / one_minus_mu;
     [
-        beta_divergence(yi, mu, one_minus_mu),
-        s.ln_1p() - t.ln_1p(),
+        -mu * mean_remainder - one_minus_mu * complement_remainder,
+        log_complement_ratio - log_mean_ratio,
         inverse_mean * inverse_complement,
         inverse_complement * inverse_complement - inverse_mean * inverse_mean,
         2.0 * (inverse_mean * inverse_mean * inverse_mean
