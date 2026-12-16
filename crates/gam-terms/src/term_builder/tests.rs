@@ -3898,6 +3898,71 @@ fn a_three_way_interaction_is_coded_by_its_two_way_parents() {
     assert_eq!(slopes("y ~ x + g + h + x:g + x:h + x:g:h"), 2);
 }
 
+/// Data rarely hold every combination of two factors, and a control group has dose 0. Such a
+/// cell used to get a column of zeros, and the whole fit was refused for it.
+#[test]
+fn a_cell_the_data_say_nothing_about_gets_no_column() {
+    let column = |name: &str, levels: &[&str]| SchemaColumn {
+        name: name.into(),
+        kind: if levels.is_empty() { ColumnKindTag::Continuous } else { ColumnKindTag::Categorical },
+        levels: levels.iter().map(|level| level.to_string()).collect(),
+    };
+    let columns = vec![
+        column("dose", &[]),
+        column("g", &["control", "low", "high"]),
+        column("h", &["f", "m"]),
+        column("y", &[]),
+    ];
+    // `without` is the combination of `g` and `h` that never occurs.
+    let data = |without: (usize, usize)| {
+        let rows: Vec<f64> = (0..60)
+            .map(|i| (i, i % 3, (i / 3) % 2))
+            .filter(|&(_, g, h)| (g, h) != without)
+            .flat_map(|(i, g, h)| [(g * (1 + i % 5)) as f64, g as f64, h as f64, (i as f64).sin()])
+            .collect();
+        Dataset {
+            headers: columns.iter().map(|column| column.name.clone()).collect(),
+            values: Array2::from_shape_vec((rows.len() / 4, 4), rows).expect("rectangular data"),
+            column_kinds: columns.iter().map(|column| column.kind).collect(),
+            schema: DataSchema { columns: columns.clone() },
+        }
+    };
+    for (formula, without, wanted, silent) in [
+        ("y ~ g*h", (2, 1), vec!["g:h:low:m"], "`high:m`"),
+        ("y ~ g:h", (2, 1), vec!["g:h:control:m", "g:h:low:f", "g:h:low:m", "g:h:high:f"], "`high:m`"),
+        // Without `control:f` the intercept has `control:m`.
+        ("y ~ g:h", (0, 0), vec!["g:h:low:f", "g:h:low:m", "g:h:high:f", "g:h:high:m"], "`control:f`"),
+        ("y ~ g + dose:g", (2, 1), vec!["dose:g:low", "dose:g:high"], "`control`"),
+    ] {
+        let ds = data(without);
+        let parsed = parse_formula(formula).expect("parse");
+        let mut notes = crate::fit_notes::FitNotes::default();
+        let terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut notes)
+            .unwrap_or_else(|error| panic!("`{formula}`: {error}"));
+        let names: Vec<&str> = terms.linear_terms.iter().map(|term| term.name.as_str()).collect();
+        assert_eq!(names, wanted, "`{formula}` without {without:?}");
+        assert!(
+            notes.advisories.iter().any(|note| note.contains(silent)),
+            "`{formula}` names what it left out: {notes:?}"
+        );
+        crate::smooth::build_term_collection_design(ds.values.view(), &terms)
+            .unwrap_or_else(|error| panic!("`{formula}`: {error}"));
+    }
+    let whole = parse_formula("y ~ g*h").expect("parse");
+    let complete = data((9, 9));
+    let mut notes = crate::fit_notes::FitNotes::default();
+    build_termspec(&whole.terms, &complete, &complete.column_map(), &mut notes).expect("build");
+    assert!(notes.advisories.is_empty(), "every combination occurs: {notes:?}");
+    let nothing = parse_formula("y ~ dose:zero").expect("parse");
+    let mut zero = data((2, 1));
+    zero.headers[3] = "zero".into();
+    zero.schema.columns[3].name = "zero".into();
+    zero.values.column_mut(3).fill(0.0);
+    let error = build_termspec(&nothing.terms, &zero, &zero.column_map(), &mut Vec::new())
+        .expect_err("a product that is zero everywhere has no effect to fit");
+    assert!(error.to_string().contains("is zero in every row"), "{error}");
+}
+
 #[test]
 fn categorical_by_categorical_interaction_expands_full_cross_cells() {
     // `y ~ f:g` is an INTERACTION-ONLY factor-by-factor model: neither `f`

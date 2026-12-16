@@ -14,6 +14,10 @@ ordinary linear atoms:
 - `x/z` expands to `x + x:z`.
 - `(x + z + w)^2` expands all non-empty interactions up to order 2.
 
+A factor splits an interaction into one coefficient per level, or per
+combination of levels of several factors. A combination without rows, or one
+whose rows all have `x = 0` in `x:g`, gets none. The fit warns and names it.
+
 Function-call terms such as `s(x)` are opaque to those operators; use
 multivariate smooths (`s(x1, x2)`, `matern(...)`, `duchon(...)`),
 intrinsic sphere smooths (`sphere(lat, lon)`), and tensor-product

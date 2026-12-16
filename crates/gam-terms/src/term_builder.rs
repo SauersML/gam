@@ -429,8 +429,24 @@ fn linear_term(
 struct InteractionFactor {
     col: usize,
     levels: Vec<(u64, String)>,
-    reference: u64,
     coded_against_reference: bool,
+}
+
+/// The combinations of levels in whose rows the numeric columns are not all zero. No other
+/// combination has an effect that the data could tell.
+fn observed_cells(
+    ds: &Dataset,
+    factors: &[InteractionFactor],
+    numeric_cols: &[usize],
+) -> BTreeSet<Vec<u64>> {
+    ds.values
+        .rows()
+        .into_iter()
+        .filter(|row| numeric_cols.iter().all(|col| row[*col] != 0.0))
+        .map(|row| {
+            factors.iter().map(|factor| gam_data::canonical_level_bits(row[factor.col])).collect()
+        })
+        .collect()
 }
 
 pub fn build_termspec(
@@ -777,12 +793,12 @@ pub fn build_termspec(
                         continue;
                     }
                     let mut levels = encoded_levels_for_column(ds, col);
-                    let Some(&(reference, _)) = levels.first() else {
+                    if levels.is_empty() {
                         return Err(TermBuilderError::incompatible_config(format!(
                             "interaction `{}` references categorical column `{var}` with no usable levels",
                             vars.join(":")
                         )));
-                    };
+                    }
                     let coded_against_reference = levels.len() > 1 && parent_present(var);
                     if coded_against_reference {
                         levels.remove(0);
@@ -790,7 +806,6 @@ pub fn build_termspec(
                     factors.push(InteractionFactor {
                         col,
                         levels,
-                        reference,
                         coded_against_reference,
                     });
                 }
@@ -809,21 +824,44 @@ pub fn build_termspec(
                         })
                         .collect();
                 }
+                let observed = observed_cells(ds, &factors, &numeric_cols);
+                let (mut cells, unseen): (Vec<_>, Vec<_>) = cells.into_iter().partition(|cell| {
+                    observed.contains(&cell.iter().map(|(_, bits, _)| *bits).collect::<Vec<_>>())
+                });
+                if cells.is_empty() {
+                    return Err(TermBuilderError::degenerate_data(format!(
+                        "interaction `{label}` is zero in every row, so the data say nothing \
+                         about its effect; drop the term or check the data"
+                    )));
+                }
+                if !unseen.is_empty() {
+                    const NAMED: usize = 5;
+                    let mut names: Vec<String> = unseen
+                        .iter()
+                        .take(NAMED)
+                        .map(|cell| {
+                            let levels: Vec<&str> =
+                                cell.iter().map(|(_, _, level)| level.as_str()).collect();
+                            format!("`{}`", levels.join(":"))
+                        })
+                        .collect();
+                    if unseen.len() > NAMED {
+                        names.push(format!("{} more", unseen.len() - NAMED));
+                    }
+                    inference_notes.advise(format!(
+                        "`{label}` has no effect at {}: no row of the data could tell it. A \
+                         prediction there uses the other terms alone",
+                        names.join(", ")
+                    ));
+                }
                 // Indicators of all cells sum to the constant, which stays in the
-                // intercept: the cell of the reference levels then has no column.
-                if numeric_cols.is_empty() {
-                    if constant_spanning_term.is_none()
-                        && factors.iter().all(|factor| !factor.coded_against_reference)
-                    {
-                        constant_spanning_term = Some(format!("interaction `{label}`"));
-                    }
-                    if factors.iter().any(|factor| !factor.coded_against_reference) {
-                        cells.retain(|cell| {
-                            cell.iter()
-                                .zip(&factors)
-                                .any(|((_, bits, _), factor)| *bits != factor.reference)
-                        });
-                    }
+                // intercept: the first cell then has no column.
+                if numeric_cols.is_empty()
+                    && factors.iter().all(|factor| !factor.coded_against_reference)
+                {
+                    constant_spanning_term
+                        .get_or_insert_with(|| format!("interaction `{label}`"));
+                    cells.remove(0);
                 }
                 for cell in cells {
                     let mut name = label.clone();

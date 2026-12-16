@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **`y ~ g*h` fits when a combination of levels has no rows.** Such a combination, or a control group
+  with dose 0 in `y ~ g + dose:g`, got a column of zeros, and the whole fit was refused for it. It now
+  gets no coefficient, and a warning names it.
+
 - **The basis check of a `by=` smooth looks at the curve that is fitted.** It looked for structure in
   the covariate alone, so the misfit of one level of `s(x, by=g)` was reported for every level, and
   what `s(x, by=z)` lacked was hardly seen where `z` varies around zero.
