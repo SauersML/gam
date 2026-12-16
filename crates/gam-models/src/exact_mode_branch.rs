@@ -3,17 +3,20 @@ use ndarray::Array1;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// The two outer-walk events a coefficient-mode branch reads from its driver.
+/// What a coefficient-mode branch and its driver tell each other about the outer walk.
 ///
 /// `accepted_steps` is advanced by the optimizer's accept observer on every outer
 /// step it accepts, through `OuterProblem::with_stuck_stall_cold_reeval_signal`
 /// (#2613, #2668). `walk_resets` is advanced by the objective's reset, which the
-/// driver fires before each seed's walk and before terminal certification. It is
-/// `pub` because the `pub` spatial exact-joint drivers take it as a parameter.
+/// driver fires before each seed's walk and before terminal certification.
+/// `mode_was_followed` is the branch's answer: whether the latest evaluation solved its
+/// mode from the incumbent alone (gam#3173). It is `pub` because the `pub` spatial
+/// exact-joint drivers take it as a parameter.
 #[derive(Clone, Default)]
 pub struct OuterWalkSignals {
     pub(crate) accepted_steps: Arc<AtomicUsize>,
     pub(crate) walk_resets: Arc<AtomicUsize>,
+    pub(crate) mode_was_followed: Arc<AtomicBool>,
 }
 
 impl OuterWalkSignals {
@@ -34,11 +37,19 @@ impl OuterWalkSignals {
     }
 
     /// The objective's reset callback: it advances `walk_resets` so the branch
-    /// anchors the next walk's starting iterate at once, and drops no memo.
-    pub(crate) fn reset_counter<S>(&self) -> impl FnMut(&mut S) + use<S> {
-        let walk_resets = Arc::clone(&self.walk_resets);
-        move |_: &mut S| {
-            walk_resets.fetch_add(1, Ordering::Relaxed);
+    /// anchors the next walk's starting iterate at once. The driver keeps the mode it
+    /// holds, unless the walk only followed that mode: `forget_mode` then drops it, so
+    /// the terminal evaluation solves every start at the certified point.
+    pub(crate) fn on_reset<S, F: FnMut(&mut S)>(
+        &self,
+        mut forget_mode: F,
+    ) -> impl FnMut(&mut S) + use<S, F> {
+        let signals = self.clone();
+        move |state: &mut S| {
+            signals.walk_resets.fetch_add(1, Ordering::Relaxed);
+            if signals.mode_was_followed.load(Ordering::Relaxed) {
+                forget_mode(state);
+            }
         }
     }
 }
@@ -234,6 +245,9 @@ impl ExactCoefficientModeBranch {
             return;
         }
         self.adopt_walk_events();
+        self.signals
+            .mode_was_followed
+            .store(warm_start.was_followed(), Ordering::Relaxed);
         if !matches!(eval_mode, EvalMode::ValueOnly) {
             let key = theta_bits(theta);
             if self.walk_started {

@@ -116,6 +116,12 @@ impl CustomFamilyWarmStart {
         screened_outer_warm_start(Some(&self.inner), rho).is_some()
     }
 
+    /// Whether the evaluation that published this mode solved from the incumbent alone, so
+    /// that another start may reach a lower mode at the same point (gam#3173).
+    pub fn was_followed(&self) -> bool {
+        self.inner.was_followed()
+    }
+
     /// Borrow the converged per-block coefficient vector for `block_idx`.
     /// Callers that need to evaluate the block's fitted linear predictor
     /// `X·β` (rather than inspect raw coefficient magnitudes) read β through

@@ -6228,9 +6228,11 @@ where
             |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
              theta: &Array1<f64>,
              order: OuterEvalOrder| { eval_outer(ctx, theta, order) },
-            walk_signals
-                .as_ref()
-                .map(|signals| signals.reset_counter::<&mut NBlockExactJointState<'_, Mode>>()),
+            walk_signals.as_ref().map(|signals| {
+                signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
+                    ctx.terminal_mode = None;
+                })
+            }),
             Some(
                 |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
                     ctx.ensure_theta(theta)?;
@@ -6305,9 +6307,10 @@ where
             // Hessian, and this problem declares `DeclaredHessianForm::Either`
             // from the same `analytic_outer_hessian_available` flag.
             //
-            // The `reset_fn` above only advances the walk-reset counter. `reset()`
-            // fires AFTER finalization, so a reset that dropped the memo would
-            // re-open the hole this closes.
+            // The `reset_fn` above drops a mode only where the walk followed it without
+            // solving the other starts. Finalization solves them, so the reset that
+            // fires AFTER it keeps the installed mode and does not re-open the hole
+            // this closes.
             .with_terminal_eval_order(if analytic_outer_hessian_available {
                 OuterEvalOrder::ValueGradientHessian
             } else {

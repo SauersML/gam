@@ -43,7 +43,8 @@ pub(crate) struct StartAgreement {
 
 impl StartAgreement {
     /// The agreement of a mode solved at `rho` from `incumbent` alone. `None` where the other
-    /// starts must be solved as well.
+    /// starts must be solved as well. A start names its ρ and not its ψ, so an evaluation at a
+    /// checked mode's own ρ counts as a step: the length scales may have moved.
     fn followed_to(incumbent: &ConstrainedWarmStart, rho: &Array1<f64>) -> Option<Self> {
         let Self { followed, span } = incumbent.agreement?;
         let checks_its_own_theta = followed > 0 && same_bits(&incumbent.rho, rho);

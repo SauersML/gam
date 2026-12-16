@@ -614,7 +614,11 @@ impl CustomOuterState {
             .as_ref()
             .is_some_and(OuterDerivativePilotSchedule::enter_exact_phase);
         if transitioned {
-            // The pilot's modes belong to the sampled measure. Its last one is a start only.
+            // The pilot's modes belong to the sampled measure. Its last one is a start only,
+            // and what the other starts reached there says nothing about the exact likelihood.
+            if let Some(mode) = self.warm_cache.as_mut() {
+                mode.agreement = None;
+            }
             self.reset_warm_cache = self.warm_cache.clone();
             self.terminal_mode = None;
             self.last_error = None;
