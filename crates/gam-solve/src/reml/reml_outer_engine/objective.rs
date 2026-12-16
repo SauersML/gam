@@ -1655,11 +1655,10 @@ pub(crate) fn reml_laml_evaluate(
             // all-ones intercept column. The historical range(S_+)-projected
             // kernel dropped both the penalty-null Schur curvature (ρ sign
             // flips) and the moving-subspace ψ term (~1e5 FD blow-ups).
-            // The standard dense assemblies (`build_dense_assembly`,
-            // `build_dense_original_assembly`) install no `penalty_subspace_trace`:
-            // their operator is exact on H's identified subspace (#2901 V22), so
-            // its own `G_ε(H)` with `ε = 0` on the kept eigenpairs IS `H⁺`, and
-            // they drop into the `None` arm below.
+            // `build_dense_assembly` installs no `penalty_subspace_trace`: its
+            // operator is exact on H's identified subspace (#2901 V22), so its own
+            // `G_ε(H)` with `ε = 0` on the kept eigenpairs IS `H⁺`, and it drops
+            // into the `None` arm below.
             let trace_logdet_i = if !incl_logdet_h {
                 0.0
             } else if let Some(ref projected_traces) = projected_trace_values {

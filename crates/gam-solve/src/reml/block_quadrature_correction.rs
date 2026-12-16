@@ -454,32 +454,27 @@ impl<'a> RemlState<'a> {
                 bundle,
                 super::reml_outer_engine::EvalMode::ValueAndGradient,
                 false,
-                false,
             )?;
         }
         let sym_h = (h_total + &h_total.t()) * 0.5;
         let (evals, evecs) = match bundle.criterion_rank_decision() {
             Some(decision) => {
                 let evals = Array1::from(decision.operator.raw_eigenvalues.clone());
-                let evecs = match decision.frame {
-                    CriterionFrame::Transformed => decision.operator.eigenvectors.clone(),
-                    // `H_orig = Qs·H·Qsᵀ` with `Qs` orthogonal, so the transformed
-                    // frame's eigenvectors are `Qsᵀ·V_orig` with the same eigenvalues.
-                    CriterionFrame::Original => match pirls_result.coordinate_frame {
-                        pirls::PirlsCoordinateFrame::TransformedQs => pirls_result
-                            .reparam_result
-                            .qs
-                            .t()
-                            .dot(&decision.operator.eigenvectors),
-                        pirls::PirlsCoordinateFrame::OriginalSparseNative => {
-                            decision.operator.eigenvectors.clone()
-                        }
-                    },
+                // `H_orig = Qs·H·Qsᵀ` with `Qs` orthogonal, so this frame's
+                // eigenvectors are `Qsᵀ·V_orig` with the same eigenvalues.
+                let evecs = match pirls_result.coordinate_frame {
+                    pirls::PirlsCoordinateFrame::TransformedQs => pirls_result
+                        .reparam_result
+                        .qs
+                        .t()
+                        .dot(&decision.operator.eigenvectors),
+                    pirls::PirlsCoordinateFrame::OriginalSparseNative => {
+                        decision.operator.eigenvectors.clone()
+                    }
                 };
                 log::trace!(
-                    "[#784] block eigensystem from the criterion's {:?} operator ({:?} frame)",
+                    "[#784] block eigensystem from the criterion's {:?} operator",
                     decision.predicate,
-                    decision.frame,
                 );
                 (evals, evecs)
             }

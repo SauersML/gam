@@ -916,10 +916,6 @@ pub(crate) struct TkActiveBlock {
 }
 
 /// Family-dependent derivative context shared by all assembly builders.
-///
-/// Both `build_dense_derivative_context` and `build_sparse_derivative_context`
-/// return this, eliminating the tuple-order mismatch that previously existed
-/// between the two paths.
 pub(crate) struct DerivativeContext {
     pub(crate) deriv_provider: Box<dyn super::reml_outer_engine::HessianDerivativeProvider>,
     pub(crate) dispersion: super::reml_outer_engine::DispersionHandling,
