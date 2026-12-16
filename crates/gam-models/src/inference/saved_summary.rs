@@ -1147,8 +1147,8 @@ struct FitToNull {
 /// deviance, and a negative proportion is the true statement that it does.
 fn deviance_explained(fit: &UnifiedFitResult, model: &FittedModel) -> Result<FitToNull, &'static str> {
     let null_deviance = fit.artifacts.null_deviance.ok_or(
-        "the fit recorded no intercept-only deviance: it has no single intercept, carries an \
-         offset, or was saved before the null deviance was recorded",
+        "the fit recorded no intercept-only deviance: it has no single intercept or carries an \
+         offset",
     )?;
     if !(null_deviance > 0.0) {
         return Err("the intercept-only deviance is zero: the response is constant");
@@ -1429,8 +1429,7 @@ pub struct SummaryPayload {
     pub deployment_extensions: Vec<SavedDeploymentExtension>,
     pub deviance: f64,
     /// Deviance of the intercept-only model on the training data, recorded at
-    /// fit time. `None` for a fit with no single intercept, with an offset, or
-    /// saved before it was recorded.
+    /// fit time. `None` for a fit with no single intercept or with an offset.
     pub null_deviance: Option<f64>,
     /// `1 − deviance/null_deviance`, unclamped.
     pub deviance_explained: Option<f64>,

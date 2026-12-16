@@ -4623,7 +4623,7 @@ mod tests {
             FittedBlock { beta: array![0.0], role: BlockRole::Time, edf: 0.0, lambdas: Array1::zeros(0) },
         );
         fit.beta = array![0.0, -1.0, 0.0];
-        fit.covariance_conditional = Some(Array2::zeros((3, 3)));
+        fit.covariance_conditional = None;
         payload.fit_result = Some(fit);
         payload.survival_location_scale_structure = Some(SavedSurvivalLocationScaleStructure {
             time_parameterization:

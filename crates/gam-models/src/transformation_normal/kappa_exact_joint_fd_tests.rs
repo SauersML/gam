@@ -222,7 +222,7 @@ impl CtnKappaFixture {
         .expect("transformation exact geometry")
     }
 
-    /// One criterion evaluation at `theta`, from `anchor` — the coefficient
+    /// One criterion evaluation at `theta` on its `geometry`, from `anchor` — the coefficient
     /// mode the probe restarts from. `fit_transformation_normal` freezes the
     /// mode selected at the first derivative-bearing evaluation as the branch
     /// anchor and restarts every later trial from it, because the finite-
@@ -233,12 +233,12 @@ impl CtnKappaFixture {
     /// at the ladder's base point, exactly as the optimizer's branch does.
     fn evaluate(
         &self,
+        geometry: &TransformationExactGeometryCache,
         theta: &Array1<f64>,
         options: &BlockwiseFitOptions,
         anchor: Option<&CustomFamilyWarmStart>,
         eval_mode: gam_problem::EvalMode,
     ) -> CustomFamilyJointHyperModeSelection {
-        let geometry = self.geometry_at(theta);
         let rho = theta.slice(s![..self.rho_dim]).to_owned();
         evaluate_custom_family_joint_hyper_best_mode_shared(
             &geometry.family,
@@ -336,15 +336,21 @@ fn ctn_kappa_fd_driver(
     for (probe, theta) in probes {
         // Cold start ONCE per probe, then anchor the whole ladder to the mode
         // that evaluation converged to.
-        let analytic =
-            fixture.evaluate(theta, &options, None, gam_problem::EvalMode::ValueAndGradient);
+        let geometry = fixture.geometry_at(theta);
+        let analytic = fixture.evaluate(
+            &geometry,
+            theta,
+            &options,
+            None,
+            gam_problem::EvalMode::ValueAndGradient,
+        );
         let anchor = analytic.result.warm_start.clone();
         let cost_an = analytic.result.objective;
         let grad_an = analytic.result.gradient.clone();
         assert!(cost_an.is_finite(), "{label} {probe}: analytic cost not finite");
         assert_eq!(grad_an.len(), theta_dim, "{label} {probe}: gradient dimension");
         let cost_value_path = fixture
-            .evaluate(theta, &options, Some(&anchor), gam_problem::EvalMode::ValueOnly)
+            .evaluate(&geometry, theta, &options, Some(&anchor), gam_problem::EvalMode::ValueOnly)
             .result
             .objective;
         eprintln!(
@@ -361,8 +367,11 @@ fn ctn_kappa_fd_driver(
                 |t| {
                     let mut probe_theta = theta.clone();
                     probe_theta[j] += t;
+                    // Only ψ moves the geometry; the optimizer's cache is keyed by it alone.
+                    let moved = is_psi.then(|| fixture.geometry_at(&probe_theta));
                     fixture
                         .evaluate(
+                            moved.as_ref().unwrap_or(&geometry),
                             &probe_theta,
                             &options,
                             Some(&anchor),
