@@ -7,7 +7,7 @@ use gam::basis::{
     CenterStrategy, OneDimensionalBoundary, PeriodicBSplineBasisSpec, SphereMethod,
     SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d,
     build_spherical_spline_basis, cyclic_bspline_derivative_penalty_matrix,
-    evaluate_bspline_derivative_scalar, periodic_bspline_first_derivative_nd,
+    evaluate_bspline_derivative_scalar, periodic_bspline_derivative_nd,
 };
 use ndarray::{Array1, Array2, Axis, array};
 use std::f64::consts::TAU;
@@ -36,7 +36,7 @@ fn periodic_basis_repeats_and_sums_to_one() {
             let what = format!("period {period}, degree {degree}, {k} functions");
             let slope = |x: &Array1<f64>| {
                 let x = x.view().insert_axis(Axis(1));
-                let slope = periodic_bspline_first_derivative_nd(x, (0.0, period), degree, k)
+                let slope = periodic_bspline_derivative_nd(x, (0.0, period), degree, k, 1)
                     .expect("the derivative builds");
                 slope.index_axis(Axis(2), 0).mapv(|slope| slope * period)
             };
