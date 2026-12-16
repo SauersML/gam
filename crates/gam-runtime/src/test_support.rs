@@ -55,9 +55,6 @@ impl log::Log for StderrDiagnosticLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        // `record.args()` is formatted through `Display`, never `Debug`: the
-        // ban scanner rejects `{:?}` in `eprintln!`/`eprint!`, and a debug-format
-        // diagnostic is unreadable anyway.
         let mut stderr = std::io::stderr().lock();
         let written = writeln!(stderr, "[{}] {}", record.level(), record.args());
         // Flush per record: the diagnostics worth reading belong to runs that do

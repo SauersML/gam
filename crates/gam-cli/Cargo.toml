@@ -46,5 +46,5 @@ tempfile = "3.27.0"
 gam-test-support = { path = "../gam-test-support" }
 gam-math = { path = "../gam-math" }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

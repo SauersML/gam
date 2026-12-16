@@ -915,7 +915,7 @@ mod device_query_failure_tests {
         ATTRIBUTES
             .iter()
             .find(|(candidate, _)| *candidate == kind)
-            .unwrap()
+            .expect("a listed attribute")
             .1
     }
 

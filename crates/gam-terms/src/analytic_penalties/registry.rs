@@ -13,7 +13,7 @@ use ndarray::s;
 ///      correct β or ext-coordinate slice.
 ///   3. Build a Hessian-block descriptor for `RemlState` cache-key invalidation.
 macro_rules! define_analytic_penalty_kind {
-    ($(register!($variant:ident, $ty:ty);)*) => {
+    ($($variant:ident, $ty:ty, $tag:literal;)*) => {
         #[derive(Clone, Debug)]
         pub enum AnalyticPenaltyKind {
             $($variant(Arc<$ty>),)*
@@ -22,7 +22,7 @@ macro_rules! define_analytic_penalty_kind {
         impl AnalyticPenaltyKind {
             pub fn tier(&self) -> PenaltyTier {
                 match self {
-                    $(AnalyticPenaltyKind::$variant(p) => p.dispatch_tier(),)*
+                    $(AnalyticPenaltyKind::$variant(p) => <$ty as AnalyticPenalty>::tier(p),)*
                 }
             }
 
@@ -58,7 +58,7 @@ macro_rules! define_analytic_penalty_kind {
 
             pub fn kind_tag(&self) -> &'static str {
                 match self {
-                    $(AnalyticPenaltyKind::$variant(_) => <$ty as PenaltyManifest>::KIND_TAG,)*
+                    $(AnalyticPenaltyKind::$variant(_) => $tag,)*
                 }
             }
 
@@ -138,15 +138,31 @@ macro_rules! define_analytic_penalty_kind {
     };
 }
 
-// The single source of truth for the penalty registry list is the
-// `analytic_penalty_registry!` macro re-used (via the `manifest` module's
-// `#[path]` include) from `src/terms/analytic_penalties/manifest.rs`, which the
-// root `gam` crate also consumes. Defining a second `#[macro_export]` copy here
-// both collided in the crate-root macro namespace (E0428) and silently dropped
-// four penalty kinds (Monotonicity, NestedPrefix, DecoderIncoherence,
-// SheafConsistency) that the `AnalyticPenaltyKind` consumers below still match
-// on — expand the canonical list so every registered variant is generated.
-crate::analytic_penalty_registry!(define_analytic_penalty_kind);
+// Every penalty kind: its variant, its type and the tag descriptors name it by.
+define_analytic_penalty_kind! {
+    Isometry, IsometryPenalty, "isometry";
+    Sparsity, SparsityPenalty, "sparsity";
+    SoftmaxAssignmentSparsity, SoftmaxAssignmentSparsityPenalty, "softmax_assignment_sparsity";
+    OrderedBetaBernoulli, OrderedBetaBernoulliPenalty, "ordered_beta_bernoulli";
+    Ard, ARDPenalty, "ard";
+    TopKActivation, TopKActivationPenalty, "topk_activation";
+    SmoothThreshold, SmoothThresholdPenalty, "smooth_threshold";
+    TotalVariation, TotalVariationPenalty, "total_variation";
+    HarmonicRoughness, HarmonicRoughnessPenalty, "harmonic_roughness";
+    NuclearNorm, NuclearNormPenalty, "nuclear_norm";
+    BlockSparsity, BlockSparsityPenalty, "block_sparsity";
+    MechanismSparsity, MechanismSparsityPenalty, "mechanism_sparsity";
+    Monotonicity, ShapeMonotonicityPenalty, "monotonicity";
+    NestedPrefix, NestedPrefixPenalty, "nested_prefix";
+    RowPrecisionPrior, RowPrecisionPriorPenalty, "row_precision_prior";
+    IvaeRidgeMeanGauge, IvaeRidgeMeanGauge, "ivae_ridge_mean_gauge";
+    ParametricRowPrecisionPrior, ParametricRowPrecisionPriorPenalty, "parametric_row_precision_prior";
+    ScadMcp, ScadMcpPenalty, "scad_mcp";
+    BlockOrthogonality, BlockOrthogonalityPenalty, "block_orthogonality";
+    DecoderIncoherence, DecoderIncoherencePenalty, "decoder_incoherence";
+    Orthogonality, OrthogonalityPenalty, "orthogonality";
+    SheafConsistency, SheafConsistencyPenalty, "sheaf_consistency";
+}
 
 impl AnalyticPenaltyKind {
     pub(crate) fn isometry_scalar_weight(&self) -> Option<f64> {

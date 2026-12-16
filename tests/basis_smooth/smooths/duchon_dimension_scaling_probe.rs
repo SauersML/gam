@@ -91,7 +91,7 @@ fn probe_one(basis: &str, d: usize, ds: &gam::data::EncodedDataset) {
         "rebuilt design must have columns"
     );
 
-    println!(
+    eprintln!(
         "[probe1050] {basis:11} d={d:3} total={total:7.2}s build={build:7.3}s \
          outer_iters={outer:3} conv=certified n_pen={n_pen} ncoef={ncoef} basis_cols={basis_cols}"
     );

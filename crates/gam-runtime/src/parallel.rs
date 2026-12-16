@@ -63,7 +63,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 /// `Tower4<16>` frames. gam#2967 bounds those frames at their cause: every
 /// split-level primitive calls its caller's closure only through an
 /// `#[inline(never)]` leaf owner, so each large row program is live at most
-/// once per stack, and the root `build.rs` refuses a regression. The worker
+/// once per stack. The worker
 /// therefore carries the 64 MiB stack rayon's global-pool workers had, not a
 /// wider one that would hide the next deep frame instead of exposing it: a
 /// path that overflows here is a frame defect under gam#2967's rule.

@@ -9,8 +9,8 @@ repository = "https://github.com/SauersML/gam"
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 faer = "0.24.4"

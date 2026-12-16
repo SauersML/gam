@@ -80,7 +80,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
