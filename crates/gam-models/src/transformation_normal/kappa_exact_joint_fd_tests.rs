@@ -749,7 +749,7 @@ fn ctn_covariate_psi_jet_matches_the_realized_design_3171() {
 
     let frobenius = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
     let scale = frobenius(&measured).max(f64::MIN_POSITIVE);
-    let rel_gap = frobenius(&(&analytic - &measured)) / scale;
+    let rel_gap = frobenius(&(&*analytic - &measured)) / scale;
     let rel_uncertainty = frobenius(&uncertainty) / scale;
     let norm_ratio = frobenius(&analytic) / scale;
     // Worst single entry too: a Frobenius gap is dominated by whatever carries the norm, and

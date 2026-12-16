@@ -5141,7 +5141,7 @@ fn saved_marginal_slope_models_require_latent_z_normalization() {
     survival.resolved_termspec = Some(empty_termspec());
     survival.resolved_termspec_noise = Some(empty_termspec());
     survival.slope_formula = Some("1".to_string());
-    survival.z_column = Some("z".to_string());
+    survival.z_columns = vec!["z".to_string()];
     survival.baseline_slope = Some(0.0);
     survival.survival_entry = Some("entry".to_string());
     survival.survival_exit = Some("exit".to_string());

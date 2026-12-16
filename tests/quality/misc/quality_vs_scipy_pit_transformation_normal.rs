@@ -254,11 +254,13 @@ fn transformation_normal_held_out_pit_is_uniform() {
     // the assertion gets STRICTER: a per-row renormalizer can absorb misfit that
     // a single global CDF cannot.
     let (held_h, held_h_prime) = fitted_transform(&tn, &test_rows, &y_test);
+    let (held_lower, _) = fitted_transform(&tn, &test_rows, &vec![resp_lo; n_test]);
+    let (held_upper, _) = fitted_transform(&tn, &test_rows, &vec![resp_hi; n_test]);
     let r = run_python(
         &[
             Column::new("h", &held_h),
-            Column::new("lower", &held.lower),
-            Column::new("upper", &held.upper),
+            Column::new("lower", &held_lower),
+            Column::new("upper", &held_upper),
         ],
         r#"
 from scipy.stats import norm, kstest

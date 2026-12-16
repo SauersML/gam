@@ -3,6 +3,7 @@
 //! names its weight column.
 
 use csv::StringRecord;
+use gam::data::EncodedDataset;
 use gam::families::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use gam::families::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
@@ -13,7 +14,7 @@ use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::predict::FittedModelPredictExt;
 use gam::predict::input::build_predict_input_for_model;
 use gam::test_support::synthetic::SplitMixNormalRng;
-use gam::{EncodedDataset, FitConfig, encode_recordswith_inferred_schema};
+use gam::{FitConfig, encode_recordswith_inferred_schema};
 use ndarray::Array1;
 
 const N: usize = 160;
