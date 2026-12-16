@@ -619,8 +619,8 @@ fn a_warm_start_from_other_inputs_joins_the_multistart_and_never_raises_v_3002()
     let (seeds, warm_rho, warm, _) =
         published_two_basin(&problem.clone().with_warm_start(&parent), &levels);
     assert!(
-        seeds.contains(&array![-6.0]) && seeds.contains(&array![4.0]),
-        "the parent's point joins the cold seeds, got {seeds:?}"
+        seeds.last() == Some(&array![-6.0]) && seeds.contains(&array![4.0]),
+        "the parent's point joins after the cold seeds, got {seeds:?}"
     );
     assert!(
         warm <= cold + outer_value_agreement_bound(cold, warm),
@@ -895,48 +895,76 @@ fn finishing_orders(seeds: usize) -> Vec<Vec<usize>> {
     orders
 }
 
-/// #3238: dropping a finished run's payload is safe, and in seed order it is
-/// complete. Over every outcome of four seeds (not certified, or certified at 0,
-/// at a value tying 1 within its rounding envelope, at 1, or at 2) and every order
-/// the runs can finish in, the payload a multistart publishes (the winner's, or
-/// the first seed's when none certifies) is publishable in every intermediate
-/// state; and when the runs finish in seed order, at most one finished payload is
-/// ever held.
+/// What a multistart publishes is a function of its seeds' runs alone, and a
+/// finished run's payload is dropped only when it cannot be published (#3238).
+///
+/// Over every outcome of four seeds and every order the runs can finish in, with
+/// and without a statistical resolution: every seed that ends at or above the floor
+/// of its time is released there instead, the winner stays the one of the runs left
+/// to finish, and its payload (the first seed's when none certifies) is publishable
+/// in every intermediate state. In seed order at most one finished payload is held.
 #[test]
-fn only_a_payload_that_cannot_be_published_is_dropped_3238() {
+fn the_published_run_depends_on_no_finishing_order_and_keeps_its_payload() {
+    let tau = 0.1;
     let tie = 1.0 + outer_value_agreement_bound(1.0, 1.0) / 2.0;
-    let values = [None, Some(0.0), Some(1.0), Some(tie), Some(2.0)];
     assert!(
         !displaces(1.0, tie) && !displaces(tie, 1.0) && displaces(1.0, 0.0),
         "fixture precondition: 1 and {tie} tie, 0 displaces 1"
     );
+    // Not certified, a better optimum, one optimum certified at three values a search
+    // may stop at, a worse one.
+    let values = [None, Some(0.0), Some(1.0 - tau / 2.0), Some(1.0), Some(tie), Some(2.0)];
+    let (rho, hessian) = (array![0.0], array![[1.0]]);
+    let run = |value: Option<f64>| {
+        value.map(|value| CertifiedRun {
+            value,
+            rho: &rho,
+            hessian: Some(&hessian),
+        })
+    };
     let orders = finishing_orders(4);
-    for outcome in every_state(4, &values) {
-        let published = keep_best(outcome.iter().copied()).unwrap_or(0);
-        for order in &orders {
-            let mut state: Vec<Option<Option<f64>>> = vec![None; outcome.len()];
-            for &finished in order {
-                state[finished] = Some(outcome[finished]);
-                let publishable = publishable_payloads(&state);
-                assert!(
-                    publishable[published],
-                    "outcomes {outcome:?} finishing in order {order:?}: the published seed \
-                     {published} was ruled out at {state:?}"
-                );
-                if order.iter().zip(0..).all(|(&seed, index)| seed == index) {
-                    let held = state
-                        .iter()
-                        .zip(&publishable)
-                        .filter(|(value, keep)| value.is_some() && **keep)
-                        .count();
+    let mut released_somewhere = 0;
+    for tau in [None, Some(tau)] {
+        for outcome in every_state(4, &values) {
+            let winner = KeepBest::over(tau, outcome.iter().map(|&value| run(value))).winner();
+            for order in &orders {
+                let mut state: Vec<Option<Option<CertifiedRun<'_>>>> = vec![None; outcome.len()];
+                let mut ended = outcome.clone();
+                for &seed in order {
+                    let floor = KeepBest::of_finished(tau, &state).floor;
+                    if floor.is_some_and(|floor| ended[seed].is_some_and(|value| value >= floor)) {
+                        ended[seed] = None;
+                        released_somewhere += 1;
+                    }
+                    state[seed] = Some(run(ended[seed]));
+                    let publishable =
+                        KeepBest::of_finished(tau, &state).publishable_payloads(&state);
                     assert!(
-                        held <= 1,
-                        "outcomes {outcome:?} in seed order hold {held} payloads at {state:?}"
+                        publishable[winner.unwrap_or(0)],
+                        "outcomes {outcome:?} finishing in order {order:?}: the payload of \
+                         {winner:?} was dropped after {ended:?} up to seed {seed}"
                     );
+                    if order.iter().zip(0..).all(|(&seed, index)| seed == index) {
+                        let held = state
+                            .iter()
+                            .zip(&publishable)
+                            .filter(|(run, keep)| run.is_some() && **keep)
+                            .count();
+                        assert!(
+                            held <= 1,
+                            "outcomes {outcome:?} in seed order hold {held} payloads at seed {seed}"
+                        );
+                    }
                 }
+                assert_eq!(
+                    KeepBest::of_finished(tau, &state).winner(),
+                    winner,
+                    "outcomes {outcome:?} finishing in order {order:?} with {ended:?} left"
+                );
             }
         }
     }
+    assert!(released_somewhere > 0, "fixture precondition: some order releases a seed");
 }
 
 /// `V = 3 + ½(ρ − 2)²`, with its analytic gradient and Hessian: one convex well,
@@ -1073,9 +1101,9 @@ fn a_multistart_without_an_observation_count_releases_no_seed_3325() {
 /// Whether a seed guarded by a quorum whose floor is `floor` (`None`: no quorum
 /// yet) is admitted to its next evaluation after evaluating `script` in order.
 fn admitted_after(floor: Option<f64>, script: Vec<OuterEval>) -> bool {
-    let quorum = Arc::new(SeedQuorum::new(1.0e-3));
+    let quorum = Arc::new(SeedQuorum::new());
     if let Some(floor) = floor {
-        quorum.floor.store(floor.to_bits(), Ordering::Release);
+        quorum.set_floor(floor, "release guard");
     }
     let handle = SeedReleaseHandle { quorum, seed: 7 };
     let problem = convex_well_problem(0.0, Some(500));
@@ -1160,20 +1188,23 @@ fn a_seed_is_released_only_when_its_own_evidence_stays_above_the_quorum_3325() {
 /// two separate basins are not, nor is a certificate without a Hessian.
 #[test]
 fn a_quorum_needs_one_optimum_not_one_value_3325() {
-    let member = |value: f64, rho: f64, hessian: Option<f64>| QuorumMember {
-        index: 0,
-        value,
-        rho: array![rho],
-        hessian: hessian.map(|h| array![[h]]),
-    };
     let tau = 1.0 / 400.0;
-    let optimum = member(3.0, 2.0, Some(1.0));
-    let tolerance = same_optimum(&optimum, &member(3.0 + 1.0e-4, 2.05, Some(1.0)), tau)
+    let (at, curvature) = (array![2.0], array![[1.0]]);
+    let optimum = CertifiedRun {
+        value: 3.0,
+        rho: &at,
+        hessian: Some(&curvature),
+    };
+    let beside = |value: f64, rho: f64, hessian: Option<&Array2<f64>>| {
+        let rho = array![rho];
+        same_optimum(&optimum, &CertifiedRun { value, rho: &rho, hessian }, tau)
+    };
+    let tolerance = beside(3.0 + 1.0e-4, 2.05, Some(&curvature))
         .expect("a nearby certificate of the same well confirms it");
     assert!((tolerance - tau).abs() < 1.0e-6, "tolerance {tolerance} is max(τ − b, b)");
-    assert_eq!(same_optimum(&optimum, &member(3.0, 4.0, Some(1.0)), tau), None);
-    assert_eq!(same_optimum(&optimum, &member(3.01, 2.0, Some(1.0)), tau), None);
-    assert_eq!(same_optimum(&optimum, &member(3.0, 2.0, None), tau), None);
+    assert_eq!(beside(3.0, 4.0, Some(&curvature)), None);
+    assert_eq!(beside(3.01, 2.0, Some(&curvature)), None);
+    assert_eq!(beside(3.0, 2.0, None), None);
 }
 
 /// Under `parallel::install` every lane is a pool task, so a worker waiting at a
