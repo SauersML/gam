@@ -3146,11 +3146,6 @@ const RAYON_SPLIT_LEVEL_RULES: &[(&str, &str, &[&str])] = &[
         "chunked_pullback_reduce",
         &["per_row"],
     ),
-    (
-        "crates/gam-models/src/survival/marginal_slope/information_third.rs",
-        "primary_third_information_all_axes_from",
-        &["directions", "fifth"],
-    ),
 ];
 
 /// The owners that call those closures, each kept `#[inline(never)]`: the caller's
@@ -3176,7 +3171,7 @@ const RAYON_LEAF_OWNERS: &[(&str, &str)] = &[
     ),
     (
         "crates/gam-models/src/survival/marginal_slope/information_third.rs",
-        "primary_third_row_tensor",
+        "third_information_row_tensor",
     ),
 ];
 

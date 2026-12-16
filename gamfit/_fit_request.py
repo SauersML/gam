@@ -84,6 +84,11 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
     for name, value in options.items():
         if value is None or name == "config":
             continue
+        if name in ("weights", "offset", "noise_offset") and not isinstance(value, str):
+            raise TypeError(
+                f"{name} must be the name of a column in the data, not "
+                f"{type(value).__name__}; add the values to the data as a column"
+            )
         if name == "transformation_normal_stage1":
             if isinstance(value, Model):
                 document["frozen_ctn"] = value.dumps().decode("utf-8")

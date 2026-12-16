@@ -48,7 +48,7 @@ the full model wins by a ratio of about a hundred over the model without
 shows `s(year, k=5)` with an edf near 1: `year` has only seven distinct
 values, and REML shrank its smooth to an almost straight line instead of
 chasing them. `education` is a string column, so it enters as a factor
-(see [categorical terms](formulas.md#factor-terms)).
+(see [Groups](formulas.md#groups)).
 
 ## Heteroscedastic noise (mcycle)
 
@@ -79,9 +79,10 @@ for label, model in [("constant noise", constant_noise), ("s(times) noise", smoo
 Both 95% observation intervals cover 95–97% of the points overall, but
 the constant-noise interval is just as wide before the impact as
 during it. The location-scale fit's interval is narrow where the data are
-quiet and wide where they are not, which is the figure at the top of the
-[README](https://github.com/SauersML/gam#readme). The prediction frame
+quiet and wide where they are not, as the figure below shows. The prediction frame
 also carries the fitted `noise_scale` for each row.
+
+![The mcycle data with the location-scale fit: the 95% observation interval is narrow before the impact and wide during it](images/mcycle_location_scale.png)
 
 ## Counts: Poisson, overdispersion and the negative binomial
 
@@ -109,7 +110,7 @@ for model in (poisson, negbin):
 ```
 
 The Poisson fit spends about seven degrees of freedom on
-`s(log_assets)`, and the basis check reports structure left in its
+`s(log_assets)`, and `basis_checks` reports structure left in its
 residuals (a tiny p-value). The counts vary far more than a Poisson
 allows, and the smooth is soaking up that extra variance as wiggles. The
 negative binomial fit estimates the overdispersion. Its smooth relaxes to
@@ -201,5 +202,5 @@ when both coordinates share one scale.
 ## Where next
 
 - [Predictions](predictions.md) lists every column `predict` can return.
-- [Diagnostics](diagnostics.md) covers `summary()`, the basis check and plots.
+- [Checking a fit](diagnostics.md) covers `summary()`, basis checks and plots.
 - [Benchmarks](benchmarks.md) compares speed, memory and accuracy with mgcv and pyGAM, losses first.

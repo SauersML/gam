@@ -2505,6 +2505,9 @@ pub enum CovarianceDeclined {
         /// The family's own account of which channel it could not produce.
         /// Not named `reason`: that is this enum's serde tag.
         unavailable_channel: String,
+        /// The coefficient covariance given the fitted first stage. A
+        /// posterior-mean point integrates it; an interval must not.
+        given_first_stage: Array2<f64>,
     },
     /// Bernoulli marginal-slope, conditional latent-z calibration active, and a
     /// gam#2924 residual repair block whose joint `(z, r)` covariance escalated
@@ -2566,6 +2569,7 @@ impl CovarianceDeclined {
             }
             Self::SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
                 unavailable_channel,
+                ..
             } => {
                 format!(
                     "no coefficient covariance was published for this survival marginal-slope \

@@ -2452,26 +2452,19 @@ fn optimize_survival_transformation_smoothing(
 /// Conditional Bayesian covariance `Vb = H⁻¹` for a converged single-cause
 /// transformation/weibull survival fit (unit dispersion; #2373 defect C).
 ///
-/// Returns `None` when the penalized Hessian is not SPD (or the inverse is
-/// non-finite), matching the location-scale reduced-parametric path's
-/// typed-absence semantics (`survival/location_scale/fit.rs`): predict then
-/// errors honestly on a covariance-requiring mode instead of consuming a
-/// fabricated matrix. The Hessian is already in the raw block coordinates β
-/// lives in (identity coefficient gauge), so the inverse needs no gauge lift.
+/// The Hessian is already in the raw block coordinates β lives in (identity
+/// coefficient gauge), so the inverse needs no gauge lift.
 fn survival_conditional_covariance_from_penalized_hessian(
     penalized_hessian: &Array2<f64>,
-) -> Option<Array2<f64>> {
+) -> Result<Array2<f64>, String> {
     use gam_linalg::faer_ndarray::FaerCholesky;
 
     let p = penalized_hessian.nrows();
-    let identity = Array2::<f64>::eye(p);
-    let cov = match penalized_hessian.cholesky(faer::Side::Lower) {
-        Ok(chol) => chol.solve_mat(&identity),
-        Err(_) => return None,
-    };
-    if !cov.iter().all(|v| v.is_finite()) {
-        return None;
-    }
+    let cov = penalized_hessian
+        .cholesky(faer::Side::Lower)
+        .map_err(|error| format!("survival fit conditional covariance: {error}"))?
+        .solve_mat(&Array2::<f64>::eye(p));
+    gam_solve::estimate::validate_all_finite("survival fit covariance", cov.iter().copied())?;
     // Symmetrize away round-off so the persisted conditional covariance is
     // exactly symmetric, as a covariance must be.
     let mut symm = cov.clone();
@@ -2482,7 +2475,7 @@ fn survival_conditional_covariance_from_penalized_hessian(
             symm[[j, i]] = avg;
         }
     }
-    Some(symm)
+    Ok(symm)
 }
 
 /// The cone-truncated posterior of a bound-constrained survival transformation
@@ -2703,39 +2696,34 @@ fn survival_unified_fit_result(
     // (unlike the location-scale path's `lift_conditional_covariance`). The
     // caller's `reml_score` has already refused a mode whose Hessian is not SPD.
     let ambient_conditional =
-        survival_conditional_covariance_from_penalized_hessian(&penalized_hessian);
+        survival_conditional_covariance_from_penalized_hessian(&penalized_hessian)?;
     // gam#3575: the inner solve enforced the baseline cone `β_j ≥ lb_j`, so the
     // posterior is `N(β_unc, H⁻¹)` restricted to the cone, not the Gaussian
     // itself. Its mean — not the mode — is what the fit publishes, and its
     // covariance is the truncated one. With no cone row within reach of the
     // ambient law the truncation is invisible and nothing changes.
-    let mut constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
-        (Some(ambient), Some(lower_bounds)) => survival_bound_truncated_posterior(
-            ambient,
+    let mut constrained_posterior = match coefficient_lower_bounds {
+        Some(lower_bounds) => survival_bound_truncated_posterior(
+            &ambient_conditional,
             &beta,
             &state.gradient,
             lower_bounds,
             state.log_likelihood,
         )?,
-        _ => None,
+        None => None,
     };
-    let covariance_conditional = match (constrained_posterior.as_ref(), ambient_conditional.as_ref())
-    {
-        (Some(geometry), Some(ambient)) => Some(survival_truncated_covariance(geometry, ambient)?),
-        _ => ambient_conditional.clone(),
+    let covariance_conditional = match constrained_posterior.as_ref() {
+        Some(geometry) => survival_truncated_covariance(geometry, &ambient_conditional)?,
+        None => ambient_conditional.clone(),
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
     // owns the negative-diagonal judgement (`gam_problem::se_from_covariance`),
     // not a local `max(0, ·)`. A clamp reports a materially negative variance as
     // `SE = 0` — an infinitely precise coefficient — where the shared gate
     // refuses anything outside its dimension-scaled backward-error bound.
-    covariance_conditional
-        .as_ref()
-        .map(gam_problem::se_from_covariance)
-        .transpose()
-        .map_err(|reason| {
-            format!("survival transformation conditional standard errors are invalid: {reason}")
-        })?;
+    gam_problem::se_from_covariance(&covariance_conditional).map_err(|reason| {
+        format!("survival transformation conditional standard errors are invalid: {reason}")
+    })?;
     let penalized_hessian = gam_problem::dispersion_cov::UnscaledPrecision::wrap(penalized_hessian);
 
     // #2627: on the FIXED-lambda survival path, lambda is a CONSTANT of the model
@@ -2778,12 +2766,8 @@ fn survival_unified_fit_result(
         // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
         // correction is built from the ambient `Vb`, and the corrected law is
         // truncated afterwards at its own `Vp`.
-        match (
-            ambient_conditional.as_ref(),
-            outer_hessian.as_ref(),
-            criterion_certificate.as_ref(),
-        ) {
-            (Some(v_cond), Some(outer_hessian), Some(certificate)) => {
+        match (outer_hessian.as_ref(), criterion_certificate.as_ref()) {
+            (Some(outer_hessian), Some(certificate)) => {
                 let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
                 for rail in certificate.stationarity.rails() {
                     if !excluded.contains(&rail.index) {
@@ -2799,7 +2783,7 @@ fn survival_unified_fit_result(
                 }
                 let no_gradient = Array1::<f64>::zeros(0);
                 match gam_custom_family::first_order_smoothing_correction(
-                    v_cond,
+                    &ambient_conditional,
                     &u_mat,
                     outer_hessian,
                     outer_gradient.as_ref().unwrap_or(&no_gradient),
@@ -2825,7 +2809,7 @@ fn survival_unified_fit_result(
                     Err(absence) => (None, Some(absence)),
                 }
             }
-            (Some(_), None, _) => {
+            (None, _) => {
                 log::debug!(
                     "[smoothing-correction] branch=unavailable reason=outer-hessian-not-published \
                      rho_dimension={}",
@@ -2899,14 +2883,13 @@ fn survival_unified_fit_result(
         }
     }
     let covariance_corrected = if lambda_is_fixed {
-        covariance_conditional.clone()
+        Some(covariance_conditional.clone())
     } else if mixture_covariance.is_some() {
         mixture_covariance
     } else {
         let ambient_corrected = smoothing_corrected
             .as_ref()
-            .zip(ambient_conditional.as_ref())
-            .map(|((correction, _), v_cond)| v_cond + correction);
+            .map(|(correction, _)| &ambient_conditional + correction);
         match (ambient_corrected, constrained_posterior.as_ref()) {
             (Some(ambient), Some(geometry)) => {
                 Some(survival_truncated_covariance(geometry, &ambient)?)
@@ -3003,7 +2986,7 @@ fn survival_unified_fit_result(
             .map(|certificate| certificate.stationarity.projected_norm())
             .or(Some(summary.lastgradient_norm)),
         standard_deviation: 1.0,
-        covariance_conditional,
+        covariance_conditional: Some(covariance_conditional),
         covariance_corrected,
         inference: Some(inference),
         fitted_link: FittedLinkState::Standard(None),
@@ -3031,35 +3014,6 @@ fn survival_unified_fit_result(
     .map_err(|err| err.to_string())
 }
 
-/// Replicate the single pooled-baseline coefficient seed (length `p`) across
-/// every competing-risks cause.
-///
-/// `build_working_model` fits one shared single-hazard Royston-Parmar baseline
-/// and returns a length-`p` coefficient seed (the Weibull scale/shape seed for
-/// the parametric path). The cause-specific assembly in
-/// `fit_cause_specific_survival_transformation_custom` stacks one coefficient
-/// block per cause and slices `cause * p..(cause + 1) * p` out of its
-/// `beta0_flat`, so it requires exactly `p * cause_count` initial coefficients.
-/// Passing the un-replicated length-`p` seed straight through (the original
-/// #378 fix did) aborts every `cause_count > 1` fit with a length-mismatch
-/// `SchemaMismatch`. Seeding every cause from the same pooled baseline is the
-/// correct start: each cause-specific block treats the competing causes as
-/// censored, so they share the pooled baseline hazard until PIRLS specializes.
-/// For `cause_count == 1` this is the identity.
-pub(crate) fn replicate_pooled_baseline_seed_per_cause(
-    pooled_seed: ArrayView1<'_, f64>,
-    cause_count: usize,
-) -> Array1<f64> {
-    let p = pooled_seed.len();
-    let mut beta0_flat = Array1::<f64>::zeros(p * cause_count);
-    for cause in 0..cause_count {
-        beta0_flat
-            .slice_mut(s![cause * p..(cause + 1) * p])
-            .assign(&pooled_seed);
-    }
-    beta0_flat
-}
-
 fn fit_cause_specific_survival_transformation_custom(
     spec: &SurvivalTransformationTermSpec,
     resolvedspec: TermCollectionSpec,
@@ -3067,7 +3021,8 @@ fn fit_cause_specific_survival_transformation_custom(
     prepared: PreparedSurvivalTimeStack,
     dense_cov_design: &Array2<f64>,
     penalty_blocks: Vec<PenaltyBlock>,
-    beta0_flat: Array1<f64>,
+    // One pair per cause: the log-strengths and the coefficients its block starts at.
+    cause_starts: Vec<(Array1<f64>, Array1<f64>)>,
     derivative_floor: f64,
     penalty_block_gamma_priors: &[(String, f64, f64)],
     persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
@@ -3084,16 +3039,6 @@ fn fit_cause_specific_survival_transformation_custom(
     let p_time_total = prepared.time_design_exit.ncols();
     let p_cov = dense_cov_design.ncols();
     let p = p_time_total + p_cov;
-    if beta0_flat.len() != p * cause_count {
-        return Err(WorkflowError::SchemaMismatch {
-            reason: format!(
-                "cause-specific survival initial beta length mismatch: got {}, expected {}",
-                beta0_flat.len(),
-                p * cause_count
-            ),
-        }
-        .into());
-    }
 
     // The joint designs are `[time | covariates]` at entry and exit, and `[time | 0]`
     // for the time derivative, where covariates do not enter. Each is written once,
@@ -3124,7 +3069,7 @@ fn fit_cause_specific_survival_transformation_custom(
 
     let mut family_blocks = Vec::with_capacity(cause_count);
     let mut block_specs = Vec::with_capacity(cause_count);
-    for cause in 0..cause_count {
+    for (cause, (initial_log_lambdas, beta_start)) in cause_starts.into_iter().enumerate() {
         let cause_code = (cause + 1) as u8;
         let event_target = spec
             .event_target
@@ -3155,7 +3100,6 @@ fn fit_cause_specific_survival_transformation_custom(
 
         let mut penalties = Vec::with_capacity(penalty_blocks.len());
         let mut nullspace_dims = Vec::with_capacity(penalty_blocks.len());
-        let mut initial_log_lambdas = Array1::<f64>::zeros(penalty_blocks.len());
         for (penalty_idx, block) in penalty_blocks.iter().enumerate() {
             if block.range.end > p || block.range.start > block.range.end {
                 return Err(WorkflowError::SchemaMismatch {
@@ -3186,14 +3130,7 @@ fn fit_cause_specific_survival_transformation_custom(
                 )),
             );
             nullspace_dims.push(block.nullspace_dim);
-            initial_log_lambdas[penalty_idx] = gam_problem::checked_log_strength(block.lambda)
-                .map_err(|error| {
-                    FitFailure::numerical(format!(
-                        "cause-specific survival penalty {penalty_idx} strength: {error}"
-                    ))
-                })?;
         }
-        let beta_start = beta0_flat.slice(s![cause * p..(cause + 1) * p]).to_owned();
         // Cause-specific blocks share the same time-basis design `x_exit`
         // (the same I-spline evaluated at the same observed event times), so
         // the joint design carries K block-pairs of (near-)identical
@@ -4048,8 +3985,28 @@ pub(crate) fn fit_survival_transformation_model(
 
     let (prepared, mut penalty_blocks, beta0, structural_lower_bounds, mut model) =
         build_working_model(&baseline_cfg)?;
+    let intercept_column = (!covariate_design.intercept_range.is_empty())
+        .then(|| prepared.time_design_exit.ncols() + covariate_design.intercept_range.start);
     if cause_count > 1 || !spec.penalty_block_gamma_priors.is_empty() {
-        let beta0_flat = replicate_pooled_baseline_seed_per_cause(beta0.view(), cause_count);
+        // The likelihood is a sum over the causes, each with the other causes censored,
+        // so each cause selects its start as a fit of that cause alone does.
+        let seed_rho = Array1::from_vec(survival_transformation_log_lambdas(&penalty_blocks)?);
+        let upper_rho = model.resolvability_rho_domain().1;
+        let cause_starts = (1..=cause_count)
+            .map(|cause| {
+                let events = spec
+                    .event_target
+                    .mapv(|observed| u8::from(usize::from(observed) == cause));
+                survival_first_inner_start(
+                    &model.with_events(events),
+                    &beta0,
+                    intercept_column,
+                    structural_lower_bounds.as_ref(),
+                    &seed_rho,
+                    &upper_rho,
+                )
+            })
+            .collect();
         return fit_cause_specific_survival_transformation_custom(
             &spec,
             resolvedspec,
@@ -4057,7 +4014,7 @@ pub(crate) fn fit_survival_transformation_model(
             prepared,
             &dense_cov_design,
             penalty_blocks,
-            beta0_flat,
+            cause_starts,
             exact_derivative_guard,
             &spec.penalty_block_gamma_priors,
             persistent_warm_start_store.clone(),
@@ -4080,8 +4037,7 @@ pub(crate) fn fit_survival_transformation_model(
         &model,
         &penalty_blocks,
         &beta0,
-        (!covariate_design.intercept_range.is_empty())
-            .then(|| prepared.time_design_exit.ncols() + covariate_design.intercept_range.start),
+        intercept_column,
         structural_lower_bounds.as_ref(),
     )? {
         model
