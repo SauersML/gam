@@ -852,11 +852,16 @@ fn placed_grid<S: JetField>(
         return centred_grid(gh, predictive, &predictive.log_envelope(), &node, label);
     };
     let given = predictive.given(gh, readings);
-    let node = node_terms(&given, false);
-    // The envelope of `given` holds the readings that `node.ell` adds once more.
-    let read = node.read.iter().flat_map(|(_, values)| values);
-    let without: Vec<S> = given.log_envelope().iter().zip(read).map(|(envelope, value)| envelope.sub(value)).collect();
-    centred_grid(gh, &given, &without, &node, label)
+    let mut node = node_terms(&given, false);
+    // The envelope of `given` holds the readings already. They leave the node, not the
+    // envelope, whose mass of one `condition` relies on.
+    if let Some((_, values)) = node.read.take() {
+        for (ell, value) in node.ell.iter_mut().zip(&values) {
+            *ell = ell.sub(value);
+        }
+        node.shift = node.ell.iter().map(|v| v.value()).fold(f64::NEG_INFINITY, f64::max);
+    }
+    centred_grid(gh, &given, &given.log_envelope(), &node, label)
 }
 
 /// `grid` moved to the mean of the density `log_density` on it given `node`.
