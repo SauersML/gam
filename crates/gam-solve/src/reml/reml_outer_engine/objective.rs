@@ -750,7 +750,6 @@ pub(crate) fn reml_laml_evaluate(
             gradient: None,
             hessian: gam_problem::HessianValue::Unavailable,
             hessian_absence: Some(OuterHessianAbsence::NotRequested),
-            rho_mode_response_cols: None,
             ext_mode_response_cols: None,
             inner_mode_fold,
         });
@@ -981,18 +980,7 @@ pub(crate) fn reml_laml_evaluate(
     let rho_corrections = &coord_corrections[..k];
     let ext_corrections = &coord_corrections[k..];
 
-    // Stash the per-coordinate mode-response columns so downstream callers
-    // (notably the cached outer-Hessian path) can reuse `v_k = H⁻¹ a_k` and
-    // `v_i = H⁻¹ g_i` without re-solving.  Each column is one coordinate's
-    // mode response; rho columns are present only when `rho_v_ks` was built.
-    let rho_mode_response_cols: Option<Array2<f64>> = rho_v_ks.as_ref().map(|cols| {
-        let p = hop.dim();
-        let mut out = Array2::<f64>::zeros((p, cols.len()));
-        for (idx, v) in cols.iter().enumerate() {
-            out.column_mut(idx).assign(v);
-        }
-        out
-    });
+    // The extended coordinates' mode responses `v_i = H⁻¹ g_i`, one per column.
     let ext_mode_response_cols: Option<Array2<f64>> = if ext_v_is.is_empty() {
         None
     } else {
@@ -1953,7 +1941,6 @@ pub(crate) fn reml_laml_evaluate(
         gradient: gradient_out,
         hessian,
         hessian_absence,
-        rho_mode_response_cols,
         ext_mode_response_cols,
         inner_mode_fold,
     })

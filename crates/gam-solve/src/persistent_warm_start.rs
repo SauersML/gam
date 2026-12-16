@@ -56,12 +56,9 @@ pub struct PersistentWarmStartRecord {
     pub n_cols: usize,
     pub rho: Vec<f64>,
     pub beta: Vec<f64>,
-    pub prev_rho: Option<Vec<f64>>,
-    pub prev_beta: Option<Vec<f64>>,
     pub last_inner_iters: usize,
     pub last_inner_converged: bool,
     pub last_pirls_lm_lambda: Option<f64>,
-    pub last_ift_prediction_residual: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -188,12 +185,9 @@ impl PersistentWarmStartRecord {
             n_cols,
             rho: Vec::new(),
             beta: Vec::new(),
-            prev_rho: None,
-            prev_beta: None,
             last_inner_iters: 0,
             last_inner_converged: false,
             last_pirls_lm_lambda: None,
-            last_ift_prediction_residual: None,
         }
     }
 
@@ -211,14 +205,6 @@ impl PersistentWarmStartRecord {
             && self.rho.iter().all(|v| v.is_finite())
             && self.beta.len() == n_cols
             && self.beta.iter().all(|v| v.is_finite())
-            && self
-                .prev_rho
-                .as_ref()
-                .is_none_or(|rho| rho.len() == self.rho.len() && rho.iter().all(|v| v.is_finite()))
-            && self
-                .prev_beta
-                .as_ref()
-                .is_none_or(|beta| beta.len() == n_cols && beta.iter().all(|v| v.is_finite()))
     }
 }
 

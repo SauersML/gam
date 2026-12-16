@@ -5,94 +5,6 @@ use std::sync::RwLock;
 impl<'a> RemlState<'a> {
     pub(crate) const POLISH_NORM_RATIO: f64 = 0.25;
 
-    /// The measured trust radius of `source` (see [`WarmStartTrustState`]);
-    /// `None` until that predictor has had an error measured, in which case
-    /// nothing yet says it loses to the flat seed.
-    pub(crate) fn warm_start_trust_radius(
-        &self,
-        source: WarmStartPredictionSource,
-    ) -> Option<f64> {
-        let state = self
-            .warm_start_trust
-            .lock()
-            .expect("warm-start trust mutex poisoned");
-        match source {
-            WarmStartPredictionSource::Ift => state.ift_radius,
-            WarmStartPredictionSource::TangentLine => state.tangent_radius,
-            WarmStartPredictionSource::Flat => None,
-        }
-    }
-
-    /// Remember the step metric of the prediction about to seed the inner
-    /// solve, so the converged β can measure that predictor's trust radius.
-    pub(crate) fn stage_warm_start_prediction_step(
-        &self,
-        source: WarmStartPredictionSource,
-        step: f64,
-    ) {
-        self.warm_start_trust
-            .lock()
-            .expect("warm-start trust mutex poisoned")
-            .pending = Some((source, step));
-    }
-
-    pub(crate) fn take_staged_warm_start_prediction_step(
-        &self,
-    ) -> Option<(WarmStartPredictionSource, f64)> {
-        self.warm_start_trust
-            .lock()
-            .expect("warm-start trust mutex poisoned")
-            .pending
-            .take()
-    }
-
-    pub(crate) fn clear_warm_start_trust_state(&self) {
-        *self
-            .warm_start_trust
-            .lock()
-            .expect("warm-start trust mutex poisoned") = Default::default();
-    }
-
-    /// Measure `source`'s trust radius from one converged solve: the
-    /// prediction at step metric `step` missed the converged β by
-    /// `predicted_error`, the flat seed by `flat_error`. The prediction's
-    /// error grows one order faster in the step than the flat seed's, so the
-    /// step at which the two cross is `step · flat_error / predicted_error`
-    /// (unbounded when the prediction was exact). Returns the new radius, or
-    /// `None` when the solve carries no information (both errors zero, or a
-    /// non-finite input).
-    pub(crate) fn record_warm_start_prediction_error(
-        &self,
-        source: WarmStartPredictionSource,
-        step: f64,
-        predicted_error: f64,
-        flat_error: f64,
-    ) -> Option<f64> {
-        if !(step.is_finite() && predicted_error.is_finite() && flat_error.is_finite())
-            || step < 0.0
-            || predicted_error < 0.0
-            || flat_error < 0.0
-            || (predicted_error == 0.0 && flat_error == 0.0)
-        {
-            return None;
-        }
-        let radius = if predicted_error == 0.0 {
-            f64::INFINITY
-        } else {
-            step * flat_error / predicted_error
-        };
-        let mut state = self
-            .warm_start_trust
-            .lock()
-            .expect("warm-start trust mutex poisoned");
-        match source {
-            WarmStartPredictionSource::Ift => state.ift_radius = Some(radius),
-            WarmStartPredictionSource::TangentLine => state.tangent_radius = Some(radius),
-            WarmStartPredictionSource::Flat => return None,
-        }
-        Some(radius)
-    }
-
     pub(crate) fn apply_inner_polish_step_to_warm_start(
         &self,
         bundle: &EvalShared,
@@ -128,43 +40,12 @@ impl<'a> RemlState<'a> {
         if beta_original.len() != self.p || beta_original.iter().any(|v| !v.is_finite()) {
             return;
         }
-        // The unified evaluator already paid for w = H^{-1}r to form the IFT
-        // residual correction, so β - w is a free one-step inner polish. Store
-        // it as the next warm start and keep the IFT cache's β-dependent rhs
-        // precompute in sync with the polished coefficient vector.
+        // The unified evaluator already paid for w = H^{-1}r, so β - w is a free
+        // one-step inner polish. Store it as the next warm start.
         self.warm_start_beta
             .write()
             .expect("warm-start beta lock poisoned")
-            .replace(Coefficients::new(beta_original.clone()));
-        if self
-            .ift_warm_start_cache
-            .read()
-            .expect("IFT warm-start cache lock poisoned")
-            .is_some()
-        {
-            let lambda_s_beta_blocks = {
-                use rayon::prelude::*;
-                let blocks: Vec<ndarray::Array1<f64>> = self
-                    .canonical_penalties
-                    .par_iter()
-                    .map(|cp| {
-                        let r = &cp.col_range;
-                        let beta_block = beta_original.slice(s![r.start..r.end]);
-                        cp.local.dot(&beta_block)
-                    })
-                    .collect();
-                (!blocks.is_empty()).then_some(blocks)
-            };
-            if let Some(cache) = self
-                .ift_warm_start_cache
-                .write()
-                .expect("IFT warm-start cache lock poisoned")
-                .as_mut()
-            {
-                cache.beta_original = beta_original.clone();
-                cache.lambda_s_beta_blocks = lambda_s_beta_blocks;
-            }
-        }
+            .replace(Coefficients::new(beta_original));
     }
 
     pub(crate) fn analytic_outer_hessian_enabled(&self) -> bool {
@@ -397,29 +278,16 @@ impl<'a> RemlState<'a> {
             .clear();
         // Under a link change the previous link's working-weight
         // curvature differs from the new link's, so the previous
-        // solve's β / H_pen / Cholesky factor / damping / iter-count
-        // / IFT residual / tangent-line history are all calibrated to
-        // the wrong geometry. Wipe in lockstep — see
-        // `clear_warm_start_predictor_state` and
-        // `clear_warm_start_adaptive_signals` for the per-slot
-        // staleness arguments.
-        self.clear_warm_start_predictor_state();
+        // solve's β, damping and iteration count are all calibrated to the
+        // wrong geometry. Wipe in lockstep.
+        self.clear_warm_start_mode();
         self.clear_warm_start_adaptive_signals();
     }
 
-    /// Wipe every RwLock-guarded slot used by the warm-start
-    /// predictors (tangent-line and IFT). Called on link change, on
-    /// surface reset, on outer-seed restart, on failed PIRLS solve,
-    /// and any other event where the cached `(β, ρ, H_pen, qs,
-    /// factor)` is no longer calibrated to the geometry the next
-    /// solve will see.
-    ///
-    /// Single source of truth: any new warm-start RwLock added to
-    /// `RemlObjectiveState` MUST be wiped here, otherwise the
-    /// warm-start machinery can leak stale state across the
-    /// invalidation boundary and produce β-drift regressions
-    /// (caught by `tests/warm_start_quality_regression.rs`).
-    pub(crate) fn clear_warm_start_predictor_state(&self) {
+    /// Drop the stored mode. Called on link change, on surface reset, on
+    /// outer-seed restart, on a failed PIRLS solve, and on any other event after
+    /// which it no longer belongs to the problem the next solve will see.
+    pub(crate) fn clear_warm_start_mode(&self) {
         self.warm_start_beta
             .write()
             .expect("warm-start beta lock poisoned")
@@ -428,44 +296,11 @@ impl<'a> RemlState<'a> {
             .write()
             .expect("warm-start rho lock poisoned")
             .take();
-        self.prev_warm_start_beta
-            .write()
-            .expect("previous warm-start beta lock poisoned")
-            .take();
-        self.prev_warm_start_rho
-            .write()
-            .expect("previous warm-start rho lock poisoned")
-            .take();
-        self.ift_warm_start_cache
-            .write()
-            .expect("IFT warm-start cache lock poisoned")
-            .take();
-        self.ift_cached_factor
-            .write()
-            .expect("IFT cached factor lock poisoned")
-            .take();
-        self.clear_ift_mode_response_cache();
     }
 
-    pub(crate) fn pending_joint_ift_theta(&self) -> Option<Array1<f64>> {
-        latest_outer_theta_for_ift()
-    }
-
-    pub(crate) fn clear_joint_ift_mode_response_cache(&self) {
-        *self
-            .ift_joint_mode_response_slot
-            .lock()
-            .expect("IFT joint mode-response slot mutex poisoned") = None;
-    }
-
-    pub(crate) fn clear_ift_mode_response_cache(&self) {
-        *self
-            .ift_mode_response_slot
-            .lock()
-            .expect("IFT mode-response slot mutex poisoned") = None;
-    }
-
-    pub(crate) fn mode_response_cols_for_warm_start(
+    /// The mode-response columns, unless the mode is constrained: its response
+    /// holds only while its active face does.
+    pub(crate) fn unconstrained_mode_response_cols(
         &self,
         bundle: &EvalShared,
         cols: &Array2<f64>,
@@ -473,301 +308,15 @@ impl<'a> RemlState<'a> {
         if cols.ncols() == 0 || cols.nrows() != self.p {
             return None;
         }
-        // A constrained mode's response holds only while its active face does.
         (!self.prices_constrained_laplace(bundle.pirls_result.as_ref())).then(|| cols.clone())
     }
 
-    pub(crate) fn store_ift_mode_response_cache_from_result(
-        &self,
-        rho: &Array1<f64>,
-        bundle: &EvalShared,
-        result: &super::reml_outer_engine::RemlLamlResult,
-    ) {
-        let rho_cols = result
-            .rho_mode_response_cols
-            .as_ref()
-            .and_then(|cols| self.mode_response_cols_for_warm_start(bundle, cols));
-        let ext_cols = result
-            .ext_mode_response_cols
-            .as_ref()
-            .and_then(|cols| self.mode_response_cols_for_warm_start(bundle, cols));
-        if rho_cols.is_none() && ext_cols.is_none() {
-            if result.gradient.is_none() {
-                return;
-            }
-            self.clear_ift_mode_response_cache();
-            self.clear_joint_ift_mode_response_cache();
-            return;
-        }
-        let rho_col_count = rho_cols.as_ref().map_or(0, Array2::ncols);
-        let ext_col_count = ext_cols.as_ref().map_or(0, Array2::ncols);
-        *self
-            .ift_mode_response_slot
-            .lock()
-            .expect("IFT mode-response slot mutex poisoned") = Some(IftModeResponseRuntimeCache {
-            rho: rho.clone(),
-            rho_mode_response_cols: rho_cols.clone(),
-            ext_mode_response_cols: ext_cols.clone(),
-        });
-        log::trace!(
-            "[IFT-CACHE] outcome=mode_response_store rho_cols={} ext_cols={} p={}",
-            rho_col_count,
-            ext_col_count,
-            self.p,
-        );
-
-        let Some(theta) = self.pending_joint_ift_theta() else {
-            self.clear_joint_ift_mode_response_cache();
-            return;
-        };
-        if theta.len() <= rho.len() || theta.len() != rho.len() + ext_col_count {
-            self.clear_joint_ift_mode_response_cache();
-            return;
-        }
-        let Some(rho_cols_ref) = rho_cols.as_ref() else {
-            self.clear_joint_ift_mode_response_cache();
-            return;
-        };
-        let Some(ext_cols_ref) = ext_cols.as_ref() else {
-            self.clear_joint_ift_mode_response_cache();
-            return;
-        };
-        if rho_cols_ref.nrows() != self.p
-            || rho_cols_ref.ncols() != rho.len()
-            || ext_cols_ref.nrows() != self.p
-            || ext_cols_ref.ncols() != ext_col_count
-        {
-            self.clear_joint_ift_mode_response_cache();
-            return;
-        }
-        let active_constraints = self.prices_constrained_laplace(bundle.pirls_result.as_ref());
-        if active_constraints {
-            self.clear_joint_ift_mode_response_cache();
-            log::debug!(
-                "[IFT-REJECTED] reason=active_constraints joint_dim={}",
-                theta.len()
-            );
-            return;
-        }
-        let beta_original = match bundle.pirls_result.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => {
-                bundle.pirls_result.beta_transformed.as_ref().clone()
-            }
-            pirls::PirlsCoordinateFrame::TransformedQs => bundle
-                .pirls_result
-                .reparam_result
-                .qs
-                .dot(bundle.pirls_result.beta_transformed.as_ref()),
-        };
-        if beta_original.len() != self.p || beta_original.iter().any(|v| !v.is_finite()) {
-            self.clear_joint_ift_mode_response_cache();
-            return;
-        }
-        let mut mode_response_cols = Array2::<f64>::zeros((self.p, theta.len()));
-        mode_response_cols
-            .slice_mut(s![.., ..rho.len()])
-            .assign(rho_cols_ref);
-        mode_response_cols
-            .slice_mut(s![.., rho.len()..])
-            .assign(ext_cols_ref);
-        if mode_response_cols.iter().any(|v| !v.is_finite()) {
-            self.clear_joint_ift_mode_response_cache();
-            return;
-        }
-        *self
-            .ift_joint_mode_response_slot
-            .lock()
-            .expect("IFT joint mode-response slot mutex poisoned") =
-            Some(IftJointModeResponseRuntimeCache {
-                theta,
-                rho_dim: rho.len(),
-                beta_original,
-                mode_response_cols,
-                active_constraints,
-            });
-        log::trace!(
-            "[IFT-CACHE] outcome=joint_mode_response_store rho_cols={} ext_cols={} p={}",
-            rho_col_count,
-            ext_col_count,
-            self.p,
-        );
-    }
-
-    pub(crate) fn cached_ift_rho_mode_response_cols(
-        &self,
-        cache: &super::IftWarmStartCache,
-    ) -> Option<Array2<f64>> {
-        let guard = self
-            .ift_mode_response_slot
-            .lock()
-            .expect("IFT mode-response slot mutex poisoned");
-        let cached = guard.as_ref()?;
-        if cached.rho.len() != cache.rho.len()
-            || cached
-                .rho
-                .iter()
-                .zip(cache.rho.iter())
-                .any(|(&a, &b)| a.to_bits() != b.to_bits())
-        {
-            return None;
-        }
-        if cached
-            .ext_mode_response_cols
-            .as_ref()
-            .is_some_and(|cols| cols.nrows() != self.p)
-        {
-            return None;
-        }
-        let cols = cached.rho_mode_response_cols.as_ref()?;
-        if cols.nrows() != self.p || cols.ncols() != cache.rho.len() {
-            return None;
-        }
-        Some(cols.clone())
-    }
-
-    pub(crate) fn predict_warm_start_beta_joint_ift_with_outcome(
-        &self,
-        new_rho: &Array1<f64>,
-        trust_radius: Option<f64>,
-    ) -> Option<(Coefficients, IftPredictionOutcome)> {
-        let theta = self.pending_joint_ift_theta()?;
-        let cache = {
-            let guard = self
-                .ift_joint_mode_response_slot
-                .lock()
-                .expect("IFT joint mode-response slot mutex poisoned");
-            guard.as_ref()?.clone()
-        };
-        if cache.active_constraints {
-            log::debug!(
-                "[IFT-REJECTED] reason=active_constraints joint_dim={}",
-                cache.theta.len(),
-            );
-            return None;
-        }
-        if !joint_ift_cache_matches_theta(&cache, &theta, new_rho)
-            || cache.beta_original.len() != self.p
-            || cache.mode_response_cols.nrows() != self.p
-            || cache.mode_response_cols.ncols() != cache.theta.len()
-        {
-            return None;
-        }
-
-        let mut max_abs_dtheta = 0.0_f64;
-        let dtheta: Array1<f64> = theta
-            .iter()
-            .zip(cache.theta.iter())
-            .map(|(&new_value, &old_value)| {
-                let d = new_value - old_value;
-                if !d.is_finite() {
-                    return f64::INFINITY;
-                }
-                if d.abs() > max_abs_dtheta {
-                    max_abs_dtheta = d.abs();
-                }
-                d
-            })
-            .collect();
-        if max_abs_dtheta.is_finite() && dtheta.iter().all(|d| *d == 0.0) {
-            log::debug!(
-                "[IFT-NOOP] reason=all_dtheta_zero max_dtheta={:.3e} joint_dim={}",
-                max_abs_dtheta,
-                cache.theta.len(),
-            );
-            return Some((
-                Coefficients::new(cache.beta_original),
-                IftPredictionOutcome::Noop,
-            ));
-        }
-        // Beyond the measured trust radius the flat seed is the better one
-        // (see `WarmStartTrustState`).
-        if !max_abs_dtheta.is_finite() || trust_radius.is_some_and(|r| max_abs_dtheta >= r) {
-            log::debug!(
-                "[IFT-REJECTED] reason=large_dtheta max_dtheta={:.3e} cap={:.3e} joint_dim={}",
-                max_abs_dtheta,
-                trust_radius.unwrap_or(f64::INFINITY),
-                cache.theta.len(),
-            );
-            return None;
-        }
-
-        let solution_original = cache.mode_response_cols.dot(&dtheta);
-        if !solution_original.iter().all(|v| v.is_finite()) {
-            log::debug!(
-                "[IFT-REJECTED] reason=non_finite_solution max_dtheta={:.3e} joint_dim={}",
-                max_abs_dtheta,
-                cache.theta.len(),
-            );
-            return None;
-        }
-
-        let mut predicted = cache.beta_original;
-        for (target, &correction) in predicted.iter_mut().zip(solution_original.iter()) {
-            *target -= correction;
-        }
-        if !predicted.iter().all(|v| v.is_finite()) {
-            log::debug!(
-                "[IFT-REJECTED] reason=non_finite_predicted max_dtheta={:.3e} joint_dim={}",
-                max_abs_dtheta,
-                cache.theta.len(),
-            );
-            return None;
-        }
-        log::debug!(
-            "[IFT-CACHE] outcome=joint_mode_response_hit joint_dim={} rho_dim={} p={}",
-            cache.theta.len(),
-            cache.rho_dim,
-            self.p,
-        );
-        log::trace!(
-            "[warm-start] joint IFT prediction reused mode responses: max|Δθ|={:.3e}, ‖Δβ‖={:.3e}",
-            max_abs_dtheta,
-            solution_original.dot(&solution_original).sqrt(),
-        );
-        self.stage_warm_start_prediction_step(WarmStartPredictionSource::Ift, max_abs_dtheta);
-        Some((
-            Coefficients::new(predicted),
-            IftPredictionOutcome::Predicted,
-        ))
-    }
-
-    pub(crate) fn joint_ift_cache_matches_pending_theta(&self, new_rho: &Array1<f64>) -> bool {
-        let Some(theta) = self.pending_joint_ift_theta() else {
-            return false;
-        };
-        let guard = self
-            .ift_joint_mode_response_slot
-            .lock()
-            .expect("IFT joint mode-response slot mutex poisoned");
-        let Some(cache) = guard.as_ref() else {
-            return false;
-        };
-        joint_ift_cache_matches_theta(cache, &theta, new_rho)
-    }
-
-    /// Wipe every atomic-bit-packed signal used by the adaptive
-    /// policies (inner convergence report, IFT |Δρ| cap, LM-λ
-    /// hint clamp). Called from the same invalidation paths as
-    /// `clear_warm_start_predictor_state`, plus from
-    /// `execute_pirls_if_needed`'s failure branch.
-    ///
-    /// Single source of truth: any new adaptive-policy atomic added
-    /// to `RemlObjectiveState` MUST be wiped here. The β-drift
-    /// regression tests will catch correctness bugs from a stale
-    /// β / H, but stale POLICY signals only surface as performance
-    /// regressions (the inner solve takes longer than it should),
-    /// which the bench runner's [PHASE summary] line catches via
-    /// the `pirls_conv_*` and `ift_*` fields.
+    /// Forget what the previous inner solve reported: its iteration count, its
+    /// convergence, and the damping it ended on.
     pub(crate) fn clear_warm_start_adaptive_signals(&self) {
         self.last_inner_iters.store(0, Ordering::Relaxed);
         self.last_inner_converged.store(false, Ordering::Relaxed);
         self.last_pirls_lm_lambda.store(0, Ordering::Relaxed);
-        // Use the NaN sentinel (not literal 0) so a residual of exactly
-        // 0.0 — possible if β_predicted matched β_converged element-wise
-        // — is not confused with "no signal yet".
-        self.last_ift_prediction_residual
-            .store(IFT_RESIDUAL_NO_SIGNAL_BITS, Ordering::Relaxed);
-        self.clear_warm_start_trust_state();
     }
 
     pub(crate) fn set_link_states(
@@ -1819,29 +1368,21 @@ impl<'a> RemlState<'a> {
             arena: RemlArena::new(),
             warm_start_beta: RwLock::new(None),
             warm_start_rho: RwLock::new(None),
-            prev_warm_start_beta: RwLock::new(None),
-            prev_warm_start_rho: RwLock::new(None),
             block_correction_admission: AtomicUsize::new(0),
             block_correction_value_band: std::sync::Mutex::new(None),
             block_correction_decision: std::sync::Mutex::new(
                 BlockCorrectionDecision::AtFirstEngagedEvaluation,
             ),
             block_correction_axis_orders: std::sync::Mutex::new(None),
-            warm_start_trust: std::sync::Mutex::new(Default::default()),
-            ift_mode_response_slot: std::sync::Mutex::new(None),
-            ift_joint_mode_response_slot: std::sync::Mutex::new(None),
             warm_start_enabled: AtomicBool::new(true),
             last_inner_iters: Arc::new(AtomicUsize::new(0)),
             last_inner_converged: Arc::new(AtomicBool::new(false)),
-            ift_warm_start_cache: RwLock::new(None),
             last_pirls_lm_lambda: Arc::new(AtomicU64::new(0)),
             frozen_negbin_theta: Arc::new(AtomicU64::new(0)),
             frozen_tweedie_phi: Arc::new(AtomicU64::new(0)),
             frozen_gamma_shape: Arc::new(AtomicU64::new(0)),
             frozen_beta_phi: Arc::new(AtomicU64::new(0)),
             frozen_dispersion_phi: Arc::new(AtomicU64::new(0)),
-            last_ift_prediction_residual: Arc::new(AtomicU64::new(IFT_RESIDUAL_NO_SIGNAL_BITS)),
-            ift_cached_factor: RwLock::new(None),
             gaussian_fixed_cache: RwLock::new(None),
             gaussian_cost_only_frozen_rows: RwLock::new(None),
             gaussian_psi_gram_deriv: RwLock::new(None),
@@ -1982,7 +1523,7 @@ impl<'a> RemlState<'a> {
         // working-weight curvature, so every warm-start signal calibrated
         // to the previous surface is now stale. Wipe in lockstep — see
         // the helpers' doc-comments for the per-slot staleness arguments.
-        self.clear_warm_start_predictor_state();
+        self.clear_warm_start_mode();
         self.clear_warm_start_adaptive_signals();
         // The frozen nuisances (NB θ #1082, Tweedie φ #1477, Gamma shape #1074,
         // Beta φ #2369) survive the reset. Each defines the criterion for the
@@ -2752,10 +2293,6 @@ impl<'a> RemlState<'a> {
         match pr.status {
             pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum => {
                 self.update_flat_glm_first_step_gram_from(pr);
-                let frame_was_original = matches!(
-                    pr.coordinate_frame,
-                    pirls::PirlsCoordinateFrame::OriginalSparseNative
-                );
                 let beta_original = match pr.coordinate_frame {
                     pirls::PirlsCoordinateFrame::OriginalSparseNative => {
                         pr.beta_transformed.as_ref().clone()
@@ -2764,106 +2301,20 @@ impl<'a> RemlState<'a> {
                         pr.reparam_result.qs.dot(pr.beta_transformed.as_ref())
                     }
                 };
-                // Shift the (ρ, β) history one step before storing the new
-                // pair, so the previous-pair slot always holds the
-                // pre-most-recent solve. Used by
-                // `predict_warm_start_beta_with_source` for tangent-line
-                // extrapolation across outer iterations.
-                {
-                    let mut prev_beta_w = self
-                        .prev_warm_start_beta
-                        .write()
-                        .expect("previous warm-start beta lock poisoned");
-                    let mut prev_rho_w = self
-                        .prev_warm_start_rho
-                        .write()
-                        .expect("previous warm-start rho lock poisoned");
-                    let mut cur_beta_w = self
-                        .warm_start_beta
-                        .write()
-                        .expect("warm-start beta lock poisoned");
-                    let mut cur_rho_w = self
-                        .warm_start_rho
-                        .write()
-                        .expect("warm-start rho lock poisoned");
-                    *prev_beta_w = cur_beta_w.take();
-                    *prev_rho_w = cur_rho_w.take();
-                    cur_beta_w.replace(Coefficients::new(beta_original.clone()));
-                }
-                // IFT warm-start cache: stash β / H_pen / qs from this
-                // solve so the next outer iter's predictor can apply
-                // `dβ/dρ_k = -H^{-1}(e^{ρ_k} S_k β)` directly. ρ is
-                // populated by `record_warm_start_rho` immediately
-                // after this call returns; until then the slot holds
-                // an empty `rho` placeholder that the predictor
-                // detects and skips.
-                // Precompute the per-penalty `S_k · β_cur` block-local
-                // mat-vecs once at cache-write time so the IFT
-                // predictor's per-call rhs construction skips the
-                // `O(block²)` mat-vec on every penalty. At large-scale
-                // CTN this saves a few ms per predict call; combined
-                // with the H_pen factor cache (commit ec18559d) the
-                // predictor's per-call work is now dominated by the
-                // back-solve plus the `O(p)` rhs accumulation.
-                let lambda_s_beta_blocks: Option<Vec<ndarray::Array1<f64>>> = {
-                    // Parallelize across penalties: each `S_k · β_cur`
-                    // mat-vec is independent of the others. At large-scale-
-                    // scale CTN with p ≈ several thousand and ~10
-                    // penalties, the serial precompute is ~250M flops
-                    // per cache write — repeated 5-10× per fit as the
-                    // outer optimizer accepts new ρ. Parallelizing
-                    // across rayon's thread pool brings this down to
-                    // (~250M / cores) flops per write, eliminating
-                    // the precompute as a meaningful large-scale
-                    // serial cost.
-                    use rayon::prelude::*;
-                    let blocks: Vec<ndarray::Array1<f64>> = self
-                        .canonical_penalties
-                        .par_iter()
-                        .map(|cp| {
-                            let r = &cp.col_range;
-                            let beta_block = beta_original.slice(s![r.start..r.end]);
-                            cp.local.dot(&beta_block)
-                        })
-                        .collect();
-                    if blocks.is_empty() {
-                        None
-                    } else {
-                        Some(blocks)
-                    }
-                };
-                {
-                    let mut cache_w = self
-                        .ift_warm_start_cache
-                        .write()
-                        .expect("IFT warm-start cache lock poisoned");
-                    cache_w.replace(super::IftWarmStartCache {
-                        beta_original,
-                        rho: ndarray::Array1::zeros(0),
-                        penalized_hessian_transformed: pr.penalized_hessian_transformed.clone(),
-                        qs: pr.reparam_result.qs.clone(),
-                        frame_was_original,
-                        lambda_s_beta_blocks,
-                    });
-                }
-                // The factor cache holds the Cholesky of the PREVIOUS
-                // H_pen; replacing the IFT cache invalidates it. Drop
-                // here so the next predict call lazily refactors the
-                // new H_pen and stashes the new factor.
-                self.ift_cached_factor
+                self.warm_start_beta
                     .write()
-                    .expect("IFT cached factor lock poisoned")
+                    .expect("warm-start beta lock poisoned")
+                    .replace(Coefficients::new(beta_original));
+                // `record_warm_start_rho` stamps the ρ; until then there is none.
+                self.warm_start_rho
+                    .write()
+                    .expect("warm-start rho lock poisoned")
                     .take();
-                self.clear_ift_mode_response_cache();
             }
             _ => {
-                // On a failed solve, drop both the current pair AND the
-                // history — the tangent prediction would be misleading.
-                // Adaptive signals are wiped by `execute_pirls_if_needed`'s
-                // failure branch (where `pirls_result.iteration` is
-                // available for the schedule's geometric backoff
-                // accounting), so we only clear predictor state here.
-                self.clear_warm_start_predictor_state();
+                // The iteration feedback is recorded by `execute_pirls_if_needed`'s
+                // failure branch, where the count is known.
+                self.clear_warm_start_mode();
             }
         }
     }
@@ -2934,19 +2385,6 @@ impl<'a> RemlState<'a> {
             .write()
             .expect("warm-start rho lock poisoned")
             .replace(rho.to_owned());
-        // Stamp the IFT cache's ρ slot so the predictor can compute
-        // Δρ = ρ_new − ρ_cache. Skipped if the slot was cleared in
-        // between (e.g. a concurrent failure path); the predictor will
-        // see an empty `rho` (length 0) and fall back to the
-        // tangent-line / flat warm-start path.
-        if let Some(cache) = self
-            .ift_warm_start_cache
-            .write()
-            .expect("IFT warm-start cache lock poisoned")
-            .as_mut()
-        {
-            cache.rho = rho.to_owned();
-        }
     }
 
     /// Outer-loop [`gam_runtime::warm_start::Session`] for this fit, derived from the
@@ -3125,17 +2563,6 @@ impl<'a> RemlState<'a> {
                 .write()
                 .expect("warm-start rho lock poisoned")
                 .replace(Array1::from_vec(record.rho));
-            *self
-                .prev_warm_start_beta
-                .write()
-                .expect("previous warm-start beta lock poisoned") = record
-                .prev_beta
-                .map(|beta| Coefficients::new(Array1::from_vec(beta)));
-            *self
-                .prev_warm_start_rho
-                .write()
-                .expect("previous warm-start rho lock poisoned") =
-                record.prev_rho.map(Array1::from_vec);
         }
         self.last_inner_iters
             .store(record.last_inner_iters, Ordering::Relaxed);
@@ -3147,10 +2574,6 @@ impl<'a> RemlState<'a> {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .map(f64::to_bits)
                 .unwrap_or(0),
-            Ordering::Relaxed,
-        );
-        self.last_ift_prediction_residual.store(
-            finite_nonnegative_bits_or_no_signal(record.last_ift_prediction_residual),
             Ordering::Relaxed,
         );
         log::debug!("[warm-start-cache] restored persistent warm start key={key}");
@@ -3204,24 +2627,10 @@ impl<'a> RemlState<'a> {
         record.updated_unix_secs = record.created_unix_secs;
         record.rho = rho.to_vec();
         record.beta = beta.0.to_vec();
-        record.prev_rho = self
-            .prev_warm_start_rho
-            .read()
-            .expect("previous warm-start rho lock poisoned")
-            .as_ref()
-            .map(|rho: &Array1<f64>| rho.to_vec());
-        record.prev_beta = self
-            .prev_warm_start_beta
-            .read()
-            .expect("previous warm-start beta lock poisoned")
-            .as_ref()
-            .map(|coefficients| coefficients.0.to_vec());
         record.last_inner_iters = self.last_inner_iters.load(Ordering::Relaxed);
         record.last_inner_converged = self.last_inner_converged.load(Ordering::Relaxed);
         record.last_pirls_lm_lambda =
             finite_positive_from_bits(self.last_pirls_lm_lambda.load(Ordering::Relaxed));
-        record.last_ift_prediction_residual =
-            finite_nonnegative_from_bits(self.last_ift_prediction_residual.load(Ordering::Relaxed));
         store_record(store, &record);
     }
 
@@ -3247,475 +2656,18 @@ impl<'a> RemlState<'a> {
         out
     }
 
-    /// Predict β at `new_rho` via the implicit-function-theorem first-order
-    /// expansion
-    /// `β_predict = β_cur − Σ_k Δρ_k · H_pen^{-1} · (e^{ρ_cur_k} S_k β_cur)`,
-    /// surfacing the outcome (Predicted vs Noop) so callers can map directly
-    /// onto `WarmStartPredictionSource` without re-deriving noop-ness via an
-    /// O(p) array comparison against the cached β.
-    ///
-    /// Returns `None` (caller falls back to tangent-line / flat warm-start) when:
-    /// * the IFT cache is empty (no prior converged solve, or one was invalidated),
-    /// * ρ has been stamped yet (length 0 — see `record_warm_start_rho`),
-    /// * max |Δρ_k| reaches the IFT trust radius measured from this
-    ///   predictor's last error (`WarmStartTrustState`): past it the
-    ///   second-order error of the linearization exceeds the first-order
-    ///   error of the flat seed,
-    /// * factorization or back-solve fails / produces non-finite output.
-    ///
-    /// The factor is cached at `self.ift_cached_factor` and reused across
-    /// successive predict calls until the IFT cache itself is replaced (a
-    /// new `updatewarm_start_from`) or invalidated (failed solve, link
-    /// change, surface reset). At large scale (p ≈ several thousand)
-    /// the dense Cholesky is O(p³)/3 — multiple seconds per refactor —
-    /// so caching saves real wall time across the typical 5-10 IFT
-    /// predict calls per outer fit.
-    pub(crate) fn predict_warm_start_beta_ift_with_outcome(
-        &self,
-        new_rho: &Array1<f64>,
-    ) -> Option<(Coefficients, IftPredictionOutcome)> {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        let trust_radius = self.warm_start_trust_radius(WarmStartPredictionSource::Ift);
-        if self.joint_ift_cache_matches_pending_theta(new_rho) {
-            return self.predict_warm_start_beta_joint_ift_with_outcome(new_rho, trust_radius);
-        }
-        let cache_guard = self
-            .ift_warm_start_cache
-            .read()
-            .expect("IFT warm-start cache lock poisoned");
-        let cache = cache_guard.as_ref()?;
-        // Early short-circuit: detect both the no-op case (every
-        // |Δρ_k| below the numerical-noise floor → predictor reduces
-        // to identity) AND the large-Δρ rejection case (|Δρ| reaches
-        // the measured trust radius → predictor would reject) BEFORE acquiring
-        // the H_pen factor. The inner function detects both cases and
-        // returns the same outcome, but only AFTER the factor cache
-        // lookup — which on a miss pays a fresh O(p³)/3 Cholesky
-        // (multiple seconds at large-scale p) for a prediction
-        // that's about to be discarded.
-        //
-        // The dim-check guards mirror the inner function's so an
-        // ambiguous case (rho-not-stamped, dim mismatch) falls through
-        // and lets the inner function emit its precise rejection
-        // marker, preserving the single-source-of-truth contract.
-        let mut step = None;
-        if !cache.rho.is_empty() && cache.rho.len() == new_rho.len() {
-            let mut max_abs_drho = 0.0_f64;
-            let mut any_non_finite = false;
-            for i in 0..cache.rho.len() {
-                let d = new_rho[i] - cache.rho[i];
-                if !d.is_finite() {
-                    any_non_finite = true;
-                    max_abs_drho = f64::INFINITY;
-                    break;
-                }
-                if d.abs() > max_abs_drho {
-                    max_abs_drho = d.abs();
-                }
-            }
-            // No-op case: every Δρ_k is exactly zero.
-            if !any_non_finite && max_abs_drho == 0.0 {
-                // Same NOOP marker the inner function would emit, so the
-                // bench runner aggregator's count is preserved across
-                // both the early-out path and the post-factor path.
-                log::debug!(
-                    "[IFT-NOOP] reason=all_drho_zero max_drho={:.3e} drho_dim={}",
-                    max_abs_drho,
-                    cache.rho.len(),
-                );
-                return Some((
-                    Coefficients::new(cache.beta_original.clone()),
-                    IftPredictionOutcome::Noop,
-                ));
-            }
-            // Large-Δρ rejection: |Δρ| reaches the measured trust
-            // radius. Same marker as the inner function emits so the
-            // rejection-rate aggregator (`_IFT_REJECTED_PATTERN` in
-            // runner.py) is preserved across both paths.
-            if !max_abs_drho.is_finite() || trust_radius.is_some_and(|r| max_abs_drho >= r) {
-                log::debug!(
-                    "[IFT-REJECTED] reason=large_drho max_drho={:.3e} cap={:.3e} drho_dim={}",
-                    max_abs_drho,
-                    trust_radius.unwrap_or(f64::INFINITY),
-                    cache.rho.len(),
-                );
-                return None;
-            }
-            step = Some(max_abs_drho);
-        }
-        let stage = |prediction: Option<(Coefficients, IftPredictionOutcome)>| {
-            if let (Some((_, IftPredictionOutcome::Predicted)), Some(step)) = (&prediction, step) {
-                self.stage_warm_start_prediction_step(WarmStartPredictionSource::Ift, step);
-            }
-            prediction
-        };
-        if let Some(rho_mode_response_cols) = self.cached_ift_rho_mode_response_cols(cache) {
-            if let Some(prediction) = predict_warm_start_beta_ift_from_mode_response_cols(
-                cache,
-                new_rho,
-                self.p,
-                trust_radius,
-                &rho_mode_response_cols,
-            ) {
-                log::debug!(
-                    "[IFT-CACHE] outcome=mode_response_hit drho_dim={} p={}",
-                    new_rho.len(),
-                    self.p,
-                );
-                return stage(Some(prediction));
-            }
-            log::trace!(
-                "[IFT-CACHE] outcome=mode_response_fallback drho_dim={} p={}",
-                new_rho.len(),
-                self.p,
-            );
-        }
-        // Get the cached factor or lazily compute it. Holding the
-        // ift_warm_start_cache read lock while we acquire the factor's
-        // lock is safe: cache invalidation (writer) takes the cache
-        // write lock first, then the factor write lock, so a reader
-        // holding the cache lock prevents the writer from advancing
-        // and we never observe a factor that doesn't match the cached
-        // matrix.
-        let factor_arc: Arc<dyn gam_linalg::matrix::FactorizedSystem> = {
-            let read_guard = self
-                .ift_cached_factor
-                .read()
-                .expect("IFT cached factor lock poisoned");
-            if let Some(arc) = read_guard.as_ref() {
-                // Cache hit: H_pen factor was already computed by an
-                // earlier predict call at the same surface. The
-                // [IFT-CACHE] marker validates that the factor cache
-                // (commit ec18559d) is paying off at large scale —
-                // every cache hit avoids a fresh O(p³)/3 Cholesky,
-                // which is multiple seconds at p ≈ several thousand.
-                log::debug!(
-                    "[IFT-CACHE] outcome=hit drho_dim={} p={}",
-                    new_rho.len(),
-                    self.p,
-                );
-                Arc::clone(arc)
-            } else {
-                // release-early-on-purpose: upgrade from read access to write access without deadlocking.
-                drop(read_guard);
-                let factorize_start = std::time::Instant::now();
-                // The cached PIRLS Hessian: mirrored design half, penalty Gram
-                // over at most `p` rows.
-                let cached_assembly = gam_linalg::roundoff::SymmetricAssembly::penalized_gram(
-                    0,
-                    cache.penalized_hessian_transformed.nrows(),
-                );
-                let cached_factor = cache
-                    .penalized_hessian_transformed
-                    .factorize(cached_assembly);
-                let new_factor = match cached_factor {
-                    Ok(f) => f,
-                    Err(_) => {
-                        log::debug!(
-                            "[IFT-REJECTED] reason=hessian_factorize_failed_cached drho_dim={}",
-                            new_rho.len(),
-                        );
-                        return None;
-                    }
-                };
-                // Cache miss: paid the Cholesky once. Subsequent predict
-                // calls at the same surface will hit the cache.
-                log::debug!(
-                    "[IFT-CACHE] outcome=miss drho_dim={} p={} elapsed={:.3}s",
-                    new_rho.len(),
-                    self.p,
-                    factorize_start.elapsed().as_secs_f64(),
-                );
-                let arc: Arc<dyn gam_linalg::matrix::FactorizedSystem> = Arc::from(new_factor);
-                let mut write_guard = self
-                    .ift_cached_factor
-                    .write()
-                    .expect("IFT cached factor lock poisoned");
-                // Race window: another reader may have populated the
-                // slot between our drop(read_guard) and the write lock
-                // acquisition. Prefer the existing entry to keep the
-                // single-factor invariant and avoid tearing.
-                if let Some(existing) = write_guard.as_ref() {
-                    Arc::clone(existing)
-                } else {
-                    *write_guard = Some(Arc::clone(&arc));
-                    arc
-                }
-            }
-        };
-        stage(predict_warm_start_beta_ift_inner_with_outcome(
-            cache,
-            self.canonical_penalties.as_ref(),
-            new_rho,
-            self.p,
-            trust_radius,
-            Some(factor_arc.as_ref()),
-        ))
-    }
-
-    /// Predict β at `new_rho` together with a tag identifying which
-    /// predictor produced it (IFT first-order Jacobian or tangent-line
-    /// extrapolation across the last two (ρ, β) pairs). Returns `None`
-    /// when no predictor can be applied — the warm-start machinery is
-    /// disabled, neither cache is populated, the ρ-step direction is
-    /// degenerate, or the secant position `|α + 1|` reaches the tangent
-    /// trust radius measured from that predictor's last error
-    /// (`WarmStartTrustState`).
-    ///
-    /// Callers fall back to the stored `warm_start_beta` (`β(ρ_k)` —
-    /// the standard "use last β as-is" warm start) on `None`. So this
-    /// is strictly an improvement: when prediction is safe, we use it;
-    /// otherwise we use the existing flat warm-start. The source tag
-    /// drives per-predictor quality markers (the [IFT-QUALITY] /
-    /// [TANGENT-QUALITY] chain in `execute_pirls_if_needed`) so each
-    /// marker is attributed correctly to the predictor that actually
-    /// produced the β.
-    pub(crate) fn predict_warm_start_beta_with_source(
-        &self,
-        new_rho: &Array1<f64>,
-    ) -> Option<(Coefficients, WarmStartPredictionSource)> {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        // A step staged by an earlier call belongs to a prediction that
-        // never reached a converged solve; it must not be attributed to
-        // this one.
-        self.take_staged_warm_start_prediction_step();
-        // #1082 / #1033: fixed-design non-Gaussian outer trials can reuse the
-        // previous converged data-fit Gram for the next first Fisher step only
-        // when the seed is exactly the previous beta. Prefer that flat seed once
-        // the Gram exists; IFT/tangent predictions would change W(eta) and force
-        // the dense X'WX rebuild this cache is meant to retire.
-        if !self.config.firth_bias_reduction
-            && !matches!(
-                reml_spec(&self.config.likelihood).response,
-                ResponseFamily::Gaussian
-            )
-            && self
-                .flat_glm_first_step_gram
-                .read()
-                .expect("flat-GLM first-step Gram cache lock poisoned")
-                .is_some()
-            && let Some(cur_beta) = self
-                .warm_start_beta
-                .read()
-                .expect("warm-start beta lock poisoned")
-                .clone()
-        {
-            return Some((cur_beta, WarmStartPredictionSource::Flat));
-        }
-        // Try the IFT-based predictor first. It uses the exact first-order
-        // Jacobian of β(ρ) at the cached solve and beats the tangent-line
-        // predictor whenever a converged H_pen is available — which is
-        // every call after the first successful PIRLS solve.
-        //
-        // Source disambiguation: IFT returns Some(β_cur) on noop (all
-        // Δρ_k below the per-component eps floor). The tangent-line
-        // path makes the same distinction explicit by tagging Flat
-        // (commit 1b77588b). The IFT inner predictor exposes the
-        // outcome directly via `predict_warm_start_beta_ift_with_outcome`,
-        // eliminating the O(p) array-comparison-against-cached-β that
-        // the prior implementation needed to re-derive noop-ness here.
-        // Map outcome → source enum without further work.
-        if let Some((predicted, outcome)) = self.predict_warm_start_beta_ift_with_outcome(new_rho) {
-            log::trace!("[warm-start] IFT prediction accepted");
-            let source = match outcome {
-                IftPredictionOutcome::Predicted => WarmStartPredictionSource::Ift,
-                IftPredictionOutcome::Noop => WarmStartPredictionSource::Flat,
-            };
-            return Some((predicted, source));
-        }
-        let cur_beta = self
-            .warm_start_beta
-            .read()
-            .expect("warm-start beta lock poisoned")
-            .clone()?;
-        let cur_rho: Option<Array1<f64>> = self
-            .warm_start_rho
-            .read()
-            .expect("warm-start rho lock poisoned")
-            .clone();
-        let prev_beta: Option<Coefficients> = self
-            .prev_warm_start_beta
-            .read()
-            .expect("previous warm-start beta lock poisoned")
-            .clone();
-        let prev_rho: Option<Array1<f64>> = self
-            .prev_warm_start_rho
-            .read()
-            .expect("previous warm-start rho lock poisoned")
-            .clone();
-        let (cur_rho, prev_beta, prev_rho): (Array1<f64>, Coefficients, Array1<f64>) =
-            match (cur_rho, prev_beta, prev_rho) {
-                (Some(cr), Some(pb), Some(pr)) => (cr, pb, pr),
-                // No history yet — first call after a fresh successful
-                // solve (only one (ρ, β) pair stashed). Silent fallback
-                // is the right behavior; emitting a marker here would
-                // just be noise on every first call.
-                _ => return Some((cur_beta, WarmStartPredictionSource::Flat)),
-            };
-        // Dimension mismatch paths below are bug signals: state-machine
-        // inconsistency between (β, ρ) cache and current state. Emit
-        // structured markers so the bench runner can detect non-zero
-        // counts as a regression signal. The wipe helpers from commit
-        // 6f7cbfc8 should have cleared these slots before the layout
-        // shifted; non-zero count indicates a missed invalidation.
-        if cur_rho.len() != new_rho.len() || cur_rho.len() != prev_rho.len() {
-            log::debug!(
-                "[TANGENT-REJECTED] reason=rho_dim_mismatch new_rho_dim={} cur_rho_dim={} prev_rho_dim={}",
-                new_rho.len(),
-                cur_rho.len(),
-                prev_rho.len(),
-            );
-            return Some((cur_beta, WarmStartPredictionSource::Flat));
-        }
-        if cur_beta.0.len() != prev_beta.0.len() {
-            log::debug!(
-                "[TANGENT-REJECTED] reason=beta_dim_mismatch cur_beta_dim={} prev_beta_dim={}",
-                cur_beta.0.len(),
-                prev_beta.0.len(),
-            );
-            return Some((cur_beta, WarmStartPredictionSource::Flat));
-        }
-        // d_rho = ρ_k − ρ_{k-1}; step_rho = ρ_new − ρ_k.
-        // A previous ρ-step of exactly zero length is no direction the tangent
-        // predictor can extrapolate along; any nonzero one is.
-        let d_rho_norm_sq: f64 = cur_rho
-            .iter()
-            .zip(prev_rho.iter())
-            .map(|(c, p)| (c - p) * (c - p))
-            .sum();
-        if !d_rho_norm_sq.is_finite() || d_rho_norm_sq == 0.0 {
-            // Degenerate Δρ direction (the previous ρ-step had zero or
-            // unfinite length). Diagnostic rather than bug: this fires
-            // when the outer optimizer landed on a flat region or the
-            // ρ history collapsed. Surfacing the case lets the bench
-            // runner see flat-region traces.
-            log::debug!(
-                "[TANGENT-REJECTED] reason=degenerate_drho d_rho_norm_sq={:.3e}",
-                d_rho_norm_sq,
-            );
-            return Some((cur_beta, WarmStartPredictionSource::Flat));
-        }
-        let step_dot_d: f64 = new_rho
-            .iter()
-            .zip(cur_rho.iter())
-            .zip(prev_rho.iter())
-            .map(|((n, c), p)| (n - c) * (c - p))
-            .sum();
-        let alpha = step_dot_d / d_rho_norm_sq;
-        if !alpha.is_finite() {
-            // Non-finite α (NaN or Inf). Real bug signal — the
-            // numerator or denominator overflowed. Should never happen
-            // if d_rho_norm_sq passed the prior finiteness check.
-            log::debug!(
-                "[TANGENT-REJECTED] reason=nonfinite_alpha step_dot_d={:.3e} d_rho_norm_sq={:.3e}",
-                step_dot_d,
-                d_rho_norm_sq,
-            );
-            return Some((cur_beta, WarmStartPredictionSource::Flat));
-        }
-        // The secant through (ρ_prev, β_prev) and (ρ_cur, β_cur) is read at
-        // position 1 + α; it is the better seed while |α + 1| stays inside
-        // the measured tangent trust radius (see `WarmStartTrustState`).
-        // Interpolation (−1 < α < 0) and extrapolation are the same rule.
-        let secant_position = (alpha + 1.0).abs();
-        let trust_radius = self.warm_start_trust_radius(WarmStartPredictionSource::TangentLine);
-        if trust_radius.is_some_and(|r| secant_position >= r) {
-            // Emit a structured reject marker so the bench runner can
-            // count tangent-line rejections alongside IFT ones.
-            log::debug!(
-                "[TANGENT-REJECTED] reason=alpha_beyond_trust_radius alpha={:.3e} cap={:.3e}",
-                alpha,
-                trust_radius.unwrap_or(f64::INFINITY),
-            );
-            return Some((cur_beta, WarmStartPredictionSource::Flat));
-        }
-        let alpha_cap = trust_radius.unwrap_or(f64::INFINITY);
-        // Tangent noop short-circuit: when α is below the
-        // numerical-noise floor, `c + α · (c − pp) ≈ c` to machine
-        // precision and the per-coefficient mat-add is wasted work.
-        // Symmetric to the IFT-NOOP path (commit d437aed1 / 52372fd5)
-        // and tagged with the same `[TANGENT-NOOP]` marker so the
-        // bench runner can distinguish "tangent-line ran with
-        // negligible step" from "tangent-line produced a real
-        // prediction" without inferring it from the alpha
-        // distribution. Returns Flat source so the
-        // [TANGENT-QUALITY] block in execute_pirls_if_needed
-        // doesn't fire on a near-identity prediction (would
-        // contaminate the residual percentile distribution with
-        // ~zero residuals — same bug class as commit 52372fd5). The prediction
-        // is a no-op exactly when it reproduces the current β representably.
-        let mut predicted = cur_beta.0.clone();
-        for ((p, c), pp) in predicted
-            .iter_mut()
-            .zip(cur_beta.0.iter())
-            .zip(prev_beta.0.iter())
-        {
-            *p = c + alpha * (c - pp);
-        }
-        if predicted.iter().zip(cur_beta.0.iter()).all(|(p, c)| p == c) {
-            log::debug!(
-                "[TANGENT-NOOP] reason=prediction_equals_current alpha={:.3e}",
-                alpha,
-            );
-            return Some((cur_beta, WarmStartPredictionSource::Flat));
-        }
-        if !predicted.iter().all(|v: &f64| v.is_finite()) {
-            log::debug!(
-                "[TANGENT-REJECTED] reason=non_finite_predicted alpha={:.3e} cap={:.3e}",
-                alpha,
-                alpha_cap,
-            );
-            return Some((cur_beta, WarmStartPredictionSource::Flat));
-        }
-        log::debug!(
-            "[TANGENT-PREDICT] alpha={:.3e} cap={:.3e} drho_step_norm_sq={:.3e} drho_prev_norm_sq={:.3e}",
-            alpha,
-            alpha_cap,
-            step_dot_d.abs(),
-            d_rho_norm_sq,
-        );
-        self.stage_warm_start_prediction_step(
-            WarmStartPredictionSource::TangentLine,
-            secant_position,
-        );
-        Some((
-            Coefficients::new(predicted),
-            WarmStartPredictionSource::TangentLine,
-        ))
-    }
-
     pub(crate) fn setwarm_start_original_beta(&self, beta_original: Option<ArrayView1<'_, f64>>) {
         if !self.warm_start_enabled.load(Ordering::Relaxed) {
             return;
         }
-        // Whenever an external caller substitutes the warm-start β
-        // (e.g. a multi-start seed selector), every other piece of
-        // warm-start state was calibrated to the OLD β at the OLD ρ
-        // and is now stale: the IFT cache's H_pen and qs were assembled
-        // against the old β; the cached factor is the Cholesky of the
-        // OLD H_pen; the ρ pair (warm_start_rho, prev_*) was the OLD β's
-        // ρ-trajectory; the LM-λ hint was the damping that worked at
-        // the OLD geometry; the inner-PIRLS feedback signals reflect
-        // the OLD solve's convergence behavior; the IFT residual was
-        // measured against the OLD predictor.
-        //
-        // Without this wipe, the IFT predictor would seed PIRLS with
-        // `β_new − H_old^{-1} · (e^{ρ_old_k} S_k · β_new)` — using the
-        // new β as a substitute for the old β in a Jacobian
-        // calibrated against the old β. That is mathematically wrong
-        // and would produce arbitrary predictions, not just degraded
-        // ones. Similarly the LM-λ hint would clamp to a value
-        // calibrated to a curvature that no longer applies.
+        // An external caller's β replaces the stored mode. The ρ it was solved at
+        // and the damping and iteration feedback of the old solve go with it.
         //
         // Wipe everything EXCEPT `warm_start_beta` only when an external
         // caller actually supplies a replacement β. Passing `None` means the
         // caller has no new seed; preserve the current warm-start state.
         if let Some(beta) = beta_original {
-            self.clear_warm_start_predictor_state();
+            self.clear_warm_start_mode();
             self.clear_warm_start_adaptive_signals();
             if beta.len() == self.p {
                 if !beta.iter().all(|v: &f64| v.is_finite()) {
@@ -3820,7 +2772,7 @@ impl<'a> RemlState<'a> {
             // trajectory's warm-start signals are calibrated to a different
             // ρ-path and would mislead the predictors. Wipe them so the first
             // solve at the new seed starts fully cold.
-            self.clear_warm_start_predictor_state();
+            self.clear_warm_start_mode();
         }
         // The previous trajectory's adaptive signals would mislead the adaptive
         // warm-start policies of the next one.
@@ -4568,33 +3520,10 @@ impl<'a> RemlState<'a> {
         // Run P-IRLS with original matrices to perform fresh reparameterization
         // The returned result will include the transformation matrix qs.
         //
-        // Warm-start: try the tangent-line prediction first (uses last
-        // two (ρ, β) pairs to extrapolate β at the new ρ; falls back to
-        // the flat last-β when no history). Either path produces a
-        // `Coefficients` value used as the inner Newton's seed.
+        // The seed is the last converged mode. A first-order step from it towards
+        // the new ρ saves part of one Newton iteration, but it moves the working
+        // weights, so the first X'WX could no longer be the stored one.
         self.load_persistent_warm_start_once();
-        let predicted_warm_start_with_source = if self.warm_start_enabled.load(Ordering::Relaxed) {
-            self.predict_warm_start_beta_with_source(rho)
-        } else {
-            None
-        };
-        let predicted_warm_start = predicted_warm_start_with_source
-            .as_ref()
-            .map(|(c, _)| c.clone());
-        let prediction_source = predicted_warm_start_with_source.as_ref().map(|(_, s)| *s);
-        // The flat seed the prediction competed with, kept so the converged
-        // β can measure which of the two was closer (the predictor's trust
-        // radius, `record_warm_start_prediction_error`).
-        let flat_seed_for_trust = match prediction_source {
-            Some(WarmStartPredictionSource::Ift) | Some(WarmStartPredictionSource::TangentLine) => {
-                self.warm_start_beta
-                    .read()
-                    .expect("warm-start beta lock poisoned")
-                    .clone()
-            }
-            Some(WarmStartPredictionSource::Flat) | None => None,
-        };
-        let trust_radius_before = self.warm_start_trust_radius(WarmStartPredictionSource::Ift);
         let cost_only_gaussian_rows = if rows == BundleRows::SufficientStatistics {
             self.gaussian_cost_only_frozen_rows_if_eligible()?
         } else {
@@ -4614,12 +3543,11 @@ impl<'a> RemlState<'a> {
                 .warm_start_beta
                 .read()
                 .expect("warm-start beta lock poisoned");
-            let fallback_warm_start_ref = if self.warm_start_enabled.load(Ordering::Relaxed) {
+            let warm_start_ref = if self.warm_start_enabled.load(Ordering::Relaxed) {
                 warm_start_holder.as_ref()
             } else {
                 None
             };
-            let warm_start_ref = predicted_warm_start.as_ref().or(fallback_warm_start_ref);
             let mut pirls_config = self.config.as_pirls_config();
             // Every inner solve — value or gradient, mid-search or terminal —
             // resolves the mode at the accuracy the outer derivative budget
@@ -4661,8 +3589,6 @@ impl<'a> RemlState<'a> {
             let flat_glm_first_step_handle = if staged_glm_first_step_handle.is_none()
                 && !self.config.firth_bias_reduction
                 && warm_start_ref.is_some()
-                && (predicted_warm_start.is_none()
-                    || matches!(prediction_source, Some(WarmStartPredictionSource::Flat)))
             {
                 self.flat_glm_first_step_gram()
             } else {
@@ -5085,103 +4011,7 @@ impl<'a> RemlState<'a> {
                 // ordinary trial non-convergence into a fatal constraint
                 // error and prevents the outer search from recovering.
                 self.enforce_constraint_kkt(pirls_result.as_ref())?;
-                if let Some(predicted) = predicted_warm_start.as_ref() {
-                    let converged_original = match pirls_result.coordinate_frame {
-                        pirls::PirlsCoordinateFrame::OriginalSparseNative => {
-                            pirls_result.beta_transformed.as_ref().clone()
-                        }
-                        pirls::PirlsCoordinateFrame::TransformedQs => pirls_result
-                            .reparam_result
-                            .qs
-                            .dot(pirls_result.beta_transformed.as_ref()),
-                    };
-                    // Which predictor produced the β P-IRLS actually
-                    // consumed decides which quality marker carries
-                    // this residual. `WarmStartPredictionSource`'s own
-                    // contract says both accepting branches are
-                    // narrated so the bench runner attributes residual
-                    // percentiles per predictor; only the `Ift` arm was
-                    // wired, so every tangent-line accept was silently
-                    // unmeasured and `[TANGENT-QUALITY]` had no
-                    // producer at all (gam#2617).
-                    let quality_source = match prediction_source {
-                        Some(WarmStartPredictionSource::Ift)
-                        | Some(WarmStartPredictionSource::TangentLine) => prediction_source,
-                        Some(WarmStartPredictionSource::Flat) | None => None,
-                    };
-                    if quality_source.is_some() && predicted.0.len() == converged_original.len() {
-                        let mut diff_sq = 0.0_f64;
-                        let mut conv_sq = 0.0_f64;
-                        for (p_val, c_val) in predicted.0.iter().zip(converged_original.iter()) {
-                            let d = c_val - p_val;
-                            diff_sq += d * d;
-                            conv_sq += c_val * c_val;
-                        }
-                        let conv_norm = conv_sq.sqrt();
-                        let pred_residual = diff_sq.sqrt();
-                        let quality = pred_residual / (1.0 + conv_norm);
-                        // The same solve measures the predictor's trust
-                        // radius: its miss against the flat seed's miss, at
-                        // the step it was asked to take.
-                        let staged = self.take_staged_warm_start_prediction_step();
-                        let flat_residual = flat_seed_for_trust
-                            .as_ref()
-                            .filter(|flat| flat.0.len() == converged_original.len())
-                            .map(|flat| {
-                                flat.0
-                                    .iter()
-                                    .zip(converged_original.iter())
-                                    .map(|(f_val, c_val)| (c_val - f_val) * (c_val - f_val))
-                                    .sum::<f64>()
-                                    .sqrt()
-                            });
-                        let trust_radius = match (quality_source, staged, flat_residual) {
-                            (Some(source), Some((staged_source, step)), Some(flat_residual))
-                                if staged_source == source =>
-                            {
-                                self.record_warm_start_prediction_error(
-                                    source,
-                                    step,
-                                    pred_residual,
-                                    flat_residual,
-                                )
-                            }
-                            _ => None,
-                        };
-                        if quality.is_finite() && quality >= 0.0 {
-                            if matches!(quality_source, Some(WarmStartPredictionSource::Ift)) {
-                                // `ift` is the radius this prediction was
-                                // admitted under, `cap_predicted` the radius
-                                // it measured for the next one.
-                                let admitted_under = trust_radius_before
-                                    .unwrap_or(f64::INFINITY);
-                                log::debug!(
-                                    "[IFT-QUALITY] quality={:.3e} ift={:.3e} pred_residual={:.3e} cap_predicted={:.3e} iters={}",
-                                    quality,
-                                    admitted_under,
-                                    pred_residual,
-                                    trust_radius.unwrap_or(admitted_under),
-                                    pirls_result.iteration,
-                                );
-                                self.last_ift_prediction_residual
-                                    .store(quality.to_bits(), Ordering::Relaxed);
-                            } else {
-                                log::debug!(
-                                    "[TANGENT-QUALITY] quality={:.3e} pred_residual={:.3e} iters={}",
-                                    quality,
-                                    pred_residual,
-                                    pirls_result.iteration,
-                                );
-                            }
-                        }
-                    }
-                }
                 self.updatewarm_start_from(pirls_result.as_ref());
-                // Record the ρ that produced this β so the next call
-                // can extrapolate. Only meaningful after a successful
-                // solve (updatewarm_start_from clears history on
-                // failure); recording here is harmless on failure
-                // because the warm_start_beta will be None.
                 self.record_warm_start_rho(rho);
                 // Inner-PIRLS feedback signal for the adaptive cap
                 // schedule: record actual iteration count and
@@ -5244,16 +4074,6 @@ impl<'a> RemlState<'a> {
                 // right damping for the next call; reset the LM
                 // hint to "no signal" so the next solve cold-starts.
                 self.last_pirls_lm_lambda.store(0, Ordering::Relaxed);
-                // A failed solve also invalidates the IFT residual
-                // signal — there's no meaningful "predicted vs
-                // converged" datum to feed back. NaN sentinel rather
-                // than literal 0 — see `IFT_RESIDUAL_NO_SIGNAL_BITS`.
-                // The staged prediction step is dropped for the same
-                // reason; the trust radii measured by earlier converged
-                // solves still describe this surface and are kept.
-                self.last_ift_prediction_residual
-                    .store(IFT_RESIDUAL_NO_SIGNAL_BITS, Ordering::Relaxed);
-                self.take_staged_warm_start_prediction_step();
                 Err(EstimationError::PirlsDidNotConverge {
                     iterations: pirls_result.iteration,
                     budget: configured_cap,
@@ -5403,68 +4223,6 @@ fn apply_frozen_search_scale(
     Ok(())
 }
 
-/// What the IFT predictor's inner computation actually did with the
-/// β it returned. Surfaced by the inner predictor so callers don't
-/// need to re-derive noop-ness via O(p) array comparison against
-/// the cached β. Production callers map this onto the higher-level
-/// `WarmStartPredictionSource` enum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IftPredictionOutcome {
-    /// The predictor computed a real Δβ (`any_active=true`) and the
-    /// returned Coefficients differs from the cached β.
-    Predicted,
-    /// All Δρ_k were below the per-component eps floor, so the
-    /// predictor returned the cached β unchanged. The
-    /// [IFT-NOOP] marker has already been emitted at the inner
-    /// predictor's noop branch; callers should NOT re-emit a
-    /// quality probe on the returned β.
-    Noop,
-}
-
-/// Tag identifying which branch of the warm-start linear-predictor
-/// stack actually produced the β returned by
-/// `predict_warm_start_beta_with_source`. Used by the caller in
-/// `execute_pirls_if_needed` to emit per-predictor quality markers
-/// (`[IFT-QUALITY]` vs `[TANGENT-QUALITY]`) so the bench runner's
-/// residual percentile aggregations are correctly attributed instead
-/// of mistakenly bucketing tangent-line predictions into IFT stats.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WarmStartPredictionSource {
-    /// The IFT predictor produced a non-identity β (the cache was
-    /// populated and the step stayed inside its measured trust radius).
-    Ift,
-    /// The tangent-line predictor produced a non-identity β (the IFT
-    /// predictor returned None for non-cache reasons, so the
-    /// fallback chain reached tangent-line and it accepted).
-    TangentLine,
-    /// Both predictors fell through (no history, dim mismatch,
-    /// large Δρ, non-finite intermediate, etc.) — the returned
-    /// β is the cached `warm_start_beta` unchanged. Same outcome
-    /// as the original "use last β as-is" warm start.
-    Flat,
-}
-
-/// Bit-pattern sentinel used by `RemlObjectiveState::last_ift_prediction_residual`
-/// to encode "no signal yet" unambiguously. Decodes via `f64::from_bits`
-/// to a quiet NaN — readers detect the sentinel via NaN's
-/// self-inequality (NaN.is_finite() == false), so no value-comparison
-/// trickery is needed.
-///
-/// The original `0` sentinel collided with `f64::to_bits(0.0) == 0`,
-/// which would have made a true residual of exactly 0 (mathematically
-/// possible if β_predicted matched β_converged element-wise) silently
-/// indistinguishable from "predictor never reported". Any standard
-/// quiet-NaN bit pattern works; we use the one Rust's `f64::NAN`
-/// canonicalizes to (mantissa MSB = 1, sign = 0, exponent = all 1s).
-///
-/// `pub(crate)` so the bridge's `InnerProgressFeedback::snapshot` (in
-/// `crate::rho_optimizer`) can reference the same constant —
-/// both ends of this atomic must use the same sentinel discipline,
-/// otherwise a residual-of-zero round-trips correctly through the
-/// writer but the reader treats it as "no signal" and silently
-/// drops the adaptive cap-margin signal.
-pub(crate) const IFT_RESIDUAL_NO_SIGNAL_BITS: u64 = 0x7ff8_0000_0000_0000;
-
 /// The LM damping the previous successful PIRLS solve at this surface ended
 /// on, as the `initial_lm_lambda` warm start for the next one.
 ///
@@ -5486,380 +4244,6 @@ pub(crate) fn lm_lambda_warm_start_hint(
         return None;
     }
     Some(cached_lambda)
-}
-
-pub(crate) fn predict_warm_start_beta_ift_inner_with_outcome(
-    cache: &super::IftWarmStartCache,
-    canonical_penalties: &[gam_terms::construction::CanonicalPenalty],
-    new_rho: &Array1<f64>,
-    p: usize,
-    trust_radius: Option<f64>,
-    factor_override: Option<&dyn gam_linalg::matrix::FactorizedSystem>,
-) -> Option<(Coefficients, IftPredictionOutcome)> {
-    // Cache populated but ρ not yet stamped (happens between
-    // updatewarm_start_from and record_warm_start_rho on the first solve).
-    // This is the *expected* race window during normal operation — silent
-    // None is correct; emitting a marker would just be noise on every
-    // first call.
-    if cache.rho.is_empty() {
-        return None;
-    }
-    let k = cache.rho.len();
-    // Dimension consistency check. A mismatch here is a state-machine
-    // bug signal — the cache was populated under a different penalty
-    // layout than the predictor is being asked to use. Emit a structured
-    // [IFT-REJECTED] marker so the bench runner counts these. If the
-    // count is ever non-zero in production, we have a real inconsistency
-    // in the cache invalidation chain; reset_surface, link change, and
-    // similar should have wiped the cache before the layout shifted.
-    if new_rho.len() != k {
-        log::debug!(
-            "[IFT-REJECTED] reason=rho_dim_mismatch new_rho_dim={} cache_rho_dim={}",
-            new_rho.len(),
-            k,
-        );
-        return None;
-    }
-    if canonical_penalties.len() != k {
-        log::debug!(
-            "[IFT-REJECTED] reason=penalty_dim_mismatch penalties_dim={} cache_rho_dim={}",
-            canonical_penalties.len(),
-            k,
-        );
-        return None;
-    }
-    if cache.beta_original.len() != p {
-        log::debug!(
-            "[IFT-REJECTED] reason=beta_dim_mismatch cache_beta_dim={} expected_p={}",
-            cache.beta_original.len(),
-            p,
-        );
-        return None;
-    }
-
-    // Trust-radius guard: beyond the measured radius (see
-    // `WarmStartTrustState`) the flat seed is the better one, so the
-    // prediction is rejected in toto. It is never partially clipped: a
-    // clipped step is not the first-order prediction the radius measures.
-    let mut max_abs_drho = 0.0_f64;
-    let drho: Array1<f64> = (0..k)
-        .map(|i| {
-            let d = new_rho[i] - cache.rho[i];
-            if !d.is_finite() {
-                max_abs_drho = f64::INFINITY;
-                return f64::INFINITY;
-            }
-            if d.abs() > max_abs_drho {
-                max_abs_drho = d.abs();
-            }
-            d
-        })
-        .collect();
-    if !max_abs_drho.is_finite()
-        || (max_abs_drho > 0.0 && trust_radius.is_some_and(|r| max_abs_drho >= r))
-    {
-        // Emit a structured reject marker so the bench runner can
-        // count predictor rejections alongside accepts (the
-        // `[IFT-QUALITY]` markers count only the accepts). The
-        // accept/reject ratio at large scale tells us how often
-        // the warm-start machinery is actually delivering, vs
-        // falling through to flat warm-start at every accepted
-        // outer iter.
-        log::debug!(
-            "[IFT-REJECTED] reason=large_drho max_drho={:.3e} cap={:.3e} drho_dim={}",
-            max_abs_drho,
-            trust_radius.unwrap_or(f64::INFINITY),
-            k,
-        );
-        return None;
-    }
-
-    // Build Σ_k Δρ_k · e^{ρ_cur_k} · S_k · β_cur in the ORIGINAL basis.
-    // Aggregating into a single rhs lets us factor H once and back-solve
-    // exactly once, instead of k times. Mathematically:
-    //   Σ_k Δρ_k H^{-1} v_k = H^{-1} (Σ_k Δρ_k v_k)
-    // since H^{-1} is linear in its rhs.
-    let beta_cur = &cache.beta_original;
-    let mut rhs_original = Array1::<f64>::zeros(p);
-    let mut any_active = false;
-    // Use the precomputed `S_k · β_cur` blocks (cache write-time
-    // hook) when available. Falls back to recomputing the local
-    // mat-vec when the cache predates this commit's writer hook
-    // (None) or the precomputation length disagrees with the
-    // current canonical_penalties (defensive: guards against
-    // racing replace events).
-    let precomputed_ok = match &cache.lambda_s_beta_blocks {
-        Some(blocks) => blocks.len() == canonical_penalties.len(),
-        None => false,
-    };
-    for (idx, cp) in canonical_penalties.iter().enumerate() {
-        let dr = drho[idx];
-        // A component whose Δρ_k is exactly zero contributes nothing to the
-        // right-hand side.
-        if dr == 0.0 {
-            continue;
-        }
-        any_active = true;
-        let r = &cp.col_range;
-        // S_k · β_cur is block-local: only β_cur[r] contributes,
-        // and the result lives in r as well.
-        let scale = dr * cache.rho[idx].exp();
-        let mut rhs_slice = rhs_original.slice_mut(s![r.start..r.end]);
-        if precomputed_ok {
-            let blocks = cache.lambda_s_beta_blocks.as_ref().expect(
-                "precomputed_ok is set only when lambda_s_beta_blocks is Some with a \
-                 matching block length",
-            );
-            let sb_block = &blocks[idx];
-            // Defensive: a fresh canonical_penalty may have a different
-            // col_range size than the cache's precomputation captured.
-            // If so, fall through to the recompute path for this
-            // index. (Should not happen in practice — the cache is
-            // invalidated whenever the penalty layout changes.)
-            if sb_block.len() == rhs_slice.len() {
-                for (target, src) in rhs_slice.iter_mut().zip(sb_block.iter()) {
-                    *target += scale * *src;
-                }
-                continue;
-            }
-        }
-        let beta_block = beta_cur.slice(s![r.start..r.end]);
-        let sb_block = cp.local.dot(&beta_block);
-        for (target, src) in rhs_slice.iter_mut().zip(sb_block.iter()) {
-            *target += scale * *src;
-        }
-    }
-
-    if !any_active {
-        // All Δρ are below the eps floor — predictor reduces to identity.
-        // Returning the cached β here is equivalent to the flat warm-start
-        // and slightly better than the tangent-line predictor (which the
-        // caller would otherwise try), since the IFT cache reflects a
-        // genuinely converged solve.
-        //
-        // Emit a structured no-op marker so the bench runner's accept /
-        // reject ratio (commit fec27c97) can distinguish:
-        //   accept  → predictor produced a non-identity β prediction
-        //   reject  → predictor fell through to caller's tangent-line / flat
-        //   noop    → predictor returned identity (this branch). The outer
-        //             made an effectively-zero ρ-step; warm-start was free.
-        // Without this marker, "noop" calls would inflate the accept count
-        // because the predictor returns Some(β) — masking how often the
-        // outer is actually exercising the linearization.
-        log::debug!(
-            "[IFT-NOOP] reason=all_drho_below_eps max_drho={:.3e} drho_dim={}",
-            max_abs_drho,
-            k,
-        );
-        return Some((
-            Coefficients::new(beta_cur.clone()),
-            IftPredictionOutcome::Noop,
-        ));
-    }
-
-    if !rhs_original.iter().all(|v| v.is_finite()) {
-        log::debug!(
-            "[IFT-REJECTED] reason=non_finite_rhs max_drho={:.3e} drho_dim={}",
-            max_abs_drho,
-            k,
-        );
-        return None;
-    }
-
-    // Convert rhs to the basis H_pen lives in, solve, convert back.
-    let solve_in_original = cache.frame_was_original;
-    let rhs_in_h_basis = if solve_in_original {
-        rhs_original
-    } else {
-        // rhs_tfd = qs^T · rhs_original. Dimension check: qs is p×p.
-        if cache.qs.nrows() != p || cache.qs.ncols() != p {
-            log::debug!(
-                "[IFT-REJECTED] reason=qs_dim_mismatch qs_dim={}x{} expected_p={}",
-                cache.qs.nrows(),
-                cache.qs.ncols(),
-                p,
-            );
-            return None;
-        }
-        cache.qs.t().dot(&rhs_original)
-    };
-
-    // Use the caller's pre-built factor when present (the method-level
-    // wrapper threads in a cached Cholesky); otherwise factorize inline.
-    let owned_factor;
-    let factor_ref: &dyn gam_linalg::matrix::FactorizedSystem = match factor_override {
-        Some(f) => f,
-        None => {
-            // Same cached PIRLS Hessian as the `_with_factor` path above.
-            let cached_assembly = gam_linalg::roundoff::SymmetricAssembly::penalized_gram(
-                0,
-                cache.penalized_hessian_transformed.nrows(),
-            );
-            let cached_factor = cache
-                .penalized_hessian_transformed
-                .factorize(cached_assembly);
-            owned_factor = match cached_factor {
-                Ok(f) => f,
-                Err(_) => {
-                    log::debug!(
-                        "[IFT-REJECTED] reason=hessian_factorize_failed max_drho={:.3e} drho_dim={}",
-                        max_abs_drho,
-                        k,
-                    );
-                    return None;
-                }
-            };
-            owned_factor.as_ref()
-        }
-    };
-    let solution_in_h_basis = match factor_ref.solve(&rhs_in_h_basis) {
-        Ok(u) => u,
-        Err(_) => {
-            log::debug!(
-                "[IFT-REJECTED] reason=hessian_solve_failed max_drho={:.3e} drho_dim={}",
-                max_abs_drho,
-                k,
-            );
-            return None;
-        }
-    };
-    let solution_original = if solve_in_original {
-        solution_in_h_basis
-    } else {
-        cache.qs.dot(&solution_in_h_basis)
-    };
-
-    if !solution_original.iter().all(|v| v.is_finite()) {
-        log::debug!(
-            "[IFT-REJECTED] reason=non_finite_solution max_drho={:.3e} drho_dim={}",
-            max_abs_drho,
-            k,
-        );
-        return None;
-    }
-
-    // β_predict = β_cur − H^{-1} · (Σ_k Δρ_k e^{ρ_k} S_k β_cur).
-    // (The sign convention: dβ/dρ_k = −H^{-1}(e^{ρ_k}S_k β), so
-    //  Δβ = −Σ_k Δρ_k H^{-1}(e^{ρ_k}S_k β) = −solution_original.)
-    let mut predicted = beta_cur.clone();
-    for (target, &correction) in predicted.iter_mut().zip(solution_original.iter()) {
-        *target -= correction;
-    }
-    if !predicted.iter().all(|v| v.is_finite()) {
-        log::debug!(
-            "[IFT-REJECTED] reason=non_finite_predicted max_drho={:.3e} drho_dim={}",
-            max_abs_drho,
-            k,
-        );
-        return None;
-    }
-    log::trace!(
-        "[warm-start] IFT prediction: max|Δρ|={:.3e}, ‖rhs‖={:.3e}, ‖Δβ‖={:.3e}",
-        max_abs_drho,
-        rhs_in_h_basis.dot(&rhs_in_h_basis).sqrt(),
-        solution_original.dot(&solution_original).sqrt(),
-    );
-    Some((
-        Coefficients::new(predicted),
-        IftPredictionOutcome::Predicted,
-    ))
-}
-
-pub(crate) fn predict_warm_start_beta_ift_from_mode_response_cols(
-    cache: &super::IftWarmStartCache,
-    new_rho: &Array1<f64>,
-    p: usize,
-    trust_radius: Option<f64>,
-    rho_mode_response_cols: &Array2<f64>,
-) -> Option<(Coefficients, IftPredictionOutcome)> {
-    if cache.rho.is_empty() {
-        return None;
-    }
-    let k = cache.rho.len();
-    if new_rho.len() != k {
-        log::debug!(
-            "[IFT-REJECTED] reason=rho_dim_mismatch new_rho_dim={} cache_rho_dim={}",
-            new_rho.len(),
-            k,
-        );
-        return None;
-    }
-    if cache.beta_original.len() != p {
-        log::debug!(
-            "[IFT-REJECTED] reason=beta_dim_mismatch cache_beta_dim={} expected_p={}",
-            cache.beta_original.len(),
-            p,
-        );
-        return None;
-    }
-    if rho_mode_response_cols.nrows() != p || rho_mode_response_cols.ncols() != k {
-        return None;
-    }
-
-    let mut max_abs_drho = 0.0_f64;
-    let drho: Array1<f64> = (0..k)
-        .map(|i| {
-            let d = new_rho[i] - cache.rho[i];
-            if !d.is_finite() {
-                max_abs_drho = f64::INFINITY;
-                return f64::INFINITY;
-            }
-            if d.abs() > max_abs_drho {
-                max_abs_drho = d.abs();
-            }
-            d
-        })
-        .collect();
-    if !max_abs_drho.is_finite()
-        || (max_abs_drho > 0.0 && trust_radius.is_some_and(|r| max_abs_drho >= r))
-    {
-        log::debug!(
-            "[IFT-REJECTED] reason=large_drho max_drho={:.3e} cap={:.3e} drho_dim={}",
-            max_abs_drho,
-            trust_radius.unwrap_or(f64::INFINITY),
-            k,
-        );
-        return None;
-    }
-
-    if drho.iter().all(|d| *d == 0.0) {
-        log::debug!(
-            "[IFT-NOOP] reason=all_drho_zero max_drho={:.3e} drho_dim={}",
-            max_abs_drho,
-            k,
-        );
-        return Some((
-            Coefficients::new(cache.beta_original.clone()),
-            IftPredictionOutcome::Noop,
-        ));
-    }
-
-    let solution_original = rho_mode_response_cols.dot(&drho);
-    if !solution_original.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-
-    let mut predicted = cache.beta_original.clone();
-    for (target, &correction) in predicted.iter_mut().zip(solution_original.iter()) {
-        *target -= correction;
-    }
-    if !predicted.iter().all(|v| v.is_finite()) {
-        log::debug!(
-            "[IFT-REJECTED] reason=non_finite_predicted max_drho={:.3e} drho_dim={}",
-            max_abs_drho,
-            k,
-        );
-        return None;
-    }
-    log::trace!(
-        "[warm-start] IFT prediction reused mode responses: max|Δρ|={:.3e}, ‖Δβ‖={:.3e}",
-        max_abs_drho,
-        solution_original.dot(&solution_original).sqrt(),
-    );
-    Some((
-        Coefficients::new(predicted),
-        IftPredictionOutcome::Predicted,
-    ))
 }
 
 #[cfg(test)]

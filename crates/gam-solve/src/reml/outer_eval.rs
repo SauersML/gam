@@ -1,12 +1,12 @@
-//! Outer REML runtime: runtime state + IFT caches, the analytic
+//! Outer REML runtime: runtime state and caches, the analytic
 //! gradient/Hessian engine, and the outer objective evaluation, organized into
 //! real concern modules.
 //!
 //! - `state_caches`: the `RemlState`/`EvalShared` runtime state, the
-//!   fit-owned IFT/hypergradient caches, and the fingerprinting and spec
+//!   fit-owned caches, and the fingerprinting and spec
 //!   helpers that feed them.
 //! - `gradient_hessian`: the analytic REML gradient + Hessian assembly,
-//!   mode-response, and IFT warm-start prediction.
+//!   the inner solve, and its warm start.
 //! - `objective`: the outer objective `compute_cost` / `evaluate` surface.
 //!
 //! The shared external imports used across all three concerns live here as

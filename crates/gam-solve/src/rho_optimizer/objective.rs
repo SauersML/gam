@@ -1224,12 +1224,10 @@ where
     }
 
     fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         (self.cost_fn)(&mut self.state, rho)
     }
 
     fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         (self.eval_fn)(&mut self.state, rho)
     }
 
@@ -1238,7 +1236,6 @@ where
         rho: &Array1<f64>,
         order: OuterEvalOrder,
     ) -> Result<OuterEval, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         match self.eval_order_fn.as_mut() {
             Some(f) => f(&mut self.state, rho, order),
             None => match order {
@@ -1254,7 +1251,6 @@ where
     }
 
     fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         match self.efs_fn.as_mut() {
             Some(f) => f(&mut self.state, rho),
             None => Err(EstimationError::RemlOptimizationFailed(
@@ -1267,7 +1263,6 @@ where
         &mut self,
         rho: &Array1<f64>,
     ) -> Result<FixedPointCertificateEval, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         match self.fixed_point_certificate_fn.as_mut() {
             Some(f) => f(&mut self.state, rho),
             None => Err(EstimationError::RemlOptimizationFailed(

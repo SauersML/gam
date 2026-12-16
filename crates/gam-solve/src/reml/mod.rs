@@ -95,52 +95,6 @@ impl PersistentLatentValuesCache {
     }
 }
 
-/// Cached state from the most recent successful PIRLS solve, populated by
-/// `updatewarm_start_from` and consumed by the IFT-based warm-start
-/// predictor (`RemlState::predict_warm_start_beta_ift_with_outcome`).
-/// See the field doc on `RemlState::ift_warm_start_cache` for the math.
-#[derive(Clone)]
-pub(crate) struct IftWarmStartCache {
-    /// β at the converged solve, in ORIGINAL basis. Mirror of
-    /// `warm_start_beta` stashed alongside the H factor for atomic
-    /// consistency under concurrent reads (the predictor needs both
-    /// β and H from the SAME solve; reading them from two locks risks
-    /// a torn pair if a fresh solve lands between reads).
-    pub beta_original: ndarray::Array1<f64>,
-    /// ρ at which the solve occurred. Mirror of `warm_start_rho`,
-    /// stashed for the same atomic-consistency reason.
-    pub rho: ndarray::Array1<f64>,
-    /// Penalized Hessian H_pen at the converged β, in TRANSFORMED basis.
-    /// The IFT predictor factors this on demand; basis transforms run in
-    /// transformed basis for numerical stability.
-    pub penalized_hessian_transformed: gam_linalg::matrix::SymmetricMatrix,
-    /// Reparameterization matrix qs converting between transformed
-    /// (column) basis and original basis: `β_orig = qs · β_tfd`,
-    /// `H_orig = qs · H_tfd · qs^T`.
-    pub qs: ndarray::Array2<f64>,
-    /// True when the PIRLS result was already in original basis
-    /// (`OriginalSparseNative`) — in which case `qs` is the identity
-    /// and the IFT predictor can skip the basis-conversion ops.
-    pub frame_was_original: bool,
-    /// Per-penalty precomputation `S_k · β_cur[cp.col_range]`,
-    /// indexed in lockstep with `RemlObjectiveState::canonical_penalties`.
-    /// Each entry is the local-block mat-vec the IFT predictor would
-    /// otherwise recompute on every predict call. With H_pen factor
-    /// caching (commit ec18559d) the per-call cost dropped from
-    /// `O(p³)` Cholesky to `O(p²) ≈ k · O(block²)` rhs construction;
-    /// at large-scale CTN (p ≈ several thousand) that's several ms
-    /// per predict call still being paid. By stashing `S_k · β_cur`
-    /// at cache-write time the predictor's per-call work drops to
-    /// just the `Δρ_k · e^{ρ_k} · sb_block` accumulation, which is
-    /// `O(p)` rather than `O(p²)`.
-    ///
-    /// `None` when the cache predates this commit's writer hook (e.g.,
-    /// transient state during invalidation); the predictor falls back
-    /// to recomputing the mat-vec when this is `None` or the length
-    /// mismatches `canonical_penalties.len()`.
-    pub lambda_s_beta_blocks: Option<Vec<ndarray::Array1<f64>>>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -534,148 +488,6 @@ mod tests {
             state.analytic_outer_hessian_enabled(),
             "double-penalty-style repeated coefficient ranges must still route to exact Hessian"
         );
-    }
-
-    /// The IFT trust radius belongs to the `RemlState` that measured it, not
-    /// to the ADDRESS that state happened to occupy.
-    ///
-    /// Its predecessor (a quality-history step-cap controller) lived in a
-    /// process-global `HashMap` keyed by `self as *const _ as usize`. Every
-    /// constructing caller makes the state a stack local, so two fits reached
-    /// from the same call site land on the same frame slot — and with no
-    /// `Drop` to evict the entry, the second fit read the first fit's history.
-    /// That is a silent cross-fit dependence: the same data fitted twice in
-    /// one process takes a different IFT step schedule the second time.
-    ///
-    /// The probe builds a state, measures a radius and stages a step on it,
-    /// drops it, and builds a second state in the same slot. The second state
-    /// must be unmeasured: no radius and no staged step.
-    #[test]
-    fn adaptive_ift_controller_does_not_survive_into_the_next_state_in_the_same_slot() {
-        use super::outer_eval::WarmStartPredictionSource;
-
-        fn probe(record: bool) -> (usize, Option<f64>, bool) {
-            let y = array![0.2, -0.1, 0.3, 0.0];
-            let w = Array1::<f64>::ones(y.len());
-            let x = array![[1.0, -0.7], [1.0, -0.2], [1.0, 0.3], [1.0, 0.9]];
-            let offset = Array1::<f64>::zeros(y.len());
-            let cfg = RemlConfig::external(gaussian_identity_glm_spec(), 1e-10, false);
-            let p = x.ncols();
-            let canonical = vec![gam_terms::construction::CanonicalPenalty::from_dense_root(
-                array![[0.0, 1.0]],
-                p,
-            )];
-            let state = RemlState::newwith_offset(
-                y.view(),
-                x,
-                w.view(),
-                offset.view(),
-                canonical,
-                p,
-                &cfg,
-                Some(vec![1]),
-                None,
-                None,
-            )
-            .expect("state");
-            let address = &state as *const RemlState<'_> as usize;
-            if record {
-                // A unit step whose prediction missed by 10 against a flat
-                // miss of 1: the measured radius is 1·1/10.
-                let radius = state.record_warm_start_prediction_error(
-                    WarmStartPredictionSource::Ift,
-                    1.0,
-                    10.0,
-                    1.0,
-                );
-                assert_eq!(radius, Some(0.1));
-                state.stage_warm_start_prediction_step(WarmStartPredictionSource::Ift, 0.05);
-                return (address, radius, true);
-            }
-            let radius = state.warm_start_trust_radius(WarmStartPredictionSource::Ift);
-            let staged = state.take_staged_warm_start_prediction_step().is_some();
-            (address, radius, staged)
-        }
-
-        let (first_address, _, _) = probe(true);
-        let (second_address, radius, staged) = probe(false);
-
-        assert_eq!(
-            first_address, second_address,
-            "the probe only exercises the defect when the second state reuses the first's slot; \
-             both calls are to the same fn at the same depth, so the frame offsets must coincide"
-        );
-        assert_eq!(
-            radius, None,
-            "a freshly built state must be unmeasured, not carry the radius the previous state \
-             at this address measured"
-        );
-        assert!(
-            !staged,
-            "a freshly built state must not inherit the previous state's staged prediction step"
-        );
-    }
-
-    /// The warm-start trust radius is derived from one measurement, not
-    /// tuned: at step s the predictor's miss is E ≈ c₂s² and the flat seed's
-    /// miss is F ≈ c₁s, so the step at which they tie is R = s·F/E. A
-    /// predictor that hit exactly has no finite radius; a solve where both
-    /// seeds were exact, or where the inputs are not finite, measures
-    /// nothing; and the flat seed has no radius to measure (gam#2902).
-    #[test]
-    fn warm_start_trust_radius_is_the_step_where_the_predictor_ties_the_flat_seed() {
-        use super::outer_eval::WarmStartPredictionSource::{Flat, Ift, TangentLine};
-
-        let y = array![0.2, -0.1, 0.3, 0.0];
-        let w = Array1::<f64>::ones(y.len());
-        let x = array![[1.0, -0.7], [1.0, -0.2], [1.0, 0.3], [1.0, 0.9]];
-        let offset = Array1::<f64>::zeros(y.len());
-        let cfg = RemlConfig::external(gaussian_identity_glm_spec(), 1e-10, false);
-        let p = x.ncols();
-        let canonical = vec![gam_terms::construction::CanonicalPenalty::from_dense_root(
-            array![[0.0, 1.0]],
-            p,
-        )];
-        let state = RemlState::newwith_offset(
-            y.view(),
-            x,
-            w.view(),
-            offset.view(),
-            canonical,
-            p,
-            &cfg,
-            Some(vec![1]),
-            None,
-            None,
-        )
-        .expect("state");
-
-        assert_eq!(state.warm_start_trust_radius(Ift), None);
-        assert_eq!(state.record_warm_start_prediction_error(Ift, 1.0, 0.5, 1.0), Some(2.0));
-        assert_eq!(state.warm_start_trust_radius(Ift), Some(2.0));
-        // The tangent radius is its own measurement.
-        assert_eq!(state.warm_start_trust_radius(TangentLine), None);
-        assert_eq!(
-            state.record_warm_start_prediction_error(TangentLine, 3.0, 2.0, 0.5),
-            Some(0.75)
-        );
-        assert_eq!(state.warm_start_trust_radius(Ift), Some(2.0));
-        // An exact prediction leaves no step at which the flat seed wins.
-        assert_eq!(
-            state.record_warm_start_prediction_error(Ift, 0.5, 0.0, 1.0),
-            Some(f64::INFINITY)
-        );
-        // Both seeds exact, or a non-finite input, measure nothing and keep
-        // the previous radius.
-        assert_eq!(state.record_warm_start_prediction_error(Ift, 0.5, 0.0, 0.0), None);
-        assert_eq!(state.record_warm_start_prediction_error(Ift, f64::NAN, 1.0, 1.0), None);
-        assert_eq!(state.record_warm_start_prediction_error(Ift, 1.0, -1.0, 1.0), None);
-        assert_eq!(state.warm_start_trust_radius(Ift), Some(f64::INFINITY));
-        assert_eq!(state.record_warm_start_prediction_error(Flat, 1.0, 0.5, 1.0), None);
-        assert_eq!(state.warm_start_trust_radius(Flat), None);
-        state.clear_warm_start_adaptive_signals();
-        assert_eq!(state.warm_start_trust_radius(Ift), None);
-        assert_eq!(state.warm_start_trust_radius(TangentLine), None);
     }
 
     #[test]
@@ -5985,18 +5797,9 @@ pub(crate) struct RemlState<'a> {
     pub(crate) cache_manager: EvalCacheManager,
     pub(crate) arena: RemlArena,
     pub(crate) warm_start_beta: RwLock<Option<Coefficients>>,
-    /// Two-point ρ-trajectory used for second-order warm-start
-    /// extrapolation: when the outer optimizer asks for a fit at a new
-    /// ρ, we have `β(ρ_k)` (in `warm_start_beta`) and `β(ρ_{k-1})` (in
-    /// `prev_warm_start_beta`). The implicit β(ρ) trajectory is locally
-    /// linear under the FOC ∇F(β,ρ)=0, so a tangent-line prediction
-    /// `β_predict(ρ_new) = β_k + α · (β_k − β_{k-1})` where α is the
-    /// projection of `(ρ_new − ρ_k)` onto `(ρ_k − ρ_{k-1})` gives a
-    /// better seed than the flat `β_k` alone — replacing PIRLS warm-
-    /// start "use last β as-is" with a real tangent-prediction step.
+    /// The ρ `warm_start_beta` was solved at, stored with it in the persistent
+    /// record.
     pub(crate) warm_start_rho: RwLock<Option<Array1<f64>>>,
-    pub(crate) prev_warm_start_beta: RwLock<Option<Coefficients>>,
-    pub(crate) prev_warm_start_rho: RwLock<Option<Array1<f64>>>,
     /// The #784 block-local correction's ADMISSION, frozen for the fit: `0` is
     /// "not yet admitted anywhere", `m + 1` is "admitted, with a block of `m`
     /// curvature-heavy directions" (#2748).
@@ -6052,30 +5855,6 @@ pub(crate) struct RemlState<'a> {
     /// without one DECLINES: its own error would then be charged into `band_f`
     /// against a target nothing derived.
     pub(crate) block_correction_value_band: std::sync::Mutex<Option<f64>>,
-    /// Adaptive IFT step-cap controller, the hypergradient budget controller,
-    /// and the two mode-response caches.
-    ///
-    /// These four lived in process-global `HashMap`s keyed by
-    /// `self as *const _ as usize` — the state's own ADDRESS. An address is not
-    /// an identity: it is reused the moment the state is dropped, so a fit
-    /// whose `RemlState` landed on a recycled slot inherited the previous
-    /// fit's quality history, budget history, and cached mode-response
-    /// columns. `RemlState` is a stack local in every constructing caller
-    /// (`estimate/evaluation.rs`, `estimate/optimizer.rs`, …), so consecutive
-    /// fits on one thread reuse the same frame address near-deterministically,
-    /// and there is no `Drop` to evict the dead entry. Two fits running
-    /// concurrently in one process shared the tables outright.
-    ///
-    /// Holding them as fields makes the lifetime exactly right by
-    /// construction: the state dies with its owner, concurrent fits cannot
-    /// see each other, and no key can alias. They sit beside
-    /// `ift_warm_start_cache` / `ift_cached_factor`, which were already
-    /// per-state interior-mutability fields — these were the odd ones out.
-    pub(crate) warm_start_trust: std::sync::Mutex<outer_eval::WarmStartTrustState>,
-    pub(crate) ift_mode_response_slot:
-        std::sync::Mutex<Option<outer_eval::IftModeResponseRuntimeCache>>,
-    pub(crate) ift_joint_mode_response_slot:
-        std::sync::Mutex<Option<outer_eval::IftJointModeResponseRuntimeCache>>,
     pub(crate) warm_start_enabled: AtomicBool,
     /// Inner-PIRLS feedback signal driven by `execute_pirls_if_needed` after
     /// each inner solve: the iteration count at which the inner Newton
@@ -6087,23 +5866,6 @@ pub(crate) struct RemlState<'a> {
     /// Default 0 / false.
     pub(crate) last_inner_iters: Arc<AtomicUsize>,
     pub(crate) last_inner_converged: Arc<AtomicBool>,
-
-    /// Cached state from the most recent successful PIRLS solve, used by
-    /// the IFT-based warm-start predictor.
-    ///
-    /// The implicit-function theorem applied to the FOC ∇_β F(β,ρ)=0
-    /// gives `dβ/dρ_k = -H_pen^{-1} · (e^{ρ_k} · S_k · β)`. A first-order
-    /// Taylor predictor reads
-    /// `β_predict(ρ_new) = β_cur − Σ_k Δρ_k · H_pen^{-1} · (e^{ρ_cur_k} · S_k · β_cur)`.
-    /// This is a strict superset of the tangent-line predictor's
-    /// requirements: works after a single successful solve (tangent-line
-    /// needs two prior fits), and gives the EXACT first-order Jacobian
-    /// of the implicit β(ρ) trajectory rather than a secant proxy along one
-    /// ρ-direction.
-    ///
-    /// Populated in `updatewarm_start_from` when PIRLS converges; cleared
-    /// on failure, on `reset_surface`, and on link-state changes.
-    pub(crate) ift_warm_start_cache: RwLock<Option<IftWarmStartCache>>,
 
     /// Persisted Levenberg-Marquardt damping coefficient from the most
     /// recent successful PIRLS solve, bit-packed into an `AtomicU64`
@@ -6190,38 +5952,6 @@ pub(crate) struct RemlState<'a> {
     /// [`Self::frozen_tweedie_phi`]; the final reported fit refreshes it.
     pub(crate) frozen_dispersion_phi: Arc<AtomicU64>,
 
-    /// Last observed IFT-prediction residual (`‖β_converged − β_predicted‖
-    /// / ‖β_converged‖`) from the most recent solve where
-    /// the predictor was actually consumed. Bit-packed `f64` (low 64
-    /// bits via `f64::to_bits`).
-    ///
-    /// "No signal yet" is encoded as a NaN bit-pattern
-    /// (`IFT_RESIDUAL_NO_SIGNAL_BITS`). The original `0` sentinel
-    /// collided with `f64::to_bits(0.0) == 0` — a true residual of
-    /// exactly 0 (degenerate but mathematically possible if every
-    /// β_predicted_i matched β_converged_i to bit-equality) would
-    /// have been indistinguishable from "predictor never reported".
-    /// NaN's self-inequality makes the sentinel unambiguous: any
-    /// stored finite non-negative value is genuine signal.
-    ///
-    /// Read by the outer loop's inner-iteration cap schedule and narrated in
-    /// the `[IFT-QUALITY]` bench log. The predictor's step admission does not
-    /// read it: that is the derived trust radius in `warm_start_trust`.
-    /// Reset on `reset_surface` and on failed solves.
-    pub(crate) last_ift_prediction_residual: Arc<AtomicU64>,
-
-    /// Cached Cholesky factorization of `IftWarmStartCache::penalized_hessian_transformed`.
-    /// Lazily computed on the first IFT predict call after a fresh
-    /// `updatewarm_start_from`, then reused by every subsequent
-    /// predict call until the IFT cache is invalidated. At large-scale
-    /// scale where p can reach several thousand, the dense Cholesky
-    /// is O(p³)/3 — multiple seconds per refactor — so caching saves
-    /// real wall time across the typical 5-10 IFT predict calls per
-    /// outer fit. Reset jointly with `ift_warm_start_cache` (on
-    /// reset_surface, on link-state changes, on failed PIRLS solves,
-    /// and whenever a new H_pen replaces the cached one).
-    pub(crate) ift_cached_factor: RwLock<Option<Arc<dyn gam_linalg::matrix::FactorizedSystem>>>,
-
     /// Precomputed `(XᵀWX, XᵀW(y − offset))` for the Gaussian + Identity
     /// outer REML loop, populated once before the outer optimizer when the
     /// family / link / constraint preconditions hold and the design supports
@@ -6299,7 +6029,7 @@ pub(crate) struct RemlState<'a> {
     /// solve, so the Hessian weights and `XᵀWX` are identical. Reusing this
     /// original-frame Gram skips one dense `O(n·p²)` pass per warm-started
     /// trial while still letting later PIRLS iterations restream the moving
-    /// weights. IFT/tangent-predicted starts do not consume this cache.
+    /// weights.
     ///
     /// The cached dense `p×p` Gram is coupled to a [`MemoryGovernor`] ledger
     /// reservation ([`gam_runtime::resource::Governed`]) so a long-lived cache

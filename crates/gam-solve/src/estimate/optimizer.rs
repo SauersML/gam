@@ -1354,7 +1354,7 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor_with_ext_count(
     }
     // The anchor must see the same starting predictor on every machine, so an
     // externally supplied seed is not admissible input to it.
-    reml_state.clear_warm_start_predictor_state();
+    reml_state.clear_warm_start_mode();
     reml_state.clear_warm_start_adaptive_signals();
 
     // The anchors are clamped into the envelope of the design's own #2812

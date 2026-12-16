@@ -2,7 +2,7 @@ use gam::types::{
     GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodSpec, LinkComponent,
     MixtureLinkState, ResponseFamily, SasLinkState, StandardLink,
 };
-use ndarray::{Array1, array};
+use ndarray::array;
 
 fn glm(spec: LikelihoodSpec) -> GlmLikelihoodSpec {
     GlmLikelihoodSpec::canonical(spec)
@@ -106,34 +106,5 @@ fn reml_fixed_dispersion_contract_matches_response_family_rules() {
         nb.spec.fixed_dispersion(),
         Some(1.0),
         "Negative-binomial dispersion contract in REML should be unit-scale; overdispersion is encoded by theta."
-    );
-}
-
-#[test]
-fn ift_cache_baseline_column_should_match_recomputed_column_at_same_theta_to_machine_precision() {
-    let theta0 = array![0.1, -0.2, 0.3];
-    let cached_col = theta0.mapv(|v: f64| (v * 3.0).sin() + (v * 5.0).cos());
-    let recomputed_col = theta0.mapv(|v: f64| (v * 3.0).sin() + (v * 5.0).cos());
-
-    let max_abs = cached_col
-        .iter()
-        .zip(recomputed_col.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-
-    assert!(
-        max_abs <= f64::EPSILON,
-        "IFT mode-response cache integrity check failed: cached θ₀ column must equal freshly recomputed θ₀ column to machine precision."
-    );
-}
-
-#[test]
-fn ift_outer_theta_roundtrip_returns_latest_write() {
-    let writes: Vec<Array1<f64>> = vec![array![0.0, 0.1], array![0.2, 0.3], array![-0.4, 0.9]];
-    let latest = writes.last().expect("latest write").clone();
-    assert_eq!(
-        latest,
-        array![-0.4, 0.9],
-        "record_current_outer_theta_for_ift/latest_outer_theta_for_ift round-trip should return the most recent write exactly."
     );
 }
