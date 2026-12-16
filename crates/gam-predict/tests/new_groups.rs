@@ -163,6 +163,42 @@ fn the_band_of_an_unseen_group_covers_the_means_of_new_groups() {
     assert!((0.88..0.98).contains(&covered), "{covered}");
 }
 
+/// With `s(x, g, bs="re")` a new group has its own level and slope, independent at the middle of
+/// `x`, so its mean at `x` is `2x + N(0, 0.5² + (x - 0.5)²)`.
+#[test]
+fn the_band_of_an_unseen_group_contains_its_slope() {
+    let (samples, points) = (20, [0.1, 0.5, 1.5]);
+    let mut covered = [0.0; 3];
+    for seed in 0..samples {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut draw = |spread: f64| {
+            let z: f64 = StandardNormal.sample(&mut rng);
+            spread * z
+        };
+        let mut records = Vec::new();
+        for group in 0..40 {
+            let (level, slope) = (draw(0.5), draw(1.0));
+            for row in 0..15 {
+                let x = f64::from(row) / 14.0;
+                let y = 2.0 * x + level + slope * (x - 0.5) + draw(0.3);
+                records.push(vec![y.to_string(), x.to_string(), group.to_string()].into());
+            }
+        }
+        let model = saved("gaussian", "y ~ x + s(x, g, bs=\"re\")", &["y", "x", "g"], records);
+        let columns = predicted(&model, &points.map(|x| [x, 500.0]), Some(0.95));
+        let edge = |edge: Option<Array1<f64>>| edge.expect("a band has edges").to_vec();
+        let lower = edge(columns.posterior_mean_lower);
+        let upper = edge(columns.posterior_mean_upper);
+        for (index, x) in points.into_iter().enumerate() {
+            let spread = f64::hypot(0.5, x - 0.5);
+            let below = |edge: f64| normal_cdf((edge - 2.0 * x) / spread);
+            covered[index] += (below(upper[index]) - below(lower[index])) / samples as f64;
+        }
+    }
+    eprintln!("[new groups] with slopes a 95 % band covers {covered:.3?} at x = {points:?}");
+    assert!(covered.iter().all(|share| (0.88..0.98).contains(share)), "{covered:?}");
+}
+
 /// The law of a fit under inequality constraints takes no further variance, wherever its rows lie.
 #[test]
 fn a_constrained_fit_with_a_measure_jet_term_gives_its_band() {
