@@ -1,6 +1,10 @@
 use super::*;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 
+mod rise_average;
+
+use rise_average::{RiseAverage, SolvedSurvival};
+
 /// Inner-PIRLS controls shared by the survival-transformation baseline and
 /// smoothing-coordinate eval closures. The baseline geometry is mildly
 /// nonlinear, so the iteration budget is generous. The convergence target is
@@ -2134,6 +2138,8 @@ fn optimize_survival_transformation_smoothing(
     beta0: &Array1<f64>,
     intercept_column: Option<usize>,
     structural_lower_bounds: Option<&Array1<f64>>,
+    // Prices the average over the baseline's total rise instead of one mode (#4593).
+    averaged: Option<&RiseAverage>,
 ) -> Result<Option<SurvivalSmoothingSelection>, FitFailure> {
     use gam_problem::{Derivative, HessianValue, OuterEval};
     use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
@@ -2224,14 +2230,18 @@ fn optimize_survival_transformation_smoothing(
     // a mode the LAML values advances the seed (see below), so a refused probe
     // cannot move the chain, or the published refit that starts from it, onto a
     // branch where the criterion does not exist.
-    let (start_rho, first_inner_start) = survival_first_inner_start(
-        model,
-        beta0,
-        intercept_column,
-        structural_lower_bounds,
-        &seed_rho,
-        &upper,
-    );
+    let (start_rho, first_inner_start) = if averaged.is_some() {
+        (seed_rho.clone(), beta0.clone())
+    } else {
+        survival_first_inner_start(
+            model,
+            beta0,
+            intercept_column,
+            structural_lower_bounds,
+            &seed_rho,
+            &upper,
+        )
+    };
     let warm_beta: std::cell::RefCell<Array1<f64>> = std::cell::RefCell::new(first_inner_start);
     // Evaluate the LAML objective at a ρ proposal, its ρ-gradient when the order
     // asks for one, and its analytic ρ-Hessian when it asks for curvature: set the
@@ -2241,6 +2251,9 @@ fn optimize_survival_transformation_smoothing(
         (f64, Option<Array1<f64>>, HessianValue),
         gam_solve::estimate::EstimationError,
     > {
+        if let Some(averaged) = averaged {
+            return averaged.evaluate(rho_smooth, order);
+        }
         let physical_smoothing =
             gam_problem::checked_exp_log_strengths(rho_smooth.iter().copied())?;
         // The cache holds no Hessian, so a curvature request always evaluates: at
@@ -4077,19 +4090,38 @@ pub(crate) fn fit_survival_transformation_model(
     // candidate, so the constrained optimum stays valid. The selected λ is written
     // back into both the working model and `penalty_blocks` so the final fit,
     // edf, and warm-start cache all use the data-adaptive value.
+    let select = |averaged: Option<&RiseAverage>| {
+        optimize_survival_transformation_smoothing(
+            &model,
+            &penalty_blocks,
+            &beta0,
+            intercept_column,
+            structural_lower_bounds.as_ref(),
+            averaged,
+        )
+    };
+    // When every row enters late, the best fit can lie at a baseline that does not rise at all,
+    // and the search then has no mode to price. Only the average over the total rise has a value
+    // there (#4593).
+    let (selection, averaged) = match select(None) {
+        Err(refusal) if refusal.error_category() == gam_problem::ErrorCategory::Convergence => {
+            let Some(averaged) = RiseAverage::of(&model, &penalty_blocks, intercept_column)? else {
+                return Err(refusal);
+            };
+            log::info!(
+                "survival fit: no single best fit ({refusal}); averaging over the baseline's total rise"
+            );
+            (select(Some(&averaged))?, Some(averaged))
+        }
+        selection => (selection?, None),
+    };
     let (
         survival_outer_iterations,
         survival_outer_certificate,
         survival_outer_hessian,
         survival_outer_gradient,
         selected_mode,
-    ) = if let Some(selection) = optimize_survival_transformation_smoothing(
-        &model,
-        &penalty_blocks,
-        &beta0,
-        intercept_column,
-        structural_lower_bounds.as_ref(),
-    )? {
+    ) = if let Some(selection) = selection {
         model
             .set_penalty_lambdas(&selection.lambdas)
             .map_err(FitFailure::from)?;
@@ -4111,7 +4143,7 @@ pub(crate) fn fit_survival_transformation_model(
         // (#2301 defect D).
         (0, None, None, None, None)
     };
-    let opts = gam_solve::pirls::WorkingModelPirlsOptions {
+    let mut opts = gam_solve::pirls::WorkingModelPirlsOptions {
         max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
         convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
         max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
@@ -4121,114 +4153,130 @@ pub(crate) fn fit_survival_transformation_model(
         initial_lm_lambda: None,
     };
     let rho_for_cache = survival_transformation_log_lambdas(&penalty_blocks)?;
-    let expected_beta_len = beta0.len();
-    let persistent_warm_start_key = persistent_survival_transformation_key(
-        &spec,
-        &baseline_cfg,
-        dense_cov_design.view(),
-        &prepared,
-        &penalty_blocks,
-        &opts,
-        expected_beta_len,
-    )
-    // The key hashes state this fit assembled.
-    .map_err(FitFailure::invariant)?;
-    let mut opts = opts;
-    // The final fixed-λ solve is the inner problem at the selected ρ, which
-    // the selector has just solved and certified: start from that mode so the
-    // solve below is its re-certification (O(1) iterations), not a second cold
-    // derivation from the structural seed. The persistent store is consulted
-    // only when no selection ran (the fixed-outer paths), and the structural
-    // seed only when neither exists.
-    let beta_start = match selected_mode {
-        Some(mode) => mode,
-        None => match persistent_warm_start_store.as_ref().and_then(|store| {
-            load_survival_transformation_persistent_warm_start(
+    let lambdas = Array1::from_iter(penalty_blocks.iter().map(|block| block.lambda));
+    let SolvedSurvival {
+        beta,
+        summary,
+        state,
+        likelihood,
+        reml_score,
+    } = if let Some(averaged) = averaged {
+        averaged.fit(&Array1::from_vec(rho_for_cache.clone()))?
+    } else {
+        let expected_beta_len = beta0.len();
+        let persistent_warm_start_key = persistent_survival_transformation_key(
+            &spec,
+            &baseline_cfg,
+            dense_cov_design.view(),
+            &prepared,
+            &penalty_blocks,
+            &opts,
+            expected_beta_len,
+        )
+        // The key hashes state this fit assembled.
+        .map_err(FitFailure::invariant)?;
+        // The final fixed-λ solve is the inner problem at the selected ρ, which
+        // the selector has just solved and certified: start from that mode so the
+        // solve below is its re-certification (O(1) iterations), not a second cold
+        // derivation from the structural seed. The persistent store is consulted
+        // only when no selection ran (the fixed-outer paths), and the structural
+        // seed only when neither exists.
+        let beta_start = match selected_mode {
+            Some(mode) => mode,
+            None => match persistent_warm_start_store.as_ref().and_then(|store| {
+                load_survival_transformation_persistent_warm_start(
+                    store,
+                    &persistent_warm_start_key,
+                    &spec,
+                    expected_beta_len,
+                    &rho_for_cache,
+                )
+            }) {
+                Some((beta, lm_lambda)) => {
+                    opts.initial_lm_lambda = lm_lambda;
+                    beta
+                }
+                None => beta0,
+            },
+        };
+        let summary = gam_solve::pirls::runworking_model_pirls(
+            &mut model,
+            gam_problem::Coefficients::new(beta_start),
+            &opts,
+            Some(&mut |info: &gam_solve::pirls::WorkingModelIterationInfo| {
+                log::trace!(
+                    "[SURV-TRANS final] parameter_checkpoint={:?} iter={} deviance={:.6e} \
+                         |grad|={:.6e} step={:.3e} halvings={}",
+                    rho_for_cache,
+                    info.iteration,
+                    info.deviance,
+                    info.gradient_norm,
+                    info.step_size,
+                    info.step_halving
+                );
+            }),
+        )
+        .map_err(|error| {
+            FitFailure::from(error)
+                .context(format!(
+                    "survival transformation final fixed-lambda PIRLS failed at \
+                     parameter_checkpoint={rho_for_cache:?} (warm_start_key=\
+                     {persistent_warm_start_key})"
+                ))
+                .annotated("no fit was minted")
+        })?;
+        let beta = summary.beta.as_ref().to_owned();
+        // Persist every finite accepted iterate before enforcing the certificate:
+        // an exhausted solve is resumable work, but it is never a fit. The record's
+        // `last_inner_converged` bit distinguishes a final mode from a checkpoint.
+        let checkpoint_persisted = persistent_warm_start_store.as_ref().is_some_and(|store| {
+            store_survival_transformation_persistent_warm_start(
                 store,
                 &persistent_warm_start_key,
                 &spec,
                 expected_beta_len,
-                &rho_for_cache,
+                rho_for_cache.clone(),
+                &beta,
+                &summary,
             )
-        }) {
-            Some((beta, lm_lambda)) => {
-                opts.initial_lm_lambda = lm_lambda;
-                beta
-            }
-            None => beta0,
-        },
-    };
-    let summary = gam_solve::pirls::runworking_model_pirls(
-        &mut model,
-        gam_problem::Coefficients::new(beta_start),
-        &opts,
-        Some(&mut |info: &gam_solve::pirls::WorkingModelIterationInfo| {
-            log::trace!(
-                "[SURV-TRANS final] parameter_checkpoint={:?} iter={} deviance={:.6e} \
-                     |grad|={:.6e} step={:.3e} halvings={}",
-                rho_for_cache,
-                info.iteration,
-                info.deviance,
-                info.gradient_norm,
-                info.step_size,
-                info.step_halving
-            );
-        }),
-    )
-    .map_err(|error| {
-        FitFailure::from(error)
-            .context(format!(
-                "survival transformation final fixed-lambda PIRLS failed at \
-                 parameter_checkpoint={rho_for_cache:?} (warm_start_key=\
-                 {persistent_warm_start_key})"
-            ))
-            .annotated("no fit was minted")
-    })?;
-    let beta = summary.beta.as_ref().to_owned();
-    // Persist every finite accepted iterate before enforcing the certificate:
-    // an exhausted solve is resumable work, but it is never a fit. The record's
-    // `last_inner_converged` bit distinguishes a final mode from a checkpoint.
-    let checkpoint_persisted = persistent_warm_start_store.as_ref().is_some_and(|store| {
-        store_survival_transformation_persistent_warm_start(
-            store,
-            &persistent_warm_start_key,
-            &spec,
-            expected_beta_len,
-            rho_for_cache.clone(),
-            &beta,
+        });
+        require_certified_survival_pirls(
             &summary,
+            "survival transformation final fixed-lambda PIRLS",
+            &rho_for_cache,
+            checkpoint_persisted.then_some(persistent_warm_start_key.as_str()),
         )
-    });
-    require_certified_survival_pirls(
-        &summary,
-        "survival transformation final fixed-lambda PIRLS",
-        &rho_for_cache,
-        checkpoint_persisted.then_some(persistent_warm_start_key.as_str()),
-    )
-    .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
-    let failed = |error: gam_solve::estimate::EstimationError| {
-        FitFailure::from(error).context("failed to evaluate survival optimum")
+        .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
+        let failed = |error: gam_solve::estimate::EstimationError| {
+            FitFailure::from(error).context("failed to evaluate survival optimum")
+        };
+        let state = model.update_state(&beta).map_err(failed)?;
+        // The fit reports the criterion the smoothing selection minimizes, read at the
+        // published mode, so fits of the same rows can be compared by their marginal
+        // likelihood. A fit with no smoothing coordinate has the same criterion. A
+        // stationary point where it has no value is a saddle, or leaves a coefficient
+        // direction unidentified, and is not a fit.
+        let (reml_score, _, _, _) = model
+            .unified_lamlobjective_and_rhogradient(
+                &beta,
+                &state,
+                &Array1::from_vec(rho_for_cache.clone()),
+                gam_problem::EvalMode::ValueOnly,
+            )
+            .map_err(|error| {
+                FitFailure::from(error).context("survival criterion at the fitted mode")
+            })?;
+        model.set_penalty_lambdas(&vec![0.0; lambdas.len()]).map_err(failed)?;
+        let likelihood = model.update_state(&beta).map_err(failed)?;
+        model.set_penalty_lambdas(&lambdas.to_vec()).map_err(failed)?;
+        SolvedSurvival {
+            beta,
+            summary,
+            state,
+            likelihood,
+            reml_score,
+        }
     };
-    let state = model.update_state(&beta).map_err(failed)?;
-    let lambdas = Array1::from_iter(penalty_blocks.iter().map(|block| block.lambda));
-    // The fit reports the criterion the smoothing selection minimizes, read at the
-    // published mode, so fits of the same rows can be compared by their marginal
-    // likelihood. A fit with no smoothing coordinate has the same criterion. A
-    // stationary point where it has no value is a saddle, or leaves a coefficient
-    // direction unidentified, and is not a fit.
-    let (reml_score, _, _, _) = model
-        .unified_lamlobjective_and_rhogradient(
-            &beta,
-            &state,
-            &Array1::from_vec(rho_for_cache.clone()),
-            gam_problem::EvalMode::ValueOnly,
-        )
-        .map_err(|error| {
-            FitFailure::from(error).context("survival criterion at the fitted mode")
-        })?;
-    model.set_penalty_lambdas(&vec![0.0; lambdas.len()]).map_err(failed)?;
-    let likelihood = model.update_state(&beta).map_err(failed)?;
-    model.set_penalty_lambdas(&lambdas.to_vec()).map_err(failed)?;
     let fitted_baseline_cfg =
         if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
             let time_beta = beta
