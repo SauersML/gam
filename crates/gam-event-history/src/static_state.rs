@@ -929,8 +929,8 @@ mod tests {
             nodes: subject, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0, gh: &gh,
             continuation_gap: 0.0, designs: None, log_normaliser: None,
         };
-        let pass = filter(&inputs, None, &[true]).unwrap();
-        let smallest: Vec<f64> = pass.log_alpha.iter().map(|log_alpha| log_alpha.iter()
+        let filtered = crate::marginal::filter_nodes(&inputs, &[true], false).unwrap();
+        let smallest: Vec<f64> = filtered.iter().map(|node| node.log_alpha.iter()
             .map(Bound::rounding)
             .fold(f64::INFINITY, f64::min)).collect();
         eprintln!("{} nodes", smallest.len());
