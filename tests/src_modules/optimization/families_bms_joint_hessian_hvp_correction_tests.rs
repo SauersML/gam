@@ -2216,14 +2216,12 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
                     length_scale: MaternLengthScale::auto_resolved(1.1),
                     nu: MaternNu::ThreeHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: Default::default(),
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
     };
     let design = build_term_collection_design(data.view(), &surface).expect("surface design");
