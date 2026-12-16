@@ -27,7 +27,6 @@ mod constant_curvature_antipodal_resolution_tests;
 mod constant_curvature_conformance_tests;
 pub mod euclidean;
 pub mod grassmann;
-pub mod lie_so;
 pub mod poincare;
 pub mod product;
 pub mod simplex;

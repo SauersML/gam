@@ -10,7 +10,7 @@ pub mod sinkhorn_barycenter;
 // (`gam_geometry::sphere::SphereManifold`, …) keep resolving after the
 // `manifolds/` regrouping.
 pub use manifolds::{
-    circle, constant_curvature, euclidean, grassmann, lie_so, poincare, product, simplex, spd,
+    circle, constant_curvature, euclidean, grassmann, poincare, product, simplex, spd,
     sphere, stiefel, torus,
 };
 

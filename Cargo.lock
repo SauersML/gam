@@ -3708,10 +3708,7 @@ dependencies = [
  "log",
  "ndarray 0.17.2",
  "proptest",
- "rand 0.10.2",
- "rand_distr 0.6.0",
  "rayon",
- "serde",
  "thiserror 2.0.19",
 ]
 
