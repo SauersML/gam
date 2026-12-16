@@ -4,8 +4,10 @@
   (gam#2627). It used to go to a separate exact spline scan with a knot at every row, at every size.
   The scan was slow (a median of 24 s at 200 rows), ignored `k=`, `knots=` and `domain=`, and was
   less accurate: at 10,000 rows with noise its squared error on a curve of five periods was 1.6 to
-  2.2 times that of the ordinary fit. Such fits now also have coefficients, `design_matrix()` and a
-  corrected AIC. A model saved from a scan must be refitted. `gam_solve::spline_scan`,
+  2.2 times that of the ordinary fit. Such fits now also have coefficients, `design_matrix()`,
+  `smooth_significance()` and a corrected AIC. Very wiggly curves in very large data lose accuracy
+  for now: with 25 periods in a million rows the ordinary basis stops at 102 columns, and its squared
+  error is 2.4 times the scan's. A model saved from a scan must be refitted. `gam_solve::spline_scan`,
   `FitResult::SplineScan` and `fit_spline_scan_from_formula` are gone from the Rust crates.
 
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with

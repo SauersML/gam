@@ -8821,10 +8821,9 @@ mod refinement_decision_tests {
     /// 900 s", so this began as a hunt for the unbounded axis in
     /// `maximize_score_1d_value_ordered`'s retry loop. That loop is never
     /// entered: the FIRST traversal returned the typed `SubdivisionBudget`
-    /// refusal in 5.6 s, #2546 having closed that axis. The second hypothesis —
-    /// `subdivision_budget`'s own recommendation that "the request, not the
-    /// budget, is what actually binds" — died on the resolution ladder below,
-    /// which refused at every request from 1.49e-8 to 1e-3.
+    /// refusal in 5.6 s, #2546 having closed that axis. A coarser
+    /// request does not help either: the resolution ladder below refused at
+    /// every request from 1.49e-8 to 1e-3.
     ///
     /// What is left is what the probe now reports: the ladder, the end-to-end
     /// `fit_reml` outcome, and the cell-by-cell looseness of the enclosure
@@ -8865,8 +8864,7 @@ mod refinement_decision_tests {
         // FALSIFIED, and the falsification points somewhere better. The ladder
         // below refuses at EVERY request from 1.49e-8 to 1e-3, and the failing
         // cell simply walks down the domain as the request coarsens. So the
-        // request is not what binds and `subdivision_budget`'s recommendation is
-        // not the repair here.
+        // request is not what binds.
         //
         // What the failure record shows instead: on the terminal cell
         // `[-16.78595040183548, -16.784710795129012]` (width 1.2396e-3) the
