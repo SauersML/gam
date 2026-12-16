@@ -12,6 +12,7 @@ use gam_math::sparse_grid::CompensatedSum;
 use gam_problem::{ConstraintSet, LinearInequalityConstraints};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Primal-feasibility tolerance the inequality-constrained active-set Newton
@@ -1286,14 +1287,9 @@ pub fn independent_tight_rows(
 // Operator constraint geometry and finite dual projection
 //
 // The factored Khatri-Rao monotonicity cone has `n · p_shape` rows over
-// `p_resp · p_cov` coefficients; its dense materialization is gigabytes while
-// every operation the primal active-set method performs factors through the
-// `n × p_cov` covariate design. Every full-row-set sweep (activation scan,
-// ratio test, violation gate) runs on batched constraint values, never on
-// explicit rows. Strict quadratic entry points for both Dense and factored
-// carriers use the finite dual metric projection below; the primal loop remains
-// only for the operator strict-interior construction that permits a feasible
-// tangent chord.
+// `p_resp · p_cov` coefficients, and its dense form is gigabytes. Every sweep over
+// all rows runs on batched constraint values through the `n × p_cov` covariate
+// design; only the rows of a working face are ever gathered.
 // ============================================================================
 
 /// Batched full-row-set geometry for a [`ConstraintSet`].
@@ -1525,115 +1521,73 @@ pub fn project_stationarity_residual_on_constraint_set(
     if beta.len() != p || set.ncols() != p {
         return None;
     }
-    match set {
+    // The projection is Euclidean, so pieces over disjoint columns project on their
+    // own, each at its own small size, and columns outside every piece keep their
+    // residual. `(first column, first row, piece)`:
+    let pieces: Vec<(usize, usize, Cow<'_, ConstraintSet>)> = match set {
         ConstraintSet::KhatriRaoCone(cone) if cone.p_left() != 1 || cone.coupled_rows() != &[0] => {
-            // Each coupled response row occupies a disjoint `p_cov` slice,
-            // and the projection Hessian is identity. The global projection is
-            // therefore the exact direct sum of small row projections. Solving
-            // all response rows in one `p_left*p_cov` KKT system needlessly
-            // pays cubic global algebra at the all-tight CTN vertex.
-            let p_cov = cone.factor().ncols();
-            let n = cone.factor().nrows();
-            let mut projected = residual.clone();
-            let mut active = Vec::new();
+            let (n, p_cov) = cone.factor().dim();
+            let mut slots = Vec::with_capacity(cone.coupled_rows().len());
             for (slot, &coefficient_row) in cone.coupled_rows().iter().enumerate() {
-                let start = coefficient_row * p_cov;
-                let end = start + p_cov;
-                let local_residual = residual.slice(s![start..end]).to_owned();
-                let local_beta = beta.slice(s![start..end]).to_owned();
-                let local_set = ConstraintSet::KhatriRaoCone(cone.single_coupled_slot(slot).ok()?);
-                let row_start = slot * n;
-                let row_end = row_start + n;
-                let local_seed: Vec<usize> = seed_active
-                    .iter()
-                    .copied()
-                    .filter(|&row| row >= row_start && row < row_end)
-                    .map(|row| row - row_start)
-                    .collect();
-                let (local_projected, local_active) =
-                    project_stationarity_residual_on_constraint_set(
-                        &local_residual,
-                        &local_beta,
-                        &local_set,
-                        &local_seed,
-                    )?;
-                projected.slice_mut(s![start..end]).assign(&local_projected);
-                active.extend(local_active.into_iter().map(|row| row_start + row));
+                let piece = ConstraintSet::KhatriRaoCone(cone.single_coupled_slot(slot).ok()?);
+                slots.push((coefficient_row * p_cov, slot * n, Cow::Owned(piece)));
             }
-            Some((projected, active))
+            slots
         }
         ConstraintSet::BlockDiagonal { blocks, .. } => {
-            // The same direct-sum identity applies to explicitly placed blocks;
-            // columns outside all blocks are unconstrained and retain their
-            // original residual components.
-            let mut projected = residual.clone();
-            let mut active = Vec::new();
-            let mut row_offset = 0usize;
-            for block in blocks {
-                let width = block.set.ncols();
-                let start = block.col_start;
-                let end = start + width;
-                let local_residual = residual.slice(s![start..end]).to_owned();
-                let local_beta = beta.slice(s![start..end]).to_owned();
-                let row_end = row_offset + block.set.nrows();
-                let local_seed: Vec<usize> = seed_active
-                    .iter()
-                    .copied()
-                    .filter(|&row| row >= row_offset && row < row_end)
-                    .map(|row| row - row_offset)
-                    .collect();
-                let (local_projected, local_active) =
-                    project_stationarity_residual_on_constraint_set(
-                        &local_residual,
-                        &local_beta,
-                        &block.set,
-                        &local_seed,
-                    )?;
-                projected.slice_mut(s![start..end]).assign(&local_projected);
-                active.extend(local_active.into_iter().map(|row| row_offset + row));
-                row_offset = row_end;
+            let mut first_row = 0;
+            blocks
+                .iter()
+                .map(|block| {
+                    let piece = (block.col_start, first_row, Cow::Borrowed(&block.set));
+                    first_row += block.set.nrows();
+                    piece
+                })
+                .collect()
+        }
+        _ => {
+            let ops = ConstraintSetOps::tangent_face(set, beta).ok()?;
+            let (multipliers, projected) = nonnegative_cone_projection_by_rows(
+                &ops.norms,
+                residual,
+                |candidate| ops.values(candidate).ok(),
+                |rows| ops.set.gather_rows(rows).ok().map(|gathered| gathered.a),
+            )?;
+            let mut active: Vec<usize> = multipliers.into_iter().map(|(row, _)| row).collect();
+            for &row in seed_active {
+                if row < ops.nrows() && ops.norms[row] > 0.0 && !active.contains(&row) {
+                    active.push(row);
+                }
             }
-            Some((projected, active))
+            return Some((projected, active));
         }
-        _ => project_stationarity_residual_on_constraint_set_undivided(
-            residual,
-            beta,
-            set,
-            seed_active,
-        ),
-    }
-}
-
-fn project_stationarity_residual_on_constraint_set_undivided(
-    residual: &Array1<f64>,
-    beta: &Array1<f64>,
-    set: &ConstraintSet,
-    seed_active: &[usize],
-) -> Option<(Array1<f64>, Vec<usize>)> {
-    let ops = ConstraintSetOps::tangent_face(set, beta).ok()?;
-    let (multipliers, projected) = nonnegative_cone_projection_by_rows(
-        &ops.norms,
-        residual,
-        |candidate| ops.values(candidate).ok(),
-        |rows| ops.set.gather_rows(rows).ok().map(|gathered| gathered.a),
-    )?;
-    let mut active: Vec<usize> = multipliers.into_iter().map(|(row, _)| row).collect();
-    for &row in seed_active {
-        if row < ops.nrows() && ops.norms[row] > 0.0 && !active.contains(&row) {
-            active.push(row);
-        }
+    };
+    let mut projected = residual.clone();
+    let mut active = Vec::new();
+    for (first_column, first_row, piece) in pieces {
+        let columns = first_column..first_column + piece.ncols();
+        let rows = first_row..first_row + piece.nrows();
+        let seed: Vec<usize> = seed_active
+            .iter()
+            .filter(|&row| rows.contains(row))
+            .map(|row| row - first_row)
+            .collect();
+        let (piece_projected, piece_active) = project_stationarity_residual_on_constraint_set(
+            &residual.slice(s![columns.clone()]).to_owned(),
+            &beta.slice(s![columns.clone()]).to_owned(),
+            &piece,
+            &seed,
+        )?;
+        projected.slice_mut(s![columns]).assign(&piece_projected);
+        active.extend(piece_active.into_iter().map(|row| first_row + row));
     }
     Some((projected, active))
 }
 
-/// Strictly-interior projection onto a [`ConstraintSet`]: the operator
-/// analogue of [`project_point_strictly_into_feasible_cone`]. Dense sets
-/// delegate to the dense projection (including its anti-parallel equality
-/// lift); the factored cone is homogeneous and one-sided, so the projection
-/// is a single identity-Hessian QP against the margin-shifted rows. The QP uses
-/// the same finite dual active-set solver as production metric projection:
-/// coefficient dimension bounds its dense work, while carrier row count enters
-/// only through operator scans.
+/// Strictly-interior projection onto a [`ConstraintSet`]:
+/// [`project_point_strictly_into_feasible_cone`] for dense rows, and the same
+/// quadratic program on the shifted operator rows otherwise. Those are homogeneous
+/// and one-sided, so every row keeps the full margin.
 ///
 /// A refusal is a typed [`EstimationError::ParameterConstraintViolation`]
 /// naming the failing condition (dimension mismatch, non-finite iterate, or
@@ -1646,9 +1600,6 @@ pub fn project_point_strictly_into_feasible_constraint_set(
 ) -> Result<Array1<f64>, EstimationError> {
     match set {
         ConstraintSet::Dense(dense) => {
-            // The dense arm keeps its `Option` contract (it has other callers);
-            // its refusal is retyped here so this seam carries a diagnostic
-            // rather than a bare `None`.
             project_point_strictly_into_feasible_cone(point, dense).ok_or_else(|| {
                 EstimationError::ParameterConstraintViolation(
                     "dense strict-interior projection could not certify a feasible point"
@@ -1666,14 +1617,6 @@ pub fn project_point_strictly_into_feasible_constraint_set(
             }
             let ops = ConstraintSetOps::new(set, ACTIVE_SET_INTERIOR_SEED_MARGIN)?;
             let identity = Array2::<f64>::eye(p);
-            // min ½‖β − point‖² ⇒ Hessian = I and rhs = point. This is the
-            // same strictly convex operator projection solved by the finite
-            // Goldfarb--Idnani dual path below, not the retired primal add/drop
-            // direction loop. The latter bounded work by the carrier's row
-            // count; a tiny roundoff repair on the 320k-row CTN cone could
-            // therefore spend the entire command budget enumerating row ids.
-            // Here the face rank and transition bounds depend only on p, and m
-            // contributes only full operator scans.
             let factor = identity.cholesky(Side::Lower).map_err(|error| {
                 EstimationError::InvalidInput(format!(
                     "strict-interior identity metric could not be factored: {error}"
@@ -1692,11 +1635,8 @@ pub fn project_point_strictly_into_feasible_constraint_set(
                     "strict-interior projection produced a non-finite iterate".to_string(),
                 ));
             }
-            // Certify against the ORIGINAL (unshifted) rows with what the dual
-            // projection guarantees on the shifted ones, mirroring the dense
-            // projection's exit contract: a scaled violation of at most
-            // `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`, so every row keeps
-            // `margin − tol` of its clearance (#2469).
+            // The solver leaves each shifted row violated by at most
+            // `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`, so a row keeps the rest of its margin.
             let unshifted = ConstraintSetOps::new(set, 0.0)?;
             let values = unshifted.values(&beta)?;
             let clearance = ACTIVE_SET_INTERIOR_SEED_MARGIN - ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
@@ -1717,15 +1657,6 @@ pub fn project_point_strictly_into_feasible_constraint_set(
     }
 }
 
-/// Re-solve one discovered passive face in the original metric.
-///
-/// The terminal KKT contract admits multipliers down to
-/// `-ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL`; the transition rule must use that
-/// same numerical cone. Treating every roundoff-sized negative multiplier as a
-/// leaving pivot makes a degenerate face alternate between equivalent bases
-/// that the eventual certificate would accept. Materially negative rows leave
-/// one at a time in Bland order (lowest constraint id), so the conditioned
-/// phase has a deterministic anti-cycling pivot rule.
 /// Project `point` onto the feasible polyhedron of `set` in the diagonal metric
 /// `metric_diag` (the Euclidean metric when `None`), landing ON the face that
 /// binds, and return the rows that bind there.
