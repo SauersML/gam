@@ -1,4 +1,6 @@
 mod cgroup_memory;
+pub mod host_memory_pool;
+
 pub mod loop_progress;
 pub mod parallel;
 pub mod process_monitor;

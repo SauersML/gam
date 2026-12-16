@@ -15,13 +15,16 @@ log = "0.4.29"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
 rayon = "1.12.0"
 serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 sha2 = "0.11.0"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 thiserror = "2.0.18"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }
-serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 tempfile = "3.27.0"
 
 [lints]
