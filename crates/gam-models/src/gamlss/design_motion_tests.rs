@@ -4,7 +4,9 @@
 //! a row subsample against reweighted rows; an implicit design against its dense
 //! matrix; and the outer Hessian they enter against differences of its gradient.
 use super::*;
-use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedImplicitPsiDerivativeOperator};
+use crate::custom_family::{
+    CustomFamilyHyperLayout, EmbeddedImplicitPsiDerivativeOperator, evaluate_custom_family_joint_hyper,
+};
 use gam_problem::EvalMode;
 use gam_terms::basis::{ImplicitDesignPsiDerivative, initializewiggle_knots_from_seed};
 

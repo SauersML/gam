@@ -4041,30 +4041,36 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         .map_err(|e| e.to_string())?;
     let baseline_design =
         build_term_collection_design(data, &baseline_resolvedspec).map_err(|e| e.to_string())?;
+    let eta_input = |design: &TermCollectionDesign, log_lambdas: Array1<f64>, beta: &Array1<f64>| {
+        ParameterBlockInput {
+            design: design.design.clone(),
+            offset: design.affine_offset.clone(),
+            penalties: design
+                .penalties
+                .iter()
+                .map(crate::model_types::PenaltySpec::from_blockwise_ref)
+                .collect(),
+            nullspace_dims: design.nullspace_dims.clone(),
+            initial_log_lambdas: Some(log_lambdas),
+            initial_beta: Some(beta.clone()),
+        }
+    };
+    let fit_spec = |eta_block, wiggle_block| BinomialMeanWiggleSpec {
+        y: y.clone(),
+        weights: weights.clone(),
+        link_kind: link_kind.clone(),
+        wiggle_knots: wiggle_knots.clone(),
+        wiggle_degree,
+        eta_block,
+        wiggle_block,
+    };
+    let pilot_log_lambdas =
+        fitted_log_lambdas(&pilot_fit.lambdas, "binomial mean-wiggle pilot lambda")?;
     let baseline = fit_binomial_mean_wiggle(
-        BinomialMeanWiggleSpec {
-            y: y.clone(),
-            weights: weights.clone(),
-            link_kind: link_kind.clone(),
-            wiggle_knots: wiggle_knots.clone(),
-            wiggle_degree,
-            eta_block: ParameterBlockInput {
-                design: baseline_design.design.clone(),
-                offset: baseline_design.affine_offset.clone(),
-                penalties: baseline_design
-                    .penalties
-                    .iter()
-                    .map(crate::model_types::PenaltySpec::from_blockwise_ref)
-                    .collect(),
-                nullspace_dims: baseline_design.nullspace_dims.clone(),
-                initial_log_lambdas: Some(fitted_log_lambdas(
-                    &pilot_fit.lambdas,
-                    "binomial mean-wiggle pilot lambda",
-                )?),
-                initial_beta: Some(pilot_fit.beta.clone()),
-            },
-            wiggle_block: wiggle_block.clone(),
-        },
+        fit_spec(
+            eta_input(&baseline_design, pilot_log_lambdas, &pilot_fit.beta),
+            wiggle_block.clone(),
+        ),
         options,
     )?;
     let baseline_fit = baseline.fit;
@@ -4122,14 +4128,12 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
             ));
         }
     };
-    let baseline_wiggle_beta = Some(
-        baseline_fit
-            .block_states
-            .get(BinomialMeanWiggleFamily::BLOCK_WIGGLE)
-            .ok_or_else(|| "baseline binomial mean-wiggle fit missing wiggle block".to_string())?
-            .beta
-            .clone(),
-    );
+    let baseline_wiggle_beta = baseline_fit
+        .block_states
+        .get(BinomialMeanWiggleFamily::BLOCK_WIGGLE)
+        .ok_or_else(|| "baseline binomial mean-wiggle fit missing wiggle block".to_string())?
+        .beta
+        .clone();
     // THE OUTER SEARCH MUST OPTIMIZE THE CRITERION THE FIT IT GRADES REALIZES
     // (#2748).
     //
@@ -4182,445 +4186,182 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
     // with "no identifiable warp direction" while the loop that produced it had
     // just converged. One matrix, one owner (#2748).
     let frozen_warp_basis = baseline.frozen_warp_design;
-    let theta_dim = rho_dim + log_kappa0.len();
-    let mut theta0 = Array1::<f64>::zeros(theta_dim);
-    theta0
-        .slice_mut(s![0..rho_dim])
-        .assign(&baseline_log_lambdas);
-    theta0
-        .slice_mut(s![rho_dim..theta_dim])
-        .assign(log_kappa0.as_array());
-
-    // The ρ half of the joint box, through the SAME rule the standard joint
-    // `[ρ, ψ]` spatial route uses (#2454, corrected by #2760): a `±12` PRIOR
-    // that falls back per coordinate to the engine's own `±RHO_BOUND` the
-    // moment the incumbent it will be GRADED against is not strictly inside it.
-    //
-    // This site used to write a flat local `RHO_BOUND = 12.0` across every ρ
-    // coordinate while grading the joint minimum against `baseline_fit` — whose
-    // λ̂ was found by `fit_binomial_mean_wiggle`'s own outer search over the
-    // engine's `±30`. When that λ̂ lands outside `±12`, `min` is taken over a set
-    // that does not contain the point it is compared with, the seed is pasted
-    // onto the wall, and the coordinate is an ACTIVE constraint from iteration
-    // zero: `joint_rho_search_box`'s own doc states the mechanism and #2760
-    // measured it. MEASURED here too, on `papuan_oce4_matern_k6` at
-    // `5f6bddb16`: all six ρ terminate at `11.9971 … 11.99998` against this
-    // `±12`, `|Pg| = |g| = 2.163` (so the projection removed NOTHING — every
-    // railed coordinate still has feasible descent), and the search gives up
-    // after TWO iterations on a cost stall.
-    // #2812: the joint ρ domain is derived per coordinate from the baseline
-    // design and its penalties, so the baseline's own λ̂ is interior to it by
-    // construction; there is no prior box for an incumbent to sit on.
+    let wiggle_width = frozen_warp_basis.ncols();
+    // The frozen warp keeps the selected basis's coefficient coordinate and widens each
+    // penalty to a full-width dense matrix, so a block-local declaration `m` becomes
+    // `m + (p − w)`: the axes outside its columns are exactly null (#3023).
+    let nullspace_dims = if wiggle_block.nullspace_dims.len() == wiggle_block.penalties.len() {
+        wiggle_block
+            .penalties
+            .iter()
+            .zip(&wiggle_block.nullspace_dims)
+            .map(|(penalty, &declared)| match penalty {
+                crate::model_types::PenaltySpec::Block { col_range, .. } => {
+                    declared + wiggle_width.saturating_sub(col_range.len())
+                }
+                crate::model_types::PenaltySpec::Dense(_) => declared,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // The search and the final fit both take the frozen de-aliased warp as this block's
+    // design (#2748).
+    let frozen_wiggle = ParameterBlockInput {
+        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
+            frozen_warp_basis.as_ref().clone(),
+        )),
+        offset: Array1::zeros(frozen_warp_basis.nrows()),
+        penalties: wiggle_block
+            .penalties
+            .iter()
+            .map(|penalty| {
+                penalty_spec_to_dense(penalty, wiggle_width)
+                    .map(crate::model_types::PenaltySpec::Dense)
+            })
+            .collect::<Result<_, String>>()?,
+        nullspace_dims,
+        initial_log_lambdas: None,
+        initial_beta: Some(baseline_wiggle_beta),
+    };
+    let blocks_at = |design: &TermCollectionDesign, rho: &Array1<f64>| {
+        (
+            eta_input(
+                design,
+                rho.slice(s![..eta_penalty_count]).to_owned(),
+                &baseline_eta_beta,
+            ),
+            ParameterBlockInput {
+                initial_log_lambdas: Some(rho.slice(s![eta_penalty_count..]).to_owned()),
+                ..frozen_wiggle.clone()
+            },
+        )
+    };
+    let family = BinomialMeanWiggleFamily {
+        y: y.clone(),
+        weights: weights.clone(),
+        link_kind: link_kind.clone(),
+        wiggle_knots: wiggle_knots.clone(),
+        wiggle_degree,
+        policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        frozen_warp_design: Some(std::sync::Arc::clone(&frozen_warp_basis)),
+    };
+    // The joint ρ domain is derived per coordinate from the baseline design and its
+    // penalties, so the baseline's own λ̂ is interior to it (#2812).
     let (rho_lower, rho_upper) = joint_rho_resolvability_domain(
         &baseline_design.design,
         &baseline_design.penalties,
         rho_dim,
     );
-    log::debug!(
-        "[binomial-mean-wiggle] joint rho domain per coordinate: lower={:?} upper={:?} seed={:?}",
-        rho_lower.iter().map(|v| (v * 1e3).round() / 1e3).collect::<Vec<_>>(),
-        rho_upper.iter().map(|v| (v * 1e3).round() / 1e3).collect::<Vec<_>>(),
-        baseline_log_lambdas.iter().map(|v| (v * 1e3).round() / 1e3).collect::<Vec<_>>(),
+    let joint_setup = ExactJointHyperSetup::new(
+        baseline_log_lambdas,
+        rho_lower,
+        rho_upper,
+        log_kappa0,
+        log_kappa_lower,
+        log_kappa_upper,
+    )
+    // Binomial prior weights are replication weights: a row of weight c is c Bernoulli
+    // rows, and the criterion is identical under both encodings (#3192).
+    .with_information_count(weights.sum());
+    let evaluation_options = crate::outer_subsample::exact_outer_options(options);
+    // Every trial starts its inner solve from the last accepted iterate's mode. This
+    // search used to start from the last evaluated trial's, rejected or not, so the
+    // criterion at one θ depended on the trials before it.
+    let walk_signals = crate::exact_mode_branch::OuterWalkSignals::default();
+    let mode_branch = std::cell::RefCell::new(
+        crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
     );
-    let mut lower = Array1::<f64>::zeros(theta_dim);
-    let mut upper = Array1::<f64>::zeros(theta_dim);
-    lower.slice_mut(s![0..rho_dim]).assign(&rho_lower);
-    upper.slice_mut(s![0..rho_dim]).assign(&rho_upper);
-    lower
-        .slice_mut(s![rho_dim..theta_dim])
-        .assign(log_kappa_lower.as_array());
-    upper
-        .slice_mut(s![rho_dim..theta_dim])
-        .assign(log_kappa_upper.as_array());
-
-    let pilot_spec_cloned = pilot_spec.clone();
-    let pilot_beta = baseline_eta_beta;
-    // The block the outer evaluator solves is the frozen de-aliased warp, so its
-    // DESIGN is that matrix and not the raw basis (#2748). `block_geometry`'s
-    // frozen arm serves `frozen_warp_design` and asserts it matches
-    // `spec.design.ncols()`; `B_perp` has the same width as `B` by construction
-    // (`B - X A`), so the two agree and the family's own width check is what
-    // proves it.
-    let wiggle_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-        frozen_warp_basis.as_ref().clone(),
-    ));
-    let wiggle_offset = Array1::<f64>::zeros(frozen_warp_basis.nrows());
-    // The frozen warp keeps the selected basis's coefficient coordinate and
-    // widens each penalty to a full-width dense matrix below, so a block-local
-    // declaration `m` becomes `m + (p − w)`: the axes outside its columns are
-    // exactly null (#3023).
-    let wiggle_nullspace_dims: Vec<usize> =
-        if wiggle_block.nullspace_dims.len() == wiggle_block.penalties.len() {
-            wiggle_block
-                .penalties
-                .iter()
-                .zip(&wiggle_block.nullspace_dims)
-                .map(|(penalty, &declared)| match penalty {
-                    crate::model_types::PenaltySpec::Block { col_range, .. } => {
-                        declared + frozen_warp_basis.ncols().saturating_sub(col_range.len())
-                    }
-                    crate::model_types::PenaltySpec::Dense(_) => declared,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-    let wiggle_penalties: Vec<crate::model_types::PenaltySpec> = wiggle_block
-        .penalties
-        .iter()
-        .map(|penalty| {
-            penalty_spec_to_dense(penalty, frozen_warp_basis.ncols())
-                .map(crate::model_types::PenaltySpec::Dense)
-        })
-        .collect::<Result<_, String>>()?;
-    let wiggle_initial_beta = baseline_wiggle_beta;
-    let wiggle_knots_cloned = wiggle_knots.clone();
-    let y_cloned = y.clone();
-    let weights_cloned = weights.clone();
-    let link_kind_cloned = link_kind.clone();
-    let outer_family = BinomialMeanWiggleFamily {
-        y: y_cloned.clone(),
-        weights: weights_cloned.clone(),
-        link_kind: link_kind_cloned.clone(),
-        wiggle_knots: wiggle_knots_cloned.clone(),
-        wiggle_degree,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        // The FROZEN, de-aliased basis the baseline fixed point realized — the
-        // same object `fit_binomial_mean_wiggle` fits and the same object the
-        // refit below re-derives. See `frozen_warp_basis` above for the three
-        // measured reasons this is not the dynamic `B(eta)` it used to be
-        // (#2748): the two are different functions, only this one is convex, and
-        // only this one makes the declared ψ-derivative layout complete.
-        frozen_warp_design: Some(std::sync::Arc::clone(&frozen_warp_basis)),
-    };
-    let outer_options = options.clone();
-    struct MeanWiggleOuterState {
-        pub(crate) warm_cache: Option<crate::custom_family::CustomFamilyWarmStart>,
-        pub(crate) last_eval: Option<(
-            Array1<f64>,
-            f64,
-            Array1<f64>,
-            gam_problem::HessianValue,
-            crate::custom_family::CustomFamilyWarmStart,
-        )>,
-    }
-
-    let build_realized_blocks = |theta: &Array1<f64>| -> Result<
-        (
-            TermCollectionSpec,
-            TermCollectionDesign,
-            Vec<ParameterBlockSpec>,
-            Vec<CustomFamilyBlockPsiDerivative>,
-        ),
-        String,
-    > {
-        let log_kappa =
-            SpatialLogKappaCoords::from_theta_tail_with_dims(theta, rho_dim, dims_per_term.clone());
-        let resolvedspec = log_kappa
-            .apply_tospec(&pilot_spec_cloned, &spatial_terms)
-            .map_err(|e| e.to_string())?;
-        let design =
-            build_term_collection_design(data, &resolvedspec).map_err(|e| e.to_string())?;
-        let eta_derivs = build_block_spatial_psi_derivatives(data, &resolvedspec, &design)?
-            .ok_or_else(|| {
-                "missing eta spatial psi derivatives for binomial mean wiggle".to_string()
-            })?;
-        let blocks = vec![
-            ParameterBlockSpec {
-                name: "eta".to_string(),
-                design: design.design.clone(),
-                offset: design.affine_offset.clone(),
-                penalties: design.penalties_as_penalty_matrix(),
-                nullspace_dims: design.nullspace_dims.clone(),
-                initial_log_lambdas: theta.slice(s![0..eta_penalty_count]).to_owned(),
-                initial_beta: Some(pilot_beta.clone()),
-                // The warp block here is the RESIDUAL `B_perp`, so precedence
-                // runs the same way it does in `fit_binomial_mean_wiggle`: a
-                // direction the two still share after residualization is one the
-                // mean block can represent and the warp is echoing, so the mean
-                // block keeps its priority and the warp yields
-                // ([`DEALIASED_WARP_GAUGE_PRIORITY`]). This used to be the other
-                // way round because the warp was the DYNAMIC full-width basis,
-                // residualized against nothing (#2748).
-                gauge_priority: DEFAULT_GAUGE_PRIORITY,
-                jacobian_callback: None,
-                stacked_design: None,
-                stacked_offset: None,
-            },
-            ParameterBlockSpec {
-                name: "wiggle".to_string(),
-                design: wiggle_design.clone(),
-                offset: wiggle_offset.clone(),
-                penalties: {
-                    let p_wiggle = wiggle_design.ncols();
-                    wiggle_penalties
-                        .iter()
-                        .map(|spec| match spec {
-                            crate::model_types::PenaltySpec::Block {
-                                local, col_range, ..
-                            } => PenaltyMatrix::Blockwise {
-                                local: local.clone(),
-                                col_range: col_range.clone(),
-                                total_dim: p_wiggle,
-                            },
-                            crate::model_types::PenaltySpec::Dense(m) => PenaltyMatrix::Dense(m.clone()),
-                        })
-                        .collect()
-                },
-                nullspace_dims: wiggle_nullspace_dims.clone(),
-                initial_log_lambdas: theta.slice(s![eta_penalty_count..rho_dim]).to_owned(),
-                initial_beta: wiggle_initial_beta.clone(),
-                gauge_priority: DEALIASED_WARP_GAUGE_PRIORITY,
-                jacobian_callback: None,
-                stacked_design: None,
-                stacked_offset: None,
-            },
-        ];
-        Ok((resolvedspec, design, blocks, eta_derivs))
-    };
-
-    let build_eval = |theta: &Array1<f64>,
-                      warm_cache: Option<&crate::custom_family::CustomFamilyWarmStart>,
-                      need_hessian: bool|
-     -> Result<
-        (
-            crate::custom_family::CustomFamilyJointHyperResult,
-            TermCollectionSpec,
-            TermCollectionDesign,
-        ),
-        String,
-    > {
-        let (resolvedspec, design, blocks, eta_derivs) = build_realized_blocks(theta)?;
-        let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(
-            vec![eta_derivs, Vec::new()],
-            Vec::new(),
-            theta.slice(s![rho_dim..]).to_owned(),
-        )?;
-        let eval = evaluate_custom_family_joint_hyper(
-            &outer_family,
-            &blocks,
-            &outer_options,
-            &theta.slice(s![0..rho_dim]).to_owned(),
-            &hyper_layout,
-            warm_cache,
-            if need_hessian {
-                gam_problem::EvalMode::ValueGradientHessian
-            } else {
-                gam_problem::EvalMode::ValueAndGradient
-            },
-        ).map_err(|error| error.to_string())?;
-        Ok((eval, resolvedspec, design))
-    };
-
-    use crate::model_types::EstimationError;
-    use gam_problem::{DeclaredHessianForm, Derivative, OuterEval};
-    use gam_solve::rho_optimizer::OuterEvalOrder;
-
-    // Exact first-order AND second-order [rho, psi] calculus is available
-    // for all inverse links via the shared jet formulas plus the generic
-    // exact-Newton D_βH / D²_βH closures routed through
-    // evaluate_custom_family_joint_hyper -> joint_outer_evaluate ->
-    // BorrowedJointDerivProvider. Search consumes the exact first-order lane;
-    // the terminal certificate alone consumes the exact Hessian.
-    //
-    // Spatial log-kappa coordinates are ψ (design-moving) dimensions because
-    // they rebuild the spatial basis and penalties at each outer proposal.
-    let analytic_outer_hessian_available = true;
-    let problem = gam_solve::rho_optimizer::OuterProblem::new(theta_dim)
-        .with_problem_size(
-            y.len(),
-            baseline_design.design.ncols() + frozen_warp_basis.ncols(),
-        )
-        // Binomial prior weights are replication weights: a row of weight c
-        // is c Bernoulli rows and the criterion is identical under both
-        // encodings, so the statistical resolution counts Σw, not rows (#3192).
-        .with_information_count(weights.sum())
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(if analytic_outer_hessian_available {
-            DeclaredHessianForm::Either
-        } else {
-            DeclaredHessianForm::Unavailable
-        })
-        // #2359: the family gradient consumes derivatives through order three;
-        // reserve its order-four Hessian for the terminal mint certificate.
-        .with_prefer_gradient_only(true)
-        .with_psi_dim(theta_dim - rho_dim)
-        .with_tolerance(options.outer_tol)
-        .with_max_iter(options.outer_max_iter)
-        .with_bounds(lower.clone(), upper.clone())
-        .with_initial_rho(theta0.clone())
-        // The start is read in the outer coordinate, log λ (#1340); an exp(ρ₀)
-        // anchor clamps to the domain's upper face (#2902 row 9).
-        .with_heuristic_log_lambdas(theta0.to_vec());
-
-    let eval_outer = |state: &mut MeanWiggleOuterState,
-                      theta: &Array1<f64>,
-                      order: OuterEvalOrder|
-     -> Result<OuterEval, EstimationError> {
-        if let Some((cached_theta, cached_cost, cached_grad, cached_hess, cached_warm)) =
-            &state.last_eval
-            && cached_theta == theta
-            && (!matches!(order, OuterEvalOrder::ValueGradientHessian)
-                || matches!(
-                    cached_hess,
-                    gam_problem::HessianValue::Dense(_) | gam_problem::HessianValue::Operator(_)
-                ))
-        {
-            state.warm_cache = Some(cached_warm.clone());
-            return Ok(OuterEval {
-                cost: *cached_cost,
-                gradient: cached_grad.clone(),
-                hessian: cached_hess.clone(),
-                inner_beta_hint: None,
-            });
-        }
-        let need_hessian = matches!(order, OuterEvalOrder::ValueGradientHessian)
-            && analytic_outer_hessian_available;
-        // The evaluator's contract is "produce the criterion at THIS theta",
-        // so its refusals are per-theta refusals. `InvalidInput` says the
-        // opposite to `is_trial_point_infeasible`, and the outer boundary then
-        // graded them Fatal and killed the fit (#2627).
-        let (eval, _, _) = build_eval(theta, state.warm_cache.as_ref(), need_hessian)
-            .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
-        if !eval.inner_converged {
-            state.warm_cache = Some(eval.warm_start);
-            return Err(EstimationError::TrialPointRefused {
-                reason: "binomial mean-wiggle exact spatial inner solve did not converge"
-                    .to_string(),
-            });
-        }
-        let hessian_result = eval.outer_hessian.clone();
-        state.last_eval = Some((
-            theta.clone(),
-            eval.objective,
-            eval.gradient.clone(),
-            eval.outer_hessian.clone(),
-            eval.warm_start.clone(),
-        ));
-        state.warm_cache = Some(eval.warm_start);
-        Ok(OuterEval {
-            cost: eval.objective,
-            gradient: eval.gradient,
-            hessian: hessian_result,
-            inner_beta_hint: None,
-        })
-    };
-
-    let mut obj = problem.build_objective_with_eval_order(
-        MeanWiggleOuterState {
-            warm_cache: None,
-            last_eval: None,
+    let solved = optimize_spatial_length_scale_exact_joint_typed(
+        data,
+        std::slice::from_ref(pilot_spec),
+        std::slice::from_ref(&spatial_terms),
+        &SpatialLengthScaleOptimizationOptions {
+            enabled: true,
+            max_outer_iter: options.outer_max_iter,
+            rel_tol: options.outer_tol,
         },
-        |state: &mut MeanWiggleOuterState, theta: &Array1<f64>| {
-            if let Some((cached_theta, cached_cost, _, _, cached_warm)) = &state.last_eval
-                && cached_theta == theta
-            {
-                state.warm_cache = Some(cached_warm.clone());
-                return Ok(*cached_cost);
-            }
-            let (eval, _, _) = build_eval(theta, state.warm_cache.as_ref(), false)
-                .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
-            if !eval.inner_converged {
-                state.warm_cache = Some(eval.warm_start);
-                return Err(EstimationError::TrialPointRefused {
-                    reason: "binomial mean-wiggle exact spatial cost inner solve did not converge"
-                        .to_string(),
-                });
-            }
-            state.warm_cache = Some(eval.warm_start);
-            Ok(eval.objective)
+        &joint_setup,
+        true,
+        true,
+        Some(walk_signals),
+        crate::custom_family::OuterDerivativePolicy {
+            capability: crate::custom_family::ExactOuterDerivativeOrder::Second,
         },
-        |state: &mut MeanWiggleOuterState, theta: &Array1<f64>| {
-            eval_outer(
-                state,
+        // The final fit re-freezes the index from the search's optimum, so it takes no
+        // coefficient mode from the search.
+        |theta, _: &[TermCollectionSpec], designs: &[TermCollectionDesign], _| {
+            let (eta_block, wiggle_block) =
+                blocks_at(&designs[0], &theta.slice(s![..rho_dim]).to_owned());
+            fit_binomial_mean_wiggle(fit_spec(eta_block, wiggle_block), options)
+                .map_err(|reason| FitFailure::raised(FailureCategory::Convergence, reason))
+        },
+        |theta,
+         specs: &[TermCollectionSpec],
+         designs: &[TermCollectionDesign],
+         eval_mode,
+         _: Option<()>| {
+            let rho = theta.slice(s![..rho_dim]).to_owned();
+            let (eta_block, wiggle_block) = blocks_at(&designs[0], &rho);
+            // A direction the warp still shares with the mean block is one the mean
+            // block can represent, so the warp yields it (#2748).
+            let blocks = [
+                eta_block.intospec("eta")?,
+                wiggle_block
+                    .intospec_with_gauge_priority("wiggle", DEALIASED_WARP_GAUGE_PRIORITY)?,
+            ];
+            let eta_derivatives =
+                build_block_spatial_psi_derivatives(data, &specs[0], &designs[0])?
+                    .ok_or_else(|| {
+                        "missing eta spatial psi derivatives for binomial mean wiggle".to_string()
+                    })?;
+            let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(
+                vec![eta_derivatives, Vec::new()],
+                Vec::new(),
+                theta.slice(s![rho_dim..]).to_owned(),
+            )?;
+            let (_, candidates) = mode_branch.borrow_mut().candidates(eval_mode, theta, &rho);
+            let result = crate::custom_family::evaluate_custom_family_joint_hyper_best_mode_shared(
+                &family,
+                &blocks,
+                &evaluation_options,
+                &rho,
+                std::sync::Arc::new(hyper_layout),
+                &candidates,
+                eval_mode,
+            )?
+            .result;
+            mode_branch.borrow_mut().record_value(
+                eval_mode,
                 theta,
-                if analytic_outer_hessian_available {
-                    OuterEvalOrder::ValueGradientHessian
-                } else {
-                    OuterEvalOrder::ValueAndGradient
-                },
-            )
+                result.warm_start.clone(),
+                result.inner_converged,
+            );
+            if !result.inner_converged {
+                return Err("binomial mean-wiggle inner solve did not converge"
+                    .to_string()
+                    .into());
+            }
+            Ok(ExactJointEvaluation {
+                objective: result.objective,
+                gradient: result.gradient,
+                hessian: result.outer_hessian,
+                mode: (),
+            })
         },
-        |state: &mut MeanWiggleOuterState, theta: &Array1<f64>, order: OuterEvalOrder| {
-            eval_outer(state, theta, order)
-        },
-        Some(|state: &mut MeanWiggleOuterState| {
-            state.warm_cache = None;
-            state.last_eval = None;
-        }),
-        None::<
-            fn(
-                &mut MeanWiggleOuterState,
-                &Array1<f64>,
-            ) -> Result<gam_problem::EfsEval, EstimationError>,
-        >,
-    );
-
-    let outer = problem
-        .run(&mut obj, "binomial mean wiggle exact spatial hyper")
-        .map_err(|e| e.to_string())?;
-    if !outer.converged() {
-        return Err(GamlssError::NumericalFailure { reason: format!(
-            "binomial mean wiggle exact spatial hyper did not converge after {} iterations (final_objective={:.6e}, final_grad_norm={})",
-            outer.iterations,
-            outer.final_value,
-            outer.final_grad_norm_report(),
-        ) }.into());
-    }
-    let theta_star = outer.rho;
-
-    let log_kappa =
-        SpatialLogKappaCoords::from_theta_tail_with_dims(&theta_star, rho_dim, dims_per_term);
-    let resolvedspec = log_kappa
-        .apply_tospec(&pilot_spec_cloned, &spatial_terms)
-        .map_err(|e| e.to_string())?;
-    let design = build_term_collection_design(data, &resolvedspec).map_err(|e| e.to_string())?;
-    let resolvedspec =
-        freeze_term_collection_from_design(&resolvedspec, &design).map_err(|e| e.to_string())?;
-    let fit = fit_binomial_mean_wiggle(
-        BinomialMeanWiggleSpec {
-            y: y_cloned,
-            weights: weights_cloned,
-            link_kind: link_kind_cloned,
-            wiggle_knots: wiggle_knots.clone(),
-            wiggle_degree,
-            eta_block: ParameterBlockInput {
-                design: design.design.clone(),
-                offset: design.affine_offset.clone(),
-                penalties: design
-                    .penalties
-                    .iter()
-                    .map(crate::model_types::PenaltySpec::from_blockwise_ref)
-                    .collect(),
-                nullspace_dims: design.nullspace_dims.clone(),
-                initial_log_lambdas: Some(theta_star.slice(s![0..eta_penalty_count]).to_owned()),
-                initial_beta: Some(pilot_beta),
-            },
-            wiggle_block: ParameterBlockInput {
-                design: wiggle_design,
-                offset: wiggle_offset,
-                penalties: wiggle_penalties,
-                nullspace_dims: wiggle_nullspace_dims.clone(),
-                initial_log_lambdas: Some(
-                    theta_star.slice(s![eta_penalty_count..rho_dim]).to_owned(),
-                ),
-                initial_beta: wiggle_initial_beta,
-            },
-        },
-        options,
-    )?;
-    let BinomialMeanWiggleFrozenFit {
-        fit,
-        saved_index_shift,
-        ..
-    } = fit;
-
+        |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
+    )
+    .map_err(|failure| failure.to_string())?;
+    let [resolvedspec] = <[TermCollectionSpec; 1]>::try_from(solved.resolved_specs)
+        .map_err(|specs| format!("one term collection was searched, {} returned", specs.len()))?;
+    let [design] = <[TermCollectionDesign; 1]>::try_from(solved.designs)
+        .map_err(|designs| format!("one design was searched, {} returned", designs.len()))?;
     Ok(BinomialMeanWiggleTermFitResult {
-        fit,
+        fit: solved.fit.fit,
         resolvedspec,
         design,
         wiggle_knots,
         wiggle_degree,
-        saved_index_shift,
+        saved_index_shift: solved.fit.saved_index_shift,
     })
 }

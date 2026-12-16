@@ -3075,6 +3075,8 @@ pub struct ExactJointHyperSetup {
     auxiliary0: Array1<f64>,
     auxiliary_lower: Array1<f64>,
     auxiliary_upper: Array1<f64>,
+    /// The criterion's Fisher-information count where it is not the row count.
+    information_count: Option<f64>,
 }
 
 impl ExactJointHyperSetup {
@@ -3141,7 +3143,15 @@ impl ExactJointHyperSetup {
             auxiliary0: Array1::zeros(0),
             auxiliary_lower: Array1::zeros(0),
             auxiliary_upper: Array1::zeros(0),
+            information_count: None,
         }
+    }
+
+    /// Declare the information count of a likelihood whose prior weights are replication
+    /// weights ([`gam_solve::rho_optimizer::OuterProblem::with_information_count`]).
+    pub(crate) fn with_information_count(mut self, information_count: f64) -> Self {
+        self.information_count = Some(information_count);
+        self
     }
 
     pub(crate) fn with_auxiliary(
@@ -4202,6 +4212,10 @@ where
         // #1066 / #1069 iso-κ non-convergence cure).
         Some((n_total, joint_p_cols)),
     )?;
+    let problem = match joint_setup.information_count {
+        Some(count) => problem.with_information_count(count),
+        None => problem,
+    };
     let problem =
         crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
 
