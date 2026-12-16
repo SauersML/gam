@@ -32,6 +32,7 @@ pub(crate) struct FaceModel {
 }
 
 impl FaceModel {
+    /// The model at `beta`, which must satisfy `constraints`.
     pub(crate) fn new(
         hessian: Array2<f64>,
         rhs: Array1<f64>,
@@ -55,6 +56,9 @@ impl FaceModel {
                     constraints.map(ConstraintSet::ncols),
                 ),
             });
+        }
+        if let Some(constraints) = constraints {
+            check_linear_feasibility(beta, constraints)?;
         }
         let floor = crate::covariance::joint_metric_resolution_floor(metric_diag.view());
         let metric = metric_diag.mapv(|w| positive_joint_diagonal_entry(w, floor));
@@ -89,7 +93,7 @@ impl FaceModel {
     }
 
     /// Minimize the model within `radius` and the constraints at `beta`, the
-    /// feasible point the model was built at.
+    /// point the model was built at.
     pub(crate) fn step(
         &self,
         beta: &Array1<f64>,
@@ -178,6 +182,30 @@ impl FaceModel {
             shift = next;
             active = rows;
         }
+    }
+
+    /// The largest Euclidean length rounding alone can give Newton's step on the face,
+    /// for a right-hand side known to within `rhs_band` per coordinate: with `W = D^{-1/2}V`
+    /// the step is `WΓ⁻¹Wᵀrhs`, so coordinate `j` moves by at most
+    /// `Σ_k |w_jk| Σ_i |w_ik| band_i / γ_k` for any signs of the errors. The step takes no
+    /// part of a null mode. A negative one leaves no Newton step to resolve, and the
+    /// length is infinite.
+    pub(crate) fn step_resolution(&self, rhs_band: &Array1<f64>) -> f64 {
+        let spectrum = &self.spectrum;
+        if spectrum.has_resolvable_negative_curvature() {
+            return f64::INFINITY;
+        }
+        let modes = spectrum.evecs.mapv(f64::abs);
+        let mut amplitudes = modes.t().dot(&(rhs_band * &spectrum.d_inv_sqrt));
+        for (amplitude, &gamma) in amplitudes.iter_mut().zip(&spectrum.gamma) {
+            *amplitude = if gamma > spectrum.numerical_floor {
+                *amplitude / gamma
+            } else {
+                0.0
+            };
+        }
+        let image = modes.dot(&amplitudes) * &spectrum.d_inv_sqrt;
+        image.dot(&image).sqrt()
     }
 
     fn reduction(&self, delta: &Array1<f64>) -> f64 {
@@ -378,7 +406,7 @@ mod tests {
     #[test]
     fn a_repeated_wall_pins_one_direction() {
         let hessian = array![[2.0, 0.3], [0.3, 1.0]];
-        let rhs = array![-1.0, 0.5];
+        let rhs = array![-1.0, 0.2];
         let metric = array![2.0, 1.0];
         let beta = Array1::zeros(2);
         let once = walls(array![[1.0, 1.0]], array![0.0]);
@@ -545,6 +573,65 @@ mod tests {
             face_residual <= bound,
             "face stationarity {face_residual:.3e} exceeds the step's rounding {bound:.3e}"
         );
+    }
+
+    /// Without a radius a null mode takes no step and a negative one takes the step of its
+    /// magnitude, up to the wall it meets.
+    #[test]
+    fn a_singular_or_indefinite_model_has_a_step_without_a_radius() {
+        let free = |hessian: Array2<f64>, rhs: Array1<f64>| {
+            let beta = Array1::zeros(rhs.len());
+            let model = FaceModel::new(hessian, rhs, &Array1::ones(beta.len()), &beta, None)
+                .expect("model");
+            let step = model.step(&beta, None, f64::INFINITY).expect("step");
+            (step, model.step_resolution(&array![1e-9, 1e-9]))
+        };
+        let (step, resolution) = free(array![[1.0, 1.0], [1.0, 1.0]], array![3.0, 1.0]);
+        assert_close(&step, &[1.0, 1.0], 1e-12);
+        assert!((resolution / (0.5 * 2.0_f64.sqrt() * 1e-9) - 1.0).abs() < 1e-6, "{resolution}");
+        let (step, resolution) = free(array![[3.0, 0.0], [0.0, -2.0]], array![3.0, 2.0]);
+        assert_close(&step, &[1.0, 1.0], 1e-12);
+        assert_eq!(resolution, f64::INFINITY);
+
+        let set = walls(array![[1.0]], array![1.0]);
+        let beta = array![1.5];
+        let model = FaceModel::new(
+            array![[-1.0]],
+            array![-1.0],
+            &array![1.0],
+            &beta,
+            Some(&set),
+        )
+        .expect("model");
+        let step = model.step(&beta, Some(&set), f64::INFINITY).expect("step");
+        assert_close(&step, &[-0.5], 1e-12);
+    }
+
+    /// A penalty of `1e7` leaves the step along its null space at the scale of the
+    /// likelihood curvature there, of either sign (gam#979).
+    #[test]
+    fn an_oversmoothed_penalty_does_not_damp_its_null_space_979() {
+        for curvature in [0.4, -0.4] {
+            let across = array![1.0, -1.0, 0.0] / 2.0_f64.sqrt();
+            let outer = across
+                .view()
+                .insert_axis(ndarray::Axis(1))
+                .dot(&across.view().insert_axis(ndarray::Axis(0)));
+            let likelihood = Array2::<f64>::eye(3) + &outer * (curvature - 1.0);
+            let penalty = Array2::<f64>::from_elem((3, 3), 1.0e7);
+            let metric = joint_penalty_preconditioner_diag(
+                &likelihood.diag().to_owned(),
+                &[(0, 3)],
+                std::slice::from_ref(&penalty),
+                None,
+            );
+            let rhs = &across * 0.2;
+            let beta = Array1::zeros(3);
+            let model =
+                FaceModel::new(likelihood + penalty, rhs, &metric, &beta, None).expect("model");
+            let step = model.step(&beta, None, f64::INFINITY).expect("step");
+            assert_close(&step, (&across * 0.5).as_slice().expect("contiguous"), 1e-6);
+        }
     }
 
     #[test]

@@ -527,7 +527,6 @@ pub(crate) fn binomial_location_scale_batched_gradient_matches_finite_difference
     let rho = array![0.05, -0.15];
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
-        ridge_floor: 1e-10,
         outer_max_iter: 1,
         ..BlockwiseFitOptions::default()
     };

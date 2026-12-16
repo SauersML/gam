@@ -529,232 +529,6 @@ pub(crate) fn diagonal_block_hessian_drift(
     Ok(drift)
 }
 
-/// Smallest diagonal shift that makes the penalized joint Hessian
-/// Cholesky-factorable (i.e. positive definite at the solver floor), or `None`
-/// when no shift is needed (the matrix is already PD) or none can help (a
-/// non-finite or overflowing source Hessian, which the consuming solve then
-/// resolves or refuses).
-///
-/// PERF (gam#729/#826): the stabilizing shift is recomputed every inner Newton
-/// cycle. For a coupled K-block family (Dirichlet/multinomial) the joint Hessian
-/// is structurally near-singular along the cross-block gauge / sum-to-zero null
-/// space, so a shift fires on (almost) every cycle. The previous implementation
-/// ran a full dense self-adjoint eigendecomposition (`O(p³)`, all eigenpairs)
-/// just to read `min_eval` — the dominant per-cycle cost on the coupled inner
-/// solve. We only need a PD CERTIFICATE plus the smallest lifting ridge, which a
-/// Cholesky probe gives far more cheaply: a plain Cholesky succeeds in one shot
-/// on a well-conditioned cycle (no shift), and a geometric ridge escalation
-/// finds the lifting shift in a handful of `O(p³/3)` Cholesky attempts on the
-/// near-singular cycles — strictly cheaper than the full eigh and short-circuiting
-/// on the first PD factorization. The resulting shift makes `H_pen + δI` PD,
-/// which is exactly what the downstream solve requires.
-/// Stabilizing shift for a penalized joint Hessian `combined = H_data + S` whose
-/// penalty `S` is positive-semidefinite by construction.
-///
-/// Because `S ⪰ 0`, Weyl's inequality gives `λ_min(H_data + S) ≥ λ_min(H_data)`,
-/// so the lifting ridge needed to make `combined` PD is bounded by the curvature
-/// of the *data* Hessian alone. We therefore take the Gershgorin lower bound on
-/// `H_data` (the `gershgorin_src`) rather than on `combined`, while still using
-/// `combined` for the PD Cholesky certificate.
-///
-/// Why this is not a micro-optimization (gam#979 survival marginal-slope hang):
-/// Gershgorin's bound `min_i (H_ii − Σ_{j≠i}|H_ij|)` is only tight when the
-/// off-diagonals are small relative to the diagonal. A heavily over-smoothed
-/// penalty has large symmetric off-diagonals that are *balanced* by equally large
-/// diagonals — the matrix is exactly PSD, but the per-row `diag − radius` can be
-/// hugely negative. On the survival marginal-slope pilot the time-block penalty
-/// reaches `λ ≈ 6e7`, so Gershgorin on `combined` returned `≈ −1.2e7` even though
-/// the assembled penalty's true `λ_min` is `+1e-10`. The old `δ = floor − g`
-/// shift then added a `~1.2e7` ridge — `~550×` the data curvature (`~2e4`) — and
-/// every inner Newton step shrank to `g/(H+μ) ≈ 1e-4`, so the coupled solve
-/// crawled `30+` cycles without ever certifying KKT convergence and the fit hung.
-/// Bounding the shift by the data Hessian instead collapses the ridge to
-/// `O(data scale)`, restoring proper Newton steps and prompt convergence, while
-/// remaining a guaranteed PD certificate: `λ_min(combined + δI) ≥ λ_min(H_data)
-/// + δ ≥ g + (floor − g) = floor > 0`.
-pub(crate) fn exact_newton_stabilizing_shift_psd_penalized(
-    combined: &Array2<f64>,
-    gershgorin_src: &Array2<f64>,
-    ridge_floor: f64,
-) -> Option<f64> {
-    stabilizing_shift_core(combined, gershgorin_src, ridge_floor)
-}
-
-/// Shared engine for the stabilizing-shift helper. `cholesky_test` is the matrix
-/// that must end up positive definite; `gershgorin_src` is the matrix whose
-/// Gershgorin disc lower-bounds `λ_min`.
-fn stabilizing_shift_core(
-    cholesky_test: &Array2<f64>,
-    gershgorin_src: &Array2<f64>,
-    ridge_floor: f64,
-) -> Option<f64> {
-    // Fast path: already PD at zero shift ⇒ no stabilization needed. One Cholesky
-    // (O(p³/3)), the common case on a well-conditioned cycle.
-    if cholesky_test.cholesky(Side::Lower).is_ok() {
-        return None;
-    }
-    // Near-singular / indefinite. We need a positive diagonal shift `δ` that makes
-    // `H + δI` PD. A full eigendecomposition (the previous implementation) reads
-    // the exact `λ_min` but costs `O(p³)` for ALL eigenpairs EVERY inner cycle;
-    // for a coupled K-block family the shift fires almost every cycle, so that
-    // dominated the inner solve (gam#729/#826).
-    //
-    // The Gershgorin lower bound on `λ_min` — a single `O(p²)` pass, every
-    // eigenvalue lies in some disc `[H_ii − R_i, H_ii + R_i]` with
-    // `R_i = Σ_{j≠i} |H_ij|`, so `λ_min ≥ min_i (H_ii − R_i) =: g` — gives a
-    // *guaranteed-PD* shift `floor − g` in one pass. But on a dense, coupled data
-    // Hessian (e.g. the survival marginal/slope aliasing of gam#979, where the
-    // marginal and slope smooths share covariates and every row is full) the
-    // disc radius `R_i` is enormous relative to the true spectrum, so `g` sits
-    // *far* below the actual `λ_min` and `floor − g` over-shifts by an order of
-    // magnitude. That inflated ridge does NOT just guarantee positive-definiteness
-    // — it damps the Newton step `(H_pen + δI)⁻¹ g` in exactly the low-curvature
-    // coupled directions that carry the residual, collapsing the joint-Newton
-    // contraction to a slow linear crawl (persistent gain-ratio > 1 with interior,
-    // never-trust-clamped steps: the ridge, not the trust region, is throttling the
-    // step). The stabilizer's only job is PD-ness; step-size control belongs to the
-    // trust region, so the ridge must be the *minimal* one that restores PD.
-    //
-    // Recover a near-minimal shift without an `O(p³)`-per-eigenpair eigh: use the
-    // Gershgorin shift only as a guaranteed-PD upper bracket and bisect the PD
-    // frontier with Cholesky. `cholesky(H + δI)` succeeds iff `δ > −λ_min(H)`, a
-    // monotone step in `δ`, so bisection between the known-indefinite `δ = 0`
-    // (the fast-path Cholesky above already failed) and the known-PD Gershgorin
-    // bracket squeezes `δ` onto the minimal PD shift, to the Cholesky
-    // certificate's own resolution (see the stop rule below). Each step is one
-    // `O(p³/3)` Cholesky and only runs on the indefinite cycles the fast path
-    // did not already clear. The final `+ floor` restores the `≥ floor`
-    // positive-definiteness margin the downstream solve relies on.
-    let p = gershgorin_src.nrows();
-    let mut gershgorin_min = f64::INFINITY;
-    for i in 0..p {
-        let diag = gershgorin_src[[i, i]];
-        let mut radius = 0.0_f64;
-        for j in 0..p {
-            if j != i {
-                radius += gershgorin_src[[i, j]].abs();
-            }
-        }
-        gershgorin_min = gershgorin_min.min(diag - radius);
-    }
-    // A disc bound that is not finite (a non-finite or overflowing source
-    // Hessian) gives no bracket to bisect in, and no diagonal shift makes a
-    // non-finite system positive definite. The matrix goes back unshifted, so the
-    // solve that consumes it either resolves it or refuses it.
-    if !gershgorin_min.is_finite() {
-        return None;
-    }
-    // The margin a positive-definiteness certificate can carry is the smallest
-    // pivot a computed Cholesky resolves. Pivot `k` subtracts at most `p` squares
-    // whose sum is `A_kk`, so its rounding is at most `γ_{p+1}·max_k A_kk` for the
-    // matrix `A` being factored. A caller's `ridge_floor` can only raise it.
-    let factored_dim = cholesky_test.nrows();
-    if (0..factored_dim).any(|d| !cholesky_test[[d, d]].is_finite()) {
-        return None;
-    }
-    let max_diagonal = (0..factored_dim)
-        .fold(0.0_f64, |largest, d| largest.max(cholesky_test[[d, d]].abs()));
-    let floor = ridge_floor
-        .max(gam_linalg::roundoff::accumulation_growth(factored_dim + 1) * max_diagonal);
-    if gershgorin_min >= floor {
-        // Gershgorin certifies PD-at-floor but the no-shift Cholesky failed
-        // (round-off on a barely-PD matrix): a pivot-band shift suffices.
-        return Some(floor);
-    }
-    // Guaranteed-PD upper bracket: `λ_min(cholesky_test + (floor − g)·I) ≥ floor`.
-    let bracket = floor - gershgorin_min;
-    let cholesky_pd_at = |delta: f64| -> bool {
-        let mut shifted = cholesky_test.clone();
-        for d in 0..shifted.nrows() {
-            shifted[[d, d]] += delta;
-        }
-        shifted.cholesky(Side::Lower).is_ok()
-    };
-    // A matrix with an all-zero diagonal and no caller floor carries no pivot
-    // resolution to bisect against; the guaranteed Gershgorin shift is the only
-    // certified answer.
-    if !(floor > 0.0) {
-        return Some(bracket);
-    }
-    // Locate the minimal PD shift `δ* = −λ_min(cholesky_test)` in
-    // `(0, bracket]`. `δ = 0` is known-indefinite (the fast path failed above)
-    // and the bracket is known-PD.
-    //
-    // Stop rule (gam#3660). A Cholesky pass/fail decides the PD frontier only to
-    // within `floor`, the pivot rounding bound computed above, so `δ*` is
-    // resolved once the bracket's width is `floor`. Everything below `floor` is
-    // one resolution cell, so the lower end reads `a = max(lo, floor)` and the
-    // search stops at `hi − a ≤ floor`. On exit `hi ≤ δ* + 2·floor`, so the
-    // returned `hi + floor` overshifts `δ*` by at most `3·floor`, whatever the
-    // Gershgorin bracket's looseness. A fixed number of halvings of the bracket
-    // instead leaves an error of `bracket·2⁻ⁿ`, which is relative to the
-    // bracket and not to `δ*`: on a barely-indefinite Hessian (`δ*` far below
-    // the O(1) Gershgorin bracket) it returned hundreds of times the minimal
-    // shift and flattened every direction of curvature below it.
-    //
-    // Midpoints are geometric, `√(a·hi)`. Each probe halves `ln(hi/a)`, which
-    // starts at `ln(bracket/floor)` (at most ~37 for a double) and must reach
-    // `ln(1 + floor/a)`. That costs about `log₂ ln(bracket/floor) +
-    // log₂(max(δ*, floor)/floor)` Choleskys. The near-singular gauge cycles of a
-    // coupled K-block fit (gam#729/#826), where `δ*` sits at the rounding
-    // level, resolve in about six.
-    let mut lo = 0.0_f64; // indefinite
-    let mut hi = bracket; // PD
-    loop {
-        let a = lo.max(floor);
-        if hi - a <= floor {
-            break;
-        }
-        let mid = (a * hi).sqrt();
-        if !(mid > lo && mid < hi) {
-            // The bracket is at the spacing of adjacent doubles.
-            break;
-        }
-        if cholesky_pd_at(mid) {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    // `hi` is the tightest shift known PD. Add `floor` to restore the strict
-    // `≥ floor` margin, clamped to the guaranteed-PD Gershgorin shift.
-    Some((hi + floor).min(bracket))
-}
-
-/// Per-block exact-Newton analogue of [`stabilized_joint_solver_diagonal_ridge`]
-/// (gam#979). The block left-hand side is `lhs_dense = H_data + S`, where the
-/// penalty `S = s_lambda (⪰ 0)` is positive-semidefinite by construction. As in
-/// the coupled joint-Newton path, Weyl's inequality gives
-/// `λ_min(H_data + S) ≥ λ_min(H_data)`, so the stabilizing ridge is bounded by
-/// the *data* Hessian's curvature — never the penalty's. Passing the penalized
-/// `lhs_dense` as its own Gershgorin source (a plain, unpenalized-source
-/// stabilizer) reproduces the survival hang on any
-/// off-diagonals of `S` make `diag − radius` read a spuriously huge negative
-/// `λ_min`, so `δ = floor − g` adds a giant ridge and every per-block Newton
-/// step collapses to `g/(H+μ) ≈ 0`. Bounding the shift by `H_data` (the
-/// `gershgorin_src`) keeps it `O(data scale)`. This is the per-block twin of the
-/// coupled fix and covers the bernoulli marginal-slope (binary) arm, which runs
-/// the per-block exact-Newton updater rather than the coupled dense joint solve.
-pub(crate) fn stabilize_exact_newton_penalized_lhs_in_place<F: CustomFamily + ?Sized>(
-    family: &F,
-    lhs_dense: &mut Array2<f64>,
-    data_hessian_gershgorin_src: &Array2<f64>,
-    ridge_floor: f64,
-) {
-    if use_exact_newton_strict_spd(family) {
-        return;
-    }
-    if let Some(shift) = exact_newton_stabilizing_shift_psd_penalized(
-        lhs_dense,
-        data_hessian_gershgorin_src,
-        ridge_floor,
-    ) {
-        for d in 0..lhs_dense.nrows() {
-            lhs_dense[[d, d]] += shift;
-        }
-    }
-}
-
 pub(crate) fn shift_linear_constraints_to_delta(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
@@ -1119,208 +893,6 @@ pub(crate) fn assemble_active_constraint_block(
     Some(ActiveLinearConstraintBlock { a })
 }
 
-pub(crate) struct SimpleLowerBounds {
-    pub(crate) lower_bounds: Array1<f64>,
-    pub(crate) row_to_coeff: Vec<usize>,
-    pub(crate) coeff_to_row: Vec<Option<usize>>,
-}
-
-pub(crate) fn extract_simple_lower_bounds(
-    constraints: &ConstraintSet,
-    p: usize,
-) -> Result<Option<SimpleLowerBounds>, CustomFamilyError> {
-    let constraints = match constraints {
-        ConstraintSet::Dense(dense) => dense,
-        // A factored cone USUALLY couples whole covariate rows, and then it is
-        // not a per-coordinate lower-bound system. But that is a statement about
-        // the geometry the carrier expresses, not about the carrier type, and
-        // keying on the type made the box-KKT repair below UNREACHABLE for a
-        // whole model class (gam#2600).
-        //
-        // A Khatri-Rao cone row is psi_i dot A[k,:] >= 0. When the covariate
-        // factor has ONE column, psi_i is a scalar, so the row reduces to the
-        // per-coordinate bound A[k] >= 0 whenever psi_i > 0 -- and on an
-        // intercept-only fit every psi_i is exactly 1, so all n rows of a slot
-        // are the SAME halfspace. Measured on the CTN fixture: a coefficient
-        // pinned at bit-exact zero on every cycle of four independent inner
-        // solves, carrying the largest raw residual in the problem, with the
-        // certificate scoring that valid multiplier as a stationarity defect
-        // because this function refused to see the box.
-        //
-        // The test below is the GEOMETRIC one, deliberately not a p_cov check:
-        // every row must touch exactly one column with a positive coefficient.
-        // That is the same predicate the dense arm applies, so a cone whose rows
-        // are not axis-aligned-positive -- every multi-column cone, and any
-        // single-column cone whose factor changes sign, where the slot is really
-        // the EQUALITY A[k] = 0 -- still returns None and behaves exactly as
-        // before. The row values and bounds come from the cone itself rather
-        // than being re-derived from the factor, so the unit-normalization
-        // convention cannot drift away from the rest of the solver.
-        ConstraintSet::KhatriRaoCone(cone) => {
-            if cone.factor().ncols() != 1 {
-                return Ok(None);
-            }
-            if cone.ncols() != p {
-                return Err(CustomFamilyError::ConstraintViolation {
-                    reason: "linear constraints: factored cone width does not match the coefficient block".to_string(),
-                });
-            }
-            let mut lower_bounds = Array1::from_elem(p, f64::NEG_INFINITY);
-            let mut coeff_to_row = vec![None; p];
-            let mut row_to_coeff = Vec::with_capacity(cone.nrows());
-            for row in 0..cone.nrows() {
-                let support = cone.row_column_support(row).map_err(|error| {
-                    CustomFamilyError::ConstraintViolation {
-                        reason: format!("factored cone row support: {error}"),
-                    }
-                })?;
-                if support.len() != 1 {
-                    return Ok(None);
-                }
-                let col = support[0];
-                let gathered = cone.gather_rows(&[row]).map_err(|error| {
-                    CustomFamilyError::ConstraintViolation {
-                        reason: format!("factored cone row gather: {error}"),
-                    }
-                })?;
-                let coeff_value = gathered.a[[0, col]];
-                if !(coeff_value > 0.0) {
-                    return Ok(None);
-                }
-                let bound = gathered.b[0] / coeff_value;
-                if bound > lower_bounds[col] {
-                    lower_bounds[col] = bound;
-                    coeff_to_row[col] = Some(row);
-                }
-                row_to_coeff.push(col);
-            }
-            return Ok(Some(SimpleLowerBounds {
-                lower_bounds,
-                row_to_coeff,
-                coeff_to_row,
-            }));
-        }
-        _ => return Ok(None),
-    };
-    if constraints.a.ncols() != p || constraints.a.nrows() != constraints.b.len() {
-        return Err(CustomFamilyError::ConstraintViolation {
-            reason: "linear constraints: shape mismatch".to_string(),
-        });
-    }
-    let mut lower_bounds = Array1::from_elem(p, f64::NEG_INFINITY);
-    let mut coeff_to_row = vec![None; p];
-    let mut row_to_coeff = Vec::with_capacity(constraints.a.nrows());
-    for row in 0..constraints.a.nrows() {
-        let mut coeff_idx = None;
-        let mut coeff_value = 0.0;
-        for col in 0..p {
-            let value = constraints.a[[row, col]];
-            // A row is a simple bound only when every other coefficient is exactly
-            // zero; a small nonzero entry is still part of the constraint.
-            if value == 0.0 {
-                continue;
-            }
-            if coeff_idx.is_some() {
-                return Ok(None);
-            }
-            coeff_idx = Some(col);
-            coeff_value = value;
-        }
-        let Some(col) = coeff_idx else {
-            return Ok(None);
-        };
-        if coeff_value <= 0.0 {
-            return Ok(None);
-        }
-        let bound = constraints.b[row] / coeff_value;
-        if bound > lower_bounds[col] {
-            lower_bounds[col] = bound;
-            coeff_to_row[col] = Some(row);
-        }
-        row_to_coeff.push(col);
-    }
-    Ok(Some(SimpleLowerBounds {
-        lower_bounds,
-        row_to_coeff,
-        coeff_to_row,
-    }))
-}
-
-pub(crate) fn lower_bound_active_rows_to_coeffs(
-    bounds: &SimpleLowerBounds,
-    active_rows: Option<&[usize]>,
-) -> Vec<usize> {
-    let Some(active_rows) = active_rows else {
-        return Vec::new();
-    };
-    let mut active_coeffs = active_rows
-        .iter()
-        .copied()
-        .filter_map(|row| bounds.row_to_coeff.get(row).copied())
-        .collect::<Vec<_>>();
-    active_coeffs.sort_unstable();
-    active_coeffs.dedup();
-    active_coeffs
-}
-
-pub(crate) fn lower_bound_active_coeffs_to_rows(
-    bounds: &SimpleLowerBounds,
-    active_coeffs: &[usize],
-) -> Vec<usize> {
-    let mut active_rows = active_coeffs
-        .iter()
-        .copied()
-        .filter_map(|coeff| bounds.coeff_to_row.get(coeff).and_then(|row| *row))
-        .collect::<Vec<_>>();
-    active_rows.sort_unstable();
-    active_rows.dedup();
-    active_rows
-}
-
-pub(crate) fn project_to_lower_bounds(beta: &mut Array1<f64>, lower_bounds: &Array1<f64>) {
-    for i in 0..beta.len() {
-        let lower = lower_bounds[i];
-        if lower.is_finite() && beta[i] < lower {
-            beta[i] = lower;
-        }
-    }
-}
-
-pub(crate) fn solve_quadratic_with_simple_lower_bounds(
-    lhs: &Array2<f64>,
-    rhs: &Array1<f64>,
-    beta_start: &Array1<f64>,
-    bounds: &SimpleLowerBounds,
-    active_rows: Option<&[usize]>,
-) -> Result<(Array1<f64>, Vec<usize>), CustomFamilyError> {
-    let gradient = lhs.dot(beta_start) - rhs;
-    let mut delta = Array1::zeros(beta_start.len());
-    let mut active_coeffs = lower_bound_active_rows_to_coeffs(bounds, active_rows);
-    solve_newton_directionwith_lower_bounds(
-        lhs,
-        &gradient,
-        beta_start,
-        &bounds.lower_bounds,
-        &mut delta,
-        Some(&mut active_coeffs),
-    )
-    .map_err(|e| CustomFamilyError::trial_point(format!("lower-bound Newton solve failed: {e}")))?;
-    let mut beta_new = beta_start + &delta;
-    // The active-set QP leaves its final KKT set in `active_coeffs`. Each active
-    // coefficient took the step `lower − β` to its bound, which one rounding can
-    // leave just off it, so it is placed exactly on the bound. The reported face
-    // is the solver's own, not a band re-derived from the resulting values.
-    for &coeff in &active_coeffs {
-        let lower = bounds.lower_bounds[coeff];
-        if lower.is_finite() {
-            beta_new[coeff] = lower;
-        }
-    }
-    project_to_lower_bounds(&mut beta_new, &bounds.lower_bounds);
-    let active = lower_bound_active_coeffs_to_rows(bounds, &active_coeffs);
-    Ok((beta_new, active))
-}
-
 pub(crate) fn normalize_active_set(mut active_set: Vec<usize>) -> Option<Vec<usize>> {
     active_set.sort_unstable();
     active_set.dedup();
@@ -1340,412 +912,28 @@ pub(crate) fn normalize_active_sets(
         .collect()
 }
 
-pub(crate) struct BlockUpdateContext<'a> {
-    pub(crate) family: &'a dyn CustomFamily,
-    pub(crate) states: &'a [ParameterBlockState],
-    pub(crate) spec: &'a ParameterBlockSpec,
-    pub(crate) block_idx: usize,
-    pub(crate) s_lambda: &'a Array2<f64>,
-    pub(crate) options: &'a BlockwiseFitOptions,
-    pub(crate) linear_constraints: Option<&'a ConstraintSet>,
-    pub(crate) cached_active_set: Option<&'a [usize]>,
-}
-
-#[derive(Debug)]
-pub(crate) struct BlockUpdateResult {
-    pub(crate) beta_new_raw: Array1<f64>,
-    pub(crate) active_set: Option<Vec<usize>>,
-}
-
-pub(crate) struct ExactNewtonBlockUpdater<'a> {
-    pub(crate) gradient: &'a Array1<f64>,
-    pub(crate) hessian: &'a SymmetricMatrix,
-}
-
-impl ExactNewtonBlockUpdater<'_> {
-    /// The Newton update's right-hand side `gradient − S_λβ`.
-    fn newton_rhs(&self, ctx: &BlockUpdateContext<'_>) -> Result<Array1<f64>, CustomFamilyError> {
-        let p = ctx.spec.design.ncols();
-        if self.gradient.len() != p {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "block {} exact-newton gradient length mismatch: got {}, expected {p}",
-                    ctx.block_idx,
-                    self.gradient.len()
-                ),
-            });
-        }
-        // Solve in delta-space for both constrained and unconstrained blocks.
-        // That keeps the linear system consistent even when we add a
-        // numerical ridge to stabilize an indefinite exact-Newton Hessian.
-        Ok(self.gradient - &ctx.s_lambda.dot(&ctx.states[ctx.block_idx].beta))
-    }
-
-    /// The block step `δ` for the right-hand side `rhs_step`: `(H + S_λ) δ = rhs_step` on the
-    /// stabilized penalized curvature and under the block's linear constraints, returned as
-    /// `β + δ`. The Newton update takes it with `rhs_step = gradient − S_λβ`; a branch
-    /// continuation's IFT predictor takes it with `−Σ_k Δρ_k λ_k S_k β̂` (gam#2973), so both
-    /// steps are solved by one solver on one curvature.
-    pub(crate) fn step_for_rhs(
-        &self,
-        ctx: &BlockUpdateContext<'_>,
-        rhs_step: Array1<f64>,
-    ) -> Result<BlockUpdateResult, CustomFamilyError> {
-        self.solve_for_rhs(ctx, rhs_step).map(|(_, step)| step)
-    }
-
-    /// The one exact-Newton block step routine: the stabilized curvature and the step on it for
-    /// `rhs_step`. Every block step comes from here, and the curvature is returned for a caller
-    /// that also sizes the step's resolution on it.
-    fn solve_for_rhs(
-        &self,
-        ctx: &BlockUpdateContext<'_>,
-        rhs_step: Array1<f64>,
-    ) -> Result<(Array2<f64>, BlockUpdateResult), CustomFamilyError> {
-        let lhs_dense = self.stabilized_penalized_lhs(ctx, rhs_step.len())?;
-        let step = self.step_on_lhs(ctx, &lhs_dense, rhs_step)?;
-        Ok((lhs_dense, step))
-    }
-
-    /// The Newton step at `ctx` beside its arithmetic resolution (gam#2973), for the
-    /// right-hand side `gradient − S_λβ` known to within `rhs_band` per coordinate.
-    ///
-    /// The resolution is the largest Euclidean norm the step can take from that rounding alone:
-    /// the solve's image of the band on the face the step ends on
-    /// ([`newton_step_rounding_image`]), plus the rounding of forming `β + δ`. A step within it
-    /// is zero on this arithmetic, so the iterate it starts from is at its root. The band is the
-    /// caller's; the rounding of the curvature, of the solve and of forming `S_λ` from its terms
-    /// is not charged, so the resolution can only be too narrow, never resolve a correction the
-    /// arithmetic cannot.
-    pub(crate) fn update_step_with_resolution(
-        &self,
-        ctx: &BlockUpdateContext<'_>,
-        rhs_band: &Array1<f64>,
-    ) -> Result<(BlockUpdateResult, f64), CustomFamilyError> {
-        let (lhs_dense, step) = self.solve_for_rhs(ctx, self.newton_rhs(ctx)?)?;
-        let face = match (ctx.linear_constraints, step.active_set.as_deref()) {
-            (Some(constraints), Some(active)) => {
-                let rows = constraints.gather_rows(active)?;
-                match active_constraint_tangent_geometry(&rows.a)? {
-                    ActiveConstraintTangentGeometry::Tangent(z) => NewtonStepFace::Tangent(z),
-                    ActiveConstraintTangentGeometry::FullyPinned => NewtonStepFace::Pinned,
-                }
-            }
-            _ => NewtonStepFace::Free,
-        };
-        let solve = newton_step_rounding_image(&lhs_dense, &face, rhs_band)?;
-        let landing = gam_linalg::roundoff::UNIT_ROUNDOFF
-            * step
-                .beta_new_raw
-                .iter()
-                .map(|value| value * value)
-                .sum::<f64>()
-                .sqrt();
-        Ok((step, solve + landing))
-    }
-
-    /// `H + S_λ` stabilized as every exact-Newton block step solves on it.
-    fn stabilized_penalized_lhs(
-        &self,
-        ctx: &BlockUpdateContext<'_>,
-        rhs_len: usize,
-    ) -> Result<Array2<f64>, CustomFamilyError> {
-        let p = ctx.spec.design.ncols();
-        if self.hessian.nrows() != p || self.hessian.ncols() != p || rhs_len != p {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "block {} exact-newton step shape mismatch: Hessian {}x{} and right-hand \
-                     side {}, expected {p}",
-                    ctx.block_idx,
-                    self.hessian.nrows(),
-                    self.hessian.ncols(),
-                    rhs_len,
-                ),
-            });
-        }
-
-        // Exact-Newton Hessians are the family's analytic second derivative: a
-        // non-finite entry is invalid math, not a degenerate operating point a
-        // stabilizing ridge or a feasible no-op could rescue. Refuse loudly at
-        // the canonical smooth-regularized logdet boundary — the same boundary
-        // the family-evaluation guard and the coupled joint-Newton initial
-        // iterate enforce — BEFORE assembling `H + S` and entering the
-        // (constrained or unconstrained) solve, so the failure names the
-        // offending entry instead of surfacing later as a non-finite Newton
-        // direction (gam#1088).
-        exact_newton_hessian_finite_check(self.hessian, ctx.block_idx)?;
-        let lhs = self.hessian.add_dense(ctx.s_lambda)?;
-        let mut lhs_dense = lhs.to_dense();
-        // `lhs_dense = H_data + S` is penalized by the PSD block penalty `S`.
-        // Bound the stabilizing ridge by the DATA Hessian's curvature, not the
-        // penalized matrix's Gershgorin disc (gam#979): an over-smoothed `S`
-        // has large balanced off-diagonals that make `diag − radius` read a
-        // spurious huge-negative `λ_min`, which would otherwise add a giant
-        // ridge and collapse every per-block Newton step. `self.hessian` is the
-        // data Hessian; use it as the Gershgorin source.
-        let data_hessian_dense = self.hessian.to_dense();
-        stabilize_exact_newton_penalized_lhs_in_place(
-            ctx.family,
-            &mut lhs_dense,
-            &data_hessian_dense,
-            ctx.options.ridge_floor,
-        );
-        Ok(lhs_dense)
-    }
-
-    /// The block step for `rhs_step` on the stabilized curvature `lhs_dense`.
-    fn step_on_lhs(
-        &self,
-        ctx: &BlockUpdateContext<'_>,
-        lhs_dense: &Array2<f64>,
-        rhs_step: Array1<f64>,
-    ) -> Result<BlockUpdateResult, CustomFamilyError> {
-        let p = ctx.spec.design.ncols();
-        if let Some(constraints) = ctx.linear_constraints {
-            check_linear_feasibility(&ctx.states[ctx.block_idx].beta, constraints).map_err(
-                |e| {
-                    format!(
-                        "block {} ({}) constrained exact-newton solve: {e}",
-                        ctx.block_idx, ctx.spec.name
-                    )
-                },
-            )?;
-            let lower_bounds = extract_simple_lower_bounds(constraints, p).map_err(|e| {
-                format!(
-                    "block {} ({}) constrained exact-newton solve: {e}",
-                    ctx.block_idx, ctx.spec.name
-                )
-            })?;
-            let (beta_new_raw, active_set) = if let Some(bounds) = lower_bounds.as_ref() {
-                let rhs_beta = lhs_dense.dot(&ctx.states[ctx.block_idx].beta) + &rhs_step;
-                solve_quadratic_with_simple_lower_bounds(
-                    lhs_dense,
-                    &rhs_beta,
-                    &ctx.states[ctx.block_idx].beta,
-                    bounds,
-                    ctx.cached_active_set,
-                )
-            } else {
-                let delta_constraints =
-                    shift_linear_constraints_to_delta(constraints, &ctx.states[ctx.block_idx].beta)
-                        .map_err(|e| {
-                            format!(
-                                "block {} ({}) constrained exact-newton solve: {e}",
-                                ctx.block_idx, ctx.spec.name
-                            )
-                        })?;
-                let delta_start = Array1::zeros(p);
-                let (delta, active_set) =
-                    gam_solve::active_set::solve_quadratic_with_constraint_set(
-                        lhs_dense,
-                        &rhs_step,
-                        &delta_start,
-                        &delta_constraints,
-                        ctx.cached_active_set,
-                    )
-                    .map_err(|e| e.to_string())?;
-                Ok((&ctx.states[ctx.block_idx].beta + &delta, active_set))
-            }
-            .map_err(|e| {
-                format!(
-                    "block {} ({}) constrained exact-newton solve failed: {e}",
-                    ctx.block_idx, ctx.spec.name
-                )
-            })?;
-            Ok(BlockUpdateResult {
-                beta_new_raw,
-                active_set: normalize_active_set(active_set),
-            })
-        } else {
-            // Solve for the Newton step, not the next beta directly.
-            //
-            // For the penalized negative objective
-            //
-            //   Q(beta) = -log L(beta) + 0.5 beta^T S beta,
-            //
-            // the exact block gradient and Hessian are
-            //
-            //   grad_Q = S beta - gradient,
-            //   hess_Q = hessian + S.
-            //
-            // The Newton step must therefore satisfy
-            //
-            //   hess_Q * delta = -grad_Q = gradient - S beta.
-            //
-            // Solving for the step rather than `beta_new` keeps the right-hand side
-            // exact when the solver acts on a projected or shifted system: solving
-            // directly for `beta_new` would carry β's own component through that
-            // modification, which distorts the step and can trap exact-Newton block
-            // updates on nonconvex blocks such as survival `log_sigma`.
-            // Every family takes the Newton step through
-            // `strict_solve_spd_or_spectral_step`: the plain Cholesky step on an SPD
-            // H_β + S; the Moore–Penrose step on the resolved positive eigenspace
-            // when H_β + S is singular positive semidefinite; and the minimally
-            // shifted step when it carries negative curvature beyond its rounding
-            // band, so a saddle direction still receives a descent step. It fails
-            // only when that eigendecomposition fails or the step is non-finite, and
-            // the failure is returned, not traded for a diagonally scaled
-            // steepest-descent step. β is recovered in the raw basis, so
-            // dimensionality and identifiability are untouched.
-            let delta = strict_solve_spd_or_spectral_step(lhs_dense, &rhs_step)?;
-            let beta = &ctx.states[ctx.block_idx].beta + &delta;
-            Ok(BlockUpdateResult {
-                beta_new_raw: beta,
-                active_set: None,
-            })
-        }
-    }
-}
-
-/// The face an exact-Newton block step ends on, which its right-hand side's rounding moves it
-/// along.
-enum NewtonStepFace {
-    /// No active constraint: every coordinate is free.
-    Free,
-    /// The orthonormal tangent `Z` of the active constraint rows.
-    Tangent(Array2<f64>),
-    /// The active rows pin every coordinate, so the step does not depend on the right-hand side.
-    Pinned,
-}
-
-/// The largest Euclidean norm the step on `face`, `Z (ZᵀAZ)⁻¹ Zᵀ e` with `A = lhs`, reaches over
-/// right-hand-side errors `|e_i| ≤ band_i` (gam#2973).
-///
-/// With `ZᵀAZ = VΓVᵀ` and `W = ZV` (`Z = I` on a free block), each coordinate of the image is
-/// `|Σ_k w_jk (Σ_i w_ik e_i) / γ_k| ≤ Σ_k |w_jk| (Σ_i |w_ik| band_i) / |γ_k|`, a componentwise bound
-/// that holds for every sign pattern of `e`. An exactly singular face system resolves no step, so
-/// its image is unbounded.
-fn newton_step_rounding_image(
-    lhs: &Array2<f64>,
-    face: &NewtonStepFace,
-    band: &Array1<f64>,
-) -> Result<f64, CustomFamilyError> {
-    if band.len() != lhs.nrows() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "exact-Newton step resolution: right-hand-side band has {} coordinates for a \
-                 {}-coefficient block",
-                band.len(),
-                lhs.nrows()
-            ),
-        });
-    }
-    let mut reduced = match face {
-        NewtonStepFace::Pinned => return Ok(0.0),
-        NewtonStepFace::Free => lhs.clone(),
-        NewtonStepFace::Tangent(z) => z.t().dot(lhs).dot(z),
-    };
-    symmetrize_dense_in_place(&mut reduced);
-    let (eigenvalues, eigenvectors) = FaerEigh::eigh(&reduced, Side::Lower).map_err(|error| {
-        CustomFamilyError::NumericalFailure {
-            reason: format!("exact-Newton step resolution: eigendecomposition failed: {error}"),
-        }
-    })?;
-    if eigenvalues.iter().any(|&gamma| gamma == 0.0) {
-        return Ok(f64::INFINITY);
-    }
-    let w = match face {
-        NewtonStepFace::Tangent(z) => z.dot(&eigenvectors),
-        NewtonStepFace::Free | NewtonStepFace::Pinned => eigenvectors,
-    };
-    let modes: Vec<f64> = (0..w.ncols())
-        .map(|k| {
-            (0..w.nrows())
-                .map(|i| w[[i, k]].abs() * band[i])
-                .sum::<f64>()
-                / eigenvalues[k].abs()
-        })
-        .collect();
-    Ok((0..w.nrows())
-        .map(|j| {
-            let coordinate: f64 = (0..w.ncols()).map(|k| w[[j, k]].abs() * modes[k]).sum();
-            coordinate * coordinate
-        })
-        .sum::<f64>()
-        .sqrt())
-}
-
-/// The QP entry gate: does `beta` satisfy `constraints` to the solver's
-/// primal-feasibility contract?
-///
-/// The verdict is [`ConstraintSet::max_scaled_violation`] against
-/// [`ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`] — the same quantity and the same
-/// threshold the active-set solver certifies its own returned iterate against,
-/// referenced rather than re-spelled.
-///
-/// Both halves of that changed in gam#2719. The gate used to take a `tol`
-/// parameter that all four of its call sites passed as the literal `1e-8`, so
-/// the contract could drift out from under them silently; and it compared the
-/// RAW `b − Aβ` while the contract is stated on unit-normalized rows. The
-/// second is not cosmetic. The survival time-derivative guard rows are
-/// pre-normalized by `max(‖row‖, |rhs|, 1)`, so `‖a‖ ≤ 1` and
-/// `scaled ≥ raw`: a point could be infeasible to the solver's own scan yet
-/// pass this gate, and a step the repaired fraction-to-boundary rule now admits
-/// is exactly such a point. The gate that decides whether to project has to be
-/// the gate the step rule was sized against, or the projection never fires.
+/// Whether `beta` satisfies `constraints` to the active-set solver's own contract
+/// ([`gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`]), which is stated on
+/// unit-normalized rows: a step the solver returns as feasible passes here (#2719).
 pub(crate) fn check_linear_feasibility(
     beta: &Array1<f64>,
     constraints: &ConstraintSet,
 ) -> Result<(), CustomFamilyError> {
+    let violation = |reason: String| CustomFamilyError::ConstraintViolation { reason };
     if constraints.ncols() != beta.len() {
-        return Err(CustomFamilyError::ConstraintViolation {
-            reason: "linear constraints: shape mismatch".to_string(),
-        });
+        return Err(violation("linear constraints: shape mismatch".to_string()));
     }
-    let (worst_scaled, worst_row) = constraints.max_scaled_violation(beta.view()).map_err(|e| {
-        CustomFamilyError::ConstraintViolation {
-            reason: format!("linear constraints: {e}"),
-        }
-        .to_string()
-    })?;
-    if worst_scaled > gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
-        let worst_idx = worst_row.unwrap_or(0);
-        // #1108 DIAGNOSTIC: pin down whether this infeasible β is PROJECTABLE
-        // (→ a wiring bug: the seed bypassed projection) or genuinely outside a
-        // hard polytope. Report the worst row's ‖a‖, the raw violation, the
-        // β magnitude, and the outcome of the exact active-set projection of
-        // THIS β onto these constraints.
-        let norm_worst = constraints.row_norm(worst_idx).unwrap_or(f64::NAN);
-        // The raw violation is the scaled one un-normalized. A vacuous row with
-        // a positive bound reports an INFINITE scaled violation against a zero
-        // norm, whose product is NaN; report its bound, which is the shortfall
-        // no β can close.
-        let raw_worst = if norm_worst > 0.0 {
-            worst_scaled * norm_worst
-        } else {
-            constraints.bound(worst_idx).unwrap_or(f64::NAN)
-        };
-        let beta_inf = beta.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
-        let interior_outcome =
-            match gam_solve::active_set::project_point_strictly_into_feasible_constraint_set(
-                beta,
-                constraints,
-            ) {
-                Ok(p) => {
-                    let w = constraints
-                        .max_scaled_violation(p.view())
-                        .map(|(w, _)| w)
-                        .unwrap_or(f64::NAN);
-                    format!("strict-interior→scaled_worst={w:.3e}")
-                }
-                Err(e) => format!("strict-interior→refused: {e}"),
-            };
-        let simple_bounds_path = match extract_simple_lower_bounds(constraints, beta.len()) {
-            Ok(Some(_)) => "extract_simple_lower_bounds→Some(SIMPLE-BOUNDS PATH)",
-            Ok(None) => "extract_simple_lower_bounds→None(general QP)",
-            Err(_) => "extract_simple_lower_bounds→Err",
-        };
-        return Err(CustomFamilyError::ConstraintViolation {
-            reason: format!(
-                "infeasible iterate: scaled violation={worst_scaled:.3e} exceeds the \
-                 primal-feasibility contract {:.3e} at constraint row {worst_idx} \
-                 [#1108 diag: rows={}, ‖a_row‖={norm_worst:.3e}, \
-                 raw_viol={raw_worst:.3e}, |β|∞={beta_inf:.3e}, {interior_outcome}, \
-                 {simple_bounds_path}]",
-                gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-                constraints.nrows()
-            ),
-        });
+    let (worst, row) = constraints
+        .max_scaled_violation(beta.view())
+        .map_err(|error| violation(format!("linear constraints: {error}")))?;
+    let tolerance = gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+    if worst > tolerance {
+        return Err(violation(format!(
+            "infeasible iterate: scaled violation={worst:.3e} exceeds the primal-feasibility \
+             contract {tolerance:.3e} at constraint row {} of {}",
+            row.unwrap_or(0),
+            constraints.nrows()
+        )));
     }
     Ok(())
 }
@@ -1758,18 +946,18 @@ pub(crate) fn check_linear_feasibility(
 /// order (`block = None`), the layout `flatten_state_betas` writes. `columns`
 /// are the columns of that vector `root` acts on.
 #[derive(Clone, Debug)]
-pub struct PenaltyRootTerm {
-    pub block: Option<usize>,
-    pub columns: std::ops::Range<usize>,
-    pub lambda: f64,
-    pub root: Arc<Array2<f64>>,
+pub(crate) struct PenaltyRootTerm {
+    pub(crate) block: Option<usize>,
+    pub(crate) columns: std::ops::Range<usize>,
+    pub(crate) lambda: f64,
+    pub(crate) root: Arc<Array2<f64>>,
 }
 
 impl PenaltyRootTerm {
     /// `RᵀR` embedded at [`Self::columns`] of a `width × width` matrix: the penalty
     /// matrix this term's root defines, in its block's (or the joint vector's)
     /// coordinates.
-    pub fn embedded_penalty(&self, width: usize) -> Array2<f64> {
+    pub(crate) fn embedded_penalty(&self, width: usize) -> Array2<f64> {
         let mut matrix = Array2::<f64>::zeros((width, width));
         matrix
             .slice_mut(ndarray::s![self.columns.clone(), self.columns.clone()])
@@ -1781,34 +969,19 @@ impl PenaltyRootTerm {
 /// The penalty `½Σ_k λ_k‖R_kβ‖²` at one coefficient vector, beside the bound on
 /// its rounding.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PenaltyValue {
-    pub value: f64,
+pub(crate) struct PenaltyValue {
+    pub(crate) value: f64,
     /// Depth `m` of the accumulation that formed `value`, for the growth factor
     /// `γ_m` (see [`BlockPenaltyRoots::value`]).
-    pub depth: usize,
+    pub(crate) depth: usize,
     /// The magnitude that accumulation carries: `|fl(value) − value| ≤
     /// γ_depth·magnitude` for the roots as given.
-    pub magnitude: f64,
+    pub(crate) magnitude: f64,
 }
 
-impl PenaltyValue {
-    /// `γ_depth·magnitude`: the bound on the value's rounding.
-    pub fn band(&self) -> f64 {
-        gam_linalg::roundoff::accumulation_growth(self.depth) * self.magnitude
-    }
-}
-
-/// `value(β + δ) − value(β)`, formed without differencing two values, beside
-/// the bound on its rounding (#2954, for #2977's trust-region acceptance).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PenaltyIncrement {
-    pub increment: f64,
-    pub band: f64,
-}
-
-/// The custom-family penalty as one function (#2954): every value, increment,
-/// gradient and curvature of `½Σ_k λ_k β_kᵀS_kβ_k` (plus the joint bundle's
-/// full-width terms) is formed from the same structural roots `S_k = R_kᵀR_k`.
+/// The custom-family penalty as one function (#2954): every value, gradient and
+/// curvature of `½Σ_k λ_k β_kᵀS_kβ_k` (plus the joint bundle's full-width terms) is
+/// formed from the same structural roots `S_k = R_kᵀR_k`.
 ///
 /// The dense `½βᵀS_λβ` this replaces was an unstable formula for a
 /// well-conditioned quantity. The stored `S_k`'s null eigenvalues are
@@ -1821,7 +994,7 @@ pub struct PenaltyIncrement {
 /// objective it is accepted against describe one function, and the outer
 /// criterion's value and its ρ-gradient read the same roots.
 #[derive(Clone, Debug)]
-pub struct BlockPenaltyRoots {
+pub(crate) struct BlockPenaltyRoots {
     terms: Vec<PenaltyRootTerm>,
     s_lambdas: Vec<Array2<f64>>,
     /// Whether any term is a joint-bundle term, which reads the concatenated
@@ -1838,7 +1011,7 @@ impl BlockPenaltyRoots {
     /// (`nullspace_dims`, one per penalty), each of which only removes
     /// directions. Undeclared, the count is the rank; that is a named step toward
     /// declared null bases (gam#3023), not a second rule.
-    pub fn new(
+    pub(crate) fn new(
         specs: &[ParameterBlockSpec],
         block_log_lambdas: &[Array1<f64>],
         joint: Option<&gam_problem::JointPenaltyBundle>,
@@ -1887,20 +1060,13 @@ impl BlockPenaltyRoots {
     /// Each block's curvature `S_λ = Σ_k λ_k R_kᵀR_k`: the Hessian of the block
     /// terms of [`Self::value`]. The joint bundle's terms act on the full width
     /// and are applied by the bundle itself.
-    pub fn s_lambdas(&self) -> &[Array2<f64>] {
+    pub(crate) fn s_lambdas(&self) -> &[Array2<f64>] {
         &self.s_lambdas
-    }
-
-    /// Every term of the penalty, block terms in block order, then the joint
-    /// bundle's: the root accessor a caller that forms its own contraction
-    /// reads, so it prices exactly the function this evaluator does.
-    pub fn terms(&self) -> &[PenaltyRootTerm] {
-        &self.terms
     }
 
     /// The depth of the accumulation [`Self::value`] charges, which the roots'
     /// shapes alone fix: the deepest term's `q + r + 2`, plus one per term summed.
-    pub fn accumulation_depth(&self) -> usize {
+    pub(crate) fn accumulation_depth(&self) -> usize {
         self.terms
             .iter()
             .map(|term| term.root.ncols() + term.root.nrows() + 2)
@@ -1956,96 +1122,18 @@ impl BlockPenaltyRoots {
     /// Squaring and summing the `r` rows, scaling by `λ_k` and halving add at most
     /// `γ_(r+2)` of `½λ_k‖ŷ‖²`. Since `γ_a + γ_b ≤ γ_(a+b)`, a term rounds by at most
     /// `γ_(q+r+2)·½λ_k(2|ŷ|ᵀm + γ_q‖m‖² + ‖ŷ‖²)`, and summing the `T` terms raises
-    /// the depth by `T`. That is [`PenaltyValue`]'s `(depth, magnitude)`, whose
-    /// `γ_depth·magnitude` is its [`PenaltyValue::band`].
+    /// the depth by `T`. That is [`PenaltyValue`]'s `(depth, magnitude)`.
     ///
     /// On a null direction `ŷ ≈ 0` and the magnitude is `½λγ_q‖m‖²`, so the band
     /// is `O(λu²)`: the root form carries no first-order `λ`-amplified term, which
     /// the dense `½βᵀS_λβ` could not avoid.
-    pub fn value(&self, betas: &[Array1<f64>]) -> PenaltyValue {
+    pub(crate) fn value(&self, betas: &[Array1<f64>]) -> PenaltyValue {
         self.value_with(|block| betas[block].view())
     }
 
     /// [`Self::value`] at the coefficients `states` carry.
-    pub fn value_of_states(&self, states: &[ParameterBlockState]) -> PenaltyValue {
+    pub(crate) fn value_of_states(&self, states: &[ParameterBlockState]) -> PenaltyValue {
         self.value_with(|block| states[block].beta.view())
-    }
-
-    /// Block `block`'s own terms of [`Self::value`] at `beta`, excluding the joint
-    /// bundle's full-width terms. A blockwise update that changes one block
-    /// replaces exactly this part of the total.
-    pub fn block_value(&self, block: usize, beta: &Array1<f64>) -> f64 {
-        self.block_penalty_value(block, beta).value
-    }
-
-    /// [`Self::block_value`] with the accumulation that bounds its rounding, at
-    /// the depth [`Self::value`] charges.
-    pub fn block_penalty_value(&self, block: usize, beta: &Array1<f64>) -> PenaltyValue {
-        let mut value = 0.0_f64;
-        let mut magnitude = 0.0_f64;
-        for term in self.terms.iter().filter(|term| term.block == Some(block)) {
-            let term_value = root_term_value(term, beta.slice(ndarray::s![term.columns.clone()]));
-            value += term_value.value;
-            magnitude += term_value.magnitude;
-        }
-        PenaltyValue {
-            value,
-            depth: self.accumulation_depth(),
-            magnitude,
-        }
-    }
-
-    /// `value(β + δ) − value(β) = Σ_k λ_k[(R_kδ)ᵀ(R_kβ) + ½‖R_kδ‖²]`, formed
-    /// directly (#2954, for #2977), over the block and joint terms in the order
-    /// [`Self::value`] sums them.
-    ///
-    /// With `a = R_kβ`, `d = R_kδ` formed with errors `e_a = γ_q|R_k||β|` and
-    /// `e_d = γ_q|R_k||δ|`, the formation moves the term by at most
-    /// `λ_k[|d̂|ᵀe_a + e_dᵀ|â| + e_dᵀe_a + |d̂|ᵀe_d + ½‖e_d‖²]`, and the `r`-term
-    /// sums with the scaling round by `γ_(r+2)·λ_k(|d̂|ᵀ|â| + ½‖d̂‖²)`; the sum
-    /// over terms adds `γ_T` of the total's magnitude.
-    pub fn penalty_increment(
-        &self,
-        betas: &[Array1<f64>],
-        deltas: &[Array1<f64>],
-    ) -> PenaltyIncrement {
-        let joint_betas = self.joint_coefficients(&|block| betas[block].view());
-        let joint_deltas = self.joint_coefficients(&|block| deltas[block].view());
-        let mut increment = 0.0_f64;
-        let mut magnitude = 0.0_f64;
-        let mut band = 0.0_f64;
-        for term in &self.terms {
-            let (beta, delta) = match term.block {
-                Some(block) => (betas[block].view(), deltas[block].view()),
-                None => (joint_betas.view(), joint_deltas.view()),
-            };
-            let beta = beta.slice(ndarray::s![term.columns.clone()]);
-            let delta = delta.slice(ndarray::s![term.columns.clone()]);
-            let root = term.root.as_ref();
-            let growth_q = gam_linalg::roundoff::accumulation_growth(root.ncols());
-            let abs_root = root.mapv(f64::abs);
-            let a = root.dot(&beta);
-            let d = root.dot(&delta);
-            let e_a = abs_root.dot(&beta.mapv(f64::abs)) * growth_q;
-            let e_d = abs_root.dot(&delta.mapv(f64::abs)) * growth_q;
-            let abs_a = a.mapv(f64::abs);
-            let abs_d = d.mapv(f64::abs);
-            let own = 0.5 * d.dot(&d);
-            increment += term.lambda * (d.dot(&a) + own);
-            let term_magnitude = term.lambda * (abs_d.dot(&abs_a) + own);
-            magnitude += term_magnitude;
-            band += term.lambda
-                * (abs_d.dot(&e_a)
-                    + e_d.dot(&abs_a)
-                    + e_d.dot(&e_a)
-                    + abs_d.dot(&e_d)
-                    + 0.5 * e_d.dot(&e_d))
-                + gam_linalg::roundoff::accumulation_growth(root.nrows() + 2) * term_magnitude;
-        }
-        PenaltyIncrement {
-            increment,
-            band: band + gam_linalg::roundoff::accumulation_growth(self.terms.len()) * magnitude,
-        }
     }
 }
 
@@ -2278,95 +1366,9 @@ pub(crate) fn symmetrize_dense_in_place(matrix: &mut Array2<f64>) {
     gam_linalg::matrix::symmetrize_in_place(matrix);
 }
 
-pub(crate) fn strict_solve_spd(
-    matrix: &Array2<f64>,
-    rhs: &Array1<f64>,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    let mut sym = matrix.clone();
-    symmetrize_dense_in_place(&mut sym);
-    let chol = sym
-        .cholesky(Side::Lower)
-        .map_err(|_| "strict pseudo-laplace SPD solve failed".to_string())?;
-    Ok(chol.solvevec(rhs))
-}
-
 /// Relative condition guard for rejecting genuinely negative spectrum in the
 /// penalty-direction projection.
 pub(crate) const CUSTOM_FAMILY_CONDITION_RELATIVE_FLOOR: f64 = 1e-14;
-
-/// The exact-Newton block step: solve `H x = b`.
-///
-/// A strict Cholesky factorization that certifies `H` positive definite gives the
-/// plain Newton step. Otherwise the symmetrized `H` is eigendecomposed and its
-/// spectrum decides, against `band = positive_eigenvalue_threshold` of that
-/// spectrum:
-///
-/// - no eigenvalue below `−band`: `H` is positive semidefinite to its resolution
-///   and singular, so the step is the Moore–Penrose solve on the resolved positive
-///   eigenspace, and a direction the data and penalty do not identify takes no
-///   step;
-/// - an eigenvalue below `−band`: `H` has genuine negative curvature, and
-///   projecting those directions away would leave the step blind to them and
-///   stall at a saddle. The step uses the minimal positive-definite shift
-///   `δ = band − λ_min`, the shift `stabilize_exact_newton_penalized_lhs_in_place`
-///   approaches by bisection, so every negative direction takes a descent step
-///   that the trust region then truncates.
-///
-/// No picked ridge enters either branch.
-pub(crate) fn strict_solve_spd_or_spectral_step(
-    matrix: &Array2<f64>,
-    rhs: &Array1<f64>,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    if let Ok(x) = strict_solve_spd(matrix, rhs)
-        && x.iter().all(|value| value.is_finite())
-    {
-        return Ok(x);
-    }
-    let p = matrix.nrows();
-    if p == 0 {
-        return Ok(Array1::<f64>::zeros(0));
-    }
-    let mut sym = matrix.clone();
-    symmetrize_dense_in_place(&mut sym);
-    let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(|e| {
-        format!(
-            "strict pseudo-laplace SPD solve: Cholesky refused the system and the \
-             eigendecomposition fallback also failed: {e}"
-        )
-    })?;
-    let band =
-        positive_eigenvalue_threshold(evals.as_slice().expect("eigh returns contiguous eigenvalues"));
-    let min_eigenvalue = evals.iter().copied().fold(f64::INFINITY, f64::min);
-    let shift = if min_eigenvalue < -band { band - min_eigenvalue } else { 0.0 };
-    let mut q_t_rhs = Array1::<f64>::zeros(p);
-    for k in 0..p {
-        if shift == 0.0 && !(evals[k] > band) {
-            continue;
-        }
-        let mut acc = 0.0;
-        for i in 0..p {
-            acc += evecs[[i, k]] * rhs[i];
-        }
-        q_t_rhs[k] = acc / (evals[k] + shift);
-    }
-    let mut x = Array1::<f64>::zeros(p);
-    for i in 0..p {
-        let mut acc = 0.0;
-        for k in 0..p {
-            acc += evecs[[i, k]] * q_t_rhs[k];
-        }
-        x[i] = acc;
-    }
-    if !x.iter().all(|value| value.is_finite()) {
-        return Err(CustomFamilyError::NumericalFailure {
-            reason: format!(
-                "strict pseudo-laplace SPD solve: the spectral step is non-finite \
-                 (min eigenvalue {min_eigenvalue:.3e}, band {band:.3e})"
-            ),
-        });
-    }
-    Ok(x)
-}
 
 /// Eigenpairs of a Laplace precision `M = H + S_λ (+ H_Φ)` that its generalized
 /// log-determinant `log|M|₊` sums and its pseudo-inverse `M⁺` spans: the top
@@ -2641,6 +1643,11 @@ mod block_penalty_roots_tests {
         (vec![spec], vec![array![log_lambda]])
     }
 
+    /// The bound on a value's rounding.
+    fn band(value: &PenaltyValue) -> f64 {
+        gam_linalg::roundoff::accumulation_growth(value.depth) * value.magnitude
+    }
+
     /// Coefficients along the stored penalty's near-null direction `W⁻¹·1`, plus
     /// a small range component: the `λ → ∞` geometry a smoothing parameter
     /// crawling to its limit face produces.
@@ -2661,7 +1668,7 @@ mod block_penalty_roots_tests {
             let (specs, log_lambdas) = reweighted_difference_block(log_lambda);
             let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
             let evaluated = roots.value(std::slice::from_ref(&beta));
-            let term = &roots.terms()[0];
+            let term = &roots.terms[0];
             assert_eq!(term.root.nrows(), 6, "declared nullity 1 keeps rank 6");
             let reference = dd_rows(&term.root, &beta)
                 .into_iter()
@@ -2670,11 +1677,11 @@ mod block_penalty_roots_tests {
                 .value();
             let gap = (evaluated.value - reference).abs();
             assert!(
-                gap <= evaluated.band(),
+                gap <= band(&evaluated),
                 "log λ={log_lambda}: root value {:e} against double-double {reference:e}: gap \
                  {gap:.3e} exceeds its band {:.3e}",
                 evaluated.value,
-                evaluated.band()
+                band(&evaluated)
             );
             if log_lambda == 30.0 {
                 let stored = specs[0].penalties[0].to_dense();
@@ -2685,59 +1692,19 @@ mod block_penalty_roots_tests {
                     .scale(0.5 * term.lambda)
                     .value();
                 assert!(
-                    (dense_exact - reference).abs() > evaluated.band(),
+                    (dense_exact - reference).abs() > band(&evaluated),
                     "the stored matrix's exact dense value {dense_exact:e} must depart from \
                      the root form {reference:e} by more than the root band {:.3e} at λ = e³⁰",
-                    evaluated.band()
+                    band(&evaluated)
                 );
             }
         }
     }
 
-    /// #2954 for #2977: `penalty_increment(β, δ)` is `value(β + δ) − value(β)`
-    /// against a double-double reference of `λ[(Rδ)ᵀ(Rβ) + ½‖Rδ‖²]`, which is that
-    /// difference exactly, within the band it states; and it is formed without
-    /// differencing two values, so its band is far below the values' own.
-    #[test]
-    fn the_penalty_increment_is_the_value_difference_within_its_band_2954() {
-        let (specs, log_lambdas) = reweighted_difference_block(30.0);
-        let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
-        let beta = near_null_beta();
-        let delta = Array1::from_iter((0..7).map(|j| 1.0e-4 * ((j * j) as f64 - 5.0)));
-        let increment =
-            roots.penalty_increment(std::slice::from_ref(&beta), std::slice::from_ref(&delta));
-        let term = &roots.terms()[0];
-        let a = dd_rows(&term.root, &beta);
-        let d = dd_rows(&term.root, &delta);
-        let reference = a
-            .iter()
-            .zip(d.iter())
-            .fold(DoubleDouble::ZERO, |acc, (&a_i, &d_i)| {
-                acc.add(d_i.mul(a_i)).add(d_i.mul(d_i).scale(0.5))
-            })
-            .scale(term.lambda)
-            .value();
-        let gap = (increment.increment - reference).abs();
-        assert!(
-            gap <= increment.band,
-            "increment {:e} against double-double {reference:e}: gap {gap:.3e} exceeds its band \
-             {:.3e}",
-            increment.increment,
-            increment.band
-        );
-        let value = roots.value(std::slice::from_ref(&beta));
-        assert!(
-            increment.band < value.band(),
-            "the direct increment's band {:.3e} must be below the value's own band {:.3e}",
-            increment.band,
-            value.band()
-        );
-    }
-
     /// #2954: value, gradient and curvature are one function. For a quadratic,
     /// `value(β + δ) − value(β) = gᵀδ + ½δᵀHδ` exactly, with `g = S_λβ` and `H =
     /// S_λ` from [`BlockPenaltyRoots::s_lambdas`]. At `λ = e³⁰` the two sides agree
-    /// within the increment's band plus the matrix products' own rounding,
+    /// within the two values' bands plus the matrix products' own rounding,
     /// `γ_(r+p+1)·λ(|δ|ᵀ|R|ᵀ|R||β| + ½|δ|ᵀ|R|ᵀ|R||δ|)`.
     #[test]
     fn the_curvature_is_the_hessian_of_the_root_value_at_large_lambda_2954() {
@@ -2745,11 +1712,10 @@ mod block_penalty_roots_tests {
         let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
         let beta = near_null_beta();
         let delta = Array1::from_iter((0..7).map(|j| 1.0e-4 * ((j * j) as f64 - 5.0)));
-        let increment =
-            roots.penalty_increment(std::slice::from_ref(&beta), std::slice::from_ref(&delta));
+        let (start, end) = (roots.value(&[beta.clone()]), roots.value(&[&beta + &delta]));
         let s_lambda = &roots.s_lambdas()[0];
         let model = delta.dot(&s_lambda.dot(&beta)) + 0.5 * delta.dot(&s_lambda.dot(&delta));
-        let term = &roots.terms()[0];
+        let term = &roots.terms[0];
         let abs_gram = term.root.mapv(f64::abs).t().dot(&term.root.mapv(f64::abs));
         let abs_delta = delta.mapv(f64::abs);
         let product_band =
@@ -2757,12 +1723,13 @@ mod block_penalty_roots_tests {
                 * term.lambda
                 * (abs_delta.dot(&abs_gram.dot(&beta.mapv(f64::abs)))
                     + 0.5 * abs_delta.dot(&abs_gram.dot(&abs_delta)));
-        let gap = (increment.increment - model).abs();
+        let increment = end.value - start.value;
+        let gap = (increment - model).abs();
+        let bound = band(&start) + band(&end) + product_band;
         assert!(
-            gap <= increment.band + product_band,
-            "increment {:e} against gᵀδ + ½δᵀHδ = {model:e}: gap {gap:.3e} exceeds {:.3e}",
-            increment.increment,
-            increment.band + product_band
+            gap <= bound,
+            "increment {increment:e} against gᵀδ + ½δᵀHδ = {model:e}: gap {gap:.3e} exceeds \
+             {bound:.3e}"
         );
     }
 }

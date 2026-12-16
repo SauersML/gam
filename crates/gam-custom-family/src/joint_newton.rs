@@ -1365,7 +1365,7 @@ pub(crate) fn active_face_logdet(
     let logdet = if strict_spd {
         // The kept rank's penalty floor is `S_λ`'s rank on the determinant's geometry.
         let mut penalty = Array2::<f64>::zeros(matrix.raw_dim());
-        add_joint_penalty_to_matrix(&mut penalty, penalty_ranges, s_lambdas, 0.0, None);
+        add_joint_penalty_to_matrix(&mut penalty, penalty_ranges, s_lambdas, None);
         if let Some(z) = tangent.as_ref() {
             penalty = z.t().dot(&penalty).dot(z);
         }
@@ -4139,26 +4139,19 @@ impl JointPcgConditionRecord {
     }
 
     /// A bound on the condition number of the CG operator
-    /// `P = M^{-½}(H + S + rI)M^{-½}` for the Jacobi preconditioner `M`, at the
-    /// Hessian this record measured.
+    /// `M^{-½}(H + S)M^{-½}` for the Jacobi preconditioner `M`, at the Hessian this
+    /// record measured.
     ///
-    /// With `E² = D/M`, `M^{-½}(H + S)M^{-½} = E B E`, whose eigenvalues lie in
-    /// `[lower·min E², upper·max E²]` (Ostrowski). The ridge adds `r·M^{-1}`, whose
-    /// eigenvalues lie in `[r/max M, r/min M]`, and Weyl bounds the sum. The bound
-    /// is exact for the recorded `H`; it does not account for the change of `H`
-    /// between that step's `β` and this one.
-    pub(crate) fn preconditioned_condition(
-        &self,
-        preconditioner: &Array1<f64>,
-        ridge: f64,
-    ) -> Option<f64> {
-        if preconditioner.len() != self.metric.len() || !(ridge.is_finite() && ridge >= 0.0) {
+    /// With `E² = D/M` the operator is `E B E`, whose eigenvalues lie in
+    /// `[lower·min E², upper·max E²]` (Ostrowski). The bound is exact for the recorded
+    /// `H`; it does not account for the change of `H` between that step's `β` and this
+    /// one.
+    pub(crate) fn preconditioned_condition(&self, preconditioner: &Array1<f64>) -> Option<f64> {
+        if preconditioner.len() != self.metric.len() {
             return None;
         }
         let mut e2_min = f64::INFINITY;
         let mut e2_max = 0.0_f64;
-        let mut m_min = f64::INFINITY;
-        let mut m_max = 0.0_f64;
         for (&d, &m) in self.metric.iter().zip(preconditioner.iter()) {
             if !(m.is_finite() && m > 0.0) {
                 return None;
@@ -4166,12 +4159,9 @@ impl JointPcgConditionRecord {
             let e2 = d / m;
             e2_min = e2_min.min(e2);
             e2_max = e2_max.max(e2);
-            m_min = m_min.min(m);
-            m_max = m_max.max(m);
         }
-        let low = self.lower * e2_min + ridge / m_max;
-        let high = self.upper * e2_max + ridge / m_min;
-        let condition = high / low;
+        let low = self.lower * e2_min;
+        let condition = self.upper * e2_max / low;
         (condition.is_finite() && low > 0.0).then_some(condition.max(1.0))
     }
 
@@ -4185,11 +4175,10 @@ impl JointPcgConditionRecord {
     pub(crate) fn cg_iterations(
         &self,
         preconditioner: &Array1<f64>,
-        ridge: f64,
         rel_tol: f64,
         dense_products: usize,
     ) -> Option<usize> {
-        let condition = self.preconditioned_condition(preconditioner, ridge)?;
+        let condition = self.preconditioned_condition(preconditioner)?;
         let (m_min, m_max) = preconditioner
             .iter()
             .fold((f64::INFINITY, 0.0_f64), |(lo, hi), &m| {
@@ -4205,12 +4194,11 @@ impl JointPcgConditionRecord {
     }
 }
 
-/// `out = (H + S + ridge·I)·vector`, with `penalty` as scratch space.
+/// `out = (H + S)·vector`, with `penalty` as scratch space.
 pub(crate) fn apply_joint_penalized_hessian_into(
     source: &JointHessianSource,
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
-    diagonal_ridge: f64,
     vector: &Array1<f64>,
     out: &mut Array1<f64>,
     penalty_scratch: &mut Array1<f64>,
@@ -4229,53 +4217,11 @@ pub(crate) fn apply_joint_penalized_hessian_into(
         ranges,
         s_lambdas,
         vector,
-        diagonal_ridge,
         penalty_scratch,
         joint_full_width,
     );
     *out += &*penalty_scratch;
     Ok(())
-}
-
-pub(crate) fn stabilized_joint_solver_diagonal_ridge<F: CustomFamily + ?Sized>(
-    family: &F,
-    source: &JointHessianSource,
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    base_diagonal_ridge: f64,
-    ridge_floor: f64,
-    joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
-) -> f64 {
-    if use_exact_newton_strict_spd(family) {
-        return base_diagonal_ridge;
-    }
-    let JointHessianSource::Dense(h_joint) = source else {
-        return base_diagonal_ridge;
-    };
-    let mut lhs = h_joint.clone();
-    add_joint_penalty_to_matrix(
-        &mut lhs,
-        ranges,
-        s_lambdas,
-        base_diagonal_ridge,
-        joint_full_width,
-    );
-    // The penalty added above is positive-semidefinite by construction (each
-    // block penalty is `λ_k·S_k` with `λ_k = exp(ρ_k) > 0` and `S_k ⪰ 0`, plus a
-    // non-negative diagonal ridge). Indefiniteness of the penalized Hessian can
-    // therefore only originate in the data Hessian `h_joint`, so the stabilizing
-    // shift is bounded by the data Hessian's curvature — NOT the penalty's. Pass
-    // `h_joint` as the Gershgorin source so the shift stays `O(data scale)` even
-    // when the penalty is heavily over-smoothed (gam#979; see the function doc).
-    let shift =
-        exact_newton_stabilizing_shift_psd_penalized(&lhs, h_joint, ridge_floor).unwrap_or(0.0);
-    if shift > 0.0 {
-        log::trace!(
-            "[PIRLS/joint-Newton] stabilized dense penalized Hessian with diagonal shift {:.3e}",
-            shift
-        );
-    }
-    base_diagonal_ridge + shift
 }
 
 pub(crate) fn joint_quadratic_predicted_reduction(
@@ -4468,7 +4414,7 @@ mod penalized_hessian_rank_tests {
         let ranges = vec![(0, P)];
         let s_lambdas = vec![penalty.clone()];
         let mut h_penalized = h_likelihood.clone();
-        add_joint_penalty_to_matrix(&mut h_penalized, &ranges, &s_lambdas, 0.0, None);
+        add_joint_penalty_to_matrix(&mut h_penalized, &ranges, &s_lambdas, None);
 
         let condition = 1.0 / WEAK_CURVATURE;
         assert!(
@@ -4593,13 +4539,10 @@ mod joint_pcg_route_tests {
         JointPcgConditionRecord::from_spectrum(&spectrum)
     }
 
-    /// The exact condition number of `M^{-½}(A + rI)M^{-½}`.
-    fn preconditioned_condition(a: &Array2<f64>, preconditioner: &Array1<f64>, ridge: f64) -> f64 {
+    /// The exact condition number of `M^{-½}AM^{-½}`.
+    fn preconditioned_condition(a: &Array2<f64>, preconditioner: &Array1<f64>) -> f64 {
         let p = preconditioner.len();
         let mut operator = a.clone();
-        for i in 0..p {
-            operator[[i, i]] += ridge;
-        }
         for i in 0..p {
             for j in 0..p {
                 operator[[i, j]] /= (preconditioner[i] * preconditioner[j]).sqrt();
@@ -4634,7 +4577,7 @@ mod joint_pcg_route_tests {
         let a = planted_hessian(&geometric(1.0, 250.0, 10), &metric);
         let bound = record(&a, &metric)
             .expect("a positive-definite Hessian records its spectrum")
-            .preconditioned_condition(&metric, 0.0)
+            .preconditioned_condition(&metric)
             .expect("a positive preconditioner has a condition bound");
         assert!(
             (bound / 250.0 - 1.0).abs() < 1e-9,
@@ -4648,14 +4591,14 @@ mod joint_pcg_route_tests {
         let metric = Array1::from(geometric(0.2, 30.0, p));
         let a = planted_hessian(&geometric(0.5, 400.0, p), &metric);
         let recorded = record(&a, &metric).expect("a positive-definite Hessian records");
-        for (preconditioner, ridge) in [
-            (Array1::from(geometric(1.0, 5.0, p)), 0.0),
-            (Array1::from(geometric(40.0, 0.1, p)), 1e-3),
-            (metric.mapv(|d| d * 3.0), 2.0),
+        for preconditioner in [
+            Array1::from(geometric(1.0, 5.0, p)),
+            Array1::from(geometric(40.0, 0.1, p)),
+            metric.mapv(|d| d * 3.0),
         ] {
-            let exact = preconditioned_condition(&a, &preconditioner, ridge);
+            let exact = preconditioned_condition(&a, &preconditioner);
             let bound = recorded
-                .preconditioned_condition(&preconditioner, ridge)
+                .preconditioned_condition(&preconditioner)
                 .expect("a positive preconditioner has a condition bound");
             assert!(
                 exact <= bound * (1.0 + 1e-10),
@@ -4682,17 +4625,17 @@ mod joint_pcg_route_tests {
         let iterations = gam_linalg::pcg::pcg_iteration_bound(10.0, 1.0, 1e-6, p)
             .expect("a condition number has a bound");
         let products = gam_linalg::pcg::pcg_products(iterations);
-        assert_eq!(tame.cg_iterations(&metric, 0.0, 1e-6, products + 1), Some(iterations));
-        let condition = tame.preconditioned_condition(&metric, 0.0).expect("a condition bound");
+        assert_eq!(tame.cg_iterations(&metric, 1e-6, products + 1), Some(iterations));
+        let condition = tame.preconditioned_condition(&metric).expect("a condition bound");
         assert!((condition / 10.0 - 1.0).abs() < 1e-9);
         assert!(
-            tame.cg_iterations(&metric, 0.0, 1e-6, products).is_none(),
+            tame.cg_iterations(&metric, 1e-6, products).is_none(),
             "a bound that costs as much as the dense route goes dense"
         );
         let stiff = record(&planted_hessian(&geometric(1.0, 1e10, p), &metric), &metric)
             .expect("a positive-definite Hessian records");
         assert!(
-            stiff.cg_iterations(&metric, 0.0, 1e-6, products + 1).is_none(),
+            stiff.cg_iterations(&metric, 1e-6, products + 1).is_none(),
             "an ill-conditioned bound goes dense"
         );
     }

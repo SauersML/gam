@@ -49,10 +49,6 @@ pub(crate) fn assert_valid_options(options: &BlockwiseFitOptions, context: &str)
         options.outer_tol.is_finite() && options.outer_tol >= 0.0,
         "{context}: outer_tol must be finite and non-negative"
     );
-    assert!(
-        options.ridge_floor.is_finite() && options.ridge_floor >= 0.0,
-        "{context}: ridge_floor must be finite and non-negative"
-    );
     if let Some(threshold) = options.early_exit_threshold {
         assert!(
             threshold.is_finite(),
@@ -474,11 +470,6 @@ pub struct BlockwiseFitOptions {
     /// penalty boundary (the multinomial's derived minimum strength) raises
     /// the lower edge here; nothing here supplies an upper wall.
     pub rho_lower_bound: Option<f64>,
-    /// Optional seed for transient solver damping. The default is zero. The
-    /// damping enters only inner linear solves, never the quadratic objective,
-    /// the penalty determinant, or the Laplace Hessian, so the converged
-    /// estimand is the stationary point of the undamped statistical objective.
-    pub ridge_floor: f64,
     /// If true, outer smoothing optimization uses a Laplace/REML-style objective:
     ///   -loglik + penalty + 0.5(log|H| - log|S|_+)
     /// where H is blockwise working curvature and S is blockwise penalty.
@@ -633,7 +624,6 @@ impl Default for BlockwiseFitOptions {
             // regularize rejected Newton steps, but none of it enters the
             // objective or its derivatives and convergence is certified on the
             // undamped KKT residual.
-            ridge_floor: 0.0,
             use_remlobjective: true,
             // Default ON: families expose exact outer Hessians whenever their
             // analytic dense or operator representation is implemented.
@@ -692,11 +682,5 @@ mod tests {
         assert_eq!(&offsets[0], &(0..2));
         assert_eq!(&offsets[1], &(2..2));
         assert_eq!(&offsets[2], &(2..3));
-    }
-
-    #[test]
-    fn default_custom_family_objective_is_coefficient_ridge_free() {
-        let options = BlockwiseFitOptions::default();
-        assert_eq!(options.ridge_floor, 0.0);
     }
 }

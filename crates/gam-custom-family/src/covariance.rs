@@ -5,8 +5,6 @@
 
 use super::*;
 
-pub(crate) const JOINT_TRACE_STABILITY_RIDGE: f64 = 1e-10;
-
 pub(crate) const JOINT_PCG_MAX_ITER_MULTIPLIER: usize = 4;
 
 pub(crate) fn joint_observation_count(states: &[ParameterBlockState]) -> usize {
@@ -17,126 +15,36 @@ pub(crate) fn joint_observation_count(states: &[ParameterBlockState]) -> usize {
         .unwrap_or(0)
 }
 
+/// `(⊕ S_b + joint)·vector`: at `vector = β` the gradient of the quadratic penalty.
 pub(crate) fn apply_joint_block_penalty(
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
     vector: &Array1<f64>,
-    diagonal_ridge: f64,
     joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
 ) -> Array1<f64> {
     let mut out = Array1::<f64>::zeros(vector.len());
-    apply_joint_block_penalty_into(
-        ranges,
-        s_lambdas,
-        vector,
-        diagonal_ridge,
-        &mut out,
-        joint_full_width,
-    );
+    apply_joint_block_penalty_into(ranges, s_lambdas, vector, &mut out, joint_full_width);
     out
 }
 
-/// In-place variant of [`apply_joint_block_penalty`]. Caller supplies the
-/// output buffer to eliminate per-call allocation.
-///
-/// Uses `fast_av_view_into` to write directly into the per-block slice of
-/// `out`, avoiding the per-block intermediate `Array1` from `fast_av`. At
-/// large scale this is invoked inside the PCG matvec closure (called
-/// once per CG iter, hundreds-to-thousands of times per outer iter per
-/// the perf-scout report).
+/// [`apply_joint_block_penalty`] into the caller's buffer.
 pub(crate) fn apply_joint_block_penalty_into(
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
     vector: &Array1<f64>,
-    diagonal_ridge: f64,
     out: &mut Array1<f64>,
     joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
 ) {
     assert_eq!(out.len(), vector.len());
     assert!(s_lambdas.len() <= ranges.len());
     out.fill(0.0);
-
-    if s_lambdas.len() <= 1 {
-        for (b, s_lambda) in s_lambdas.iter().enumerate() {
-            let (start, end) = ranges[b];
-            let block = vector.slice(s![start..end]);
-            let mut out_slice = out.slice_mut(s![start..end]);
-            gam_linalg::faer_ndarray::fast_av_view_into(s_lambda, &block, out_slice.view_mut());
-        }
-        if diagonal_ridge > 0.0 {
-            out.scaled_add(diagonal_ridge, vector);
-        }
-        if let Some(bundle) = joint_full_width
-            && !bundle.is_empty()
-        {
-            bundle.add_apply_into(vector.view(), out);
-        }
-        return;
+    for (s_lambda, &(start, end)) in s_lambdas.iter().zip(ranges) {
+        gam_linalg::faer_ndarray::fast_av_view_into(
+            s_lambda,
+            &vector.slice(s![start..end]),
+            out.slice_mut(s![start..end]),
+        );
     }
-
-    if out.as_slice_mut().is_none() {
-        for (b, s_lambda) in s_lambdas.iter().enumerate() {
-            let (start, end) = ranges[b];
-            let block = vector.slice(s![start..end]);
-            let mut out_slice = out.slice_mut(s![start..end]);
-            gam_linalg::faer_ndarray::fast_av_view_into(s_lambda, &block, out_slice.view_mut());
-        }
-        if diagonal_ridge > 0.0 {
-            out.scaled_add(diagonal_ridge, vector);
-        }
-        if let Some(bundle) = joint_full_width
-            && !bundle.is_empty()
-        {
-            bundle.add_apply_into(vector.view(), out);
-        }
-        return;
-    }
-
-    {
-        let out_values = out
-            .as_slice_mut()
-            .expect("joint penalty output should be contiguous");
-        let mut out_blocks = Vec::with_capacity(s_lambdas.len());
-        let mut remaining = out_values;
-        let mut cursor = 0usize;
-        for &(start, end) in ranges.iter().take(s_lambdas.len()) {
-            assert!(start >= cursor);
-            assert!(end >= start);
-            let (_, after_gap) = remaining.split_at_mut(start - cursor);
-            let (out_block, after_block) = after_gap.split_at_mut(end - start);
-            out_blocks.push(out_block);
-            remaining = after_block;
-            cursor = end;
-        }
-
-        use rayon::prelude::*;
-
-        out_blocks
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(b, out_block)| {
-                let (start, end) = ranges[b];
-                let block = vector.slice(s![start..end]);
-                let out_view = ArrayViewMut1::from(out_block);
-                gam_linalg::faer_ndarray::fast_av_view_into(&s_lambdas[b], &block, out_view);
-            });
-    }
-
-    if diagonal_ridge > 0.0 {
-        if let (Some(out_values), Some(vector_values)) = (out.as_slice_mut(), vector.as_slice()) {
-            use rayon::prelude::*;
-
-            out_values
-                .par_iter_mut()
-                .zip(vector_values.par_iter())
-                .for_each(|(out_value, vector_value)| {
-                    *out_value += diagonal_ridge * *vector_value;
-                });
-        } else {
-            out.scaled_add(diagonal_ridge, vector);
-        }
-    }
-
     if let Some(bundle) = joint_full_width
         && !bundle.is_empty()
     {
@@ -144,49 +52,7 @@ pub(crate) fn apply_joint_block_penalty_into(
     }
 }
 
-/// Penalty-aware Jacobi preconditioner used by every matrix-free PCG path
-/// in the inner coefficient solve.
-///
-/// Builds `|diag(H)| + Σ_k gershgorin(S_k(λ)) + ridge`, floored at the assembled
-/// diagonal's own resolution ([`joint_metric_resolution_floor`]), where
-/// `gershgorin(S)[i] = Σ_j |S[i,j]|` is the absolute row-sum (Gershgorin
-/// radius) of each penalty block. This strictly dominates `diag(S)` for any
-/// penalty with off-diagonal mass — the high-order difference / thin-plate
-/// smooths (the cubic-Duchon `[mass, tension, stiffness]` triple, orders
-/// [1,2,3] in `WigglePenaltyConfig::cubic_triple_operator_default`) are
-/// strongly off-diagonal-dominant, so `S[i,i]` alone understates the
-/// operator's true row scale by orders of magnitude there.
-///
-/// The absolute likelihood diagonal is essential for exact-Newton families:
-/// their observed Hessian may be indefinite away from the mode.  A negative
-/// diagonal is real curvature scale, not an absent direction.  Flooring it at a
-/// scale unrelated to the metric makes the trust metric nearly singular,
-/// inflates the corresponding whitened eigenvalue, and can misclassify a
-/// resolvable direction as numerical null space.  `|diag(H)|` is the standard
-/// positive Jacobi scale for an indefinite operator; for Fisher/PIRLS Hessians
-/// (whose diagonal is already non-negative) it is exactly unchanged.
-///
-/// Why the row-sum and not just the diagonal: a plain Jacobi (diagonal-only)
-/// preconditioner collapses to `diag(S_λ)` exactly in the saturated-softmax
-/// regime, where the data Fisher weight `W = diag(p) − ppᵀ → 0` near the
-/// simplex boundary and the data part of `diag(H)` vanishes. When the penalty
-/// is off-diagonal-dominant, `diag(S_λ)` is a poor spectral match for
-/// `H + S_λ`, leaving PCG with a large effective condition number and only
-/// geometric (linear) convergence — the multinomial-penguins grind in #715.
-/// The Gershgorin row-sum diagonal tracks the operator's per-coordinate scale
-/// (`|S| 𝟙` bounds `S`'s action), tightening the preconditioned spectrum and
-/// cutting CG iterations sharply in that regime. It is `≥ diag(S)` entrywise
-/// for SPD `S`, so it stays strictly positive and SPD: it changes only the
-/// PCG trajectory, never the converged Newton step or the KKT certificate
-/// (PCG converges to the same `(H + S_λ)⁻¹ rhs` under any SPD preconditioner).
-/// Design docs sometimes call this the "triple-operator penalty
-/// preconditioner"; in code it is the single, unified preconditioner shared by
-/// all PCG callsites.
-///
-/// Callers in the PIRLS inner Newton PCG path feed the result as the diagonal
-/// rescale every CG iteration: PCG applies `M^{-1}` to residuals directly.
-/// Do not square-root or trace-normalize these entries, and do not apply a
-/// second preconditioner-side rescale to the returned Newton step.
+/// A metric entry, raised to the metric's resolution when it is not above it.
 pub(crate) fn positive_joint_diagonal_entry(value: f64, resolution_floor: f64) -> f64 {
     if value.is_finite() && value > resolution_floor {
         value
@@ -228,41 +94,27 @@ pub(crate) fn joint_metric_resolution_floor(diagonal: ArrayView1<'_, f64>) -> f6
     }
 }
 
+/// The positive diagonal metric of the penalized Hessian: `|diag(H)|` plus the absolute
+/// row sums of the penalty blocks, floored at its own resolution
+/// ([`joint_metric_resolution_floor`]). It is the trust-region metric and the
+/// conjugate-gradient preconditioner.
+///
+/// A negative diagonal of an observed Hessian is real curvature scale, so its magnitude
+/// enters. The row sum bounds the action of a penalty whose mass lies off its diagonal,
+/// as that of a high-order difference penalty does. `diag(S)` understates its scale,
+/// and conjugate gradients then crawl where the likelihood curvature vanishes (#715).
 pub(crate) fn joint_penalty_preconditioner_diag(
     base_diagonal: &Array1<f64>,
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
-    diagonal_ridge: f64,
     joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
 ) -> Array1<f64> {
     assert!(s_lambdas.len() <= ranges.len());
-    // This diagonal is both the PCG preconditioner and the trust-region metric,
-    // so it must be positive while preserving the magnitude of negative
-    // observed curvature.  Do the absolute-value conversion once at this
-    // shared boundary before adding the positive penalty scales.
     let mut diag = base_diagonal.mapv(f64::abs);
-    for (b, s_lambda) in s_lambdas.iter().enumerate() {
-        let (start, end) = ranges[b];
-        assert_eq!(s_lambda.nrows(), end - start);
-        assert_eq!(s_lambda.ncols(), end - start);
-        // Gershgorin radius: the absolute row-sum `Σ_j |S[i,j]|` of the penalty
-        // block, not just its diagonal `S[i,i]`. For an off-diagonal-dominant
-        // smooth penalty (high-order difference / thin-plate) this tracks the
-        // operator's true per-coordinate scale, where `S[i,i]` understates it.
-        // For SPD `S` the row-sum is `≥ |S[i,i]| = S[i,i]`, so the result still
-        // strictly dominates the plain-diagonal preconditioner and stays SPD.
-        for (local_idx, global_idx) in (start..end).enumerate() {
-            let row_abs_sum: f64 = s_lambda
-                .row(local_idx)
-                .iter()
-                .map(|value| value.abs())
-                .sum();
-            diag[global_idx] += row_abs_sum;
-        }
-    }
-    if diagonal_ridge > 0.0 {
-        for value in &mut diag {
-            *value += diagonal_ridge;
+    for (s_lambda, &(start, end)) in s_lambdas.iter().zip(ranges) {
+        assert_eq!(s_lambda.dim(), (end - start, end - start));
+        for (entry, row) in diag.slice_mut(s![start..end]).iter_mut().zip(s_lambda.rows()) {
+            *entry += row.iter().map(|value| value.abs()).sum::<f64>();
         }
     }
     if let Some(bundle) = joint_full_width
@@ -277,18 +129,11 @@ pub(crate) fn add_joint_penalty_to_matrix(
     matrix: &mut Array2<f64>,
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
-    diagonal_ridge: f64,
     joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
 ) {
-    for (b, s_lambda) in s_lambdas.iter().enumerate() {
-        let (start, end) = ranges[b];
+    for (s_lambda, &(start, end)) in s_lambdas.iter().zip(ranges) {
         let mut block = matrix.slice_mut(s![start..end, start..end]);
         block += s_lambda;
-    }
-    if diagonal_ridge > 0.0 {
-        for d in 0..matrix.nrows() {
-            matrix[[d, d]] += diagonal_ridge;
-        }
     }
     if let Some(bundle) = joint_full_width
         && !bundle.is_empty()
@@ -349,87 +194,9 @@ pub(crate) fn synchronized_states_from_flat_beta<
     Ok(synced)
 }
 
-/// Inf-norm of the penalized stationarity residual with valid KKT multipliers
-/// projected out at active linear constraints.
-///
-/// For a linearly constrained convex quadratic with constraints `Aβ ≥ b`,
-/// the KKT conditions at β̂ read
-///
-///   S·β̂ − ∇ℓ(β̂) = A_activeᵀ λ
-///   Aβ̂ − b ≥ 0
-///   λ ≥ 0
-///   λᵢ(Aᵢβ̂ − bᵢ) = 0
-///
-/// The residual component represented by nonnegative active multipliers is
-/// therefore not a convergence defect. This helper removes that normal-cone
-/// component before taking the inf-norm. Axis-aligned lower bounds are just a
-/// special case; coupled derivative-guard rows must use the same KKT geometry.
-///
-/// The active face is the tangent face at `beta` itself: a row is a
-/// multiplier candidate exactly when its scaled slack is within
-/// `ACTIVE_SET_WORKING_FACE_TOL` (the point-local rule of
-/// `gam_solve::active_set::project_stationarity_residual_on_constraint_set`).
-/// A slack row carries no multiplier: at `a_iᵀβ > b_i` a residual along
-/// `a_i` is descent the constraint does not block, so it stays in the
-/// certificate (#3513). There is one face rule for every caller, whatever
-/// QP provenance it has.
-pub(crate) fn projected_stationarity_inf_norm(
-    residual: &Array1<f64>,
-    beta: &Array1<f64>,
-    constraints: Option<&ConstraintSet>,
-) -> f64 {
-    assert_eq!(residual.len(), beta.len());
-    let raw_inf = residual.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let Some(constraints) = constraints else {
-        return raw_inf;
-    };
-    projected_linear_constraint_stationarity_inf_norm(residual, beta, constraints)
-        .unwrap_or(raw_inf)
-}
-
-pub(crate) fn projected_linear_constraint_stationarity_inf_norm(
-    residual: &Array1<f64>,
-    beta: &Array1<f64>,
-    constraints: &ConstraintSet,
-) -> Option<f64> {
-    let projected = projected_linear_constraint_stationarity_vector(residual, beta, constraints)?;
-    let primal_violation = linear_constraint_primal_violation(beta, constraints)?;
-    Some(
-        projected
-            .iter()
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()))
-            .max(primal_violation),
-    )
-}
-
-pub(crate) fn linear_constraint_primal_violation(
-    beta: &Array1<f64>,
-    constraints: &ConstraintSet,
-) -> Option<f64> {
-    if constraints.ncols() != beta.len() {
-        return None;
-    }
-    let values = constraints.values(beta.view()).ok()?;
-    let mut primal_violation = 0.0_f64;
-    for row in 0..constraints.nrows() {
-        let bound = constraints.bound(row).ok()?;
-        if bound == f64::NEG_INFINITY {
-            continue;
-        }
-        if !bound.is_finite() {
-            return None;
-        }
-        let slack = values[row] - bound;
-        if !slack.is_finite() {
-            return None;
-        }
-        primal_violation = primal_violation.max((-slack).max(0.0));
-    }
-    Some(primal_violation)
-}
-
-/// Stationarity residual with the tangent-face normal-cone component at
-/// `beta` removed; see `projected_stationarity_inf_norm` for the face rule.
+/// `residual` without the nonnegative multipliers of the rows of `constraints` tight at
+/// `beta`. A slack row carries no multiplier, so a residual along it stays (#3513).
+/// `None` when the projection cannot be certified.
 pub fn projected_linear_constraint_stationarity_vector(
     residual: &Array1<f64>,
     beta: &Array1<f64>,
@@ -446,6 +213,34 @@ pub fn projected_linear_constraint_stationarity_vector(
         &[],
     )
     .map(|(projected, _active)| projected)
+}
+
+/// The gradient `residual` of the penalized objective without the multipliers of each
+/// block's tight rows.
+///
+/// At a minimum over `Aβ ≥ b` that gradient is `Aᵀλ` with `λ ≥ 0` and `λᵢ(Aᵢβ − bᵢ) = 0`,
+/// so the part it removes is no convergence defect. A block whose projection fails keeps
+/// its raw gradient, which is the stricter reading (#1025).
+pub(crate) fn projected_stationarity(
+    mut residual: Array1<f64>,
+    states: &[ParameterBlockState],
+    block_constraints: &[Option<ConstraintSet>],
+) -> Array1<f64> {
+    let mut start = 0;
+    for (state, constraints) in states.iter().zip(block_constraints) {
+        let end = start + state.beta.len();
+        if let Some(constraints) = constraints
+            && let Some(projected) = projected_linear_constraint_stationarity_vector(
+                &residual.slice(s![start..end]).to_owned(),
+                &state.beta,
+                constraints,
+            )
+        {
+            residual.slice_mut(s![start..end]).assign(&projected);
+        }
+        start = end;
+    }
+    residual
 }
 
 /// The joint log-likelihood score `∇ℓ` that per-block working sets hold.
@@ -533,302 +328,14 @@ pub(crate) fn exact_newton_joint_gradient_from_eval(
     Ok(score)
 }
 
-pub(crate) fn exact_newton_joint_stationarity_inf_norm_from_gradient(
-    gradient: &Array1<f64>,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    s_lambdas: &[Array2<f64>],
-    block_constraints: &[Option<ConstraintSet>],
-    // gam#979: per-coordinate simple lower bounds (`f64::NEG_INFINITY` where
-    // unbounded, length = total joint p), from `extract_simple_lower_bounds` on
-    // the joint constraints. Used to project out the KKT multipliers of ACTIVE
-    // simple lower bounds — the box-bound analog of the linear-constraint
-    // projection that `projected_stationarity_inf_norm` already does. Without it
-    // the stationarity test on a `solve_quadratic_with_simple_lower_bounds`-
-    // constrained block (survival monotone baseline hazard, monotone smooths)
-    // reads the raw bound-multiplier mass (e.g. the 626 on `time_surface`) and
-    // mis-refuses a genuinely-optimal constrained iterate. `None` ⇒ no box path
-    // (byte-identical to the pre-fix / linear-constraint behaviour).
-    joint_lower_bounds: Option<&Array1<f64>>,
-    // gam#2612: `Σ_t λ_t (M⊗S_t)·β` — the full-width joint penalty's contribution,
-    // exactly as
-    // [`exact_newton_joint_projected_stationarity_vector_from_gradient`] already
-    // takes it. Without it this gate prices `S_perblock·β − ∇ℓ`, and a family
-    // whose smoothing rides ENTIRELY on the joint bundle has per-block
-    // `s_lambdas` identically zero, so the gate measures `−∇ℓ` — which at the
-    // penalized optimum IS `S_joint·β̂`. Measured on the penguins multinomial:
-    // the refusing residual and `‖S_joint·β̂‖∞` agree to seven significant
-    // figures (`3.356046e-1`), and the gate floors there from cycle 4 to 1199
-    // while the objective decrement sits three orders INSIDE its tolerance. The
-    // certificate was refusing a converged point because it was not measuring a
-    // residual at all. Same failure the `∇Φ` fold above this call site already
-    // fixes for the Jeffreys term. `None` ⇒ no joint penalty, byte-identical for
-    // every per-block-only family.
-    joint_penalty_score: Option<&Array1<f64>>,
-) -> Result<f64, CustomFamilyError> {
-    if states.len() != specs.len() || states.len() != s_lambdas.len() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: "exact-newton joint stationarity check from gradient: block dimension mismatch"
-                .to_string(),
-        });
-    }
-    if block_constraints.len() != states.len() {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "exact-newton joint stationarity check from gradient: constraint count mismatch, got {}, expected {}",
-            block_constraints.len(),
-            states.len()
-        ) });
-    }
-    let total_p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    if gradient.len() != total_p {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "exact-newton joint stationarity check from gradient: joint gradient length mismatch, got {}, expected {}",
-            gradient.len(),
-            total_p
-        ) });
-    }
-    if let Some(js) = joint_penalty_score
-        && js.len() != total_p
-    {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "exact-newton joint stationarity check from gradient: joint penalty score length mismatch, got {}, expected {}",
-            js.len(),
-            total_p
-        ) });
-    }
-
-    // The KKT projection:
-    // multipliers at active lower bounds are not convergence defects, so we
-    // measure only the free-set residual. See `projected_stationarity_inf_norm`
-    // for the tolerance choice and its parallel with `projected_gradient_norm`
-    // in `pirls.rs`. The linear-constraint face is the tangent face at the
-    // committed β, never a QP working set: a row the QP reported but the
-    // committed β leaves slack carries no multiplier there (#3513).
-    let mut inf_norm = 0.0_f64;
-    let mut offset = 0usize;
-    for b in 0..states.len() {
-        let width = specs[b].design.ncols();
-        let mut residual =
-            s_lambdas[b].dot(&states[b].beta) - gradient.slice(ndarray::s![offset..offset + width]);
-        if let Some(js) = joint_penalty_score {
-            residual += &js.slice(ndarray::s![offset..offset + width]);
-        }
-        // gam#979 box-bound (simple lower bound) KKT residual. `residual` here is
-        // the objective gradient `r = Sβ − ∇ℓ`. The correct stationarity measure
-        // for `β_j ≥ L_j` is the PROJECTED GRADIENT
-        //     pg_j = β_j − Π_{[L_j,∞)}(β_j − r_j) = β_j − max(L_j, β_j − r_j),
-        // which (a) is byte-identical to `r_j` on any coordinate whose gradient
-        // step stays feasible (interior, or a bound that wants to be left), and
-        // (b) collapses a VALID lower-bound multiplier to the mere distance to
-        // the bound: at `β_j = L_j + ε` with `r_j ≥ 0` (gradient pushing INTO the
-        // bound), `pg_j = min(r_j, ε) = ε → 0` as the (possibly damped) iterate
-        // reaches `L_j`. This is why the certificate no longer mis-reads the huge
-        // pushing-into-bound multiplier (the 626 on the survival monotone-hazard
-        // `time_surface` coeff pinned near its ≥0 bound) as a stationarity defect
-        // — the failure mode noted just above (slack-based detection missing a
-        // damped binding row at `β = L + ε` with ε over tol). The SIGN CHECK is
-        // INTRINSIC, not a separate slack test: a coordinate at its bound whose
-        // `r_j < 0` (wants to INCREASE β_j, i.e. LEAVE the bound) has `β_j − r_j >
-        // β_j ≥ L_j`, so `pg_j = r_j` is UNCHANGED and the cert still (correctly)
-        // refuses a non-optimal point. Blocks with no simple lower bound skip this
-        // and are byte-identical to before.
-        if let Some(lowers) = joint_lower_bounds {
-            for j in 0..width {
-                let lower = lowers[offset + j];
-                if !lower.is_finite() {
-                    continue;
-                }
-                let beta_j = states[b].beta[j];
-                residual[j] = beta_j - (beta_j - residual[j]).max(lower);
-            }
-        }
-        let block_inf = projected_stationarity_inf_norm(
-            &residual,
-            &states[b].beta,
-            block_constraints[b].as_ref(),
-        );
-        inf_norm = inf_norm.max(block_inf);
-        offset += width;
-    }
-    Ok(inf_norm)
-}
-
-pub(crate) fn exact_newton_joint_stationarity_vector_from_gradient(
-    gradient: &Array1<f64>,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    s_lambdas: &[Array2<f64>],
-) -> Result<Array1<f64>, CustomFamilyError> {
-    if states.len() != specs.len() || states.len() != s_lambdas.len() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: "exact-newton joint stationarity vector from gradient: block dimension mismatch"
-                .to_string(),
-        });
-    }
-    let total_p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    if gradient.len() != total_p {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "exact-newton joint stationarity vector from gradient: joint gradient length mismatch, got {}, expected {}",
-            gradient.len(),
-            total_p
-        ) });
-    }
-
-    let mut residual = Array1::<f64>::zeros(total_p);
-    let mut offset = 0usize;
-    for b in 0..states.len() {
-        let width = specs[b].design.ncols();
-        let start = offset;
-        let end = offset + width;
-        let block = s_lambdas[b].dot(&states[b].beta) - gradient.slice(ndarray::s![start..end]);
-        residual.slice_mut(ndarray::s![start..end]).assign(&block);
-        offset = end;
-    }
-    Ok(residual)
-}
-
-/// Compute `Σ_t λ_t (M⊗S_t) · β` — the full-width joint penalty's contribution
-/// to the penalized stationarity condition — from the active `BlockwiseFitOptions`
-/// joint-penalty bundle and the current block betas (stacked class-major).
-///
-/// Returns `None` when the options carry no joint penalty (every per-block-only
-/// family), so the KKT-residual path stays byte-identical there. gam#1587/#561:
-/// the multinomial centered penalty lives ONLY here, so without this term the
-/// inner KKT residual omits the penalty entirely.
-pub(crate) fn joint_penalty_stationarity_score(
-    options: &BlockwiseFitOptions,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-) -> Option<Array1<f64>> {
-    let bundle = options.joint_penalties.as_deref()?;
-    if bundle.is_empty() {
-        return None;
-    }
-    let total_p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-    let mut beta = Array1::<f64>::zeros(total_p);
-    let mut offset = 0usize;
-    for (spec, state) in specs.iter().zip(states.iter()) {
-        let width = spec.design.ncols();
-        if state.beta.len() == width && offset + width <= total_p {
-            beta.slice_mut(ndarray::s![offset..offset + width])
-                .assign(&state.beta);
-        }
-        offset += width;
-    }
-    let mut score = Array1::<f64>::zeros(total_p);
-    bundle.add_apply_into(beta.view(), &mut score);
-    Some(score)
-}
-
-pub(crate) fn exact_newton_joint_projected_stationarity_vector_from_gradient(
-    gradient: &Array1<f64>,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    s_lambdas: &[Array2<f64>],
-    block_constraints: &[Option<ConstraintSet>],
-    // gam#1587/#561: `Σ_t λ_t (M⊗S_t) · β` — the full-width joint penalty's
-    // contribution to the penalized stationarity condition, in stacked
-    // (class-major) coordinates over the whole `total_p` vector. Families whose
-    // smoothing rides entirely on a JOINT penalty (multinomial: per-block
-    // `s_lambdas` are empty) would otherwise report a KKT residual of
-    // `−gradient` — which at the penalized optimum equals `Sλ_joint·β̂ ≠ 0` — a
-    // large PHANTOM residual that (a) stops the inner solve from certifying on
-    // the raw residual (it falls back to the decrement certificate) and (b)
-    // drives a spurious IFT/KKT cost correction whose ρ-derivative desyncs the
-    // outer REML gradient. Adding this term makes the residual the true
-    // `∇penalized(β̂)`. `None` (no joint penalty) keeps every per-block-only
-    // family byte-identical.
-    joint_penalty_score: Option<&Array1<f64>>,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    if states.len() != specs.len()
-        || states.len() != s_lambdas.len()
-        || states.len() != block_constraints.len()
-    {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: "exact-newton projected stationarity vector from gradient: block dimension mismatch"
-                .to_string(),
-        });
-    }
-    let total_p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    if gradient.len() != total_p {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "exact-newton projected stationarity vector from gradient: joint gradient length mismatch, got {}, expected {}",
-            gradient.len(),
-            total_p
-        ) });
-    }
-    if let Some(js) = joint_penalty_score
-        && js.len() != total_p
-    {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "exact-newton projected stationarity vector from gradient: joint penalty score length mismatch, got {}, expected {}",
-            js.len(),
-            total_p
-        ) });
-    }
-
-    let mut residual = Array1::<f64>::zeros(total_p);
-    let mut offset = 0usize;
-    for b in 0..states.len() {
-        let width = specs[b].design.ncols();
-        let start = offset;
-        let end = offset + width;
-        let mut block = s_lambdas[b].dot(&states[b].beta) - gradient.slice(ndarray::s![start..end]);
-        if let Some(js) = joint_penalty_score {
-            block += &js.slice(ndarray::s![start..end]);
-        }
-        if let Some(constraints) = block_constraints[b].as_ref() {
-            match projected_linear_constraint_stationarity_vector(
-                &block,
-                &states[b].beta,
-                constraints,
-            ) {
-                Some(projected) => block = projected,
-                None => {
-                    // Cone projection can only SHRINK the residual (it removes
-                    // nonnegative multiplier mass on active rows), so a failed
-                    // projection degrades to the conservative unprojected
-                    // residual — the convergence test gets harder, never
-                    // easier — instead of rejecting the whole seed (#1025:
-                    // 'failed to project block 0' killed an otherwise-healthy
-                    // competing-risks seed outright).
-                    log::debug!(
-                        "exact-newton projected stationarity vector: cone projection failed \
-                         for block {b}; using the conservative unprojected residual"
-                    );
-                }
-            }
-        }
-        residual.slice_mut(ndarray::s![start..end]).assign(&block);
-        offset = end;
-    }
-    Ok(residual)
-}
-
-/// Build the free-space-projected KKT residual for the IFT correction.
-///
-/// The tangent-face normal cone at each block's β is projected out, so the
-/// returned vector lies in `range(I − P_normal_cone)`. The
-/// [`gam_solve::model_types::ProjectedKktResidual`] return type makes
-/// that invariant visible at every call site — callers cannot forget to
-/// project, and `reml/unified.rs` cannot accidentally accept an unprojected
-/// vector.
+/// The gradient `residual` of the penalized objective at a mode, projected
+/// ([`projected_stationarity`]) for the implicit-function correction.
 pub(crate) fn exact_newton_joint_kkt_residual_for_ift(
-    gradient: &Array1<f64>,
-    specs: &[ParameterBlockSpec],
+    residual: Array1<f64>,
     states: &[ParameterBlockState],
-    s_lambdas: &[Array2<f64>],
     block_constraints: &[Option<ConstraintSet>],
-    joint_penalty_score: Option<&Array1<f64>>,
 ) -> Result<ProjectedKktResidual, CustomFamilyError> {
-    let residual = exact_newton_joint_projected_stationarity_vector_from_gradient(
-        gradient,
-        states,
-        specs,
-        s_lambdas,
-        block_constraints,
-        joint_penalty_score,
-    )?;
+    let residual = projected_stationarity(residual, states, block_constraints);
     if let Some((index, value)) = residual.indexed_iter().find(|(_, value)| !value.is_finite()) {
         return Err(CustomFamilyError::NumericalFailure {
             reason: format!("the projected KKT residual has {value} at coefficient {index}"),
@@ -1682,7 +1189,6 @@ pub(crate) fn joint_penalty_subspace_trace_parts(
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
     total: usize,
-    hessian_diagonal_ridge: f64,
     // Pre-scaled outer-REML Jeffreys curvature (already multiplied by
     // `rho_curvature_scale` to live in the same scaled space as `s_lambdas`).
     // Folded into `M = H + Sλ (+ H_Φ)` so the projected logdet AND its trace
@@ -1714,7 +1220,7 @@ pub(crate) fn joint_penalty_subspace_trace_parts(
     // (The kernel itself no longer uses the Sλ eigenvectors: since #901 it is
     // the full spectral `M⁺`, built from M's own eigendecomposition below.)
     let mut s_lambda = Array2::<f64>::zeros((total, total));
-    add_joint_penalty_to_matrix(&mut s_lambda, ranges, s_lambdas, 0.0, None);
+    add_joint_penalty_to_matrix(&mut s_lambda, ranges, s_lambdas, None);
     if let Some(joint) = joint_penalty {
         s_lambda += joint;
     }
@@ -1779,7 +1285,7 @@ pub(crate) fn joint_penalty_subspace_trace_parts(
     let m_dense =
         materialize_joint_hessian_source(h_joint_unpen, total, "joint penalty subspace logdet")?;
     let mut m = m_dense;
-    add_joint_penalty_to_matrix(&mut m, ranges, s_lambdas, hessian_diagonal_ridge, None);
+    add_joint_penalty_to_matrix(&mut m, ranges, s_lambdas, None);
     if let Some(joint) = joint_penalty {
         m += joint;
     }

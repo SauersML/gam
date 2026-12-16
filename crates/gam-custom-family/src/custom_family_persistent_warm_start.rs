@@ -461,7 +461,6 @@ pub(crate) fn persistent_custom_family_key<F: CustomFamily + ?Sized>(
     hasher.write_f64(options.inner_tol);
     hasher.write_usize(options.outer_max_iter);
     hasher.write_f64(options.outer_tol);
-    hasher.write_f64(options.ridge_floor);
     hasher.write_bool(options.use_remlobjective);
     hasher.write_bool(options.use_outer_hessian);
     hasher.write_bool(options.compute_covariance);

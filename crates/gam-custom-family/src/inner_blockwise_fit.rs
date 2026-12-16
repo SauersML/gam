@@ -7,6 +7,7 @@ use super::*;
 
 mod exact_joint_fit;
 
+use crate::face_model::FaceModel;
 use exact_joint_fit::fit_exact_joint;
 
 /// The certified product requested from one coefficient solve.
@@ -175,7 +176,6 @@ fn assemble_true_joint_objective_hessian(
         &mut likelihood_hessian,
         ranges,
         s_lambdas,
-        0.0,
         joint_bundle,
     );
     match (hphi, completion) {
@@ -264,7 +264,6 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
         &likelihood_hessian.diag().to_owned(),
         ranges,
         s_lambdas,
-        0.0,
         joint_bundle,
     );
     let mut jeffreys_score: Option<Array1<f64>> = None;
@@ -310,7 +309,6 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
                     ranges,
                     s_lambdas,
                     &beta,
-                    0.0,
                     joint_bundle,
                 );
             if let Some(score) = jeffreys_score {
@@ -544,8 +542,9 @@ pub(crate) struct SimplifiedNewtonCorrections {
     /// `‖Δ̄¹‖`, the simplified correction at `x¹ = x⁰ + Δ⁰`: the gradient at `x¹`, the
     /// curvature frozen at `x⁰`.
     pub(crate) second_correction: f64,
-    /// The arithmetic resolution of `‖Δ⁰‖` and of `‖Δ̄¹‖`
-    /// ([`ExactNewtonBlockUpdater::update_step_with_resolution`]).
+    /// The length rounding alone can give `Δ⁰` and `Δ̄¹`: that of the solve
+    /// ([`FaceModel::step_resolution`])
+    /// and that of the iterate the step lands on.
     pub(crate) first_resolution: f64,
     pub(crate) second_resolution: f64,
     /// The block coefficients at `x¹`.
@@ -591,12 +590,32 @@ pub(crate) fn single_block_newton_region_probe_applies<
             .is_none_or(|bundle| bundle.is_empty())
 }
 
+/// The joint solver's model of a single block at `beta`, on the likelihood curvature `hessian`.
+fn single_block_model(
+    hessian: &SymmetricMatrix,
+    s_lambda: &Array2<f64>,
+    rhs: Array1<f64>,
+    beta: &Array1<f64>,
+    constraints: Option<&ConstraintSet>,
+) -> Result<FaceModel, CustomFamilyError> {
+    exact_newton_hessian_finite_check(hessian, 0)?;
+    let likelihood =
+        symmetrized_square_matrix(hessian.to_dense(), beta.len(), "single-block Newton model")?;
+    let metric = joint_penalty_preconditioner_diag(
+        &likelihood.diag().to_owned(),
+        &[(0, beta.len())],
+        std::slice::from_ref(s_lambda),
+        None,
+    );
+    FaceModel::new(likelihood + s_lambda, rhs, &metric, beta, constraints)
+}
+
 /// The Newton-region probe of a single-block coefficient solve at `predictor` (gam#2973).
 ///
 /// `Δ⁰` is the block's Newton step at `x⁰` and `Δ̄¹` is the same step at `x¹ = x⁰ + Δ⁰`
 /// with the exact-Newton curvature frozen at `x⁰`, which is Deuflhard's simplified correction.
-/// Both go through [`ExactNewtonBlockUpdater`]. A block that does not publish exact-Newton
-/// curvature has no frozen curvature to reuse and is refused.
+/// A block that does not publish exact-Newton curvature has no frozen curvature to reuse and is
+/// refused.
 pub(crate) fn single_block_simplified_newton_corrections<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -659,27 +678,28 @@ pub(crate) fn single_block_simplified_newton_corrections<
                 .to_string(),
         });
     };
-    let predictor_constraints = family.block_linear_constraints(&states, 0, spec)?;
-    let (first, first_resolution) = ExactNewtonBlockUpdater {
-        gradient: predictor_gradient,
-        hessian: frozen_hessian,
-    }
-    .update_step_with_resolution(
-        &BlockUpdateContext {
-            family,
-            states: &states,
-            spec,
-            block_idx: 0,
-            s_lambda: &s_lambda,
-            options,
-            linear_constraints: predictor_constraints.as_ref(),
-            cached_active_set: None,
-        },
-        &block_newton_rhs_rounding_band(spec, predictor_gradient, &s_lambda, &states[0].beta),
-    )?;
-    let x0 = states[0].beta.clone();
-    let x1 = family.post_update_block_beta(&states, 0, spec, first.beta_new_raw)?;
-    let first_correction = (&x1 - &x0).mapv(|value| value * value).sum().sqrt();
+    let correct = |gradient: &Array1<f64>,
+                   states: &[ParameterBlockState]|
+     -> Result<(Array1<f64>, f64, f64), CustomFamilyError> {
+        let beta = &states[0].beta;
+        let constraints = family.block_linear_constraints(states, 0, spec)?;
+        let model = single_block_model(
+            frozen_hessian,
+            &s_lambda,
+            gradient - &s_lambda.dot(beta),
+            beta,
+            constraints.as_ref(),
+        )?;
+        let landed = beta + &model.step(beta, constraints.as_ref(), f64::INFINITY)?;
+        let resolution = model.step_resolution(&block_newton_rhs_rounding_band(
+            spec, gradient, &s_lambda, beta,
+        )) + gam_linalg::roundoff::UNIT_ROUNDOFF * landed.dot(&landed).sqrt();
+        let next = family.post_update_block_beta(states, 0, spec, landed)?;
+        let correction = &next - beta;
+        let length = correction.dot(&correction).sqrt();
+        Ok((next, length, resolution))
+    };
+    let (x1, first_correction, first_resolution) = correct(predictor_gradient, &states)?;
     states[0].beta.assign(&x1);
     refresh_all_block_etas(family, specs, &mut states)?;
     let at_first = family.evaluate(&states)?;
@@ -694,26 +714,7 @@ pub(crate) fn single_block_simplified_newton_corrections<
                 .to_string(),
         });
     };
-    let first_constraints = family.block_linear_constraints(&states, 0, spec)?;
-    let (second, second_resolution) = ExactNewtonBlockUpdater {
-        gradient: first_gradient,
-        hessian: frozen_hessian,
-    }
-    .update_step_with_resolution(
-        &BlockUpdateContext {
-            family,
-            states: &states,
-            spec,
-            block_idx: 0,
-            s_lambda: &s_lambda,
-            options,
-            linear_constraints: first_constraints.as_ref(),
-            cached_active_set: first.active_set.as_deref(),
-        },
-        &block_newton_rhs_rounding_band(spec, first_gradient, &s_lambda, &x1),
-    )?;
-    let x2 = family.post_update_block_beta(&states, 0, spec, second.beta_new_raw)?;
-    let second_correction = (&x2 - &x1).mapv(|value| value * value).sum().sqrt();
+    let (_, second_correction, second_resolution) = correct(first_gradient, &states)?;
     Ok(SimplifiedNewtonCorrections {
         first_correction,
         second_correction,
@@ -730,11 +731,10 @@ pub(crate) fn single_block_simplified_newton_corrections<
 /// `curvature` is the exact-Newton working set the mode's own solve ended on, so `H` is the
 /// curvature that solve certified at `β̂`, and `S_λ` is the penalty at `from`, formed from the
 /// structural roots `S_k = R_kᵀR_k` the solve reads
-/// ([`crate::blockwise_solve::block_penalty_roots`]). The step is the block's update step
-/// ([`ExactNewtonBlockUpdater::step_for_rhs`]) with right-hand side
-/// `−Σ_k Δρ_k λ_k R_kᵀ(R_k β̂)`: the stabilized solve and the linear constraints are the ones the
-/// Newton-region test that judges the predictor uses, and on an active face the step is the
-/// face's one-sided tangent. Forming it needs no evaluation of the family and no outer pricing.
+/// ([`crate::blockwise_solve::block_penalty_roots`]). The step is that of the solver's own model
+/// with right-hand side `−Σ_k Δρ_k λ_k R_kᵀ(R_k β̂)` less the mode's multipliers, which hold
+/// its strictly active rows: a row is left only when the step pays for its multiplier. Forming it
+/// needs no evaluation of the family and no outer pricing.
 pub(crate) fn single_block_ift_predictor<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -743,7 +743,6 @@ pub(crate) fn single_block_ift_predictor<F: CustomFamily + Clone + Send + Sync +
     options: &BlockwiseFitOptions,
     mode_beta: &[Array1<f64>],
     curvature: &BlockWorkingSet,
-    active_set: Option<&[usize]>,
 ) -> Result<Vec<Array1<f64>>, CustomFamilyError> {
     if !single_block_newton_region_probe_applies(family, specs, options) {
         return Err(CustomFamilyError::UnsupportedConfiguration {
@@ -803,20 +802,22 @@ pub(crate) fn single_block_ift_predictor<F: CustomFamily + Clone + Send + Sync +
     states[0].beta.assign(mode_beta);
     refresh_all_block_etas(family, specs, &mut states)?;
     let constraints = family.block_linear_constraints(&states, 0, spec)?;
-    let step = ExactNewtonBlockUpdater { gradient, hessian }.step_for_rhs(
-        &BlockUpdateContext {
-            family,
-            states: &states,
-            spec,
-            block_idx: 0,
-            s_lambda: &s_lambda,
-            options,
-            linear_constraints: constraints.as_ref(),
-            cached_active_set: active_set,
-        },
-        tangent_rhs,
+    let stationarity = s_lambda.dot(mode_beta) - gradient;
+    let multipliers = &stationarity
+        - &projected_stationarity(
+            stationarity.clone(),
+            &states,
+            std::slice::from_ref(&constraints),
+        );
+    let model = single_block_model(
+        hessian,
+        &s_lambda,
+        tangent_rhs - multipliers,
+        mode_beta,
+        constraints.as_ref(),
     )?;
-    Ok(vec![family.post_update_block_beta(&states, 0, spec, step.beta_new_raw)?])
+    let landed = mode_beta + &model.step(mode_beta, constraints.as_ref(), f64::INFINITY)?;
+    Ok(vec![family.post_update_block_beta(&states, 0, spec, landed)?])
 }
 
 /// Refuse a workspace-source family whose declared dense joint curvature carries a

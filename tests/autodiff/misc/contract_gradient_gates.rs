@@ -475,7 +475,6 @@ fn custom_family_opts() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         inner_tol: 1e-10,
         ..BlockwiseFitOptions::default()
     }

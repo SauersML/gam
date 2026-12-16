@@ -539,7 +539,6 @@ fn exact_joint_quadratic_lamlgradient_matches_three_autodiff_engines() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
     let f_std = CoupledQuarticObjectiveFn::<f64>::new(center, quartic, beta2ridge);
@@ -613,7 +612,6 @@ fn exact_joint_quadratic_lamlgradient_respects_active_constraint_tangent_space()
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
     let f_std = ConstrainedExactObjectiveFn::<f64>::new(target, lower);
@@ -707,7 +705,6 @@ fn exact_joint_quadratic_lamlgradient_requires_joint_stationarity() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         inner_tol: 1e-3,
         ..BlockwiseFitOptions::default()
     };
@@ -805,7 +802,6 @@ fn exact_joint_quadratic_lamlhessian_matches_gradient_finite_difference() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
 

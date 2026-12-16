@@ -351,15 +351,15 @@ use ndarray::{Array1, Array2, array};
 
 #[test]
 pub(crate) fn joint_preconditioner_preserves_negative_observed_curvature_scale() {
-    let base_diagonal = array![-12.0, 3.0, 0.0];
+    let base_diagonal = array![-12.0, 3.0, 0.5];
     let penalty = array![[2.0, -1.0], [-1.0, 2.0]];
     let diagonal =
-        joint_penalty_preconditioner_diag(&base_diagonal, &[(0, 2), (2, 3)], &[penalty], 0.5, None);
+        joint_penalty_preconditioner_diag(&base_diagonal, &[(0, 2), (2, 3)], &[penalty], None);
 
-    // The penalty contributes its absolute row sum (3) to the first block;
-    // the ridge contributes 0.5 everywhere.  In particular, -12 is a
-    // magnitude-12 trust scale rather than a direction collapsed to the floor.
-    assert_eq!(diagonal, array![15.5, 6.5, 0.5]);
+    // The penalty contributes its absolute row sum (3) to the first block.
+    // In particular, -12 is a magnitude-12 trust scale rather than a direction
+    // collapsed to the floor.
+    assert_eq!(diagonal, array![15.0, 6.0, 0.5]);
 }
 
 /// The marker-free coupled-joint-Hessian gate (#727, #729) trusts a family
@@ -422,7 +422,6 @@ pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative()
         &ranges,
         &penalties,
         3,
-        0.0,
         None,
         None,
         None,
@@ -449,7 +448,6 @@ pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative()
         &ranges,
         &penalties,
         3,
-        0.0,
         None,
         None,
         None,
@@ -460,7 +458,6 @@ pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative()
         &ranges,
         &penalties,
         3,
-        0.0,
         None,
         None,
         None,
@@ -503,7 +500,6 @@ pub(crate) fn joint_penalty_subspace_refuses_an_indefinite_laplace_precision_330
         &ranges,
         &penalties,
         4,
-        0.0,
         None,
         None,
         None,
@@ -568,7 +564,6 @@ pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
         &ranges,
         &penalties,
         4,
-        0.0,
         None,
         None,
         None,
@@ -599,7 +594,6 @@ pub(crate) fn identity_face_tangent_reproduces_the_full_space_kernel_bit_for_bit
             &ranges,
             &penalties,
             3,
-            1e-9,
             Some(&hphi),
             None,
             tangent,
@@ -640,7 +634,6 @@ pub(crate) fn face_tangent_kernel_prices_and_differentiates_the_face_determinant
             &ranges,
             &penalties,
             3,
-            0.0,
             None,
             None,
             tangent,
@@ -808,7 +801,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         &ranges,
         std::slice::from_ref(&s_lambda),
         3,
-        0.0,
         None,
         None,
         None,
@@ -2530,11 +2522,11 @@ pub(crate) fn the_inner_prevalidation_refuses_a_non_finite_consumed_source_in_a_
     for (source_preference, refusal) in [
         (
             JointHessianSourcePreference::Dense,
-            "joint Newton inner prevalidation Hessian source: dense Hessian contains non-finite values",
+            "joint Newton Hessian source: dense Hessian contains non-finite values",
         ),
         (
             JointHessianSourcePreference::Operator,
-            "joint Newton inner prevalidation Hessian source: operator diagonal contains non-finite values",
+            "joint Newton Hessian source: operator diagonal contains non-finite values",
         ),
     ] {
         let family = declared_dense_quartic_family(false, true, source_preference);
@@ -4370,11 +4362,12 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_drive_profiled_outer_hes
 
 #[test]
 pub(crate) fn nonconverged_inner_refuses_profile_derivatives() {
-    let spec = default_diagonal_exact_hook_spec();
+    // One Newton step cannot reach the mode of a quartic.
+    let family = declared_dense_quartic_family(false, false, JointHessianSourcePreference::Dense);
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let result = evaluate_custom_family_joint_hyper(
-        &DefaultDiagonalExactHookFamily,
-        &[spec],
+        &family,
+        &declared_dense_quartic_specs(),
         &BlockwiseFitOptions {
             use_remlobjective: true,
             use_outer_hessian: true,
@@ -6007,40 +6000,6 @@ impl CustomFamily for OneBlockConstrainedNaNHessianFamily {
         }
         let a = array![[1.0]];
         let b = array![0.0];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct OneBlockConstrainedIndefiniteHessianFamily;
-
-impl CustomFamily for OneBlockConstrainedIndefiniteHessianFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        assert_states_finite(block_states, "indefinite-Hessian family evaluate");
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![-1.0],
-                hessian: SymmetricMatrix::Dense(array![[-1.0]]),
-            }],
-        })
-    }
-
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        if block_idx != 0 {
-            return Ok(None);
-        }
-        let a = array![[1.0]];
-        let b = array![1.0];
         assert_block_face(block_states, block_idx, block_spec, &a, &b);
         Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
             a,

@@ -245,14 +245,13 @@ pub(super) fn spectrum_decrement_resolution(
 ///
 /// A computed coordinate `r̂ⱼ = rⱼ + eⱼ` with `|eⱼ| ≤ bⱼ` is what any true residual
 /// within `bⱼ` of it could have produced. So the settlement measures
-/// `r′ⱼ = sign(r̂ⱼ)·(|r̂ⱼ| − bⱼ)₊` through the certificate's own KKT projection, by
-/// handing that projection the gradient that yields `r′`. If the projected `r′`
-/// meets the caller's target, a residual consistent with the arithmetic meets it,
-/// whatever the projection. The band enters per coordinate and never through a
+/// `r′ⱼ = sign(r̂ⱼ)·(|r̂ⱼ| − bⱼ)₊` through the certificate's own KKT projection. If
+/// the projected `r′` meets the caller's target, a residual consistent with the
+/// arithmetic meets it, whatever the projection. The band enters per coordinate and never through a
 /// norm, which would let one coordinate settle on another's rounding. `bⱼ` is the
 /// data term `γ_depth · Σ|products|ⱼ`, the error the row terms inherit from their
 /// predictors where the workspace measures it, the penalty product's band
-/// ([`penalty_rounding_bands`]), and the band of the Jeffreys score `kkt_gradient`
+/// ([`penalty_rounding_bands`]), and the band of the Jeffreys score `stationarity`
 /// carries at `states` (`jeffreys_score_band`, [`with_jeffreys_score_band`], #3345).
 /// It omits the rest of each row term's formation, so it can only fail to settle a
 /// state.
@@ -262,48 +261,29 @@ pub(super) fn spectrum_decrement_resolution(
 /// means the workspace measures nothing, and the caller keeps its residual.
 fn returned_mode_band_shrunk_residual(
     workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    kkt_gradient: &Array1<f64>,
+    stationarity: &Array1<f64>,
     states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
     s_lambdas: &[Array2<f64>],
     joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
     block_constraints: &[Option<ConstraintSet>],
-    joint_lower_bounds: Option<&Array1<f64>>,
     jeffreys_score_band: Option<&Array1<f64>>,
 ) -> Result<Option<f64>, CustomFamilyError> {
-    let total_p = kkt_gradient.len();
-    let Some(data_bands) = measured_gradient_rounding_bands(workspace, total_p)? else {
+    let Some(data_bands) = measured_gradient_rounding_bands(workspace, stationarity.len())? else {
         return Ok(None);
     };
-    let joint_score = joint_penalty_stationarity_score(options, specs, states);
-    let mut residual =
-        exact_newton_joint_stationarity_vector_from_gradient(kkt_gradient, states, specs, s_lambdas)?;
-    if let Some(score) = joint_score.as_ref() {
-        residual += score;
-    }
     let block_betas: Vec<&Array1<f64>> = states.iter().map(|state| &state.beta).collect();
     let bands = with_jeffreys_score_band(
         with_penalty_rounding_bands(data_bands, s_lambdas, &block_betas, joint_bundle)?,
         jeffreys_score_band,
     )?;
-    // The projection forms `r = Sβ − g + score`, so the gradient that yields `r′`
-    // is `g + (r̂ − r′)`.
-    let mut shrunk_gradient = kkt_gradient.clone();
-    for j in 0..total_p {
-        let shrunk = (residual[j].abs() - bands[j]).max(0.0).copysign(residual[j]);
-        shrunk_gradient[j] += residual[j] - shrunk;
-    }
-    exact_newton_joint_stationarity_inf_norm_from_gradient(
-        &shrunk_gradient,
+    let shrunk = ndarray::Zip::from(stationarity)
+        .and(&bands)
+        .map_collect(|&value, &band| (value.abs() - band).max(0.0).copysign(value));
+    Ok(Some(inf_norm(&projected_stationarity(
+        shrunk,
         states,
-        specs,
-        s_lambdas,
         block_constraints,
-        joint_lower_bounds,
-        joint_score.as_ref(),
-    )
-    .map(Some)
+    ))))
 }
 
 #[cfg(test)]
@@ -410,7 +390,7 @@ fn descending_ray_reading(
     }
     let delta = &beta_new_joint - &beta_old_joint;
     let s_beta =
-        apply_joint_block_penalty(ranges, s_lambdas, &beta_old_joint, 0.0, joint_bundle);
+        apply_joint_block_penalty(ranges, s_lambdas, &beta_old_joint, joint_bundle);
     let likelihood_slope: f64 = -grad_joint.dot(&delta);
     let block_penalty_slopes: Vec<f64> = ranges
         .iter()
@@ -638,8 +618,13 @@ enum Refusal {
     Feasibility = 3,
 }
 
+/// The largest magnitude in `values`, NaN when one is NaN.
 fn inf_norm(values: &Array1<f64>) -> f64 {
-    values.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()))
+    values
+        .iter()
+        .map(|value| value.abs())
+        .max_by(f64::total_cmp)
+        .unwrap_or(0.0)
 }
 
 /// How far `value` is above the `bound` it has to reach, at least one.
@@ -729,7 +714,6 @@ fn conjugate_gradient_step(
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
     joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-    ridge: f64,
     preconditioner: &Array1<f64>,
     rhs: &Array1<f64>,
     relative_tolerance: f64,
@@ -740,7 +724,7 @@ fn conjugate_gradient_step(
         gam_linalg::pcg::PcgAttempt::Only => JOINT_PCG_MAX_ITER_MULTIPLIER * rhs.len().max(1),
         gam_linalg::pcg::PcgAttempt::Budgeted { products } => {
             let Some(iterations) = condition.as_ref().and_then(|record| {
-                record.cg_iterations(preconditioner, ridge, relative_tolerance, products)
+                record.cg_iterations(preconditioner, relative_tolerance, products)
             }) else {
                 return Ok(None);
             };
@@ -755,7 +739,6 @@ fn conjugate_gradient_step(
                 source,
                 ranges,
                 s_lambdas,
-                ridge,
                 v,
                 out,
                 &mut scratch.borrow_mut(),
@@ -799,7 +782,8 @@ fn conjugate_gradient_step(
 }
 
 /// The likelihood curvature at `states`. The exact-Newton working sets of a separable
-/// likelihood already hold it, so such a family is not evaluated again.
+/// likelihood already hold it, so such a family is not evaluated again. The caller
+/// decides what a non-finite entry means: a refusal at the start, a stop later.
 fn joint_hessian_source_at<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -814,7 +798,7 @@ fn joint_hessian_source_at<F: CustomFamily + Clone + Send + Sync + 'static>(
             workspace,
             total_p,
             MaterializationIntent::InnerSolve,
-            "joint Newton inner exact-newton operator mismatch",
+            "joint Newton Hessian source",
         )?
         .ok_or_else(|| {
             CustomFamilyError::from(
@@ -833,35 +817,41 @@ fn joint_hessian_source_at<F: CustomFamily + Clone + Send + Sync + 'static>(
             })
             .collect::<Option<Vec<_>>>()
     });
-    let hessian = match blocks {
+    let square = |hessian: &Array2<f64>, width: usize| {
+        if hessian.dim() == (width, width) {
+            return Ok(());
+        }
+        Err(CustomFamilyError::DimensionMismatch {
+            reason: format!(
+                "joint Newton Hessian source: got {:?}, expected {width}x{width}",
+                hessian.dim()
+            ),
+        })
+    };
+    let mut hessian = match blocks {
         Some(blocks) => {
             let mut joint = Array2::<f64>::zeros((total_p, total_p));
             for (block, &(start, end)) in blocks.into_iter().zip(ranges) {
-                let block = symmetrized_square_matrix(
-                    block.to_dense(),
-                    end - start,
-                    "joint Newton block Hessian shape mismatch",
-                )?;
+                let block = block.to_dense();
+                square(&block, end - start)?;
                 joint
                     .slice_mut(s![start..end, start..end])
                     .assign(&block);
             }
             joint
         }
-        None => symmetrized_square_matrix(
-            family
-                .exact_newton_joint_hessian_with_specs(states, specs)?
-                .ok_or_else(|| CustomFamilyError::UnsupportedConfiguration {
-                    reason: "a likelihood that couples its blocks must supply its joint Hessian \
-                             (`exact_newton_joint_hessian` with `has_explicit_joint_hessian`); \
-                             one that does not couple them must declare \
-                             `likelihood_blocks_uncoupled`"
-                        .to_string(),
-                })?,
-            total_p,
-            "joint Newton inner exact-newton Hessian shape mismatch",
-        )?,
+        None => family
+            .exact_newton_joint_hessian_with_specs(states, specs)?
+            .ok_or_else(|| CustomFamilyError::UnsupportedConfiguration {
+                reason: "a likelihood that couples its blocks must supply its joint Hessian \
+                         (`exact_newton_joint_hessian` with `has_explicit_joint_hessian`); \
+                         one that does not couple them must declare \
+                         `likelihood_blocks_uncoupled`"
+                    .to_string(),
+            })?,
     };
+    square(&hessian, total_p)?;
+    symmetrize_dense_in_place(&mut hessian);
     Ok(JointHessianSource::Dense(hessian))
 }
 
@@ -993,10 +983,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // ---- the model at this iterate
         let block_constraints = collect_block_linear_constraints(family, &states, specs)?;
         let constraints = assemble_joint_linear_constraints(&block_constraints, &ranges, total_p)?;
-        let lower_bounds = constraints
-            .as_ref()
-            .and_then(|set| extract_simple_lower_bounds(set, total_p).ok().flatten())
-            .map(|bounds| bounds.lower_bounds);
         let beta = flatten_state_betas(&states, specs);
         let source = match hessian_source.take() {
             Some(source) => source,
@@ -1016,21 +1002,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             reason = Reason::NonFiniteCurvature { cycle };
             break;
         }
-        let ridge = stabilized_joint_solver_diagonal_ridge(
-            family,
-            &source,
-            &ranges,
-            &s_lambdas,
-            JOINT_TRACE_STABILITY_RIDGE,
-            options.ridge_floor,
-            joint_bundle,
-        );
         let diagonal = match &source {
             JointHessianSource::Dense(hessian) => hessian.diag().to_owned(),
             JointHessianSource::Operator { diagonal, .. } => diagonal.clone(),
         };
         let metric =
-            joint_penalty_preconditioner_diag(&diagonal, &ranges, &s_lambdas, ridge, joint_bundle);
+            joint_penalty_preconditioner_diag(&diagonal, &ranges, &s_lambdas, joint_bundle);
         // Off the conditioning gate the Jeffreys term is zero; the source shows it
         // without building the term.
         let basis = jeffreys_basis.as_ref().filter(|_| {
@@ -1062,17 +1039,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         };
         let objective = -log_likelihood + penalty.value - phi_here.phi;
         let penalty_score =
-            apply_joint_block_penalty(&ranges, &s_lambdas, &beta, 0.0, joint_bundle);
+            apply_joint_block_penalty(&ranges, &s_lambdas, &beta, joint_bundle);
         let rhs = &kkt_gradient - &penalty_score;
-        let residual = exact_newton_joint_stationarity_inf_norm_from_gradient(
-            &kkt_gradient,
-            &states,
-            specs,
-            &s_lambdas,
-            &block_constraints,
-            lower_bounds.as_ref(),
-            joint_penalty_stationarity_score(options, specs, &states).as_ref(),
-        )?;
+        let residual = inf_norm(&projected_stationarity(-&rhs, &states, &block_constraints));
         let gradient_inf = inf_norm(&gradient);
         let stationarity_scale = gradient_inf.max(inf_norm(&penalty_score));
         let rounding_band = {
@@ -1122,7 +1091,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 &ranges,
                 &s_lambdas,
                 joint_bundle,
-                ridge,
                 &metric,
                 &rhs,
                 joint_pcg_eisenstat_walker_forcing(
@@ -1144,7 +1112,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 &source,
                 &ranges,
                 &s_lambdas,
-                0.0,
                 delta,
                 &mut out,
                 &mut scratch,
@@ -1162,15 +1129,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 StepModel::Iterative { newton, cauchy }
             }
             None => {
-                if let Some(constraints) = constraints.as_ref() {
-                    check_linear_feasibility(&beta, constraints)?;
-                }
                 let mut hessian = materialize_joint_hessian_source(
                     &source,
                     total_p,
                     "joint Newton inner dense Hessian materialization",
                 )?;
-                add_joint_penalty_to_matrix(&mut hessian, &ranges, &s_lambdas, 0.0, joint_bundle);
+                add_joint_penalty_to_matrix(&mut hessian, &ranges, &s_lambdas, joint_bundle);
                 if let Some(jeffreys) = jeffreys.as_ref() {
                     hessian += &jeffreys.term.curvature;
                     hessian += &jeffreys.completion;
@@ -1222,14 +1186,11 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             {
                 let shrunk = returned_mode_band_shrunk_residual(
                     workspace.as_ref(),
-                    &kkt_gradient,
+                    &-&rhs,
                     &states,
-                    specs,
-                    options,
                     &s_lambdas,
                     joint_bundle,
                     &block_constraints,
-                    lower_bounds.as_ref(),
                     jeffreys
                         .as_ref()
                         .map(|jeffreys| &jeffreys.term.score_rounding_band),
@@ -1508,7 +1469,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         total_p,
     )
     .map(Arc::new);
-    let joint_score = joint_penalty_stationarity_score(options, specs, &states);
+    let stationarity = apply_joint_block_penalty(
+        &ranges,
+        &s_lambdas,
+        &flatten_state_betas(&states, specs),
+        joint_bundle,
+    ) - &kkt_gradient;
     let converged = certified.is_some();
     if let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
         resolvable_negative_curvature,
@@ -1542,33 +1508,14 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         }
         let active_rows: usize = active_sets.iter().flatten().map(Vec::len).sum();
         kkt_residual = Some(
-            exact_newton_joint_kkt_residual_for_ift(
-                &kkt_gradient,
-                specs,
-                &states,
-                &s_lambdas,
-                &block_constraints,
-                joint_score.as_ref(),
-            )?
-            .with_metadata(residual_tol, total_p.saturating_sub(active_rows)),
+            exact_newton_joint_kkt_residual_for_ift(stationarity, &states, &block_constraints)?
+                .with_metadata(residual_tol, total_p.saturating_sub(active_rows)),
         );
     } else {
-        let projected = exact_newton_joint_projected_stationarity_vector_from_gradient(
-            &kkt_gradient,
-            &states,
-            specs,
-            &s_lambdas,
-            &block_constraints,
-            joint_score.as_ref(),
-        )?;
+        let projected = projected_stationarity(stationarity, &states, &block_constraints);
         terminal_carrying_block = ranges
             .iter()
-            .map(|&(start, end)| {
-                projected
-                    .slice(s![start..end])
-                    .iter()
-                    .fold(0.0_f64, |acc, value| acc.max(value.abs()))
-            })
+            .map(|&(start, end)| inf_norm(&projected.slice(s![start..end]).to_owned()))
             .zip(specs)
             .max_by(|(left, _), (right, _)| left.total_cmp(right))
             .map(|(_, spec)| spec.name.clone());

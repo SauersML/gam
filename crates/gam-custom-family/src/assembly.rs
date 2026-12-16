@@ -1231,7 +1231,7 @@ pub(crate) fn joint_outer_evaluate(
             total,
             "joint exact-newton Hessian materialization",
         )?;
-        add_joint_penalty_to_matrix(&mut j_for_traces, ranges, &scaled_s_lambdas, 0.0, None);
+        add_joint_penalty_to_matrix(&mut j_for_traces, ranges, &scaled_s_lambdas, None);
         if let Some(joint) = scaled_joint_penalty.as_ref() {
             j_for_traces += joint;
         }
@@ -1306,7 +1306,6 @@ pub(crate) fn joint_outer_evaluate(
             ranges,
             &scaled_s_lambdas,
             total,
-            0.0,
             scaled_criterion_jeffreys.as_ref(),
             scaled_joint_penalty.as_ref(),
             face_tangent.as_ref(),
@@ -1632,7 +1631,6 @@ pub(crate) fn joint_outer_evaluate_efs(
             &mut j_for_traces,
             ranges,
             &scaled_s_lambdas,
-            0.0,
             None,
         );
         if let Some(joint) = scaled_joint_penalty.as_ref() {
@@ -1656,7 +1654,6 @@ pub(crate) fn joint_outer_evaluate_efs(
             ranges,
             &scaled_s_lambdas,
             total,
-            0.0,
             None,
             scaled_joint_penalty.as_ref(),
             if inner.cone_normalizer.is_some() {
@@ -2289,9 +2286,8 @@ pub(crate) fn refuse_efs_where_the_cone_normalizer_is_priced<F: CustomFamily + ?
 ///
 /// `F` is the objective the inner certificate measures: with the Jeffreys term armed it is
 /// `−ℓ + ½βᵀSβ − Φ`, so its stationarity is `∇ℓ + ∇Φ − Sβ = 0` off the active rows. The gradient
-/// is formed by the same functions that form the certificate's residual
-/// ([`exact_newton_joint_stationarity_vector_from_gradient`] and
-/// [`joint_penalty_stationarity_score`]) from the likelihood score plus `∇Φ`. Without `∇Φ` the
+/// is formed as the certificate's residual is, from the penalty's gradient
+/// ([`apply_joint_block_penalty`]) and the likelihood score plus `∇Φ`. Without `∇Φ` the
 /// normalizer reads `−∇Φ` as a KKT gradient at an unconstrained mode, where the evaluator takes
 /// the gradient to be stationary, so the criterion's gradient does not differentiate its value.
 /// The constraint system's ψ motion for a family that publishes it (gam#3171), assembled into
@@ -2476,11 +2472,12 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
     {
         certified_score += &grad_phi;
     }
-    let mut gradient =
-        exact_newton_joint_stationarity_vector_from_gradient(&certified_score, states, specs, &inner.s_lambdas)?;
-    if let Some(joint_score) = joint_penalty_stationarity_score(options, specs, states) {
-        gradient += &joint_score;
-    }
+    let gradient = apply_joint_block_penalty(
+        &ranges,
+        &inner.s_lambdas,
+        &flatten_state_betas(states, specs),
+        options.joint_penalties.as_deref(),
+    ) - &certified_score;
     let q = rows.len();
     let mut row_matrix = Array2::<f64>::zeros((q, total));
     for (index, row) in rows.into_iter().enumerate() {

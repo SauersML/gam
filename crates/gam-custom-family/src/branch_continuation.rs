@@ -61,7 +61,7 @@ pub(crate) struct NewtonRegionContraction {
     /// `‖Δ̄¹‖`, the simplified correction, with the curvature frozen at the predictor.
     pub(crate) second_correction: f64,
     /// The largest `‖Δ⁰‖` the rounding of its right-hand side and of the iterate it lands on can
-    /// produce ([`ExactNewtonBlockUpdater::update_step_with_resolution`]).
+    /// produce ([`FaceModel::step_resolution`](crate::face_model::FaceModel::step_resolution)).
     pub(crate) first_resolution: f64,
     /// The same for `‖Δ̄¹‖`.
     pub(crate) second_resolution: f64,
@@ -319,7 +319,6 @@ fn branch_predictor<F: CustomFamily + Clone + Send + Sync + 'static>(
         labeled_options.as_ref(),
         &certified.block_beta,
         curvature,
-        certified.active_sets.first().and_then(|set| set.as_deref()),
     )
     .map_err(BranchContinuationRefusal::Evaluation)?;
     Ok(ConstrainedWarmStart {

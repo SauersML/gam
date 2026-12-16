@@ -647,7 +647,7 @@ mod tests {
             // One data direction in three columns: a rank-one penalty cannot
             // cover the other two.
             let design = Array2::from_shape_fn((8, 3), |(row, column)| {
-                (row + 1) as f64 * if column == 0 { unit } else { 1.0 }
+                (row + 1) as f64 * if column == 0 { 2.0 * unit } else { 1.0 }
             });
             let ones = Array2::from_elem((3, 3), 1.0);
             let audit = audit_identifiability(&[penalized(design.clone(), &[ones])]).unwrap();

@@ -533,7 +533,6 @@ fn double_well_options() -> BlockwiseFitOptions {
         outer_max_iter: 50,
         outer_tol: 1e-8,
         rho_lower_bound: Some(-10.0),
-        ridge_floor: 1e-8,
         use_remlobjective: true,
         compute_covariance: false,
         use_outer_hessian: false,
@@ -1548,9 +1547,11 @@ fn the_shallow_branch_is_followed_to_its_fold_and_declines_past_it_2973() {
             // The branch is followed to its fold, to the arithmetic's resolution: the last certified
             // point is the closed-form fold in f64 (measured 0.9766625503626531 for both; the next
             // sub-step past it reads λ_min = −5.8e-9 and is refused as indefinite), and never past
-            // it.
+            // it. The corrector's own rounding places the fold within a few units in the last
+            // place of the closed form, so that much past it is the same point.
             assert!(
-                last_certified_rho[0] > 0.5 && last_certified_rho[0] <= rho_fold,
+                last_certified_rho[0] > 0.5
+                    && last_certified_rho[0] <= rho_fold + 16.0 * f64::EPSILON,
                 "the last certified point lies on the shallow branch between the start and the \
                  fold at {rho_fold}; got {}",
                 last_certified_rho[0]
@@ -1609,7 +1610,6 @@ fn the_ift_predictor_is_the_closed_form_tangent_2973() {
         &options,
         &certified.block_beta,
         curvature,
-        None,
     )
     .expect("the IFT predictor forms at a certified mode")[0][0];
     let lambda = 0.0_f64.exp();
@@ -1665,7 +1665,6 @@ fn the_ift_predictor_moves_along_the_solves_own_penalty_2973() {
         &options,
         std::slice::from_ref(&mode),
         &working_set,
-        None,
     )
     .expect("the IFT predictor forms at the closed-form mode")
     .remove(0);

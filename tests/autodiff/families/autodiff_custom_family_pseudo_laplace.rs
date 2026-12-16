@@ -219,7 +219,6 @@ fn exact_newton_pseudo_laplace_rhogradient_matches_num_dual_band() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
     let family = ScalarPseudoLaplaceRhoFamily { target: 1.4 };
@@ -293,7 +292,6 @@ fn exact_newton_pseudo_laplace_psigradient_matches_num_dual_band() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
     let psi_points = [-2.0, -0.7, 0.0, 0.5, 1.6];
@@ -384,7 +382,6 @@ fn pseudo_laplace_objective_keeps_full_logdet_term_1395() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
 

@@ -271,7 +271,6 @@ fn owed_1395_pseudo_laplace_psi_objective_keeps_full_logdet() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
 
@@ -339,7 +338,6 @@ fn owed_1395_pseudo_laplace_rho_objective_matches_closed_form() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
     let family = ScalarPseudoLaplaceRhoFamily { target: 1.4 };
@@ -532,7 +530,6 @@ fn owed_1395_wide_pseudo_laplace_rho_objective_matches_closed_form() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
 
@@ -588,7 +585,6 @@ fn owed_1395_wide_pseudo_laplace_rho_gradient_matches_num_dual() {
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         ..BlockwiseFitOptions::default()
     };
 

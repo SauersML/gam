@@ -730,7 +730,6 @@ pub(crate) fn inner_block_accepts_penalty_improving_step_even_if_loglik_drops() 
         outer_max_iter: 1,
         outer_tol: 1e-8,
         rho_lower_bound: Some(-10.0),
-        ridge_floor: 0.0,
         use_remlobjective: false,
         compute_covariance: false,
         use_outer_hessian: false,
@@ -781,7 +780,6 @@ pub(crate) fn outergradient_matches_finite_difference_for_one_block() {
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
-        ridge_floor: 1e-10,
         ..BlockwiseFitOptions::default()
     };
     let penalty_counts = vec![1usize];
@@ -869,7 +867,6 @@ pub(crate) fn outergradient_matches_finite_difference_with_active_inequality_fac
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
-        ridge_floor: 1e-10,
         ..BlockwiseFitOptions::default()
     };
     let penalty_counts = vec![1usize];
@@ -939,7 +936,6 @@ pub(crate) fn outergradient_matches_finite_difference_on_active_face_joint_exact
     let specs = vec![spec_for("face_a", 0.2), spec_for("face_b", -0.1)];
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
-        ridge_floor: 1e-10,
         ..BlockwiseFitOptions::default()
     };
     let penalty_counts = vec![1usize, 1];
@@ -1002,7 +998,6 @@ pub(crate) fn outergradient_prefers_joint_exact_pathwhen_available() {
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
-        ridge_floor: 1e-10,
         ..BlockwiseFitOptions::default()
     };
     let penalty_counts = vec![1usize];
@@ -1054,7 +1049,6 @@ pub(crate) fn innerfit_uses_joint_exact_path_for_multiblock_constraints() {
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
         inner_tol: 1e-10,
-        ridge_floor: 0.0,
         ..BlockwiseFitOptions::default()
     };
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
@@ -1109,7 +1103,6 @@ pub(crate) fn joint_newton_budget_exhaustion_refuses_coupled_exact_inner() {
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
         inner_tol: 1e-12,
-        ridge_floor: 0.0,
         ..BlockwiseFitOptions::default()
     };
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
@@ -1210,7 +1203,6 @@ pub(crate) fn bms_flex_marginal_slope_coupled_exact_inner_stall_is_deterministic
     let options = BlockwiseFitOptions {
         inner_max_cycles: DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
         inner_tol: 1e-12,
-        ridge_floor: 0.0,
         ..BlockwiseFitOptions::default()
     };
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
@@ -1271,7 +1263,6 @@ pub(crate) fn a_falling_objective_does_not_keep_a_flat_residual_running_gam979()
     let options = BlockwiseFitOptions {
         inner_max_cycles: DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
         inner_tol: 1e-12,
-        ridge_floor: 0.0,
         ..BlockwiseFitOptions::default()
     };
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
@@ -1347,7 +1338,6 @@ pub(crate) fn non_finite_curvature_exits_joint_newton_far_below_budget() {
     let options = BlockwiseFitOptions {
         inner_max_cycles: DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
         inner_tol: 1e-12,
-        ridge_floor: 0.0,
         ..BlockwiseFitOptions::default()
     };
     let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
@@ -1376,209 +1366,6 @@ pub(crate) fn non_finite_curvature_exits_joint_newton_far_below_budget() {
         !err.to_string().contains("exhausted the joint Newton budget"),
         "non-finite curvature must NOT consume the joint Newton budget: {err}"
     );
-}
-
-/// Independent derivation and direct numerical proof of the
-/// ρ ≈ 2 inner-PIRLS pathology pinned by the large-scale saturated-probit
-/// failure trace.
-///
-/// # Mechanism
-///
-/// Inner Newton on the penalized objective `f(β) = -ℓ(β) + ½βᵀSβ`
-/// uses two different ridge values:
-///   * **APPLY** path (`apply_joint_penalized_hessian_into`, called
-///     inside `joint_quadratic_predicted_reduction`) uses
-///     `joint_solver_diagonal_ridge`, which equals
-///     `joint_mode_diagonal_ridge + JOINT_TRACE_STABILITY_RIDGE +
-///     stabilizing_shift`, where the stabilizing shift is whatever
-///     positive quantity `stabilized_joint_solver_diagonal_ridge`
-///     adds to lift a negative-eigenvalue joint Hessian above the
-///     SPD floor.
-///   * **TRIAL OBJECTIVE** path (`BlockPenaltyRoots::value`) uses
-///     only `joint_mode_diagonal_ridge` (zero: no ridge enters the
-///     objective `f`), which does NOT include the stabilizing shift.
-///
-/// Let `Δ = joint_solver_diagonal_ridge - joint_mode_diagonal_ridge`
-/// (the gap between the SOLVE / APPLY matrix and the TRUE Hessian).
-/// For a Newton step `δ = (H_NLL + S + joint_solver_diagonal_ridge·I)⁻¹·rhs`,
-/// the Newton identity gives `δᵀ·H_used·δ = rhs·δ`, so:
-///
-///     predicted = rhs·δ − ½·δᵀ·H_used·δ = ½·rhs·δ
-///     actual    = rhs·δ − ½·δᵀ·H_true·δ
-///               = rhs·δ − ½·(δᵀ·H_used·δ − Δ·‖δ‖²)
-///               = ½·rhs·δ + ½·Δ·‖δ‖²
-///     ρ = actual / predicted = 1 + Δ·‖δ‖² / (rhs·δ)
-///
-/// When `δ ∈ null(H_true)` (e.g. the marginal-block cancellation
-/// direction from `marginal_block_hessian_cancels_in_saturated_regime`
-/// combined with an unpenalized direction in the smoothing penalty's
-/// null space), `H_true·δ = 0`, so `H_used·δ = Δ·δ` and therefore
-/// `rhs = Δ·δ`, giving `rhs·δ = Δ·‖δ‖²`. Substituting:
-///
-///     ρ = 1 + Δ·‖δ‖² / (Δ·‖δ‖²) = 2  EXACTLY.
-///
-/// This is independent of `Δ`, of the data size, and of `‖δ‖` — it
-/// is a structural consequence of "SOLVE/APPLY add a stabilizing
-/// shift that TRIAL OBJECTIVE doesn't see" combined with "Newton
-/// step lies in the null space of the true Hessian".
-///
-/// # Test
-///
-/// We construct a 2D synthetic case with H_NLL indefinite (one
-/// negative eigenvalue, mimicking the entry-survival concave term),
-/// `S = 0`, and `joint_mode_diagonal_ridge = 0` (no ridge enters the
-/// objective). The stabilizing
-/// shift lifts the negative eigenvalue to the SPD floor; the Newton
-/// step lies in the formerly-near-null direction; predicted and
-/// actual are computed by the exact same routines the inner solver
-/// uses; ρ comes out to exactly 2.0 to floating-point precision.
-#[test]
-pub(crate) fn ridge_stabilization_gap_produces_exact_rho_two_in_null_direction() {
-    // Synthetic 3D joint Hessian with the structure of the
-    // saturated-probit failure case at large scale:
-    //   - dim 0: indefinite contribution (eigenvalue −1) from the
-    //     concave entry-survival term `+w·log Φ(−η₀)`. This triggers
-    //     the SPD stabilizer in the solver.
-    //   - dim 1: positive contribution (+1) from a non-saturated
-    //     coefficient direction.
-    //   - dim 2: ZERO from the marginal-block Hessian cancellation
-    //     proven separately in `marginal_block_hessian_cancels_in_saturated_regime`.
-    //     This is the saturating direction that sits in null(H_true).
-    let h_nll = array![[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
-    let source = JointHessianSource::Dense(h_nll.clone());
-    let ranges = vec![(0, 3)];
-    // Smoothing penalty `S` is zero in the saturating direction
-    // (dim 2) — mirrors the duchon-smooth polynomial null space
-    // containing constants/linears.
-    let s_lambdas = vec![Array2::<f64>::zeros((3, 3))];
-
-    // Stabilized solver ridge: should add ~1.0 to lift the
-    // -1 eigenvalue to the SPD floor (~ridge_floor).
-    let base = JOINT_TRACE_STABILITY_RIDGE;
-    let ridge_floor = 1.0e-12_f64;
-    let joint_mode_diagonal_ridge = 0.0_f64; // policy: ridge NOT in objective
-    // `stabilized_joint_solver_diagonal_ridge` consults the family only
-    // for `use_exact_newton_strict_spd`, which defaults to false; we
-    // simulate that branch by computing the live PSD-penalized shift with
-    // the same source matrix.
-    let mut lhs = h_nll.clone();
-    add_joint_penalty_to_matrix(&mut lhs, &ranges, &s_lambdas, base, None);
-    let shift = exact_newton_stabilizing_shift_psd_penalized(&lhs, &lhs, ridge_floor)
-        .expect("indefinite Hessian must yield a positive stabilizing shift");
-    assert!(
-        shift > 0.9,
-        "shift should lift the -1 eigenvalue; got {shift}"
-    );
-    let joint_solver_diagonal_ridge = base + shift;
-    let big_delta = joint_solver_diagonal_ridge - joint_mode_diagonal_ridge;
-
-    // True Hessian (what TRIAL OBJECTIVE sees):
-    //   H_true = H_NLL + S + joint_mode_diagonal_ridge·I
-    //          = diag(-1, 1, 0)
-    //   ⇒ dim 2 is a null direction of H_true.
-    // Used Hessian (what SOLVE / APPLY uses):
-    //   H_used = H_NLL + S + joint_solver_diagonal_ridge·I
-    //          = diag(-1+Δ, 1+Δ, Δ)   where Δ ≈ 1.0
-    //   ⇒ dim 2 has curvature Δ (purely from the stabilizing shift,
-    //     which fires because dim 0 is negative).
-    // rhs aimed entirely in dim 2 puts the Newton step in null(H_true).
-    let rhs = array![0.0_f64, 0.0, 1.0];
-    let h_used_22 = 0.0 + joint_solver_diagonal_ridge;
-    let delta = array![0.0, 0.0, rhs[2] / h_used_22];
-
-    // Compute hpen_delta via the SAME helper the inner solver uses.
-    let mut hpen_delta = Array1::<f64>::zeros(3);
-    apply_joint_penalized_hessian_into(
-        &source,
-        &ranges,
-        &s_lambdas,
-        joint_solver_diagonal_ridge,
-        &delta,
-        &mut hpen_delta,
-        &mut Array1::<f64>::zeros(delta.len()),
-        None,
-    )
-    .expect("apply joint penalized hessian must succeed");
-
-    // Predicted = the exact formula the inner solver uses.
-    let predicted = joint_quadratic_predicted_reduction(&rhs, &hpen_delta, &delta);
-
-    // Actual (true) reduction: f(β=0) − f(β+δ) for the true objective
-    //   f(β) = ½·βᵀ·H_NLL·β + ½·βᵀ·S·β + ½·joint_mode_diagonal_ridge·‖β‖² + bᵀ·β
-    // taking β_start = 0 and using the Newton identity for the truth:
-    //   actual = rhs·δ − ½·δᵀ·H_true·δ
-    // where H_true = H_NLL + S + joint_mode_diagonal_ridge·I.
-    let mut h_true_delta = Array1::<f64>::zeros(3);
-    apply_joint_penalized_hessian_into(
-        &source,
-        &ranges,
-        &s_lambdas,
-        joint_mode_diagonal_ridge,
-        &delta,
-        &mut h_true_delta,
-        &mut Array1::<f64>::zeros(delta.len()),
-        None,
-    )
-    .expect("apply true (un-stabilized) hessian must succeed");
-    let actual = rhs.dot(&delta) - 0.5 * delta.dot(&h_true_delta);
-
-    let rho = actual / predicted;
-
-    // ρ must be EXACTLY 2 to floating-point precision (not just "close to 2").
-    // This is the structural fingerprint of the SOLVE/APPLY-vs-OBJECTIVE
-    // ridge-stabilization gap in the saturated regime.
-    assert!(
-        (rho - 2.0).abs() <= 1e-10,
-        "ρ should be EXACTLY 2 when Newton step lies in null(H_true) with stabilizing-shift gap; got {rho}",
-    );
-
-    // Sanity: the identity rhs·δ = Δ·‖δ‖² must hold (this is the
-    // mathematical core of why ρ = 2 specifically and not 1.5 or 3).
-    let rhs_dot_delta = rhs.dot(&delta);
-    let delta_sq_times_big_delta = big_delta * delta.dot(&delta);
-    assert!(
-        (rhs_dot_delta - delta_sq_times_big_delta).abs() <= 1e-10 * rhs_dot_delta.abs(),
-        "Newton-identity null-space condition: rhs·δ ({rhs_dot_delta}) should equal Δ·‖δ‖² ({delta_sq_times_big_delta})",
-    );
-
-    // And ρ = 2 holds AT ALL MAGNITUDES of δ — verify by scaling rhs:
-    for scale in [0.001_f64, 0.029, 1.0, 988.0] {
-        let scaled_rhs = &rhs * scale;
-        let scaled_delta = &delta * scale;
-        let mut scaled_hpen = Array1::<f64>::zeros(3);
-        apply_joint_penalized_hessian_into(
-            &source,
-            &ranges,
-            &s_lambdas,
-            joint_solver_diagonal_ridge,
-            &scaled_delta,
-            &mut scaled_hpen,
-            &mut Array1::<f64>::zeros(scaled_delta.len()),
-            None,
-        )
-        .expect("apply scaled");
-        let scaled_predicted =
-            joint_quadratic_predicted_reduction(&scaled_rhs, &scaled_hpen, &scaled_delta);
-        let mut scaled_h_true_delta = Array1::<f64>::zeros(3);
-        apply_joint_penalized_hessian_into(
-            &source,
-            &ranges,
-            &s_lambdas,
-            joint_mode_diagonal_ridge,
-            &scaled_delta,
-            &mut scaled_h_true_delta,
-            &mut Array1::<f64>::zeros(scaled_delta.len()),
-            None,
-        )
-        .expect("apply scaled true");
-        let scaled_actual =
-            scaled_rhs.dot(&scaled_delta) - 0.5 * scaled_delta.dot(&scaled_h_true_delta);
-        let scaled_rho = scaled_actual / scaled_predicted;
-        assert!(
-            (scaled_rho - 2.0).abs() <= 1e-10,
-            "ρ invariance under step rescaling broke at scale {scale}: got {scaled_rho}",
-        );
-    }
 }
 
 /// gam#2719. `α = 0` — a constraint row ACTIVE at the current iterate with the
@@ -1735,226 +1522,6 @@ pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
 /// the witness fit re-derived the same zero.
 const JOINT_TRUST_MAX_ATTEMPTS_FOR_TEST: usize = 24;
 
-/// gam#979 (per-block exact-Newton arm; the bernoulli marginal-slope binary
-/// path). The per-block left-hand side is `lhs = H_data + S` with `S ⪰ 0` an
-/// over-smoothed block penalty. A naive Gershgorin bound on the *penalized*
-/// matrix `lhs` (computed inline below) reads a spurious huge-negative `λ_min`
-/// because `S`'s large off-diagonals are balanced by equally large diagonals →
-/// adds a giant ridge → collapses every per-block Newton step (the survival-hang
-/// fingerprint). The PSD-penalized variant
-/// [`stabilize_exact_newton_penalized_lhs_in_place`] must bound the shift by the
-/// DATA Hessian's curvature (`exact_newton_stabilizing_shift_psd_penalized`)
-/// instead, leaving the step well-scaled.
-#[test]
-pub(crate) fn per_block_penalized_shift_stays_data_scaled_under_oversmoothed_penalty() {
-    // Data Hessian with one NEGATIVE eigenvalue along (1,−1,0) (the concave
-    // entry-survival term makes the per-block data Hessian indefinite away from
-    // the optimum). Crucially that negative direction lies in `ker(S)` of the
-    // over-smoothed penalty below, so the penalty does NOT lift it — the
-    // penalized matrix `lhs` stays genuinely indefinite, the no-shift Cholesky
-    // FAILS, and the shift branch (with its Gershgorin bound) actually runs. On
-    // a PD matrix the shared fast path returns `None` before Gershgorin is ever
-    // consulted, which is exactly why the bug only bites an indefinite cycle.
-    //
-    // `h_data = I − 1.4·(1,−1,0)(1,−1,0)ᵀ/2`: eigenvalue 1 − 1.4 = −0.4 along
-    // (1,−1,0)/√2, +1.0 on the orthogonal complement (curvature scale ≈ 1).
-    let h_data = array![
-        [1.0 - 0.7, 0.7, 0.0],
-        [0.7, 1.0 - 0.7, 0.0],
-        [0.0, 0.0, 1.0],
-    ];
-
-    // Heavily over-smoothed PSD penalty: a rank-1 `λ·vvᵀ` with `v = (1,1,1)` and
-    // `λ ≈ 1e7`. It is PSD (single eigenvalue 3λ along (1,1,1); zero on the
-    // orthogonal complement, which CONTAINS the data's negative direction
-    // (1,−1,0)). Its large off-diagonals `λ·v_i v_j` are balanced by equally
-    // large diagonals `λ·v_i²`, so the matrix is exactly PSD — but the per-row
-    // Gershgorin `diag − radius = λ(v_i² − v_i·Σ_{j≠i}|v_j|) = λ(1 − 2) = −λ` is
-    // hugely negative. This is the exact shape that fools plain Gershgorin into
-    // reading a spurious ~−λ `λ_min` even though `S` adds NO indefiniteness.
-    let lam = 1.0e7_f64;
-    let s = &array![[1.0_f64, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0],] * lam;
-
-    let lhs = &h_data + &s;
-
-    // Sanity: the penalized matrix is genuinely indefinite (Cholesky fails), so
-    // the shift branch runs rather than the PD fast path.
-    assert!(
-        lhs.cholesky(Side::Lower).is_err(),
-        "penalized lhs must stay indefinite along ker(S) ∋ (1,−1,0) so the shift branch engages"
-    );
-
-    let ridge_floor = 1.0e-12_f64;
-
-    // ── Naive penalized-Gershgorin shift (the bug) ──────────────────────────
-    // Gershgorin lower bound on the PENALIZED matrix `lhs = H_data + S`:
-    //   min_i (lhs_ii − Σ_{j≠i} |lhs_ij|).
-    // The over-smoothed `S` drives this hugely negative (~−2λ), so the lifting
-    // shift `floor − g` is ~λ-scale — the spurious ridge that froze the survival
-    // per-block Newton. We compute it directly here (rather than via the now
-    // deleted plain-Gershgorin wrapper) so the contrast is explicit and the
-    // test does not depend on the data-bounded fast path's Cholesky outcome.
-    let p = lhs.nrows();
-    let naive_gershgorin_min = (0..p)
-        .map(|i| {
-            let radius: f64 = (0..p).filter(|&j| j != i).map(|j| lhs[[i, j]].abs()).sum();
-            lhs[[i, i]] - radius
-        })
-        .fold(f64::INFINITY, f64::min);
-    assert!(
-        naive_gershgorin_min < -1.0e6,
-        "over-smoothed penalty must make the naive penalized-Gershgorin bound spuriously huge-negative; got {naive_gershgorin_min:.3e}"
-    );
-    let naive_shift = ridge_floor.max(1e-15) - naive_gershgorin_min;
-    assert!(
-        naive_shift > 1.0e6,
-        "naive penalized-Gershgorin shift should read the spurious ~λ ridge; got {naive_shift:.3e}",
-    );
-
-    // ── PSD-penalized shift (the fix): Gershgorin bounded by the data Hessian.
-    let psd_shift =
-        exact_newton_stabilizing_shift_psd_penalized(&lhs, &h_data, ridge_floor).unwrap_or(0.0);
-
-    // The data Hessian's most-negative eigenvalue is −0.4, so the data-bounded
-    // shift stays O(data scale) (a few units), NOT the ~1e7 penalty scale.
-    assert!(
-        psd_shift < 10.0,
-        "PSD-penalized shift must stay O(data scale), NOT the ~{lam:.0e} penalty scale; got {psd_shift:.3e}",
-    );
-    // And it must lift the genuine data indefiniteness (it is positive).
-    assert!(
-        psd_shift > 0.0,
-        "PSD-penalized shift must still lift the data Hessian's negative eigenvalue; got {psd_shift:.3e}"
-    );
-    // Concretely: the data-bounded shift is ≥ 5 orders of magnitude smaller than
-    // the spurious naive one.
-    assert!(
-        psd_shift * 1.0e5 < naive_shift,
-        "PSD-penalized shift ({psd_shift:.3e}) must be ≥1e5× smaller than the spurious naive shift ({naive_shift:.3e})",
-    );
-
-    // And the shift restores positive (semi)definiteness: by Weyl,
-    // `λ_min(lhs + δI) ≥ λ_min(H_data) + δ ≥ λ_min(H_data) − gershgorin_min(H_data) ≥ 0`,
-    // because `λ_min(H_data) ≥ gershgorin_min(H_data)`. So the shift covers the
-    // data Hessian's most-negative eigenvalue. Verify the data-Gershgorin bound
-    // the shift is built from is at least as negative as `H_data`'s true λ_min,
-    // and that `lhs + (δ + margin)·I` is PD (the floor makes the borderline
-    // λ_min = 0 case strictly PD downstream; we add a tiny margin here so the
-    // numerical Cholesky is unambiguous).
-    let data_gershgorin_min = (0..p)
-        .map(|i| {
-            let radius: f64 = (0..p)
-                .filter(|&j| j != i)
-                .map(|j| h_data[[i, j]].abs())
-                .sum();
-            h_data[[i, i]] - radius
-        })
-        .fold(f64::INFINITY, f64::min);
-    assert!(
-        psd_shift >= -data_gershgorin_min - 1e-9,
-        "PSD-penalized shift ({psd_shift:.3e}) must cover the data-Gershgorin bound ({data_gershgorin_min:.3e})"
-    );
-    let mut stabilized = lhs.clone();
-    for d in 0..stabilized.nrows() {
-        stabilized[[d, d]] += psd_shift + 1e-6;
-    }
-    assert!(
-        stabilized.cholesky(Side::Lower).is_ok(),
-        "stabilized penalized lhs must be PD after the PSD-penalized shift",
-    );
-}
-
-/// gam#3660. The stabilizing shift is the minimal PD shift `δ* = −λ_min` to the
-/// Cholesky certificate's own resolution `floor`, not to a fixed fraction of the
-/// Gershgorin bracket. The fixture is barely indefinite (`λ_min = −1e-6`) with
-/// dense O(1) coupling: `A = Q·diag(1, 1, −1e-6)·Qᵀ` with the Householder
-/// reflector `Q = I − (2/3)·11ᵀ`. Its Gershgorin bound is `−0.111`, so a fixed 12
-/// halvings of that bracket return about `2.7e-5`, 27 times `δ*`.
-#[test]
-pub(crate) fn stabilizing_shift_resolves_barely_indefinite_hessian_to_the_pivot_floor_3660() {
-    let lambda_min = -1.0e-6_f64;
-    let q = Array2::<f64>::eye(3) - Array2::<f64>::from_elem((3, 3), 2.0 / 3.0);
-    let d = Array2::from_diag(&array![1.0_f64, 1.0, lambda_min]);
-    let a = q.dot(&d).dot(&q.t());
-    let gershgorin_min = (0..3)
-        .map(|i| {
-            let radius: f64 = (0..3).filter(|&j| j != i).map(|j| a[[i, j]].abs()).sum();
-            a[[i, i]] - radius
-        })
-        .fold(f64::INFINITY, f64::min);
-    assert!(
-        gershgorin_min < -0.1,
-        "the fixture's Gershgorin bracket must be O(1) loose; got {gershgorin_min:.3e}"
-    );
-    let ridge_floor = 1.0e-12_f64;
-    let max_diagonal = (0..3).fold(0.0_f64, |m, i| m.max(a[[i, i]].abs()));
-    let floor = ridge_floor.max(gam_linalg::roundoff::accumulation_growth(4) * max_diagonal);
-
-    let shift = exact_newton_stabilizing_shift_psd_penalized(&a, &a, ridge_floor)
-        .expect("an indefinite Hessian must get a stabilizing shift");
-
-    let delta_star = -lambda_min;
-    // The eigenvalues of the assembled `a` differ from `diag` by rounding of
-    // order `ε·‖a‖`, far below `floor`.
-    let rounding = 16.0 * f64::EPSILON;
-    assert!(
-        shift >= delta_star + floor - 2.0 * floor - rounding,
-        "the shift must lift λ_min = {lambda_min:.1e}; got {shift:.6e}"
-    );
-    assert!(
-        shift <= delta_star + 3.0 * floor + rounding,
-        "the shift must be the minimal PD shift {delta_star:.1e} to within 3·floor = {:.1e}; got {shift:.6e} ({:.1}×δ*)",
-        3.0 * floor,
-        shift / delta_star
-    );
-    let mut shifted = a.clone();
-    for i in 0..3 {
-        shifted[[i, i]] += shift;
-    }
-    assert!(
-        shifted.cholesky(Side::Lower).is_ok(),
-        "the shifted Hessian must be Cholesky-factorable"
-    );
-}
-
-#[test]
-pub(crate) fn joint_solver_ridge_stabilizes_dense_indefinite_coupled_hessian() {
-    let family = TwoBlockJointConstrainedFamily { coupling: 2.0 };
-    let source = JointHessianSource::Dense(array![[1.0, 2.0], [2.0, 1.0]]);
-    let ranges = vec![(0, 1), (1, 2)];
-    let s_lambdas = vec![Array2::zeros((1, 1)), Array2::zeros((1, 1))];
-    let ridge = stabilized_joint_solver_diagonal_ridge(
-        &family,
-        &source,
-        &ranges,
-        &s_lambdas,
-        JOINT_TRACE_STABILITY_RIDGE,
-        1e-12,
-        None,
-    );
-
-    assert!(
-        ridge > 1.0,
-        "dense joint solver ridge should lift the negative eigenvalue; got {ridge}"
-    );
-    let mut stabilized = match source {
-        JointHessianSource::Dense(matrix) => matrix,
-        JointHessianSource::Operator { .. } => {
-            panic!("dense joint solver fixture must use a dense Hessian source")
-        }
-    };
-    add_joint_penalty_to_matrix(&mut stabilized, &ranges, &s_lambdas, ridge, None);
-    let min_eval = 0.5
-        * (stabilized[[0, 0]] + stabilized[[1, 1]]
-            - ((stabilized[[0, 0]] - stabilized[[1, 1]]).powi(2)
-                + 4.0 * stabilized[[0, 1]].powi(2))
-            .sqrt());
-    assert!(
-        min_eval > 0.0,
-        "stabilized dense joint Hessian should be SPD; min_eval={min_eval}"
-    );
-}
-
 #[test]
 pub(crate) fn outergradient_uses_joint_surrogate_formultiblock_diagonal_family() {
     let spec0 = ParameterBlockSpec {
@@ -1991,7 +1558,6 @@ pub(crate) fn outergradient_uses_joint_surrogate_formultiblock_diagonal_family()
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
-        ridge_floor: 1e-10,
         outer_max_iter: 1,
         ..BlockwiseFitOptions::default()
     };
@@ -2030,7 +1596,6 @@ pub(crate) fn exact_newton_pseudo_laplace_objective_uses_logdet_h_without_logdet
     };
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
-        ridge_floor: 0.0,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
@@ -2142,7 +1707,7 @@ pub(crate) fn pseudo_laplace_exact_newton_rejects_indefinite_hessian() {
             )
             .to_string();
     assert!(
-        err.contains("indefinite") || err.contains("below -tol"),
+        err.contains("resolvable_negative_curvature=true"),
         "rejection error should name the indefiniteness; got: {err}",
     );
 }
@@ -2443,82 +2008,6 @@ pub(crate) fn exact_newton_block_enforces_linear_constraints() {
         beta > constrained.mode[0],
         "a lower-truncated posterior mean must lie strictly above its boundary mode",
     );
-}
-
-#[test]
-pub(crate) fn extract_simple_lower_bounds_accepts_axis_aligned_rows() {
-    let constraints = ConstraintSet::Dense(LinearInequalityConstraints {
-        a: array![[1.0, 0.0], [0.0, 2.0], [3.0, 0.0]],
-        b: array![0.25, 1.0, 1.5],
-    });
-    let bounds = extract_simple_lower_bounds(&constraints, 2)
-        .expect("lower-bound extraction should succeed")
-        .expect("axis-aligned rows should map to lower bounds");
-    assert_relative_eq!(bounds.lower_bounds[0], 0.5, epsilon = 1e-12);
-    assert_relative_eq!(bounds.lower_bounds[1], 0.5, epsilon = 1e-12);
-    assert_eq!(bounds.coeff_to_row, vec![Some(2), Some(1)]);
-}
-
-#[test]
-pub(crate) fn extract_simple_lower_bounds_rejects_coupled_rows() {
-    let constraints = ConstraintSet::Dense(LinearInequalityConstraints {
-        a: array![[1.0, 1.0]],
-        b: array![0.0],
-    });
-    assert!(
-        extract_simple_lower_bounds(&constraints, 2)
-            .expect("lower-bound extraction should not error on valid shapes")
-            .is_none(),
-        "coupled rows must stay on the generic linear-constraint path"
-    );
-}
-
-#[test]
-pub(crate) fn constrained_exact_newton_indefinite_hessian_uses_stabilized_delta_solve() {
-    let spec = ParameterBlockSpec {
-        name: "exact_block".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: Some(array![1.5]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-    let states = vec![ParameterBlockState {
-        beta: array![1.5],
-        eta: array![1.5],
-    }];
-    let constraints = ConstraintSet::Dense(LinearInequalityConstraints {
-        a: array![[1.0]],
-        b: array![1.0],
-    });
-    let hessian = SymmetricMatrix::Dense(array![[-1.0]]);
-    let updater = ExactNewtonBlockUpdater {
-        gradient: &array![-1.0],
-        hessian: &hessian,
-    };
-    let s_lambda = Array2::zeros((1, 1));
-    let update = updater
-        .update_step_with_resolution(
-            &BlockUpdateContext {
-                family: &OneBlockConstrainedIndefiniteHessianFamily,
-                states: &states,
-                spec: &spec,
-                block_idx: 0,
-                s_lambda: &s_lambda,
-                options: &BlockwiseFitOptions::default(),
-                linear_constraints: Some(&constraints),
-                cached_active_set: None,
-            },
-            &array![0.0],
-        )
-        .expect("indefinite constrained exact-newton update should be stabilized");
-    assert_relative_eq!(update.0.beta_new_raw[0], 1.0, epsilon = 1e-12);
-    assert_eq!(update.0.active_set, Some(vec![0]));
 }
 
 #[test]
@@ -2865,17 +2354,10 @@ pub(crate) fn rank_reduce_preserves_full_rank_matrix() {
     assert_eq!(total_constraint_ids, 2);
 }
 
-/// gam#1088 fail-loudly contract, constrained arm. A `NaN` in an exact-Newton
-/// block Hessian is invalid math — the family's analytic second derivative
-/// violated its own contract — so the constrained block solve must refuse it at
-/// the same smooth-regularized logdet boundary the joint-Newton initial
-/// iterate enforces, NOT absorb it into a feasible no-op step. The former no-op
-/// contract silently masked invalid curvature behind a zero update, which reads
-/// as a converged block on poisoned math; the current contract rejects it with
-/// the offending entry named, BEFORE the constrained subsystem solve turns it
-/// into an opaque "non-finite direction" downstream.
+/// gam#1088. A NaN in an exact-Newton block Hessian breaks the family's own contract. The
+/// block's Newton model refuses it by name before it takes a step on it.
 #[test]
-pub(crate) fn constrained_exact_newton_nan_hessian_refuses_loudly_at_logdet_boundary() {
+pub(crate) fn a_constrained_block_refuses_a_non_finite_hessian_by_name_1088() {
     let spec = ParameterBlockSpec {
         name: "exact_block".to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
@@ -2889,39 +2371,18 @@ pub(crate) fn constrained_exact_newton_nan_hessian_refuses_loudly_at_logdet_boun
         stacked_design: None,
         stacked_offset: None,
     };
-    let states = vec![ParameterBlockState {
-        beta: array![0.0],
-        eta: array![0.0],
-    }];
-    let constraints = ConstraintSet::Dense(LinearInequalityConstraints {
-        a: array![[1.0]],
-        b: array![0.0],
-    });
-    let hessian = SymmetricMatrix::Dense(array![[f64::NAN]]);
-    let updater = ExactNewtonBlockUpdater {
-        gradient: &array![0.0],
-        hessian: &hessian,
-    };
-    let s_lambda = Array2::zeros((1, 1));
-    let err = updater
-        .update_step_with_resolution(
-            &BlockUpdateContext {
-                family: &OneBlockConstrainedNaNHessianFamily,
-                states: &states,
-                spec: &spec,
-                block_idx: 0,
-                s_lambda: &s_lambda,
-                options: &BlockwiseFitOptions::default(),
-                linear_constraints: Some(&constraints),
-                cached_active_set: None,
-            },
-            &array![0.0],
-        )
-        .expect_err("constrained exact-newton NaN Hessian must fail loudly, not no-op");
+    let refusal = single_block_simplified_newton_corrections(
+        &OneBlockConstrainedNaNHessianFamily,
+        &[spec],
+        &[Array1::zeros(0)],
+        &BlockwiseFitOptions::default(),
+        &[array![0.0]],
+    )
+    .err()
+    .expect("a NaN Hessian has no Newton step");
     assert!(
-        err.to_string().contains("smooth-regularized logdet Hessian contains non-finite entry"),
-        "non-finite exact-Newton curvature must be rejected at the logdet boundary, \
-             before the constrained subsystem solve: {err}"
+        refusal.to_string().contains("smooth-regularized logdet Hessian contains non-finite entry"),
+        "{refusal}"
     );
 }
 
@@ -3109,7 +2570,9 @@ impl CustomFamily for TwoBlockNaNHessianFamily {
 
 /// Same two-block layout but with finite Hessians — the control group.
 #[derive(Clone)]
-pub(crate) struct TwoBlockFiniteHessianFamily;
+pub(crate) struct TwoBlockFiniteHessianFamily {
+    pub(crate) uncoupled: bool,
+}
 
 impl CustomFamily for TwoBlockFiniteHessianFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
@@ -3134,26 +2597,7 @@ impl CustomFamily for TwoBlockFiniteHessianFamily {
     }
 
     fn likelihood_blocks_uncoupled(&self) -> bool {
-        true
-    }
-}
-
-/// Same NaN-Hessian family but with PseudoLaplace objective, which takes
-/// the strict-SPD path and skips the eigendecomposition.
-#[derive(Clone)]
-pub(crate) struct TwoBlockNaNHessianPseudoLaplaceFamily;
-
-impl CustomFamily for TwoBlockNaNHessianPseudoLaplaceFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        TwoBlockNaNHessianFamily.evaluate(block_states)
-    }
-
-    fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-        ExactNewtonOuterObjective::StrictPseudoLaplace
-    }
-
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        true
+        self.uncoupled
     }
 }
 
@@ -3235,7 +2679,7 @@ pub(crate) fn exact_newton_finite_hessian_succeeds_where_nan_hessian_fails() {
         ..BlockwiseFitOptions::default()
     };
     let result = inner_blockwise_fit(
-        &TwoBlockFiniteHessianFamily,
+        &TwoBlockFiniteHessianFamily { uncoupled: true },
         &specs,
         &per_block_log_lambdas,
         &options,
@@ -3369,8 +2813,8 @@ pub(crate) fn eigh_refuses_nonfinite_hessian_before_min_eigenvalue_folds() {
 }
 
 #[test]
-pub(crate) fn multiblock_generic_outer_fallback_returns_error_instead_of_panicking() {
-    let family = TwoBlockFiniteHessianFamily;
+pub(crate) fn coupled_blocks_without_a_joint_hessian_are_refused() {
+    let family = TwoBlockFiniteHessianFamily { uncoupled: false };
     let specs = make_two_block_specs(4);
     let penalty_counts = vec![0usize, 0usize];
     let rho = Array1::zeros(0);
@@ -3380,101 +2824,21 @@ pub(crate) fn multiblock_generic_outer_fallback_returns_error_instead_of_panicki
         ..BlockwiseFitOptions::default()
     };
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        super::test_support::outerobjectivegradienthessian(
-            &family,
-            &specs,
-            &options,
-            &penalty_counts,
-            &rho,
-            None,
-            EvalMode::ValueGradientHessian,
-        )
-    }));
-
-    let outcome = result.expect("multi-block outer fallback must return an error, not panic");
-    let err = match outcome {
-        Ok(_) => panic!("multi-block family without a joint path should fail loudly"),
-        Err(err) => err.to_string(),
-    };
-    assert!(
-        err.contains("multi-block families must provide a joint outer path"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
-pub(crate) fn pseudo_laplace_path_skips_eigendecomposition_avoiding_nan_crash() {
-    // SUFFICIENCY: The PseudoLaplace path takes strict_solve_spd instead
-    // of eigendecomposition-based ridging.  It will still fail (the Hessian
-    // is NaN so the solve produces garbage), but the failure is NOT the
-    // eigendecomposition NoConvergence error — it's a different error
-    // downstream.  This proves the eigendecomposition call is the unique
-    // failure point for QuadraticReml families.
-    let specs = make_two_block_specs(4);
-    let per_block_log_lambdas = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        use_remlobjective: false,
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(
-        &TwoBlockNaNHessianPseudoLaplaceFamily,
+    let err = super::test_support::outerobjectivegradienthessian(
+        &family,
         &specs,
-        &per_block_log_lambdas,
         &options,
+        &penalty_counts,
+        &rho,
         None,
-    );
-    // The PseudoLaplace path may fail for other reasons (NaN in solve),
-    // but it must NOT fail with the eigendecomposition error.
-    match result {
-        Ok(_) => {} // Acceptable — strict_solve_spd might produce NaN
-        // betas which don't trigger a hard error.
-        Err(ref msg) => {
-            assert!(
-                !msg.to_string().contains("exact-newton eigendecomposition failed"),
-                "PseudoLaplace path should NOT hit eigendecomposition; \
-                     got eigendecomposition error anyway: {msg}"
-            );
-        }
-    }
-}
-
-/// A singular positive-semidefinite matrix that a strict Cholesky refuses takes the
-/// Moore–Penrose step on its resolved positive eigenspace: the null direction
-/// `(1, −1)/√2` takes no step.
-#[test]
-pub(crate) fn strict_block_solve_takes_the_positive_pseudoinverse_on_a_singular_psd_matrix() {
-    // Eigenvalues 2 along (1, 1)/√2 and 0 along (1, −1)/√2. The right-hand side
-    // projects to 2√2 on the range direction, so the step is √2·(1, 1)/√2.
-    let h = array![[1.0, 1.0], [1.0, 1.0]];
-    let rhs = array![3.0, 1.0];
-    let x = strict_solve_spd_or_spectral_step(&h, &rhs)
-        .expect("a singular positive-semidefinite system has a pseudoinverse step");
+        EvalMode::ValueGradientHessian,
+    )
+    .err()
+    .expect("blocks that may be coupled must not be fitted as if they were separate")
+    .to_string();
     assert!(
-        (x[0] - 1.0).abs() <= 1e-12 && (x[1] - 1.0).abs() <= 1e-12,
-        "the null direction must take no step: {x:?}"
-    );
-}
-
-/// An indefinite matrix takes the minimally shifted step, not the projection: its
-/// negative-curvature direction receives a descent step instead of none, so the
-/// block update cannot stall at a saddle.
-#[test]
-pub(crate) fn strict_block_solve_moves_along_negative_curvature_on_an_indefinite_matrix() {
-    let h = array![[3.0, 0.0], [0.0, -2.0]];
-    let rhs = array![3.0, 2.0];
-    let x = strict_solve_spd_or_spectral_step(&h, &rhs)
-        .expect("an indefinite system has a shifted step");
-    assert!(x.iter().all(|value| value.is_finite()), "{x:?}");
-    assert!(
-        x[1] > 0.0,
-        "the negative-curvature direction must take a step: {x:?}"
-    );
-    assert!(
-        rhs.dot(&x) > 0.0,
-        "the shifted step must ascend the maximize-direction right-hand side: {x:?}"
+        err.contains("must supply its joint Hessian"),
+        "unexpected error: {err}"
     );
 }
 
@@ -3820,188 +3184,68 @@ pub(crate) fn heterogeneous_eta_completes_when_only_small_block_steps() {
     );
 }
 
-/// Direct test of the KKT-aware projection in
-/// `projected_stationarity_inf_norm`.
-///
-/// Contract:
-///   (i)   with no constraints, returns the plain inf-norm of the residual;
-///   (ii)  at an active lower bound with multiplier-signed residual
-///         (`β_j == lb_j` and `residual_j > 0`) the coordinate is skipped;
-///   (iii) at an active lower bound with wrong-signed residual
-///         (`residual_j < 0`) the coordinate still contributes;
-///   (iv)  interior coordinates always contribute regardless of
-///         residual sign.
-///
-/// This pins the exact convergence semantics that the joint-Newton loop
-/// relies on: a genuine constrained-KKT optimum must score zero, while
-/// infeasibility and interior non-stationarity remain observable.
+/// The certificate removes exactly the nonnegative multipliers of the rows tight at `β`. A
+/// slack row (#3513), a multiplier of the wrong sign (#979) and a free coordinate keep
+/// their residual, and so does a block without constraints beside it.
 #[test]
-pub(crate) fn projected_stationarity_inf_norm_respects_kkt_multipliers() {
-    // Test (i): no constraints → plain inf-norm.
-    let beta = array![1.0, 2.0, -0.5];
-    let residual = array![0.3, -0.1, 0.2];
-    let inf_nocon = projected_stationarity_inf_norm(&residual, &beta, None);
-    assert_relative_eq!(inf_nocon, 0.3_f64, epsilon = 1e-12);
-
-    // Test (ii): β_j at its lower bound with residual_j > 0 is a KKT
-    // multiplier; projection drops it, so only the interior entry (-0.1)
-    // contributes.
-    let beta_active = array![0.0, 2.0];
-    let residual_active = array![0.5, -0.1];
-    let constraints_lb0 = ConstraintSet::Dense(LinearInequalityConstraints {
-        a: array![[1.0, 0.0], [0.0, 1.0]],
-        b: array![0.0, f64::NEG_INFINITY], // only β_0 has a finite lower bound
-    });
-    // Build a minimal single-row constraint first (β_0 ≥ 0) so the
-    // "active lower bound + positive residual" branch of the projection
-    // is exercised in isolation.  β_1 is left unconstrained relative to
-    // this single-row constraint matrix (it's not pinned by any row),
-    // so its contribution (|-0.1| = 0.1) stays in the inf-norm.
-    let single = ConstraintSet::Dense(LinearInequalityConstraints {
-        a: array![[1.0, 0.0]],
-        b: array![0.0],
-    });
-    let inf_projected =
-        projected_stationarity_inf_norm(&residual_active, &beta_active, Some(&single));
-    assert_relative_eq!(inf_projected, 0.1_f64, epsilon = 1e-12);
-    let vec_projected = projected_linear_constraint_stationarity_vector(
-        &residual_active,
-        &beta_active,
-        &single,
-    )
-    .expect("active lower-bound projection should succeed");
-    assert_relative_eq!(vec_projected[0], 0.0_f64, epsilon = 1e-10);
-    assert_relative_eq!(vec_projected[1], -0.1_f64, epsilon = 1e-12);
-
-    // Also verify the per-coord handling of an explicitly-unconstrained
-    // row (b = -inf) in the two-row form: β_0 has a finite lower bound
-    // of 0 (from row 0), β_1 gets lb = -inf (from row 1 via b/a), which
-    // `lb.is_finite() == false` routes to the "no lower bound" branch of
-    // the projection.  The active-bound drop still fires on coord 0, so
-    // the result matches the single-row case: 0.1.  This documents that
-    // the projection's per-coord `lb.is_finite()` gate is what makes the
-    // unconstrained-coord case work — NOT rejection of the whole
-    // constraint set by `extract_simple_lower_bounds`.
-    let inf_with_two_row = projected_stationarity_inf_norm(
-        &residual_active,
-        &beta_active,
-        Some(&constraints_lb0),
-    );
-    assert_relative_eq!(inf_with_two_row, 0.1_f64, epsilon = 1e-12);
-
-    // Test (iii): β_j at its bound but residual points the WRONG way
-    // (residual_j < 0 means the KKT dual feasibility λ_j ≥ 0 is violated
-    // — i.e. the bound should release).  Keep that coordinate in the
-    // norm so the optimizer does not declare convergence on an infeasible
-    // multiplier.
-    let beta_wrong_sign = array![0.0];
-    let residual_wrong_sign = array![-0.2];
-    let single1 = ConstraintSet::Dense(LinearInequalityConstraints {
-        a: array![[1.0]],
-        b: array![0.0],
-    });
-    let inf_wrong_sign = projected_stationarity_inf_norm(
-        &residual_wrong_sign,
-        &beta_wrong_sign,
-        Some(&single1),
-    );
-    assert_relative_eq!(inf_wrong_sign, 0.2_f64, epsilon = 1e-12);
-
-    // Test (iv): an interior coordinate with a valid lower bound keeps
-    // contributing to the norm, whatever the residual sign.
-    let beta_interior = array![1.5];
-    let residual_interior = array![0.4];
-    let inf_interior =
-        projected_stationarity_inf_norm(&residual_interior, &beta_interior, Some(&single1));
-    assert_relative_eq!(inf_interior, 0.4_f64, epsilon = 1e-12);
-
-    // #3513: the certificate's face is the tangent face at β itself. A row
-    // whose slack is resolvably positive is inactive, so KKT complementary
-    // slackness gives it a zero multiplier and the full residual is genuine
-    // non-stationarity. At β = 0.004 under β ≥ 0 with r = 2 the point is not
-    // a constrained optimum (moving β toward 0 lowers the objective), and the
-    // certificate must say so; only a row on the face may absorb r.
-    let beta_off_face = array![0.004];
-    let residual_multiplier = array![2.0];
-    let off_face =
-        projected_stationarity_inf_norm(&residual_multiplier, &beta_off_face, Some(&single1));
-    assert_relative_eq!(off_face, 2.0_f64, epsilon = 1e-12);
-    let vec_off_face = projected_linear_constraint_stationarity_vector(
-        &residual_multiplier,
-        &beta_off_face,
-        &single1,
-    )
-    .expect("off-face projection should succeed");
-    assert_relative_eq!(vec_off_face[0], 2.0_f64, epsilon = 1e-12);
-
-    // The same residual at β on the face is a valid multiplier and scores 0.
-    let beta_on_face = array![0.0];
-    let on_face =
-        projected_stationarity_inf_norm(&residual_multiplier, &beta_on_face, Some(&single1));
-    assert_relative_eq!(on_face, 0.0_f64, epsilon = 1e-10);
+pub(crate) fn the_stationarity_certificate_removes_only_the_multipliers_of_tight_rows() {
+    let rows = |a: Array2<f64>, b: Array1<f64>| ConstraintSet::Dense(LinearInequalityConstraints { a, b });
+    let bound = || rows(array![[1.0, 0.0]], array![0.0]);
+    let sum = || rows(array![[1.0, 1.0]], array![1.0]);
+    let mut repeated = Array2::<f64>::zeros((4096, 2));
+    repeated.column_mut(0).fill(1.0);
+    for (constraints, beta, residual, expected) in [
+        (bound(), [0.0, 2.0], [0.5, -0.1], [0.0, -0.1]),
+        (bound(), [0.0, 2.0], [-0.2, 0.0], [-0.2, 0.0]),
+        (bound(), [1.5, 2.0], [0.4, 0.0], [0.4, 0.0]),
+        (bound(), [0.004, 2.0], [2.0, 0.0], [2.0, 0.0]),
+        (rows(Array2::eye(2), array![0.0, f64::NEG_INFINITY]), [0.0, 2.0], [0.5, -0.1], [0.0, -0.1]),
+        (rows(Array2::eye(2), Array1::zeros(2)), [0.0, 0.0], [626.0, -5.0], [0.0, -5.0]),
+        (rows(repeated, Array1::zeros(4096)), [0.0, 0.0], [2.0, -3.0], [0.0, -3.0]),
+        (sum(), [0.25, 0.75], [3.0, 3.0], [0.0, 0.0]),
+        (sum(), [0.25, 0.75], [-3.0, -3.0], [-3.0, -3.0]),
+        (sum(), [0.75, 0.75], [3.0, 3.0], [3.0, 3.0]),
+    ] {
+        let states = [array![9.0], Array1::from(beta.to_vec())].map(|beta| ParameterBlockState {
+            eta: beta.clone(),
+            beta,
+        });
+        let constraints = [None, Some(constraints)];
+        let residual = array![7.0, residual[0], residual[1]];
+        let projected = projected_stationarity(residual.clone(), &states, &constraints);
+        for (&value, expected) in projected.iter().zip([7.0, expected[0], expected[1]]) {
+            assert_relative_eq!(value, expected, epsilon = 1e-10);
+        }
+        let for_ift = exact_newton_joint_kkt_residual_for_ift(residual, &states, &constraints)
+            .expect("a finite residual");
+        assert_eq!(for_ift.as_array(), &projected);
+    }
 }
 
+/// The penalty's gradient reads every block penalty and the full-width joint one.
 #[test]
-pub(crate) fn projected_stationarity_inf_norm_projects_coupled_linear_kkt_multipliers() {
-    let constraints = ConstraintSet::Dense(LinearInequalityConstraints {
-        a: array![[1.0, 1.0]],
-        b: array![1.0],
-    });
-    let beta_active = array![0.25, 0.75];
-
-    let residual_valid_multiplier = array![3.0, 3.0];
-    let inf_valid = projected_stationarity_inf_norm(
-        &residual_valid_multiplier,
-        &beta_active,
-        Some(&constraints),
-    );
-    assert_relative_eq!(inf_valid, 0.0_f64, epsilon = 1e-10);
-    let vec_valid = projected_linear_constraint_stationarity_vector(
-        &residual_valid_multiplier,
-        &beta_active,
-        &constraints,
+pub(crate) fn the_penalty_gradient_sums_block_and_joint_penalties() {
+    let bundle = gam_problem::JointPenaltyBundle::new(
+        Arc::new(vec![gam_problem::JointPenaltySpec {
+            label: None,
+            matrix: array![[1.0, 0.0, -1.0], [0.0, 0.0, 0.0], [-1.0, 0.0, 1.0]],
+            initial_log_lambda: 0.0,
+            nullspace_dim: 2,
+            group: None,
+        }]),
+        vec![2.0_f64.ln()],
+        3,
     )
-    .expect("coupled active projection should succeed");
-    assert_relative_eq!(vec_valid[0], 0.0_f64, epsilon = 1e-10);
-    assert_relative_eq!(vec_valid[1], 0.0_f64, epsilon = 1e-10);
-
-    let residual_wrong_sign = array![-3.0, -3.0];
-    let inf_wrong = projected_stationarity_inf_norm(
-        &residual_wrong_sign,
-        &beta_active,
-        Some(&constraints),
-    );
-    assert_relative_eq!(inf_wrong, 3.0_f64, epsilon = 1e-12);
-
-    let beta_interior = array![0.75, 0.75];
-    let inf_interior = projected_stationarity_inf_norm(
-        &residual_valid_multiplier,
-        &beta_interior,
-        Some(&constraints),
-    );
-    assert_relative_eq!(inf_interior, 3.0_f64, epsilon = 1e-12);
-}
-
-#[test]
-pub(crate) fn projected_stationarity_uses_the_tangent_face_without_expanding_tight_rows() {
-    // A cone vertex can make every observation inequality tight: here 4,096
-    // duplicate rows are all on the face at beta. The certificate reads ONE
-    // cone geometry, the tangent face at beta itself (#3513), so the resolvable
-    // +2 multiplier mass projects out through the duplicates while the free
-    // coordinate's -3 stays as residual.
-    let mut a = Array2::<f64>::zeros((4096, 2));
-    a.column_mut(0).fill(1.0);
-    let constraints = ConstraintSet::Dense(
-        LinearInequalityConstraints::new(a, Array1::zeros(4096))
-            .expect("repeated tight constraints"),
-    );
-    let beta = array![0.0_f64, 0.0];
-    let residual = array![2.0_f64, -3.0];
-
-    let projected = projected_linear_constraint_stationarity_vector(&residual, &beta, &constraints)
-        .expect("tangent-face projection");
-    assert_relative_eq!(projected[0], 0.0_f64, epsilon = 1e-10);
-    assert_relative_eq!(projected[1], -3.0_f64, epsilon = 1e-10);
+    .expect("a rank-one difference penalty");
+    let blocks = [array![[2.0]], array![[3.0, 1.0], [1.0, 4.0]]];
+    let beta = array![10.0, -4.0, 1.0];
+    let ranges = [(0, 1), (1, 3)];
+    let block = apply_joint_block_penalty(&ranges, &blocks, &beta, None);
+    assert_eq!(block, array![20.0, -11.0, 0.0]);
+    let both = apply_joint_block_penalty(&ranges, &blocks, &beta, Some(&bundle));
+    for (&value, expected) in both.iter().zip([38.0, -11.0, -18.0]) {
+        assert_relative_eq!(value, expected, epsilon = 1e-12);
+    }
 }
 
 #[test]
@@ -4021,234 +3265,6 @@ pub(crate) fn scatter_preserves_an_authoritative_empty_face_for_constrained_bloc
 
     let active = scatter_joint_active_set(&[1, 2], &constraints);
     assert_eq!(active, vec![Some(vec![1]), None, Some(vec![0])]);
-}
-
-#[test]
-pub(crate) fn joint_stationarity_from_gradient_projects_coupled_linear_constraints() {
-    let spec = ParameterBlockSpec {
-        name: "coupled".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, 0.0],
-            [0.0, 1.0]
-        ])),
-        offset: array![0.0, 0.0],
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-    let state = ParameterBlockState {
-        beta: array![0.25, 0.75],
-        eta: array![0.25, 0.75],
-    };
-    let constraints = ConstraintSet::Dense(LinearInequalityConstraints {
-        a: array![[1.0, 1.0]],
-        b: array![1.0],
-    });
-    let s_lambdas = vec![Array2::<f64>::zeros((2, 2))];
-
-    // residual = S beta - gradient = [4, 4] = A_active^T lambda,
-    // lambda=4.  This is a valid constrained KKT point and must not be
-    // reported as a large free-gradient residual.
-    let residual_multiplier = array![4.0, 4.0];
-    let gradient = -&residual_multiplier;
-    let projected = exact_newton_joint_stationarity_inf_norm_from_gradient(
-        &gradient,
-        &[state.clone()],
-        std::slice::from_ref(&spec),
-        &s_lambdas,
-        &[Some(constraints.clone())],
-        None,
-        None,
-    )
-    .expect("stationarity projection should succeed");
-    assert_relative_eq!(projected, 0.0_f64, epsilon = 1e-10);
-    let kkt_residual = exact_newton_joint_kkt_residual_for_ift(
-        &gradient,
-        std::slice::from_ref(&spec),
-        &[state.clone()],
-        &s_lambdas,
-        &[Some(constraints.clone())],
-        None,
-    )
-    .expect("KKT residual assembly should succeed");
-    assert_relative_eq!(kkt_residual.as_array()[0], 0.0_f64, epsilon = 1e-10);
-    assert_relative_eq!(kkt_residual.as_array()[1], 0.0_f64, epsilon = 1e-10);
-
-    // Wrong-signed normal residual means the active constraint wants to
-    // release. That is not convergence and must remain visible.
-    let wrong_signed_gradient = residual_multiplier;
-    let unprojected = exact_newton_joint_stationarity_inf_norm_from_gradient(
-        &wrong_signed_gradient,
-        &[state],
-        &[spec],
-        &s_lambdas,
-        &[Some(constraints)],
-        None,
-        None,
-    )
-    .expect("stationarity projection should succeed");
-    assert_relative_eq!(unprojected, 4.0_f64, epsilon = 1e-12);
-}
-
-/// gam#979: the stationarity certificate must project out the KKT multipliers of
-/// ACTIVE SIMPLE LOWER BOUNDS (the box-bound analog of the linear-constraint
-/// projection) — but ONLY when the sign is valid. A coordinate at its lower
-/// bound whose objective-gradient residual pushes INTO the bound (residual ≥ 0,
-/// a nonnegative multiplier) is at a valid constrained optimum and is projected
-/// to zero; a coordinate at its bound whose residual is NEGATIVE (wants to LEAVE
-/// the bound) is NOT optimal and MUST remain in the residual so the certificate
-/// still refuses. This regresses the survival marginal-slope hang, where the
-/// monotone-baseline-hazard block sat at its ≥0 bound with a large valid
-/// multiplier that the (linear-only) projection left in the residual, mis-
-/// refusing a genuinely-optimal constrained iterate.
-#[test]
-pub(crate) fn stationarity_projects_valid_lower_bound_multiplier_but_keeps_wrong_sign_979() {
-    // One block, width 2, β pinned at its lower bound [0, 0].
-    let spec = ParameterBlockSpec {
-        name: "box-bound".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, 0.0],
-            [0.0, 1.0]
-        ])),
-        offset: array![0.0, 0.0],
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: Some(array![0.0, 0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-    let state = ParameterBlockState {
-        beta: array![0.0, 0.0],
-        eta: array![0.0, 0.0],
-    };
-    let s_lambdas = vec![Array2::<f64>::zeros((2, 2))];
-    let lower_bounds = array![0.0_f64, 0.0_f64];
-
-    // residual = Sβ − gradient = −gradient (S=0). Coord 0: residual=+626 (valid
-    // nonneg lower-bound multiplier, the bound holds) → projected out. Coord 1:
-    // residual=−5 (wants to LEAVE the bound) → NOT optimal, must survive.
-    let gradient = array![-626.0_f64, 5.0_f64];
-    let inf = exact_newton_joint_stationarity_inf_norm_from_gradient(
-        &gradient,
-        std::slice::from_ref(&state),
-        std::slice::from_ref(&spec),
-        &s_lambdas,
-        &[None],
-        Some(&lower_bounds),
-        None,
-    )
-    .expect("box-bound stationarity projection should succeed");
-    // The valid +626 multiplier is projected out; the wrong-signed −5 remains.
-    assert_relative_eq!(inf, 5.0_f64, epsilon = 1e-12);
-
-    // Without the bounds (None) the certificate has no box path and reads the
-    // raw 626 — the pre-fix behaviour that mis-refused the constrained optimum.
-    let inf_no_bounds = exact_newton_joint_stationarity_inf_norm_from_gradient(
-        &gradient,
-        std::slice::from_ref(&state),
-        std::slice::from_ref(&spec),
-        &s_lambdas,
-        &[None],
-        None,
-        None,
-    )
-    .expect("stationarity projection should succeed");
-    assert_relative_eq!(inf_no_bounds, 626.0_f64, epsilon = 1e-12);
-}
-
-#[test]
-pub(crate) fn kkt_residual_is_the_penalized_score_of_the_given_gradient() {
-    let spec = ParameterBlockSpec {
-        name: "cached-gradient".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, 0.0],
-            [0.0, 1.0]
-        ])),
-        offset: array![0.0, 0.0],
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-    let state = ParameterBlockState {
-        beta: array![2.0, -1.0],
-        eta: array![2.0, -1.0],
-    };
-    let s_lambda = Array2::<f64>::eye(2);
-    let expected_residual = array![0.25, -0.5];
-    let cached_gradient = s_lambda.dot(&state.beta) - &expected_residual;
-
-    let residual = exact_newton_joint_kkt_residual_for_ift(
-        &cached_gradient,
-        std::slice::from_ref(&spec),
-        std::slice::from_ref(&state),
-        std::slice::from_ref(&s_lambda),
-        &[None],
-        None,
-    )
-    .expect("KKT residual assembly should succeed");
-
-    assert_relative_eq!(
-        residual.as_array()[0],
-        expected_residual[0],
-        epsilon = 1e-12
-    );
-    assert_relative_eq!(
-        residual.as_array()[1],
-        expected_residual[1],
-        epsilon = 1e-12
-    );
-}
-
-#[test]
-pub(crate) fn projected_stationarity_vector_uses_penalized_residual_not_raw_score() {
-    let spec = ParameterBlockSpec {
-        name: "score-cancellation".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, 0.0],
-            [0.0, 1.0]
-        ])),
-        offset: array![0.0, 0.0],
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-    let state = ParameterBlockState {
-        beta: array![10.0, -4.0],
-        eta: array![10.0, -4.0],
-    };
-    let s_lambda = array![[2.0, 0.0], [0.0, 3.0]];
-    let gradient = array![19.5, -12.25];
-
-    let residual = exact_newton_joint_projected_stationarity_vector_from_gradient(
-        &gradient,
-        std::slice::from_ref(&state),
-        std::slice::from_ref(&spec),
-        std::slice::from_ref(&s_lambda),
-        &[None],
-        None,
-    )
-    .expect("projected stationarity residual should assemble");
-
-    assert_relative_eq!(residual[0], 0.5, epsilon = 1e-12);
-    assert_relative_eq!(residual[1], 0.25, epsilon = 1e-12);
 }
 
 #[test]
