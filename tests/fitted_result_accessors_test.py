@@ -248,8 +248,9 @@ def test_cli_summary_and_residuals_match_python(tmp_path: Path) -> None:
     cli_summary = run("summary", "--json", str(model_path))
     summary = model.summary()
     for key in ("n_obs", "scale", "edf_total", "log_likelihood", "deviance", "lambdas"):
-        assert cli_summary[key] == summary[key], key
+        assert cli_summary[key] == getattr(summary, key), key
     assert cli_summary["convergence"] == summary.convergence
+    np.testing.assert_array_equal(cli_summary["covariance"], summary.covariance)
     assert [c["estimate"] for c in cli_summary["coefficients"]] == model.coefficients.tolist()
 
     for kind in ("response", "working", "deviance", "pearson"):

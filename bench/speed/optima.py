@@ -105,7 +105,7 @@ def main(words: list[str]) -> int:
             fitted = gamfit.fit(frame(x).assign(y=y), f"y ~ {terms}")
             seconds = perf_counter() - start
             error = float(np.sqrt(np.mean((np.asarray(fitted.predict(frame(new)), dtype=float) - truth) ** 2)))
-            above = "" if criterion is None else f"{fitted.summary()['raw_reml_score'] - criterion:.3f}"
+            above = "" if criterion is None else f"{fitted.summary().raw_reml_score - criterion:.3f}"
             verdict = "" if error <= MARGIN * best else "**wrong optimum**"
         except GamfitError as failure:
             error, above, seconds = float("nan"), "", perf_counter() - start

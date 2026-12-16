@@ -129,8 +129,7 @@ fn chart_amplification(data: ArrayView2<'_, f64>, spec: &DuchonBasisSpec) -> f64
 // ---------------------------------------------------------------------------
 // The latent-coordinate Jacobian under the same chart.
 //
-// `LatentCoordDesignDerivative::new_duchon` supplies `∂X/∂t` for the joint
-// `[rho, latent]` driver. The shipped design is `α·φ(||t/σ − c||)`, and `α`
+// `DesignPointDerivative` supplies `∂X/∂t` for the joint `[rho, latent]` driver. The shipped design is `α·φ(||t/σ − c||)`, and `α`
 // depends on the centers and the range only, so the coordinate Jacobian is
 // the raw one times `α`. The ground truth is the production rebuild
 // (`build_term_collection_design` through the frozen spec), central-differenced
