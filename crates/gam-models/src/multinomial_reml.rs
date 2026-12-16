@@ -1943,19 +1943,7 @@ impl MultinomialFamily {
     /// Matrix-free diagonal of the joint softmax Hessian. The only non-zero
     /// contribution to entry `(a·P+i, a·P+i)` is the block-diagonal Fisher
     /// term `Σ_n w_n p_{n,a}(1 − p_{n,a}) X_{n,i}²`; the off-diagonal
-    /// `−p_a p_b` blocks never reach the diagonal. This is bit-identical to
-    /// `assemble_joint_hessian(...).diag()` because (a) the per-row
-    /// contribution `w · pa·(1−pa) · xi²` is built from the exact same
-    /// scalar product chain `((w·pa·(1−pa)) · xi) · xi` that
-    /// [`dense_block_xtwx`] flows through `scaled = wab · xi; acc += scaled · xj`
-    /// at `i==j`, (b) the row sums are reduced through the same rayon
-    /// `into_par_iter().fold(...).reduce(...)` partition tree, so the
-    /// floating-point associativity of the parallel chunking matches the
-    /// dense path bit-for-bit on identical input, and (c) the symmetrisation
-    /// pass only averages strictly off-diagonal entries. Departing from
-    /// (b) — e.g. a plain `for row in 0..n` serial loop here — would change
-    /// the reduction order and break the bit-identical contract whenever
-    /// rayon splits the dense path's row range into more than one chunk.
+    /// `−p_a p_b` blocks never reach the diagonal.
     fn hessian_diagonal_with_probs(&self, probs_full: ArrayView2<'_, f64>) -> Array1<f64> {
         let p = self.design.ncols();
         let m = self.active_classes();
