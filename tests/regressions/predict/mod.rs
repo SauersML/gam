@@ -5,5 +5,3 @@ mod ctn_sample_truncated_law_3724;
 mod ctn_score_influence_jacobian_fd_2680;
 mod ctn_transform_tails_2600;
 mod gaussian_location_scale_predict_sigma_response_scale_equivariant;
-mod predict_ignores_unrelated_cli_column;
-mod predict_linear_term_clamped_to_training_range;

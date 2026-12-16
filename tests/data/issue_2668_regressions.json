@@ -41,7 +41,7 @@
   },
   {
     "original": "misc::linear_box_constraint_violated_by_internal_scaling::linear_box_constraint_holds_on_reported_scale",
-    "test": "linear_box_constraint_holds_on_reported_scale",
+    "test": "draws_respect_coefficient_bounds",
     "harness": "suite"
   },
   {
@@ -136,7 +136,7 @@
   },
   {
     "original": "smooths::smooth_term_predict_flat_clamped_outside_training_range::smooth_term_predict_extrapolates_instead_of_flat_clamping_to_training_range",
-    "test": "smooth_term_predict_extrapolates_instead_of_flat_clamping_to_training_range",
+    "test": "terms_predict_the_truth_at_new_points",
     "harness": "suite"
   },
   {

@@ -58,8 +58,7 @@ const N: usize = 41;
 /// `double_penalty=false`: the unconstrained control and both boxed fits.
 const UNCONSTRAINED_CONTROL: &str = "y ~ linear(x, double_penalty=false)";
 
-/// Noise-free `y = 2 + 5x` on an even grid over `[-1, 1]` — the fixture
-/// `misc::linear_box_constraint_violated_by_internal_scaling` uses.
+/// Noise-free `y = 2 + 5x` on an even grid over `[-1, 1]`.
 fn fixture() -> (Vec<f64>, Vec<f64>) {
     let x: Vec<f64> = (0..N)
         .map(|i| -1.0 + 2.0 * (i as f64) / ((N - 1) as f64))
