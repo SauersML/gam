@@ -1,8 +1,13 @@
 //! A user-defined Dirichlet family for compositional responses, with one smooth
 //! predictor per part: recovery of a known truth, and held-out likelihood on lavas.
 
-use gam::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, build_bspline_basis_1d};
-use gam::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, fit_custom_family};
+use gam::basis::{
+    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, build_bspline_basis_1d,
+};
+use gam::custom_family::{
+    BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec,
+    ParameterBlockState, PenaltyMatrix, fit_custom_family,
+};
 use gam::load_csvwith_inferred_schema;
 use gam::matrix::DesignMatrix;
 use gam::test_support::reference::rmse;
@@ -543,7 +548,8 @@ impl CustomFamily for DirichletCommonFamily {
                         let score_residual = digamma(a0) - digamma(aa) + self.log_y[a][i];
                         let du_r = trig0 * du0 - trig_a * dua;
                         let dv_r = trig0 * dv0 - trig_a * dva;
-                        let duv_r = tetr0 * du0 * dv0 + trig0 * duv0 - tetr_a * dua * dva - trig_a * duva;
+                        let duv_r =
+                            tetr0 * du0 * dv0 + trig0 * duv0 - tetr_a * dua * dva - trig_a * duva;
                         let duv_residual =
                             duva * score_residual + dua * dv_r + dva * du_r + aa * duv_r;
 

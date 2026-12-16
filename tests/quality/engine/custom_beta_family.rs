@@ -1,7 +1,10 @@
 //! A user-defined Beta family with softplus-linked shapes, fitted through
 //! `fit_custom_family`: recovery of the true mean, held-out likelihood, gradient.
 
-use gam::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
+use gam::custom_family::{
+    BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec,
+    ParameterBlockState, PenaltyMatrix,
+};
 use gam::families::custom_family::fit_custom_family;
 use gam::init_parallelism;
 use gam::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};

@@ -273,7 +273,11 @@ fn lognormal_hazard_multiplier_kernel_recovers_frailty_variance() {
                     .map(|node| {
                         let z = node as f64 * STEP;
                         let u = sigma * z;
-                        let hazard = if event > 0.5 { BASELINE_SLOPE * u.exp() } else { 1.0 };
+                        let hazard = if event > 0.5 {
+                            BASELINE_SLOPE * u.exp()
+                        } else {
+                            1.0
+                        };
                         hazard * (-mass * u.exp() - 0.5 * z * z).exp()
                     })
                     .sum();
@@ -282,7 +286,8 @@ fn lognormal_hazard_multiplier_kernel_recovers_frailty_variance() {
             .sum()
     };
     for sigma in [0.1, sigma_hat_gam, 1.0] {
-        let (loglik, score, _) = gam_logsigma_jet(&quadctx, &cum_hazard, &events, BASELINE_SLOPE, sigma);
+        let (loglik, score, _) =
+            gam_logsigma_jet(&quadctx, &cum_hazard, &events, BASELINE_SLOPE, sigma);
         let reference = direct(sigma);
         assert!(
             (loglik - reference).abs() <= 1e-8 * reference.abs(),

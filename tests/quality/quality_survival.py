@@ -27,7 +27,7 @@ def unseen(data: pd.DataFrame, times: np.ndarray) -> pd.DataFrame:
 
 def curves(model: Any, data: pd.DataFrame, times: np.ndarray) -> np.ndarray:
     """S(t | x), one row per row of `data`: within [0, 1] and never increasing."""
-    surface = np.asarray(model.predict(unseen(data, times)).survival_at(times), float)
+    surface = np.asarray(model.predict(unseen(data, times), time_grid=times).survival, float)
     assert surface.shape == (len(data), times.size) and np.isfinite(surface).all()
     assert surface.min() >= 0 and surface.max() <= 1 and np.diff(surface, axis=1).max(initial=0) <= 1e-9
     return surface
@@ -41,8 +41,17 @@ def r_times(times: np.ndarray) -> str:
     return "times <- c(" + ", ".join(repr(float(t)) for t in times) + ")\n"
 
 
-def survreg(formula: str, dist: str) -> str:
-    return f"""
+# survreg takes no smooth-by-group term: each group gets its own copy of x, constant elsewhere.
+BY_GROUP = """
+  for (d in c("train", "test")) {
+    frame <- get(d); first <- frame$group == levels(factor(train$group))[1]
+    frame$xa <- ifelse(first, frame$x, 0); frame$xb <- ifelse(first, 0, frame$x)
+    assign(d, frame)
+  }"""
+
+
+def survreg(formula: str, dist: str, prepare: str = "") -> str:
+    return f"""{prepare}
   m <- survreg({formula}, data = train, dist = "{dist}")
   lp <- predict(m, newdata = test, type = "lp")
   out$s <- sapply(lp, function(e) 1 - psurvreg(times, mean = e, scale = m$scale, distribution = "{dist}"))"""
@@ -125,7 +134,7 @@ CASES = [
     Case(
         "weibull_smooth_by_group", arm, ARMS, **location_scale(bent, lambda d: 0.7, stats.gumbel_l), times=TIMES,
         formula="Surv(t, event) ~ s(x, by=group) + group", options={"survival_likelihood": "weibull"},
-        tool="survreg", reference=survreg("Surv(t, event) ~ group + pspline(x, df = 4):group", "weibull"), packages=("survival",), bar=0.10,
+        tool="survreg", reference=survreg("Surv(t, event) ~ group + pspline(xa, df = 0) + pspline(xb, df = 0)", "weibull", BY_GROUP), packages=("survival",), bar=0.10,
     ),
     Case(
         "lognormal_smooth", two, TWO, **location_scale(lambda d: 0.5 * d.x + 0.7 * np.sin(PI * d.z), lambda d: 0.5, stats.norm), times=TIMES,
@@ -219,8 +228,8 @@ def test_competing_risks(quality: Quality) -> None:
     gam = []
     for split in splits:
         prediction = fit(split, "Surv(t, event) ~ x", survival_likelihood="transformation").predict(unseen(grid, times), time_grid=times)
-        cif, alive = np.asarray(prediction.cif, float), np.asarray(prediction.overall_survival, float)
-        cif = cif if cif.shape == truth.shape else np.moveaxis(cif, -1, 0) if cif.shape[-1] == 2 else np.moveaxis(cif, 1, 0)
+        # One block of rows per cause, stacked.
+        cif, alive = np.asarray(prediction.cif, float).reshape(truth.shape), np.asarray(prediction.overall_survival, float)
         quality.bar("probabilities_sum_to_one", float(np.abs(cif.sum(axis=0) + alive - 1).max()), most=1e-3)
         gam.append(rmse(cif, truth))
     body = r_times(times) + """

@@ -7,11 +7,13 @@
 // shapes VGAM's betabinomial mixes over.
 
 use csv::StringRecord;
-use gam::smooth::build_term_collection_design;
 use gam::matrix::LinearOperator;
+use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily};
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use gam::{
+    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
+};
 use gam_predict::{PredictUncertaintyOptions, predict_gamwith_uncertainty};
 use gam_solve::mixture_link::beta_logistic_inverse_link_jet;
 use gam_solve::model_types::FittedLinkState;
@@ -120,7 +122,9 @@ fn beta_logistic_link_recovers_probabilities_and_matches_the_beta_law() {
     let trigamma = |v: f64| {
         let tail = v + 1000.0;
         (0..1000).map(|k| (v + k as f64).powi(-2)).sum::<f64>()
-            + 1.0 / tail + 0.5 / tail.powi(2) + 1.0 / (6.0 * tail.powi(3))
+            + 1.0 / tail
+            + 0.5 / tail.powi(2)
+            + 1.0 / (6.0 * tail.powi(3))
     };
     let location = digamma(a) - digamma(b);
     let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
@@ -167,7 +171,9 @@ fn beta_logistic_parametric_fit_keeps_logit_scale_2902() {
     let design = build_term_collection_design(ds.values.view(), &fit.resolvedspec)
         .expect("frozen fixture design");
     let eta = design.design.apply(&fit.fit.beta);
-    let max_eta = eta.iter().fold(0.0_f64, |largest, &value| largest.max(value.abs()));
+    let max_eta = eta
+        .iter()
+        .fold(0.0_f64, |largest, &value| largest.max(value.abs()));
     let resolvable = -(f64::EPSILON / 2.0).ln();
     assert!(
         max_eta.is_finite() && max_eta < resolvable,

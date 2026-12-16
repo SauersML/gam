@@ -43,10 +43,14 @@
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::LikelihoodSpec;
+use gam::{
+    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
+};
 use gam_linalg::faer_ndarray::FaerEigh;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
-use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
+use gam_predict::{
+    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
+};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -138,7 +142,12 @@ fn design_at(fit: &gam::StandardFitResult, x: &[f64]) -> Array2<f64> {
 }
 
 /// Fraction of `rows` on which the 95% posterior-mean band covers the truth.
-fn covered_fraction(lower: &Array1<f64>, upper: &Array1<f64>, truth: &[f64], rows: &[usize]) -> f64 {
+fn covered_fraction(
+    lower: &Array1<f64>,
+    upper: &Array1<f64>,
+    truth: &[f64],
+    rows: &[usize],
+) -> f64 {
     let hits = rows
         .iter()
         .filter(|&&i| lower[i] <= truth[i] && truth[i] <= upper[i])
@@ -198,8 +207,18 @@ fn expectile_bands_cover_true_expectile_under_heteroscedastic_noise() {
                 &options,
             )
             .expect("expectile band");
-            overall.push(covered_fraction(&pred.mean_lower, &pred.mean_upper, &truth, &all_rows));
-            noisy.push(covered_fraction(&pred.mean_lower, &pred.mean_upper, &truth, &noisy_rows));
+            overall.push(covered_fraction(
+                &pred.mean_lower,
+                &pred.mean_upper,
+                &truth,
+                &all_rows,
+            ));
+            noisy.push(covered_fraction(
+                &pred.mean_lower,
+                &pred.mean_upper,
+                &truth,
+                &noisy_rows,
+            ));
         }
         for (region, values) in [("whole grid", &overall), ("x > 0.5", &noisy)] {
             let (mean, se) = mean_and_se(values);
@@ -232,7 +251,11 @@ fn expectile_covariance_is_the_penalized_newey_powell_sandwich() {
     let tau = 0.9;
     let (x, y) = simulate(7);
     let fit = fit_expectile(&encode(&x, &y), tau);
-    let geometry = fit.fit.geometry.as_ref().expect("expectile fit publishes its geometry");
+    let geometry = fit
+        .fit
+        .geometry
+        .as_ref()
+        .expect("expectile fit publishes its geometry");
     assert!(
         geometry.coefficient_gauge.is_identity(),
         "an unconstrained s(x) fit is in the full coefficient frame"
@@ -259,7 +282,9 @@ fn expectile_covariance_is_the_penalized_newey_powell_sandwich() {
         }
     }
     let s_lambda = &h - &xtwx;
-    let (eigen, basis) = h.eigh(faer::Side::Lower).expect("penalized Hessian eigendecomposition");
+    let (eigen, basis) = h
+        .eigh(faer::Side::Lower)
+        .expect("penalized Hessian eigendecomposition");
     assert!(eigen.iter().all(|&e| e > 0.0), "penalized Hessian is SPD");
     let h_inv = (&basis * &eigen.mapv(f64::recip)).dot(&basis.t());
     let direct = h_inv.dot(&(&meat + &(s_lambda * phi))).dot(&h_inv);

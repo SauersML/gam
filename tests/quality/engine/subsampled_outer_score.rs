@@ -39,8 +39,11 @@
 
 use csv::StringRecord;
 use gam::custom_family::BlockwiseFitOptions;
+use gam::{
+    FitConfig, FitRequest, FitResult, encode_recordswith_inferred_schema, fit_model,
+    init_parallelism, materialize,
+};
 use gam_problem::outer_subsample::OuterScoreSubsample;
-use gam::{FitConfig, FitRequest, FitResult, encode_recordswith_inferred_schema, fit_model, init_parallelism, materialize};
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -106,7 +109,11 @@ fn run_fit(req: FitRequest<'_>) -> FitSummary {
         .map(|inf| inf.edf_by_block.clone())
         .unwrap_or_default();
     FitSummary {
-        reml: fit.fit.fit.reml_score().expect("the fit reports a REML/LAML criterion"),
+        reml: fit
+            .fit
+            .fit
+            .reml_score()
+            .expect("the fit reports a REML/LAML criterion"),
         edf_by_block,
         beta: fit.fit.fit.beta.to_vec(),
     }

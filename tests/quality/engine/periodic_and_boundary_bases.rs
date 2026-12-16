@@ -5,7 +5,14 @@
 //! These tests live in release mode and are individually short, so a single
 //! cargo test --test feature_correctness_sweep runs the whole sweep quickly.
 
-use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary, PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis, cyclic_bspline_derivative_penalty_matrix, evaluate_bspline_derivative_scalar, periodic_bspline_first_derivative_nd};
+use gam::basis::{
+    BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
+    BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary,
+    PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec,
+    build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis,
+    cyclic_bspline_derivative_penalty_matrix, evaluate_bspline_derivative_scalar,
+    periodic_bspline_first_derivative_nd,
+};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use std::f64::consts::{PI, TAU};
 
@@ -124,12 +131,7 @@ fn periodic_bspline_for_all_supported_degrees() {
     // sweeping `1..=4` walked straight into that refusal and reported the
     // library's correct diagnostic as a quality failure. Pin the refusal, then
     // sweep the degrees that actually exist.
-    let degree_one = periodic_basis_dense(
-        make_uniform_loop(50, TAU).view(),
-        (0.0, TAU),
-        1,
-        4,
-    );
+    let degree_one = periodic_basis_dense(make_uniform_loop(50, TAU).view(), (0.0, TAU), 1, 4);
     match degree_one {
         Ok(_) => panic!(
             "degree 1 has no second derivative, so it cannot carry the 2nd-order \

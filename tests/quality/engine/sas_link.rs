@@ -1,8 +1,8 @@
 //! The sinh-arcsinh link jet against the sinh-arcsinh normal CDF.
 
 use gam::mixture_link::{InverseLinkJet, sas_inverse_link_jet};
-use statrs::distribution::{ContinuousCDF, Normal};
 use gam::test_support::reference::{max_abs_diff, relative_l2};
+use statrs::distribution::{ContinuousCDF, Normal};
 
 #[test]
 fn sas_link_jet_matches_the_sinh_arcsinh_cdf() {
@@ -114,10 +114,20 @@ fn sas_link_jet_matches_the_sinh_arcsinh_cdf() {
         );
     }
     let mu_max = max_abs_diff(&gam_mu, &reference[0]);
-    assert!(mu_max < 1e-10, "SAS value differs from its CDF by {mu_max:.3e}");
+    assert!(
+        mu_max < 1e-10,
+        "SAS value differs from its CDF by {mu_max:.3e}"
+    );
     // Bounds follow the stencils' rounding error, which grows with the order.
-    for (order, (jet, bound)) in [(&gam_d1, 1e-7), (&gam_d2, 1e-5), (&gam_d3, 1e-3)].into_iter().enumerate() {
+    for (order, (jet, bound)) in [(&gam_d1, 1e-7), (&gam_d2, 1e-5), (&gam_d3, 1e-3)]
+        .into_iter()
+        .enumerate()
+    {
         let error = relative_l2(jet, &reference[order + 1]);
-        assert!(error < bound, "SAS derivative {} is off by {error:.3e}", order + 1);
+        assert!(
+            error < bound,
+            "SAS derivative {} is off by {error:.3e}",
+            order + 1
+        );
     }
 }

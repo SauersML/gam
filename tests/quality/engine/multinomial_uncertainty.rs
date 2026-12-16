@@ -2,7 +2,9 @@
 //! probability intervals cover the truth over repeated samples.
 
 use csv::StringRecord;
-use gam::families::multinomial::{MultinomialFitRequest, fit_penalized_multinomial_formula, predict_multinomial_formula_with_se};
+use gam::families::multinomial::{
+    MultinomialFitRequest, fit_penalized_multinomial_formula, predict_multinomial_formula_with_se,
+};
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 

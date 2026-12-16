@@ -123,11 +123,20 @@ fn mixture_link_is_the_weighted_sum_of_its_components() {
     let normal = Normal::new(0.0, 1.0).expect("standard normal");
     for (i, &e) in eta.iter().enumerate() {
         let logit = 1.0 / (1.0 + (-e).exp());
-        let mu = pi_target[0] * logit + pi_target[1] * normal.cdf(e) - pi_target[2] * (-e.exp()).exp_m1();
+        let mu = pi_target[0] * logit + pi_target[1] * normal.cdf(e)
+            - pi_target[2] * (-e.exp()).exp_m1();
         let slope = pi_target[0] * logit * (1.0 - logit)
             + pi_target[1] * normal.pdf(e)
             + pi_target[2] * (e - e.exp()).exp();
-        assert!((gam_mu[i] - mu).abs() < 1e-9, "blend at eta={e}: {} against {mu}", gam_mu[i]);
-        assert!((gam_dmu[i] - slope).abs() < 1e-9, "slope at eta={e}: {} against {slope}", gam_dmu[i]);
+        assert!(
+            (gam_mu[i] - mu).abs() < 1e-9,
+            "blend at eta={e}: {} against {mu}",
+            gam_mu[i]
+        );
+        assert!(
+            (gam_dmu[i] - slope).abs() < 1e-9,
+            "slope at eta={e}: {} against {slope}",
+            gam_dmu[i]
+        );
     }
 }

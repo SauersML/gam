@@ -1,9 +1,12 @@
 //! A user-defined Poisson family with the identity link, where weights and working
 //! response cannot be borrowed from the canonical link.
 
-use gam::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState};
-use gam::matrix::{DenseDesignMatrix, DesignMatrix};
+use gam::custom_family::{
+    BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec,
+    ParameterBlockState,
+};
 use gam::init_parallelism;
+use gam::matrix::{DenseDesignMatrix, DesignMatrix};
 use ndarray::{Array1, Array2};
 
 /// Poisson likelihood with the identity link `μ = η`.
