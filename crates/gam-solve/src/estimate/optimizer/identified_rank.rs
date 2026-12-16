@@ -108,15 +108,6 @@ pub(super) fn identified_subspace(
                 &spectrum,
                 fit.lambdas,
                 state.x(),
-                |eta| {
-                    pirls::fisher_working_weights(
-                        state.y,
-                        eta,
-                        state.weights,
-                        &priced.likelihood,
-                        &state.runtime_inverse_link(),
-                    )
-                },
                 OuterCertificatePoint {
                     hessian_rho,
                     gradient,

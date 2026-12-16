@@ -333,7 +333,7 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
     let strengths = array![1.5, 0.6, 5.0];
     let inverse = example.at(&strengths.slice(s![..2]).to_owned()).1;
     let rho_covariance = Array2::from_diag(&array![0.5, 0.3, 0.7]);
-    let correction = |example: &Example| {
+    let corrected = |example: &Example| {
         let count = example.penalties.len();
         QuadraticFit {
             gram: &example.gram,
@@ -344,10 +344,11 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
         }
         .smoothing_correction(&inverse, &rho_covariance.slice(s![..count, ..count]).to_owned())
         .expect("a correction")
+            + &inverse * 0.4
     };
-    let without = correction(&example);
+    let without = corrected(&example);
     example.penalties.push(penalty(Array2::zeros((0, 3)), 1, 4));
-    assert_close(&correction(&example), &without, 1e-12);
+    assert_close(&corrected(&example), &without, 1e-12);
 }
 
 /// Coefficients that no row touches have no best strength and no average.

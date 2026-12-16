@@ -165,6 +165,7 @@ fn bounded_fit_publishes_smoothing_corrected_covariance_2903() {
                  a zero rank means every smoothing coordinate railed and the fixture is vacuous",
             );
         }
+        other => panic!("#2903: expected FirstOrderIdentifiedSubspace provenance, got {other:?}"),
     }
 
     // (2) Shape.

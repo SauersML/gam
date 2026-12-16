@@ -267,6 +267,18 @@ fn fit_term_collection_on_realized_design(
         );
     }
     let base_fit_opts = adaptive_fit_options_base(options, design);
+    let carried_start = options
+        .start_log_strengths
+        .as_ref()
+        .filter(|start| start.len() == design.penaltyinfo.len())
+        .map(|start| {
+            start
+                .iter()
+                .zip(&design.penaltyinfo)
+                .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
+                .collect::<Vec<_>>()
+        });
+    let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
             design.design.clone(),
@@ -3801,14 +3813,14 @@ fn fit_score(fit: &UnifiedFitResult) -> f64 {
 /// Everything else (layout/topology invariants, over-parameterization, and
 /// arbitrary invalid inputs) stays fatal so genuine bugs are never masked.
 fn is_recoverable_trial_point_error(err: &EstimationError) -> bool {
-    // The producer's own verdict, and nothing else. `is_inner_solve_retreat` is
-    // a subset of it, and the non-finite inference-matrix case that used to be
-    // recovered here by matching `"must be finite"` against three field names
-    // now arrives as `TrialPointRefused` from
-    // `validate_all_finite_trial_point` (#2593). A verdict carried in prose is
-    // one `format!` away from silently changing meaning, and this driver was
-    // the third place in the workspace maintaining its own answer to a question
-    // the producer had already answered (#2531/#2590/#2553).
+    // The producer's own verdict, and nothing else. The non-finite
+    // inference-matrix case that used to be recovered here by matching
+    // `"must be finite"` against three field names now arrives as
+    // `TrialPointRefused` from `validate_all_finite_trial_point` (#2593). A
+    // verdict carried in prose is one `format!` away from silently changing
+    // meaning, and this driver was the third place in the workspace maintaining
+    // its own answer to a question the producer had already answered
+    // (#2531/#2590/#2553).
     matches!(err, EstimationError::BasisError(_)) || err.is_trial_point_infeasible()
 }
 
