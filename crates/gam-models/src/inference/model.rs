@@ -97,8 +97,8 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // the same field names and must not be read as this one.
 // v41 stored a constrained fit's smoothing-corrected posterior as a mixture of truncated laws at
 // several smoothing strengths (#3229).
-// v42 stores no such mixture. A constrained fit's smoothing-corrected law is the one Gaussian
-// `N(ĉ, Σ + C)` truncated to the fit's constraints, which the stored centre, penalized Hessian
+// v42 stores no such mixture. A constrained fit's smoothing-corrected law is one Gaussian of
+// covariance `Σ + C` truncated to the fit's constraints, which the stored centre, penalized Hessian
 // and correction `C` define. The corrected covariance in a v41 document is another law's.
 pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 

@@ -704,6 +704,7 @@ pub(crate) fn smoothing_correction_at_mode(
         }
     };
     smoothing_correction(CertifiedPosterior {
+        precision: geometry.penalized_hessian.as_array(),
         ambient: ambient.as_ref(),
         constrained: posterior,
         scores: &outer_scores(specs, coordinates, &flatten_state_betas(block_states, specs))?,
@@ -770,7 +771,9 @@ pub struct SmoothingCorrection {
 
 /// A certified fit as its smoothing correction reads it, in one coefficient frame.
 pub struct CertifiedPosterior<'a> {
-    /// The inverse of the penalized Hessian at the mode, before any truncation.
+    /// The penalized Hessian at the mode.
+    pub precision: &'a Array2<f64>,
+    /// Its inverse, the covariance before any truncation.
     pub ambient: &'a Array2<f64>,
     pub constrained: Option<&'a gam_solve::constrained_posterior::ConstrainedPosteriorGeometry>,
     /// `∂_θ∇_β F` at the mode, one column per outer coordinate.
@@ -791,9 +794,10 @@ pub struct CertifiedPosterior<'a> {
 /// θ either. Under strong shrinkage that law has weight where the likelihood has none, and the
 /// average has no bound in a direction without data, whose variance is `1/λ`.
 ///
-/// A constrained fit's law is `N(ĉ, V + J V_θ Jᵀ)` truncated once to its constraints, so a slack
-/// constraint changes nothing (gam#3229). `θ` enters the log density through `−½βᵀS(θ)β`, whose
-/// tilt is taken at the mode, where the truncated law has its mass.
+/// A constrained fit's law is the Gaussian of that covariance and the same slope at the mode,
+/// truncated once to its constraints, so a slack constraint changes nothing (gam#3229). `θ` enters
+/// the log density through `−½βᵀS(θ)β`, whose tilt is taken at the mode, where the truncated law
+/// has its mass.
 pub fn smoothing_correction(
     fit: CertifiedPosterior<'_>,
 ) -> Result<
@@ -803,6 +807,7 @@ pub fn smoothing_correction(
     use gam_solve::model_types::{SmoothingCorrectionAbsence, SmoothingCorrectionMethod};
 
     let CertifiedPosterior {
+        precision,
         ambient,
         constrained,
         scores,
@@ -831,10 +836,12 @@ pub fn smoothing_correction(
     let response = ambient.dot(scores);
     let mut first_order = response.dot(&theta_covariance).dot(&response.t());
     symmetrize_dense_in_place(&mut first_order);
-    let corrected = ambient + &first_order;
     let truncated = match constrained {
-        Some(posterior) => posterior.truncated_covariance_at(&corrected),
-        None => Ok(corrected),
+        Some(posterior) => posterior
+            .slope_at_mode(precision, 1.0)
+            .and_then(|slope| posterior.smoothing_corrected(ambient, &first_order, &slope))
+            .and_then(|(ambient, law)| law.truncated_covariance(&ambient)),
+        None => Ok(ambient + &first_order),
     };
     Ok(truncated
         .map(|covariance| SmoothingCorrection {
@@ -1915,6 +1922,7 @@ mod constrained_correction_tests {
             truncation,
         );
         smoothing_correction(CertifiedPosterior {
+            precision: &array![[2.0]],
             ambient: &ambient,
             constrained: Some(&posterior),
             scores: &array![[1.0]],
@@ -1927,8 +1935,8 @@ mod constrained_correction_tests {
     }
 
     /// The correction `½²·½` is that of the law before the truncation on both sides of the bound,
-    /// and the corrected law is truncated once, at `Σ + C`. A bound forty standard deviations away
-    /// changes nothing.
+    /// and the corrected law is truncated once, at `Σ + C` and with the slope the density had at
+    /// the mode. A bound forty standard deviations away changes nothing.
     #[test]
     fn a_constrained_fit_is_corrected_before_it_is_truncated() {
         let slack = corrected(40.0);
@@ -1940,5 +1948,18 @@ mod constrained_correction_tests {
         assert_eq!(active.first_order, array![[0.125]]);
         let half_normal = (1.0 - 2.0 / std::f64::consts::PI) * 0.625;
         assert!((active.covariance[[0, 0]] - half_normal).abs() <= 1e-15);
+
+        // One unit past the wall the slope is `2·(−1 − 0)`, so `C` moves the centre by `−1/4`.
+        let past = corrected(-1.0);
+        let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
+            .expect("one bound");
+        let ambient = array![[0.625]];
+        let expected =
+            constrained_posterior_correction_from_covariance(&ambient, &array![-1.25], &constraints)
+                .expect("the truncation of the corrected law")
+                .expect("a bound this close to the centre is visible")
+                .truncated_covariance_psd(&ambient, &constraints)
+                .expect("a truncated variance");
+        assert!((past.covariance[[0, 0]] - expected[[0, 0]]).abs() <= 1e-15);
     }
 }

@@ -183,8 +183,9 @@
   of the mean of `log λ` from its estimate, which is of the same order. The standard errors were
   too wide: by 22 % for thirty random intercepts beside a bound that was not active, and without
   limit where `log λ` is poorly determined. A fit with a bound that is not active now gives the
-  standard errors of the fit without it, and the predictor, the summary and the survival
-  location-scale response moments read the same law. Constrained custom-family fits with a design
+  standard errors of the fit without it. Beside an active bound the wider law keeps the slope its
+  density has at the mode, so the centre moves with the width. The predictor, the summary and the
+  survival location-scale response moments read the same law. Constrained custom-family fits with a design
   hyperparameter get a corrected covariance too. Their correction also reads the covariance before
   the truncation now; it read the truncated one. Saved models have to be fitted again (payload
   v42).
