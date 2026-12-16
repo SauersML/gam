@@ -41,6 +41,12 @@ smooth1 <- function() {
   f <- function(x) drop(cos(outer(x, j * pi)) %*% a)
   unit(f, f(seq(0, 1, length.out = 400)))
 }
+# smooth1 is flat at both ends; with random phases the ends have slopes too.
+sloped1 <- function() {
+  j <- 1:12; a <- rnorm(12) * j^-runif(1, 1.5, 3); p <- runif(12, 0, 2 * pi)
+  f <- function(x) drop(cos(outer(x, j * pi) + rep(p, each = length(x))) %*% a)
+  unit(f, f(seq(0, 1, length.out = 400)))
+}
 smooth2 <- function() {
   jk <- expand.grid(j = 0:6, k = 0:6)[-1, ]
   a <- rnorm(nrow(jk)) * (1 + jk$j^2 + jk$k^2)^(-runif(1, 1, 1.75))
@@ -85,15 +91,15 @@ scenario <- function(family, n, noise, gam, mgcv, covariates, truth, test = 600L
 loguniform <- function(a, b) function() exp(runif(1, log(a), log(b)))
 fixed <- function(v) function() v
 xz <- function(n) uniform(n, c("x", "z"))
-additive <- function(base, scale) function() {
-  f <- smooth1(); g <- smooth1(); slope <- sample(c(-1, 1), 1) * sqrt(12)
+additive <- function(base, scale, draw) function() {
+  f <- draw(); g <- draw(); slope <- sample(c(-1, 1), 1) * sqrt(12)
   function(d) base + scale * (f(d$x1) + g(d$x2) + slope * (d$x3 - 0.5))
 }
-one <- function(base, scale) function() { f <- smooth1(); function(d) base + scale * f(d$x) }
+one <- function(base, scale, draw = smooth1) function() { f <- draw(); function(d) base + scale * f(d$x) }
 two <- function(base, scale) function() { f <- smooth2(); function(d) base + scale * f(d$x, d$z) }
 four <- "y ~ s(x1) + s(x2) + s(x3) + s(x4)"
-add <- function(family, n, noise, base, scale) scenario(
-  family, n, noise, four, four, function(n) uniform(n, paste0("x", 1:4)), additive(base, scale))
+add <- function(family, n, noise, base, scale, draw = smooth1) scenario(
+  family, n, noise, four, four, function(n) uniform(n, paste0("x", 1:4)), additive(base, scale, draw))
 s1 <- function(family, n, noise, base, scale, truth = one(base, scale)) scenario(
   family, n, noise, "y ~ s(x)", "y ~ s(x)", function(n) uniform(n, "x"), truth)
 te <- function(family, n, noise, base, scale) scenario(
@@ -142,7 +148,11 @@ scenarios <- list(
   random_wiggly_gaussian_n1000 = s1("gaussian", 1000L, loguniform(0.2, 2), 0, 1,
                                     function() { f <- wiggly1(); function(d) f(d$x) }),
   random_wiggly_binomial_n3000 = s1("binomial", 3000L, fixed(NA), 0, 1.5,
-                                    function() { f <- wiggly1(); function(d) 1.5 * f(d$x) }))
+                                    function() { f <- wiggly1(); function(d) 1.5 * f(d$x) }),
+  random_sloped_gaussian_n200 = s1("gaussian", 200L, loguniform(0.2, 2), 0, 1, one(0, 1, sloped1)),
+  random_sloped_binomial_n500 = s1("binomial", 500L, fixed(NA), 0, 1, one(0, 1, sloped1)),
+  random_add_sloped_gaussian = add("gaussian", 400L, loguniform(0.3, 3), 0, 1, sloped1),
+  random_add_sloped_poisson = add("poisson", 400L, fixed(NA), 0.5, 0.4, sloped1))
 
 # ---- one draw ----------------------------------------------------------------------
 rmse <- function(a, b) sqrt(mean((a - b)^2))
