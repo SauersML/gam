@@ -2,8 +2,8 @@ use crate::EstimationError;
 use crate::basis::analyze_penalty_block;
 use crate::smooth::PenaltyStructureHint;
 use faer::linalg::matmul::matmul;
-use faer::{Accum, Mat, MatRef, Par, Side};
-use gam_linalg::faer_ndarray::{FaerLinalgError, FaerQr, FaerSvd};
+use faer::{Accum, Mat, Par, Side};
+use gam_linalg::faer_ndarray::{FaerLinalgError, FaerSvd};
 use gam_math::sparse_grid::CompensatedSum;
 use ndarray::{ArcArray2, Array1, Array2, ArrayView2, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -16,20 +16,6 @@ pub(crate) fn array_to_faer<S: ndarray::Data<Elem = f64>>(
 ) -> Mat<f64> {
     let (rows, cols) = array.dim();
     Mat::from_fn(rows, cols, |i, j| array[[i, j]])
-}
-
-fn mat_max_abs_element(matrix: MatRef<'_, f64>) -> f64 {
-    let (rows, cols) = matrix.shape();
-    let mut maxval = 0.0_f64;
-    for i in 0..rows {
-        for j in 0..cols {
-            let val = matrix[(i, j)];
-            if val.is_finite() {
-                maxval = maxval.max(val.abs());
-            }
-        }
-    }
-    maxval
 }
 
 /// Eigenvalues and eigenvectors of a finite matrix, averaged with its transpose first so that
@@ -153,25 +139,6 @@ fn classify_eigenvalues_strict(
         }
     }
     Ok(())
-}
-
-/// Eigendecomposition of a matrix that must be positive semidefinite, read by
-/// [`classify_eigenvalues_strict`] at `assembly_band`, the caller's bound on the formation
-/// error of `matrix` (zero for exact input).
-fn penalty_eigh(
-    matrix: &Mat<f64>,
-    assembly_band: f64,
-    context: &str,
-) -> Result<(Vec<f64>, Mat<f64>), EstimationError> {
-    if !matrix.is_all_finite() {
-        crate::bail_invalid_estim!(
-            "{context} contains non-finite entries (max finite magnitude {:.3e})",
-            mat_max_abs_element(matrix.as_ref())
-        );
-    }
-    let (mut eigenvalues, eigenvectors) = symmetric_eigh(matrix)?;
-    classify_eigenvalues_strict(&mut eigenvalues, assembly_band, context)?;
-    Ok((eigenvalues, eigenvectors))
 }
 
 /// Refuses a split `[Q_p | Q_n]` that is off by more than roundoff.
@@ -1653,291 +1620,6 @@ pub fn precompute_reparam_invariant_from_canonical(
     Ok(ReparamInvariant { qs, penalized_rank, blocks, rotated: OnceLock::new() })
 }
 
-/// Write the penalized-block spectrum and rotation from a right-singular
-/// factorization of the stacked scaled roots `E = [√λₖ Rₖ]ₖ`.
-///
-/// Both admissible routes to that factorization — the SVD of `E` and the SVD of
-/// its Householder QR factor `R` — produce the identical pair, because
-/// `EᵀE = RᵀR`. Absorbing them through one function is what makes "the same two
-/// outputs by a different computation" a fact of the code rather than a claim
-/// about it.
-fn absorb_right_singular_factorization(
-    singular_values: &Array1<f64>,
-    vt: &Array2<f64>,
-    penalized_rank: usize,
-    range_eigenvalues_sorted: &mut Vec<f64>,
-    range_rotation: &mut Mat<f64>,
-) {
-    // `singular_values` descending → eigenvalues `d_i = σ_i²` descending;
-    // `vt` is `penalized_rank × penalized_rank` with row i = vᵢᵀ.
-    let n_sv = singular_values.len().min(penalized_rank).min(vt.nrows());
-    *range_eigenvalues_sorted = (0..penalized_rank)
-        .map(|i| {
-            if i < n_sv {
-                let s = singular_values[i];
-                s * s
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    for col_idx in 0..n_sv {
-        for row in 0..penalized_rank {
-            range_rotation[(row, col_idx)] = vt[[col_idx, row]];
-        }
-    }
-}
-
-/// The facts a refusing stacked-root SVD was decided against (#2465): the shape
-/// it was handed, whether that input was even finite, its magnitude, and the λ
-/// dynamic range that set it. A refusal naming only "no convergence" cannot
-/// distinguish a genuinely unusable pencil from an iteration that gave up on a
-/// well-formed one, and those two want opposite responses.
-fn describe_stacked_roots(e_stacked: &Array2<f64>, lambdas: &[f64]) -> String {
-    let mut max_abs = 0.0_f64;
-    let mut nonfinite = 0usize;
-    for &value in e_stacked.iter() {
-        if value.is_finite() {
-            max_abs = max_abs.max(value.abs());
-        } else {
-            nonfinite += 1;
-        }
-    }
-    let finite_lambdas: Vec<f64> = lambdas.iter().copied().filter(|l| l.is_finite()).collect();
-    let lambda_min = finite_lambdas.iter().copied().fold(f64::INFINITY, f64::min);
-    let lambda_max = finite_lambdas
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    format!(
-        "rows={} cols={} nonfinite_entries={} max_abs={:.6e} n_lambda={} lambda_min={:.6e} \
-         lambda_max={:.6e}",
-        e_stacked.nrows(),
-        e_stacked.ncols(),
-        nonfinite,
-        max_abs,
-        lambdas.len(),
-        lambda_min,
-        lambda_max,
-    )
-}
-
-/// Penalized-block spectrum `Σ_k λ_k S_k = U diag(d) Uᵀ`, with the resolution
-/// of the route that computed it.
-struct PenalizedBlockSpectrum {
-    /// Descending eigenvalues `d`.
-    eigenvalues: Vec<f64>,
-    /// The matching orthonormal rotation `U`.
-    rotation: Mat<f64>,
-    /// The eigenvalue magnitude at or below which the route has not separated
-    /// an eigenvalue from zero, in the units of `d`: `(max(m, n)·ε·σ_max)²` for
-    /// the two factor routes (the square of the backward-error band on the
-    /// singular values of `E`), `n·ε·d_max` plus the Gram's own formation band
-    /// for the Gram route. Both are
-    /// proportional to the λ-weighted spectrum itself, so scaling every λ by
-    /// `c` scales the resolution by `c` and every floored eigenvalue with it.
-    resolution: f64,
-}
-
-/// Penalized-block spectrum `Σ_k λ_k S_k = U diag(d) Uᵀ` of the stacked
-/// transformed roots `rs_transformed` (each `rank_k × penalized_rank`), as
-/// descending eigenvalues, the matching orthonormal rotation `U`, and the
-/// resolution of the route that computed them.
-///
-/// The route ladder and its accuracy argument are documented inline.
-fn penalized_block_spectrum(
-    rs_transformed: &[Mat<f64>],
-    lambdas: &[f64],
-    penalized_rank: usize,
-) -> Result<PenalizedBlockSpectrum, EstimationError> {
-    let mut range_eigenvalues_sorted: Vec<f64> = Vec::new();
-    let mut range_rotation = Mat::<f64>::zeros(penalized_rank, penalized_rank);
-    let total_root_rows: usize = rs_transformed.iter().map(Mat::nrows).sum();
-    // Thin SVD yields a COMPLETE orthonormal `V` (all `penalized_rank`
-    // directions, including exactly-zero σ) only when `E` is tall or square
-    // (`total_root_rows ≥ penalized_rank`).  That always holds structurally —
-    // the union of the penalty root ranges spans the penalized subspace — but a
-    // pathological degenerate layout is handled by falling back to the Gram
-    // eigendecomposition so `range_rotation` is never left rank-deficient.
-    //
-    // ROUTE LADDER (#2581).  The shape test gates only the ATTEMPT, not the
-    // choice.  Both routes below compute the SAME two outputs
-    // (`range_eigenvalues_sorted`, `range_rotation`), so a stacked-root SVD
-    // that fails to CONVERGE is exactly the pathological case the Gram route
-    // was written for: non-convergence is a property of the bidiagonal
-    // iteration, not evidence that the pencil is unusable.  Selecting on the
-    // shape alone turned that into a fatal `LayoutError` raised one branch
-    // away from a trusted routine for the same quantity, aborting a whole
-    // converging fit (measured: nottem `cyclic(month, k=12)`, one 75% partition,
-    // λ ≈ 5, an 11×11 `E` — the outer BFGS had already certified a nearby ρ
-    // before the refinement pass hit it).
-    //
-    // The ladder has three rungs, in accuracy order: the direct SVD of `E`;
-    // the R-SVD of its Householder QR factor, which is EXACTLY as accurate
-    // and merely a different computation; and only then the Gram route,
-    // whose real cost is the squared condition number.  Reaching either
-    // lower rung is REPORTED, so the route that produced the answer is never
-    // silently substituted.
-    let mut have_rotation = false;
-    let mut rescued_by_r_svd = false;
-    let mut svd_refusal: Option<String> = None;
-    // The Gram route's formation band, set only when that route ran.
-    let mut gram_assembly_band: Option<f64> = None;
-    if total_root_rows >= penalized_rank {
-        let mut e_stacked = Array2::<f64>::zeros((total_root_rows, penalized_rank));
-        let mut row_off = 0usize;
-        for (lambda, root) in lambdas.iter().zip(rs_transformed.iter()) {
-            let sqrt_lambda = lambda.max(0.0).sqrt();
-            let rk = root.nrows();
-            for r in 0..rk {
-                for c in 0..penalized_rank {
-                    e_stacked[[row_off + r, c]] = sqrt_lambda * root[(r, c)];
-                }
-            }
-            row_off += rk;
-        }
-        match e_stacked.svd(false, true) {
-            Ok((_, singular_values, Some(vt))) => {
-                absorb_right_singular_factorization(
-                    &singular_values,
-                    &vt,
-                    penalized_rank,
-                    &mut range_eigenvalues_sorted,
-                    &mut range_rotation,
-                );
-                have_rotation = true;
-            }
-            direct => {
-                let facts = describe_stacked_roots(&e_stacked, lambdas);
-                svd_refusal = Some(match direct {
-                    Err(err) => format!("failed: {err:?}; {facts}"),
-                    _ => format!("returned no right singular vectors; {facts}"),
-                });
-                // RUNG 2, and the reason the Gram route is a LAST resort
-                // rather than the only alternative.  `E = QR` by Householder
-                // reflections is direct — it has no convergence criterion to
-                // miss — and `EᵀE = RᵀR`, so `R`'s right singular vectors
-                // and singular values ARE `E`'s.  It therefore delivers the
-                // same two outputs at the same `O(ε²·d_max)` resolution the
-                // direct SVD promises, on a `penalized_rank`-square problem
-                // instead of a `total_root_rows`-tall one.
-                //
-                // Measured on the refusing input (nottem `cyclic(month, k=12)`,
-                // split 1, an 11×11 `E`, one λ = 6.068, no non-finite
-                // entries): a power-of-two rescale of `E` refuses
-                // identically — so the failure is not a scaling artefact —
-                // while this route and `svd(Eᵀ)` both converge and agree on
-                // `σ₀ = 1.653863e0`.
-                if let Ok((_, r_factor)) = e_stacked.qr()
-                    && let Ok((_, singular_values, Some(vt))) = r_factor.svd(false, true)
-                {
-                    absorb_right_singular_factorization(
-                        &singular_values,
-                        &vt,
-                        penalized_rank,
-                        &mut range_eigenvalues_sorted,
-                        &mut range_rotation,
-                    );
-                    have_rotation = true;
-                    rescued_by_r_svd = true;
-                }
-            }
-        }
-    }
-    if let Some(reason) = svd_refusal.as_deref() {
-        if rescued_by_r_svd {
-            log::debug!(
-                "penalized-block rotation: stacked-root SVD {reason}. Recovered the SAME \
-                 right-singular basis from the Householder QR of `E` followed by the SVD \
-                 of its triangular factor `R`: `EᵀE = RᵀR`, so no accuracy is given up."
-            );
-        } else {
-            // The accuracy downgrade is observable rather than silent: the
-            // Gram route resolves a recessive penalized eigenvalue only down
-            // to `O(ε·d_max)`, where the SVD of `E` reaches `O(ε²·d_max)`.
-            log::debug!(
-                "penalized-block rotation: stacked-root SVD {reason}, and so did the R-SVD \
-                 of its Householder QR factor. Recomputing it from the Gram `Σₖ λₖ Sₖ`, \
-                 which squares the condition number: recessive eigenvalues are resolved to \
-                 O(ε·d_max) rather than O(ε²·d_max)."
-            );
-        }
-    }
-    if !have_rotation {
-        // Assemble the Gram and eigendecompose it. This route serves a layout
-        // whose penalty roots cannot span the penalized subspace
-        // (`total_root_rows < penalized_rank`) AND a stacked-root SVD that
-        // did not converge.
-        let mut range_block = Mat::<f64>::zeros(penalized_rank, penalized_rank);
-        let mut weighted_row_norm_sum = 0.0_f64;
-        for (lambda, root) in lambdas.iter().zip(rs_transformed.iter()) {
-            let root_pen = root.as_ref().submatrix(0, 0, root.nrows(), penalized_rank);
-            matmul(
-                range_block.as_mut(),
-                Accum::Add,
-                root_pen.transpose(),
-                root_pen,
-                *lambda,
-                Par::Seq,
-            );
-            let mut row_norm_sq = 0.0_f64;
-            for r in 0..root.nrows() {
-                for c in 0..penalized_rank {
-                    row_norm_sq += root[(r, c)] * root[(r, c)];
-                }
-            }
-            weighted_row_norm_sum += lambda.abs() * row_norm_sq;
-        }
-        // `Σ_k λ_k R_kᵀR_k` is the inner products of the `total_root_rows`
-        // stacked root rows, each term rounding twice (the product and its λ
-        // weight): its formation error is at most
-        // `γ_{rows+1}·Σ_k |λ_k|·‖R_k‖_F²` in spectral norm.
-        let assembly_band = gam_linalg::roundoff::weighted_gram_assembly_band(
-            total_root_rows,
-            2,
-            weighted_row_norm_sum,
-        );
-        let (range_eigenvalues, range_eigenvectors) = penalty_eigh(&range_block, assembly_band, "range penalty block")?;
-        gram_assembly_band = Some(assembly_band);
-        let mut range_order: Vec<usize> = (0..penalized_rank).collect();
-        range_order.sort_by(|&i, &j| {
-            range_eigenvalues[j]
-                .partial_cmp(&range_eigenvalues[i])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(i.cmp(&j))
-        });
-        range_eigenvalues_sorted = range_order
-            .iter()
-            .map(|&idx| range_eigenvalues[idx])
-            .collect();
-        for (col_idx, &idx) in range_order.iter().enumerate() {
-            for row in 0..penalized_rank {
-                range_rotation[(row, col_idx)] = range_eigenvectors[(row, idx)];
-            }
-        }
-    }
-    let resolution = match gram_assembly_band {
-        None => {
-            let sigma_max = range_eigenvalues_sorted.first().map_or(0.0, |d| d.sqrt());
-            let band = gam_linalg::roundoff::factor_singular_band(
-                total_root_rows,
-                penalized_rank,
-                sigma_max,
-            );
-            band * band
-        }
-        Some(assembly_band) => gam_linalg::roundoff::resolved_eigenvalue_band(
-            &range_eigenvalues_sorted,
-            assembly_band,
-        ),
-    };
-    Ok(PenalizedBlockSpectrum {
-        eigenvalues: range_eigenvalues_sorted,
-        rotation: range_rotation,
-        resolution,
-    })
-}
-
 /// The penalty `S = Σ_k λ_k S_k` at one λ, its root `E`, `log|S|₊` and that logarithm's gradient,
 /// in the frame the solve works in.
 ///
@@ -2042,7 +1724,7 @@ pub fn stable_reparameterization(
     })
 }
 
-/// The spectrum of [`penalized_block_spectrum`] with every eigenvalue held at the route's
+/// `Σ_k λ_k R_kᵀR_k = U diag(d) Uᵀ` on the penalized subspace, with `d` descending and held at its
 /// resolution, and the log-determinant of the result. `E`, `log|S|₊` and `tr(S⁺S_k)` all read
 /// these values, so they describe one penalty.
 ///
@@ -2054,6 +1736,8 @@ struct FlooredSpectrum {
     log_det: f64,
 }
 
+/// `d` are the squared singular values of the stacked roots `[√λ_k R_k]_k`. There an eigenvalue is
+/// resolved down to `(max(m, n)·ε)²·d_max`, and in the sum itself only to about `ε·d_max`.
 fn floored_block_spectrum(
     roots: &[Mat<f64>],
     lambdas: &[f64],
@@ -2062,28 +1746,49 @@ fn floored_block_spectrum(
     if penalized_rank == 0 {
         return Ok(FlooredSpectrum { eigenvalues: Vec::new(), rotation: Mat::new(), log_det: 0.0 });
     }
-    let PenalizedBlockSpectrum { mut eigenvalues, rotation, resolution } =
-        penalized_block_spectrum(roots, lambdas, penalized_rank)?;
+    let root_rows: usize = roots.iter().map(Mat::nrows).sum();
+    // The thin right factor is complete only where every column has a row.
+    let mut stacked = Array2::<f64>::zeros((root_rows.max(penalized_rank), penalized_rank));
+    let mut first = 0;
+    for (lambda, root) in lambdas.iter().zip(roots) {
+        let scale = lambda.max(0.0).sqrt();
+        stacked
+            .slice_mut(s![first..first + root.nrows(), ..])
+            .indexed_iter_mut()
+            .for_each(|((row, col), entry)| *entry = scale * root[(row, col)]);
+        first += root.nrows();
+    }
+    let refused = |reason: String| {
+        let largest = gam_linalg::utils::inf_norm(stacked.iter().copied());
+        EstimationError::LayoutError(format!(
+            "the {}x{} stacked roots of the penalty, largest entry {largest:.3e}, lambdas \
+             {lambdas:?}: {reason}",
+            stacked.nrows(),
+            stacked.ncols()
+        ))
+    };
+    let (_, singular, right) =
+        stacked.svd(false, true).map_err(|error| refused(format!("the SVD failed: {error:?}")))?;
+    let right = right.ok_or_else(|| refused("the SVD returned no right factor".to_string()))?;
+    let band = gam_linalg::roundoff::factor_singular_band(root_rows, penalized_rank, singular[0]);
+    let resolution = band * band;
     // Every λ of the block at zero leaves nothing to resolve: log|S|₊ is −∞ there.
-    if !(resolution.is_finite() && resolution > 0.0) {
-        return Err(EstimationError::LayoutError(format!(
-            "the lambda-weighted penalty vanishes on its structurally penalized subspace or \
-             is non-finite (largest eigenvalue {:.3e}, lambdas {lambdas:?}): log|S|+ is not \
-             finite",
-            eigenvalues.first().copied().unwrap_or(0.0)
-        )));
+    if !(resolution > 0.0 && (singular[0] * singular[0]).is_finite()) {
+        return Err(refused(
+            "the penalty vanishes on its structurally penalized subspace or is non-finite, so \
+             log|S|+ is not finite"
+                .to_string(),
+        ));
     }
+    let eigenvalues: Vec<f64> =
+        singular.iter().map(|value| (value * value).max(resolution)).collect();
     let mut log_det = CompensatedSum::default();
-    for (index, value) in eigenvalues.iter_mut().enumerate() {
-        if !value.is_finite() || *value < -resolution {
-            return Err(EstimationError::LayoutError(format!(
-                "Penalty pseudo-logdet has a non-finite or large-negative structural eigenvalue at index {index}: {value:.3e}"
-            )));
-        }
-        *value = value.max(resolution);
-        log_det.add(value.ln());
-    }
-    Ok(FlooredSpectrum { eigenvalues, rotation, log_det: log_det.value() })
+    eigenvalues.iter().for_each(|value| log_det.add(value.ln()));
+    Ok(FlooredSpectrum {
+        eigenvalues,
+        rotation: Mat::from_fn(penalized_rank, penalized_rank, |row, col| right[[col, row]]),
+        log_det: log_det.value(),
+    })
 }
 
 #[cfg(test)]
@@ -2904,63 +2609,27 @@ mod tests {
         assert!(eigs[0] > 0.0 && eigs[1] > 0.0 && eigs[3] > 0.0);
     }
 
-    /// #1619: range blocks at extreme λ used to fail as "indefinite" on
-    /// roundoff, and a fixed `1e-8`-relative floor was added to admit it. The
-    /// admissible roundoff is instead the block's own formation band. Here the
-    /// block is what `penalized_block_spectrum` forms, `Σ_i λ_i d_iᵀd_i` for a
-    /// second-difference root with λ spanning `1e3..1e12`, so its exact null
-    /// space is `{1, x}` and every other eigenvalue is at least
-    /// `λ_min·σ_min(D)² ≈ 24`. At the derived band
-    /// `weighted_gram_assembly_band(rows, 2, Σ λ_i‖d_i‖²) ≈ 8e-3` (plus the
-    /// eigensolver's `p·ε·‖G‖`) the two null eigenvalues — computed at
-    /// far inside it, of either sign — snap to zero, nothing else does, and a
-    /// genuinely negative direction ten bands deep is refused.
+    /// #1619: at extreme λ the sum `Σ_i λ_i d_iᵀd_i` failed as "indefinite" on roundoff. The rows
+    /// `d_i` of a second difference, with λ from `1e3` to `1e12`, leave exactly `{1, x}` free, and
+    /// every other eigenvalue is at least `λ_min·σ_min(D)² ≈ 24`.
     #[test]
-    fn classify_strict_admits_extreme_lambda_gram_roundoff_at_its_formation_band_1619() {
-        let block_dim = 12usize;
-        let root = difference_root(block_dim, &[1.0, -2.0, 1.0]);
-        let rows = root.nrows();
-        let lambdas: Vec<f64> = (0..rows)
-            .map(|i| 10f64.powf(3.0 + 9.0 * i as f64 / (rows - 1) as f64))
+    fn the_block_spectrum_resolves_its_small_eigenvalues_at_extreme_lambdas_1619() {
+        let block_dim = 12;
+        let rows = difference_root(block_dim, &[1.0, -2.0, 1.0]);
+        let roots: Vec<Mat<f64>> = rows
+            .rows()
+            .into_iter()
+            .map(|row| super::array_to_faer(&row.insert_axis(ndarray::Axis(0))))
             .collect();
-        let mut gram = Mat::<f64>::zeros(block_dim, block_dim);
-        let mut weighted_row_norm_sum = 0.0_f64;
-        for (i, &lambda) in lambdas.iter().enumerate() {
-            for a in 0..block_dim {
-                weighted_row_norm_sum += lambda * root[[i, a]] * root[[i, a]];
-                for b in 0..block_dim {
-                    gram[(a, b)] += lambda * (root[[i, a]] * root[[i, b]]);
-                }
-            }
-        }
-        let assembly_band =
-            gam_linalg::roundoff::weighted_gram_assembly_band(rows, 2, weighted_row_norm_sum);
-        let (eigenvalues, _) =
-            super::penalty_eigh(&gram, assembly_band, "range penalty block")
-                .expect("formation roundoff of a PSD Gram is admitted at its own band");
-        assert_eq!(
-            eigenvalues.iter().filter(|&&value| value == 0.0).count(),
-            2,
-            "exactly the exact null space {{1, x}} snaps to zero: {eigenvalues:?}"
-        );
-        assert!(eigenvalues.iter().all(|&value| value >= 0.0));
-
-        // Negative control: a genuinely negative direction ten bands deep.
-        let band = gam_linalg::roundoff::resolved_eigenvalue_band(&eigenvalues, assembly_band);
-        let depth = 10.0 * band;
-        let unit = 1.0 / (block_dim as f64).sqrt();
-        let mut indefinite = gram.clone();
-        for a in 0..block_dim {
-            for b in 0..block_dim {
-                indefinite[(a, b)] -= depth * unit * unit;
-            }
-        }
-        match super::penalty_eigh(&indefinite, assembly_band, "range penalty block") {
-            Err(EstimationError::PenaltySpectrumIndefinite { value, .. }) => {
-                assert!(value < -band, "refused eigenvalue {value:e} lies below -{band:e}");
-            }
-            other => panic!("expected PenaltySpectrumIndefinite, got {:?}", other.map(|r| r.0)),
-        }
+        let last = (roots.len() - 1) as f64;
+        let lambdas: Vec<f64> =
+            (0..roots.len()).map(|i| 10f64.powf(3.0 + 9.0 * i as f64 / last)).collect();
+        let spectrum = super::floored_block_spectrum(&roots, &lambdas, block_dim)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let d = &spectrum.eigenvalues;
+        assert!(d[block_dim - 3] > 20.0, "resolved: {d:?}");
+        assert!(d[block_dim - 2] == d[block_dim - 1], "both free directions at the floor: {d:?}");
+        assert!(d[block_dim - 1] < 1e-12, "the floor: {d:?}");
     }
 
     #[test]
