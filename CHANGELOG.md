@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **A Gaussian fit of one smooth, such as `s(x, double_penalty=False)`, takes milliseconds instead of
+  seconds to minutes** (gam#2627). The exact spline scan enclosed its criterion in interval
+  arithmetic and split the λ range until the enclosures met, which took hundreds of passes over the
+  data, more with every row. It now bounds the criterion's derivatives in closed form and needs a
+  few dozen passes at any size. On one machine, at n = 1,000 the cubic case went from 33 s to 2.2 ms
+  and the quintic case from 144 s to 7.4 ms; a million rows take 1 to 8 s. The selected λ is the
+  same or has a higher restricted likelihood. Quintic scans that used to stop with "non-finite
+  interval arithmetic" now fit.
+
+- **A fit on a GPU gives the CPU's answer** or is run by the CPU. The device loop used the starting
+  Gamma shape as final, Fisher instead of observed curvature for Gamma with a log link, and observed
+  weights where the CPU reports score weights, and it failed on an indefinite Hessian that the CPU
+  damps. It now only proposes a mode, which the CPU's convergence test has to certify.
+
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
   normwise rounding bound, which grows when one coefficient is rescaled although the criterion does

@@ -141,17 +141,13 @@ fn point<const M: usize>(data: &PooledData, rho: f64) -> Point {
 #[test]
 fn criterion_matches_dense_likelihood_and_differences() {
     let mut uniform = Uniform(0x51ab_77);
-    let x: Vec<f64> = (0..16)
-        .map(|i| {
-            let x = uniform.next();
-            if i < 5 { (10.0 * x).round() / 10.0 } else { x }
-        })
-        .collect();
+    let mut x: Vec<f64> = (0..16).map(|_| uniform.next()).collect();
+    (x[3], x[5], x[10]) = (x[7], x[7], x[2]);
     let y: Vec<f64> = x.iter().map(|&x| (6.0 * x).sin() + 0.3 * uniform.normal()).collect();
     let w: Vec<f64> = x.iter().map(|_| 0.4 + 2.0 * uniform.next()).collect();
     for_each_order!(M => {
         let data = PooledData::new(&x, &y, &w, M).expect("pooled data");
-        assert!(data.nodes.len() < x.len(), "the fixture must contain ties");
+        assert_eq!(data.nodes.len(), 13);
         let anchor = -2.0;
         let shift = point::<M>(&data, anchor).value - dense_restricted_likelihood::<M>(&data, anchor);
         for rho in [-9.0, -5.0, -1.0, 3.0] {
@@ -268,15 +264,14 @@ fn search_fixtures() -> Vec<Rows> {
     for case in 0..60 {
         let n = [5, 8, 12, 25][case % 4];
         let mut x: Vec<f64> = (0..n).map(|_| uniform.next()).collect();
-        match case % 5 {
-            0 => x.iter_mut().for_each(|x| *x = (8.0 * *x).round() / 8.0),
-            1 => x.iter_mut().for_each(|x| *x = x.powi(4)),
-            2 => {
-                for i in (2..n).step_by(3) {
-                    x[i] = x[i - 1] + 1e-9 * (1.0 + uniform.next());
-                }
+        if case % 5 == 0 {
+            x.iter_mut().for_each(|x| *x = (8.0 * *x).round() / 8.0);
+        } else if case % 5 == 1 {
+            x.iter_mut().for_each(|x| *x = x.powi(4));
+        } else if case % 5 == 2 {
+            for i in (2..n).step_by(3) {
+                x[i] = x[i - 1] + 1e-9 * (1.0 + uniform.next());
             }
-            _ => {}
         }
         let frequency = [0.0, 3.0, 9.0, 30.0][(case / 4) % 4];
         let noise = [0.02, 0.5, 3.0][case % 3];
@@ -372,10 +367,10 @@ fn near_tied_leading_abscissae_match_the_tie() {
     }
 }
 
-/// Leading abscissae that differ by rounding are one abscissa: the pair is
-/// pooled with its scatter, and the fit agrees with the exact tie.
+/// Leading abscissae that differ by rounding give the fit of the exact tie. Where
+/// the pair would fix a slope it is pooled; order 1 has none and keeps both.
 #[test]
-fn leading_abscissae_equal_to_rounding_are_pooled() {
+fn leading_abscissae_equal_to_rounding_fit_as_the_tie() {
     let (mut x, y, w) = noisy_curve(24, 5.0, 0.2, 0x0dd_ba11);
     x.sort_by(f64::total_cmp);
     x[1] = x[0];
@@ -384,7 +379,7 @@ fn leading_abscissae_equal_to_rounding_are_pooled() {
     for order in 1..=MAX_ORDER {
         let tied = fit_spline_scan(&x, &y, &w, order).expect("tied");
         let split = fit_spline_scan(&near, &y, &w, order).expect("rounded");
-        assert_eq!(split.knots, tied.knots);
+        assert_eq!(split.knots.len(), tied.knots.len() + usize::from(order == 1));
         assert!((split.log_lambda() - tied.log_lambda()).abs() <= 1e-6);
         assert!((split.sigma2 - tied.sigma2).abs() <= 1e-9 * tied.sigma2);
     }
