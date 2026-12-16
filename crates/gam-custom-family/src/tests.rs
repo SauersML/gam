@@ -554,43 +554,55 @@ pub(crate) fn face_tangent_kernel_prices_and_differentiates_the_face_determinant
     assert_relative_eq!(analytic, finite_difference, epsilon = 1e-8, max_relative = 1e-8);
 }
 
-#[test]
-pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penalty() {
-    let ranges = vec![(0, 3)];
-    let rho = array![0.0];
-    let beta = array![1.0, -1.0, 3.0];
-    let s_lambda = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-    let h = array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]];
-    let spec = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(s_lambda.clone())],
-        nullspace_dims: vec![1],
-        initial_log_lambdas: rho.clone(),
-        initial_beta: Some(beta.clone()),
-        ..spec_from_dense("surface", Array2::zeros((1, 3)))
-    };
-    let specs = vec![spec];
-    let inner = certified_mode(
-        vec![ParameterBlockState { beta: beta.clone(), eta: Array1::zeros(1) }],
-        vec![s_lambda.clone()],
-        h.clone(),
-        Array1::zeros(h.nrows()),
-    );
-    let per_block = vec![rho.clone()];
+/// The outer criterion at a mode `beta` of a likelihood whose curvature `h` does not move with the
+/// coefficients. `blocks` holds each block's penalties and their common nullity, `rho` one log
+/// strength per penalty in block order.
+fn quadratic_outer(
+    h: &Array2<f64>,
+    blocks: &[(Vec<Array2<f64>>, usize)],
+    rho: &Array1<f64>,
+    beta: &Array1<f64>,
+    project_hessian_logdet: bool,
+) -> OuterObjectiveEvalResult {
+    let (mut specs, mut states, mut ranges) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut per_block, mut s_lambdas) = (Vec::new(), Vec::new());
+    let (mut start, mut first) = (0, 0);
+    for (penalties, nullity) in blocks {
+        let width = penalties[0].nrows();
+        let strengths = rho.slice(s![first..first + penalties.len()]).to_owned();
+        let coefficients = beta.slice(s![start..start + width]).to_owned();
+        let mut s_lambda = Array2::<f64>::zeros((width, width));
+        for (penalty, strength) in penalties.iter().zip(&strengths) {
+            s_lambda.scaled_add(strength.exp(), penalty);
+        }
+        specs.push(ParameterBlockSpec {
+            penalties: penalties.iter().cloned().map(PenaltyMatrix::Dense).collect(),
+            nullspace_dims: vec![*nullity; penalties.len()],
+            initial_log_lambdas: strengths.clone(),
+            initial_beta: Some(coefficients.clone()),
+            ..spec_from_dense(&format!("surface {start}"), Array2::zeros((1, width)))
+        });
+        states.push(ParameterBlockState { beta: coefficients, eta: Array1::zeros(1) });
+        ranges.push((start, start + width));
+        s_lambdas.push(s_lambda);
+        first += penalties.len();
+        per_block.push(strengths);
+        start += width;
+    }
     let options = BlockwiseFitOptions {
         use_outer_hessian: false,
         ..BlockwiseFitOptions::default()
     };
-
-    let projected = joint_outer_evaluate(
-        &inner,
+    joint_outer_evaluate(
+        &certified_mode(states, s_lambdas, h.clone(), Array1::zeros(h.nrows())),
         &specs,
         &per_block,
-        &rho,
-        &beta,
+        rho,
+        beta,
         LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &ranges,
-        true,
+        project_hessian_logdet,
         EvalMode::ValueAndGradient,
         &options,
         gam_problem::RhoPrior::Flat,
@@ -598,546 +610,121 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         None,
         None,
     )
-    .expect("projected outer evaluation succeeds");
-
-    let unprojected = joint_outer_evaluate(
-        &inner,
-        &specs,
-        &per_block,
-        &rho,
-        &beta,
-        LikelihoodCurvature::unscaled(h.clone()),
-        curvature_without_drift(),
-        &ranges,
-        false,
-        EvalMode::ValueAndGradient,
-        &options,
-        gam_problem::RhoPrior::Flat,
-        PseudoLogdetMode::Smooth,
-        None,
-        None,
-    )
-    .expect("unprojected outer evaluation succeeds");
-
-    let (_, kernel) = projected_log_determinant(&h + &s_lambda, &s_lambda, None)
-        .expect("projection builds")
-        .expect("rank-deficient penalty has positive subspace");
-    let projected_trace = kernel.trace_projected_logdet(&s_lambda);
-    let expected_gradient =
-        0.5 * beta.dot(&fast_av(&s_lambda, &beta)) + 0.5 * projected_trace - 0.5 * 2.0;
-
-    assert_relative_eq!(
-        projected.gradient[0],
-        expected_gradient,
-        epsilon = 1e-12,
-        max_relative = 1e-12
-    );
-    // Post gh#752/#901 contract: the trace kernel is the FULL spectral
-    // pseudo-inverse `M⁺ = (H+Sλ)⁺` over range(H+Sλ). On a NONSINGULAR `M`
-    // (this fixture) that is exactly `M⁻¹`, so the projected route and the
-    // full-space operator route compute the same generalized determinant
-    // and the same ρ-trace — the projection must be INVARIANT here. (The
-    // historical assertion that they differ encoded the pre-#752 range(Sλ)
-    // reduction, which dropped the penalty-null likelihood curvature and
-    // was itself the bug. The case where the routes genuinely diverge — a
-    // singular `M` whose ker(H+Sλ) the pseudo-logdet must drop — is
-    // asserted in `joint_outer_gradient_projected_trace_drops_joint_null`.)
-    assert_relative_eq!(
-        projected.gradient[0],
-        unprojected.gradient[0],
-        epsilon = 1e-8,
-        max_relative = 1e-8
-    );
+    .expect("the outer criterion of a quadratic likelihood")
 }
 
-/// The discriminating case for `project_hessian_logdet`: a joint Hessian
-/// whose ker(H) overlaps ker(Sλ), so `M = H + Sλ` is genuinely singular.
-/// The projected route must drop the unidentified direction (pseudo-logdet
-/// + `M⁺` trace kernel over range(M)) and produce the exact closed-form
-/// gradient; a full-space `M⁻¹` route has no finite answer here. This is
-/// the routing guard the nonsingular fixture above cannot provide (there
-/// the two routes coincide by design).
+/// `½λ_k βᵀS_kβ + ½λ_k tr((H + S_λ)⁻¹S_k) − ½ ∂log|S_λ|₊/∂ρ_k` for a nonsingular `H + S_λ`, with
+/// the derivatives of the penalty determinant given.
+fn quadratic_outer_gradient(
+    h: &Array2<f64>,
+    blocks: &[(Vec<Array2<f64>>, usize)],
+    rho: &Array1<f64>,
+    beta: &Array1<f64>,
+    penalty_logdet: &[f64],
+) -> Vec<f64> {
+    let mut terms = Vec::new();
+    let mut start = 0;
+    for (penalties, _) in blocks {
+        let end = start + penalties[0].nrows();
+        for penalty in penalties {
+            let mut term = Array2::<f64>::zeros(h.dim());
+            term.slice_mut(s![start..end, start..end]).scaled_add(rho[terms.len()].exp(), penalty);
+            terms.push(term);
+        }
+        start = end;
+    }
+    let precision = terms.iter().fold(h.clone(), |sum, term| sum + term);
+    let (values, vectors) = precision.eigh(Side::Lower).expect("spectrum of the precision");
+    let quadratic = |term: &Array2<f64>, at: ndarray::ArrayView1<'_, f64>| at.dot(&term.dot(&at));
+    terms
+        .iter()
+        .zip(penalty_logdet)
+        .map(|(term, logdet)| {
+            let trace: f64 = vectors
+                .columns()
+                .into_iter()
+                .zip(&values)
+                .map(|(vector, value)| quadratic(term, vector) / value)
+                .sum();
+            0.5 * (quadratic(term, beta.view()) + trace - logdet)
+        })
+        .collect()
+}
+
+/// Where `H + S_λ` is nonsingular the projection of its determinant changes nothing, neither at
+/// unit scale nor at the curvature of a fit with 200,000 rows and large strengths (gam#752).
+#[test]
+pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penalty() {
+    let beta = array![1.0, -1.0, 3.0];
+    let blocks = [(vec![array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]]], 1)];
+    let curvature = array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]];
+    for scale in [1.0, 2.0e5] {
+        let h = &curvature * scale;
+        for strength in [0.0, 2.0, 4.0, 6.0, 8.0, 10.0] {
+            let rho = array![strength];
+            let exact = quadratic_outer_gradient(&h, &blocks, &rho, &beta, &[2.0])[0];
+            for (projected, tolerance) in [(true, 1e-12), (false, 1e-8)] {
+                assert_relative_eq!(
+                    quadratic_outer(&h, &blocks, &rho, &beta, projected).gradient[0],
+                    exact,
+                    epsilon = tolerance,
+                    max_relative = tolerance
+                );
+            }
+        }
+    }
+}
+
+/// The unpenalized direction carries no curvature either, so `M = H + S` is singular. The
+/// projected route drops it from the determinant and from the trace; `M⁻¹` does not exist. On the
+/// other two directions `M = [[5, 0.2], [0.2, 11]]` and `tr(M⁻¹S) = (11·1 + 5·2) / (5·11 - 0.2²)`,
+/// with `βᵀSβ = 1² + 2(-1)² = 3` and `rank(S) = 2`.
 #[test]
 pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
-    let ranges = vec![(0, 3)];
-    let rho = array![0.0];
-    let beta = array![1.0, -1.0, 3.0];
-    let s_lambda = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-    // ker(h) = span(e3) = ker(s_lambda) ⇒ M = H + Sλ is singular with the
-    // unidentified direction e3.
+    let blocks = [(vec![array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]]], 1)];
     let h = array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, 0.0]];
-    let spec = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(s_lambda.clone())],
-        nullspace_dims: vec![1],
-        initial_log_lambdas: rho.clone(),
-        initial_beta: Some(beta.clone()),
-        ..spec_from_dense("surface", Array2::zeros((1, 3)))
-    };
-    let specs = vec![spec];
-    let inner = certified_mode(
-        vec![ParameterBlockState { beta: beta.clone(), eta: Array1::zeros(1) }],
-        vec![s_lambda.clone()],
-        h.clone(),
-        Array1::zeros(h.nrows()),
-    );
-    let per_block = vec![rho.clone()];
-    let options = BlockwiseFitOptions {
-        use_outer_hessian: false,
-        ..BlockwiseFitOptions::default()
-    };
-
-    let projected = joint_outer_evaluate(
-        &inner,
-        &specs,
-        &per_block,
-        &rho,
-        &beta,
-        LikelihoodCurvature::unscaled(h.clone()),
-        curvature_without_drift(),
-        &ranges,
-        true,
-        EvalMode::ValueAndGradient,
-        &options,
-        gam_problem::RhoPrior::Flat,
-        PseudoLogdetMode::Smooth,
-        None,
-        None,
-    )
-    .expect("projected outer evaluation succeeds on a singular joint Hessian");
-
-    // Independent closed form. On the identified (e1,e2) quotient,
-    // M = H + S = [[5, 0.2], [0.2, 11]], so
-    // tr(M⁻¹S) = (11·1 + 5·2) / (5·11 - 0.2²) = 21/54.96.
-    // The penalty quadratic is βᵀSβ = 1² + 2(-1)² = 3 and rank(S)=2.
-    // Keep this arithmetic independent of the production trace kernel so a
-    // shared kernel defect cannot satisfy both sides of the assertion.
-    let hand_projected_trace = 21.0 / 54.96;
-    let expected_gradient = 0.5 * 3.0 + 0.5 * hand_projected_trace - 0.5 * 2.0;
-
-    assert!(
-        projected.objective.is_finite(),
-        "pseudo-logdet objective must stay finite when ker(H+Sλ) is dropped"
-    );
+    let evaluated =
+        quadratic_outer(&h, &blocks, &array![0.0], &array![1.0, -1.0, 3.0], true);
+    assert!(evaluated.objective.is_finite());
     assert_relative_eq!(
-        projected.gradient[0],
-        expected_gradient,
+        evaluated.gradient[0],
+        0.5 * (3.0 + 21.0 / 54.96 - 2.0),
         epsilon = 1e-10,
         max_relative = 1e-10
     );
 }
 
-// Experimental scan documenting that on THIS fixture's geometry the
-// joint_outer_evaluate path does not show divergence between
-// project_hessian_logdet=true and =false at large-scale ρ: the dominant
-// term ½ λ β'Sβ grows linearly in λ regardless of projection, and the trace
-// pair cancels in both routes here. The clustered-PC marginal-slope failure
-// (#808/#787) is a DIFFERENT geometry — a near-collinear penalty-null trend
-// whose likelihood determinant the range(Sλ)-only route drops. That route is
-// now disabled for all marginal-slope families: the project_hessian_logdet
-// flag at every joint_outer_evaluate/_efs call site reads
-// `use_projected_penalty_logdet()` (default true), so value and analytic
-// gradient share the range(H+Sλ) generalized determinant.
+/// Three blocks at the point where a fit with 200,000 rows once reported a gradient of 4e13: three
+/// strengths at the edge of their range, penalties with wide null spaces, and one block with two
+/// penalties on the same directions.
 #[test]
-pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant() {
-    // Same fixture shape as the rank-deficient projected-trace test,
-    // but with H_unpen scaled to data-Hessian magnitude (n ~ 2e5).
-    let ranges = vec![(0, 3)];
-    let beta = array![1.0, -1.0, 3.0];
-    let s_unit: Array2<f64> = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-    let n_scale = 2.0e5_f64;
-    let h: Array2<f64> =
-        array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]].mapv(|v| v * n_scale);
-
-
-    let mut g_un_at_10 = 0.0_f64;
-    let mut g_pr_at_10 = 0.0_f64;
-
-    for &rho_val in &[0.0_f64, 2.0, 4.0, 6.0, 8.0, 10.0] {
-        let lam = rho_val.exp();
-        let rho = array![rho_val];
-        let s_lambda = s_unit.mapv(|v| v * lam);
-
-        let spec = ParameterBlockSpec {
-            penalties: vec![PenaltyMatrix::Dense(s_unit.clone())],
-            nullspace_dims: vec![1],
-            initial_log_lambdas: rho.clone(),
-            initial_beta: Some(beta.clone()),
-            ..spec_from_dense("surface", Array2::zeros((1, 3)))
-        };
-        let specs = vec![spec];
-        let inner = certified_mode(
-            vec![ParameterBlockState { beta: beta.clone(), eta: Array1::zeros(1) }],
-            vec![s_lambda.clone()],
-            h.clone(),
-            Array1::zeros(h.nrows()),
-        );
-        let per_block = vec![rho.clone()];
-        let options = BlockwiseFitOptions {
-            use_outer_hessian: false,
-            ..BlockwiseFitOptions::default()
-        };
-
-        // project_hessian_logdet = true (current main behavior)
-        let projected = joint_outer_evaluate(
-            &inner,
-            &specs,
-            &per_block,
-            &rho,
-            &beta,
-            LikelihoodCurvature::unscaled(h.clone()),
-            curvature_without_drift(),
-            &ranges,
-            true,
-            EvalMode::ValueAndGradient,
-            &options,
-            gam_problem::RhoPrior::Flat,
-            PseudoLogdetMode::Smooth,
-            None,
-            None,
-        )
-        .expect("projected eval ok");
-
-        // project_hessian_logdet = false (the 0.1.92 / pre-fix behavior)
-        let unprojected = joint_outer_evaluate(
-            &inner,
-            &specs,
-            &per_block,
-            &rho,
-            &beta,
-            LikelihoodCurvature::unscaled(h.clone()),
-            curvature_without_drift(),
-            &ranges,
-            false,
-            EvalMode::ValueAndGradient,
-            &options,
-            gam_problem::RhoPrior::Flat,
-            PseudoLogdetMode::Smooth,
-            None,
-            None,
-        )
-        .expect("unprojected eval ok");
-
-        let g_un = unprojected.gradient[0];
-        let g_pr = projected.gradient[0];
-        if rho_val == 10.0 {
-            g_un_at_10 = g_un.abs();
-            g_pr_at_10 = g_pr.abs();
-        }
-    }
-
-    // Finding: at this fixture geometry the two routes agree to
-    // ~1e-6 relative precision at every ρ in [0, 10].  Both grow
-    // linearly in λ (≈ ½ λ β'Sβ + bounded trace contribution).
-    // The optimizer-visible blow-up in large-scale therefore cannot be
-    // a missing projection in joint_outer_evaluate — it must live
-    // in the survival-marginal-slope custom gradient path.
-    let rel_diff = (g_un_at_10 - g_pr_at_10).abs() / g_pr_at_10.max(1e-30);
-    assert!(
-        rel_diff < 1e-4,
-        "projection should be near-invariant on this fixture at rho=10; \
-             got g_un={:.6e}, g_pr={:.6e}, rel_diff={:.3e}",
-        g_un_at_10,
-        g_pr_at_10,
-        rel_diff
-    );
-}
-
-// ── Large-scale reproducer for the marginal-slope ρ-saturation
-// failure ────────────────────────────────────────────────────────────
-//
-// Failure being investigated:
-//   outer iter=60, |g|=4.18e13, three of four ρ-coords pinned at the
-//   box bound ±10 (`with_rho_bound(10.0)`). The dominant explicit term
-//   ½λβ'Sβ at large scale (n≈2e5, p≈60, β'Sβ~10⁴, λ=exp(10)≈22k) is
-//   only ~10⁸ — observed gradient is ~10¹³, FIVE orders of magnitude
-//   beyond what the projected-trace kernel cancellation predicts.
-//
-// The existing `large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant`
-// test uses single-block, p=3, nullspace_dims=1, and supplies
-// `compute_dh = Ok(None)` — that path SKIPS the trace pair entirely and
-// therefore cannot reproduce the failure. The large-scale fit has:
-//   - 3 blocks (time_surface, marginal_surface, slope_surface)
-//   - 4 penalty coords (time:1, marginal:2 [anisotropic], slope:1)
-//   - Duchon-shape penalties: large nullspace_dims (d+1=4 for d=3 PCs)
-//     producing rank-deficient S with many zero eigenvalues
-//   - n ~ 2e5 → H_unpen scale ~ n × diag-of-design-Gram
-//   - Realistic `compute_dh(d)` returning the per-coord penalty drift
-//     ∂H/∂ρ_k = λ_k S_k (chained through the direction d)
-//
-// This test reproduces the SHAPE: builds large-scale-dimensioned blocks
-// with rank-deficient Duchon-shape penalties, scales H to large-scale
-// magnitude, supplies a realistic penalty-drift `compute_dh`, evaluates
-// `joint_outer_evaluate` at the actual failure ρ point
-// [time=10, marg=10, marg=10, slope=4.5], and asserts every gradient
-// entry is BOUNDED by a physically reasonable multiple of the dominant
-// ½λβ'Sβ term.
-//
-// If this test passes with reasonable bounds: the bug is NOT in
-//   joint_outer_evaluate itself — it must live in the marginal-slope-
-//   specific drift derivatives (`evaluate_exact_newton_joint_gradient_*`
-//   in survival_marginal_slope.rs) that feed the closure.
-// If this test fails: joint_outer_evaluate has a numerical defect that
-//   surfaces at large scale + realistic Ḣ. We then bisect inside the
-//   evaluator.
-//
-#[test]
-pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_bounded() {
-    // LargeScale-realistic dimensions for binary-outcome marginal-slope.
-    // Duchon(PC1,PC2,PC3, centers=10, order=1) → p_basis = centers +
-    // null_basis(d+1=4) = 14 columns per spatial block, nullspace dim=4.
-    // The actual fit has time_surface with a different basis (B-spline
-    // along entry/exit age) — we approximate with p_time=10, null=2.
-    let p_time = 10usize;
-    let p_marg = 14usize;
-    let p_logs = 14usize;
-    let p_total = p_time + p_marg + p_logs;
-
-    // Block ranges in the joint coefficient vector.
-    let ranges = vec![
-        (0, p_time),
-        (p_time, p_time + p_marg),
-        (p_time + p_marg, p_total),
-    ];
-
-    // ── Build rank-deficient Duchon-shape penalty matrices.
-    // S = U diag(σ) Uᵀ where σ has `nullspace_dims` trailing zeros.
-    // We use deterministic orthonormal columns from a simple QR of a
-    // structured matrix to mimic the eigenstructure without random.
-    fn build_duchon_shape(p: usize, nullspace: usize, signal_scale: f64) -> Array2<f64> {
-        // Diagonal eigenvalue spectrum, geometric decay across the
-        // signal subspace then zeros on the nullspace.
-        let rank = p - nullspace;
-        let mut eigvals = vec![0.0_f64; p];
-        for i in 0..rank {
-            // 1.0, 0.5, 0.25, ... — physical Duchon penalty spectrum
-            // has spectrum decaying like 1/k for high-frequency modes;
-            // geometric decay is a faithful caricature.
-            eigvals[i] = signal_scale * 0.5_f64.powi(i as i32);
-        }
-        // Use a deterministic orthogonal basis: discrete cosine basis.
-        // U[i,j] = sqrt(2/p) cos(π (i+0.5) j / p) for j>0; U[i,0]=1/√p.
-        let mut u = Array2::<f64>::zeros((p, p));
-        for i in 0..p {
-            u[[i, 0]] = 1.0 / (p as f64).sqrt();
-            for j in 1..p {
-                u[[i, j]] = (2.0 / p as f64).sqrt()
-                    * (std::f64::consts::PI * (i as f64 + 0.5) * j as f64 / p as f64).cos();
-            }
-        }
-        // S = U diag(eigvals) Uᵀ.
-        let mut s = Array2::<f64>::zeros((p, p));
-        for k in 0..p {
-            if eigvals[k] == 0.0 {
-                continue;
-            }
-            for i in 0..p {
-                for j in 0..p {
-                    s[[i, j]] += eigvals[k] * u[[i, k]] * u[[j, k]];
-                }
-            }
-        }
-        s
-    }
-
-    // time_surface: 1 penalty (nullspace=2: constant + linear in age).
-    let s_time = build_duchon_shape(p_time, 2, 1.0);
-    // marginal_surface: 2 penalties (nullspace=4 each, anisotropic).
-    let s_marg_0 = build_duchon_shape(p_marg, 4, 1.0);
-    let s_marg_1 = build_duchon_shape(p_marg, 4, 0.7);
-    // slope_surface: 1 penalty (nullspace=4).
-    let s_logs = build_duchon_shape(p_logs, 4, 1.0);
-
-    // ── Failure-point ρ = [10, 10, 10, 4.5]. λ = exp(ρ).
-    let rho = array![10.0_f64, 10.0, 10.0, 4.5];
-    let lams: Array1<f64> = rho.mapv(f64::exp);
-
-    // λ-scaled S matrices (per-block, in block-local indexing — this
-    // is what BlockwiseInnerResult.s_lambdas stores).
-    let s_lambdas_local: Vec<Array2<f64>> = vec![
-        s_time.mapv(|v| v * lams[0]),
-        // marginal block has TWO penalties — they are summed into one
-        // local s_lambda (this matches how BlockwiseInnerResult stores
-        // a per-block sum of all penalties in that block):
-        (&s_marg_0 * lams[1]) + &(&s_marg_1 * lams[2]),
-        s_logs.mapv(|v| v * lams[3]),
-    ];
-
-    // β at large scale: |β|∞ ~ 1, β'Sβ ~ trace(S) ~ O(p) ~ 10.
-    let beta_flat = Array1::<f64>::from_iter((0..p_total).map(|i| ((i as f64) * 0.13).sin()));
-
-    // ── Large-scale joint unpenalized Hessian.
-    // Real survival Hessian = Xᵀ W X with W diagonal and n=2e5. We
-    // mimic the SCALE by H = n * (I + small dense perturbation).
-    let n_scale = 2.0e5_f64;
-    let mut h = Array2::<f64>::eye(p_total) * n_scale;
-    // Add a small off-diagonal coupling to make it non-trivial but SPD.
-    for i in 0..p_total {
-        for j in 0..p_total {
-            if i != j {
-                let v = 0.05_f64
-                    * n_scale
-                    * ((i as f64 - j as f64).abs() / p_total as f64).exp().recip();
-                h[[i, j]] = v;
-            }
-        }
-    }
-
-    // ── Hessian β-chain closure.
-    // CONTRACT: `compute_dh(v_k)` takes a β-space direction `v_k`
-    // (length p_total = `∂β/∂ρ_k` under the envelope) and returns
-    // `D_beta H[v_k]` — the third-order tensor of H contracted with
-    // `v_k`. The penalty-drift component `λ_k S_k` is added by
-    // `joint_outer_evaluate` automatically from `inner.s_lambdas` —
-    // this closure adds ONLY the β-chained piece.
-    //
-    // For an idealized H_unpen that is independent of β (linear model
-    // limit, no nonlinear inner geometry), `D_beta H = 0` and the
-    // closure returns `Ok(None)`. This is exactly the regime the
-    // existing single-block `large_scale_rho_scan_*` test exercises
-    // and finds projection-invariant. The marginal-slope family's
-    // Hessian DOES depend on β (through the joint geometry), so the
-    // closure is non-trivial in production — and that is the
-    // candidate source of the gradient blowup.
-    //
-    // This test takes the idealized path (`Ok(None)`) so any blowup
-    // observed here is attributable to `joint_outer_evaluate`'s
-    // multi-block / rank-deficient-S handling alone. If this test
-    // PASSES (gradient bounded), the bug must live in the family's
-    // `hessian_derivative_correction_result` β-chain — not in the
-    // evaluator. If it FAILS, the evaluator itself has the defect at
-    // large scale + Duchon-shape S.
-
-    // ── ParameterBlockSpec for each block.
-    let mk_spec = |name: &str,
-                   p: usize,
-                   penalties: Vec<Array2<f64>>,
-                   null: usize,
-                   rho_block: Array1<f64>|
-     -> ParameterBlockSpec {
-        ParameterBlockSpec {
-            penalties: penalties.into_iter().map(PenaltyMatrix::Dense).collect(),
-            nullspace_dims: vec![null],
-            initial_log_lambdas: rho_block,
-            initial_beta: Some(beta_flat.slice(s![..p]).to_owned()),
-            ..spec_from_dense(name, Array2::<f64>::zeros((1, p)))
-        }
+pub(crate) fn large_scale_multiblock_outer_gradient_is_the_closed_form() {
+    // Eigenvalues `scale·2⁻ⁱ` on the discrete cosine basis, zero on its last `nullity` vectors.
+    let surface = |width: usize, nullity: usize, scale: f64| {
+        let root = Array2::from_shape_fn((width, width - nullity), |(i, j)| {
+            let angle = std::f64::consts::PI * (i as f64 + 0.5) * j as f64 / width as f64;
+            let norm = if j == 0 { 1.0 } else { 2.0 } / width as f64;
+            (norm * scale * 0.5_f64.powi(j as i32)).sqrt() * angle.cos()
+        });
+        root.dot(&root.t())
     };
-    let specs = vec![
-        mk_spec(
-            "time_surface",
-            p_time,
-            vec![s_time.clone()],
-            2,
-            array![rho[0]],
-        ),
-        mk_spec(
-            "marginal_surface",
-            p_marg,
-            vec![s_marg_0.clone(), s_marg_1.clone()],
-            4,
-            array![rho[1], rho[2]],
-        ),
-        mk_spec(
-            "slope_surface",
-            p_logs,
-            vec![s_logs.clone()],
-            4,
-            array![rho[3]],
-        ),
+    let blocks = [
+        (vec![surface(10, 2, 1.0)], 2),
+        (vec![surface(14, 4, 1.0), surface(14, 4, 0.7)], 4),
+        (vec![surface(14, 4, 1.0)], 4),
     ];
-
-    let per_block = vec![array![rho[0]], array![rho[1], rho[2]], array![rho[3]]];
-
-    let inner = certified_mode(
-        [0..p_time, p_time..p_time + p_marg, p_time + p_marg..p_total]
-            .into_iter()
-            .map(|block| ParameterBlockState {
-                beta: beta_flat.slice(s![block]).to_owned(),
-                eta: Array1::zeros(1),
-            })
-            .collect(),
-        s_lambdas_local,
-        h.clone(),
-        Array1::zeros(h.nrows()),
-    );
-
-    let options = BlockwiseFitOptions {
-        use_outer_hessian: false,
-        ..BlockwiseFitOptions::default()
-    };
-
-    let projected = joint_outer_evaluate(
-        &inner,
-        &specs,
-        &per_block,
-        &rho,
-        &beta_flat,
-        LikelihoodCurvature::unscaled(h.clone()),
-        curvature_without_drift(),
-        &ranges,
-        true,
-        EvalMode::ValueAndGradient,
-        &options,
-        gam_problem::RhoPrior::Flat,
-        PseudoLogdetMode::Smooth,
-        None,
-        None,
-    )
-    .expect("large-scale projected eval");
-
-    // Physical-bound check: ½λ_k β'_k S_k β_k is the dominant explicit
-    // term per coord. For large-scale shape this is ~10⁸ at ρ=10 with
-    // β-scale O(1). The full gradient including the projected trace
-    // pair should be of THE SAME ORDER (or smaller after cancellation),
-    // never 10⁵× larger.
-    let dominant_terms = [
-        0.5 * lams[0]
-            * beta_flat.slice(s![0..p_time]).dot(&fast_av(
-                &s_time,
-                &beta_flat.slice(s![0..p_time]).to_owned(),
-            )),
-        0.5 * lams[1]
-            * beta_flat.slice(s![p_time..p_time + p_marg]).dot(&fast_av(
-                &s_marg_0,
-                &beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-            )),
-        0.5 * lams[2]
-            * beta_flat.slice(s![p_time..p_time + p_marg]).dot(&fast_av(
-                &s_marg_1,
-                &beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-            )),
-        0.5 * lams[3]
-            * beta_flat.slice(s![p_time + p_marg..p_total]).dot(&fast_av(
-                &s_logs,
-                &beta_flat.slice(s![p_time + p_marg..p_total]).to_owned(),
-            )),
-    ];
-    assert_eq!(
-        projected.gradient.len(),
-        dominant_terms.len(),
-        "projected gradient dimension changed"
-    );
-    for (k, (&g, &dominant_term)) in projected
-        .gradient
-        .iter()
-        .zip(dominant_terms.iter())
-        .enumerate()
-    {
-        // Bound: trace pair adds ~p contributions, plus H⁻¹ Ḣ trace
-        // bounded by Σ |λ_k| / |H_diag| × p ~ λ_k p / n ~ tiny at
-        // large scale. Total gradient should be within 10× of the
-        // dominant term (allowing for projection-correction sign).
-        let bound = dominant_term.abs().max(1.0) * 100.0;
-        assert!(g.is_finite(), "gradient[{k}] is non-finite: {g}");
-        assert!(
-            g.abs() <= bound,
-            "gradient[{k}] = {:.6e} exceeds physical bound 100·|½λβ'Sβ| = {:.6e} \
-                 (dominant_term={:.6e}); this reproduces the large-scale blowup \
-                 inside joint_outer_evaluate.",
-            g,
-            bound,
-            dominant_term
-        );
+    let h = Array2::from_shape_fn((38, 38), |(i, j)| {
+        2.0e5 * if i == j { 1.0 } else { 0.05 * (-(i.abs_diff(j) as f64) / 38.0).exp() }
+    });
+    let rho = array![10.0, 10.0, 10.0, 4.5];
+    let beta = Array1::from_shape_fn(38, |i| (i as f64 * 0.13).sin());
+    // The two penalties of one block share its rank of 10 in the ratio of their scales.
+    let exact =
+        quadratic_outer_gradient(&h, &blocks, &rho, &beta, &[8.0, 10.0 / 1.7, 7.0 / 1.7, 10.0]);
+    let gradient = quadratic_outer(&h, &blocks, &rho, &beta, true).gradient;
+    assert_eq!(gradient.len(), exact.len());
+    for (evaluated, exact) in gradient.iter().zip(&exact) {
+        assert_relative_eq!(evaluated, exact, epsilon = 1e-10, max_relative = 1e-10);
     }
 }
 
