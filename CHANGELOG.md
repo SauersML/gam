@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **An array is read in the order of the training table also when the columns there are named
+  `x0`, `x1`, ….** `Model.predict` read an array without names as `x0`, `x1`, … whenever these
+  names covered the predictors. A model of a table with the columns `x1, x0, y` got the two
+  swapped, and one of `x1, y` took the second column of an array for `x1`, both without a word.
+  A list of rows is now bound in the same way as an array.
+
 - **The curvature of a response space is no longer estimated beside predictors.**
   `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
   60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
