@@ -38,6 +38,14 @@ class _Candidate:
 
 
 class _TopologyRustModule(Protocol):
+    def auto_topology_formula(
+        self,
+        headers: list[str],
+        rows: Any,
+        response: str,
+        config_json: str | None = None,
+    ) -> tuple[str, int]: ...
+
     def select_topology_table(
         self,
         headers: list[str],
@@ -46,9 +54,8 @@ class _TopologyRustModule(Protocol):
         defaults: bool,
         score_kind: str,
         score_scale: str,
+        formula: str,
         config_json: str | None = None,
-        response: str | None = None,
-        formula: str | None = None,
         latent: str | None = None,
     ) -> tuple[str, list[tuple[str, bytes]], list[tuple[str, BaseException]]]: ...
 
@@ -187,7 +194,9 @@ def select_topology(
         Table-like input accepted by :func:`gamfit.fit`.
     response:
         Response column name. A full formula is rejected; this helper creates
-        ``"<response> ~ s(<all other columns>, type=AUTO)"`` internally.
+        ``"<response> ~ s(<predictors>, type=AUTO)"`` internally, where the
+        predictors are the columns the fit does not otherwise read: a column
+        named as ``weights``, ``offset`` or another role is not a predictor.
     candidates:
         Optional sequence of ``(name, Smooth)`` pairs or mappings with
         ``"name"`` / ``"topology"``. When omitted, candidates are chosen from
@@ -218,18 +227,23 @@ def select_topology(
         If explicit candidate entries are not mappings or ``(name, Smooth)``
         pairs.
     """
+    explicit = None if candidates is None else _explicit_candidates(candidates)
+    request = _selection_request(data, fit_kwargs)
+    try:
+        formula, feature_dim = _topology_rust().auto_topology_formula(
+            request.headers, request.rows, str(response), request.config_json
+        )
+    except Exception as exc:
+        raise map_exception(exc) from exc
     selection = _run_selection(
-        data,
+        request,
         _candidate_payloads(
-            _explicit_candidates(candidates)
-            if candidates is not None
-            else _default_candidates(_feature_dim(data, response))
+            _default_candidates(feature_dim) if explicit is None else explicit
         ),
-        defaults=candidates is None,
+        defaults=explicit is None,
         score_kind=score,
         score_scale=score_scale,
-        fit_kwargs=fit_kwargs,
-        response=response,
+        formula=formula,
     )
     ranked = selection.ranking["ranked"]
     winner_name = str(ranked[int(selection.ranking["winner_index"])]["name"])
@@ -256,36 +270,46 @@ class _Selection:
     failures: tuple[TopologyCandidateFailure, ...]
 
 
-def _run_selection(
-    data: Any,
-    candidate_payloads: list[dict[str, Any]],
-    *,
-    defaults: bool,
-    score_kind: str,
-    score_scale: str,
-    fit_kwargs: Mapping[str, Any],
-    response: str | None = None,
-    formula: str | None = None,
-    latent: str | None = None,
-) -> _Selection:
-    """Marshal one selection to the Rust owner (``gam_predict::topology_selection``),
-    which fits every candidate and ranks their evidence."""
+@dataclass(frozen=True, slots=True)
+class _SelectionRequest:
+    headers: list[str]
+    rows: Any
+    table_kind: str
+    config_json: str
+
+
+def _selection_request(data: Any, fit_kwargs: Mapping[str, Any]) -> _SelectionRequest:
+    """The encoded table and the fit request document every candidate is fitted with."""
     from ._api import _fit_request_document
 
     headers, rows, table_kind = normalize_table(data)
     document = _fit_request_document(fit_kwargs)
     document["training_table_kind"] = table_kind
+    return _SelectionRequest(headers, rows, table_kind, json.dumps(document))
+
+
+def _run_selection(
+    request: _SelectionRequest,
+    candidate_payloads: list[dict[str, Any]],
+    *,
+    defaults: bool,
+    score_kind: str,
+    score_scale: str,
+    formula: str,
+    latent: str | None = None,
+) -> _Selection:
+    """Marshal one selection to the Rust owner (``gam_predict::topology_selection``),
+    which fits every candidate and ranks their evidence."""
     try:
         raw, fits, fit_errors = _topology_rust().select_topology_table(
-            headers,
-            rows,
+            request.headers,
+            request.rows,
             json.dumps(candidate_payloads),
             defaults,
             str(score_kind),
             str(score_scale),
-            json.dumps(document),
-            response,
             formula,
+            request.config_json,
             latent,
         )
     except Exception as exc:
@@ -312,7 +336,7 @@ def _run_selection(
     return _Selection(
         ranking=ranking,
         fits={
-            str(name): Model(_model_bytes=bytes(model_bytes), _training_table_kind=table_kind)
+            str(name): Model(_model_bytes=bytes(model_bytes), _training_table_kind=request.table_kind)
             for name, model_bytes in fits
         },
         failures=failures,
@@ -504,13 +528,6 @@ def _predict_response_mean(model: Any, data: Any, **predict_kwargs: Any) -> list
     """The ``posterior_mean`` column, the same point the held-out stack scored."""
     prediction = model.predict(data, return_type="dict", **predict_kwargs)
     return [float(value) for value in prediction["posterior_mean"]]
-
-
-def _feature_dim(data: Any, response: str) -> int:
-    """How many predictor columns the AUTO smooth over every non-response column has,
-    which the default portfolio's constructors take."""
-    columns, _kind = table_columns(data)
-    return sum(1 for name in columns if name != str(response).strip())
 
 
 def _explicit_candidates(
@@ -761,12 +778,13 @@ class TopologyAutoSelector:
         """
         latent_name, latent = _single_latent(latents, self.latent)
         selection = _run_selection(
-            data,
+            _selection_request(
+                data, {"latents": latents, "penalties": penalties, **fit_kwargs}
+            ),
             _candidate_payloads(_normalize_selector_candidates(self.candidates, latent.d)),
             defaults=False,
             score_kind="tk",
             score_scale=self.score_scale,
-            fit_kwargs={"latents": latents, "penalties": penalties, **fit_kwargs},
             formula=formula,
             latent=latent_name,
         )

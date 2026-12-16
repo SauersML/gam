@@ -9,6 +9,10 @@ def test_select_topology_reads_the_rust_ranking_and_its_fits(monkeypatch):
     requests: list[dict[str, object]] = []
 
     class _Rust:
+        def auto_topology_formula(self, headers, rows, response, config_json=None):
+            assert response == "y"
+            return "y ~ s(x, type=AUTO)", 1
+
         def select_topology_table(
             self,
             headers,
@@ -17,9 +21,8 @@ def test_select_topology_reads_the_rust_ranking_and_its_fits(monkeypatch):
             defaults,
             score_kind,
             score_scale,
+            formula,
             config_json=None,
-            response=None,
-            formula=None,
             latent=None,
         ):
             requests.append(
@@ -28,7 +31,6 @@ def test_select_topology_reads_the_rust_ranking_and_its_fits(monkeypatch):
                     "defaults": defaults,
                     "score_kind": score_kind,
                     "score_scale": score_scale,
-                    "response": response,
                     "formula": formula,
                     "latent": latent,
                 }
@@ -63,8 +65,7 @@ def test_select_topology_reads_the_rust_ranking_and_its_fits(monkeypatch):
             "defaults": False,
             "score_kind": "tk",
             "score_scale": "per_observation",
-            "response": "y",
-            "formula": None,
+            "formula": "y ~ s(x, type=AUTO)",
             "latent": None,
         }
     ]

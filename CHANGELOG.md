@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **`select_topology` no longer smooths over the weight or offset column.** The formula it builds
+  took every column except the response as a predictor, so `weights="w"` raced surfaces in
+  `(x, w)`. The predictors are now the columns the fit does not otherwise read, the rule the
+  automatic `.` term follows, and the default candidates take their dimension from the same count.
+  Column names that are not identifiers are quoted, and the AUTO scan reads a quoted name as one
+  covariate.
+
 - **A calibration row with no predicted spread no longer refuses the whole conformal fold.** Its
   score `|y − μ| / s` overflows to infinity once the residual reaches 4, and an infinite score was
   an error. It now ranks last, which is what it means; the band is unbounded only when the

@@ -1,8 +1,8 @@
 //! Select a topology by fitting every candidate and ranking their evidence (#2899 P10).
 //!
 //! Two front doors share this one owner:
-//! - response selection: `response ~ s(<every other column>, type=AUTO)`, each candidate
-//!   replacing the AUTO term ([`auto_topology_formula`]);
+//! - response selection: `response ~ s(<every column the fit does not otherwise read>,
+//!   type=AUTO)`, each candidate replacing the AUTO term ([`auto_topology_formula`]);
 //! - latent re-topologizing: a caller formula whose latent block is refitted on each
 //!   candidate manifold, with the AUTO term (if the formula has one) replaced as well.
 //!
@@ -12,7 +12,7 @@
 //! result.
 
 use gam_data::EncodedDataset;
-use gam_models::fit_orchestration::WorkflowError;
+use gam_models::fit_orchestration::{WorkflowError, fit_required_columns};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::inference::saved_summary::saved_model_summary;
@@ -24,6 +24,7 @@ use gam_solve::{
     TopologyCandidateOutcome, TopologyCandidateSelectionResult, TopologySelectionScoreKind,
     TopologySelectionScoreScale, select_topology_candidate_lifecycle,
 };
+use gam_terms::inference::formula_dsl::{column_reference, parse_formula};
 
 /// One named topology candidate.
 #[derive(Clone, Debug)]
@@ -68,29 +69,45 @@ pub struct TopologySelection {
     pub fit_errors: Vec<(String, WorkflowError)>,
 }
 
-/// `response ~ s(<every other column>, type=AUTO)` over `dataset`, and the number of
-/// predictor columns.
-pub fn auto_topology_formula(dataset: &EncodedDataset, response: &str) -> Result<(String, usize), String> {
+/// `response ~ s(<predictors>, type=AUTO)` over `dataset`, and the number of predictor
+/// columns.
+///
+/// The predictors are the columns the fit does not otherwise read: the response and the
+/// weight, offset, noise-offset, score and residual columns of `config_json` keep their
+/// one role ([`fit_required_columns`], the rule the automatic `.` term follows).
+pub fn auto_topology_formula(
+    dataset: &EncodedDataset,
+    response: &str,
+    config_json: Option<&str>,
+) -> Result<(String, usize), String> {
     let response = response.trim();
-    if response.contains('~') {
-        return Err("select_topology response must be a response column name".to_string());
-    }
     if !dataset.headers.iter().any(|name| name == response) {
-        return Err(format!("response column {response:?} not found in data"));
-    }
-    let features: Vec<&str> = dataset
-        .headers
-        .iter()
-        .map(String::as_str)
-        .filter(|&name| name != response)
-        .collect();
-    if features.is_empty() {
-        return Err("plain-response select_topology needs at least one feature column".to_string());
+        return Err(if response.contains('~') {
+            "select_topology response must be a response column name".to_string()
+        } else {
+            format!("response column {response:?} not found in data")
+        });
     }
     if dataset.values.nrows() == 0 {
         return Err("select_topology data cannot be empty".to_string());
     }
-    Ok((format!("{response} ~ s({}, type=AUTO)", features.join(", ")), features.len()))
+    let response = column_reference(response)?;
+    let config = gam_config::parse_fit_config_json(config_json)?;
+    let intercept = parse_formula(&format!("{response} ~ 1")).map_err(|err| err.to_string())?;
+    let read = fit_required_columns(&intercept, &config).map_err(|err| err.to_string())?;
+    let predictors = dataset
+        .headers
+        .iter()
+        .filter(|&name| !read.contains(name))
+        .map(|name| column_reference(name))
+        .collect::<Result<Vec<_>, _>>()?;
+    if predictors.is_empty() {
+        return Err("plain-response select_topology needs at least one feature column".to_string());
+    }
+    Ok((
+        format!("{response} ~ s({}, type=AUTO)", predictors.join(", ")),
+        predictors.len(),
+    ))
 }
 
 fn failure(

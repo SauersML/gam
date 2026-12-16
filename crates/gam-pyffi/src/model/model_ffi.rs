@@ -3899,12 +3899,30 @@ const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
     "noise_scale",
 ];
 
+/// The formula response selection races, `response ~ s(<predictors>, type=AUTO)`, and its
+/// number of predictors: every column of the table the fit described by `config_json` does
+/// not otherwise read (`gam_predict::topology_selection::auto_topology_formula`).
+#[pyfunction(signature = (headers, rows, response, config_json = None))]
+fn auto_topology_formula(
+    headers: Vec<String>,
+    rows: PyRef<'_, PyEncodedTable>,
+    response: &str,
+    config_json: Option<String>,
+) -> PyResult<(String, usize)> {
+    rows.require_headers(&headers).map_err(py_value_error)?;
+    gam_predict::topology_selection::auto_topology_formula(
+        &rows.dataset,
+        response,
+        config_json.as_deref(),
+    )
+    .map_err(py_value_error)
+}
+
 /// Select a topology by fitting every candidate on a table and ranking their evidence
 /// (`gam_predict::topology_selection`).
 ///
-/// `response` names a response column for response selection (the AUTO formula is built
-/// from the other columns); otherwise `formula` is the caller's, and `latent` names the
-/// latent block each candidate retopologizes. `candidates_json` is a list of
+/// `formula` is the caller's or [`auto_topology_formula`]'s, and `latent` names the latent
+/// block each candidate retopologizes, if any. `candidates_json` is a list of
 /// `{"name", "topology"}` with `topology` a `CandidateTopology`; `defaults` says they are
 /// a default portfolio, whose dimension-mismatched members are not candidates.
 ///
@@ -3918,9 +3936,8 @@ const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
     defaults,
     score_kind,
     score_scale,
+    formula,
     config_json = None,
-    response = None,
-    formula = None,
     latent = None
 ))]
 fn select_topology_table(
@@ -3931,9 +3948,8 @@ fn select_topology_table(
     defaults: bool,
     score_kind: &str,
     score_scale: &str,
+    formula: String,
     config_json: Option<String>,
-    response: Option<String>,
-    formula: Option<String>,
     latent: Option<String>,
 ) -> PyResult<(String, Vec<(String, Py<PyBytes>)>, Vec<(String, PyObject)>)> {
     #[derive(Deserialize)]
@@ -3963,17 +3979,6 @@ fn select_topology_table(
         gam_predict::topology_selection::TopologyCandidateSource::Explicit
     };
     let selection = detach_py_result(py, "select_topology_table", move || {
-        let formula = match (response, formula) {
-            (Some(response), None) => {
-                gam_predict::topology_selection::auto_topology_formula(&dataset, &response)?.0
-            }
-            (None, Some(formula)) => formula,
-            _ => {
-                return Err(
-                    "select_topology_table takes exactly one of response and formula".to_string()
-                );
-            }
-        };
         let selection = gam_predict::topology_selection::select_topology(
             &dataset,
             gam_predict::topology_selection::TopologySelectionRequest {
