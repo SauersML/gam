@@ -30,11 +30,8 @@ use gam_row_macros::row_program;
 ///
 /// **The slope is signed, and the sign is an estimand.** `b < 0` is a score that
 /// is protective where it is negative; with `K > 1` the per-score slopes carry
-/// independent signs. `survival_multi_z_fit_hard::
-/// survival_multi_z_fit_truth_neglog_minimised_at_true_slopes_30_seeds` plants
-/// `(0.32, −0.21)` and pins that the population negative log-likelihood is
-/// minimised there over 30 seeds. A genuine log link `b = exp(g)` cannot
-/// represent that fit at all, so it is not a naming repair — it is a strictly
+/// independent signs. A genuine log link `b = exp(g)` cannot represent a
+/// negative slope at all, so it is not a naming repair — it is a strictly
 /// smaller model. The zero crossing the name's absence permits is not a
 /// pathology either: it is the covariate value at which the score stops
 /// predicting, and the row program is analytic through it — `c = √(1 + s²g²Σ)`,
