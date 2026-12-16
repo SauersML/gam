@@ -209,7 +209,7 @@ pub(super) struct MomentAccuracy {
     pub(super) standard_error: f64,
     /// Which block of lattice shifts the replicates run. Laws whose errors are
     /// averaged take different streams, so the errors are independent.
-    stream: usize,
+    pub(super) stream: usize,
     /// Independently shifted lattices the standard error is read from.
     pub(super) replicates: usize,
 }
