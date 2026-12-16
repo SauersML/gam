@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A fit searched from several starts publishes the same result on every run.** Which searches
+  were released early depended on which finished first, and so could the published fit. The runs
+  are now read in the order of their starts, and a confirmed optimum is replaced only by a value
+  below it by more than the certificate's tolerance. A warm start from other data is searched last.
 - **A binary marginal-slope fit says when it drops a requested deviation block.** A score warp or
   link deviation that the other terms already reproduce is left out of the fit. Since the fit moved
   into the library nothing reported that, so the fitted model was smaller than the requested one
