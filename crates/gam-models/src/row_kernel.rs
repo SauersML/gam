@@ -1573,6 +1573,10 @@ pub(crate) trait RowKernelFifth<const K: usize>: RowKernel<K> {
 /// contracts that tensor with the row Jacobian's column `J_i e_a` and pulls the
 /// K×K result back, so the row program runs once per row, not once per axis.
 /// Per-row contributions are HT-weighted.
+///
+/// The rows are walked in order, one chunk at a time, and every axis adds a chunk
+/// into its own output matrix. So the memory is the `p³` output and one chunk of
+/// row data, whatever the row count, and the sum does not depend on the worker count.
 pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
     kern: &(impl RowKernelFifth<K> + ?Sized + Sync),
     rows: &RowSet,
@@ -1590,22 +1594,29 @@ pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
         ));
     }
     kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
-    rows.par_try_reduce_fold(
-        n,
-        || vec![Array2::<f64>::zeros((p, p)); p],
-        |mut acc, row, w| -> Result<_, String> {
-            let dir_u = kern.jacobian_action(row, d_beta_u);
-            let dir_v = kern.jacobian_action(row, d_beta_v);
-            let fifth = kern.row_fifth_contracted_all_axes(row, &dir_u, &dir_v)?;
-            // The row Jacobian `J_i` (K × p), one transpose action per primary.
-            let mut jacobian = vec![0.0_f64; K * p];
-            let mut unit = [0.0_f64; K];
-            for (primary, jacobian_row) in jacobian.chunks_exact_mut(p).enumerate() {
-                unit[primary] = 1.0;
-                kern.jacobian_transpose_action(row, &unit, jacobian_row);
-                unit[primary] = 0.0;
-            }
-            for (axis, target) in acc.iter_mut().enumerate() {
+    let walk = rows.walk_len(n);
+    let mut axes = vec![Array2::<f64>::zeros((p, p)); p];
+    for start in (0..walk).step_by(ARROW_ROW_CHUNK) {
+        let chunk = (start..(start + ARROW_ROW_CHUNK).min(walk))
+            .into_par_iter()
+            .map(|position| {
+                let (row, w) = rows.row_at(position);
+                let dir_u = kern.jacobian_action(row, d_beta_u);
+                let dir_v = kern.jacobian_action(row, d_beta_v);
+                let fifth = kern.row_fifth_contracted_all_axes(row, &dir_u, &dir_v)?;
+                // The row Jacobian `J_i` (K × p), one transpose action per primary.
+                let mut jacobian = vec![0.0_f64; K * p];
+                let mut unit = [0.0_f64; K];
+                for (primary, jacobian_row) in jacobian.chunks_exact_mut(p).enumerate() {
+                    unit[primary] = 1.0;
+                    kern.jacobian_transpose_action(row, &unit, jacobian_row);
+                    unit[primary] = 0.0;
+                }
+                Ok((row, w, fifth, jacobian))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        axes.par_iter_mut().enumerate().for_each(|(axis, target)| {
+            for (row, w, fifth, jacobian) in &chunk {
                 let mut contracted = [[0.0_f64; K]; K];
                 let mut reached = false;
                 for (primary, slab) in fifth.iter().enumerate() {
@@ -1621,18 +1632,12 @@ pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
                     }
                 }
                 if reached {
-                    kern.add_pullback_hessian(row, &contracted, target);
+                    kern.add_pullback_hessian(*row, &contracted, target);
                 }
             }
-            Ok(acc)
-        },
-        |mut left, right| {
-            for (total, part) in left.iter_mut().zip(right) {
-                *total += &part;
-            }
-            Ok(left)
-        },
-    )
+        });
+    }
+    Ok(axes)
 }
 
 struct RowKernelDirectionalDerivativeOperator<const K: usize, T: RowKernel<K>> {
@@ -1835,37 +1840,28 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         // memory after a transpose — but for the BLAS-3 step we only
         // need n-length slices, which we extract as owned vectors below.
         let direction = self.direction.as_slice();
-        let t_flat = self.rows.par_reduce_fold(
-            n_rows,
-            || vec![0.0_f64; n_rows * K * K],
-            |mut acc, row, w| {
+        // A row outside the row set keeps weight 0 and its zero slot.
+        let mut row_weight = vec![0.0_f64; n_rows];
+        for position in 0..self.rows.walk_len(n_rows) {
+            let (row, w) = self.rows.row_at(position);
+            row_weight[row] = w;
+        }
+        let mut t_flat = vec![0.0_f64; n_rows * K * K];
+        t_flat
+            .par_chunks_mut(K * K)
+            .zip(&row_weight)
+            .enumerate()
+            .filter(|(_, (_, w))| **w != 0.0)
+            .for_each(|(row, (slot, w))| {
                 let dir_k = self.kern.jacobian_action(row, direction);
                 let third = self
                     .kern
                     .row_third_contracted(row, &dir_k)
                     .expect("row-kernel third contraction should succeed for validated directions");
-                let base = row * (K * K);
-                for a in 0..K {
-                    for b in 0..K {
-                        acc[base + a * K + b] = w * third[a][b];
-                    }
+                for (value, t) in slot.iter_mut().zip(third.as_flattened()) {
+                    *value = w * t;
                 }
-                acc
-            },
-            |mut left, right| {
-                // rayon's fold().reduce() partitions rows uniquely across
-                // chunks, so every row's (a, b) slot is written by exactly
-                // one accumulator. All other accumulators keep the
-                // initial zero at that slot. Addition is therefore safe
-                // (zero + value = value) and matches the merge semantic
-                // used by the dense-output `mul_vec` reduce above.
-                assert_eq!(left.len(), right.len());
-                for (l, r) in left.iter_mut().zip(right.iter()) {
-                    *l += *r;
-                }
-                left
-            },
-        );
+            });
 
         // 3 (K=2) or 10 (K=4) BLAS-3 weighted matmuls. Each:
         //   out += jf_a^T · diag(w_ab) · jf_b           (a == b)
