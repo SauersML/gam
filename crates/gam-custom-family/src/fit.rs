@@ -159,7 +159,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     rho_prior: gam_problem::RhoPrior,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
     let raw_specs = &*wire_output_channels(family, specs)?;
-    validate_blockspecs(raw_specs)?;
 
     // Every blockwise fit passes here, so this is the one place where directions
     // that neither data nor penalty identify are removed. The solve runs in the
