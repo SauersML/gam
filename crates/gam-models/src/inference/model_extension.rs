@@ -577,9 +577,6 @@ fn insert_coefficient_into_saved_fit(
         {
             *correction = insert_symmetric_array2(correction, index, 0.0)?;
         }
-        if let Some(qs) = inference.reparam_qs.as_mut() {
-            *qs = insert_symmetric_array2(qs, index, 1.0)?;
-        }
     }
     if let Some(geometry) = fit.geometry.as_mut() {
         geometry.penalized_hessian = insert_symmetric_array2(

@@ -153,10 +153,8 @@ pub mod solver {
         pub use gam_models::fit_orchestration::*;
     }
 }
-/// Smooth-term construction plus the sparse-autoencoder term extension.
+/// Smooth-term construction.
 pub mod terms {
-    /// Sparse-autoencoder smooth and model-building APIs.
-    pub use gam_sae as sae;
     pub use gam_terms::*;
 }
 /// Shared test-support helpers (FD harness, fixtures, reference-tool + CLI
@@ -266,9 +264,7 @@ pub mod smooth {
         SmoothTermLrReport, SmoothTermLrUnavailable, SpatialLengthScaleOptimizationTiming,
         build_term_collection_designs_and_freeze_joint, build_term_collection_designs_joint,
         curvature_inference_forspec, fit_term_collection_forspec,
-        fit_term_collection_with_coefficient_groups,
-        fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
-        fit_term_collection_with_penalty_block_gamma_priors,
+        fit_term_collection_with_priors,
         fit_term_collectionwith_spatial_length_scale_optimization, get_constant_curvature_kappa,
         smooth_term_lr_inference_forspec, smooth_term_lr_unavailable_forspec,
     };
@@ -282,14 +278,14 @@ pub use gam_models::fit_orchestration::{
     BernoulliMarginalSlopeFitRequest, BinomialLocationScaleFitRequest,
     CtnStage1Recipe, DispersionLocationScaleFitRequest, DispersionLocationScaleFitResult,
     FitConfig, FitRequest, FitResult, FormulaFitResult, GaussianLocationScaleFitRequest,
-    LatentBinaryFitRequest, LatentSurvivalFitRequest, LinkWiggleConfig, MaterializedModel,
+    LatentBinaryFitRequest, LatentSurvivalFitRequest, LinkWiggleFormulaSpec, MaterializedModel,
     PreparedSurvivalTimeStack, ResidualCascadeInputs, ResidualCascadeSignature, SplineScanInputs,
     StandardBinomialWiggleConfig, StandardFitRequest, StandardFitResult,
     SurvivalLocationScaleFitRequest, SurvivalLocationScaleFitResult,
     SurvivalMarginalSlopeFitRequest, SurvivalTransformationFitRequest,
     SurvivalTransformationFitResult, SurvivalTransformationTermSpec,
     TransformationNormalFitRequest, WorkflowError, fit_from_formula, fit_from_formula_with_notes,
-    fit_model, fit_residual_cascade_from_formula, fit_spline_scan_from_formula, is_binary_response,
+    fit_model, is_binary_response,
     materialize, prepare_survival_time_stack, residual_cascade_fast_path,
     residual_cascade_structural_signature, resolve_family,
     resolve_offset_column, resolve_weight_column, response_column_kind, spline_scan_fast_path,

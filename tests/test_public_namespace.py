@@ -46,7 +46,6 @@ SUBMODULES = {
     "diagnostics",
     "errors",
     "geometry",
-    "identifiability",
     "inference",
     "kernels",
     "kernels_jax",
@@ -57,11 +56,9 @@ SUBMODULES = {
     "reml",
     "response_geometry",
     "results",
-    "sae",
     "sklearn",
     "smooth",
     "topology",
-    "torch",
 }
 
 PACKAGE_DIR = pathlib.Path(gamfit.__file__).parent
@@ -119,7 +116,7 @@ def test_removed_names_are_not_top_level(name: str) -> None:
 def test_each_name_has_one_public_home() -> None:
     assert gamfit.errors.GamfitError.__name__ == "GamfitError"
     assert gamfit.topology.Sphere is not gamfit.smooth.Sphere
-    for sub in SUBMODULES - {"torch", "sklearn", "kernels_jax", "kernels_torch"}:
+    for sub in SUBMODULES - {"sklearn", "kernels_jax", "kernels_torch"}:
         module = getattr(gamfit, sub)
         exported = getattr(module, "__all__", [])
         missing = [name for name in exported if not hasattr(module, name)]
@@ -129,8 +126,7 @@ def test_each_name_has_one_public_home() -> None:
 def test_import_gamfit_does_not_load_research_modules_or_matplotlib() -> None:
     code = (
         "import sys, gamfit\n"
-        "heavy = ['gamfit._sae_spectral', 'gamfit._sparse_dictionary',"
-        " 'gamfit._select_topology', 'gamfit.sae', 'gamfit.plot', 'matplotlib', 'torch']\n"
+        "heavy = ['gamfit._select_topology', 'gamfit.plot', 'matplotlib', 'torch']\n"
         "print(','.join(m for m in heavy if m in sys.modules))\n"
     )
     out = subprocess.run(
@@ -180,7 +176,7 @@ def test_plot_is_a_submodule_that_imports_without_matplotlib(monkeypatch: typing
     monkeypatch.delattr(gamfit, "plot", raising=False)
 
     plot = importlib.import_module("gamfit.plot")
-    assert set(plot.__all__) == {"model", "trace", "sae_atom", "sae_fit"}
+    assert set(plot.__all__) == {"model", "trace"}
 
     model = gamfit.fit({"x": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0], "y": [0.1, 0.9, 2.1, 2.9, 4.2, 5.0]}, "y ~ x")
     with pytest.raises(ImportError, match=r"pip install 'gamfit\[plot\]'"):

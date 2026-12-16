@@ -158,7 +158,7 @@ fn fit_standard_base(
     } else if !request.coefficient_groups.is_empty()
         || !request.penalty_block_gamma_priors.is_empty()
     {
-        let fitted = fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
+        let fitted = fit_term_collection_with_priors(
             request.data.view(),
             request.y.view(),
             request.weights.view(),
@@ -440,38 +440,17 @@ fn record_binomial_trial_counts(
             && y.iter().any(|&value| value > 0.0 && value < 1.0);
 }
 
+/// `realized_design` is the design an earlier stage already realized from this
+/// request, when one did (the exact Gaussian boundary certificate does).
 pub(crate) fn fit_standard_model(
-    request: StandardFitRequest<'_>,
-) -> Result<StandardFitResult, FitFailure> {
-    fit_standard_model_on_design(request, None)
-}
-
-/// [`fit_standard_model`] handed the design an earlier stage realized from
-/// this request's `spec`, `data` and `options.resource_policy` (the exact
-/// Gaussian boundary certificate realizes it before refusing the request).
-pub(crate) fn fit_standard_model_on_design(
     mut request: StandardFitRequest<'_>,
     realized_design: Option<TermCollectionDesign>,
 ) -> Result<StandardFitResult, FitFailure> {
     // #2750: resolve every AUTO measure-jet representer range against the
     // response, once, before anything reads the spec.
     //
-    // `length_scale == 0.0` is an unresolved request, and it had TWO resolvers:
-    // a pure-geometry rule inside the basis builder (the median nearest-node
-    // spacing) and the response screen. Which one a model got depended on which
-    // branch of the dispatch below it happened to take — the screen ran inside
-    // `fit_term_collectionwith_spatial_length_scale_optimization`, so a
-    // collection carrying a latent coordinate or coefficient groups was resolved
-    // by geometry alone. `ℓ` decides WHICH span the representers occupy and λ
-    // cannot move a span, so that is not a tuning difference between branches;
-    // it is a different model. One sentinel gets one resolver, and it runs where
-    // every branch passes.
-    //
-    // Idempotent by construction: the screen only fires on the `0.0` sentinel, so
-    // the call still inside the spatial driver (reached directly by other
-    // drivers and by tests) is a no-op after this one. Failure to screen is never an error — every
-    // refusal path leaves the term at the geometry heuristic, which is the
-    // pre-#2750 behaviour.
+    // λ cannot move the span a range chooses, so every branch of the dispatch must
+    // start from the same one. A term the screen declines keeps the geometry rule.
     let seeded = crate::fit_orchestration::drivers::seed_measure_jet_auto_ranges(
         request.data.view(),
         request.y.view(),
@@ -504,14 +483,13 @@ pub(crate) fn fit_standard_model_on_design(
         request.offset.view(),
     );
     record_binomial_trial_counts(&mut fitted.fit, &request.family, request.y.view());
-    let adaptive_bases = adaptive_bases(&request.spec);
-    let result = StandardFitResult {
+    let mut result = StandardFitResult {
         saved_link_state: fitted.fit.fitted_link.clone(),
         fit: fitted.fit,
         design: fitted.design,
         resolvedspec: fitted.resolvedspec,
         basis_adequacy: Vec::new(),
-        adaptive_bases: adaptive_bases.clone(),
+        adaptive_bases: adaptive_bases(&request.spec),
         kappa_timing: fitted.kappa_timing,
         wiggle_knots: None,
         wiggle_degree: None,
@@ -522,15 +500,9 @@ pub(crate) fn fit_standard_model_on_design(
     let Some(wiggle) = request.wiggle else {
         return Ok(result);
     };
-    // `StandardBinomialWiggleConfig` now carries `refit_options` directly, so
-    // the previous "pilot config present, blockwise options missing" failure
-    // state (#320) is unrepresentable at the type level.
     let mut wiggle_options = wiggle.refit_options.clone();
-    // A link-wiggle makes the response map curved, so the fitted mode is not a
-    // complete model: default prediction needs the joint [Mean, LinkWiggle]
-    // posterior to integrate E[g⁻¹(η)]. This is a model invariant, not an
-    // optional inference request. Force covariance assembly even for low-level
-    // callers that supplied custom refit options with the generic default.
+    // The wiggle curves the response map, so prediction integrates over the joint
+    // [Mean, LinkWiggle] posterior and the model needs its covariance (#2299).
     wiggle_options.compute_covariance = true;
     let wiggle_link_kind =
         resolved_wiggle_inverse_link(&request.family, &result.fit, &wiggle.link_kind)?;
@@ -545,40 +517,15 @@ pub(crate) fn fit_standard_model_on_design(
     let selected_wiggle_basis = select_binomial_mean_link_wiggle_basis_from_pilot(
         &result.design,
         &result.fit,
-        &WiggleBlockConfig {
-            degree: wiggle.wiggle.degree,
-            num_internal_knots: wiggle.wiggle.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle.wiggle.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle.wiggle),
         &wiggle.wiggle.penalty_orders,
     )?;
     let wiggle_penalty_metadata = selected_wiggle_basis.penalty_metadata.clone();
 
-    // A penalized, monotone-constrained link-offset spline shrinks to zero at
-    // large smoothing, so the no-wiggle pilot fit (`result`) is the *exact*
-    // large-`λ` limit of the wiggle model — the wiggle model contains the
-    // baseline as a limiting case. The wiggle refit is a coupled joint
-    // Newton solve (`BinomialMeanWiggleFamily`) on top of that pilot; on the
-    // hardest binomial regimes it can still fail to certify KKT convergence:
-    // the I-spline warp `q = η + B(η)·β_w` can drive the linear predictor
-    // toward link saturation, where the per-cycle data curvature collapses
-    // and the joint trust region shrinks faster than the active-set QP can
-    // pin the binding monotonicity rows (gam#872).
-    //
-    // #1596: when that solve does not converge we now surface the failure
-    // LOUDLY (see the `Err` arm below) instead of silently returning the
-    // no-wiggle baseline. The baseline IS the large-`λ` limit, so falling back
-    // to it produces a finite, valid fit — but a `link(type=flexible(...))`
-    // request answered with a model bit-identical to the fixed base link, with
-    // no signal that the warp never engaged, is a silent contract violation:
-    // the caller cannot tell a genuinely-flat learned link from a non-converged
-    // one. The divergence failure mode (the unconditional Jeffreys/Firth
-    // augmentation blowing the augmented objective up to ~1e9 on this path) is
-    // fixed at the root by `BinomialMeanWiggleFamily::joint_jeffreys_term_required
-    // = false`; the loud `Err` below catches the residual trust-region/active-set
-    // non-convergence that the root fix cannot.
-    let mut solved = match fit_binomial_mean_wiggle_terms_with_selected_basis(
+    // The pilot is the wiggle model's large-`λ` limit. A refit that does not converge
+    // is an error and never the pilot, which would answer a flexible link with the
+    // fixed one (#1596).
+    let mut solved = fit_binomial_mean_wiggle_terms_with_selected_basis(
         request.data.view(),
         &result.resolvedspec,
         &result.design,
@@ -588,31 +535,19 @@ pub(crate) fn fit_standard_model_on_design(
         wiggle_link_kind,
         selected_wiggle_basis,
         &wiggle_options,
-    ) {
-        Ok(solved) => solved,
-        Err(e) => {
-            // The flexible/learnable link the formula asked for could not be
-            // fitted: the coupled link-wiggle joint Newton solve failed to
-            // certify convergence. Previously this arm silently `return
-            // Ok(result)` with the *no-wiggle baseline* (the large-smoothing
-            // limit), so a `link(type=flexible(...))` request returned a model
-            // bit-identical to the fixed base link, with no signal to the
-            // caller — the warp never engaged but the fit looked successful
-            // (#1596). Returning the baseline as if the request were honored is
-            // a silent contract violation. Surface the non-convergence LOUDLY
-            // (a real `Err` the caller sees), matching how the SAS / mixture
-            // adaptive-link paths now report startup-validation failures
-            // (#1571/#1572). The fit is NOT silently downgraded.
-            log::debug!("[linkwiggle] binomial mean link-wiggle joint solve did not converge ({e})");
-            return Err(FitFailure::raised(gam_problem::FailureCategory::Convergence, format!(
+    )
+    .map_err(|error| {
+        FitFailure::raised(
+            gam_problem::FailureCategory::Convergence,
+            format!(
                 "flexible/learnable link requested via link(type=flexible(...)) / \
                  linkwiggle(...), but the binomial mean link-wiggle joint solve did not \
-                 converge ({e}). The fit was NOT silently downgraded to the fixed base \
+                 converge ({error}). The fit was NOT silently downgraded to the fixed base \
                  link. Refit with a fixed link (e.g. logit/probit/cloglog) or adjust the \
                  wiggle spec (linkwiggle(internal_knots=...)). See gam#1596."
-            )));
-        }
-    };
+            ),
+        )
+    })?;
     if solved.fit.beta_covariance().is_none() {
         return Err(FitFailure::raised(
             gam_problem::FailureCategory::Invariant,
@@ -634,19 +569,14 @@ pub(crate) fn fit_standard_model_on_design(
     );
     record_binomial_trial_counts(&mut solved.fit, &request.family, request.y.view());
 
-    Ok(StandardFitResult {
-        saved_link_state: result.saved_link_state,
-        fit: solved.fit,
-        design: solved.design,
-        resolvedspec: solved.resolvedspec,
-        basis_adequacy: Vec::new(),
-        adaptive_bases,
-        kappa_timing: result.kappa_timing,
-        wiggle_knots: Some(solved.wiggle_knots),
-        wiggle_degree: Some(solved.wiggle_degree),
-        wiggle_penalty_metadata: Some(wiggle_penalty_metadata),
-        wiggle_saved_index_shift: solved.saved_index_shift,
-    })
+    result.fit = solved.fit;
+    result.design = solved.design;
+    result.resolvedspec = solved.resolvedspec;
+    result.wiggle_knots = Some(solved.wiggle_knots);
+    result.wiggle_degree = Some(solved.wiggle_degree);
+    result.wiggle_penalty_metadata = Some(wiggle_penalty_metadata);
+    result.wiggle_saved_index_shift = solved.saved_index_shift;
+    Ok(result)
 }
 
 /// Broken-out pieces of a location-scale fit request, family-agnostic.
@@ -662,7 +592,7 @@ struct LocationScaleWorkflowParts<'a, S, C> {
     spec: S,
     /// Spec-derived quantities the assembled result records alongside the fit.
     context: C,
-    wiggle: Option<LinkWiggleConfig>,
+    wiggle: Option<LinkWiggleFormulaSpec>,
     options: BlockwiseFitOptions,
     kappa_options: SpatialLengthScaleOptimizationOptions,
 }
@@ -714,7 +644,7 @@ trait LocationScaleWorkflowAdapter {
         data: ArrayView2<'_, f64>,
         spec: Self::Spec,
         pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleConfig,
+        wiggle_cfg: &LinkWiggleFormulaSpec,
         options: &BlockwiseFitOptions,
         kappa_options: &SpatialLengthScaleOptimizationOptions,
     ) -> Result<BlockwiseTermWiggleFitResult, FitFailure>;
@@ -901,18 +831,13 @@ impl LocationScaleWorkflowAdapter for GaussianLocationScaleWorkflow {
         data: ArrayView2<'_, f64>,
         spec: Self::Spec,
         pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleConfig,
+        wiggle_cfg: &LinkWiggleFormulaSpec,
         options: &BlockwiseFitOptions,
         kappa_options: &SpatialLengthScaleOptimizationOptions,
     ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
         let selected_wiggle_basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )?;
         fit_gaussian_location_scale_terms_with_selected_wiggle(
@@ -1025,18 +950,13 @@ impl LocationScaleWorkflowAdapter for BinomialLocationScaleWorkflow {
         data: ArrayView2<'_, f64>,
         spec: Self::Spec,
         pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleConfig,
+        wiggle_cfg: &LinkWiggleFormulaSpec,
         options: &BlockwiseFitOptions,
         kappa_options: &SpatialLengthScaleOptimizationOptions,
     ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
         let selected_wiggle_basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
             pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )?;
         fit_binomial_location_scale_terms_with_selected_wiggle(
@@ -1375,13 +1295,6 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
             }
             if let Some(influence) = inference.coefficient_influence.as_mut() {
                 rescale_influence_coordinates(influence, &row_factors);
-            }
-        }
-        // `β_saved = Qs·θ` puts the rows of the stabilizing reparameterization
-        // in the saved coefficient frame: Qs_raw = D·Qs.
-        if let Some(qs) = inference.reparam_qs.as_mut() {
-            for (mut row, &factor) in qs.rows_mut().into_iter().zip(row_factors.iter()) {
-                row.mapv_inplace(|v| v * factor);
             }
         }
     }
@@ -2007,10 +1920,140 @@ struct SurvivalSmoothingSelection {
     outer_gradient: Option<Array1<f64>>,
 }
 
+/// The start of the smoothing selector's first inner solve (#4589).
+///
+/// Without delayed entry the inner penalized objective is convex on the
+/// monotonicity cone, every certified solve has one objective value, and the
+/// cold structural start `beta0` is returned as is.
+///
+/// A delayed-entry row subtracts `exp(η_entry)` curvature, and the objective
+/// can then hold more than one certified mode at one ρ. The cold start has
+/// every time coefficient next to the cone's faces, on the axis of the branch
+/// where the intercept carries the level of the cumulative hazard and the time
+/// block collapses. On the #2814 cohort it converges along that branch to a
+/// mode with three binding faces and an indefinite Hessian, 3.46 nats above
+/// the interior mode at the same ρ, and the LAML refuses it.
+///
+/// So under delayed entry the seed ρ is solved from both structural starts,
+/// the cold one and the exponential baseline. A solve that fails or does not
+/// certify is not a candidate. The selector needs a mode where the Laplace
+/// approximation exists, so the start is the candidate with the lowest
+/// penalized objective among those where the LAML gives a value and a
+/// ρ-gradient. On a small cohort the collapsed branch can hold the lower mode
+/// of the two, and the start is then not the lowest certified mode. When the
+/// LAML evaluates at no candidate, the start is the lowest certified mode.
+/// With no candidate at all it is the cold start. In both cases the selector's
+/// first evaluation decides through its typed path.
+fn survival_first_inner_start(
+    model: &crate::survival::WorkingModelSurvival,
+    beta0: &Array1<f64>,
+    intercept_column: Option<usize>,
+    structural_lower_bounds: Option<&Array1<f64>>,
+    seed_rho: &Array1<f64>,
+) -> Array1<f64> {
+    let Some(exponential_start) = intercept_column
+        .filter(|_| model.has_delayed_entry())
+        .and_then(|column| model.exponential_baseline_start(column))
+    else {
+        return beta0.clone();
+    };
+    struct SeedSolve {
+        end_point: Array1<f64>,
+        penalized_objective: f64,
+        penalty: f64,
+        status: gam_solve::pirls::PirlsStatus,
+        /// Whether the LAML gives a value and a ρ-gradient at a certified end
+        /// point; `None` without one.
+        laml: Option<Result<(), gam_solve::estimate::EstimationError>>,
+    }
+    let solve_at_seed =
+        |start: &Array1<f64>| -> Result<SeedSolve, gam_solve::estimate::EstimationError> {
+            let mut candidate = model.clone();
+            let lambdas = gam_problem::checked_exp_log_strengths(seed_rho.iter().copied())?;
+            candidate.set_penalty_lambdas(&lambdas)?;
+            let opts = gam_solve::pirls::WorkingModelPirlsOptions {
+                max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
+                convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
+                max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
+                firth_bias_reduction: false,
+                coefficient_lower_bounds: structural_lower_bounds.cloned(),
+                linear_constraints: None,
+                initial_lm_lambda: None,
+            };
+            let summary = gam_solve::pirls::runworking_model_pirls(
+                &mut candidate,
+                gam_problem::Coefficients::new(start.clone()),
+                &opts,
+                None,
+            )?;
+            let end_point = summary.beta.as_ref().to_owned();
+            let state = candidate.update_state(&end_point)?;
+            let laml = survival_pirls_status_is_certified(summary.status).then(|| {
+                candidate
+                    .unified_lamlobjective_and_rhogradient(
+                        &end_point,
+                        &state,
+                        seed_rho,
+                        gam_problem::EvalMode::ValueAndGradient,
+                    )
+                    .map(|_| ())
+            });
+            Ok(SeedSolve {
+                end_point,
+                penalized_objective: state.penalized_objective(),
+                penalty: state.penalty_term,
+                status: summary.status,
+                laml,
+            })
+        };
+    let solves = [
+        ("cold", solve_at_seed(beta0)),
+        ("exponential baseline", solve_at_seed(&exponential_start)),
+    ];
+    // Candidates where the LAML evaluates come first, then the lower objective.
+    // `min_by` keeps the first of equal candidates, which is the cold start.
+    let selected = solves
+        .iter()
+        .filter_map(|(name, solved)| match solved {
+            Ok(solve) => solve
+                .laml
+                .as_ref()
+                .map(|laml| (*name, solve, laml.is_err())),
+            Err(_) => None,
+        })
+        .min_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then(a.1.penalized_objective.total_cmp(&b.1.penalized_objective))
+        });
+    for (name, solved) in &solves {
+        match solved {
+            Ok(solve) => log::debug!(
+                "[SURV-TRANS first inner start] {name}: status={:?} penalized objective={} \
+                 (penalty term {}) LAML: {}",
+                solve.status,
+                solve.penalized_objective,
+                solve.penalty,
+                match &solve.laml {
+                    None => "not evaluated".to_string(),
+                    Some(Ok(())) => "evaluates".to_string(),
+                    Some(Err(refusal)) => refusal.to_string(),
+                }
+            ),
+            Err(error) => log::debug!("[SURV-TRANS first inner start] {name}: {error}"),
+        }
+    }
+    log::debug!(
+        "[SURV-TRANS first inner start] selected={}",
+        selected.map_or("none", |(name, ..)| name)
+    );
+    selected.map_or_else(|| beta0.clone(), |(_, solve, _)| solve.end_point.clone())
+}
+
 fn optimize_survival_transformation_smoothing(
     model: &crate::survival::WorkingModelSurvival,
     penalty_blocks: &[PenaltyBlock],
     beta0: &Array1<f64>,
+    intercept_column: Option<usize>,
     structural_lower_bounds: Option<&Array1<f64>>,
 ) -> Result<Option<SurvivalSmoothingSelection>, FitFailure> {
     use gam_problem::{Derivative, HessianValue, OuterEval};
@@ -2070,13 +2113,25 @@ fn optimize_survival_transformation_smoothing(
     // where the stale cold seed leaves the coupled constrained inner PIRLS
     // non-convergent: `eval_at` then returns typed inner non-convergence, every
     // line-search step reads +∞ cost, and BFGS starves — the observed death at ~5
-    // iterations with |Pg| ≫ tol and the baseline coordinate railed. The inner
-    // penalized likelihood is strictly convex on the feasible (monotonicity) cone,
-    // so β̂(ρ) is independent of the feasible seed: the LAML envelope value and
-    // ρ-gradient are unchanged bit-for-bit, only the inner convergence at drifted
-    // ρ is restored. A non-converged probe never advances the seed (see below), so
-    // a bad probe cannot corrupt the warm start for the next attempt.
-    let warm_beta: std::cell::RefCell<Array1<f64>> = std::cell::RefCell::new(beta0.clone());
+    // iterations with |Pg| ≫ tol and the baseline coordinate railed.
+    //
+    // Without delayed entry the inner penalized likelihood is convex on the
+    // feasible (monotonicity) cone, so every certified solve at one ρ has the
+    // same objective value whatever its feasible seed, and chaining only restores
+    // the inner convergence at drifted ρ. With delayed entry it need not be
+    // convex: it can hold more than one certified mode at one ρ, and the seed
+    // decides which one a solve reaches (#4589). The chain then follows the
+    // branch of its first mode, which `survival_first_inner_start` selects. A
+    // non-converged probe never advances the seed (see below). A converged probe
+    // advances it even when the LAML then refuses its mode.
+    let warm_beta: std::cell::RefCell<Array1<f64>> =
+        std::cell::RefCell::new(survival_first_inner_start(
+            model,
+            beta0,
+            intercept_column,
+            structural_lower_bounds,
+            &seed_rho,
+        ));
     // Evaluate the LAML objective at a ρ proposal, its ρ-gradient when the order
     // asks for one, and its analytic ρ-Hessian when it asks for curvature: set the
     // λ, re-run the constrained inner PIRLS, and evaluate the unified survival
@@ -2907,7 +2962,6 @@ fn survival_unified_fit_result(
             .map(|(_, method)| *method),
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
-        reparam_qs: None,
         dispersion: gam_solve::estimate::Dispersion::UNIT,
         factorized_standard_errors: None,
         smoothing_correction_factorized: None,
@@ -4049,6 +4103,8 @@ pub(crate) fn fit_survival_transformation_model(
         &model,
         &penalty_blocks,
         &beta0,
+        (!covariate_design.intercept_range.is_empty())
+            .then(|| prepared.time_design_exit.ncols() + covariate_design.intercept_range.start),
         structural_lower_bounds.as_ref(),
     )? {
         model
@@ -4246,7 +4302,7 @@ pub(crate) fn fit_survival_location_scale_model(
     fn profile_survival_location_scale(
         data: ArrayView2<'_, f64>,
         spec: SurvivalLocationScaleTermSpec,
-        wiggle: Option<LinkWiggleConfig>,
+        wiggle: Option<LinkWiggleFormulaSpec>,
         kappa_options: &SpatialLengthScaleOptimizationOptions,
     ) -> Result<SurvivalLocationScaleProfile, FitFailure> {
         let mut wiggle_knots = None;
@@ -4263,12 +4319,7 @@ pub(crate) fn fit_survival_location_scale_model(
             let selected_wiggle_basis = select_survival_link_wiggle_basis_from_pilot(
                 &pilot,
                 spec.age_exit.view(),
-                &WiggleBlockConfig {
-                    degree: wiggle.degree,
-                    num_internal_knots: wiggle.num_internal_knots,
-                    penalty_order: 2,
-                    double_penalty: wiggle.double_penalty,
-                },
+                &WiggleBlockConfig::from(&wiggle),
                 &wiggle.penalty_orders,
             )?;
             wiggle_knots = Some(selected_wiggle_basis.knots.clone());

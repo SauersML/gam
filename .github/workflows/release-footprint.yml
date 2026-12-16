@@ -1,7 +1,7 @@
 name: Release footprint
 
-# PyPI keeps every file of every release against one project size limit
-# (RELEASING.md), so the sdist that pypi-wheels.yml would upload is built and
+# PyPI keeps every file of every release against one project size limit, so
+# the sdist that pypi-wheels.yml would upload is built and
 # checked on every change that can alter it, not first at release time:
 # scripts/release_footprint.py compiles it exactly as shipped with its
 # Cargo.lock and refuses any file that compilation never reads (a test module,

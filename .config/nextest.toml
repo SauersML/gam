@@ -1,116 +1,27 @@
-# cargo-nextest configuration.
-#
-# The motivating requirement is a PER-TEST-FUNCTION timeout in CI. Plain
-# `cargo test` can only be wrapped with a per-INVOCATION wall-clock cap (GNU
-# `timeout` around a whole `cargo test --test <binary>` run); a single hung
-# `#[test]` inside an otherwise-fast binary either burns the whole binary's
-# budget or — worse, when the binary holds many tests — never trips a useful
-# cap and the failure is attributed to the binary, not the offending test.
-#
-# nextest runs each test function as its own process and enforces
-# `slow-timeout` per test. With `terminate-after` set, a test that runs past
-# the period is SIGKILLed and reported as a FAILURE naming that exact test,
-# which is precisely the behavior CI needs to catch a hang.
-#
-# #2472: THE BOUND LIVES IN `default`, NOT IN `ci`, BECAUSE THE INVARIANT IS
-# PER-ROUTE. It used to sit in `[profile.ci]`, which meant it protected exactly
-# one of the ways this suite is run. Measured on nextest 0.9.140:
-#
-#   cargo nextest run --profile ci   90s test -> TERMINATING, named          ✓
-#   cargo nextest run                90s test -> "SLOW [> 60.000s]" then PASS ✗
-#   cargo test                       90s test -> no per-test notion at all    ✗
-#
-# nextest's built-in default carries a 60s slow PERIOD with no `terminate-after`,
-# so it warns and then waits forever. That is the gap that turns a known-red
-# hung test into a lost run on a dev box or an agent lane: #2472 counted 55
-# tests SIGKILLed by the `ci` profile in one run — CI can NAME them precisely
-# because it has this setting — while the same tests wedge indefinitely on every
-# other route, taking their binary's sibling verdicts down with them (a 19-hour
-# gam-sae run delivered zero of the 1466 verdicts it had already computed).
-#
-# Every nextest profile inherits from `default`, including its `overrides`
-# (verified empirically, not assumed: a profile defining only `fail-fast` still
-# terminated an over-budget test at the inherited period AND still honored an
-# inherited per-test exemption). So putting the cap here bounds every route that
-# uses nextest at all, and `[profile.ci]` below is unchanged in behavior — it
-# inherits exactly the values it used to declare. No second number is
-# introduced, and there is one place to change it.
-#
-# What this does NOT cover, stated plainly: plain `cargo test` has no per-test
-# timeout and libtest offers no way to add one, so that route stays unbounded.
-# It is a reporting gap, not a solver fix — SPEC 20 still says the underlying
-# non-termination is an error to be root-caused (see #2472's cluster analysis),
-# and this cap exists only so such a test fails LOUDLY and BY NAME instead of
-# silently consuming a run.
+# cargo-nextest configuration. Every profile inherits the per-test limit and its
+# exceptions from `default`, so a hung test fails by name however the suite is
+# run. Plain `cargo test` has no such limit.
 
 [profile.default]
-# Per-test wall-clock cap.
+# A SLOW notice at 300 s, killed at 600 s.
 #
-# Choosing the period: the slowest legitimate single `#[test]` in this suite is
-# a REML/PIRLS or joint-Newton solver test on a moderately sized synthetic
-# problem, plus the reference-quality tests that shell out to R/mgcv/gamlss and
-# Python comparators. Those reference-comparison tests dominate the tail — a
-# single one can spend a couple of minutes inside the external tool. 600s gives
-# the slowest of these comfortable margin (observed worst-case single tests run
-# well under 5 min) while still terminating a genuine hang (an infinite solver
-# loop, a deadlock, a runaway line search) quickly enough to be useful and far
-# inside the 350-min job backstop.
-#
-# #1393: the kill threshold is 600s, but we also want EARLY identification of
-# tests that are slow-but-still-passing — those are what sum up inside a sharded
-# binary and drive a partition toward its wall-clock cap, and the issue's core
-# ask is to surface which per-target tests are slow before the whole target is
-# at risk. `period = "300s"` emits a named "SLOW" notice the moment a test
-# crosses 300s; `terminate-after = 2` then SIGKILLs it after the SECOND period
-# (600s total) and fails it. So a genuine hang is still terminated at 600s and
-# attributed by name, AND any test that legitimately runs 300–600s is logged by
-# name as it crosses 300s — giving per-test slow attribution within each shard
-# without changing the kill budget.
+# Before giving a test a longer limit, bound the threads: nextest runs one test
+# per CPU and each test opens a Rayon pool of the same size, which made tests of
+# 30 s take 30 min. --test-threads times RAYON_NUM_THREADS should equal the cores.
 slow-timeout = { period = "300s", terminate-after = 2 }
 
 [profile.ci]
-# CI-only REPORTING policy. The per-test cap and its exemptions are inherited
-# from `default` above; nothing here changes what gets terminated or when.
-#
-# Emit the live test list and final summary even on success so the CI
-# forbidden-pattern grep over the captured log has the per-test context, and so
-# a terminated (timed-out) test is clearly attributed by name in the output.
-#
-# #1393: `status-level` MUST be at least `slow`. nextest's status levels are
-# cumulative in the order [none, fail, retry, slow, leak, pass, skip, all]; at
-# `fail` the LIVE per-test `SLOW [> 300.000s] <binary> <test>` notice — the
-# whole point of the 300s slow period inherited above — is suppressed for a test that is
-# slow but still passing, so it never reaches the streamed (teed) CI log. When
-# the OUTER GNU `timeout` then SIGKILLs an over-budget target before nextest's
-# end-of-run summary prints, there is then NO record naming the slow drivers —
-# exactly the bulk-kill-hides-the-culprit failure #1393 reports. `slow` streams
-# the SLOW/TIMEOUT/TERMINATING lines as each test crosses the period, so they
-# are in the log even on a bulk-kill; the post-run summary step in test.yml
-# hoists them into the job output.
-#
-# #2627: the live level is `pass`, one line per finished test. A shard whose
-# RUNNER dies (exit 143, 35778050322 shards 1/6/10) prints nothing for a test
-# killed before the 300s slow period, so at `slow` the log could not name the
-# test that exhausted the runner. With a PASS/FAIL line per finished test, the
-# shard's tests that have none are exactly the ones running at the kill. It
-# adds one status line per test, not its output: `success-output = "never"`
-# still suppresses passing-test output, so the disk-exhaustion guard holds.
+# One line per finished test: when a runner dies, the tests without a line are
+# the ones that were running.
 status-level = "pass"
 final-status-level = "slow"
-
-# Do not stop the run on the first failure: CI must collect every failing test
-# (including the committed bug-repro regression tests) in one pass, mirroring
-# the old per-binary loop's no-fail-fast contract.
 fail-fast = false
-
-# Surface the captured stdout/stderr of failing (and timed-out) tests so the
-# forbidden runtime-error-signature grep in CI can classify the failure mode.
-failure-output = "immediate-final"
+# Once, as it happens: a second copy at the end keeps every failure's output in
+# memory for the whole run, and failing tests here have printed close to 1 GB.
+failure-output = "immediate"
 success-output = "never"
 
-# The #1082 acceptance population retains the original issue's 360-second
-# per-test limit. Run serially so competing test processes do not contaminate
-# the wall-clock measurement; the individual fit may still use its Rayon pool.
+# The #1082 acceptance tests, one at a time with that issue's 360 s limit.
 [profile.issue-1082]
 default-filter = 'test(/quality_vs_(inla_tensor_product_spde|mgcv_poisson_badhealth_doctor_visits|mgcv_tensor_te_2d_(negbin|gaussian|poisson)|mgcv_torus_tensor_cc_cc|mgcv_nottem_cyclic|pygam_pspline|pygam_poisson_2d_shape|vgam_multinomial_smooth_by_factor|scoringrules_pit_gaussian_location_scale|mgcv_confidence_interval_gaussian_(coverage_90|logistic_link)|mgcv_gaulss_tensor|lifelines_competing_risks_cif|lifelines_cox_like_marginal|synthetic_frailty_hazard_multiplier_likelihood|vgam_beta_logistic_link_parameterization)::/) or test(/(perf_1082_outer_loop_repro|owed_1082_reml)::/) or binary(quality_multinomial_penguins_2612)'
 slow-timeout = { period = "60s", terminate-after = 6 }
@@ -124,151 +35,19 @@ failure-output = "immediate-final"
 [profile.issue-1082.junit]
 path = "issue-1082.xml"
 
-# #1082: the two high-frequency 2D tensor recovery probes
-# (`hifreq_tensor_k8`/`hifreq_tensor_k10` in the `quality` binary) fit a
-# `te(theta, h, bc=['periodic','natural'], k=2k+4)` of coefficient dimension
-# p = kb² ≈ 400 (k8) / 576 (k10), and take long enough that the default 600s
-# SIGKILL would end them BEFORE their assertion runs — turning designed coverage
-# into an opaque "TERMINATING". Rather than `#[ignore]` them (which drops the
-# coverage), give ONLY these two a generous per-test budget. The `quality` binary
-# is sharded into 8 nextest partitions in CI (#1393), so the two heavy tests
-# spread across shards and each shard's summed wall-clock stays under the
-# per-partition cap. Every other test keeps the default 300s/600s budget.
-#
-# THIS NOTE USED TO CALL THE COST IRREDUCIBLE and attribute it to the dense
-# O(p³) Cholesky of `XᵀWX + S_λ`. `hifreq_tensor_stress`'s own note refutes both
-# halves with measurements — k10 ran 86× k8 for p rising 1.44×, ~29× above any
-# cube law, with ~98% of the wall clock outside every instrumented outer
-# evaluation. The budget below exists because these probes are SLOW, which is
-# measured; not because the cost is irreducible, which is not. That attribution
-# lives with the measurements in `tests/quality/misc/fit_quality_stress.rs` and
-# must not be re-stated here, where it cannot be checked against them.
+# Tests that run several full fits before they can assert anything. The filter
+# stays one test(/regex/): reference-quality.yml reads it too.
 [[profile.default.overrides]]
-filter = 'test(/hifreq_tensor_k(8|10)/)'
+filter = 'test(/hifreq_tensor_k(8|10)|declared_latent_law_2923::|joint_latent_law_2929::|bms_residual_repair_2924::residual_block_anchors_on_a_declared_skewed_score_law|moving_law_certificate_2926::|competing_risks_cif_is_invariant_to_cause_label_permutation_1593|survival_marginal_slope_auto_matern_slope_centers12_converges/)'
 slow-timeout = { period = "600s", terminate-after = 4 }
 
-# The gam#2923 declared-law acceptance probes each run two full survival
-# marginal-slope fits, one of them on the anchored frame, whose row program
-# solves a root per row and location channel on a 41- to 65-node law and
-# lifts it through the fourth-order towers. On 24 cores a probe takes
-# 120-290 s; a small CI runner needs the same headroom the survival
-# integration probes below get, and terminate-after = 4 still kills a genuine
-# hang far inside the job backstop.
-[[profile.default.overrides]]
-filter = 'test(/declared_latent_law_2923::/)'
-slow-timeout = { period = "600s", terminate-after = 4 }
-
-# The gam#2929 K = 2 joint-law acceptance probes each run two or three full
-# survival marginal-slope fits on 3 000 rows, the anchored ones solving two
-# roots per row on a 128-node joint law at every row evaluation.
-[[profile.default.overrides]]
-filter = 'test(/joint_latent_law_2929::/)'
-slow-timeout = { period = "600s", terminate-after = 4 }
-
-# The gam#2924 skewed declared-law probe fits the Bernoulli marginal-slope
-# family three times at n = 32,000, twice on a 65-node global-empirical law
-# whose rows solve the finite-law anchor root and lift it through the
-# fourth-order towers, and predicts 200,000 held-out rows after each fit. On
-# 12 cores it took 609 s with the serial residual replay: 82 s score-only
-# empirical fit, 222 s repaired empirical fit, 165 s score-only prediction on
-# the per-row empirical predictor loop (gam#2926 moves it onto the pool and
-# the shared root solve), 135 s repaired prediction. A small CI runner needs
-# the declared-law probes' headroom, and terminate-after = 4 still kills a
-# genuine hang far inside the job backstop.
-[[profile.default.overrides]]
-filter = 'test(/bms_residual_repair_2924::residual_block_anchors_on_a_declared_skewed_score_law/)'
-slow-timeout = { period = "600s", terminate-after = 4 }
-
-# The gam#2926 survival moving-law acceptance probes each fit the survival default on a
-# moving conditional law and certify it (10 held-out laws per arm), and the shape-moving
-# probe re-solves on the local law and fits the declared location-scale law beside it.
-[[profile.default.overrides]]
-filter = 'test(/moving_law_certificate_2926::/)'
-slow-timeout = { period = "600s", terminate-after = 4 }
-
-# The gam#2927 survival marginal-slope posterior-mean measurement fits the
-# #2765 follow-up-varying-slope fixture once (n = 800, a quadratic time margin
-# on the slope) and then runs 2 × 20,000 full plug-in survival predictions as
-# its Monte Carlo reference — 697 s on 24 shared cores, most of it the fit.
-# The verdict (the published sigma-point posterior mean against the Monte
-# Carlo integral) needs the run to complete; terminate-after = 3 still kills a
-# genuine hang at 1800 s.
 [[profile.default.overrides]]
 filter = 'test(/survival_marginal_slope_posterior_tests::/)'
 slow-timeout = { period = "600s", terminate-after = 3 }
 
-# Two survival integration probes carry a per-test wall-clock that exceeds the
-# default 600s SIGKILL by construction, so at the default budget nextest kills
-# them BEFORE their assertion runs — turning a designed verdict into an opaque
-# "TERMINATING [>600s]" with no coverage. Same remedy as the hifreq probes
-# above: rather than `#[ignore]` them (which drops the coverage), give ONLY
-# these two a generous budget so the run completes and ASSERTS them.
-#
-#   `competing_risks_cif_is_invariant_to_cause_label_permutation_1593` is a
-#   gauge-invariance guard (the #1549/#1587/#1593 family) that fits the SAME
-#   physical two-cause competing-risks data ~9 times — natural labelling, a
-#   determinism refit, and the swapped labelling, across three seeds — each a
-#   full unified competing-risks Weibull fit on n=1500. The invariant itself is
-#   cheap to check; it is the summed fit wall-clock that crosses 600s, and a
-#   SIGKILL mid-suite means the cross-labelling CIF agreement is never asserted.
-#
-#   `survival_marginal_slope_converges_with_deadline_disarmed_979` deliberately
-#   DISARMS the fit's outer wall-clock deadline (raising it to 900s, hard-limit
-#   1140s in the test) to prove the #979 reduced-slope joint-Newton
-#   self-certifies WITHOUT the deadline being load-bearing. That 900s internal
-#   budget is, by design, far above the default 600s cap, so the probe's own
-#   `secs < budget - margin` assertion can never run at the default budget. The
-#   companion `survival_marginal_slope_returns_bounded_not_hang_979` (20s
-#   budget) stays on the default cap and is intentionally NOT matched here.
-#
-# The fits these probes drive are heavy but not hung (each is bounded by its own
-# deadline / iteration budget); the generous cap lets the verdict surface
-# instead of a bulk kill. terminate-after = 4 (→ 2400s) still SIGKILLs a genuine
-# hang far inside the 350-min job backstop, and period = 600s keeps the named
-# SLOW notice so the per-test slow attribution (#1393) still flags them.
-[[profile.default.overrides]]
-# `survival_marginal_slope_converges_with_deadline_disarmed_979` has NO
-# referent anywhere in the tree -- the test was renamed and this filter was
-# not, so the override matched nothing and the real test fell through to the
-# 300s default with `terminate-after = 2`. That is exactly the
-# TERMINATING + TIMEOUT pair the ledger records for it. An override keyed on
-# a name that does not exist is not a budget; it is a silent default.
-filter = 'test(/(competing_risks_cif_is_invariant_to_cause_label_permutation_1593|survival_marginal_slope_auto_matern_slope_centers12_converges)/)'
-slow-timeout = { period = "600s", terminate-after = 4 }
-
-# ---------------------------------------------------------------------------
-# Diagnostic probes get a bounded lane so they cannot occupy every runner slot.
-#
-# The `zz_*` / `zzz_*` tests are instrumentation, not product contracts: FD
-# step-law sweeps, rail-gradient ladders, mode-geography maps. They hang off
-# open investigations and several run for minutes. Measured on a full
-# `gam-models --lib` run (1514 tests, 948.6s wall, `--test-threads 4`): 20 such
-# probes, and at one point ALL FOUR runner slots were held by them at once
-# (`zz_measure_iso_kappa_face_saturation_ladder_2425` 442.0s,
-# `zz_measure_2450_rho_prior_criterion_bias_ladder` 258.4s,
-# `zz_measure_iso_kappa_rail_gradient_fd_2425` 228.1s, and a 95.9s
-# mode-geography probe). Product verdicts stalled ~15 minutes behind
-# instrumentation no release depends on: 1.3% of the tests, 100% of the runner.
-#
-# `#[ignore]` is the wrong remedy — it hides probes whose whole purpose is to be
-# read while their issue is open. Bounding the group keeps them running and
-# keeps them off the critical path.
-#
-# THE WIDTH IS DERIVED, NOT PICKED. Serialized, those 20 probes sum to 1173.9s,
-# MORE than the entire 948.6s run, so `max-threads = 1` would make the probes
-# the critical path and the suite strictly slower. At width 2 the group's
-# makespan is bounded below by `max(longest_probe, total/2)`
-# `= max(442.0, 587.0) = 587.0s` — inside the same run — while at least half the
-# slots stay available to product tests at all times. Width 2 is the narrowest
-# lane that does not extend the run.
-#
-# THE FILTER IS ANCHORED ON PURPOSE. `test(~zz_)` is over-broad: it also catches
-# `misc::fuzz_fit_invariants::fuzz_fit_universal_invariants` and
-# `misc::identifiability_nullspace_projector_idempotence_bug::
-# sparse_sum_to_zero_transform_acts_like_true_projector_under_zz_t`, both of
-# which are product contracts that must keep full concurrency (verified by
-# listing them). Requiring `zz` at a path-segment boundary matches the 20
-# diagnostics and neither of those.
+# The zz_* tests print diagnostics for open issues and can run for minutes. Two
+# at a time leaves runner slots for the tests that assert. The anchor keeps out
+# names such as fuzz_fit_invariants.
 [test-groups]
 diagnostic-probes = { max-threads = 2 }
 
@@ -276,172 +55,8 @@ diagnostic-probes = { max-threads = 2 }
 filter = 'test(/(^|::)zz/)'
 test-group = 'diagnostic-probes'
 
-# ── #2267: THE CONSUMER-CHOSEN REGRESSION SET FOR THE SAE INNER SOLVE ──────────
-#
-# `cargo nextest run -P sae-inner-consumers -p gam-sae --lib`
-#
-# WHY A PROFILE AND NOT A HABIT. A change to an accept/reject rule inside the SAE
-# inner solve does not alter what any function returns for fixed inputs — it
-# alters WHICH STATES FITS REACH. So the tests that notice it do not live near
-# the edit; they live wherever those states are consumed: value lanes, ranking
-# lanes, outer probes, rank charges, certificate gates. Selecting by proximity to
-# the diff measures "it still compiles and does not obviously explode".
-#
-# This is not a hypothetical. #2267's one-operator polish-merit fix was landed on
-# a set of ten tests chosen around the polish, 10/10 green in BOTH arms, and it
-# had broken `value_lane_prices_at_shared_fixed_point_2228` — a fixture the same
-# author had personally measured an hour earlier on the sibling issue. The land
-# was reverted (`81a97db3b` → `6597c5ae7`). The set below is what that check
-# should have been.
-#
-# THE SELECTOR IS MECHANICAL, so it can be re-derived rather than trusted: every
-# test module that drives a fit through `penalized_quasi_laplace_criterion*` or
-# `run_joint_fit_arrow_schur*`. Regenerate the module list with
-#
-#   grep -rl 'penalized_quasi_laplace_criterion\|run_joint_fit_arrow_schur_for_quasi_laplace' \
-#     crates/gam-sae/src --include='*.rs' | grep test
-#
-# and widen the alternation below if it grows. `zz` diagnostics are excluded on
-# the same path-segment anchor the diagnostic-probes group uses: they print, they
-# do not assert, and a probe cannot regress.
-#
-# ⚠ THE BASELINE IS NOT GREEN. At `bbbef6ad4` on an A10 (`--test-threads=4`,
-# `RAYON_NUM_THREADS=3`) the set is 58 tests, 44 pass, 12 fail. DIFF A CHANGE
-# AGAINST THIS LIST, NOT AGAINST GREEN:
-#
-#   tests_certify_external_2266::tests::converged_native_replay_passes_zero_optimization_audit_and_perturbation_fails
-#   tests_indefinite_a_refusal_2336::genuine_saddle_is_infeasible_probe_not_fatal_2336
-#   tests_inner_budget_trajectory_2015::inner_gnorm_vs_budget_trajectory_2015
-#   tests_outer_quasi_laplace_probe_budget_2080::ceiling_vs_pathology_outer_reml_instrument_2156
-#   tests_outer_quasi_laplace_probe_budget_2080::k1_generated_seed_circle_outer_reml_does_not_livelock_2153
-#   tests_outer_quasi_laplace_probe_budget_2080::profile_wide_p_criterion_cost_2080
-#   tests_outer_quasi_laplace_probe_budget_2080::reactive_entry_reseeds_nonzero_k2_seed_to_strict_separated_root_2080
-#   tests_outer_quasi_laplace_probe_budget_2080::small_fold_high_rank_circle_inner_solve_converges_2138
-#   tests_outer_quasi_laplace_probe_budget_2080::wide_p_outer_reml_terminates_within_probe_budget_2080
-#   tests_rank_charge_2101::rank_charge_dense_streaming_parity
-#   tests_streaming_efs_cache_1026::streaming_cache_is_efs_dropin_for_dense_cache_1026
-#   tests_tier0_primary_path_2023::tests::e1_arc_outer_search_mints_or_reports_blocker_2266
-#
-# Seven of those twelve are inner-solve or outer-REML CONVERGENCE tests, which is
-# the finding this set exists to keep visible: the #2267/#2253/#2080 wall is the
-# dominant failure mode of everything that consumes an SAE fit, not one fixture's
-# problem. Note also that `genuine_saddle_is_infeasible_probe_not_fatal_2336` is
-# already red — read it before building anything that relies on saddle handling.
-[profile.sae-inner-consumers]
-default-filter = 'package(gam-sae) and not test(/(^|::)zz/) and test(/^manifold::(sae_contract_probe_tests|tests_outer_quasi_laplace_probe_budget_2080|tests_inner_convergence_rate_2267|tests_certify_external_2266|tests_two_tier_2023|tests_tier0_primary_path_2023|tests_stall_diagnostic_2234|tests_indefinite_a_refusal_2336|tests_inner_budget_trajectory_2015|tests_rank_charge_2101|tests_streaming_efs_cache_1026)::/)'
-
-# gam#2664: THESE TESTS ARE NOT SLOW. The per-test budgets that used to sit here
-# (900s/1200s/2100s/3000s, landed in `1e49b0d60`) were derived from wall clocks
-# that measured NODE CONTENTION, not runtime, and they are removed.
-#
-# What the original measurement got wrong. Eight `basis_smooth` tests were
-# reported as TIMED OUT at the 600s default and re-measured under a 3000s
-# ceiling at 592.489s .. 2941.067s, which read as "correct but legitimately
-# slow". Re-measured again with BOTH thread knobs bounded
-# (`RAYON_NUM_THREADS=8` x `--test-threads=4` on a 32-core allocation, so the
-# PRODUCT equals the allocation) on MSI acn16 at `origin/main c04797af8`:
-#
-#   8 tests run: 8 passed, 295 skipped                    [83.966s TOTAL]
-#
-#   cycle_69_matern_explicit_vs_auto_length_scale     24.451s   (was  674.461s)
-#   ridge_2d_truth_recovered_by_2d_families           30.354s   (was  983.392s)
-#   te_k_sweep_uniform_quality_on_easy_2d_truth       31.215s   (was  603.240s)
-#   cycle_68_matern_sinusoid_recovery_rmse            32.367s   (was 1602.301s)
-#   matern_nu_sweep_uniform_quality_on_sin1           37.726s   (was 1911.679s)
-#   duchon_lazy_chunked_path_is_exercised             41.086s   (was  592.489s)
-#   matern_very_small_length_scale_stable             41.387s   (was 2089.098s)
-#   matern_all_nu_values_fit_reasonably               53.610s   (was 2941.067s)
-#
-# 14x to 55x. None of them reaches the 300s SLOW period, let alone the 600s
-# kill. Budgets of ~50x the true runtime are not a fix; they are exactly the
-# "global raise blinds the hang detection this file exists for" failure the
-# header of this file warns about, applied per-test.
-#
-# THE ACTUAL MECHANISM, because it is invisible and gets WORSE with more CPUs:
-# nextest takes `--test-threads` from the visible CPU count, AND each test then
-# opens its own rayon pool of that same size. A 16-core allocation therefore
-# runs 16 binaries x 16 rayon threads = 256 threads on 16 cores; a 32-core
-# allocation runs 1024 on 32. Asking for a bigger machine makes it
-# quadratically worse. The remedy is to bound BOTH knobs in the RUNNER so their
-# product equals the allocation -- it does not belong in per-test budgets here,
-# because the tests are not the thing that is wrong.
-#
-# A related trap that corrupted the diagnostics while leaving the
-# oversubscription in place: GNU `nproc` honors `OMP_NUM_THREADS`, and MSI's
-# `R/4.4.2-openblas-rocky8` module sets it to 1. In any script that loads an R
-# module, `nproc` reports 1 and is NOT a CPU count. It does not affect Rust,
-# since nextest and rayon use affinity-based `num_cpus`.
-#
-# VERIFIED BY REMOVING THEM. Full `basis_smooth` target, DEFAULT profile, these
-# overrides stripped, threads bounded (`RAYON_NUM_THREADS=4` x
-# `--test-threads=8` on 32 cores), MSI acn16:
-#
-#   303 tests run: 294 passed, 7 failed, 2 timed out          [681.210s]
-#
-# and all eight run comfortably inside the plain 600s cap:
-#
-#   cycle_69_matern_explicit_vs_auto_length_scale     17.460s
-#   te_k_sweep_uniform_quality_on_easy_2d_truth       25.527s
-#   ridge_2d_truth_recovered_by_2d_families           25.471s
-#   cycle_68_matern_sinusoid_recovery_rmse            29.286s
-#   matern_nu_sweep_uniform_quality_on_sin1           29.269s
-#   matern_very_small_length_scale_stable             33.006s
-#   matern_all_nu_values_fit_reasonably               41.632s
-#   duchon_lazy_chunked_path_is_exercised             58.864s
-#
-# The same run also corrects a SECOND mis-measurement. Both
-# `smooth_term_lr_size_calibration` tests were recorded as "still TERMINATE even
-# at a 3000s ceiling" and treated as unbounded null simulations. Under bounded
-# threads they COMPLETE AND FAIL, in 105.652s and 150.231s. They are ordinary
-# failures, not runaway simulations; the oversubscription was hiding a verdict,
-# not producing one.
-#
-# Only two tests in the target genuinely reach the 600s cap:
-# `spline_scan_million_row_fit_scales_linearly_and_recovers_truth` (a million-row
-# scaling test) and
-# `aniso_demo_population_z_scores_are_equalized_for_iso_and_aniso`. Neither gets
-# a budget here: whether they belong in the default profile at all is a separate
-# question from a mis-measured ceiling.
-
-# ── `inner_fit_core_scaling`: a gate whose two arms want different numbers of
-#    cores runs alone ───────────────────────────────────────────────────────────
-#
-# The test asserts `effective = t_nested / t_serial > clamp(cores/2, 1.25, 2.0)`.
-# The serial-context arm fans out over the whole Rayon pool, and the nesting guard
-# holds the nested arm serial. Tests running beside it hurt the two arms
-# UNEQUALLY: they hurt the pool-wide arm ~`cores` times harder, so contention
-# drives the ratio toward 1 with the solver untouched. Measured on one node, same
-# 4 cores, back to back:
-#
-#     idle           2.91x  3.43x     -> pass
-#     4 spinners     1.94x  2.30x     -> 1.94 FAILS the 2.0 floor
-#
-# On dedicated allocations the ratio tracks the core count at every width:
-#
-#     2 cores   1.58x 1.61x 1.64x        8 cores   4.73x 4.95x 5.23x
-#     4 cores   3.06x 3.47x 3.61x       16 cores   8.76x 8.81x 8.83x
-#                                       32 cores  10.72x 11.29x 11.59x
-#
-# NORMALIZING THE BAR DOES NOT WORK. Dividing by the speedup an embarrassingly
-# parallel kernel gets right now, and requiring a fixed fraction of it, was
-# implemented and failed in BOTH directions. Sampled once, the headroom on four
-# saturated cores bounced 2.36x/1.28x/2.81x, and at the 1.28x sample a genuinely
-# SERIAL solve scores 1.0/1.28 = 0.78 and PASSES. Taking the max over five reps
-# fixes that, and then the loaded runs score 0.44 and 0.52 against a 0.5 bar.
-# Timings taken minutes apart, on a machine whose load moves on that timescale,
-# cannot be normalized after the fact. Reserving the slots removes the load term
-# instead.
-#
-# THE FILTER NAMES THE MODULE PATH. Since the integration tests were folded into
-# the `suite` binary (b13822e18), the test is named
-# `inner_fit_core_scaling::inner_fit_core_scaling`, and the previous
-# `test(/^inner_fit_core_scaling$/)` matched nothing, so this override was inert.
-#
-# The scheduled CI shards run `--test-threads 1`, so every test there already
-# runs alone and this override changes nothing. The CI red (1.78x against a 2.00
-# floor on a 4-thread pool) came from the floor counting SMT threads as cores on
-# 2-core, 4-thread runners. The test now takes `cores` from the physical cores
-# in its CPU affinity.
+# Compares a parallel with a serial solve. Load from other tests slows the
+# parallel one more, so it runs alone.
 [[profile.default.overrides]]
 filter = 'test(=inner_fit_core_scaling::inner_fit_core_scaling)'
 threads-required = 'num-test-threads'

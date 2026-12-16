@@ -1,0 +1,862 @@
+//! Growing a smooth's basis while the evidence certifies the larger one.
+
+use super::*;
+use crate::inference::model_payload_builders::standard_fit_comparable_reml_score;
+use gam_problem::FailureCategory;
+use gam_terms::smooth::AdaptiveResolution;
+
+/// Grow every formula-default smooth basis while the converged fits' own
+/// evidence certifies that the larger basis is better (#1689, #3078, #3331).
+///
+/// Every open adaptive term proposes the next level of its NESTED refinement
+/// chain ([`gam_terms::smooth::refined_adaptive_resolution`]). There is no
+/// trigger threshold: neither an EDF-saturation margin nor a lack-of-fit
+/// statistic decides whether to try. The refit's REML/LAML evidence decides
+/// whether to keep it, and only through a comparison that is valid:
+///
+/// * the two bases are nested with the same unpenalized null space and the
+///   same penalty order (checked on the realized, frozen knots and centers,
+///   not on the request), so the evidence difference is a Bayes factor between
+///   two smoothing priors on nested spaces rather than a difference of two
+///   unrelated improper-prior normalizers;
+/// * the candidate's ceiling, its returned value plus that value's band,
+///   lies below the floor the incumbent's Newton decrement certifies for its
+///   minimum ([`certified_evidence_gain`]); a difference inside those errors is
+///   not evidence and the smaller basis stands. The candidate needs no
+///   decrement verdict of its own to win (its unfinished decrease only helps
+///   it), but it needs one to be compared against in turn, so growth stops at
+///   an accepted candidate that has none;
+/// * a refit that does not CONVERGE certifies nothing either, so it closes the
+///   attempt on that same rule and the certified incumbent stands (#4529). It
+///   is the absence of evidence, not a verdict on the model the caller asked
+///   for: this loop proposes every level unconditionally, so a refusal there is
+///   the outcome of an experiment the engine chose to run.
+///
+/// Every refinement proposes the whole chain level at once, jointly for the
+/// terms that fit the residual rank together, then alone in formula order. A
+/// term whose single refinement is not certified better, whose refit did not
+/// converge, or whose realized refinement is not nested, is closed and never
+/// proposed again, so the loop terminates after at most one rejected refit per
+/// term plus one accepted refit per level grown.
+pub(super) fn finish_adaptive_spatial_fit(
+    formula: &str,
+    data: &Dataset,
+    mut config: FitConfig,
+    mut current: FormulaFitResult,
+) -> Result<FormulaFitResult, WorkflowError> {
+    let mut open: Option<Vec<bool>> = None;
+    let mut declined: Vec<String> = Vec::new();
+    loop {
+        let Some(current_standard) = standard_result(&current) else {
+            return Ok(with_declined_refinements(current, &mut declined));
+        };
+        let open = open.get_or_insert_with(|| {
+            current_standard
+                .adaptive_bases
+                .iter()
+                .map(|basis| {
+                    basis
+                        .as_ref()
+                        .is_some_and(gam_terms::smooth::adaptive_refinement_can_nest)
+                })
+                .collect()
+        });
+        let refinements = adaptive_refinements(current_standard, data, open)?;
+        if refinements.is_empty() {
+            return Ok(with_declined_refinements(current, &mut declined));
+        }
+        // Without a certified error bar on the current criterion there is no
+        // honest comparison to make, so the basis stays where it is.
+        let Some(current_evidence) = certified_evidence(current_standard)? else {
+            return Ok(with_declined_refinements(current, &mut declined));
+        };
+        let term_count = current_standard.adaptive_bases.len();
+        let spare_rank = spare_design_rank(current_standard, data);
+
+        let mut attempts: Vec<Vec<&AdaptiveRefinement>> = Vec::new();
+        let joint = joint_refinement_prefix(&refinements, spare_rank);
+        if joint.len() > 1 {
+            attempts.push(joint);
+        }
+        attempts.extend(refinements.iter().map(|refinement| vec![refinement]));
+
+        let mut accepted = None;
+        for attempt in attempts {
+            if attempt
+                .iter()
+                .any(|refinement| !open[refinement.term_index])
+            {
+                continue;
+            }
+            let candidate_config = config_with_refinements(&config, term_count, &attempt);
+            // A refit that does not converge certifies nothing, which is the
+            // same state as one that converges and certifies no criterion gain:
+            // the absence of evidence that the larger basis is better. It used
+            // to be the one outcome that discarded the incumbent — a converged,
+            // certified fit was thrown away because a refinement this loop
+            // proposes UNCONDITIONALLY refused, and the refusal reported the
+            // caller's own model as under-resolved although nothing had
+            // measured it so (#4529). It now closes the attempt on the same
+            // rule as a non-improving refit, records why, and leaves the
+            // incumbent standing. Only a refit that breaks the loop's own
+            // invariant — a different estimator representation for the same
+            // formula — is still an error.
+            let candidate = match fit_once(formula, data, &candidate_config) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    declined.push(refinement_declined_note(&attempt, &error.to_string()));
+                    if let [single] = attempt.as_slice() {
+                        open[single.term_index] = false;
+                    }
+                    continue;
+                }
+            };
+            let Some(candidate_standard) = standard_result(&candidate) else {
+                return Err(refinement_failure(
+                    &attempt,
+                    "the refinement refit changed estimator representation".to_string(),
+                    None,
+                ));
+            };
+            // Evidence is compared only between truly nested bases. A realized
+            // refinement that is not nested (farthest-point tie orbits capped
+            // differently, a knot that moved) is never compared, and its terms
+            // are closed: there is no valid evidence statement about them.
+            let not_nested =
+                non_nested_refinements(current_standard, candidate_standard, &attempt)?;
+            if !not_nested.is_empty() {
+                for term_index in not_nested {
+                    open[term_index] = false;
+                }
+                continue;
+            }
+            let improves = match criterion_ceiling(candidate_standard)? {
+                Some(ceiling) => certified_evidence_gain(current_evidence, ceiling),
+                None => false,
+            };
+            if improves {
+                accepted = Some((candidate_config, candidate));
+                break;
+            }
+            if let [single] = attempt.as_slice() {
+                open[single.term_index] = false;
+            }
+        }
+        match accepted {
+            Some((candidate_config, candidate)) => {
+                config = candidate_config;
+                current = candidate;
+            }
+            None => return Ok(with_declined_refinements(current, &mut declined)),
+        }
+    }
+}
+
+/// Carry the declined-refinement advisories out on the fit the loop returns.
+///
+/// The loop holds `current` borrowed while it reasons about the refinements, so
+/// the notes are accumulated beside it and attached at the one point the fit
+/// leaves the loop. They are advisories rather than informational notes because
+/// the basis the caller receives is smaller than the one the engine would have
+/// grown, which is the fitted model differing from the request's intent.
+fn with_declined_refinements(
+    mut current: FormulaFitResult,
+    declined: &mut Vec<String>,
+) -> FormulaFitResult {
+    current.inference_notes.advisories.append(declined);
+    current
+}
+
+/// A fit's comparable REML/LAML criterion (lower is better) together with the
+/// error its own outer certificate bounds it by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CertifiedEvidence {
+    score: f64,
+    error: gam_solve::rho_optimizer::CriterionErrorBound,
+}
+
+/// The certified evidence of a converged standard fit, or `None` when the fit
+/// has no finite criterion or its outer certificate did not certify a
+/// decrement bound (#3331). The Tierney-Kadane null-space normalizer added by
+/// [`standard_fit_comparable_reml_score`] is a closed-form determinant of the
+/// realized penalties and carries no optimization error of its own.
+fn certified_evidence(
+    result: &StandardFitResult,
+) -> Result<Option<CertifiedEvidence>, WorkflowError> {
+    let Some(error) = result
+        .fit
+        .artifacts
+        .criterion_certificate
+        .as_ref()
+        .and_then(|certificate| certificate.criterion_error)
+    else {
+        return Ok(None);
+    };
+    let score = standard_fit_comparable_reml_score(result)
+        .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))?;
+    Ok(score
+        .filter(|score| score.is_finite())
+        .filter(|_| error.decrease_left.is_finite() && error.value_band.is_finite())
+        .map(|score| CertifiedEvidence { score, error }))
+}
+
+/// An upper bound on a converged fit's criterion minimum: the comparable
+/// criterion value `S` it returned plus the rounding band of that value.
+///
+/// The true minimum `M` lies at or below the true value at the returned `ρ̂`,
+/// which lies within the band of `S`, so `M ≤ S + value_band` wherever the
+/// outer search stopped. Unlike [`certified_evidence`] this needs no decrement
+/// verdict: how much decrease is left only lowers `M` further. The band is the
+/// decrement-certified one when the certificate has it, otherwise the band the
+/// certificate measured at the point. `None` when the fit reports neither.
+fn criterion_ceiling(result: &StandardFitResult) -> Result<Option<f64>, WorkflowError> {
+    let Some(band) = result
+        .fit
+        .artifacts
+        .criterion_certificate
+        .as_ref()
+        .and_then(|certificate| {
+            certificate
+                .criterion_error
+                .map(|error| error.value_band)
+                .or(certificate.value_band)
+        })
+        .filter(|band| band.is_finite())
+    else {
+        return Ok(None);
+    };
+    let score = standard_fit_comparable_reml_score(result)
+        .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))?;
+    Ok(score
+        .filter(|score| score.is_finite())
+        .map(|score| score + band))
+}
+
+/// Whether a candidate whose criterion minimum is at most `candidate_ceiling`
+/// ([`criterion_ceiling`]) is certified better than `current`.
+///
+/// The current fit returned the criterion value `S` at its converged `ρ̂`,
+/// evaluated to within `value_band`, and certifies by its Newton decrement that
+/// its true minimum `M` lies at most `decrease_left` below it:
+/// `M ≥ S − value_band − decrease_left`. The candidate is better only when its
+/// ceiling lies below that floor, so a difference inside the certified
+/// evaluation error is never read as evidence. The candidate's unfinished
+/// decrease only lowers its minimum, so it is not charged against the gain.
+///
+/// The comparison is meaningful only between nested bases with the same null
+/// space and penalty order; callers establish that with
+/// [`non_nested_refinements`] before asking.
+fn certified_evidence_gain(current: CertifiedEvidence, candidate_ceiling: f64) -> bool {
+    let current_lower = current.score - current.error.above_minimum();
+    candidate_ceiling < current_lower
+}
+
+/// The terms of `attempt` whose realized refinement in `candidate` does not
+/// nest the basis `current` realized: the frozen knots or centers of the
+/// current fit must all reappear in the candidate's, with the same degree,
+/// penalty order, penalty count and unpenalized null-space dimension.
+fn non_nested_refinements(
+    current: &StandardFitResult,
+    candidate: &StandardFitResult,
+    attempt: &[&AdaptiveRefinement],
+) -> Result<Vec<usize>, WorkflowError> {
+    let freeze = |result: &StandardFitResult| {
+        gam_terms::smooth::freeze_term_collection_from_design(&result.resolvedspec, &result.design)
+            .map_err(|error| {
+                raised_fit_failure(
+                    FailureCategory::Invariant,
+                    format!("adaptive refinement could not freeze its realized basis: {error}"),
+                )
+            })
+    };
+    let penalty_count = |result: &StandardFitResult, term_index: usize| {
+        result
+            .design
+            .smooth_term_penalty_range(term_index)
+            .map(|range| range.map_or(0, |range| range.len()))
+            .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))
+    };
+    let current_frozen = freeze(current)?;
+    let candidate_frozen = freeze(candidate)?;
+    let mut not_nested = Vec::new();
+    for refinement in attempt {
+        let t = refinement.term_index;
+        let (Some(coarse), Some(fine), Some(coarse_term), Some(fine_term)) = (
+            current_frozen.smooth_terms.get(t),
+            candidate_frozen.smooth_terms.get(t),
+            current.design.smooth.terms.get(t),
+            candidate.design.smooth.terms.get(t),
+        ) else {
+            not_nested.push(t);
+            continue;
+        };
+        let nests = gam_terms::smooth::realized_basis_nests(&coarse.basis, &fine.basis)
+            && coarse_term.wald_unpenalized_dim() == fine_term.wald_unpenalized_dim()
+            && penalty_count(current, t)? == penalty_count(candidate, t)?;
+        if !nests {
+            not_nested.push(t);
+        }
+    }
+    Ok(not_nested)
+}
+
+/// The formula-order prefix of `refinements` whose added coefficients fit the
+/// design's residual rank together.
+fn joint_refinement_prefix(
+    refinements: &[AdaptiveRefinement],
+    spare_rank: usize,
+) -> Vec<&AdaptiveRefinement> {
+    let mut used = 0usize;
+    let mut prefix = Vec::new();
+    for refinement in refinements {
+        match used.checked_add(refinement.added_width) {
+            Some(total) if total <= spare_rank => {
+                used = total;
+                prefix.push(refinement);
+            }
+            _ => break,
+        }
+    }
+    prefix
+}
+
+fn config_with_refinements(
+    config: &FitConfig,
+    term_count: usize,
+    refinements: &[&AdaptiveRefinement],
+) -> FitConfig {
+    let mut candidate = config.clone();
+    let plan = candidate.adaptive_resolution.get_or_insert_with(Vec::new);
+    if plan.len() < term_count {
+        plan.resize(term_count, None);
+    }
+    for refinement in refinements {
+        plan[refinement.term_index] = Some(refinement.proposed.clone());
+    }
+    candidate
+}
+
+fn refinement_failure(
+    refinements: &[&AdaptiveRefinement],
+    reason: String,
+    refit_failure: Option<WorkflowError>,
+) -> WorkflowError {
+    let join = |part: &dyn Fn(&AdaptiveRefinement) -> String| {
+        refinements
+            .iter()
+            .map(|refinement| part(refinement))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    WorkflowError::SpatialUnderresolved {
+        term: join(&|refinement| refinement.term_name.clone()),
+        current_resolution: join(&|refinement| refinement.current.to_string()),
+        attempted_resolution: join(&|refinement| refinement.proposed.to_string()),
+        reason,
+        refit_failure: refit_failure.map(Box::new),
+    }
+}
+
+/// The advisory a declined refinement records: which terms were proposed, from
+/// which resolution to which, and what the refit said.
+///
+/// The fit the caller receives is the certified incumbent, so this note is the
+/// only place the refused experiment is visible; printing it is what keeps
+/// "the engine stopped growing this basis" from being silent (#4529).
+fn refinement_declined_note(refinements: &[&AdaptiveRefinement], reason: &str) -> String {
+    let proposals = refinements
+        .iter()
+        .map(|refinement| {
+            format!(
+                "'{}' {} -> {}",
+                refinement.term_name, refinement.current, refinement.proposed
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Adaptive resolution: kept the certified basis and closed the refinement {proposals} \
+         because that refit did not converge, so it is no evidence that the larger basis is \
+         better. The refit reported: {reason}"
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdaptiveRefinement {
+    term_index: usize,
+    term_name: String,
+    current: AdaptiveResolution,
+    proposed: AdaptiveResolution,
+    /// Raw coefficients the refinement adds to the design.
+    added_width: usize,
+}
+
+/// The furthest point of `current`'s nested refinement chain one proposal
+/// takes, or `None` when even one level is unidentifiable.
+///
+/// A level is taken only when it stays within the covariate `support` (a
+/// clamped level would not be nested in the chain) and its added width fits
+/// the `spare_rank` residual degrees of freedom. The chain stops after one
+/// level unless the term's lack-of-fit alternative needs `directions`
+/// coefficients: a harmonic basis is orthogonal across degrees, so a signal of
+/// degree `L` is invisible to every span below `L` and a one-level step shows
+/// no evidence gain. `directions` is the rank of the screen's enrichment
+/// alternative, a structural dimension, not a significance threshold.
+fn chain_proposal(
+    current: &AdaptiveResolution,
+    support: &AdaptiveResolution,
+    directions: usize,
+    spare_rank: usize,
+    width: impl Fn(&AdaptiveResolution) -> usize,
+) -> Option<(AdaptiveResolution, usize)> {
+    let base = width(current);
+    let mut point = current.clone();
+    let mut proposal = None;
+    loop {
+        let next = gam_terms::smooth::refined_adaptive_resolution(&point, support);
+        let added = width(&next).saturating_sub(base);
+        if !next.exceeds(&point) || added > spare_rank {
+            break;
+        }
+        point = next;
+        proposal = Some((point.clone(), added));
+        if added >= directions {
+            break;
+        }
+    }
+    proposal
+}
+
+fn standard_result(outcome: &FormulaFitResult) -> Option<&StandardFitResult> {
+    match &outcome.result {
+        FitResult::Standard(result) => Some(result),
+        _ => None,
+    }
+}
+
+/// Residual degrees of freedom the design leaves after one for the scale, so
+/// every refit keeps `p < n` (a `p >= n` design is not identified by the data,
+/// and the REML surface is flat along directions the data never see).
+fn spare_design_rank(result: &StandardFitResult, data: &Dataset) -> usize {
+    data.values
+        .nrows()
+        .saturating_sub(1)
+        .saturating_sub(result.design.design.ncols())
+}
+
+/// The next nested chain level of every `open` adaptive term of the converged
+/// `result`, in formula order. A term with no identifiable next level is
+/// closed.
+fn adaptive_refinements(
+    result: &StandardFitResult,
+    data: &Dataset,
+    open: &mut [bool],
+) -> Result<Vec<AdaptiveRefinement>, WorkflowError> {
+    let term_count = result.resolvedspec.smooth_terms.len();
+    if result.adaptive_bases.len() != term_count
+        || result.design.smooth.terms.len() != term_count
+        || open.len() != term_count
+    {
+        return Err(raised_fit_failure(
+            FailureCategory::Invariant,
+            format!(
+                "adaptive resolution provenance mismatch: resolved terms={term_count}, \
+                 adaptive bases={}, realized terms={}, open terms={}",
+                result.adaptive_bases.len(),
+                result.design.smooth.terms.len(),
+                open.len(),
+            ),
+        ));
+    }
+    let values = data.values.view();
+    let spare_rank = spare_design_rank(result, data);
+    let mut refinements = Vec::new();
+    for (term_index, basis) in result.adaptive_bases.iter().enumerate() {
+        let Some(basis) = basis.as_ref().filter(|_| open[term_index]) else {
+            continue;
+        };
+        let term_name = &result.resolvedspec.smooth_terms[term_index].name;
+        let invariant = |what: &str| {
+            raised_fit_failure(
+                FailureCategory::Invariant,
+                format!("adaptive smooth term '{term_name}' {what}"),
+            )
+        };
+        let current = gam_terms::smooth::adaptive_resolution_of(basis)
+            .ok_or_else(|| invariant("lost its adaptive provenance"))?;
+        let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
+            .ok_or_else(|| invariant("references covariates the data does not carry"))?;
+        let directions = match current {
+            AdaptiveResolution::HarmonicDegree(_) => result
+                .basis_adequacy
+                .iter()
+                .filter(|row| row.term_idx == term_index)
+                .filter_map(|row| row.enrichment_rank)
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        };
+        match chain_proposal(&current, &support, directions, spare_rank, |resolution| {
+            gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
+        }) {
+            Some((proposed, added_width)) => refinements.push(AdaptiveRefinement {
+                term_index,
+                term_name: term_name.clone(),
+                current,
+                proposed,
+                added_width,
+            }),
+            None => open[term_index] = false,
+        }
+    }
+    Ok(refinements)
+}
+
+#[cfg(test)]
+mod adaptive_spatial_resolution_tests {
+    use super::{
+        AdaptiveRefinement, AdaptiveResolution, CertifiedEvidence, certified_evidence_gain,
+        chain_proposal, joint_refinement_prefix,
+    };
+    use gam_solve::rho_optimizer::CriterionErrorBound;
+
+    fn width(resolution: &AdaptiveResolution) -> usize {
+        match resolution {
+            AdaptiveResolution::InternalKnots(k) => k + 4,
+            AdaptiveResolution::Centers(c) | AdaptiveResolution::PeriodicBasis(c) => *c,
+            AdaptiveResolution::HarmonicDegree(l) => l * (l + 2),
+            AdaptiveResolution::TensorIntervals(m) => m.iter().map(|m| m + 1).product(),
+        }
+    }
+
+    fn refinement(term_index: usize, added_width: usize) -> AdaptiveRefinement {
+        AdaptiveRefinement {
+            term_index,
+            term_name: format!("s{term_index}"),
+            current: AdaptiveResolution::InternalKnots(8),
+            proposed: AdaptiveResolution::InternalKnots(17),
+            added_width,
+        }
+    }
+
+    #[test]
+    fn chain_takes_one_nested_level() {
+        use AdaptiveResolution::InternalKnots;
+        assert_eq!(
+            chain_proposal(&InternalKnots(8), &InternalKnots(996), 0, 1000, width),
+            Some((InternalKnots(17), 9))
+        );
+    }
+
+    #[test]
+    fn chain_level_beyond_support_or_rank_is_not_proposed() {
+        use AdaptiveResolution::{Centers, InternalKnots};
+        // Clamping 17 knots to a support of 12 would leave the chain and lose
+        // nesting, so no level is proposed.
+        assert_eq!(
+            chain_proposal(&InternalKnots(8), &InternalKnots(12), 0, 1000, width),
+            None
+        );
+        assert_eq!(
+            chain_proposal(&InternalKnots(8), &InternalKnots(996), 0, 8, width),
+            None
+        );
+        assert_eq!(
+            chain_proposal(&InternalKnots(8), &InternalKnots(996), 0, 9, width),
+            Some((InternalKnots(17), 9))
+        );
+        // Far beyond any fixed default: only the data's distinct rows bound it.
+        assert_eq!(
+            chain_proposal(&Centers(4096), &Centers(9000), 0, 100_000, width),
+            Some((Centers(8192), 4096))
+        );
+    }
+
+    /// A tensor splits the margins its covariates still resolve and holds the
+    /// saturated one, so the proposal stays nested.
+    #[test]
+    fn tensor_chain_splits_only_the_margins_that_resolve() {
+        use AdaptiveResolution::TensorIntervals;
+        assert_eq!(
+            chain_proposal(
+                &TensorIntervals(vec![4, 6]),
+                &TensorIntervals(vec![7, 40]),
+                0,
+                1000,
+                width
+            ),
+            Some((TensorIntervals(vec![4, 12]), 30))
+        );
+        assert_eq!(
+            chain_proposal(
+                &TensorIntervals(vec![4, 6]),
+                &TensorIntervals(vec![7, 11]),
+                0,
+                1000,
+                width
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn harmonic_chain_spans_the_screen_alternative() {
+        use AdaptiveResolution::HarmonicDegree;
+        // Degree 3 spans 15 directions; the chain is 3 -> 5 -> 8. A 60-direction
+        // alternative needs the second level.
+        assert_eq!(
+            chain_proposal(&HarmonicDegree(3), &HarmonicDegree(20), 60, 1000, width),
+            Some((HarmonicDegree(8), 65))
+        );
+        // The residual rank stops the chain at the last level that fits.
+        assert_eq!(
+            chain_proposal(&HarmonicDegree(3), &HarmonicDegree(20), 60, 30, width),
+            Some((HarmonicDegree(5), 20))
+        );
+    }
+
+    #[test]
+    fn joint_attempt_is_the_formula_order_prefix_that_fits() {
+        let refinements = vec![refinement(0, 9), refinement(1, 9), refinement(2, 9)];
+        let prefix = joint_refinement_prefix(&refinements, 20);
+        assert_eq!(
+            prefix.iter().map(|r| r.term_index).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(joint_refinement_prefix(&refinements, 8).is_empty());
+    }
+
+    fn evidence(score: f64, decrease_left: f64, value_band: f64) -> CertifiedEvidence {
+        CertifiedEvidence {
+            score,
+            error: CriterionErrorBound {
+                decrease_left,
+                value_band,
+            },
+        }
+    }
+
+    #[test]
+    fn growth_requires_a_gain_beyond_both_certified_errors() {
+        let current = evidence(1000.0, 1.0e-6, 1.0e-8);
+        // A clear gain is accepted.
+        assert!(certified_evidence_gain(current, 999.0 + 1.0e-8));
+        // A gain smaller than what the current fit may still decrease is not.
+        assert!(!certified_evidence_gain(current, 1000.0 - 5.0e-7));
+        // A gain smaller than the candidate's own evaluation band is not.
+        assert!(!certified_evidence_gain(current, 1000.0 - 1.0e-5 + 2.0e-5));
+        // The candidate's ceiling needs no decrement verdict: its unfinished
+        // decrease only lowers its minimum.
+        assert!(certified_evidence_gain(current, 1000.0 - 1.0e-5 + 1.0e-8));
+        // A loss is never a gain.
+        assert!(!certified_evidence_gain(current, 1000.5));
+    }
+}
+
+#[cfg(test)]
+mod sz_factor_smooth_recovery_tests {
+    // `super::*` brings in `Dataset` (= gam_data::EncodedDataset), `FitConfig`,
+    // `FitResult`, `StandardFitResult`, and `fit_from_formula`.
+    use super::*;
+
+    const NOISE_SD: f64 = 0.20;
+    const N: usize = 4000;
+    const N_GROUPS: usize = 4;
+
+    /// A simple deterministic LCG so the dataset is reproducible without pulling
+    /// an RNG dependency into the test.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            // Numerical Recipes LCG constants.
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        /// Uniform in [0, 1).
+        fn unif(&mut self) -> f64 {
+            (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+        /// Standard normal via Box–Muller (one of the pair).
+        fn normal(&mut self) -> f64 {
+            // `unif` is in [0, 1); its complement is in (0, 1], so `ln u1` is finite.
+            let u1 = 1.0 - self.unif();
+            let u2 = self.unif();
+            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        }
+    }
+
+    /// Data drawn from EXACTLY the `sz` model class: a shared smooth `f0(x)` plus
+    /// zero-sum per-group deviations `d_g(x)` (phase-shifted sinusoids whose
+    /// cross-group mean is removed at every `x`), plus observation noise. This
+    /// mirrors the (blocked) Python bug-hunt test `tests/bug_hunt_sz_factor_
+    /// smooth_underfits_own_model_class_test.py`.
+    ///
+    /// Written to a CSV and loaded through the real `load_dataset_projected`
+    /// inferer so the grouping column `g` (string levels) is encoded as a genuine
+    /// categorical exactly as production does — hand-built `EncodedDataset`s do
+    /// not carry the categorical level map the factor-smooth level resolver needs.
+    fn sz_class_dataset() -> (Dataset, tempfile::TempDir) {
+        let mut rng = Lcg(0x5326_2026_0628_1605);
+        let phases: Vec<f64> = (0..N_GROUPS)
+            .map(|k| 1.2 * k as f64 / (N_GROUPS as f64 - 1.0))
+            .collect();
+        let deviations = |xi: f64| -> Vec<f64> {
+            let vals: Vec<f64> = phases
+                .iter()
+                .map(|p| 0.6 * (std::f64::consts::TAU * xi + std::f64::consts::TAU * p).sin())
+                .collect();
+            let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+            vals.iter().map(|v| v - mean).collect()
+        };
+
+        let mut csv = String::from("y,x,g\n");
+        for _ in 0..N {
+            let x = rng.unif();
+            // Use the HIGH bits (via `unif`) for the group draw — an LCG's low
+            // bits have a tiny period and would collapse `% N_GROUPS` to a near
+            // constant.
+            let g = ((rng.unif() * N_GROUPS as f64) as usize).min(N_GROUPS - 1);
+            let f0 = (std::f64::consts::TAU * x).sin();
+            let mu = f0 + deviations(x)[g];
+            let y = mu + NOISE_SD * rng.normal();
+            csv.push_str(&format!("{y},{x},g{g}\n"));
+        }
+        let td = tempfile::tempdir().expect("tempdir");
+        let path = td.path().join("sz_class.csv");
+        std::fs::write(&path, csv).expect("write sz-class csv");
+        // Force `g` into a categorical role exactly as the formula intends so the
+        // factor-smooth level resolver sees all `N_GROUPS` distinct levels.
+        let mut roles = std::collections::HashSet::new();
+        roles.insert("g");
+        let data = gam_data::load_dataset_projected_with_categorical_roles(
+            &path,
+            &["y".to_string(), "x".to_string(), "g".to_string()],
+            &roles,
+        )
+        .expect("load sz-class dataset");
+        (data, td)
+    }
+
+    fn gaussian_config() -> FitConfig {
+        FitConfig {
+            family: Some("gaussian".to_string()),
+            ..FitConfig::default()
+        }
+    }
+
+    /// In-sample residual sd of a fitted standard GAM: `sd(y − Xβ̂)`.
+    fn residual_sd(fit: &StandardFitResult, data: &Dataset) -> f64 {
+        let beta = &fit.fit.beta;
+        let design = &fit.design.design;
+        let n = design.nrows();
+        assert_eq!(design.ncols(), beta.len(), "design/beta width mismatch");
+        let mut fitted = vec![0.0f64; n];
+        // `try_row_chunk` materializes contiguous row blocks of whatever design
+        // storage the fit used (dense or block-lazy) — robust to the storage kind.
+        const CHUNK: usize = 512;
+        let mut start = 0usize;
+        while start < n {
+            let end = (start + CHUNK).min(n);
+            let block = design
+                .try_row_chunk(start..end)
+                .expect("materialize design row chunk");
+            for (r, row) in block.rows().into_iter().enumerate() {
+                let mut acc = 0.0;
+                for (c, &xv) in row.iter().enumerate() {
+                    acc += xv * beta[c];
+                }
+                fitted[start + r] = acc;
+            }
+            start = end;
+        }
+        let y = data.values.column(0);
+        let resid: Vec<f64> = y
+            .iter()
+            .zip(fitted.iter())
+            .map(|(&yi, &fi)| yi - fi)
+            .collect();
+        let mean = resid.iter().sum::<f64>() / resid.len() as f64;
+        let var = resid.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / resid.len() as f64;
+        var.sqrt()
+    }
+
+    fn fit_standard(formula: &str, data: &Dataset) -> StandardFitResult {
+        match fit_from_formula(formula, data, &gaussian_config())
+            .unwrap_or_else(|e| panic!("fit `{formula}` failed: {e:?}"))
+        {
+            FitResult::Standard(r) => r,
+            other => panic!(
+                "expected Standard fit for `{formula}`, got a different variant: {}",
+                std::any::type_name_of_val(&other)
+            ),
+        }
+    }
+
+    /// #1605 (gold standard, end-to-end REML fit): the sum-to-zero factor smooth
+    /// `s(x) + s(g, x, bs="sz")` must RECOVER data drawn from its own model class
+    /// to the observation-noise floor, exactly as the strictly-more-general
+    /// `s(x, g, bs="fs")` superset provably does.
+    ///
+    /// The recovery gap (`sz` resid ≈ 0.43 ≈ 2.1× the 0.20 floor while `fs`
+    /// reaches the floor) was closed by THREE mgcv-faithful corrections, each
+    /// necessary, that this end-to-end fit jointly exercises:
+    ///   1. marginal basis (baef17e): cr → curvature-capable B-spline, so a
+    ///      deviation with non-zero boundary curvature is representable;
+    ///   2. ownership/overlap residualization (b49bb5c): the `sz` deviation is
+    ///      sum-to-zero ACROSS the grouping factor, hence orthogonal to a
+    ///      factor-independent owner like the shared `s(x)`. Residualizing it
+    ///      against `s(x)`'s realized span (the #978 chart) collapsed every
+    ///      group's curve to a flat per-group contrast; skipping that ownership
+    ///      (same family as the #1276 factor-`by` level gate) restores the curve
+    ///      shape and stops REML railing the shared `s(x)` wiggliness λ;
+    ///   3. null-space ridge (this change): the `sz` deviation blocks now carry
+    ///      the per-null-dimension ridge structure of `fs`, mapped into the
+    ///      zero-sum contrast space, so the {const, linear} null space is
+    ///      shrinkable per dimension (the #700/#712/#713 partial-pooling form)
+    ///      rather than left free — without breaking the zero-sum constraint.
+    ///
+    /// This is the gold-standard verification: it drives the real
+    /// `fit_from_formula` REML λ-selection on data drawn from exactly the `sz`
+    /// model class and asserts `sz` reaches the floor (and a `fs` control does
+    /// too). It failed before the fixes and passes after.
+    #[test]
+    fn sz_factor_smooth_recovers_its_own_model_class_end_to_end() {
+        let (data, _td) = sz_class_dataset();
+
+        // Control: bs="fs", a strict superset of the sz span, must reach the
+        // noise floor — proves the data is well-posed and pins the floor.
+        let fs_fit = fit_standard("y ~ s(x, g, bs='fs')", &data);
+        let fs_resid = residual_sd(&fs_fit, &data);
+        assert!(
+            fs_resid < 1.2 * NOISE_SD,
+            "control bs='fs' did not reach the noise floor: resid_sd={fs_resid:.4} \
+             vs noise_sd={NOISE_SD} (data/floor sanity check)",
+        );
+
+        // The documented sz idiom on data drawn from the sz model class.
+        let sz_fit = fit_standard("y ~ s(x) + s(g, x, bs='sz')", &data);
+        let sz_resid = residual_sd(&sz_fit, &data);
+
+        // A smoother whose span contains the truth, fit at large n, must explain
+        // the systematic structure and leave ~only observation noise.
+        assert!(
+            sz_resid < 1.4 * NOISE_SD,
+            "bs='sz' under-fits its own model class: resid_sd={sz_resid:.4} \
+             ({:.2}x the noise floor {NOISE_SD}); the bs='fs' superset reached \
+             {fs_resid:.4}. The sz fit leaves systematic signal in the residual.",
+            sz_resid / NOISE_SD,
+        );
+
+        // Comparative guard: sz must not be dramatically worse than the fs
+        // superset that recovers the same data.
+        assert!(
+            sz_resid < 1.5 * fs_resid,
+            "bs='sz' residual {sz_resid:.4} is {:.2}x the bs='fs' residual \
+             {fs_resid:.4} on identical sz-class data",
+            sz_resid / fs_resid,
+        );
+    }
+}

@@ -1,7 +1,7 @@
 use gam::estimate::FitOptions;
 use gam::smooth::{
-    LinearCoefficientGeometry, LinearTermSpec, TermCollectionSpec, fit_term_collection_forspec,
-    fit_term_collection_with_penalty_block_gamma_priors,
+    BoundedCoefficientPriorSpec, LinearCoefficientGeometry, LinearTermSpec, TermCollectionSpec,
+    fit_term_collection_forspec, fit_term_collection_with_priors,
 };
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink};
 use ndarray::{Array1, Array2};
@@ -82,12 +82,13 @@ fn flat_gamma_precision_prior_matches_uninformed_fit_bitwise() {
         &opts,
     )
     .expect("base fit");
-    let flat = fit_term_collection_with_penalty_block_gamma_priors(
+    let flat = fit_term_collection_with_priors(
         data.view(),
         y.view(),
         weights.view(),
         offset.view(),
         &spec,
+        &[],
         &[(LINEAR_TERM_BLOCK.to_string(), 1.0, 0.0)],
         likelihood,
         &opts,
@@ -107,12 +108,13 @@ fn informative_gamma_precision_prior_shrinks_by_map_update() {
         ResponseFamily::Gaussian,
         InverseLink::Standard(StandardLink::Identity),
     );
-    let fit = fit_term_collection_with_penalty_block_gamma_priors(
+    let fit = fit_term_collection_with_priors(
         data.view(),
         y.view(),
         weights.view(),
         offset.view(),
         &spec,
+        &[],
         &[(LINEAR_TERM_BLOCK.to_string(), 100_001.0, 100.0)],
         likelihood,
         &opts,
@@ -180,12 +182,13 @@ fn every_documented_alias_selects_the_same_penalty_block() {
     let rate = 100.0;
     let mut reference: Option<(Vec<f64>, Vec<f64>)> = None;
     for alias in ["x", "x:0", "penalty:0", "0", "LinearTermRidge"] {
-        let fit = fit_term_collection_with_penalty_block_gamma_priors(
+        let fit = fit_term_collection_with_priors(
             data.view(),
             y.view(),
             weights.view(),
             offset.view(),
             &spec,
+            &[],
             &[(alias.to_string(), shape, rate)],
             likelihood.clone(),
             &opts,
@@ -208,12 +211,13 @@ fn every_documented_alias_selects_the_same_penalty_block() {
         }
     }
 
-    let rejected = fit_term_collection_with_penalty_block_gamma_priors(
+    let rejected = fit_term_collection_with_priors(
         data.view(),
         y.view(),
         weights.view(),
         offset.view(),
         &spec,
+        &[],
         &[("linear".to_string(), shape, rate)],
         likelihood,
         &opts,
@@ -230,4 +234,33 @@ fn every_documented_alias_selects_the_same_penalty_block() {
         message.contains("LinearTermRidge") && message.contains('x'),
         "the refusal must list the labels that WOULD have worked: {message}"
     );
+}
+
+/// The bounded solver works in its own latent coordinates and reads no precision
+/// prior, so the combination is refused. It used to be fitted without the bounds.
+#[test]
+fn precision_prior_on_a_bounded_term_is_refused() {
+    let (data, y, weights, offset, mut spec) = linear_fixture();
+    spec.linear_terms[0].coefficient_geometry = LinearCoefficientGeometry::Bounded {
+        min: 0.0,
+        max: 1.0,
+        prior: BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 },
+    };
+    let error = fit_term_collection_with_priors(
+        data.view(),
+        y.view(),
+        weights.view(),
+        offset.view(),
+        &spec,
+        &[],
+        &[(LINEAR_TERM_BLOCK.to_string(), 2.0, 1.0)],
+        LikelihoodSpec::new(
+            ResponseFamily::Gaussian,
+            InverseLink::Standard(StandardLink::Identity),
+        ),
+        &fit_options(),
+    )
+    .err()
+    .expect("the fitted slope is 5, outside the bounds, so a fit would have dropped them");
+    assert!(error.to_string().contains("bounded()"), "{error}");
 }

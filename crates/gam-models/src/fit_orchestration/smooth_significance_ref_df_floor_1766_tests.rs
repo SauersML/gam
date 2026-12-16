@@ -39,7 +39,7 @@
 //! itself so the compiler enforces it rather than a naming convention.
 #![cfg(test)]
 
-use super::entry::materialize;
+use super::materialize;
 use super::request::{FitConfig, FitRequest};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
