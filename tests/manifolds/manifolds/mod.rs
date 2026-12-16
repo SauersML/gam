@@ -1,11 +1,5 @@
 mod poincare_tangent_decode_backward_fd;
-mod retraction_round_trip_sphere_log_exp_consistency;
-mod sphere_exp_map_vjp_matches_finite_difference;
-mod sphere_polar_latitude_band_profile;
-mod sphere_response_robustness;
 mod bug_hunt_2351_constant_curvature_translation_sensitive;
-mod bug_hunt_sphere_frechet_mean_not_minimizer_on_great_circle;
-mod bug_hunt_sphere_sobolev_general_rotation_invariant;
-mod duchon_penalties_are_positive_semidefinite;
-mod owed_1423;
+mod duchon_penalty_spectra;
+mod sphere_latitude_bands;
 mod sphere_smooths;

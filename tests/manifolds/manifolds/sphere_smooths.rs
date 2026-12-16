@@ -49,7 +49,7 @@ fn column(rows: &[Vec<f64>], j: usize) -> Vec<f64> {
 /// The kernel of order 4 once gave a flat fit here.
 #[test]
 fn sphere_smooths_recover_the_truth() {
-    let cases: [(&str, Truth); 17] = [
+    let cases: [(&str, Truth); 18] = [
         ("y ~ sphere(lat, lon, k=30, penalty_order=1, lmax=200)", TILT),
         ("y ~ sphere(lat, lon, k=30, penalty_order=2)", TILT),
         ("y ~ sphere(lat, lon, k=30, penalty_order=3)", TILT),
@@ -67,6 +67,7 @@ fn sphere_smooths_recover_the_truth() {
         ("y ~ sphere(lat, lon, max_degree=2)", SADDLE),
         ("y ~ sphere(lat, lon, centers=20)", TILT),
         ("y ~ sphere(lat, lon, k=20, double_penalty=false)", TILT),
+        ("y ~ s(lat, lon, bs=sphere, k=40)", TILT),
     ];
     let names = ["lat", "lon"];
     assert_recovery(&names, &scatter(500, -80.0, 80.0), &lattice(15, 15, 75.0), 0.05, &cases);
@@ -92,6 +93,22 @@ fn small_sphere_smooths_recover_the_truth_up_to_the_poles() {
     let cases: Vec<(&str, Truth)> = formulas.iter().map(|f| (f.as_str(), SADDLE)).collect();
     let probes = probes.map(Vec::from);
     assert_recovery(&["lat", "lon"], &lattice(12, 24, 75.0), &probes, 0.05, &cases);
+}
+
+/// A level and an amplitude far from 1, and half of the rows in one place.
+#[test]
+fn sphere_smooths_recover_other_units_and_repeated_rows() {
+    let rows = scatter(400, -80.0, 80.0);
+    let heap = [vec![vec![30.0, 45.0]; 200], scatter(200, -80.0, 80.0)].concat();
+    let cases: [(_, _, Truth); 3] = [
+        (&rows, 0.05, |row| 0.6 * place(row)[0] - 10.0),
+        (&rows, 1.0, |row| 50.0 * place(row)[0]),
+        (&heap, 0.05, TILT),
+    ];
+    for (train, sd, truth) in cases {
+        let case = [("y ~ sphere(lat, lon, k=20)", truth)];
+        assert_recovery(&["lat", "lon"], train, &lattice(10, 10, 75.0), sd, &case);
+    }
 }
 
 /// Some of these have more functions than rows.
@@ -235,6 +252,42 @@ fn a_saved_sphere_model_has_one_value_at_each_pole() {
         assert!(spread(0.0) > 1.0, "{formula}: flat at the equator");
         for pole in [90.0, -90.0] {
             assert!(spread(pole) < 1e-6, "{formula}: {} at the pole {pole}", spread(pole));
+        }
+    }
+}
+
+/// The centers once stayed on parallels of the coordinates (#2127).
+#[test]
+fn sphere_smooths_do_not_depend_on_the_axes() {
+    // A turn about the poles and then one about the axis through 0° north and 0° east.
+    let turned = |rows: &[Vec<f64>], spin: f64, tilt: f64| -> [Vec<f64>; 2] {
+        let (sin, cos) = tilt.to_radians().sin_cos();
+        let (lat, lon) = rows
+            .iter()
+            .map(|row| place(&[row[0], row[1] + spin]))
+            .map(|[z, x, y]| ((cos * z + sin * y).clamp(-1.0, 1.0), x, cos * y - sin * z))
+            .map(|(z, x, y)| (z.asin().to_degrees(), y.atan2(x).to_degrees()))
+            .unzip();
+        [lat, lon]
+    };
+    let (rows, probes) = (scatter(300, -90.0, 90.0), lattice(14, 14, 70.0));
+    let mut rng = TestRng::new(7);
+    let y: Vec<f64> = rows.iter().map(|row| SADDLE(row) + 0.05 * rng.normal()).collect();
+    // Turned harmonics are other combinations of the same functions.
+    for (options, limit) in [("", 1e-6), (", method=harmonic, max_degree=4", 5e-3)] {
+        let formula = format!("y ~ sphere(lat, lon{options})");
+        let fitted = |spin, tilt| {
+            let [lat, lon] = turned(&rows, spin, tilt);
+            let data = dataset(&[("lat", &lat), ("lon", &lon), ("y", &y)]);
+            let fit = fit_standard(&formula, &data, &config("gaussian"));
+            let [lat, lon] = turned(&probes, spin, tilt);
+            eta_at(&fit, 3, &[(0, &lat), (1, &lon)])
+        };
+        let base = fitted(0.0, 0.0);
+        for (spin, tilt) in [(0.0, 34.0), (0.0, 69.0), (57.0, 52.0), (115.0, -40.0)] {
+            let other = fitted(spin, tilt);
+            let gap = base.iter().zip(&other).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(gap < limit, "{formula} moves by {gap} after turns of {spin} and {tilt}");
         }
     }
 }

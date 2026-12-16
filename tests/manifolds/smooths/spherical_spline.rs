@@ -1,7 +1,7 @@
 use crate::common::{dataset, term_spec};
 use gam::basis::{
-    BasisBuildResult, CenterStrategy, PenaltySource, SphereMethod, SphericalSplineBasisSpec,
-    build_spherical_spline_basis,
+    BasisBuildResult, CenterStrategy, PenaltySource, SphereMethod, SphereWahbaKernel,
+    SphericalSplineBasisSpec, build_spherical_spline_basis, spherical_spline_design_jet,
 };
 use gam::terms::basis::BasisMetadata;
 use gam::terms::smooth::SmoothBasisSpec;
@@ -31,22 +31,34 @@ fn harmonic(penalty_order: usize, degree: usize) -> SphericalSplineBasisSpec {
     }
 }
 
+fn kernel(wahba_kernel: SphereWahbaKernel, penalty_order: usize) -> SphericalSplineBasisSpec {
+    SphericalSplineBasisSpec {
+        center_strategy: CenterStrategy::UserProvided(points()),
+        method: SphereMethod::Wahba,
+        max_degree: None,
+        wahba_kernel,
+        ..harmonic(penalty_order, 0)
+    }
+}
+
+/// The second penalty is for what the first leaves free. It once was on the functions that the
+/// first one already has (#1476).
 #[test]
 fn spherical_basis_builds_raw_wahba_design_and_penalties() {
     let data = points();
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::UserProvided(data.clone()),
-        double_penalty: true,
-        method: SphereMethod::Wahba,
-        max_degree: None,
-        ..harmonic(2, 0)
-    };
+    let spec =
+        SphericalSplineBasisSpec { double_penalty: true, ..kernel(Default::default(), 2) };
     let basis = build_spherical_spline_basis(data.view(), &spec).expect("Wahba basis");
     assert_eq!((basis.design.nrows(), basis.design.ncols()), (5, 5));
     assert_eq!(basis.active_penalties.len(), 2);
     for source in [PenaltySource::Primary, PenaltySource::DoublePenaltyNullspace] {
         assert_eq!(penalty(&basis, source).dim(), (5, 5));
     }
+    let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let [first, second] = [PenaltySource::Primary, PenaltySource::DoublePenaltyNullspace]
+        .map(|source| penalty(&basis, source));
+    let sizes = norm(first) * norm(second);
+    assert!(sizes > 0.0 && norm(&second.dot(first)) < 1e-8 * sizes, "both penalize a function");
     let BasisMetadata::Sphere {
         centers,
         penalty_order: 2,
@@ -148,4 +160,35 @@ fn spherical_harmonic_basis_accepts_non_contiguous_views() {
     assert!(!data.is_standard_layout());
     let basis = build_spherical_spline_basis(data, &harmonic(2, 2)).expect("harmonics");
     assert_eq!((basis.design.nrows(), basis.design.ncols()), (3, 8));
+}
+
+/// Order 1 has no kernel without a limit on the degrees (#2475).
+#[test]
+fn the_derivatives_of_the_sphere_bases_match_differences() {
+    const STEP: f64 = 1e-6;
+    let at = array![[10.0, 20.0], [-25.0, 70.0], [40.0, -110.0], [-5.0, 150.0], [55.0, 5.0]];
+    for spec in [
+        kernel(SphereWahbaKernel::SobolevTruncated { lmax: 32 }, 1),
+        kernel(SphereWahbaKernel::Sobolev, 2),
+        kernel(SphereWahbaKernel::Sobolev, 3),
+        harmonic(2, 2),
+        harmonic(2, 3),
+    ] {
+        let slopes = spherical_spline_design_jet(at.view(), &spec).expect("derivatives");
+        for axis in 0..2 {
+            let moved = |by: f64| {
+                let mut at = at.clone();
+                at.column_mut(axis).mapv_inplace(|angle| angle + by);
+                build_spherical_spline_basis(at.view(), &spec).expect("a basis").design.to_dense()
+            };
+            let expected = (moved(STEP) - moved(-STEP)) / (2.0 * STEP);
+            let slopes = slopes.index_axis(Axis(2), axis);
+            assert_eq!(slopes.dim(), expected.dim());
+            for (slope, expected) in slopes.iter().zip(&expected) {
+                let limit = f64::max(1e-9, 1e-4 * slope.abs().max(expected.abs()));
+                let gap = (slope - expected).abs();
+                assert!(gap < limit, "{slope} and {expected} on axis {axis} of {spec:?}");
+            }
+        }
+    }
 }

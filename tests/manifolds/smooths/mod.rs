@@ -1,3 +1,1 @@
-mod sphere_basis_jet;
-mod sphere_wahba_double_penalty_null_subspace;
 mod spherical_spline;
