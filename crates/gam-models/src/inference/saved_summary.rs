@@ -1051,6 +1051,7 @@ fn comparison_candidate(
         aic_conditional,
         edf_corrected,
         edf_conditional,
+        coefficients: summary.coefficients.len(),
         reml_score: summary.reml_score,
     })
 }

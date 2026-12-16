@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **`compare_models` and `gam compare` give a tie to the smaller model.** A smooth that the data
+  switch off leaves two models with the same fit. Their AICs then differed only by where the
+  searches for the smoothing parameters had stopped, and that difference, often below 0.002, chose
+  the winner. A gap of up to `2 / n`, which is as closely as the searches resolve an AIC, is now a
+  tie: the model with fewer coefficients goes first, and `evidence_summary` says so. The result has
+  a new field `aic_resolution` with that limit. In Rust, `ComparisonCandidate` has a new field
+  `coefficients`.
+
 - **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
   column, the row or the option at fault. A missing column gives the same message from the data
   file and from the formula, and a fit that finds no optimum comes with advice. `gam fit` says at

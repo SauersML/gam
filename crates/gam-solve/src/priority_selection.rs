@@ -1,9 +1,7 @@
 //! Shared priority-ordered candidate selection.
 //!
-//! Topology ranking, model comparison, and seed screening all rank candidates by
-//! a lower-is-better scalar score with deterministic tie handling. Keeping that
-//! ordering contract here prevents the three call sites from drifting on score
-//! direction, finite-score filtering, or original-order tie breaks.
+//! Topology ranking orders its candidates twice by a lower-is-better scalar score with
+//! deterministic tie handling; both orders are formed here.
 
 #[derive(Clone, Debug)]
 pub(crate) struct PriorityCandidate<T> {
