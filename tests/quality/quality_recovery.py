@@ -83,6 +83,8 @@ def test_error_matches_reported_uncertainty(quality: Quality, terms: str, ranges
 
     def simulate(rng: np.random.Generator) -> Split:
         train = sample(ranges, rng, 400)
+        if "x" in train:
+            train.loc[:1, "x"] = [0.0, 1.0]  # an anchored end is pinned where the data end
         return Split(train.assign(y=truth(train) + rng.normal(0, 0.3, 400)), grid)
 
     fits = [predict(fit(s, f"y ~ {terms}"), grid, interval=0.95) for s in replicates(simulate, 6, seed=29)]
