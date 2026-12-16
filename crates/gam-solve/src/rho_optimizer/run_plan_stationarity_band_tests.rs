@@ -123,7 +123,7 @@ fn zz_measure_2613_gradient_only_stiff_ridge_trajectory() {
 
 /// `‖Pg‖` at every point in the #2613 window tests: below the guard's `1e-3`
 /// stationarity threshold, so a stall certifies as `Converged` rather than routing
-/// through the `StuckKeepDescending` escape. The escape ladder is a different
+/// through the `Escape` escape. The escape ladder is a different
 /// mechanism with its own tests; keeping it out of these makes the halt index a
 /// clean function of the accepted steps alone.
 const STATIONARY_GRAD_2613: f64 = 5.0e-4;

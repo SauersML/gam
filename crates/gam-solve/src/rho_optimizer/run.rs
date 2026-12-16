@@ -7178,7 +7178,7 @@ pub(crate) fn fixed_point_step_resolution(config: &OuterConfig, n_params: usize)
 /// negative-curvature adjudication's falsifiable range. One
 /// step's decrease is not the decrease left: the cost-stall guard's
 /// resolved-descent test charges each value its resolution
-/// ([`sample_resolution`](super::bridges::sample_resolution)), and the fixed-point
+/// ([`outer_value_band`](super::decrement_bands::outer_value_band)), and the fixed-point
 /// walk each value its own rounding (#3176). A decrease below
 /// `τ_stat` moves no reported quantity by more than the `n^{-1/2}` sampling
 /// error the inference built on the optimum already carries; it does not move

@@ -363,7 +363,7 @@ fn a_window_of_rank_refusals_halts_at_the_incumbent_without_an_escape_2939() {
                 refused_resolution,
                 ADAPTING_DECREASE,
             ),
-                CostStallVerdict::Continue
+                StallVerdict::Continue
             ),
             "adapting refusal {trial} must not decide the stall"
         );
@@ -376,7 +376,7 @@ fn a_window_of_rank_refusals_halts_at_the_incumbent_without_an_escape_2939() {
                 NO_MODEL_DECREASE,
             );
     assert!(
-        matches!(verdict, CostStallVerdict::FlatValleyStall { .. }),
+        matches!(verdict, StallVerdict::Floor { .. }),
         "a run whose every trial left the run's kept rank must halt at the incumbent, not \
          escape: got {:?}",
         std::mem::discriminant(&verdict),
@@ -417,7 +417,7 @@ fn a_window_holding_an_infeasible_probe_keeps_the_1426_escape_2939() {
     let (refused_value, refused_resolution) = refused_wall_2939(&guard, &refused);
     assert!(matches!(
         guard.observe_infeasible(&refused, ADAPTING_DECREASE),
-        CostStallVerdict::Continue
+        StallVerdict::Continue
     ));
     for trial in 0..4 {
         assert!(
@@ -429,7 +429,7 @@ fn a_window_holding_an_infeasible_probe_keeps_the_1426_escape_2939() {
                 refused_resolution,
                 ADAPTING_DECREASE,
             ),
-                CostStallVerdict::Continue
+                StallVerdict::Continue
             ),
             "adapting rank refusal {trial} must not decide the stall"
         );
@@ -442,7 +442,7 @@ fn a_window_holding_an_infeasible_probe_keeps_the_1426_escape_2939() {
                 NO_MODEL_DECREASE,
             );
     assert!(
-        matches!(verdict, CostStallVerdict::StuckKeepDescending { .. }),
+        matches!(verdict, StallVerdict::Escape { .. }),
         "a run that also holds a probe that failed to evaluate keeps the #1426 escape: got \
          {:?}",
         std::mem::discriminant(&verdict),
@@ -481,7 +481,7 @@ fn a_rank_refusal_below_the_incumbent_stops_the_run_for_the_crossing_2939() {
         ADAPTING_DECREASE,
     );
     assert!(
-        matches!(verdict, CostStallVerdict::FlatValleyStall { .. }),
+        matches!(verdict, StallVerdict::Floor { .. }),
         "a lower rank-55 trial must stop the pinned run at once: got {:?}",
         std::mem::discriminant(&verdict),
     );
@@ -511,7 +511,7 @@ fn feasible_unaccepted_probe_ends_refusal_streak_without_granting_progress() {
     let accepted = guard.accepted_iters();
     assert!(matches!(guard.observe_off_stratum(
         &refused, CriterionRank::single(KEPT_RANK_INSIDE), value, resolution, ADAPTING_DECREASE,
-    ), CostStallVerdict::Continue));
+    ), StallVerdict::Continue));
     assert_eq!(guard.off_stratum_streak(), 1);
     guard.observe_feasible_probe();
     assert_eq!(guard.off_stratum_streak(), 0);
@@ -524,7 +524,7 @@ fn feasible_unaccepted_probe_ends_refusal_streak_without_granting_progress() {
     assert!(publication.rank_boundary.is_none());
     assert!(matches!(guard.observe_off_stratum(
         &refused, CriterionRank::single(KEPT_RANK_INSIDE), value, resolution, ADAPTING_DECREASE,
-    ), CostStallVerdict::Continue));
+    ), StallVerdict::Continue));
     assert_eq!(guard.off_stratum_streak(), 1);
     assert_eq!(guard.infeasible_streak(), 1);
 }
