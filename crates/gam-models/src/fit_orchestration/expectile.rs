@@ -681,7 +681,7 @@ fn joint_expectile_standardized_expectiles(
     let sigma_floor = location_scale.response_scale * location_scale.sigma_floor;
     let standardized: Vec<f64> = (0..n)
         .map(|i| {
-            let sigma = gam_models::sigma_link::logb_sigma_posterior_mean_with_floor_scalar(
+            let sigma = crate::sigma_link::logb_sigma_posterior_mean_with_floor_scalar(
                 sigma_floor,
                 eta_sigma[i],
                 log_sigma_variance[i],
