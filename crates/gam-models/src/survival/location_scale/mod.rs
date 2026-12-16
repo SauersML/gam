@@ -65,8 +65,8 @@ use crate::wiggle::{
 };
 
 use gam_linalg::matrix::{
-    BlockDesignOperator, DenseDesignMatrix, DesignBlock, DesignMatrix, MultiChannelOperator,
-    RowwiseKroneckerOperator, SymmetricMatrix,
+    DenseDesignMatrix, DesignMatrix, MultiChannelOperator, RowwiseKroneckerOperator,
+    SymmetricMatrix,
 };
 
 use gam_solve::mixture_link::{
