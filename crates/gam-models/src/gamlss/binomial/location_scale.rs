@@ -740,17 +740,6 @@ impl BinomialLocationScaleFamily {
         Self::joint_matrix(x_t, x_ls, &[tt, tl, ll]).map(Some)
     }
 
-    fn motion_channels<'a>(
-        x_t: &'a Array2<f64>,
-        x_ls: &'a Array2<f64>,
-    ) -> design_motion::Channels<'a, 2> {
-        let pt = x_t.ncols();
-        design_motion::Channels {
-            designs: [x_t, x_ls],
-            ranges: [0..pt, pt..pt + x_ls.ncols()],
-        }
-    }
-
     /// The rows of `binomial_ls_row` at the current predictors. Only `fourth`
     /// pays for the fourth derivative of the loss.
     fn motion_rows(
@@ -801,8 +790,8 @@ impl BinomialLocationScaleFamily {
         else {
             return Ok(None);
         };
-        design_motion::first_order(
-            &Self::motion_channels(x_t, x_ls),
+        channel_rows::first_order(
+            &channel_rows::Channels::new(&[x_t, x_ls], []),
             dir_a.motion(),
             None,
             self.motion_rows(block_states, false)?,
@@ -870,8 +859,8 @@ impl BinomialLocationScaleFamily {
             x_t,
             x_ls,
         )?;
-        design_motion::second_order(
-            &Self::motion_channels(x_t, x_ls),
+        channel_rows::second_order(
+            &channel_rows::Channels::new(&[x_t, x_ls], []),
             dir_i.motion(),
             dir_j.motion(),
             second_drifts.motion(x_t, x_ls),
@@ -888,8 +877,8 @@ impl BinomialLocationScaleFamily {
         x_t: &Array2<f64>,
         x_ls: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        design_motion::hessian_drift(
-            &Self::motion_channels(x_t, x_ls),
+        channel_rows::hessian_drift(
+            &channel_rows::Channels::new(&[x_t, x_ls], []),
             dir_a.motion(),
             d_beta_flat,
             None,

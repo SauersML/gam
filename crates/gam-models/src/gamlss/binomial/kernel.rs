@@ -797,7 +797,9 @@ pub(crate) struct BinomialLsRow {
     pub(crate) loss: [f64; 4],
 }
 
-impl design_motion::ChannelRow<2> for BinomialLsRow {
+impl channel_rows::ChannelRow<2> for BinomialLsRow {
+    const TAYLOR_ORDER: [i32; 2] = [0; 2];
+
     fn gradient_hessian(&self) -> ([f64; 2], [[f64; 2]; 2]) {
         let [m1, m2, _, _] = self.loss;
         let (_, gradient, hessian, []) =

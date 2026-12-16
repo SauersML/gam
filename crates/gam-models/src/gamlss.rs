@@ -143,7 +143,11 @@ use validation::{
     validateweights,
 };
 
-mod design_motion;
+mod channel_rows;
+use channel_rows::ChannelRow;
+
+mod wiggle_rows;
+use wiggle_rows::{WiggleHessianWorkspace, WiggleRowFamily, WiggleRows};
 
 mod weighted_design_products;
 use weighted_design_products::{
