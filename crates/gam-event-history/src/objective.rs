@@ -23,7 +23,7 @@ impl EventHistoryFamily {
     /// cohort, so a saved predictor evaluates the same law (gam#2966). What
     /// stays here is the relay: a `ReferenceStep` refusal is kept typed on the
     /// family, because the custom-family engine sees it only as text.
-    fn reference_values<S: JetField>(
+    fn reference_values<S: Jet>(
         &self, beta: &[S], loadings: &[S], rates: &[S],
     ) -> Result<crate::preserve::Normalisers<S>, EventHistoryError> {
         let tables = self.reference.as_ref().ok_or_else(|| EventHistoryError::InvalidInput {
@@ -63,7 +63,7 @@ impl EventHistoryFamily {
 
     /// The reference law is evaluated with the same jet as the subject
     /// likelihood, before interpolation. Grid adaptation is differentiated too.
-    pub(super) fn path_value<S: JetField + Send + Sync>(
+    pub(super) fn path_value<S: Jet + Send + Sync>(
         &self, states: &[ParameterBlockState], beta: &[S],
     ) -> Result<S, EventHistoryError> {
         let marks = self.marks();
@@ -124,7 +124,7 @@ impl EventHistoryFamily {
     /// one coordinate pair per evaluation cost `m(m + 1)/2` (#2965). Each entry
     /// is still the exact derivative of the same computed value, with reference
     /// evolution and grid placement included.
-    pub(super) fn coordinate_hessian<S: JetField + Send + Sync>(
+    pub(super) fn coordinate_hessian<S: Jet + Send + Sync>(
         &self, states: &[ParameterBlockState], beta: &[S], coordinates: &[usize],
     ) -> Result<(S, Vec<S>, Vec<S>), EventHistoryError> {
         let width = coordinates.len();
@@ -172,7 +172,7 @@ impl EventHistoryFamily {
     /// holds it. A channel seeded with no coordinate is identically zero, each
     /// level of `Rows<Rows<S, C>, R>` costs `1 + W` channels, and any width
     /// gives the same entries bit for bit ([`TANGENT_WIDTH`]).
-    fn block_pair<S: JetField + Send + Sync>(
+    fn block_pair<S: Jet + Send + Sync>(
         &self, states: &[ParameterBlockState], beta: &[S], coordinates: &[usize],
         rows: Range<usize>, columns: Range<usize>,
     ) -> Result<BlockPair<S>, EventHistoryError> {
@@ -192,7 +192,7 @@ impl EventHistoryFamily {
 
     /// [`Self::block_pair`] over `Rows<Rows<S, C>, R>`: the outer level
     /// carries the `rows` coordinates, the inner level the `columns`.
-    fn block_pair_at<S: JetField + Send + Sync, const R: usize, const C: usize>(
+    fn block_pair_at<S: Jet + Send + Sync, const R: usize, const C: usize>(
         &self,
         (states, beta, coordinates, rows, columns): (
             &[ParameterBlockState], &[S], &[usize], Range<usize>, Range<usize>),

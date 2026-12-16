@@ -40,7 +40,7 @@
 //! derivative of every quantity downstream.
 
 use super::cohort::EventHistoryError;
-use super::scalar::{add_real, div, exp, ln, recip, sqrt, square};
+use super::scalar::{Jet, add_real, div, exp, ln, recip, sqrt, square};
 use gam_math::nested_dual::JetField;
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 use std::ops::Range;
@@ -800,7 +800,7 @@ pub(crate) struct InnerPoints<S> {
     bases: Vec<Vec<f64>>,
 }
 
-impl<S: JetField> InnerPoints<S> {
+impl<S: Jet> InnerPoints<S> {
     fn new(order: usize, centre: &[S], factor: &[S], rules: &[&[f64]], basis: impl Fn(f64) -> Vec<f64>) -> Self {
         let width = rules.len();
         let standardised: Vec<Vec<S>> = (0..width)
@@ -974,7 +974,7 @@ pub(crate) struct KernelRow<S> {
     pub weights: Vec<S>,
 }
 
-impl<S: JetField> KernelRow<S> {
+impl<S: Jet> KernelRow<S> {
     /// This row of the conditional-expectation operator: `Σ_i M_{ji} f(z_i)` is
     /// `E[f(z) | z'_j]` for `f` carried by its values on the source grid.
     pub fn transfer(&self) -> Vec<S> {
@@ -1171,7 +1171,7 @@ impl<S: JetField> SplitDensity<S> {
     }
 }
 
-impl<'a, S: JetField> ForwardKernel<'a, S> {
+impl<'a, S: Jet> ForwardKernel<'a, S> {
     pub fn new(
         gh: &'a GaussHermite,
         from: &Grid<S>,
@@ -1316,7 +1316,7 @@ pub(crate) struct BackwardKernel<'a, S> {
     standardised_factor: Vec<S>,
 }
 
-impl<'a, S: JetField> BackwardKernel<'a, S> {
+impl<'a, S: Jet> BackwardKernel<'a, S> {
     pub fn new(gh: &'a GaussHermite, to: &'a Grid<S>, transitions: &'a [AtomTransition<S>]) -> Self {
         let axes = to.dimension();
         let inverse = inverse_factor(&to.factor, &to.atoms);

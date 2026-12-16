@@ -9,7 +9,7 @@
 use super::chain::{GaussHermite, Grid, SplitDensity, axis_order, log_standard_prior, log_sum_exp};
 use super::cohort::{EventHistoryError, MarkKind};
 use super::marginal::{condition, conditioned_density, node_likelihood, predict, transitions_across};
-use super::scalar::ln;
+use super::scalar::{Jet, ln};
 use gam_math::nested_dual::JetField;
 use gam_math::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 
@@ -279,7 +279,7 @@ fn kill<S: JetField>(
 
 /// Evolve from the reference entry to each endpoint, reporting the law AT
 /// that time. Every coefficient derivative propagates through the same steps.
-pub(crate) fn stratum_normalisers<S: JetField>(
+pub(crate) fn stratum_normalisers<S: Jet>(
     grid: &ReferenceGrid, eta0: &[S], loadings: &[S], rates: &[S],
     time_scale: f64, gh: &GaussHermite, kinds: &[MarkKind], atoms: usize,
 ) -> Result<Normalisers<S>, EventHistoryError> {

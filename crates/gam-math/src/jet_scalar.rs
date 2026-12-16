@@ -4701,8 +4701,6 @@ impl<const K: usize> JetScalar<K> for Order2<K> {
 }
 
 impl<const K: usize> crate::nested_dual::JetField for Order2<K> {
-    const ORDER: usize = if K == 0 { 0 } else { 2 };
-
     fn value(&self) -> f64 {
         self.0.v
     }
@@ -5268,8 +5266,6 @@ fn mirror_upper_hessian<const K: usize>(tower: &mut crate::jet_tower::Tower2<K>)
 }
 
 impl<const K: usize> crate::nested_dual::JetField for OneSeed<K> {
-    const ORDER: usize = <Order2<K> as crate::nested_dual::JetField>::ORDER + 1;
-
     fn value(&self) -> f64 {
         self.base.value()
     }
@@ -5770,8 +5766,6 @@ fn two_seed_add_scaled_composition_upper<const K: usize>(
 }
 
 impl<const K: usize> crate::nested_dual::JetField for TwoSeed<K> {
-    const ORDER: usize = <Order2<K> as crate::nested_dual::JetField>::ORDER + 2;
-
     fn value(&self) -> f64 {
         self.base.value()
     }

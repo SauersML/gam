@@ -3,6 +3,7 @@
 //! above a magnitude floor.
 #![cfg(test)]
 
+use crate::scalar::Jet;
 use gam_math::nested_dual::JetField;
 
 /// A value carried with the forward rounding bound of the route that
@@ -57,6 +58,10 @@ impl Bound {
 /// result is zero or normal.
 fn exact_scaling(s: f64, value: f64) -> bool {
     s == 0.0 || (s.abs().log2().fract() == 0.0 && (value == 0.0 || value.is_normal()))
+}
+
+impl Jet for Bound {
+    const ORDER: usize = 0;
 }
 
 impl JetField for Bound {

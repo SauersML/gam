@@ -57,7 +57,7 @@ use super::chain::{
     predicted_covariance, product, transposed,
 };
 use super::cohort::{EventHistoryError, SubjectNodes};
-use super::scalar::{add_real, exp, ln, recip, sqrt, square};
+use super::scalar::{Jet, add_real, exp, ln, recip, sqrt, square};
 use gam_math::nested_dual::JetField;
 use gam_math::roundoff::accumulation_growth;
 use ndarray::ArrayView2;
@@ -731,7 +731,7 @@ fn predictive_grid<S: JetField>(
 
 /// The predictive grid across one gap and the log predicted density on it, from
 /// the filtered log density on `previous_grid`.
-pub(crate) fn predict<S: JetField>(
+pub(crate) fn predict<S: Jet>(
     gh: &GaussHermite,
     previous_grid: &Grid<S>,
     previous_log_alpha: &[S],
@@ -752,7 +752,7 @@ pub(crate) fn predict<S: JetField>(
 /// Predict the filtered node `from` across one gap and condition on the next, on a
 /// grid placed at the posterior mean with the predictive spread (see
 /// [`filter_start`]).
-fn filter_step<S: JetField>(
+fn filter_step<S: Jet>(
     gh: &GaussHermite,
     from: &FilteredNode<S>,
     transitions: Vec<AtomTransition<S>>,
@@ -787,7 +787,7 @@ fn filter_step<S: JetField>(
 /// scores and curvatures. A static frailty's nodes share one whole-history grid
 /// (`super::static_state`): only its total and its final state are resolved, so
 /// chronological quantities come from [`spells`].
-pub(crate) fn forward_filter<S: JetField>(
+pub(crate) fn forward_filter<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     initial: Option<&FilteredNode<S>>,
     compensated: &[bool],
@@ -824,7 +824,7 @@ pub(crate) fn forward_filter<S: JetField>(
 }
 
 /// Every node of a [`forward_filter`] from the stationary law.
-pub(crate) fn filter_nodes<S: JetField>(
+pub(crate) fn filter_nodes<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     compensated: &[bool],
     derivatives: bool,
@@ -836,7 +836,7 @@ pub(crate) fn filter_nodes<S: JetField>(
 
 /// The log predictive probability of all of a chain's counts and its last filtered
 /// node, for a caller that reads no node between.
-pub(crate) fn filter_to_end<S: JetField>(
+pub(crate) fn filter_to_end<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     initial: Option<&FilteredNode<S>>,
     compensated: &[bool],
@@ -883,7 +883,7 @@ impl Layout {
 
 /// Evaluate one subject's marginal log-likelihood and, when requested, its
 /// Fisher gradient and Louis Hessian in coefficient space.
-pub(crate) fn subject_marginal<S: JetField>(
+pub(crate) fn subject_marginal<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     evaluation: Evaluation,
 ) -> Result<SubjectOutput<S>, EventHistoryError> {
@@ -1693,7 +1693,7 @@ fn smoothed_marginal<S: JetField>(
 /// node), `lik_n` exactly, and `β_n` by the inner Gauss-Hermite rule over
 /// the innovation, with `log β_{n+1}` interpolated on the next node's
 /// smoothed grid. The last node's smoothed marginal is its filtered one.
-fn backward_smoother<S: JetField>(
+fn backward_smoother<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     filtered: &[Arc<FilteredNode<S>>],
     compensated: &[bool],

@@ -7,7 +7,27 @@
 //! derivative stack of the outer real function, so no derivative channel is
 //! ever approximated.
 
+use gam_math::jet_scalar::{OneSeed, TwoSeed};
 use gam_math::nested_dual::JetField;
+
+/// A jet that states the highest total order of the derivatives it carries. A jet
+/// minus its own value is nilpotent of that degree, so a polynomial through real
+/// nodes needs no more Taylor terms than that at a jet point.
+pub(crate) trait Jet: JetField {
+    const ORDER: usize;
+}
+
+impl Jet for f64 {
+    const ORDER: usize = 0;
+}
+
+impl Jet for OneSeed<0> {
+    const ORDER: usize = 1;
+}
+
+impl Jet for TwoSeed<0> {
+    const ORDER: usize = 2;
+}
 
 /// `W` independent tangent directions over another jet, every channel itself
 /// an `S`. One level carries a block of first derivatives. Two levels,
@@ -30,9 +50,11 @@ impl<S: JetField, const W: usize> Rows<S, W> {
     }
 }
 
-impl<S: JetField, const W: usize> JetField for Rows<S, W> {
+impl<S: Jet, const W: usize> Jet for Rows<S, W> {
     const ORDER: usize = S::ORDER + 1;
+}
 
+impl<S: JetField, const W: usize> JetField for Rows<S, W> {
     fn value(&self) -> f64 { self.base.value() }
     fn add(&self, other: &Self) -> Self {
         Self { base: self.base.add(&other.base),
@@ -92,9 +114,11 @@ impl<S: JetField, const W: usize> Trace<S, W> {
     }
 }
 
-impl<S: JetField, const W: usize> JetField for Trace<S, W> {
+impl<S: Jet, const W: usize> Jet for Trace<S, W> {
     const ORDER: usize = S::ORDER + 2;
+}
 
+impl<S: JetField, const W: usize> JetField for Trace<S, W> {
     fn value(&self) -> f64 { self.base.value() }
     fn add(&self, other: &Self) -> Self {
         Self { base: self.base.add(&other.base),
@@ -229,9 +253,11 @@ impl<const W: usize> Tangent<W> {
     }
 }
 
-impl<const W: usize> JetField for Tangent<W> {
+impl<const W: usize> Jet for Tangent<W> {
     const ORDER: usize = 1;
+}
 
+impl<const W: usize> JetField for Tangent<W> {
     #[inline]
     fn value(&self) -> f64 {
         self.value

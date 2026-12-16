@@ -19,7 +19,7 @@ use super::marginal::{
     subject_marginal,
 };
 use super::preserve::{ReferenceGrid, ReferenceStrata, stratum_normalisers};
-use super::scalar::{Tangent, add_real, recip};
+use super::scalar::{Jet, Tangent, add_real, recip};
 use gam_custom_family::fit_custom_family;
 use gam_model_api::families::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 mod objective;
 
 /// A scalar that can be seeded with up to two directions and read back.
-pub(crate) trait Directional: JetField + Send + Sync {
+pub(crate) trait Directional: Jet + Send + Sync {
     fn seeded(value: f64, u: f64, v: f64) -> Self;
     fn eps(&self) -> f64;
     fn eps_del(&self) -> f64;
@@ -1124,7 +1124,7 @@ pub(crate) struct ReferenceLawShape<'a> {
 /// which is what lets a saved predictor evaluate the same law the fit
 /// evaluated: [`EventHistoryFamily::reference_values`] is this function plus
 /// the family's typed-refusal relay (gam#2966).
-pub(crate) fn reference_normalisers<S: JetField>(
+pub(crate) fn reference_normalisers<S: Jet>(
     tables: &ReferenceTables,
     shape: &ReferenceLawShape<'_>,
     beta: &[S],
