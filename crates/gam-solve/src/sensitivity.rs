@@ -57,10 +57,10 @@ pub struct FitSensitivity<'a> {
 }
 
 impl<'a> FitSensitivity<'a> {
-    pub fn from_faer_cholesky(factor: &'a FaerCholeskyFactor, dim: usize) -> Self {
+    pub fn from_faer_cholesky(factor: &'a FaerCholeskyFactor) -> Self {
         Self {
             inverse: FittedInverse::FaerCholesky(factor),
-            dim,
+            dim: factor.nrows(),
         }
     }
 
@@ -124,10 +124,9 @@ impl<'a> FitSensitivity<'a> {
     /// The IFT mode response `∂β̂/∂t = −H⁻¹ · ∂g/∂t` for a (p × m) block
     /// of score perturbations — THE object of #935.
     ///
-    /// Returns `None` if any solved entry is non-finite (the factored
-    /// curvature was unusable for this channel); callers must not
-    /// substitute an approximation, matching the contract of the deleted
-    /// `ift_dbeta_drho_from_solver`.
+    /// Returns `None` if the block's row count is not the factor's, or if any
+    /// solved entry is non-finite (the factored curvature was unusable for
+    /// this channel); callers must not substitute an approximation.
     pub fn mode_response(&self, dg_dt: ArrayView2<'_, f64>) -> Option<Array2<f64>> {
         if dg_dt.nrows() != self.dim {
             return None;
@@ -152,7 +151,7 @@ mod tests {
     fn mode_response_refuses_non_finite_channels() {
         let h = array![[2.0, 0.0], [0.0, 1.0]];
         let faer = h.cholesky(Side::Lower).expect("SPD factor");
-        let s = FitSensitivity::from_faer_cholesky(&faer, 2);
+        let s = FitSensitivity::from_faer_cholesky(&faer);
         let bad = array![[1.0], [f64::NAN]];
         assert!(s.mode_response(bad.view()).is_none());
         let wrong_dim = array![[1.0], [0.0], [0.0]];
@@ -169,7 +168,7 @@ mod tests {
             [0.0, 0.6, 0.0, 5.0]
         ];
         let faer = h.cholesky(Side::Lower).expect("SPD factor");
-        let s = FitSensitivity::from_faer_cholesky(&faer, 4);
+        let s = FitSensitivity::from_faer_cholesky(&faer);
         let moved = s
             .mode_response(array![[0.9], [0.0], [-0.4], [0.0]].view())
             .expect("finite response");
