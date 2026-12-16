@@ -1864,10 +1864,8 @@ impl DensityExpansion {
                 for i in 0..=degree {
                     part[i] += mean_index * shift[degree][i];
                 }
-                match degree {
-                    1 => part[1] -= q,
-                    2 => part[2] -= 0.5,
-                    _ => {}
+                if let Some(gaussian) = [q, 0.5].get(degree - 1) {
+                    part[degree] -= gaussian;
                 }
                 for r in 0..=degree {
                     for m in 0..=degree - r {
