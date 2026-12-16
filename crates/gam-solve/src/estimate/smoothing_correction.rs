@@ -1788,12 +1788,6 @@ pub(crate) fn compute_smoothing_correction(
     // ∂g(β,ρ)/∂ρ_k = λ_k S_k β, then delegate the IFT solve
     // dβ/dρ = -H⁻¹G_ρ to the canonical evidence helper.
     let mut dg_drho_trans = Array2::<f64>::zeros((n_coeffs_trans, n_rho));
-    // Per-ρ_k support: the coefficient range its stationarity-gradient
-    // derivative ∂g/∂ρ_k is nonzero on. Each column is block-local (only the
-    // k-th penalty block), so this is exactly cp.col_range; structurally
-    // inactive columns keep an empty support and the cone-of-influence solve
-    // skips them entirely (their sensitivity is identically zero). See #779.
-    let mut col_supports: Vec<std::ops::Range<usize>> = vec![0..0; n_rho];
     for k in 0..n_rho {
         let cp = &ct[k];
         if cp.rank() == 0 {
@@ -1801,7 +1795,6 @@ pub(crate) fn compute_smoothing_correction(
         }
         // S_k β — block-local: R^T (R β[block]), embedded into p-vector.
         let r = &cp.col_range;
-        col_supports[k] = r.start..r.end;
         let beta_block = beta_trans.slice(s![r.start..r.end]);
         let r_beta = cp.root.dot(&beta_block);
         for a in 0..cp.block_dim() {
@@ -1811,28 +1804,17 @@ pub(crate) fn compute_smoothing_correction(
                     .sum::<f64>();
         }
     }
-    // Lazy/local cone-of-influence propagation (#779): confine each column's
-    // sensitivity to the coupling component of `h_trans` containing the moved
-    // penalty block, and skip structurally inactive columns. Exact on a
-    // block-decoupled Hessian (entries outside the cone are identically zero)
-    // and identical to the full joint solve on a fully coupled Hessian.
-    let jacobian_trans =
-        match sensitivity.mode_response_coned(h_trans.view(), dg_drho_trans.view(), &col_supports) {
-            Some(jacobian) => jacobian,
-            None => {
-                log::debug!(
-                    "IFT beta-rho sensitivity solve failed for smoothing correction; skipping."
-                );
-                return SmoothingCorrectionComputation {
-                    factor: None,
-                    rho_covariance: None,
-                    active_rank: None,
-                    status: SmoothingCorrectionStatus::Unavailable(
-                        SmoothingCorrectionUnavailable::SensitivitySolve,
-                    ),
-                };
-            }
+    let Some(jacobian_trans) = sensitivity.mode_response(dg_drho_trans.view()) else {
+        log::debug!("IFT beta-rho sensitivity solve failed for smoothing correction; skipping.");
+        return SmoothingCorrectionComputation {
+            factor: None,
+            rho_covariance: None,
+            active_rank: None,
+            status: SmoothingCorrectionStatus::Unavailable(
+                SmoothingCorrectionUnavailable::SensitivitySolve,
+            ),
         };
+    };
 
     // Step 2: Build V_rho by inverting the LAML Hessian in rho-space.
     // The authoritative inner-strategy path chooses the rho-space Hessian
