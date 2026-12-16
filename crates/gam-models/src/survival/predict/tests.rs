@@ -1360,6 +1360,80 @@ impl Lcg3038 {
     }
 }
 
+/// A marginal-slope fit that declines its covariance, because its score's first
+/// stage was estimated and cannot be corrected for, still predicts: the point is
+/// the mean given that first stage. A band is refused with the fit's reason.
+#[test]
+fn a_declined_covariance_keeps_the_point_and_refuses_the_band() {
+    use crate::fit_orchestration::FitConfig;
+    use crate::inference::model::FittedModel;
+    use crate::inference::model_payload_builders::fit_formula_to_payload;
+    use gam_solve::model_types::CovarianceDeclined;
+
+    let mut rng = Lcg3038(0x2768);
+    let records = (0..240)
+        .map(|_| {
+            let (x, z) = (rng.normal(), rng.normal());
+            let event_time = ((rng.normal() + 1.1 - 0.4 * x - 0.8 * z) / 0.95).exp();
+            let censor = 0.35 + 5.0 * rng.unit();
+            csv::StringRecord::from(vec![
+                format!("{:.17e}", event_time.min(censor).max(1e-3)),
+                u8::from(event_time <= censor).to_string(),
+                format!("{z:.17e}"),
+                format!("{x:.17e}"),
+            ])
+        })
+        .collect();
+    let headers = ["time", "event", "z", "x"].map(str::to_string).to_vec();
+    let data = gam_data::encode_recordswith_inferred_schema(headers, records)
+        .expect("encode the fixture");
+    let config = FitConfig {
+        survival_likelihood: Some("marginal-slope".to_string()),
+        slope_formula: Some("1".to_string()),
+        z_column: Some("z".to_string()),
+        frozen_score: true,
+        ..FitConfig::default()
+    };
+    let mut payload = fit_formula_to_payload("Surv(time, event) ~ x".to_string(), &data, &config)
+        .expect("survival marginal-slope fit");
+    let published = FittedModel::from_payload(payload.clone());
+    let fit = payload.fit_result.as_mut().expect("a fitted state");
+    let declined = CovarianceDeclined::SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
+        unavailable_channel: "the test took it away".to_string(),
+        given_first_stage: fit.covariance_conditional.take().expect("a fitted covariance"),
+    };
+    fit.covariance_corrected = None;
+    fit.artifacts.covariance_declined = Some(declined);
+    let withheld = FittedModel::from_payload(payload);
+
+    let col_map = data.column_map();
+    let zeros = Array1::<f64>::zeros(data.values.nrows());
+    let predict = |model: &FittedModel, with_uncertainty| {
+        predict_survival(
+            SurvivalPredictRequest {
+                model,
+                data: data.values.view(),
+                col_map: &col_map,
+                training_headers: Some(&data.headers),
+                primary_offset: &zeros,
+                noise_offset: &zeros,
+                time_grid: None,
+                with_uncertainty,
+                estimand: SurvivalPredictEstimand::PosteriorMean,
+            },
+            SurvivalPredictionCovarianceMode::Conditional,
+        )
+    };
+    let expected = predict(&published, false).expect("the published fit predicts");
+    let point = predict(&withheld, false).expect("a declined covariance does not take the point");
+    assert_eq!(point.survival, expected.survival);
+    let refusal = match predict(&withheld, true) {
+        Ok(_) => panic!("a declined covariance published an uncertainty"),
+        Err(error) => error.to_string(),
+    };
+    assert!(refusal.contains("the test took it away"), "{refusal}");
+}
+
 /// gam#3038: a location-scale survival fit whose time channel sits against
 /// its cone publishes its posterior-mean surfaces by integrating the
 /// cone-truncated posterior `π = N(β_unc, Σ) | C` it reports, not the
