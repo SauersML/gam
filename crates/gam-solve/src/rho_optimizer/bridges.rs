@@ -1824,11 +1824,12 @@ impl OuterStepCensus {
 impl OptimizerObserver for OuterAcceptObserver {
     fn on_step_accepted(&mut self, info: &StepInfo) {
         log::debug!(
-            "outer step accepted iter={} step_norm={:.3e} predicted_decrease={:.3e} actual_decrease={:.3e}",
+            "outer step accepted iter={} step_norm={:.3e} predicted_decrease={:.3e} actual_decrease={:.3e} sigma={:.3e}",
             info.iter,
             info.step_norm,
             info.predicted_decrease,
             info.actual_decrease,
+            info.regularization.unwrap_or(f64::NAN),
         );
         if let Some(feedback) = self.feedback.as_ref() {
             feedback.accepted_iter.fetch_add(1, Ordering::Relaxed);
@@ -1846,11 +1847,12 @@ impl OptimizerObserver for OuterAcceptObserver {
 
     fn on_step_rejected(&mut self, info: &StepInfo) {
         log::debug!(
-            "outer step rejected iter={} step_norm={:.3e} predicted_decrease={:.3e} actual_decrease={:.3e}",
+            "outer step rejected iter={} step_norm={:.3e} predicted_decrease={:.3e} actual_decrease={:.3e} sigma={:.3e}",
             info.iter,
             info.step_norm,
             info.predicted_decrease,
             info.actual_decrease,
+            info.regularization.unwrap_or(f64::NAN),
         );
         if let Some(census) = self.census.as_ref() {
             census.observe(info, false);
