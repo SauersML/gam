@@ -197,14 +197,14 @@ fn fit(data: &gam_data::EncodedDataset, formula: &str, config: &FitConfig) -> Fi
     }
 }
 
-fn install() {
+pub(super) fn install() {
     super::initialize_cpu_fitting();
     gam_runtime::test_support::install_diagnostic_logger();
     #[cfg(target_os = "macos")]
     gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 }
 
-fn predict_at_training_rows(
+pub(super) fn predict_at_training_rows(
     model: &FittedModel,
     data: &gam_data::EncodedDataset,
 ) -> gam_models::survival::SurvivalPredictResult {
