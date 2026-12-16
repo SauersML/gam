@@ -2245,7 +2245,7 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
 
     let jeffreys = OuterJeffreys::at(&family, &states, &specs, &ranges)
         .expect("Jeffreys term")
-        .and_then(|jeffreys| jeffreys.calculus);
+        .map(|jeffreys| jeffreys.calculus);
     let psi_coords = PsiCalculus::coordinates(
         &family,
         &states,

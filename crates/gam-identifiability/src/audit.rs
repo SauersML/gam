@@ -13,6 +13,11 @@
 //! at zero is therefore an exact section of the same model, and a block's
 //! `gauge_priority` only decides which coefficient that is. A null vector that
 //! ties two blocks of equal priority has no such decision and refuses the fit.
+//!
+//! The solver works on the curvature, whose rounding hides a direction that only
+//! the last half of the digits of the rows tell apart: a calendar year beside its
+//! square and its cube. No step would ever move it, so it yields here as well,
+//! where it has a name. It never refuses a fit.
 
 use std::ops::Range;
 
@@ -58,12 +63,16 @@ struct Relations {
     /// rounding of the decomposition over the gap to that direction. A smaller
     /// weight in a relation says nothing.
     resolution: f64,
+    /// Size of the predictor of a unit vector that no row tells from zero.
+    rounding: f64,
 }
 
 pub(crate) struct Verdict {
     pub(crate) audit: IdentifiabilityAudit,
     /// Joint columns that yield, ascending.
     pub(crate) yielding: Vec<usize>,
+    /// Whether a column yields that the rows tell from the others.
+    pub(crate) loses_a_column: bool,
 }
 
 impl Information {
@@ -209,11 +218,16 @@ impl Information {
         );
         let data = factor_rank_partition(&self.factor.select(Axis(1), columns), formation)
             .map_err(undecided)?;
-        let free = data.right_vectors.slice(s![data.rank.., ..]).t().to_owned();
+        // An eigenvalue `σ²` of the curvature is resolved to `√p·ε` of the largest.
+        let largest = data.singular_values.first().copied().unwrap_or(0.0);
+        let solvable = data.band.max(largest * ((width as f64).sqrt() * f64::EPSILON).sqrt());
+        let rank = data.singular_values.partition_point(|&value| value > solvable);
+        let free = data.right_vectors.slice(s![rank.., ..]).t().to_owned();
         if free.is_empty() {
             return Ok(Relations {
                 basis: free,
                 resolution: 0.0,
+                rounding: data.band,
             });
         }
         let penalty = self.penalty.select(Axis(0), columns).select(Axis(1), columns);
@@ -226,7 +240,7 @@ impl Information {
             .map_err(undecided)?;
         // The computed free directions lean into the data's by this much, so along a direction
         // the penalty leaves free it still shows the square of the lean.
-        let weakest = data.singular_values[..data.rank].last().copied().unwrap_or(f64::INFINITY);
+        let weakest = data.singular_values[..rank].last().copied().unwrap_or(f64::INFINITY);
         let lean = data.band / weakest;
         let band = resolved_eigenvalue_band(
             &curvatures.to_vec(),
@@ -241,6 +255,7 @@ impl Information {
         Ok(Relations {
             basis: free.dot(&directions.select(Axis(1), &null)),
             resolution: (band / softest).max(lean),
+            rounding: data.band,
         })
     }
 
@@ -259,6 +274,7 @@ impl Information {
         let Relations {
             basis: mut relations,
             resolution,
+            rounding,
         } = self.relations(&every_column)?;
         let block_of: Vec<usize> = (0..width).map(|column| locate(&self.offsets, column).0).collect();
         let priority: Vec<u8> =
@@ -271,10 +287,15 @@ impl Information {
         };
         let mut dropped: Vec<(usize, DroppedColumn)> = Vec::with_capacity(solved.len());
         let mut refusals: Vec<String> = Vec::new();
+        let mut loses_a_column = false;
         for (index, &column) in solved.iter().enumerate() {
             let relation = relations.column(index);
             let partners = partners(relation, column, resolution);
             let block = block_of[column];
+            let predictor = self.factor.dot(&relation);
+            let told_apart =
+                predictor.dot(&predictor) > 4.0 * rounding * rounding * relation.dot(&relation);
+            loses_a_column |= told_apart;
             let reason = if partners.is_empty() {
                 format!("{} moves no predictor and no penalty", name(column))
             } else {
@@ -283,12 +304,19 @@ impl Information {
                 if partners.len() > named.len() {
                     named.push(format!("{} more", partners.len() - named.len()));
                 }
-                format!("{} is reproduced by {}", name(column), named.join(", "))
+                let limit = if told_apart {
+                    " to the precision of the solver; centre or rescale the covariate to keep it"
+                } else {
+                    ""
+                };
+                format!("{} is reproduced by {}{limit}", name(column), named.join(", "))
             };
             let tie = partners.iter().copied().find(|&partner| {
                 block_of[partner] != block && priority[partner] == priority[column]
             });
-            if let Some(partner) = tie {
+            if told_apart {
+                // Which column yields changes the predictor by nothing a step resolves.
+            } else if let Some(partner) = tie {
                 refusals.push(format!(
                     "{reason}, and blocks '{}' and '{}' have the same gauge priority {}: absorb \
                      the shared direction into one of them, or reparameterize one with a \
@@ -355,6 +383,7 @@ impl Information {
                 summary,
             },
             yielding,
+            loses_a_column,
         })
     }
 }
@@ -578,6 +607,23 @@ mod tests {
             }));
             assert_clean(&[spec]);
         }
+    }
+
+    /// The rows tell the cube of a calendar year from the lower powers, and the
+    /// curvature does not. One of the four columns yields under its name, and the
+    /// centred covariate keeps all of them.
+    #[test]
+    fn a_direction_below_the_solver_s_resolution_yields_by_name() {
+        let powers = |origin: f64| {
+            Array2::from_shape_fn((1000, 4), |(row, power)| {
+                (2000.0 + 0.02 * row as f64 - origin).powi(power as i32)
+            })
+        };
+        let audit = audit_identifiability(&[spec_from_dense("year", powers(0.0))]).expect("audit");
+        assert!(!audit.fatal, "{}", audit.summary);
+        assert_eq!(kept(&audit), 3, "{}", audit.summary);
+        assert!(audit.summary.contains("centre or rescale"), "{}", audit.summary);
+        assert_clean(&[spec_from_dense("year", powers(2010.0))]);
     }
 
     /// Two nearly equal columns lean into the relation of an exact alias beside

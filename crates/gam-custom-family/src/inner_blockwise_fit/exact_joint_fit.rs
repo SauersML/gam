@@ -344,6 +344,9 @@ mod descending_ray_reading_4592_tests {
 /// Accepted steps over which the contraction toward a certified mode is measured.
 const RATE_WINDOW: usize = 16;
 
+/// The trust radius before any step has been judged, in the metric of the curvature's diagonal.
+const START_RADIUS: f64 = 1.0;
+
 /// Where one cycle's steps come from.
 enum StepModel {
     /// The exact spectrum on the pinned face, re-solved at every radius.
@@ -687,7 +690,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     // The information at the iterate where the gate lets the term act. `None` is not known yet.
     let mut acting: Option<Option<JeffreysInformation>> = None;
     let mut phi = JointJeffreysValue::default();
-    let mut trust_radius = 1.0_f64;
+    let mut trust_radius = START_RADIUS;
+    // The objective where an escape was last sought from the start radius.
+    let mut sought_escape_at: Option<f64> = None;
     let mut resolution = ObjectiveResolutionWitness::default();
     let mut pcg_condition: Option<JointPcgConditionRecord> = None;
     let mut previous_residual: Option<f64> = None;
@@ -921,11 +926,24 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 reading[0] = residual.min(inf_norm(&shrunk));
             }
             let distance = certificate_distance(&reading, &targets);
-            saddle = spectrum.has_resolvable_negative_curvature()
-                && spectrum.negative_curvature_escape_is_resolvable(
-                    trust_radius,
+            let escapes_within = |radius: f64| {
+                spectrum.negative_curvature_escape_is_resolvable(
+                    radius,
                     (inner_tol * (1.0 + objective.abs())).max(resolution.measured()),
-                );
+                )
+            };
+            saddle = escapes_within(trust_radius);
+            // Refusals at earlier iterates can leave a radius that hides an escape. It is sought
+            // from the start radius once for every objective value the solve can tell apart.
+            if distance <= 1.0
+                && !saddle
+                && escapes_within(START_RADIUS)
+                && sought_escape_at.is_none_or(|value| value - objective > resolution.measured())
+            {
+                sought_escape_at = Some(objective);
+                trust_radius = START_RADIUS;
+                saddle = true;
+            }
             log::debug!(
                 "[joint-newton] cycle={cycle} F={objective:.9e} residual={residual:.3e}/\
                  {residual_tol:.3e} decrement={decrement:.3e}/{:.3e} weak={weak_decrement:.3e}/\
@@ -1192,7 +1210,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             decrease,
         )) = accepted
         else {
-            if resolution_rose {
+            // No radius down to the floor gave the escape sought here, so the next cycle judges
+            // this iterate without it.
+            if resolution_rose || sought_escape_at == Some(objective) {
                 hessian_source = Some(source);
                 continue;
             }

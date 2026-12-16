@@ -6388,6 +6388,48 @@ pub(crate) fn joint_newton_rejects_one_step_stationary_strict_saddle_at_returned
     assert_refused_as_saddle(&family, &result);
 }
 
+/// `¼(x² − 1)²` from its saddle at zero, where every trial farther than `1e-9` is refused until
+/// one near step is accepted. The radius those refusals leave is too small for an escape to show
+/// in the objective, and it says nothing about the point reached, which is no mode.
+#[test]
+pub(crate) fn a_radius_left_by_refusals_does_not_certify_a_saddle() {
+    #[derive(Clone)]
+    struct DoubleWell {
+        near_step_taken: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl CustomFamily for DoubleWell {
+        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+            let x = states[0].beta[0];
+            if x.abs() > 1.0e-9 && !self.near_step_taken.load(Ordering::Relaxed) {
+                return Err("too far from the start".to_string());
+            }
+            if x != 0.0 {
+                self.near_step_taken.store(true, Ordering::Relaxed);
+            }
+            Ok(FamilyEvaluation {
+                log_likelihood: -0.25 * (x * x - 1.0).powi(2),
+                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
+                    gradient: array![x - x.powi(3)],
+                    hessian: SymmetricMatrix::Dense(array![[3.0 * x * x - 1.0]]),
+                }],
+            })
+        }
+    }
+
+    let result = inner_blockwise_fit(
+        &DoubleWell { near_step_taken: Arc::default() },
+        &[gam_problem::test_support::spec_from_dense("x", array![[1.0]])],
+        &[Array1::zeros(0)],
+        &BlockwiseFitOptions { use_remlobjective: false, ..BlockwiseFitOptions::default() },
+        None,
+    )
+    .expect("the solve returns the point it stopped at");
+    let x = result.block_states[0].beta[0];
+    assert!(result.converged, "x={x}: {:?}", result.terminal_convergence_state);
+    assert!((x.abs() - 1.0).abs() <= 1.0e-4, "the solve ended at x={x}");
+}
+
 /// The solve stopped on the fixture's saddle `(target, 0)`, says so, and does not
 /// call it a mode.
 fn assert_refused_as_saddle(family: &OneStepReturnedSaddleFamily, result: &BlockwiseInnerResult) {

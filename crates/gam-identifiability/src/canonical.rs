@@ -91,6 +91,8 @@ pub fn canonicalize_for_identifiability_with_operating_scalars(
              its raw width: {}",
             verdict.audit.summary
         );
+    } else if verdict.loses_a_column {
+        log::warn!("{}", verdict.audit.summary);
     } else if !verdict.yielding.is_empty() {
         log::info!("{}", verdict.audit.summary);
     }
