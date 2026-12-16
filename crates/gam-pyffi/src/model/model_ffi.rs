@@ -791,7 +791,7 @@ fn fit_dataset(
         detach_typed_py_result(
             py,
             "fit_multinomial",
-            move || fit_multinomial_dataset(dataset, &formula, &fit_config),
+            move || multinomial::fit(dataset, &formula, &fit_config),
             workflow_error_to_pyerr,
         )?
     } else {

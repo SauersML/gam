@@ -53,7 +53,8 @@ from ._api import (
 from ._compare import compare_models
 from ._event_history import EventHistoryModel, fit_event_history
 from ._joint_events import JointEventModel, fit_joint_event_model, load_joint_event_model
-from ._model import Model, MultinomialModel, competing_risks_cif
+from ._model import Model, competing_risks_cif
+from ._multinomial import MultinomialModel
 from ._response_geometry import ResponseGeometryModel
 
 __all__ = [

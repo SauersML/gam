@@ -23,7 +23,8 @@ else:
     from .errors import NotFittedError
 from ._api import fit as fit_model
 from ._api import is_multinomial_family
-from ._model import Model, MultinomialModel
+from ._model import Model
+from ._multinomial import MultinomialModel
 from ._tables import (
     _table_column_views,
     drop_columns,

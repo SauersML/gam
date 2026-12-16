@@ -68,6 +68,10 @@
     probabilities get an interval with `interval=0.95`, as other predictions do, in place of
     `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
     `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
+  - A multinomial model draws new classes with `sample_replicates`, as other models draw new
+    responses; it was `posterior_predict`. Its `predict(..., interval=)` says in `declined` why
+    a row has no interval, which was only NaN before, and names its covariance in
+    `covariance_source`. `n_iter_` is gone; the summary has the number.
   - `gamfit.inference` keeps `cross_fit_shared_precision_groups`, which takes its groups as
     `SharedPrecisionGroup` objects only. `glm_full_conformal`,
     `lawley_bartlett_factor` and `lawley_bartlett_factor_estimated_lambda` took a design matrix, a

@@ -22,24 +22,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
     module.add_class::<manifold::PyManifold>()?;
     module.add_class::<PyEncodedTable>()?;
-    module.add_function(wrap_pyfunction!(
-        predict_multinomial_formula_pyfunc,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(multinomial_model_metadata_pyfunc, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        predict_multinomial_intervals_pyfunc,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        multinomial_smooth_significance_pyfunc,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(multinomial_summary_text_pyfunc, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        posterior_predict_multinomial_pyfunc,
-        module
-    )?)?;
+    module.add_class::<multinomial::PyMultinomialModel>()?;
     module.add_function(wrap_pyfunction!(sklearn_fit_metadata, module)?)?;
     module.add_function(wrap_pyfunction!(response_column_name, module)?)?;
     module.add_function(wrap_pyfunction!(build_info, module)?)?;

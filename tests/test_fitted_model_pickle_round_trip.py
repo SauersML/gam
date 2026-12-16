@@ -27,7 +27,7 @@ import pytest
 from sklearn.base import clone
 
 import gamfit
-from gamfit._model import Model, MultinomialModel
+from gamfit import Model, MultinomialModel
 from gamfit.sklearn import GAMClassifier, GAMRegressor
 
 _N = 300

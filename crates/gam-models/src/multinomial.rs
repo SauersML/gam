@@ -4847,7 +4847,7 @@ pub fn posterior_predict_multinomial_formula(
     seed: u64,
 ) -> Result<Array2<u32>, EstimationError> {
     if n_draws == 0 {
-        crate::bail_invalid_estim!("multinomial posterior_predict: n_draws must be >= 1");
+        crate::bail_invalid_estim!("multinomial replicates: n_draws must be >= 1");
     }
     model.validate()?;
     let x_dense = build_multinomial_predict_design(model, data)?;

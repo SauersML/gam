@@ -11,6 +11,7 @@ from ._calibrated_slope import CtnStage1 as CtnStage1
 from .errors import DataError, FormulaError
 from ._fit_request import fit_request, fit_table
 from ._model import Model
+from ._multinomial import MultinomialModel
 from ._response_geometry import ResponseGeometryModel
 from ._tables import normalize_table
 from ._validation import FormulaValidation
@@ -21,7 +22,6 @@ if TYPE_CHECKING:
 
     from ._fit_request import FitOptions, ScalarFitOptions
     from ._joint_events import JointEventModel
-    from ._model import MultinomialModel
 
 # ``family`` spellings that route ``fit`` to the multinomial-logit solver; the
 # runtime check also folds case and ``_``/``-``, which a Literal cannot express.
@@ -547,8 +547,6 @@ def loads(model_bytes: bytes) -> LoadedModel:
     if kind == "response-geometry":
         return ResponseGeometryModel(rust_module()._ResponseGeometryModel(model_bytes))
     if kind == "multinomial":
-        from ._model import MultinomialModel  # local import avoids cycle
-
         return MultinomialModel(_model_bytes=model_bytes)
     if kind == "joint":
         from ._joint_events import JointEventModel  # local import avoids cycle
