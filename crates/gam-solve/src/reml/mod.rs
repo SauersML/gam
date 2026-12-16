@@ -385,7 +385,13 @@ mod tests {
     /// unpenalized column explains, however large it is.
     #[test]
     fn a_response_shift_the_model_explains_leaves_the_gaussian_criterion_unchanged() {
-        let (n, waves) = (60, 8);
+        for n in [60, 100_000] {
+            check_a_response_shift_the_model_explains(n);
+        }
+    }
+
+    fn check_a_response_shift_the_model_explains(n: usize) {
+        let waves = 8;
         let at = |row: usize| (row as f64 + 0.5) / n as f64;
         let x = Array2::from_shape_fn((n, 2 + waves), |(row, col)| match col {
             0 => 1.0,
@@ -419,21 +425,35 @@ mod tests {
             )
             .expect("state");
             let rho = array![rho];
-            let bundle = state.obtain_eval_bundle(&rho).expect("inner mode");
-            let mode = super::reml_outer_engine::EvalMode::ValueAndGradient;
-            let result = state.evaluate_unified(&rho, &bundle, mode).expect("criterion");
-            (result.cost, result.gradient.expect("gradient")[0])
+            // From the products, as the search does, then over the rows. The other way round the
+            // search would be served the bundle made from the rows.
+            [state.obtain_outer_eval_bundle(&rho), state.obtain_eval_bundle(&rho)].map(|bundle| {
+                let mode = super::reml_outer_engine::EvalMode::ValueAndGradient;
+                let bundle = bundle.expect("inner mode");
+                let result = state.evaluate_unified(&rho, &bundle, mode).expect("criterion");
+                (result.cost, result.gradient.expect("gradient")[0])
+            })
         };
         let shifted = &y + &shift;
+        // `V` holds `n/2·log D_p`.
+        let tolerance = 1.0e-6 * (n as f64 / 60.0);
         for rho in [-8.0, -3.0, 2.0] {
-            let (value, slope) = criterion(&y, &none, rho);
-            for (carrier, offset) in [("offset", &shift), ("unpenalized column", &none)] {
-                let (other, other_slope) = criterion(&shifted, offset, rho);
-                assert!(
-                    (value - other).abs() <= 1.0e-6 && (slope - other_slope).abs() <= 1.0e-6,
-                    "{carrier}, rho={rho}: V {value:.12e} became {other:.12e}, \
-                     V' {slope:.12e} became {other_slope:.12e}"
-                );
+            let [_, (value, slope)] = criterion(&y, &none, rho);
+            for (carrier, y, offset) in [
+                ("no shift", &y, &none),
+                ("offset", &shifted, &shift),
+                ("unpenalized column", &shifted, &none),
+            ] {
+                for (route, (other, other_slope)) in
+                    ["products", "rows"].into_iter().zip(criterion(y, offset, rho))
+                {
+                    assert!(
+                        (value - other).abs() <= tolerance
+                            && (slope - other_slope).abs() <= tolerance,
+                        "n={n}, {carrier}, {route}, rho={rho}: V {value:.12e} became {other:.12e}, \
+                         V' {slope:.12e} became {other_slope:.12e}"
+                    );
+                }
             }
         }
     }
@@ -1234,6 +1254,35 @@ mod tests {
         ];
         let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.1, 0.15], [0.0, 0.15, 0.8],];
         (y, w, x, s0)
+    }
+
+    /// A rho whose inner solve is refused is refused by that solve's own error on
+    /// every outer route, so the reason reaches whoever reports the fit.
+    #[test]
+    fn a_refused_inner_solve_names_itself_on_every_outer_route() {
+        use crate::rho_optimizer::OuterEvalOrder;
+        let (y, w, x, s0) = logit_reset_fixture();
+        // One step would be enough: the polish after the loop takes it to the mode.
+        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false)
+            .with_max_iterations(0);
+        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
+        let rho = array![0.0];
+        let named = |route: &str, cost: Result<f64, EstimationError>| {
+            assert!(
+                matches!(cost, Err(EstimationError::PirlsDidNotConverge { .. })),
+                "{route} gave {cost:?}"
+            );
+        };
+        named("the value", state.compute_cost(&rho));
+        for order in [
+            OuterEvalOrder::Value,
+            OuterEvalOrder::ValueAndGradient,
+            OuterEvalOrder::ValueGradientHessian,
+        ] {
+            let eval = state.compute_outer_eval_with_order(&rho, order);
+            named(&format!("{order:?}"), eval.map(|eval| eval.cost));
+        }
+        named("the fixed-point step", state.compute_efs_steps(&rho).map(|eval| eval.cost));
     }
 
     #[test]
@@ -6562,6 +6611,9 @@ pub(crate) struct RemlState<'a> {
     /// rayon inside `get_or_init` (no deadlock trap).
     pub(crate) gaussian_weight_log_sum_half_cache: std::sync::OnceLock<f64>,
     pub(crate) gaussian_dp_floor_scale_cache: std::sync::OnceLock<f64>,
+    /// Set before the first evaluation when a length-scale search reads `XᵀWX(ψ)` and `XᵀWy(ψ)`
+    /// from a table: such a trial has no rows to take its residual from.
+    pub(crate) residual_from_tabulated_products: bool,
     pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
     pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
     /// The data half `R_G` (`R_GᵀR_G = XᵀWX`) of the root-scale Hessian
