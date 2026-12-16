@@ -2395,6 +2395,9 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
 /// truth with the cross-block/off-diagonal `J̈` terms missing. This asserts the
 /// full `∂²_ψH` matrix (both the per-pair and #740 contracted paths) matches FD,
 /// on a fixed-β point (the identity is β-fixed, so any β exercises it).
+///
+/// The block holds two such smooths, and all four pairs are compared: the pair across
+/// them has no second design derivative, although both axes are ungrouped and numbered 0.
 #[test]
 fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
     use crate::custom_family::PenaltyMatrix;
@@ -2406,7 +2409,7 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
     };
 
     let n = 120usize;
-    let mut data = Array2::<f64>::zeros((n, 3));
+    let mut data = Array2::<f64>::zeros((n, 4));
     for i in 0..n {
         let x0 = (i as f64 / (n as f64 - 1.0)) * 2.0 - 1.0;
         let x1 = (0.41 * i as f64).sin() * 0.6 + 0.25 * x0;
@@ -2414,6 +2417,7 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
         data[[i, 0]] = x0;
         data[[i, 1]] = x1;
         data[[i, 2]] = xm;
+        data[[i, 3]] = (0.37 * i as f64).sin() * 0.7;
     }
     let y: Array1<f64> = Array1::from_iter((0..n).map(|i| {
         let lin = 0.5 + 0.7 * data[[i, 2]] - 0.4 * data[[i, 0]] + 0.3 * data[[i, 1]];
@@ -2425,66 +2429,74 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
         Array1::from_iter((0..n).map(|i| -1.0 + 2.0 * ((i % 9) as f64 + 0.5) / 9.0));
     let weights = Array1::from_elem(n, 1.0);
     let marginal_cov: Array1<f64> = data.column(2).to_owned();
-    let base_length_scale = 1.1_f64;
-    let make_spec = |length_scale: f64| TermCollectionSpec {
+    let base_length_scales = [1.1_f64, 0.8];
+    let smooth = |name: &str, feature_cols: Vec<usize>, length_scale: f64| SmoothTermSpec {
+        frozen_parametric_residualization: None,
+        name: name.to_string(),
+        basis: SmoothBasisSpec::Matern {
+            feature_cols,
+            spec: MaternBasisSpec {
+                periodic: None,
+                center_strategy: CenterStrategy::EqualMass { num_centers: 4 },
+                length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
+                nu: MaternNu::ThreeHalves,
+                include_intercept: false,
+                double_penalty: false,
+                identifiability: Default::default(),
+                // Isotropic (single length-scale, no aniso group) — the exact
+                // configuration whose `∂²X/∂ψ²` diagonal was gated to zero.
+                aniso_log_scales: None,
+            },
+            input_scale: None,
+        },
+        shape: ShapeConstraint::None.into(),
+        joint_null_rotation: None,
+    };
+    let base_spec = TermCollectionSpec {
         level: Default::default(),
         linear_terms: Vec::new(),
         random_effect_terms: Vec::new(),
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "spatial_slope".to_string(),
-            basis: SmoothBasisSpec::Matern {
-                feature_cols: vec![0, 1],
-                spec: MaternBasisSpec {
-                    periodic: None,
-                    center_strategy: CenterStrategy::EqualMass { num_centers: 4 },
-                    length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
-                    nu: MaternNu::ThreeHalves,
-                    include_intercept: false,
-                    double_penalty: false,
-                    identifiability: Default::default(),
-                    // Isotropic (single length-scale, no aniso group) — the exact
-                    // configuration whose `∂²X/∂ψ²` diagonal was gated to zero.
-                    aniso_log_scales: None,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
+        smooth_terms: vec![
+            smooth("slope_a", vec![0, 1], base_length_scales[0]),
+            smooth("slope_b", vec![2, 3], base_length_scales[1]),
+        ],
     };
-    let base_spec = make_spec(base_length_scale);
     let base_design = build_term_collection_design(data.view(), &base_spec).expect("base design");
     let frozen_spec = freeze_term_collection_from_design(&base_spec, &base_design).expect("freeze");
     let p_log = base_design.design.ncols();
     let beta_marg = array![0.4_f64, -0.3];
     let beta_log = Array1::from_shape_fn(p_log, |k| 0.1 * ((k % 3) as f64 - 1.0));
 
-    // Build the workspace's `∂_ψH` (dense) at a given ψ = −log(length_scale)
-    // offset, and (at offset 0) its analytic `∂²_ψH` from BOTH the per-pair and
-    // the #740 contracted paths.
-    let build_at = |psi_offset: f64, want_second: bool| {
+    // The workspace, and its `∂_ψH` along both coordinates, with each `ψ = −log(length_scale)`
+    // moved by its offset.
+    let at = |offset: [f64; 2]| {
         let mut spec = frozen_spec.clone();
-        if let SmoothBasisSpec::Matern { spec: ms, .. } = &mut spec.smooth_terms[0].basis {
-            ms.length_scale
-                .set_resolved(base_length_scale * (-psi_offset).exp());
-        }
-        // Moving the length scale moves the term's design, and a frozen parametric
-        // residualization chart's row-space correction with it; the canonical setter
-        // (`set_spatial_length_scale`) marks it stale so the rebuild re-derives it on
-        // this design. Replaying the base ψ's correction here would difference
-        // `X(ψ)·T − C·R(ψ₀)` instead of the design the analytic derivatives describe.
-        if psi_offset != 0.0
-            && let Some(chart) = spec.smooth_terms[0].frozen_parametric_residualization.as_mut()
+        for (term, (scale, psi)) in
+            spec.smooth_terms.iter_mut().zip(base_length_scales.iter().zip(offset))
         {
-            chart.correction_is_stale = true;
+            if let SmoothBasisSpec::Matern { spec: ms, .. } = &mut term.basis {
+                ms.length_scale.set_resolved(scale * (-psi).exp());
+            }
+            // Moving the length scale moves the term's design, and a frozen parametric
+            // residualization chart's row-space correction with it; the canonical setter
+            // (`set_spatial_length_scale`) marks it stale so the rebuild re-derives it on
+            // this design. Replaying the base ψ's correction here would difference
+            // `X(ψ)·T − C·R(ψ₀)` instead of the design the analytic derivatives describe.
+            if psi != 0.0
+                && let Some(chart) = term.frozen_parametric_residualization.as_mut()
+            {
+                chart.correction_is_stale = true;
+            }
         }
         let design = build_term_collection_design(data.view(), &spec).expect("design");
         let slope_psi = build_block_spatial_psi_derivatives(data.view(), &spec, &design)
             .expect("psi deriv")
             .expect("psi deriv rows");
-        let hyper_layout =
-            bms_test_design_hyper_layout(vec![Vec::new(), slope_psi], array![psi_offset]);
+        assert_eq!(slope_psi.len(), 2, "one coordinate for each length scale");
+        let hyper_layout = bms_test_design_hyper_layout(
+            vec![Vec::new(), slope_psi],
+            Array1::from(offset.to_vec()),
+        );
         let marginal_mat =
             Array2::from_shape_fn((n, 2), |(r, c)| if c == 0 { 1.0 } else { marginal_cov[r] });
         let marginal_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
@@ -2525,73 +2537,55 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
             .expect("ws")
             .expect("ws some");
         let total = p_log + 2;
-        let hpsi = {
-            let t = ws.first_order_terms(0).expect("fo").expect("fo some");
-            match t.hessian_psi_operator.as_ref() {
+        let first = [0, 1].map(|i| {
+            let terms = ws.first_order_terms(i).expect("fo").expect("fo some");
+            match terms.hessian_psi_operator.as_ref() {
                 Some(op) => op.mul_mat(&Array2::<f64>::eye(total)),
-                None => t.hessian_psi.clone(),
+                None => terms.hessian_psi.clone(),
             }
-        };
-        let second = if want_second {
-            let dense = |dr: &gam_problem::DriftDerivResult| match dr {
+        });
+        (first, ws)
+    };
+
+    let fro = |m: &Array2<f64>| m.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let eps = 1e-5;
+    let (_, workspace) = at([0.0; 2]);
+    for j in 0..2 {
+        let along = [0, 1].map(|k| if k == j { 1.0 } else { 0.0 });
+        let (plus, _) = at(along.map(|v| eps * v));
+        let (minus, _) = at(along.map(|v| -eps * v));
+        let contracted = workspace
+            .second_order_terms_contracted(&along)
+            .expect("so")
+            .expect("so some");
+        for i in 0..2 {
+            let expected = (&plus[i] - &minus[i]).mapv(|v| v / (2.0 * eps));
+            let contracted = match &contracted.hessian[i] {
                 gam_problem::DriftDerivResult::Operator(op) => op.to_dense(),
                 gam_problem::DriftDerivResult::Dense(m) => m.clone(),
             };
-            let contracted = dense(
-                &ws.second_order_terms_contracted(&[1.0])
-                    .expect("so")
-                    .expect("so some")
-                    .hessian[0],
-            );
-            let pair = ws
-                .second_order_terms(0, 0)
+            let terms = workspace
+                .second_order_terms(i, j)
                 .expect("pair")
                 .expect("pair some");
-            let pair_dense = pair
+            let pair = terms
                 .hessian_psi_psi_operator
                 .as_ref()
                 .map(|op| op.to_dense())
-                .unwrap_or(pair.hessian_psi_psi);
-            Some((contracted, pair_dense))
-        } else {
-            None
-        };
-        (hpsi, second)
-    };
-
-    let eps = 1e-5;
-    let (_hpsi0, second) = build_at(0.0, true);
-    let (contracted, pair) = second.expect("second-order at 0");
-    let (hpsip, _) = build_at(eps, false);
-    let (hpsim, _) = build_at(-eps, false);
-    let true_second = (&hpsip - &hpsim).mapv(|v| v / (2.0 * eps));
-
-    let fro = |m: &Array2<f64>| m.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let reldiff = |a: &Array2<f64>, b: &Array2<f64>| fro(&(a - b)) / (1.0 + fro(b));
-    // The true `∂²_ψH` here is O(0.9) Frobenius with substantial cross-block and
-    // off-diagonal mass; the pre-fix analytic dropped that to ~0.51 (reldiff
-    // 0.53). Both analytic paths must now track the FD ground truth.
-    assert!(
-        fro(&true_second) > 0.3,
-        "FD ∂²_ψH must be non-degenerate (fro {:.4})",
-        fro(&true_second)
-    );
-    let rd_contracted = reldiff(&contracted, &true_second);
-    let rd_pair = reldiff(&pair, &true_second);
-    assert!(
-        rd_contracted < 2e-4,
-        "#740 contracted ∂²_ψH diverged from centered FD of ∂_ψH: reldiff {rd_contracted:.3e} \
-         (fro analytic {:.5} vs FD {:.5})",
-        fro(&contracted),
-        fro(&true_second)
-    );
-    assert!(
-        rd_pair < 2e-4,
-        "per-pair ∂²_ψH diverged from centered FD of ∂_ψH: reldiff {rd_pair:.3e} \
-         (fro analytic {:.5} vs FD {:.5})",
-        fro(&pair),
-        fro(&true_second)
-    );
+                .unwrap_or(terms.hessian_psi_psi);
+            let size = fro(&expected);
+            assert!(size > 1e-2, "∂²H/∂ψ{i}∂ψ{j} must not vanish here: norm {size:.3e}");
+            for (path, actual) in [("contracted", &contracted), ("per pair", &pair)] {
+                let gap = fro(&(actual - &expected)) / (1.0 + size);
+                assert!(
+                    gap < 2e-4,
+                    "{path} ∂²H/∂ψ{i}∂ψ{j} is {gap:.3e} from the central difference of ∂H/∂ψ{i} \
+                     (norms {:.5} and {size:.5})",
+                    fro(actual)
+                );
+            }
+        }
+    }
 }
 
 /// #740 (option B): the INDEPENDENT ground-truth gate — the analytic outer
