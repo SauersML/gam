@@ -721,7 +721,7 @@ fn second_correction_traces(
                     ),
                 });
             }
-            Ok(Some(traces))
+            Ok(Some(traces.to_vec()))
         },
     )
 }

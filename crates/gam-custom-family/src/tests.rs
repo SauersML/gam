@@ -231,6 +231,7 @@ pub(crate) fn batched_outer_gradient_override_rejected_when_jeffreys_curvature_i
 
 use approx::assert_relative_eq;
 use faer::sparse::{SparseColMat, Triplet};
+use gam_linalg::faer_ndarray::fast_av;
 use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, Array2, array};
 
