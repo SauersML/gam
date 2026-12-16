@@ -20,6 +20,7 @@ use super::predictor::EventHistoryPredictor;
 use super::marginal::{Evaluation, SubjectInputs, subject_marginal};
 use super::window::WindowSpec;
 use super::preserve::{ReferenceGrid, ReferenceStrata, killing_masks, stratum_normalisers};
+use gam_runtime::test_support::install_diagnostic_logger;
 use gam_problem::custom_family::BlockwiseFitOptions;
 use gam_problem::ParameterBlockState;
 use gam_math::jet_scalar::{OneSeed, TwoSeed};
@@ -1118,7 +1119,7 @@ fn family_joint_hessian_matches_finite_differences_of_its_gradient() {
 
 #[test]
 fn fit_recovers_the_covariate_effect_and_a_positive_shared_risk_loading() {
-    install_test_logger();
+    install_diagnostic_logger();
     let started = std::time::Instant::now();
     let mut cohort = simulate_cohort(80, 6.0, -0.8, 0.5, 1.0, 0.4, 7);
     let mut spec = EventHistorySpec::new(vec![linear_spec()]);
@@ -1289,29 +1290,6 @@ fn emit(line: &str) {
     }
 }
 
-/// A stdout logger for tests that watch the outer solve, installed once.
-struct StdoutLogger;
-
-impl log::Log for StdoutLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::max_level()
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            emit(&record.args().to_string());
-        }
-    }
-    fn flush(&self) {}
-}
-
-static STDOUT_LOGGER: StdoutLogger = StdoutLogger;
-
-fn install_test_logger() {
-    if log::set_logger(&STDOUT_LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Debug);
-    }
-}
-
 #[test]
 fn formula_right_hand_side_resolves_against_the_node_columns() {
     let mut cohort = simulate_cohort(4, 3.0, -0.5, 0.4, 0.0, 0.5, 5);
@@ -1384,7 +1362,7 @@ fn a_basis_built_differently_from_its_formula_is_recorded_per_mark_4002() {
 
 #[test]
 fn a_cohort_without_shared_risk_grows_no_atom() {
-    install_test_logger();
+    install_diagnostic_logger();
     let mut cohort = simulate_cohort(80, 6.0, -0.8, 0.5, 0.0, 0.4, 3);
     let mut spec = EventHistorySpec::new(vec![linear_spec()]);
     spec.gauss_hermite_order = 11;
@@ -1428,7 +1406,7 @@ fn a_cohort_without_shared_risk_grows_no_atom() {
 /// its own posterior uncertainty of the truth.
 #[test]
 fn a_multi_mark_rank_two_cohort_does_not_run_away() {
-    install_test_logger();
+    install_diagnostic_logger();
     let truth = array![[0.9, 0.0], [0.6, 0.5], [0.0, 0.8], [0.3, 0.0]];
     let (mut cohort, _) = simulate_latent_cohort(
         150,
@@ -1581,7 +1559,7 @@ fn a_multi_mark_rank_two_cohort_does_not_run_away() {
 /// is the prior's narrowed by the history.
 #[test]
 fn the_smoothed_latent_state_tracks_the_simulated_path() {
-    install_test_logger();
+    install_diagnostic_logger();
     let (mut cohort, paths) = simulate_latent_cohort(
         80,
         6.0,
@@ -2662,7 +2640,7 @@ fn fitted_score_slope(fit: &EventHistoryFit, times: &[f64]) -> Vec<f64> {
 /// recovered as a decline; a score carrying nothing collapses to zero.
 #[test]
 fn an_observed_score_enters_as_a_penalised_slope_surface() {
-    install_test_logger();
+    install_diagnostic_logger();
     let times = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5];
     let formula = "s(time, by=g)";
     let truth = |t: f64| 1.0 - 0.15 * t;
@@ -2749,7 +2727,7 @@ fn an_observed_score_enters_as_a_penalised_slope_surface() {
 /// the third against the second. No weight between the tiers is chosen.
 #[test]
 fn forecast_tiers_population_score_and_history_are_one_model_conditioned_on_more() {
-    install_test_logger();
+    install_diagnostic_logger();
     // Forty subjects: the tiers' ordering is a statement about one fitted
     // model, and the fit is now two solves per rank plus the certificate.
     let mut cohort = simulate_cohort(40, 6.0, -0.8, 0.5, 1.0, 0.4, 5);
@@ -2909,7 +2887,7 @@ fn competing_risks_cohort(seed: u64) -> EventHistoryCohort {
 
 #[test]
 fn terminal_forecasts_match_the_constant_hazard_solution() {
-    install_test_logger();
+    install_diagnostic_logger();
     // The identity this asserts is the closed-form maximiser of the
     // rank-zero model, so the cohort has to be one the evidence does not buy
     // a latent direction on: the rank is the evidence's verdict, not a
@@ -3107,7 +3085,7 @@ fn oracle_rounding(value: f64, depth: usize) -> f64 {
 
 #[test]
 fn a_long_forecast_window_keeps_survival_and_terminal_incidence_summing_to_one() {
-    install_test_logger();
+    install_diagnostic_logger();
     let (cohort, fit, rates) = constant_hazard_fit();
     let predictor = at_the_fit(&fit, &cohort);
     let total_terminal = rates[0] + rates[1];
@@ -3158,7 +3136,7 @@ fn a_long_forecast_window_keeps_survival_and_terminal_incidence_summing_to_one()
 
 #[test]
 fn reporting_horizons_do_not_change_an_existing_forecast() {
-    install_test_logger();
+    install_diagnostic_logger();
     let (cohort, fit, rates) = constant_hazard_fit();
     let predictor = at_the_fit(&fit, &cohort);
     let total_terminal = rates[0] + rates[1];
@@ -3206,7 +3184,7 @@ fn reporting_horizons_do_not_change_an_existing_forecast() {
 
 #[test]
 fn constant_hazard_forecasts_are_exact_at_every_horizon() {
-    install_test_logger();
+    install_diagnostic_logger();
     let (cohort, fit, rates) = constant_hazard_fit();
     let predictor = at_the_fit(&fit, &cohort);
     let total_terminal = rates[0] + rates[1];
@@ -3309,7 +3287,7 @@ fn a_coefficient_in_small_units_keeps_its_posterior_direction() {
 /// `t λ = 1`, and both sides are read.
 #[test]
 fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
-    install_test_logger();
+    install_diagnostic_logger();
     let (cohort, fit, rates) = constant_hazard_fit();
     let mut predictor = predictor_of(&fit, &cohort);
     let width = predictor.coefficients().len();
@@ -3378,7 +3356,7 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
 /// every posterior draw evolves the rebuilt population.
 #[test]
 fn a_saved_predictor_forecasts_what_its_fit_forecasts_2966() {
-    install_test_logger();
+    install_diagnostic_logger();
     // The reference grid has to span every horizon below: the fixture's
     // integrated terminal hazard of two lands near nine, so the grid runs to
     // sixteen.
@@ -3457,7 +3435,7 @@ fn a_saved_predictor_forecasts_what_its_fit_forecasts_2966() {
 /// disagree is refused, typed, and never migrated (gam#2966).
 #[test]
 fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
-    install_test_logger();
+    install_diagnostic_logger();
     let (cohort, fit, _) = constant_hazard_fit();
     let text = EventHistoryPredictor::of(&fit, &cohort)
         .expect("a predictor of the fit")
@@ -3493,7 +3471,7 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
 #[test]
 fn forecast_probabilities_are_coherent_under_a_latent_state() {
 
-    install_test_logger();
+    install_diagnostic_logger();
     // The loadings are large enough that the evidence buys the direction:
     // the rank is no longer a setting, so a fixture that means to exercise a
     // latent state has to carry one the criterion will pay for.
@@ -3978,7 +3956,7 @@ fn a_sampled_profile_normalises_its_prior_by_its_own_rule() {
 
 #[test]
 fn a_censored_tail_is_a_spell_and_the_distance_is_read_off_the_kaplan_meier_curve() {
-    install_test_logger();
+    install_diagnostic_logger();
     // One terminal mark with a constant hazard, observed over a follow-up
     // short against it: most subjects are censored. Under the fitted model
     // the event PITs alone are uniform on `[0, 1 − e^{−λc}]`, not on
@@ -4094,7 +4072,7 @@ fn the_pit_distance_is_the_kaplan_meier_gap_and_reduces_to_kolmogorov_smirnov_wi
 
 #[test]
 fn a_prefix_forecast_sees_only_what_was_known_at_the_cutoff() {
-    install_test_logger();
+    install_diagnostic_logger();
     let mut cohort = competing_risks_cohort(64);
     let spec = EventHistorySpec::new(vec![intercept_only_spec()]);
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
@@ -4222,7 +4200,7 @@ fn a_prefix_forecast_sees_only_what_was_known_at_the_cutoff() {
 
 #[test]
 fn per_mark_formulas_give_each_mark_its_own_terms() {
-    install_test_logger();
+    install_diagnostic_logger();
     let mut cohort = competing_risks_cohort(65);
     let fit = fit_event_history_formulas(
         &mut cohort,
@@ -4276,7 +4254,7 @@ fn static_frailty_reference(eta0: f64, loading: f64, times: &[f64]) -> (Vec<f64>
 
 #[test]
 fn the_risk_set_normaliser_matches_an_independent_quadrature_of_the_population() {
-    install_test_logger();
+    install_diagnostic_logger();
     // A single first-occurrence mark, a static frailty, a constant baseline:
     // the case an independent one-dimensional quadrature settles exactly.
     let eta0_value = -1.2_f64;
@@ -4438,7 +4416,7 @@ fn every_mark_kind_gets_the_risk_set_its_kind_defines() {
 
 #[test]
 fn a_risk_set_centred_fit_reads_its_baseline_as_the_marginal_incidence() {
-    install_test_logger();
+    install_diagnostic_logger();
     // Two first-occurrence marks sharing one frailty. Two of them, because a
     // frailty is identified across marks: in a single-mark cohort its only
     // signature is a marginal rate that falls with time, which a baseline
@@ -4812,7 +4790,7 @@ fn reference_midpoint_derivative_channels_converge_with_the_value_2627() {
 /// Everything is printed before anything is asserted.
 #[test]
 fn a_certified_rank_is_the_admitted_candidate_2627() {
-    install_test_logger();
+    install_diagnostic_logger();
     let loadings = [1.4, 1.1, 1.2];
     let rate = 0.5;
     let cohort = simulate_marked_cohort(
@@ -5418,7 +5396,7 @@ fn assert_covered(label: &str, f: &super::forecast::Forecast, i: usize, h: f64, 
 
 #[test]
 fn a_static_factor_forecast_is_covered_by_its_reported_error() {
-    install_test_logger();
+    install_diagnostic_logger();
     let loadings = [0.8, -0.5, 0.6];
     let (cohort, fit, rates) = constant_hazard_fit();
     let mut predictor = at_the_fit(&fit, &cohort);
@@ -5436,7 +5414,7 @@ fn a_static_factor_forecast_is_covered_by_its_reported_error() {
 /// moving factor is refined until its reported error is `√ε` and covers it.
 #[test]
 fn a_dynamic_factor_forecast_is_covered_by_its_reported_error() {
-    install_test_logger();
+    install_diagnostic_logger();
     let loadings = [0.8, -0.5, 0.6];
     for order in [9, 17] {
         let (cohort, fit, rates) = constant_hazard_fit_at(order);
@@ -5460,7 +5438,7 @@ fn a_dynamic_factor_forecast_is_covered_by_its_reported_error() {
 /// the oracle's, and the window after its exit is covered as the prior's is.
 #[test]
 fn a_history_conditioned_static_factor_forecast_is_covered_by_its_reported_error() {
-    install_test_logger();
+    install_diagnostic_logger();
     let loadings = [0.8, -0.5, 0.6];
     let (cohort, fit, rates) = constant_hazard_fit();
     let mut predictor = at_the_fit(&fit, &cohort);
@@ -5581,7 +5559,7 @@ fn kinked_exposure(times: &[f64], values: &[f64], h: f64) -> (f64, f64) {
 /// ([`kinked_exposure`]); the fitted rates are exact inputs to both routes.
 #[test]
 fn a_centred_forecast_across_its_reference_grid_matches_its_closed_form() {
-    install_test_logger();
+    install_diagnostic_logger();
     let times = [0.0, 0.7, 1.9, 3.1, 6.0];
     let values = [0.0, 0.4, -0.3, 0.2, 0.0];
     let (cohort, fit, rates) = kinked_constant_hazard_fit(&times, &values);
