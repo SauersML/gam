@@ -392,7 +392,8 @@ fn a_real_ridged_linear_slope_is_detected() {
 fn residual(basis: &[Array1<f64>], column: &Array1<f64>) -> Array1<f64> {
     let mut left = column.clone();
     for q in basis.iter().chain(basis) {
-        left.scaled_add(-q.dot(&left), q);
+        let along = q.dot(&left);
+        left.scaled_add(-along, q);
     }
     left
 }

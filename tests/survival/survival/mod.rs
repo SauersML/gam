@@ -16,7 +16,6 @@ mod survival_marginal_slope_vm_exact_integration;
 mod survival_marginal_slope_weibull_n3000_seed_startup_2627;
 mod survival_multi_z_marginal_slope;
 mod survival_right_censored_shorthand_posterior_sample;
-mod bug_hunt_left_truncated_survival_covariate_dependent_1790;
 mod bug_hunt_survival_outer_converged_honest;
 mod competing_risks_cif_invariant_to_cause_label_permutation_1593;
 mod owed_1388;

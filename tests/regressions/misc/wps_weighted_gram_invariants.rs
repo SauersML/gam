@@ -36,6 +36,7 @@ fn penalized_hessian_times_influence_equals_weighted_gram() {
         let fit = &fit.fit;
         let hessian = fit.saved_frame_penalized_hessian().expect("a frame").expect("a Hessian");
         let gram = fit.saved_frame_weighted_gram().expect("a frame").expect("a Gram matrix");
+        let gram = gram.into_owned();
         let influence =
             fit.coefficient_influence().unwrap_or_else(|| panic!("{what}: no influence"));
         let scale = largest(&gram).max(1.0);

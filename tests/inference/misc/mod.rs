@@ -8,6 +8,7 @@ mod margslope_smallcondition_smoke;
 mod nuts_leapfrog_identity_posterior_recovery;
 mod random_effect_recovers_group_means;
 mod riesz_functionals_contract;
+mod saved_posterior_draws;
 mod row_metric_gauge_980;
 mod uncertainty_integration;
 mod interval_coverage;
