@@ -592,6 +592,8 @@ fn weighted_cross(block: &Array2<f64>, weights: ArrayView1<'_, f64>) -> Array2<f
 pub(crate) struct PseudoInverse {
     pub(crate) inverse: Array2<f64>,
     pub(crate) rank: usize,
+    /// An eigenvalue is negative beyond the rounding of the matrix: it is no Gram.
+    pub(crate) indefinite: bool,
 }
 
 /// Moore-Penrose inverse of a symmetric positive semi-definite Gram, taken on
@@ -635,9 +637,11 @@ pub(crate) fn equilibrated_pseudo_inverse(gram: &Array2<f64>) -> Option<PseudoIn
         return Some(PseudoInverse {
             inverse: Array2::zeros((dim, dim)),
             rank: 0,
+            indefinite: eigenvalues.iter().any(|&eigenvalue| eigenvalue < 0.0),
         });
     }
     let floor = (dim as f64) * f64::EPSILON * largest;
+    let noise = crate::basis::spectral_noise_tolerance(&eigenvalues);
     let mut scaled = eigenvectors.clone();
     let mut rank = 0usize;
     for (index, &eigenvalue) in eigenvalues.iter().enumerate() {
@@ -658,7 +662,11 @@ pub(crate) fn equilibrated_pseudo_inverse(gram: &Array2<f64>) -> Option<PseudoIn
     inverse
         .iter()
         .all(|v| v.is_finite())
-        .then_some(PseudoInverse { inverse, rank })
+        .then_some(PseudoInverse {
+            inverse,
+            rank,
+            indefinite: eigenvalues.iter().any(|&eigenvalue| eigenvalue < -noise),
+        })
 }
 
 #[cfg(test)]

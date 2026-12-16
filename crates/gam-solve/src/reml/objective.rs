@@ -1879,10 +1879,11 @@ impl<'a> RemlState<'a> {
         // `reml::laml_logdet` builds the complete operator from this root
         // instead of from the assembled matrix's spectrum, whose error is
         // `O(ε·κ(H))` — the residual noise that stalls the outer line search
-        // once one λ has run away. It verifies for itself that the root
-        // reproduces the caller's `H`, and declines otherwise, so a Firth term,
-        // an active-constraint projection or a frame mismatch keeps the
-        // assembled value rather than silently getting the wrong one.
+        // once one λ has run away. It checks that the root reproduces the
+        // caller's `H` to the roundoff of the assembled sum and declines
+        // otherwise, so an active-constraint projection or a frame mismatch
+        // keeps the assembled value. That roundoff grows with λ and can hide a
+        // Jeffreys term, so a Firth fit does not ask for the root.
         let root_lambdas: Vec<f64> = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
         let root_penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
         let root_inputs = super::laml_logdet::HessianRootInputs {

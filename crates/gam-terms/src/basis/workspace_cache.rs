@@ -687,9 +687,6 @@ pub(crate) fn validate_lat_lon_matrix(
             data.ncols()
         );
     }
-    if data.nrows() == 0 {
-        crate::bail_invalid_basis!("{context} requires at least one row");
-    }
     let (lat_lo, lat_hi, unit) = if radians {
         (
             -std::f64::consts::FRAC_PI_2,

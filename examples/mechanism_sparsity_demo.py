@@ -24,8 +24,6 @@ def main() -> None:
     penalty = gamfit.penalties.MechanismSparsityPenalty(
         [[0, 1], [2, 3]],
         weight=0.2,
-        n_eff=n,
-        target="t",
     )
     model = gamfit.fit(
         {"y": y},
@@ -35,7 +33,7 @@ def main() -> None:
         },
         penalties=[penalty],
     )
-    print(f"fit={model.summary()['family_name']} penalty={penalty.to_rust_descriptor()['kind']}")
+    print(f"fit={model.summary().family_name} penalty={penalty.to_rust_descriptor()['kind']}")
 
 
 if __name__ == "__main__":

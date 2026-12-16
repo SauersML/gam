@@ -576,6 +576,63 @@ fn certificate_certifies_kkt_stationary_railed_optimum() {
     );
 }
 
+/// A certificate at an edge states the rounding of its criterion value, as one
+/// inside does. Whoever compares two fits needs it at both.
+#[test]
+fn a_certificate_at_an_edge_states_its_values_rounding() {
+    let edge = 6.0_f64;
+    let config = OuterConfig {
+        model_domain_bounds: Some((array![-30.0, -30.0], array![edge, 30.0])),
+        problem_size: crate::rho_optimizer::OuterProblemSize {
+            n_obs: Some(100),
+            p_coefficients: Some(5),
+            information_count: None,
+        },
+        ..OuterConfig::default()
+    };
+    // Coordinate 0 follows the tail e^{-rho} up to its edge: what is left there,
+    // 2.5e-3, is below the resolution 1/(2n) = 5e-3. Coordinate 1 is at its minimum.
+    let cost = |rho: &Array1<f64>| 1.0 + (-rho[0]).exp() + 0.5 * rho[1] * rho[1];
+    let mut obj = OuterProblem::new(2)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .build_objective(
+            (),
+            move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
+            move |_: &mut (), rho: &Array1<f64>| {
+                let tail = (-rho[0]).exp();
+                Ok(OuterEval {
+                    cost: cost(rho),
+                    gradient: array![-tail, rho[1]],
+                    hessian: HessianValue::Dense(array![[tail, 0.0], [0.0, 1.0]]),
+                    inner_beta_hint: Some(array![tail, 0.0]),
+                })
+            },
+            None::<fn(&mut ())>,
+            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+        );
+    let mut result = OuterResult::new(
+        array![edge, 0.0],
+        0.0,
+        1,
+        true,
+        OuterPlan {
+            solver: Solver::Bfgs,
+            hessian_source: HessianSource::BfgsApprox,
+        },
+    );
+    let certificate = certify_outer_optimality(&mut obj, &config, "edge-band", &mut result)
+        .expect("a settled tail at its edge certifies");
+    assert_eq!(
+        certificate.stationarity.rails().len(),
+        1,
+        "the tail itself must be certified: {}",
+        certificate.summary(),
+    );
+    let band = certificate.value_band.expect("the value's rounding is stated");
+    assert!(band > 0.0 && band < 1.0e-12, "rounding of a value near 1: {band:e}");
+}
+
 /// #2392 active-set reduction: when a coordinate is railed at the ρ box with a
 /// genuine (KKT-pinned) tail but the INTERIOR is not stationary, the refused
 /// certificate publishes an `active_set_reseed` that FREEZES the railed
@@ -747,9 +804,8 @@ fn active_set_reduction_leaves_an_inward_railed_coordinate_free_2454() {
 /// `V(ρ) = A(-q + q²/2)`, `q = exp(ρ★ − ρ)`, has its unique minimum at
 /// `ρ★ = 12`. At the upper rail its clean exponential band has positive
 /// gradient, so descent points inward and the upper rail is provably wrong.
-/// The detector used to be accidentally nested under `Some(H)`, making this
-/// evidence unusable for gradient-only BFGS objectives even though neither the
-/// pencil-constant sign nor its drift band requires curvature.
+/// The evidence must not need a Hessian: a gradient-only BFGS objective can rail
+/// on the wrong side too.
 #[test]
 fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
     const AMPLITUDE: f64 = 1.0e4;
@@ -798,9 +854,10 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
         .result
         .wrong_rail_reseed
         .expect("first-order clean-tail evidence must publish an inward pull-back");
+    // The reseed is the lowest state of the walk inward, which may lie past the minimum.
     assert!(
-        reseed[0] < 29.9 && reseed[0] > RHO_STAR,
-        "pull-back should leave the rail inside the informative descent band: {reseed:?}",
+        reseed[0] < 29.9 && cost(&reseed) < 0.1 * cost(&array![RHO_STAR]),
+        "the reseed must leave the rail for a state near the minimum: {reseed:?}",
     );
 
     // Exercise the actual outer optimizer from the published checkpoint. This

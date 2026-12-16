@@ -1395,26 +1395,6 @@ pub(crate) fn factor_one_row_result(
     }
 }
 
-pub(crate) fn manifold_mode_fingerprint(latent: &LatentCoordValues) -> u64 {
-    let manifold = latent.manifold();
-    if manifold.is_euclidean() {
-        return EUCLIDEAN_MANIFOLD_MODE_FINGERPRINT;
-    }
-
-    let mut hasher = Fingerprinter::new();
-    hasher.write_str("arrow-schur-manifold-mode-v1");
-    hasher.write_usize(latent.n_obs());
-    hasher.write_usize(latent.latent_dim());
-    write_latent_manifold(&mut hasher, manifold);
-    let mut metric_weights = Vec::new();
-    append_latent_metric_weights(&mut metric_weights, manifold);
-    hasher.write_usize(metric_weights.len());
-    for weight in metric_weights {
-        hasher.write_f64(weight);
-    }
-    hasher.finish_u64()
-}
-
 pub(crate) fn row_hessian_fingerprint_for_system(sys: &ArrowSchurSystem) -> u64 {
     let mut hasher = Fingerprinter::new();
     hasher.write_str("arrow-schur-row-hessian-v2");
@@ -1511,73 +1491,4 @@ pub(crate) fn combine_row_and_registry_fingerprints(row: u64, registry: u64) -> 
     hasher.write_u64(row);
     hasher.write_u64(registry);
     hasher.finish_u64()
-}
-
-pub(crate) fn write_latent_manifold(hasher: &mut Fingerprinter, manifold: &LatentManifold) {
-    match manifold {
-        LatentManifold::Euclidean => {
-            hasher.write_str("euclidean");
-        }
-        LatentManifold::Circle { period } => {
-            hasher.write_str("circle");
-            hasher.write_f64(*period);
-        }
-        LatentManifold::Sphere { dim } => {
-            hasher.write_str("sphere");
-            hasher.write_usize(*dim);
-        }
-        LatentManifold::Interval { lo, hi } => {
-            hasher.write_str("interval");
-            hasher.write_f64(*lo);
-            hasher.write_f64(*hi);
-        }
-        LatentManifold::Product(parts) => {
-            hasher.write_str("product");
-            hasher.write_usize(parts.len());
-            for part in parts {
-                write_latent_manifold(hasher, part);
-            }
-        }
-        LatentManifold::ProductWithMetric { manifolds, weights } => {
-            hasher.write_str("product-with-metric");
-            hasher.write_usize(manifolds.len());
-            for part in manifolds {
-                write_latent_manifold(hasher, part);
-            }
-            hasher.write_usize(weights.len());
-            for weight in weights {
-                hasher.write_f64(*weight);
-            }
-        }
-    }
-}
-
-pub(crate) fn append_latent_metric_weights(out: &mut Vec<f64>, manifold: &LatentManifold) {
-    match manifold {
-        LatentManifold::Euclidean => out.push(1.0),
-        LatentManifold::Circle { period } => {
-            out.push(1.0 / (period * period));
-        }
-        LatentManifold::Sphere { dim } => {
-            let scale = std::f64::consts::PI;
-            for _ in 0..*dim {
-                out.push(1.0 / (scale * scale));
-            }
-        }
-        LatentManifold::Interval { lo, hi } => {
-            let scale = hi - lo;
-            out.push(1.0 / (scale * scale));
-        }
-        LatentManifold::Product(parts) => {
-            for part in parts {
-                append_latent_metric_weights(out, part);
-            }
-        }
-        LatentManifold::ProductWithMetric {
-            manifolds: _,
-            weights,
-        } => {
-            out.extend(weights.iter().copied());
-        }
-    }
 }

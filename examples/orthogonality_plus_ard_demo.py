@@ -22,8 +22,8 @@ def main() -> None:
         formula="y ~ s(t, bs='duchon', centers=32)",
         latents={"t": gamfit.smooth.LatentCoord(n=n, d=d, init=t0)},
         penalties=[
-            gamfit.penalties.OrthogonalityPenalty(weight=1.0, n_eff=n, target="t"),
-            gamfit.penalties.ARDPenalty(target="t"),
+            gamfit.penalties.OrthogonalityPenalty(weight=1.0),
+            gamfit.penalties.ARDPenalty(),
         ],
     )
     print(f"fit orthogonality+ARD latent GAM: n={n}, d={d}")
