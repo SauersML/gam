@@ -688,7 +688,8 @@ pub struct SparseFactorPlan {
 
 impl SparseFactorPlan {
     pub fn new(h: &SparseColMat<usize, f64>) -> Result<Self, LinalgError> {
-        plan_canonical_upper(&canonicalize_sparse_symmetric_upper(h)?)
+        let h_upper = canonicalize_sparse_symmetric_upper(h)?;
+        plan_canonical_upper(&h_upper)
     }
 
     /// `nnz(L)`, the diagonal included.
