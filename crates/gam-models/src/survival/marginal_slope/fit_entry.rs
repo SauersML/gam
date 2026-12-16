@@ -1399,9 +1399,17 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             hints_mut.marginal_beta.is_some(),
             hints_mut.slope_beta.is_some(),
         ];
+        // A fresh fit starts at the pooled baseline where the data have one, else at the pilot.
+        let baseline =
+            pooled_baseline_start(&spec, &marginal_design).map_err(FitFailure::numerical)?;
+        let baseline_slope = Array1::<f64>::zeros(slope_design.design.ncols());
+        let start = match &baseline {
+            Some([time, marginal]) => [time, marginal, &baseline_slope],
+            None => [&pilot_time_beta, &pilot_marginal_beta, &pilot_slope_beta],
+        };
         let [time_installed, marginal_installed, slope_installed] = seed_uncarried_blocks(
             &mut hints_mut,
-            [&pilot_time_beta, &pilot_marginal_beta, &pilot_slope_beta],
+            start,
             [
                 spec.time_block.design_exit.ncols(),
                 marginal_design.design.ncols(),
@@ -1409,18 +1417,19 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
             ],
         );
         log::debug!(
-            "[survival-marginal-slope/pilot] #2627 location warm start: \
+            "[survival-marginal-slope/start] pooled baseline={}, \
              time_installed={time_installed} (len={} vs design_exit={}), \
              marginal_installed={marginal_installed} (len={} vs marginal={}), \
              slope_installed={slope_installed}, \
              re-solve carries [time, marginal, slope]={carried:?}, \
              |time_beta|_inf={:.6e}, |marginal_beta|_inf={:.6e}",
-            pilot_time_beta.len(),
+            baseline.is_some(),
+            start[0].len(),
             spec.time_block.design_exit.ncols(),
-            pilot_marginal_beta.len(),
+            start[1].len(),
             marginal_design.design.ncols(),
-            pilot_time_beta.iter().fold(0.0_f64, |a, v| a.max(v.abs())),
-            pilot_marginal_beta
+            start[0].iter().fold(0.0_f64, |a, v| a.max(v.abs())),
+            start[1]
                 .iter()
                 .fold(0.0_f64, |a, v| a.max(v.abs())),
         );
