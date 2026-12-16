@@ -255,7 +255,7 @@ pub fn fit_shared_tangent_reml(
             // cap refused every such fit. The engine's own band certifies the
             // point at the criterion's resolution, and the output-rotation
             // equivariance the requirement was meant to protect holds there
-            // (`shared_tangent_fit_is_output_rotation_equivariant`).
+            // (`formula_shared_tangent_fit_preserves_output_rotations_2627`).
             .with_disable_fixed_point(true);
         if let Some(initial) = initial_log_lambdas.as_ref() {
             problem = problem.with_initial_rho(Array1::from_iter(

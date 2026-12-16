@@ -350,7 +350,9 @@ class Model:
         the two coincide exactly.
 
         ``mean_plugin`` is always exactly
-        ``link^{-1}(linear_predictor_plugin)``. For Gaussian / identity-link
+        ``link^{-1}(linear_predictor_plugin)``. A shape-constrained fit
+        publishes the posterior mean of its coefficients as ``beta_hat``, not
+        the most likely ones. For Gaussian / identity-link
         GLMs all three explicit estimands are numerically identical. For a
         curved inverse link, ``posterior_mean`` generally differs from
         ``mean_plugin`` by Jensen's term. The names intentionally expose that

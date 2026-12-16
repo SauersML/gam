@@ -15,7 +15,7 @@
 use gam_data::{ColumnKindTag, EncodedDataset, SchemaColumn};
 use gam_geometry::response_geometry::{ResponseManifold, exp_map, fit_response_curvature, log_map};
 use gam_models::fit_orchestration::{
-    FitConfig, FitRequest, WorkflowError, drop_zero_weight_rows, materialize,
+    FitConfig, WorkflowError, drop_zero_weight_rows,
 };
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
@@ -103,8 +103,6 @@ pub struct ResponseCurvatureSummary {
 /// The joint tangent REML fit's reported quantities.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SharedTangentFitReport {
-    #[serde(default = "ok_status")]
-    pub status: String,
     pub reml_score: f64,
     /// Shared per-smooth smoothing parameters.
     pub lambdas: Vec<f64>,
@@ -112,10 +110,6 @@ pub struct SharedTangentFitReport {
     pub edf: Vec<f64>,
     /// The pooled isotropic residual variance, as a one-element list.
     pub sigma2: Vec<f64>,
-}
-
-fn ok_status() -> String {
-    "ok".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -217,55 +211,9 @@ fn gaussian_identity(fit_config: &FitConfig) -> FitConfig {
     config
 }
 
-/// A joint tangent REML fit on a formula's design.
-#[derive(Clone, Debug)]
-pub struct SharedTangentFormulaFit {
-    pub report: SharedTangentFitReport,
-    /// `K × D`.
-    pub coefficients: Array2<f64>,
-    /// `N × D` fitted tangent values.
-    pub fitted: Array2<f64>,
-}
-
-/// The joint tangent REML on a formula's design: one smoothing parameter per smooth,
-/// shared across every tangent coordinate, and an optional Fisher-Rao metric coupling
-/// the coordinate residuals. A fit whose criterion, coefficients or smoothing
-/// parameters are not finite reports `status = "diverged"`.
-pub fn fit_shared_tangent_formula(
-    dataset: &EncodedDataset,
-    formula: &str,
-    tangent: &Array2<f64>,
-    fit_config: &FitConfig,
-    fisher_rao_w: Option<Array3<f64>>,
-) -> Result<SharedTangentFormulaFit, ResponseGeometryError> {
-    let config = gaussian_identity(fit_config);
-    let materialized = materialize(formula, dataset, &config).map_err(|err| err.to_string())?;
-    let FitRequest::Standard(standard) = materialized.request else {
-        return Err(ResponseGeometryError::Invalid(
-            "shared-tangent Gaussian REML fitting requires a standard Gaussian formula".to_string(),
-        ));
-    };
-    if !standard.family.is_gaussian_identity() {
-        return Err(ResponseGeometryError::Invalid(
-            "shared-tangent Gaussian REML fitting requires Gaussian identity".to_string(),
-        ));
-    }
-    if standard.wiggle.is_some() {
-        return Err(ResponseGeometryError::Invalid(
-            "shared-tangent Gaussian REML fitting does not support link wiggle".to_string(),
-        ));
-    }
-    if standard.offset.iter().any(|value| value.abs() > 0.0) {
-        return Err(ResponseGeometryError::Invalid(
-            "response geometry shared REML does not support offsets".to_string(),
-        ));
-    }
-    let design = gam_terms::smooth::build_term_collection_design(standard.data.view(), &standard.spec)
-        .map_err(|err| format!("failed to build formula design matrix: {err}"))?;
-    fit_shared_tangent_design(design, tangent.clone(), (*standard.weights).clone(), fisher_rao_w)
-}
-
-/// The joint tangent REML on a realized design.
+/// The joint tangent REML on a realized design, and its `K × D` coefficients: one smoothing
+/// parameter per smooth, shared across every tangent coordinate, and an optional Fisher-Rao
+/// metric coupling the coordinate residuals.
 ///
 /// The engine consumes the design through bounded row chunks and streams the exact joint
 /// sufficient statistics, so neither the stacked `(N·D) × (K·D)` system nor the
@@ -275,7 +223,7 @@ fn fit_shared_tangent_design(
     tangent: Array2<f64>,
     weights: Array1<f64>,
     fisher_rao_w: Option<Array3<f64>>,
-) -> Result<SharedTangentFormulaFit, ResponseGeometryError> {
+) -> Result<(SharedTangentFitReport, Array2<f64>), ResponseGeometryError> {
     if design.affine_offset.iter().any(|value| *value != 0.0) {
         return Err(ResponseGeometryError::Invalid(
             "shared-tangent Gaussian REML fitting does not support non-zero smooth anchors: the \
@@ -292,20 +240,22 @@ fn fit_shared_tangent_design(
     let request =
         SharedTangentRemlRequest::new(design.design, tangent, weights, fisher_rao_w, penalties);
     let fit = fit_shared_tangent_reml(request).map_err(ResponseGeometryError::Engine)?;
-    let finite = fit.reml_score.is_finite()
-        && fit.coefficients.iter().all(|value| value.is_finite())
-        && fit.lambdas.iter().all(|value| value.is_finite());
-    Ok(SharedTangentFormulaFit {
-        report: SharedTangentFitReport {
-            status: if finite { ok_status() } else { "diverged".to_string() },
+    if !fit.reml_score.is_finite()
+        || fit.coefficients.iter().chain(&fit.lambdas).any(|value| !value.is_finite())
+    {
+        return Err(ResponseGeometryError::Invalid(
+            "the joint tangent Gaussian REML fit is not finite".to_string(),
+        ));
+    }
+    Ok((
+        SharedTangentFitReport {
             reml_score: fit.reml_score,
             lambdas: fit.lambdas.to_vec(),
             edf: fit.edf_by_penalty.to_vec(),
             sigma2: vec![fit.sigma2],
         },
-        coefficients: fit.coefficients,
-        fitted: fit.fitted,
-    })
+        fit.coefficients,
+    ))
 }
 
 /// The request-document fields a response-geometry fit cannot honour, with the name each
@@ -490,19 +440,12 @@ pub fn fit_response_geometry(
     )
     .map_err(ResponseGeometryError::Fit)?;
     let template = FittedModel::from_payload(payload);
-    let joint = fit_shared_tangent_design(
+    let (fit, coefficients) = fit_shared_tangent_design(
         design,
         tangent.select(Axis(0), &rows),
         row_weights,
         fisher.map(|metric| metric.select(Axis(0), &rows)),
     )?;
-    if joint.report.status != ok_status() {
-        return Err(ResponseGeometryError::Invalid(format!(
-            "joint tangent Gaussian REML failed with status={:?}",
-            joint.report.status
-        )));
-    }
-    let (fit, coefficients) = (joint.report, joint.coefficients);
     Ok(ResponseGeometryModel {
         response_geometry: geometry,
         response_columns: request.response_columns.clone(),
@@ -728,14 +671,99 @@ mod tests {
         gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode")
     }
 
-    fn sphere_request() -> ResponseGeometryRequest {
+    fn request(geometry: &str, columns: &[&str]) -> ResponseGeometryRequest {
         ResponseGeometryRequest {
-            geometry: "sphere".to_string(),
-            response_columns: ["y0", "y1", "y2"].map(str::to_string).to_vec(),
+            geometry: geometry.to_string(),
+            response_columns: columns.iter().map(|name| name.to_string()).collect(),
             coordinates: None,
             reference: -1,
             fisher_rao_w: None,
         }
+    }
+
+    fn sphere_request() -> ResponseGeometryRequest {
+        request("sphere", &["y0", "y1", "y2"])
+    }
+
+    fn table(headers: &[&str], rows: impl Iterator<Item = Vec<f64>>) -> EncodedDataset {
+        let records = rows
+            .map(|row| row.iter().map(|value| format!("{value:.17e}")).collect())
+            .collect();
+        let headers = headers.iter().map(|name| name.to_string()).collect();
+        gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode")
+    }
+
+    /// #381: the residual degrees of freedom of the pooled scale count the unpenalized intercept of
+    /// every tangent coordinate beside the penalized blocks. The additive log-ratio chart is flat,
+    /// so the residuals are the tangent coordinates less their prediction.
+    #[test]
+    fn the_pooled_scale_counts_the_unpenalized_columns_381() {
+        let rows = 80;
+        let dataset = table(
+            &["x", "z", "w", "p0", "p1", "p2"],
+            (0..rows).map(|row| {
+                let w = (row as f64 - 39.5) / 20.0;
+                let (x, z) = ((0.7 * w).sin() + 0.05 * w, (1.1 * w).cos() - 0.1 * w * w);
+                let noise = |rate: f64| 0.05 * (rate * row as f64).sin();
+                let first = 0.4 * x - 0.3 * z + 0.6 * (1.8 * w).sin() + noise(5.1);
+                let second = -0.2 * x + 0.5 * z + 0.4 * (2.3 * w).cos() + noise(3.7);
+                let total = first.exp() + second.exp() + 1.0;
+                vec![x, z, w, first.exp() / total, second.exp() / total, 1.0 / total]
+            }),
+        );
+        let request = request("alr", &["p0", "p1", "p2"]);
+        let model = fit_response_geometry(&dataset, "p0 ~ x + z + s(w)", &request, None)
+            .expect("the composition fit");
+        let fit = &model.fit;
+        // One smoothing parameter per penalty block, shared by both coordinates: the ridges of the
+        // two slopes, and the smooth's own blocks.
+        assert!(fit.lambdas.len() >= 3, "{:?}", fit.lambdas);
+        assert_eq!(fit.edf.len(), fit.lambdas.len());
+        assert_eq!(fit.sigma2.len(), 1);
+
+        let (tangent, _, _) = log_map(
+            dataset.values.slice(ndarray::s![.., 3..]),
+            "alr",
+            Some(model.base_point.view()),
+            None,
+            -1,
+            None,
+        )
+        .expect("the tangent coordinates");
+        let (_, fitted) = model.predict(dataset).expect("predict");
+        assert_eq!(fitted.dim(), (rows, 2));
+        let residual = (&tangent - &fitted).mapv(|value| value * value).sum();
+        let freedom = tangent.len() as f64 - 2.0 - fit.edf.iter().sum::<f64>();
+        // Without the two intercepts the scale is more than 1% smaller.
+        assert!(
+            (fit.sigma2[0] * freedom / residual - 1.0).abs() < 1.0e-6,
+            "{} against {residual} / {freedom}",
+            fit.sigma2[0]
+        );
+    }
+
+    /// #2103: a formula without a smooth has no penalty and is still fitted. An intercept alone
+    /// predicts the intrinsic mean, where the tangent coordinates average to zero.
+    #[test]
+    fn an_intercept_alone_predicts_the_intrinsic_mean_2103() {
+        let matrices = [
+            [1.5, 0.2, 0.2, 0.9],
+            [2.0, -0.3, -0.3, 1.2],
+            [0.8, 0.1, 0.1, 1.7],
+            [1.1, 0.05, 0.05, 0.6],
+            [1.9, 0.4, 0.4, 2.3],
+        ];
+        let columns = ["a", "b", "c", "d"];
+        let dataset = table(&columns, matrices.iter().map(|matrix| matrix.to_vec()));
+        let model = fit_response_geometry(&dataset, "a ~ 1", &request("spd(n=2)", &columns), None)
+            .expect("the intercept fit");
+        assert!(model.fit.lambdas.is_empty() && model.fit.edf.is_empty());
+        assert!(model.fit.sigma2[0] > 0.0);
+        let (response, tangent) = model.predict(dataset).expect("predict");
+        assert_eq!(response.dim(), (5, 4));
+        assert!(tangent.iter().all(|value| value.abs() < 1.0e-8), "{tangent}");
+        let miss = &response - &model.base_point;
+        assert!(miss.iter().all(|value| value.abs() < 1.0e-8), "{miss}");
     }
 
     /// #2899 P1 — the whole response-geometry workflow in Rust: predictions lie on the
