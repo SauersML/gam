@@ -13,7 +13,7 @@ use gam::families::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_competing_risks_survival, predict_latent_window_survival, predict_survival,
 };
-use gam::inference::model::{FittedModel, PredictModelClass};
+use gam::inference::model::{FittedFamily, FittedModel, PredictModelClass};
 use gam::inference::model_payload_builders::{
     assemble_residual_cascade_payload, fit_formula_to_payload,
 };
@@ -25,17 +25,19 @@ use gam::{FitConfig, encode_recordswith_inferred_schema};
 use ndarray::Array1;
 use std::f64::consts::TAU;
 
-const N: usize = 160;
-
 fn table() -> EncodedDataset {
+    table_of(160)
+}
+
+fn table_of(rows: usize) -> EncodedDataset {
     let mut rng = SplitMixNormalRng::new(0x5A7E_D0C5);
     let headers = [
         "x", "z", "w", "y", "binary", "count", "positive", "entry", "exit", "event", "cause",
         "kind",
     ];
-    let rows = (0..N)
+    let records = (0..rows)
         .map(|i| {
-            let x = 2.0 * (i as f64 + 0.5) / N as f64 - 1.0;
+            let x = 2.0 * (i as f64 + 0.5) / rows as f64 - 1.0;
             let z = rng.standard_normal();
             let noise = rng.standard_normal();
             let event = usize::from(i % 4 != 0);
@@ -56,14 +58,14 @@ fn table() -> EncodedDataset {
             ])
         })
         .collect();
-    encode_recordswith_inferred_schema(headers.map(str::to_string).to_vec(), rows)
+    encode_recordswith_inferred_schema(headers.map(str::to_string).to_vec(), records)
         .expect("encode the table")
 }
 
 fn prediction(model: &FittedModel, data: &EncodedDataset) -> Vec<f64> {
     let columns = data.column_map();
     let headers = model.training_headers.as_ref();
-    let zero = Array1::zeros(N);
+    let zero = Array1::zeros(data.values.nrows());
     if let Some((column, scan)) = model.saved_spline_scan().expect("spline scan") {
         return data
             .values
@@ -227,29 +229,30 @@ fn survival_marginal_slope() {
     round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, config);
 }
 
-/// The fit's cost grows with the time basis, and what is saved does not depend on its size.
-fn latent_round_trips(likelihood: &str) {
+/// A latent-binary model is saved with the layout of a latent survival model under another family,
+/// so both documents are read back from one latent survival fit. The fit is slow in its rows.
+#[test]
+fn latent_survival_and_latent_binary() {
+    let data = table_of(40);
     let config = FitConfig {
         baseline_target: "weibull".to_string(),
-        time_degree: 2,
-        time_num_internal_knots: 1,
+        weight_column: Some("w".to_string()),
         frailty: FrailtySpec::HazardMultiplier {
             scale: FrailtyScale::Fixed { sigma: 0.5 },
             loading: HazardLoading::Full,
         },
-        ..survival(likelihood)
+        ..survival("latent")
     };
-    round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, config);
-}
-
-#[test]
-fn latent_survival() {
-    latent_round_trips("latent");
-}
-
-#[test]
-fn latent_binary() {
-    latent_round_trips("latent-binary");
+    let latent = fit_formula_to_payload("Surv(entry, exit, event) ~ x".to_string(), &data, &config)
+        .expect("fit");
+    let mut binary = latent.clone();
+    binary.family_state = FittedFamily::LatentBinary { frailty: config.frailty.clone() };
+    binary.family = "latent-binary".to_string();
+    for (payload, likelihood) in [(latent, "latent"), (binary, "latent-binary")] {
+        let model = FittedModel::from_payload(payload);
+        assert_eq!(model.survival_likelihood(), Some(likelihood));
+        model_round_trips(model, PredictModelClass::Survival, &data);
+    }
 }
 
 /// A formula reaches this estimator only past the size a dense design fits in. It refines a
