@@ -117,7 +117,6 @@ impl SurvivalMarginalSlopeFamily {
         // the row scaling of `time_derivative_guard_constraints`. This check
         // uses that same scaling, so the solver and the validator call the same
         // points feasible.
-        let derivative_dense = self.design_derivative_exit.to_dense_cow();
         let mut worst_scaled_violation = 0.0_f64;
         let mut worst_row = 0usize;
         let mut worst_qd1 = f64::INFINITY;
@@ -134,29 +133,28 @@ impl SurvivalMarginalSlopeFamily {
                 }
                 .into());
             }
-            // Per-row normalization identical to the constraint builder.
-            let mut row_norm_sq = 0.0_f64;
-            for col in 0..derivative_dense.ncols() {
-                let v = derivative_dense[[row, col]];
-                row_norm_sq += v * v;
-            }
-            let row_norm = row_norm_sq.sqrt();
-            let rhs = guard - offset;
-            let scale = row_norm.max(rhs.abs()).max(1.0);
-            // Scaled violation = max(0, (guard - qd1) / scale); immovable rows
-            // contribute no constraint (the bound is then carried by the offset
-            // alone and checked at constraint-build time), so they cannot be
-            // repaired by `beta` and are excluded from the scaled metric. The
-            // predicate is the builder's own.
             let shortfall = guard - qd1;
-            if shortfall > 0.0 && !derivative_row_is_immovable(derivative_dense.row(row)) {
-                let scaled = shortfall / scale;
-                if scaled > worst_scaled_violation {
-                    worst_scaled_violation = scaled;
-                    worst_row = row;
-                    worst_qd1 = qd1;
-                    worst_scale = scale;
-                }
+            if !(shortfall > 0.0) {
+                continue;
+            }
+            let derivative_row = super::block_jacobians::design_row_block(
+                &self.design_derivative_exit,
+                row..row + 1,
+                "survival marginal-slope time derivative",
+            )?;
+            // An immovable row's bound is carried by its offset alone and checked
+            // where the constraints are built, so `beta` cannot repair it.
+            if derivative_row_is_immovable(&derivative_row) {
+                continue;
+            }
+            let row_norm = derivative_row.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let scale = row_norm.max((guard - offset).abs()).max(1.0);
+            let scaled = shortfall / scale;
+            if scaled > worst_scaled_violation {
+                worst_scaled_violation = scaled;
+                worst_row = row;
+                worst_qd1 = qd1;
+                worst_scale = scale;
             }
         }
         // A safety factor of 4 absorbs accumulation of the solver's per-row

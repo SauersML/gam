@@ -4949,9 +4949,8 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
     }
 }
 
-/// gnomon#2337: the survival dense Hessian closes its row-chunk Grams on parallel
-/// workers and adds them in chunk order, so the assembled Hessian is the same bits
-/// whatever the worker count. `n` spans three 8,192-row Gram chunks.
+/// gnomon#2337: the survival dense Hessian folds its rows over a length-only
+/// tree, so the assembled Hessian is the same bits whatever the worker count.
 #[test]
 fn survival_dense_hessian_is_bitwise_invariant_to_the_worker_count_2337() {
     use crate::row_kernel::{RowKernel, RowSet};

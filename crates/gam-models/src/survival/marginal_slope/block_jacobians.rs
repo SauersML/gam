@@ -63,10 +63,10 @@ fn scaled_channel_major_rows(
 
 /// Rows `rows` of `design` as a dense `(rows.len(), ncols)` block. A design
 /// that holds or has memoized a dense copy lends a view of it. Any other design
-/// streams this one chunk through its operator. The rigid and time-wiggle
-/// callbacks read their designs only through this helper, so an
-/// operator-backed design is never materialized whole to build a callback.
-fn design_row_block<'a>(
+/// streams this one chunk through its operator. The callbacks and
+/// the joint Hessian read their designs only through this helper, so an
+/// operator-backed design is never materialized whole.
+pub(super) fn design_row_block<'a>(
     design: &'a DesignMatrix,
     rows: std::ops::Range<usize>,
     label: &str,

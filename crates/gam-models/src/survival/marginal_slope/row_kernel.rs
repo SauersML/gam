@@ -6,6 +6,9 @@ use super::*;
 
 use gam_math::jet_scalar::JetScalar;
 
+/// One coefficient block's columns and its designs, each with the primaries it moves.
+type HessianBlock<'a> = (core::ops::Range<usize>, Vec<(Vec<usize>, &'a DesignMatrix)>);
+
 // ── RowKernel<4> implementation ───────────────────────────────────────
 
 pub(crate) struct SurvivalMarginalSlopeRowKernel<const P: usize, G: SlopeRowGeometry<P>> {
@@ -622,344 +625,41 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
             .add_pullback_primary_hessian(target, row, &self.slices, &h_arr);
     }
 
-    /// Storage-aware block assembly of the rigid survival joint Hessian.
+    /// The rigid joint Hessian `Σ_r w_r J_rᵀ H_r J_r`, block by block.
     ///
-    /// Every coefficient block is the weighted cross-product
-    ///
-    /// ```text
-    /// Σᵢ wᵢ xᵢ yᵢᵀ = Xᵀ diag(w) Y.
-    /// ```
-    ///
-    /// Every pair whose dense row panels fit the fixed working-set budget uses
-    /// bounded, row-chunked BLAS-3 Grams, irrespective of its source storage.
-    /// A sparse pair stays on the sparse-aware row-outer primitive only when
-    /// densifying both panels would exceed that budget. This decision is made
-    /// per block pair, not for the whole Hessian: sparse is a storage choice,
-    /// not a reason to force a small 800×12 derivative design through thousands
-    /// of scalar row-view updates.
-    /// Operator panels are materialized under a fixed byte budget, while
-    /// materialized designs are borrowed as zero-copy views. Every `RowSet` is
-    /// handled: the Grams run over the row set's walk positions, with each
-    /// walked row's Horvitz–Thompson weight folded into its Gram weights.
+    /// Each leaf of the row fold weighs its design rows by the primary Hessians
+    /// and closes every block with sequential matrix products, so the rows are
+    /// read once, in cache, and the result does not depend on the pool width. A
+    /// leaf holds at least as many rows as there are coefficients, so summing the
+    /// leaves costs less than forming them.
     fn hessian_dense_override(
         &self,
         rows: &crate::row_kernel::RowSet,
         row_hessians: &[[[f64; P]; P]],
     ) -> Option<Result<Array2<f64>, String>> {
-        if row_hessians.len() != self.family.n {
-            return Some(Err(format!(
-                "survival marginal-slope hessian_dense_override row-Hessian length mismatch: \
-                 got {}, expected {}",
-                row_hessians.len(),
-                self.family.n,
-            )));
-        }
-
-        let time_designs = [
-            &self.family.design_entry,
-            &self.family.design_exit,
-            &self.family.design_derivative_exit,
-        ];
-        let marginal_design = &self.family.marginal_design;
-        let slope_channels = self.slope_channels();
-        let slope_designs = slope_channels.as_slice();
-
-        Some((|| {
-            /// Design rows at walk positions `positions` of `rows`: the
-            /// contiguous full-data block under `RowSet::All`, the stored rows
-            /// gathered in walk order under a subsample.
-            fn dense_chunk<'a>(
-                design: &'a DesignMatrix,
-                rows: &crate::row_kernel::RowSet,
-                positions: std::ops::Range<usize>,
-                label: &str,
-            ) -> Result<ndarray::CowArray<'a, f64, ndarray::Ix2>, String> {
-                let (start, end) = (positions.start, positions.end);
-                match rows {
-                    crate::row_kernel::RowSet::All => match design.as_dense_ref() {
-                        Some(full) => Ok(full.slice(s![positions, ..]).into()),
-                        None => design.try_row_chunk(positions).map(Into::into).map_err(|error| {
-                            format!(
-                                "survival marginal-slope dense Hessian {label} \
-                                 try_row_chunk({start}..{end}): {error}"
-                            )
-                        }),
-                    },
-                    crate::row_kernel::RowSet::Subsample { rows: stored, .. } => {
-                        let indices = stored[positions].iter().map(|row| row.index).collect::<Vec<_>>();
-                        design.try_row_gather(&indices).map(Into::into).map_err(|error| {
-                            format!(
-                                "survival marginal-slope dense Hessian {label} \
-                                 try_row_gather over positions {start}..{end}: {error}"
-                            )
-                        })
-                    }
+        let total = self.slices.total;
+        let blocks = self.hessian_blocks();
+        let count = rows.walk_len(self.family.n);
+        let leaf = total.max(gam_linalg::pairwise_reduce::BASE_CHUNK);
+        let folded = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+            count.div_ceil(leaf),
+            leaf,
+            |leaves| {
+                let positions = leaves.start * leaf..(leaves.end * leaf).min(count);
+                self.hessian_leaf(&blocks, rows, positions, row_hessians)
+            },
+            |left, right| Ok::<_, String>(left + right),
+        );
+        Some(folded.map(|dense| {
+            let mut dense = dense.unwrap_or_else(|| Array2::zeros((total, total)));
+            for (at, (left, _)) in blocks.iter().enumerate() {
+                for (right, _) in &blocks[at + 1..] {
+                    let upper = dense.slice(s![left.clone(), right.clone()]).to_owned();
+                    dense.slice_mut(s![right.clone(), left.clone()]).assign(&upper.t());
                 }
             }
-
-            /// `target += Σ_k weights[k] · left[r_k]ᵀ right[r_k]` over the walk
-            /// positions `k` of `rows`, `r_k` the walked full-data row.
-            fn add_weighted_cross(
-                left: &DesignMatrix,
-                right: &DesignMatrix,
-                rows: &crate::row_kernel::RowSet,
-                weights: &Array1<f64>,
-                mut target: ndarray::ArrayViewMut2<'_, f64>,
-                label: &str,
-            ) -> Result<(), String> {
-                let n = weights.len();
-                if left.nrows() != right.nrows() || rows.walk_len(left.nrows()) != n {
-                    return Err(format!(
-                        "survival marginal-slope Hessian {label} row mismatch: \
-                         left={} right={} weights={n}",
-                        left.nrows(),
-                        right.nrows(),
-                    ));
-                }
-                // Storage does not determine the arithmetic schedule. A
-                // sparse panel that is small enough to fit the same bounded
-                // dense working set is materialized once per chunk and closed
-                // by BLAS-3; only an over-budget sparse pair streams row outers.
-                const PANEL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-                const MAX_CHUNK_ROWS: usize = 8_192;
-                let columns_per_row = left
-                    .ncols()
-                    .saturating_add(right.ncols())
-                    .max(1);
-                let bytes_per_row =
-                    columns_per_row.saturating_mul(std::mem::size_of::<f64>());
-                let full_panel_bytes = n.saturating_mul(bytes_per_row);
-                let sparse_requires_streaming = (left.is_sparse() || right.is_sparse())
-                    && full_panel_bytes > PANEL_BUDGET_BYTES;
-                if sparse_requires_streaming {
-                    for position in 0..n {
-                        let weight = weights[position];
-                        if weight == 0.0 {
-                            continue;
-                        }
-                        let row = rows.row_at(position).0;
-                        left.row_outer_into_view(
-                            row,
-                            right,
-                            weight,
-                            target.view_mut(),
-                        )
-                        .map_err(|error| {
-                            format!(
-                                "survival marginal-slope sparse Hessian {label} row {row}: {error}"
-                            )
-                        })?;
-                    }
-                    return Ok(());
-                }
-
-                // Bound the two simultaneous dense/operator/sparse panels. A
-                // wide pair gets shorter chunks automatically; a narrow pair
-                // gets at most 8K rows so each Gram is cache-friendly.
-                let chunk_rows = (PANEL_BUDGET_BYTES / bytes_per_row)
-                    .max(1)
-                    .min(MAX_CHUNK_ROWS);
-                // Each chunk's Gram is closed on its own worker with a
-                // sequential GEMM, then added into the target in chunk order.
-                // Issued from a serial chunk loop, every GEMM fanned out to the
-                // whole pool and the pool spent the assembly waiting at faer's
-                // barrier (gnomon#2337). The additions below keep the serial
-                // loop's order, so the assembled block is unchanged.
-                use rayon::iter::{IntoParallelIterator, ParallelIterator};
-                let starts: Vec<usize> = (0..n).step_by(chunk_rows).collect();
-                let grams = starts
-                    .into_par_iter()
-                    .map(|start| -> Result<Array2<f64>, String> {
-                        gam_problem::with_nested_parallel(|| {
-                            let end = (start + chunk_rows).min(n);
-                            let left_chunk =
-                                dense_chunk(left, rows, start..end, &format!("{label}/left"))?;
-                            let right_chunk =
-                                dense_chunk(right, rows, start..end, &format!("{label}/right"))?;
-                            let local_weights = weights.slice(s![start..end]).to_owned();
-                            Ok(gam_linalg::faer_ndarray::fast_xt_diag_y(
-                                &left_chunk,
-                                &local_weights,
-                                &right_chunk,
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                for gram in grams {
-                    target.scaled_add(1.0, &gram);
-                }
-                Ok(())
-            }
-
-            let n = row_hessians.len();
-            for (label, design) in [
-                ("time-entry", time_designs[0]),
-                ("time-exit", time_designs[1]),
-                ("time-derivative", time_designs[2]),
-                ("marginal", marginal_design),
-            ]
-            .into_iter()
-            .chain(
-                slope_designs
-                    .iter()
-                    .map(|&(_, design)| ("slope", design)),
-            ) {
-                if design.nrows() != n {
-                    return Err(format!(
-                        "survival marginal-slope dense Hessian {label} rows={} != hessians={n}",
-                        design.nrows(),
-                    ));
-                }
-            }
-            // Per walk position: the walked row's primary Hessian entry times its
-            // Horvitz–Thompson weight.
-            let weights: [[Array1<f64>; P]; P] = std::array::from_fn(|primary_a| {
-                std::array::from_fn(|primary_b| {
-                    Array1::from_iter((0..rows.walk_len(n)).map(|position| {
-                        let (row, weight) = rows.row_at(position);
-                        weight * row_hessians[row][primary_a][primary_b]
-                    }))
-                })
-            });
-            let mut dense =
-                Array2::<f64>::zeros((self.slices.total, self.slices.total));
-
-            for primary_a in 0..3 {
-                for primary_b in 0..3 {
-                    add_weighted_cross(
-                        time_designs[primary_a],
-                        time_designs[primary_b],
-                        rows,
-                        &weights[primary_a][primary_b],
-                        dense.slice_mut(s![
-                            self.slices.time.clone(),
-                            self.slices.time.clone()
-                        ]),
-                        "time/time",
-                    )?;
-                }
-            }
-
-            let mm_weight =
-                &weights[0][0] + &weights[0][1] + &weights[1][0] + &weights[1][1];
-            add_weighted_cross(
-                marginal_design,
-                marginal_design,
-                rows,
-                &mm_weight,
-                dense.slice_mut(s![
-                    self.slices.marginal.clone(),
-                    self.slices.marginal.clone()
-                ]),
-                "marginal/marginal",
-            )?;
-            for &(primary_left, design_left) in slope_designs {
-                for &(primary_right, design_right) in slope_designs {
-                    add_weighted_cross(
-                        design_left,
-                        design_right,
-                        rows,
-                        &weights[primary_left][primary_right],
-                        dense.slice_mut(s![
-                            self.slices.slope.clone(),
-                            self.slices.slope.clone()
-                        ]),
-                        "slope/slope",
-                    )?;
-                }
-                let mg_weight =
-                    &weights[PRIMARY_Q0][primary_left] + &weights[PRIMARY_Q1][primary_left];
-                add_weighted_cross(
-                    marginal_design,
-                    design_left,
-                    rows,
-                    &mg_weight,
-                    dense.slice_mut(s![
-                        self.slices.marginal.clone(),
-                        self.slices.slope.clone()
-                    ]),
-                    "marginal/slope",
-                )?;
-            }
-
-            for primary_a in 0..3 {
-                for &(primary_slope, design_slope) in slope_designs {
-                    add_weighted_cross(
-                        time_designs[primary_a],
-                        design_slope,
-                        rows,
-                        &weights[primary_a][primary_slope],
-                        dense.slice_mut(s![
-                            self.slices.time.clone(),
-                            self.slices.slope.clone()
-                        ]),
-                        "time/slope",
-                    )?;
-                }
-                let tm_weight = &weights[primary_a][0] + &weights[primary_a][1];
-                add_weighted_cross(
-                    time_designs[primary_a],
-                    marginal_design,
-                    rows,
-                    &tm_weight,
-                    dense.slice_mut(s![
-                        self.slices.time.clone(),
-                        self.slices.marginal.clone()
-                    ]),
-                    "time/marginal",
-                )?;
-            }
-
-            // Match the rigid pullback's symmetry contract: the primary
-            // Hessian is symmetric, and each off-diagonal coefficient block is
-            // assembled once then mirrored exactly.
-            for (upper_rows, upper_columns, lower_rows, lower_columns) in [
-                (
-                    self.slices.marginal.clone(),
-                    self.slices.slope.clone(),
-                    self.slices.slope.clone(),
-                    self.slices.marginal.clone(),
-                ),
-                (
-                    self.slices.time.clone(),
-                    self.slices.slope.clone(),
-                    self.slices.slope.clone(),
-                    self.slices.time.clone(),
-                ),
-                (
-                    self.slices.time.clone(),
-                    self.slices.marginal.clone(),
-                    self.slices.marginal.clone(),
-                    self.slices.time.clone(),
-                ),
-            ] {
-                let upper = dense
-                    .slice(s![upper_rows, upper_columns])
-                    .to_owned();
-                dense
-                    .slice_mut(s![lower_rows, lower_columns])
-                    .assign(&upper.t());
-            }
-
-            static HESSIAN_STORAGE_LOGGED: std::sync::Once = std::sync::Once::new();
-            HESSIAN_STORAGE_LOGGED.call_once(|| {
-                log::debug!(
-                    "[STAGE] survival marginal-slope hybrid Hessian assembly: \
-                     sparse=({},{},{},{},{}) dims=({},{},{},{},{})",
-                    time_designs[0].is_sparse(),
-                    time_designs[1].is_sparse(),
-                    time_designs[2].is_sparse(),
-                    marginal_design.is_sparse(),
-                    slope_designs.iter().any(|&(_, d)| d.is_sparse()),
-                    time_designs[0].ncols(),
-                    time_designs[1].ncols(),
-                    time_designs[2].ncols(),
-                    marginal_design.ncols(),
-                    slope_designs[0].1.ncols(),
-                );
-            });
-            Ok(dense)
-        })())
+            dense
+        }))
     }
 
     fn add_diagonal_quadratic(&self, row: usize, h: &[[f64; P]; P], diag: &mut [f64]) {
@@ -1303,6 +1003,121 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
 }
 
 impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G> {
+    /// The coefficient blocks, each with its designs and the primaries a design
+    /// moves. The block with fewer designs comes first, because a pair of blocks
+    /// costs one matrix product per design of its first block.
+    fn hessian_blocks(&self) -> [HessianBlock<'_>; 3] {
+        let family = &self.family;
+        [
+            (
+                self.slices.marginal.clone(),
+                vec![(vec![PRIMARY_Q0, PRIMARY_Q1], &family.marginal_design)],
+            ),
+            (
+                self.slices.slope.clone(),
+                self.slope_channels()
+                    .as_slice()
+                    .iter()
+                    .map(|&(primary, design)| (vec![primary], design))
+                    .collect(),
+            ),
+            (
+                self.slices.time.clone(),
+                vec![
+                    (vec![PRIMARY_Q0], &family.design_entry),
+                    (vec![PRIMARY_Q1], &family.design_exit),
+                    (vec![PRIMARY_QD1], &family.design_derivative_exit),
+                ],
+            ),
+        ]
+    }
+
+    /// The upper blocks of the joint Hessian over the walk positions `positions`.
+    fn hessian_leaf(
+        &self,
+        blocks: &[HessianBlock<'_>; 3],
+        rows: &crate::row_kernel::RowSet,
+        positions: core::ops::Range<usize>,
+        row_hessians: &[[[f64; P]; P]],
+    ) -> Result<Array2<f64>, String> {
+        // A sparse design whose dense form exceeds this adds its stored entries'
+        // outer products; every other design is read as dense rows.
+        const SPARSE_PANEL_BYTES: usize = 64 << 20;
+        let row_count = rows.walk_len(self.family.n);
+        let walked: Vec<(usize, f64)> =
+            positions.clone().map(|position| rows.row_at(position)).collect();
+        let panels = blocks
+            .iter()
+            .flat_map(|(_, members)| members)
+            .map(|&(_, design)| {
+                if design.is_sparse()
+                    && gam_runtime::resource::dense_f64_bytes(row_count, design.ncols())
+                        .is_none_or(|bytes| bytes > SPARSE_PANEL_BYTES)
+                {
+                    return Ok(None);
+                }
+                match rows {
+                    crate::row_kernel::RowSet::All => super::block_jacobians::design_row_block(
+                        design,
+                        positions.clone(),
+                        "survival marginal-slope joint Hessian",
+                    ),
+                    crate::row_kernel::RowSet::Subsample { .. } => design
+                        .try_row_gather(&walked.iter().map(|&(row, _)| row).collect::<Vec<_>>())
+                        .map(Into::into)
+                        .map_err(|error| {
+                            format!("survival marginal-slope joint Hessian: design row gather failed: {error}")
+                        }),
+                }
+                .map(Some)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let weight = |at: usize, left: &[usize], right: &[usize]| {
+            let (row, row_weight) = walked[at];
+            let entries = left.iter().map(|&a| right.iter().map(|&b| row_hessians[row][a][b]).sum::<f64>());
+            row_weight * entries.sum::<f64>()
+        };
+        let mut dense = Array2::<f64>::zeros((self.slices.total, self.slices.total));
+        let mut left_at = 0;
+        for (at, (left_columns, left_members)) in blocks.iter().enumerate() {
+            let left_panels = &panels[left_at..left_at + left_members.len()];
+            let mut right_at = left_at;
+            for (right_columns, right_members) in &blocks[at..] {
+                let right_panels = &panels[right_at..right_at + right_members.len()];
+                let mut target = dense.slice_mut(s![left_columns.clone(), right_columns.clone()]);
+                for ((left, left_design), left_panel) in left_members.iter().zip(left_panels) {
+                    let mut weighted = Array2::<f64>::zeros((walked.len(), right_columns.len()));
+                    for ((right, right_design), right_panel) in right_members.iter().zip(right_panels) {
+                        for (local, &(row, _)) in walked.iter().enumerate() {
+                            let weight = weight(local, left, right);
+                            match (left_panel, right_panel) {
+                                (Some(_), Some(panel)) => {
+                                    weighted.row_mut(local).scaled_add(weight, &panel.row(local))
+                                }
+                                _ => left_design.row_outer_into_view(
+                                    row,
+                                    right_design,
+                                    weight,
+                                    target.view_mut(),
+                                )?,
+                            }
+                        }
+                    }
+                    if let Some(panel) = left_panel {
+                        target += &gam_linalg::faer_ndarray::fast_atb_with_parallelism(
+                            panel,
+                            &weighted,
+                            faer::Par::Seq,
+                        );
+                    }
+                }
+                right_at += right_members.len();
+            }
+            left_at += left_members.len();
+        }
+        Ok(dense)
+    }
+
     /// `Σ_r Jᵀ K_r J` with `K_r = per_row(r, JWJᵀ)` and `J` the row's Jacobian.
     ///
     /// Rows run in fixed blocks, each three matrix products with the block's
