@@ -621,24 +621,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(sample_table, module)?)?;
     module.add_function(wrap_pyfunction!(affine_design_table, module)?)?;
     module.add_function(wrap_pyfunction!(affine_design_array, module)?)?;
-    module.add_function(wrap_pyfunction!(bspline_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(bspline_basis_derivative, module)?)?;
-    module.add_function(wrap_pyfunction!(periodic_spline_curve_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(basis::duchon_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(basis::duchon_penalty, module)?)?;
-    module.add_function(wrap_pyfunction!(matern_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(smoothness_penalty, module)?)?;
-    module.add_function(wrap_pyfunction!(sphere_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(sphere_basis_size, module)?)?;
-    module.add_function(wrap_pyfunction!(sphere_basis_with_centers, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        sphere_select_farthest_point_centers,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(sphere_basis_jet, module)?)?;
-    module.add_function(wrap_pyfunction!(sphere_basis_jet_with_centers, module)?)?;
-    module.add_function(wrap_pyfunction!(sphere_basis_hessian, module)?)?;
-    module.add_function(wrap_pyfunction!(resolve_basis_locations_1d, module)?)?;
+    module.add_class::<basis::PyFixedBasis>()?;
     module.add_function(wrap_pyfunction!(select_topology_table, module)?)?;
     module.add_function(wrap_pyfunction!(stack_topologies_gaussian, module)?)?;
     module.add_function(wrap_pyfunction!(stacked_predictive_mean, module)?)?;
@@ -746,8 +729,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         survival_lifted_metrics_from_predictions,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(matern_input_location_first_jet, module)?)?;
-    module.add_function(wrap_pyfunction!(matern_input_location_hessian, module)?)?;
     module.add_function(wrap_pyfunction!(diagnostics_aux_richness, module)?)?;
     module.add_function(wrap_pyfunction!(diagnostics_jacobian_sparsity, module)?)?;
     module.add_function(wrap_pyfunction!(

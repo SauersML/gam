@@ -64,6 +64,7 @@ __all__ = [
     "_EventHistoryModel",
     "_EventHistoryPredictor",
     "_FittedModel",
+    "_FixedBasis",
     "_GaussianRemlState",
     "_JointEventModel",
     "__doc__",
@@ -75,8 +76,6 @@ __all__ = [
     "auc_from_predictions",
     "basis_adequacy_json",
     "brier_from_predictions",
-    "bspline_basis",
-    "bspline_basis_derivative",
     "build_info",
     "check_payload_from_model",
     "classification_metrics",
@@ -93,8 +92,6 @@ __all__ = [
     "diagnostics_from_predictions",
     "diagnostics_jacobian_sparsity",
     "difference_smooth_rows",
-    "duchon_basis",
-    "duchon_penalty",
     "encoded_table_from_arrow",
     "encoded_table_from_columns",
     "evidence_ratio",
@@ -132,9 +129,6 @@ __all__ = [
     "manifold_exp_map_vjp",
     "manifold_log_map",
     "manifold_metric_tensor",
-    "matern_basis",
-    "matern_input_location_first_jet",
-    "matern_input_location_hessian",
     "model_debiased_functional_json",
     "model_deployment_extensions",
     "model_group_metadata",
@@ -144,7 +138,6 @@ __all__ = [
     "multinomial_smooth_significance_pyfunc",
     "multinomial_summary_text_pyfunc",
     "nagelkerke_r2_from_predictions",
-    "periodic_spline_curve_basis",
     "poincare_distance_batch",
     "poincare_exp_map_batch",
     "poincare_log_map_batch",
@@ -164,7 +157,6 @@ __all__ = [
     "predict_table_full_conformal",
     "report_html",
     "residuals_table",
-    "resolve_basis_locations_1d",
     "response_column_name",
     "response_geometry_alr",
     "response_geometry_closure",
@@ -195,15 +187,7 @@ __all__ = [
     "sklearn_fit_metadata",
     "smooth_term_lr_inference_json",
     "smoothing_parameters_from_model",
-    "smoothness_penalty",
-    "sphere_basis",
-    "sphere_basis_hessian",
-    "sphere_basis_jet",
-    "sphere_basis_jet_with_centers",
-    "sphere_basis_size",
-    "sphere_basis_with_centers",
     "sphere_frechet_mean",
-    "sphere_select_farthest_point_centers",
     "stack_topologies_gaussian",
     "stacked_predictive_mean",
     "student_t_parameters_from_model",
@@ -504,6 +488,14 @@ class _FittedModel:
     def used_device(self) -> bool: ...
 
 @final
+class _FixedBasis:
+    def __new__(cls, smooth_json: str) -> _FixedBasis: ...
+    @property
+    def columns(self) -> int: ...
+    def partials(self, points: NDArray[np.float64], order: int) -> NDArray[np.float64]: ...
+    def penalty(self) -> NDArray[np.float64]: ...
+
+@final
 class _GaussianRemlState:
     def backward(self, *, grad_lambda: float = ..., grad_coefficients: ArrayLike | None = ..., grad_fitted: ArrayLike | None = ..., grad_reml_score: float = ..., grad_edf: float = ...) -> dict[Any, Any]: ...
 
@@ -527,10 +519,6 @@ def auc_from_predictions(observed: Sequence[float], predicted_mean: Sequence[flo
 def basis_adequacy_json(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> str: ...
 
 def brier_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
-
-def bspline_basis(t: NDArray[np.float64], knots: NDArray[np.float64], degree: int = ..., periodic: bool = ...) -> NDArray[np.float64]: ...
-
-def bspline_basis_derivative(t: NDArray[np.float64], knots: NDArray[np.float64], degree: int = ..., order: int = ..., periodic: bool = ...) -> NDArray[np.float64]: ...
 
 def build_info() -> dict[Any, Any]: ...
 
@@ -563,10 +551,6 @@ def diagnostics_from_predictions(observed: Sequence[float], predicted_mean: Sequ
 def diagnostics_jacobian_sparsity(jacobians_flat: NDArray[np.float64], n_samples: int, zero_threshold: float) -> dict[Any, Any]: ...
 
 def difference_smooth_rows(model: _FittedModel, view: str, group: str | None, pairs: Sequence[tuple[str, str]] | None, n: int, level: float | None, simultaneous: bool, n_sim: int | None, seed: int | None, marginalise_random: bool, group_means: bool, template: dict[str, str] | None) -> Any: ...
-
-def duchon_basis(points: NDArray[np.float64], centers: NDArray[np.float64], order: int, m: int = ..., periods: Sequence[float | None] | None = ..., length_scale: float | None = ..., power: float | None = ...) -> NDArray[np.float64]: ...
-
-def duchon_penalty(centers: NDArray[np.float64], m: int = ..., periods: Sequence[float | None] | None = ..., length_scale: float | None = ..., power: float | None = ...) -> NDArray[np.float64]: ...
 
 def encoded_table_from_arrow(headers: Sequence[str], source: object) -> _EncodedTable: ...
 
@@ -642,12 +626,6 @@ def manifold_log_map(manifold_json: str, p_from: NDArray[np.float64], p_to: NDAr
 
 def manifold_metric_tensor(manifold_json: str, point: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
-def matern_basis(points: NDArray[np.float64], centers: NDArray[np.float64], length_scale: float = ..., nu: str = ..., aniso_log_scales: Sequence[float] | None = ...) -> NDArray[np.float64]: ...
-
-def matern_input_location_first_jet(t: NDArray[np.float64], centers: NDArray[np.float64], length_scale: float, nu: str = ..., aniso_log_scales: Sequence[float] | None = ...) -> NDArray[np.float64]: ...
-
-def matern_input_location_hessian(t: NDArray[np.float64], centers: NDArray[np.float64], length_scale: float, nu: str = ..., aniso_log_scales: Sequence[float] | None = ...) -> NDArray[np.float64]: ...
-
 def model_debiased_functional_json(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, target_spec_json: str) -> str: ...
 
 def model_deployment_extensions(model: _FittedModel) -> Any: ...
@@ -665,8 +643,6 @@ def multinomial_smooth_significance_pyfunc(model_bytes: Sequence[int]) -> list[A
 def multinomial_summary_text_pyfunc(model_bytes: Sequence[int]) -> str: ...
 
 def nagelkerke_r2_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float], null_mean: float) -> float | None: ...
-
-def periodic_spline_curve_basis(t: NDArray[np.float64], n_knots: int, degree: int = ..., penalty_order: int = ...) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
 def poincare_distance_batch(left: NDArray[np.float64], right: NDArray[np.float64], dimension: int, curvature: float) -> NDArray[np.float64]: ...
 
@@ -705,8 +681,6 @@ def predict_table_full_conformal(model: _FittedModel, headers: Sequence[str], ro
 def report_html(model: _FittedModel) -> str: ...
 
 def residuals_table(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, kind: str) -> NDArray[np.float64]: ...
-
-def resolve_basis_locations_1d(t: NDArray[np.float64], basis_kind: str, knots_or_centers: object | None = ..., order: int = ..., periodic: bool = ...) -> tuple[NDArray[np.float64], int, bool]: ...
 
 def response_column_name(formula: str) -> str | None: ...
 
@@ -748,7 +722,7 @@ def saved_model_class_traits(model: _FittedModel) -> dict[Any, Any]: ...
 
 def saved_model_kind(model_bytes: Sequence[int]) -> str: ...
 
-def select_topology_table(headers: Sequence[str], rows: _EncodedTable, formula: str, candidates_json: str, defaults: bool, score_kind: str, score_scale: str, config_json: str, latent: str | None = ...) -> dict[Any, Any]: ...
+def select_topology_table(headers: Sequence[str], rows: _EncodedTable, formula: str, candidates_json: str, score_kind: str, score_scale: str, config_json: str, latent: str | None = ...) -> dict[Any, Any]: ...
 
 def sheaf_harmonic_modes(latents_json: str, penalties_json: str) -> int: ...
 
@@ -768,23 +742,7 @@ def smooth_term_lr_inference_json(model: _FittedModel, headers: Sequence[str], r
 
 def smoothing_parameters_from_model(model: _FittedModel) -> Any: ...
 
-def smoothness_penalty(knots: NDArray[np.float64], degree: int = ..., order: int = ...) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-
-def sphere_basis(points: NDArray[np.float64], n_centers: int, penalty_order: int = ..., kernel: str = ..., radians: bool = ...) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-
-def sphere_basis_hessian(points: NDArray[np.float64], n_centers: int, centers: NDArray[np.float64] | None = ..., penalty_order: int = ..., kernel: str = ..., radians: bool = ...) -> NDArray[np.float64]: ...
-
-def sphere_basis_jet(points: NDArray[np.float64], n_centers: int, penalty_order: int = ..., kernel: str = ..., radians: bool = ...) -> NDArray[np.float64]: ...
-
-def sphere_basis_jet_with_centers(points: NDArray[np.float64], centers: NDArray[np.float64], penalty_order: int = ..., kernel: str = ..., radians: bool = ...) -> NDArray[np.float64]: ...
-
-def sphere_basis_size(n_centers: int, kernel: str = ...) -> int: ...
-
-def sphere_basis_with_centers(points: NDArray[np.float64], centers: NDArray[np.float64], penalty_order: int = ..., kernel: str = ..., radians: bool = ...) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-
 def sphere_frechet_mean(values: NDArray[np.float64], weights: NDArray[np.float64] | None = ...) -> NDArray[np.float64]: ...
-
-def sphere_select_farthest_point_centers(points: NDArray[np.float64], n_centers: int, radians: bool = ...) -> NDArray[np.float64]: ...
 
 def stack_topologies_gaussian(y: Sequence[float], means: Sequence[Sequence[float]], lowers: Sequence[Sequence[float]], uppers: Sequence[Sequence[float]], interval_level: float) -> tuple[list[float], float]: ...
 

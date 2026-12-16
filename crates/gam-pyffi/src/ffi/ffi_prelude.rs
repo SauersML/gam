@@ -63,23 +63,6 @@ pub(crate) use gam::terms::smooth::build_term_collection_design;
 
 pub(crate) use gam::families::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors as build_analytic_penalty_registry_from_json;
 
-pub(crate) use gam::terms::basis::{
-    BasisOptions, CenterStrategy, Dense, MaternNu, PeriodicBSplineBasisSpec,
-    SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
-    bspline_derivative_penalty_matrix,
-    build_periodic_bspline_basis_1d,
-    build_spherical_spline_basis, create_basis,
-    cyclic_bspline_derivative_penalty_matrix,
-    matern_design_nd, matern_input_location_hessian_nd, matern_input_location_jet_nd,
-    periodic_bspline_basis_dense_via_spec, periodic_bspline_derivative_nd,
-    select_spherical_farthest_point_centers,
-    spherical_spline_design_hessian, spherical_spline_design_jet,
-};
-
-pub(crate) use gam::terms::basis::position_basis::{
-    PositionBasisKind, PositionBasisLocations,
-};
-
 pub(crate) use gam::terms::{
     AnalyticPenaltyKind, AnalyticPenaltyRegistry, IsometryEvaluationOrder, PenaltyTier,
 };
@@ -94,7 +77,7 @@ pub(crate) use gam::families::fit_orchestration::{
 pub(crate) use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis, s};
 
 pub(crate) use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods,
     PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
 };
 
@@ -106,7 +89,7 @@ pub(crate) use pyo3::exceptions::{PyTypeError, PyValueError};
 
 pub(crate) use pyo3::prelude::*;
 
-pub(crate) use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyType};
+pub(crate) use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString, PyType};
 
 pub(crate) use serde::{Deserialize, Serialize};
 

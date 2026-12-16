@@ -136,14 +136,18 @@ def select_topology(
     )
     request["training_table_kind"] = table_kind
     if candidates is not None:
-        named = candidates if isinstance(candidates, Mapping) else zip(candidates, candidates)
-        candidates = [(name, jsonable(topology)) for name, topology in dict(named).items()]
+        if isinstance(candidates, Mapping):
+            named = [(name, jsonable(topology)) for name, topology in candidates.items()]
+        else:
+            named = [(name, name) for name in candidates]
+        if not all(isinstance(name, str) for name, _ in named):
+            raise TypeError('a smooth in candidates needs a name: {"mine": smooth}')
     try:
         outcome = rust_module().select_topology_table(
             headers,
             rows,
             formula,
-            json.dumps(candidates),
+            json.dumps(None if candidates is None else named),
             score,
             score_scale,
             json.dumps(request),
