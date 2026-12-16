@@ -1,7 +1,7 @@
 name: Python Contracts
 
 # The daily run of every Python test on a fresh wheel, and the same on pull
-# requests that touch Python. Slow and torch tests run in test.yml.
+# requests that touch Python. Slow tests run in test.yml.
 
 on:
   schedule:
