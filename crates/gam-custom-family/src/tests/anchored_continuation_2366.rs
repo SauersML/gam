@@ -1971,6 +1971,7 @@ fn a_branch_that_ends_at_its_fold_hands_over_to_the_lowest_rival_3173() {
             &array![1.2],
             ModeStarts {
                 incumbent: Some(&start.warm_start),
+                walk: None,
                 fixed,
             },
             &gam_problem::RhoPrior::Flat,
@@ -2032,7 +2033,9 @@ fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_seed_
     let family = TiltedDoubleWellFamily::new(TILT);
     let specs = [double_well_spec(2.0)];
     let options = double_well_options();
-    let layout = label_layout(&specs);
+    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
+    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
+        .expect("single-penalty label layout");
     let shallow = crate::assembly::ConstrainedWarmStart {
         block_beta: vec![array![2.0]],
         ..deep_well_seed_3173()
