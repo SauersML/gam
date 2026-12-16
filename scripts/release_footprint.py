@@ -4,7 +4,7 @@
 PyPI keeps every file of every release, yanked ones included, and refuses an
 upload once the project's total would pass its size limit. twine uploads one
 file at a time, so hitting the limit mid-upload publishes a release that has
-some wheels and not others. This script guards both ends (RELEASING.md):
+some wheels and not others. This script guards both ends:
 
 ``sdist SDIST``
     Unpack the source distribution, compile it exactly as shipped with
@@ -218,7 +218,7 @@ def storage_verdict(
     if after > HEADROOM * limit:
         problems.append(
             f"{usage}, past the {HEADROOM:.0%} release threshold; prune old pre-releases or "
-            "raise the limit first (RELEASING.md)"
+            "raise the limit first"
         )
     return problems, usage
 
