@@ -13,16 +13,48 @@
   curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
   estimate before. With the formula `y ~ 1` it is still estimated.
 
+- **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
+  `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
+  let that index move with the mean coefficients, and so did posterior draws. The standard
+  errors of the linear predictor came out far too large, which pulled the default
+  prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
+  not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+
+- **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
+  replaced the gradient of the smoothing search with one of its own, which did not belong to the
+  value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
+  gap grew with the smoothing parameter. Searches from most starts then ended without a
+  certificate, and the start with the heaviest smoothing won with a value hundreds above a point
+  another start had reached. On three of four generated tables with 20,000 rows and six covariates
+  in one smooth, the error of the fitted risk was 0.116 to 0.117; with the gradient of the
+  evaluation itself all four are at 0.011 to 0.012. The four fits took 44 to 98 s and now take 8 to
+  15 s, one run each on 16 cores. Which term of the replaced gradient was wrong is not known; the
+  code is deleted. Fits of this family made before should be made again. One good fit is lost for
+  now: of 15 fits with learned length scales, a 16-dimensional Matern smooth with 24 centres on 768
+  rows was certified before and is refused now, because its search stops at a point that is not a
+  minimum.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
+  `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
+  fit with precision priors, left the anchor's fixed function out of the likelihood while
+  prediction added it. Fit such models again.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
   Saved multinomial models have to be fitted again.
+
+- **`gam report` draws each smooth's own curve.** With data given, the partial-effect plots and the
+  terminal's preview read a smooth's columns from the start of the design instead of from the start
+  of its smooth block. The curve therefore held the intercept and missed the last basis functions.
+  A smooth anchored at a nonzero value is drawn with its fixed part; beside other smooths, whose
+  fixed parts the model does not hold apart, the report says that it draws no curves.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
@@ -37,6 +69,14 @@
   refused gradient-only search, and assembling the Hessian took 79% to 94% of its time. The cost
   for a fit above 24 coordinates that already certified is not measured. The default standard
   errors of such a fit can become smoothing-corrected.
+
+- **Two spatial smooths of one predictor no longer share a second derivative.** A smooth with a
+  single length scale was recognized by its axis number, which is 0 for every such smooth. In a
+  marginal-slope or location-scale model with two of them in one predictor, the outer Hessian's
+  entry for the pair of length scales therefore held the first smooth's own second design
+  derivative, where the design has none. The length-scale search and the smoothing-corrected
+  standard errors read that Hessian. A design-derivative operator of the wrong shape is now an
+  error in the second derivative too, where it was read as zero.
 
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's

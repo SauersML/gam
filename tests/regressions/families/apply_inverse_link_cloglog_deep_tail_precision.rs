@@ -5,7 +5,7 @@
 //!   * `gamfit/_sampling.py::PosteriorSamples.predict_draws` calls the
 //!     PyO3 entry `apply_inverse_link_array`, which is a thin wrapper
 //!     over `apply_inverse_link_vec` (`crates/gam-pyffi/src/lib.rs:13873`).
-//!   * `gam_model_kernels::inverse_link::apply_inverse_link_spec_vec`, its
+//!   * `gam_models::inverse_link::apply_inverse_link_spec_vec`, its
 //!     typed companion, forwards the string-tag links to it.
 //!
 //! So any precision loss in `apply_inverse_link_vec` propagates straight

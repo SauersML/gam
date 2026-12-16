@@ -798,7 +798,7 @@ pub(crate) fn frozen_time_identification(
 mod tests {
     use super::*;
     use crate::custom_family::CustomFamily;
-    use gam_model_api::families::custom_family::CoefficientModeRefusal;
+    use gam_problem::custom_family::CoefficientModeRefusal;
     use gam_linalg::matrix::DenseDesignMatrix;
 
     const ROWS: usize = 48;

@@ -1225,7 +1225,7 @@ mod parity_tests {
     use crate::binomial_multi::{BinomialMultiFitInputs, fit_penalized_binomial_multi};
     use crate::multinomial::{MultinomialFitInputs, fit_penalized_multinomial};
     use gam_math::special::logistic;
-    use gam_spec::{InverseLink, StandardLink};
+    use gam_problem::{InverseLink, StandardLink};
     use gam_test_support::fd_checker::numerical_gradient_central_diff;
     use ndarray::{Array1, Array2};
 

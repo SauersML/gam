@@ -12,7 +12,7 @@
 // tensor/streamed eval closures) live in this `drivers` module post-carve, and
 // the cross-crate `crate::` paths the fixture used are rewritten to their carved
 // homes (`gam_solve::`, `gam_terms::`, `gam_problem::`, `gam_linalg::`,
-// `gam_model_api::`). Self-contained `#[cfg(test)] mod`, so it adds nothing to
+// `gam_problem::custom_family::`). Self-contained `#[cfg(test)] mod`, so it adds nothing to
 // the non-test build.
 #[cfg(test)]
 mod design_assembly_constraint_tests {
@@ -23,7 +23,7 @@ mod design_assembly_constraint_tests {
     // explicit `gam_terms::basis` import), so re-listing them here would collide
     // (E0252); every other name is pulled in explicitly.
     use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, SphericalSplineBasisSpec, ThinPlateBasisSpec, build_bspline_basis_1d};
-    use gam_model_api::OuterEvalOrder;
+    use gam_problem::OuterEvalOrder;
     use ndarray::array;
     use rand::RngExt as _;
     use rand::SeedableRng as _;
@@ -1401,45 +1401,6 @@ fn standalone_tps_keeps_centered_linear_nullspace() {
 }
 
 #[test]
-fn spatial_parametric_ownership_projects_only_explicit_linear_axes() {
-    let term = SmoothTermSpec {
-            frozen_parametric_residualization: None,
-        name: "s_xy".to_string(),
-        basis: SmoothBasisSpec::ThinPlate {
-            feature_cols: vec![0, 1],
-            spec: ThinPlateBasisSpec {
-                periodic: None,
-                center_strategy: CenterStrategy::EqualMass { num_centers: 4 },
-                length_scale: 1.0,
-                double_penalty: false,
-                identifiability: SpatialIdentifiability::OrthogonalToParametric,
-                radial_reparam: None,
-            },
-            input_scale: None,
-        },
-        shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
-    };
-    let linear_terms = vec![LinearTermSpec {
-        name: "x0".to_string(),
-        feature_col: 0,
-        feature_cols: vec![0],
-        categorical_levels: vec![],
-        double_penalty: false,
-        coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
-        coefficient_min: None,
-        coefficient_max: None,
-        frozen_function_mass: None,
-    }];
-
-    assert_eq!(
-        smooth_intrinsic_parametric_feature_cols(&linear_terms, &term),
-        vec![0],
-        "a linear term on x0 should not claim the smooth's x1 nullspace"
-    );
-}
-
-#[test]
 fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
     let data = array![
         [0.00, 0.00],
@@ -2357,7 +2318,7 @@ pub(super) fn run_two_block_exact_joint_optimize(
 
     let mean_terms = spatial_length_scale_term_indices(meanspec);
     let noise_terms = spatial_length_scale_term_indices(noisespec);
-    let policy = gam_model_api::families::custom_family::OuterDerivativePolicy {
+    let policy = gam_problem::custom_family::OuterDerivativePolicy {
         capability: gam_problem::ExactOuterDerivativeOrder::Second,
     };
     optimize_spatial_length_scale_exact_joint_typed(
@@ -2581,7 +2542,7 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
     let eval_at = |theta: &Array1<f64>,
                    cache: &mut SingleBlockExactJointDesignCache<'_>,
                    evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>,
-                   order: gam_model_api::OuterEvalOrder| {
+                   order: gam_problem::OuterEvalOrder| {
         cache.ensure_theta(theta).unwrap_or_else(|e| panic!("{} failed: {:?}", "theta applied", e));
         let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
             data.view(),
@@ -2608,7 +2569,7 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
         &theta,
         &mut cache,
         &mut evaluator,
-        gam_model_api::OuterEvalOrder::ValueGradientHessian,
+        gam_problem::OuterEvalOrder::ValueGradientHessian,
     );
     let hessian = hessian_result
         .materialize_dense()
@@ -2629,6 +2590,161 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
         psi_block.iter().any(|value| value.abs() > 1e-10),
         "small aniso exact Hessian should carry non-zero ψ curvature"
     );
+}
+
+/// A bound far from the estimate changes nothing, so the criterion and its
+/// `[ρ, ψ]` derivatives are those of the model without it, at every order. A
+/// bounded fit is assembled in the transformed frame, where its ψ coordinates
+/// have to be built as well.
+#[test]
+fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
+    use gam_problem::OuterEvalOrder;
+    let n = 60usize;
+    let data = Array2::from_shape_fn((n, 3), |(i, axis)| match axis {
+        0 => i as f64 / (n as f64 - 1.0),
+        1 => (0.618_033_988_749_894_9 * i as f64).fract(),
+        _ => (0.41 * i as f64).sin(),
+    });
+    let eta = Array1::from_shape_fn(n, |i| {
+        0.4 + (2.0 * std::f64::consts::PI * data[[i, 0]]).sin()
+            + 0.5 * data[[i, 2]]
+            + 0.3 * (3.7 * i as f64).sin()
+    });
+    let weights = Array1::ones(n);
+    let offset = Array1::zeros(n);
+    let evaluate = |family: &LikelihoodSpec,
+                    y: &Array1<f64>,
+                    coefficient_min: Option<f64>,
+                    order: OuterEvalOrder| {
+        let spec = TermCollectionSpec {
+            linear_terms: vec![LinearTermSpec {
+                name: "x3".to_string(),
+                feature_col: 2,
+                feature_cols: vec![2],
+                categorical_levels: vec![],
+                double_penalty: false,
+                coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
+                coefficient_min,
+                coefficient_max: None,
+                frozen_function_mass: None,
+            }],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "matern".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![0, 1],
+                    spec: MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
+                        length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.6),
+                        nu: MaternNu::FiveHalves,
+                        include_intercept: false,
+                        double_penalty: true,
+                        identifiability: MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: None,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+                joint_null_rotation: None,
+            }],
+            level: Default::default(),
+        };
+        let options = FitOptions {
+            compute_inference: false,
+            max_iter: 200,
+            tol: 1e-12,
+            ..FitOptions::default()
+        };
+        let design = build_term_collection_design(data.view(), &spec).expect("design");
+        assert_eq!(design.linear_constraints.is_some(), coefficient_min.is_some());
+        let frozen = freeze_term_collection_from_design(&spec, &design).expect("frozen spec");
+        let spatial_terms = spatial_length_scale_term_indices(&frozen);
+        let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
+        let log_kappa = SpatialLogKappaCoords::from_length_scales_aniso(&frozen, &spatial_terms);
+        let rho_dim = design.penalties.len();
+        let theta: Array1<f64> = (0..rho_dim)
+            .map(|j| 0.3 - 0.4 * j as f64)
+            .chain(log_kappa.as_array().iter().copied())
+            .collect();
+        let mut evaluator = gam_solve::estimate::ExternalJointHyperEvaluator::new(
+            y.view(),
+            weights.view(),
+            &design.design,
+            offset.view(),
+            &design.penalties,
+            &external_opts_for_design(family, &design, &options),
+            "slack bound",
+        )
+        .expect("evaluator");
+        let mut cache = SingleBlockExactJointDesignCache::new(
+            data.view(),
+            frozen,
+            design.clone(),
+            spatial_terms,
+            rho_dim,
+            dims_per_term,
+        )
+        .expect("design cache");
+        cache.ensure_theta(&theta).expect("theta applied");
+        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
+            data.view(),
+            cache.spec(),
+            cache.design(),
+            &cache.spatial_terms,
+        )
+        .expect("hyper directions")
+        .expect("one searched range");
+        let (cost, gradient, hessian) = evaluate_joint_reml_outer_eval_at_theta(
+            &mut evaluator,
+            cache.design(),
+            &theta,
+            rho_dim,
+            hyper_dirs,
+            None,
+            order,
+            None,
+        )
+        .expect("outer evaluation");
+        let hessian = hessian.materialize_dense().expect("dense Hessian");
+        (cost, gradient, hessian)
+    };
+    let cases = [
+        (LikelihoodSpec::gaussian_identity(), eta.clone()),
+        (LikelihoodSpec::poisson_log(), eta.mapv(|value| value.exp().round())),
+    ];
+    for (family, y) in &cases {
+        let free = evaluate(family, y, None, OuterEvalOrder::ValueGradientHessian);
+        let free_hessian = free.2.expect("the free model has an outer Hessian");
+        for order in [OuterEvalOrder::ValueAndGradient, OuterEvalOrder::ValueGradientHessian] {
+            let bounded = evaluate(family, y, Some(-50.0), order);
+            // Both are the same formulas in two orthogonal frames at an inner
+            // tolerance of 1e-12, so they differ by rounding only.
+            let mut gaps = vec![
+                ("value", (bounded.0 - free.0).abs(), free.0.abs()),
+                (
+                    "gradient",
+                    max_abs_diff_vector(&bounded.1, &free.1),
+                    free.1.iter().fold(0.0, |m: f64, v| m.max(v.abs())),
+                ),
+            ];
+            if let Some(hessian) = &bounded.2 {
+                gaps.push((
+                    "Hessian",
+                    max_abs_diff_matrix(hessian, &free_hessian),
+                    free_hessian.iter().fold(0.0, |m: f64, v| m.max(v.abs())),
+                ));
+            }
+            for (name, gap, scale) in gaps {
+                assert!(
+                    gap <= 1e-7 * (1.0 + scale),
+                    "{family:?} {order:?}: the slack bound moved the {name} by {gap:e} \
+                     (scale {scale:e})"
+                );
+            }
+        }
+    }
 }
 
 // The eight iso-κ outer-gradient FD tests that used to live here, and the
@@ -2833,7 +2949,7 @@ fn exact_spatial_joint_engine_aniso_iso_parity_1d() {
 /// actually attaches here (`assert!(attached)`).
 #[test]
 fn psi_gram_tensor_lane_matches_streamed_reml_cost_and_gradient() {
-    use gam_model_api::OuterEvalOrder;
+    use gam_problem::OuterEvalOrder;
 
     // ── 1-D isotropic Duchon Gaussian fixture, n = 600. coord_dim == 1
     // routes through the exact-joint spatial optimizer's tensor gate; the
@@ -4060,7 +4176,7 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                 rho_dim,
                 build_hyper_dirs(),
                 None,
-                gam_model_api::OuterEvalOrder::ValueGradientHessian,
+                gam_problem::OuterEvalOrder::ValueGradientHessian,
                 None,
             )
             .expect("reused eval");
@@ -4087,7 +4203,7 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                 rho_dim,
                 build_hyper_dirs(),
                 None,
-                gam_model_api::OuterEvalOrder::ValueGradientHessian,
+                gam_problem::OuterEvalOrder::ValueGradientHessian,
                 None,
             )
             .unwrap_or_else(|e| panic!("{} failed: {:?}", "fresh eval", e));

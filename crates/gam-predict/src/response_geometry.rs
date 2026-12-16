@@ -395,7 +395,7 @@ pub fn fit_response_geometry(
             if unsupported.len() == 1 { "is" } else { "are" }
         )));
     }
-    let fit_config = gam_config::parse_fit_config_json(config_json)?;
+    let fit_config = gam_models::fit_request::parse_fit_config_json(config_json)?;
     let fit_config = &fit_config;
     let n_columns = request.response_columns.len();
     if n_columns == 0 {

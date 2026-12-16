@@ -1474,7 +1474,7 @@ fn is_multinomial_family_name(family: &str) -> bool {
 /// are not JSON, is `"gam"`, whose loader refuses it by name.
 #[pyfunction]
 fn saved_model_kind(model_bytes: Vec<u8>) -> String {
-    if let Ok(header) = gam_model_api::saved_model::saved_model_header(&model_bytes)
+    if let Ok(header) = gam_problem::saved_model::saved_model_header(&model_bytes)
         && let Some(kind) = header.kind
     {
         return kind;
@@ -1508,7 +1508,7 @@ fn write_saved_model_file(
     path: std::path::PathBuf,
     model_bytes: Vec<u8>,
 ) -> PyResult<()> {
-    py.detach(move || gam_model_api::saved_model::write_saved_model(&path, &model_bytes))
+    py.detach(move || gam_problem::saved_model::write_saved_model(&path, &model_bytes))
         .map_err(crate::ffi::ffi_errors::saved_document_error_to_pyerr)
 }
 
@@ -2139,13 +2139,9 @@ fn dense_affine_design_to_python(
     let out = PyDict::new(py);
     out.set_item("offset", affine.offset.into_pyarray(py))?;
     let matrix = affine.matrix.into_pyarray(py);
-    match affine.eta_gradient {
-        Some(gradient) => out.set_item("eta_gradient", gradient.into_pyarray(py))?,
-        // The fitted predictor is linear in its coefficients here, so the value
-        // operator IS ∂η/∂β. Bind the same array under both names instead of
-        // duplicating an n x p buffer.
-        None => out.set_item("eta_gradient", &matrix)?,
-    }
+    // The predictor is linear in its coefficients in every frame, so `matrix` is
+    // also ∂η/∂β: one array under both names.
+    out.set_item("eta_gradient", &matrix)?;
     out.set_item("matrix", &matrix)?;
     out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
     out.set_item("coefficient_frame", affine.coefficient_frame)?;

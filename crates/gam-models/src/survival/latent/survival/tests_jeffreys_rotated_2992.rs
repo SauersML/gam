@@ -215,7 +215,7 @@ fn latent_survival_rotated_first_information_rows_are_the_dense_axes_rotated_299
                 .expect("third contracted")
         };
         for basis in bases(p) {
-            let reference = gam_model_api::jeffreys_rotated_axis_rows(&dense, basis.view())
+            let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
                 .expect("rotated dense axes");
             let rotated = family
                 .first_directional_rotated_axis_rows(&states, basis.view())
@@ -257,7 +257,7 @@ fn latent_survival_rotated_second_information_rows_are_each_directions_dense_axe
                         fourth_lift(lift.row_idx, lift.row, lift.point, lift.primary).map_err(String::from)
                     })
                     .expect("dense second information axes");
-                let reference = gam_model_api::jeffreys_rotated_axis_rows(&dense, basis.view())
+                let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
                     .expect("rotated dense axes");
                 let magnitude = absolute_axis_rows(&family, &states, &basis, &|row_idx, row, point, seed| {
                     fourth_lift(row_idx, row, point, seed).expect("fourth contracted")
@@ -271,7 +271,7 @@ fn latent_survival_rotated_second_information_rows_are_each_directions_dense_axe
                             .expect("dense second information axis")
                     })
                     .collect();
-                let direct = gam_model_api::jeffreys_rotated_axis_rows(&direct, basis.view()).expect("rotated direct axes");
+                let direct = gam_problem::custom_family::jeffreys_rotated_axis_rows(&direct, basis.view()).expect("rotated direct axes");
                 // The trait default's route, one row pass per axis with the axis as the kernel's
                 // second seed: the per-direction oracle the Jeffreys drift read before (#2992).
                 assert_rotated_rows_match(
@@ -312,7 +312,7 @@ fn latent_survival_rotated_third_information_rows_are_the_dense_axes_rotated_299
             .expect("dense third information axes");
         let slices = family.joint_slices();
         for basis in bases(p) {
-            let reference = gam_model_api::jeffreys_rotated_axis_rows(&dense, basis.view())
+            let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
                 .expect("rotated dense axes");
             let rotated = family
                 .third_directional_rotated_axis_rows(&states, &direction_u, &direction_v, basis.view())

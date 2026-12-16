@@ -1,6 +1,8 @@
 use std::{ops::Range, sync::Arc};
 
-use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, ReparamOperator};
+use gam_linalg::matrix::{
+    DenseDesignMatrix, DesignMatrix, ReparamOperator, symmetrize_in_place,
+};
 use gam_models::gamlss::{
     BinomialLocationScaleAloRowInput, DispersionFamilyKind, GaussianLocationScaleAloRowInput,
     binomial_location_scale_alo_row_geometry, dispersion_alo_row_geometry,
@@ -32,7 +34,7 @@ use gam_solve::inference::alo::{
     compute_multiblock_alo,
 };
 use gam_solve::model_types::UnifiedFitResult;
-use gam_spec::GlmLikelihoodSpec;
+use gam_problem::GlmLikelihoodSpec;
 use gam_terms::basis::BasisOptions;
 use gam_terms::smooth::TermCollectionSpec;
 use ndarray::{Array1, Array2, s};
@@ -1110,7 +1112,7 @@ fn compute_saved_multicoordinate_core(
     coordinate_designs: Vec<DesignMatrix>,
     coordinate_ranges: Vec<Range<usize>>,
     geometry: SavedAloGeometry<'_>,
-    observed_hessians: Vec<Array2<f64>>,
+    mut observed_hessians: Vec<Array2<f64>>,
     scores: Vec<Array1<f64>>,
     coordinate_values: Vec<Array1<f64>>,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
@@ -1121,6 +1123,8 @@ fn compute_saved_multicoordinate_core(
         coordinate_ranges,
     )?;
     let score_covariances = scores.iter().map(score_outer_product).collect::<Vec<_>>();
+    // Many row programs round the two halves of a Hessian on their own; the solver wants one.
+    observed_hessians.iter_mut().for_each(symmetrize_in_place);
     let diagnostics = compute_multiblock_alo(&MultiBlockAloInput {
         n_obs: scores.len(),
         n_coordinates: coordinate_names.len(),
@@ -2508,9 +2512,9 @@ fn compute_saved_location_scale_survival_alo(
     };
 
     let inv_sigma_entry =
-        eta_log_sigma_entry.mapv(gam_model_kernels::sigma_link::exp_sigma_inverse_from_eta_scalar);
+        eta_log_sigma_entry.mapv(gam_models::sigma_link::exp_sigma_inverse_from_eta_scalar);
     let inv_sigma_exit =
-        eta_log_sigma_exit.mapv(gam_model_kernels::sigma_link::exp_sigma_inverse_from_eta_scalar);
+        eta_log_sigma_exit.mapv(gam_models::sigma_link::exp_sigma_inverse_from_eta_scalar);
     let q_base_entry = -&eta_threshold_entry * &inv_sigma_entry;
     let q_base_exit = -&eta_threshold_exit * &inv_sigma_exit;
     let link_wiggle = runtime.link_wiggle.as_ref();
@@ -3140,14 +3144,36 @@ mod tests {
         assert_eq!(active_designs[0].to_dense(), expected);
     }
 
+    /// One unit in the last place between the halves once refused the whole model.
+    #[test]
+    fn the_halves_of_a_row_hessian_may_differ_by_their_rounding() {
+        let (gauge, precision) = (Gauge::identity(&[1, 1]), Array2::eye(2));
+        for lower in [0.1, 0.1_f64.next_up()] {
+            let hessian = Array2::from_shape_vec((2, 2), vec![0.3, 0.1, lower, 0.2]);
+            let found = compute_saved_multicoordinate_core(
+                PredictModelClass::BernoulliMarginalSlope,
+                vec!["eta".to_string(), "slope".to_string()],
+                vec![constant_scalar_design(1), constant_scalar_design(1)],
+                vec![0..1, 1..2],
+                SavedAloGeometry { gauge: &gauge, penalized_hessian: &precision },
+                vec![hessian.expect("a row Hessian")],
+                vec![Array1::from_vec(vec![0.2, -0.1])],
+                vec![Array1::zeros(2)],
+            )
+            .expect("the shortcut");
+            // The precision is the identity, so the leverage is the trace of the Hessian.
+            assert!((found.diagnostics.leverage[0] - 0.5).abs() < 1e-15);
+        }
+    }
+
     #[test]
     fn standard_alo_covariance_scale_restores_only_the_profiled_gaussian_scale() {
         // The saved covariance is the unscaled inverse penalized Hessian; only
         // a profiled Gaussian carries sigma^2 outside it. A fixed-shape Gamma
         // folds its dispersion into the working weights, so its scale is 1.
         let gaussian = GlmLikelihoodSpec::try_new(
-            gam_spec::LikelihoodSpec::gaussian_identity(),
-            gam_spec::LikelihoodScaleMetadata::ProfiledGaussian,
+            gam_problem::LikelihoodSpec::gaussian_identity(),
+            gam_problem::LikelihoodScaleMetadata::ProfiledGaussian,
         )
         .expect("profiled Gaussian");
         assert_eq!(
@@ -3155,8 +3181,8 @@ mod tests {
             2.25
         );
         let gamma = GlmLikelihoodSpec::try_new(
-            gam_spec::LikelihoodSpec::gamma_log(),
-            gam_spec::LikelihoodScaleMetadata::FixedGammaShape { shape: 4.0 },
+            gam_problem::LikelihoodSpec::gamma_log(),
+            gam_problem::LikelihoodScaleMetadata::FixedGammaShape { shape: 4.0 },
         )
         .expect("fixed-shape Gamma");
         assert_eq!(
