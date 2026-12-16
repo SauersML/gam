@@ -6,6 +6,11 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **A constrained term is refused where the fit does not enforce it.** `shape=`,
+  `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` hold in the standard
+  fit only. Location-scale, transformation-normal, marginal-slope, survival, latent, link-wiggle
+  and multinomial fits accepted the term and fitted it as if it were free. They now name it.
+
 - **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
   these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
   it out. A transformation fit already has a penalized monotone spline in log time beside its
