@@ -267,6 +267,18 @@ fn fit_term_collection_on_realized_design(
         );
     }
     let base_fit_opts = adaptive_fit_options_base(options, design);
+    let carried_start = options
+        .start_log_strengths
+        .as_ref()
+        .filter(|start| start.len() == design.penaltyinfo.len())
+        .map(|start| {
+            start
+                .iter()
+                .zip(&design.penaltyinfo)
+                .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
+                .collect::<Vec<_>>()
+        });
+    let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
             design.design.clone(),
@@ -290,12 +302,6 @@ fn adaptive_fit_options_base(options: &FitOptions, design: &TermCollectionDesign
         linear_constraints: design.linear_constraints.clone(),
         ..options.clone()
     }
-}
-
-fn superseded_fit_options(options: &FitOptions) -> FitOptions {
-    let mut fit_options = options.clone();
-    fit_options.skip_rho_posterior_inference = true;
-    fit_options
 }
 
 #[derive(Clone)]
@@ -3995,7 +4001,6 @@ fn external_opts_for_design(
         sas_link: options.sas_link,
         optimize_sas: options.optimize_sas,
         compute_inference: options.compute_inference,
-        skip_rho_posterior_inference: options.skip_rho_posterior_inference,
         max_iter: options.max_iter,
         tol: options.tol,
         nullspace_dims: design.nullspace_dims.clone(),

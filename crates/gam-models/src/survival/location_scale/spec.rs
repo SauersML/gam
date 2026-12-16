@@ -836,12 +836,6 @@ pub fn survival_fit_from_parts(
             criterion_certificate,
             // Not the standard REML path, which alone probes the lower face.
             lower_face_probe: None,
-            // The survival location-scale fit never passes the REML evaluator's
-            // post-fit adequacy seam.
-            rho_posterior: gam_problem::rho_posterior::RhoPosteriorOutcome::NotComputed(
-                gam_problem::rho_posterior::RhoPosteriorNotComputed::NotFormedOnThisRoute,
-            ),
-            rho_posterior_escalation: None,
             rho_covariance: None,
             joint_log_lambdas: None,
             // Survival location-scale fits optimize the plain penalized

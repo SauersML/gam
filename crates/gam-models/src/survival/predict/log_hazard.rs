@@ -7,7 +7,7 @@
 //! w_k'(t)   = d w_k/dt = T'(t)·β_time,k + o'(t),
 //! ```
 //!
-//! where `T` holds the time basis and any baseline time wiggle and `o` is the parametric baseline.
+//! where `T` holds the time basis and `o` is the parametric baseline.
 //! Every surface follows from `(w, w')`: `H = e^w`, `S = e^{-H}`, `h = H·w'`, and with several
 //! causes the cumulative incidence `∫ h_k·exp(−Σ_j H_j) dt`. The time rows are the same for every
 //! row of data, so they are built once per grid, and no surface needs a whole prediction to be
@@ -20,7 +20,7 @@
 
 use std::ops::Range;
 
-use ndarray::{ArrayView1, Axis, concatenate};
+use ndarray::{ArrayView1, Axis};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use super::surface::*;
@@ -28,7 +28,6 @@ use super::*;
 use crate::coefficient_law::{
     CoefficientLaw, FunctionalScale, Functionals, IntegratedRow, NODE_CHUNK_FUNCTIONALS,
 };
-use crate::survival::construction::SurvivalTimeBasisConfig;
 use gam_solve::quadrature::{
     QuadratureContext, lognormal_laplace_unit_log_term_shared, normal_expectation_nd_adaptive_result,
 };
@@ -43,109 +42,13 @@ const INCIDENCE_POINTS: usize = 5;
 /// first order in it.
 const INCIDENCE_ORIGIN_OCTAVES: i32 = 10;
 
-/// The columns of `T`: the time design, then any baseline time wiggle, whose basis is evaluated at
-/// the parametric baseline and so is linear in its coefficients too.
-struct TimeColumns {
-    design: TimeDesign,
-    /// Knots, degree and width of the baseline time wiggle.
-    wiggle: Option<(Array1<f64>, usize, usize)>,
-    /// Times where the basis changes polynomial piece, ascending.
-    breaks: Vec<f64>,
-}
-
-impl TimeColumns {
-    fn new(design: TimeDesign, wiggle: Option<SavedBaselineTimeWiggleRuntime>) -> Self {
-        let mut breaks: Vec<f64> = match &design.basis {
-            SurvivalTimeBasisConfig::None | SurvivalTimeBasisConfig::Linear => Vec::new(),
-            SurvivalTimeBasisConfig::BSpline { knots, .. }
-            | SurvivalTimeBasisConfig::ISpline { knots, .. } => {
-                knots.iter().map(|knot| knot.exp()).collect()
-            }
-        };
-        breaks.sort_by(f64::total_cmp);
-        breaks.dedup();
-        Self {
-            design,
-            wiggle: wiggle
-                .map(|wiggle| (Array1::from(wiggle.knots), wiggle.degree, wiggle.beta.len())),
-            breaks,
-        }
-    }
-
-    fn width(&self) -> usize {
-        self.design.width + self.wiggle.as_ref().map_or(0, |(_, _, width)| *width)
-    }
-
-    /// The rows at strictly positive `times`.
-    fn rows(&self, times: &[f64]) -> Result<TimeRows, SurvivalPredictError> {
-        if times.is_empty() {
-            return Ok(TimeRows::zeros(0, self.width()));
-        }
-        let mut rows = self.design.rows(times)?;
-        let join = |left: &Array2<f64>, right: &Array2<f64>| {
-            concatenate(Axis(1), &[left.view(), right.view()])
-                .map_err(|error| format!("survival time wiggle layout: {error}"))
-        };
-        if let Some(value) = self.wiggle_columns(&rows.level_offset, None)? {
-            rows.level = join(&rows.level, &value)?;
-        }
-        if let Some(slope) = self.wiggle_columns(&rows.level_offset, Some(&rows.rate_offset))? {
-            rows.rate = join(&rows.rate, &slope)?;
-        }
-        Ok(rows)
-    }
-
-    /// The block over one window per row.
-    fn window(
-        &self,
-        entry: &Array1<f64>,
-        exit: &Array1<f64>,
-    ) -> Result<EntryExitBlock, SurvivalPredictError> {
-        let mut block = self.design.window(entry, exit)?;
-        if let (Some(entry), Some(exit), Some(exit_rate)) = (
-            self.wiggle_columns(&block.entry_offset, None)?,
-            self.wiggle_columns(&block.exit_offset, None)?,
-            self.wiggle_columns(&block.exit_offset, Some(&block.exit_rate_offset))?,
-        ) {
-            block.append(entry.into(), exit.into(), exit_rate.into())?;
-        }
-        Ok(block)
-    }
-
-    /// The wiggle's basis where the parametric baseline is `level`, or its time derivative where the
-    /// baseline also moves at `rate`.
-    fn wiggle_columns(
-        &self,
-        level: &Array1<f64>,
-        rate: Option<&Array1<f64>>,
-    ) -> Result<Option<Array2<f64>>, SurvivalPredictError> {
-        let Some((knots, degree, width)) = &self.wiggle else {
-            return Ok(None);
-        };
-        let columns = match rate {
-            None => monotone_wiggle_basis_with_derivative_order(level.view(), knots, *degree, 0)?,
-            Some(rate) => build_survival_timewiggle_derivative_design(level, rate, knots, *degree)?,
-        };
-        if columns.ncols() != *width {
-            return Err(SurvivalPredictError::IncompatibleSchema {
-                reason: format!(
-                    "survival time wiggle design has {} columns but the saved wiggle has {width} \
-                     coefficients",
-                    columns.ncols()
-                ),
-            });
-        }
-        Ok(Some(columns))
-    }
-}
-
 /// `(w, w')` of a saved transformation or Weibull model on one prediction frame.
 pub(super) struct LogHazardModel<'a> {
     fit: &'a UnifiedFitResult,
     likelihood_mode: SurvivalLikelihoodMode,
     /// Each cause's coefficients in the joint vector: its time columns, then its covariates.
     blocks: Vec<Range<usize>>,
-    time: TimeColumns,
+    time: TimeDesign,
     covariates: DesignMatrix,
     offset: Array1<f64>,
     exit: Vec<f64>,
@@ -171,8 +74,8 @@ impl<'a> LogHazardModel<'a> {
         let likelihood_mode = require_saved_survival_likelihood_mode(model)?;
         let fit = saved_fit_result(model)?;
         let causes = saved_cause_count(model);
-        let (blocks, wiggle) = if causes == 1 {
-            (std::iter::once(0..fit.beta.len()).collect(), model.saved_baseline_time_wiggle()?)
+        let blocks = if causes == 1 {
+            std::iter::once(0..fit.beta.len()).collect()
         } else {
             if fit.blocks.len() != causes {
                 return Err(SurvivalPredictError::IncompatibleSchema {
@@ -202,18 +105,16 @@ impl<'a> LogHazardModel<'a> {
                     ),
                 });
             }
-            let wiggles = saved_cause_specific_timewiggles(model, fit, causes)?;
-            let first = wiggles.into_iter().next().flatten();
-            (blocks, first)
+            blocks
         };
-        let time = TimeColumns::new(TimeDesign::of_model(model, likelihood_mode, None)?, wiggle);
+        let time = TimeDesign::of_model(model, likelihood_mode, None)?;
         let (covariates, offset) = covariate_block(
             req,
             &model.resolved_termspec,
             "resolved_termspec",
             req.primary_offset,
         )?;
-        let width = time.width() + covariates.ncols();
+        let width = time.width + covariates.ncols();
         for block in &blocks {
             if block.len() != width {
                 return Err(SurvivalPredictError::IncompatibleSchema {
@@ -274,7 +175,7 @@ impl<'a> LogHazardModel<'a> {
         coefficients: &'v ArrayView1<'_, f64>,
     ) -> (ArrayView1<'v, f64>, ArrayView1<'v, f64>) {
         let block = &self.blocks[cause];
-        let split = block.start + self.time.width();
+        let split = block.start + self.time.width;
         (
             coefficients.slice(s![block.start..split]),
             coefficients.slice(s![split..block.end]),
@@ -313,7 +214,7 @@ impl<'a> LogHazardModel<'a> {
     ) -> Result<Array1<PosteriorMoment>, SurvivalPredictError> {
         let block = self.blocks[cause].clone();
         let covariance = law.covariance().slice(s![block.clone(), block]);
-        let split = self.time.width();
+        let split = self.time.width;
         let chunks = map_row_chunks(self.rows(), ROW_CHUNK, |rows| {
             let chunk = self.chunk(rows)?;
             let mut design = Array2::<f64>::zeros((chunk.rows.len(), covariance.nrows()));
@@ -356,7 +257,7 @@ impl<'a> LogHazardModel<'a> {
                 sums: Vec::new(),
             };
             let block = &self.blocks[cause];
-            let split = block.start + self.time.width();
+            let split = block.start + self.time.width;
             let chunks = map_row_chunks(self.rows(), NODE_CHUNK_FUNCTIONALS, |rows| {
                 let chunk = self.chunk(rows)?;
                 let offset = (&chunk.exit.level_offset + &chunk.offset).insert_axis(Axis(1));
@@ -391,7 +292,7 @@ impl<'a> LogHazardModel<'a> {
         let own_row = matches!(self.reported, ReportedTimes::OwnExit);
         let parts = self.index_parts(cause, law.mean().view(), time, chunk);
         let block = &self.blocks[cause];
-        let split = block.start + self.time.width();
+        let split = block.start + self.time.width;
         let covariance = law.covariance();
         let time_block = covariance.slice(s![block.start..split, block.start..split]);
         let cross_block = covariance.slice(s![block.start..split, split..block.end]);
@@ -437,7 +338,7 @@ impl<'a> LogHazardModel<'a> {
         chunk: &Chunk,
     ) -> NodeTables {
         let block = &self.blocks[cause];
-        let split = block.start + self.time.width();
+        let split = block.start + self.time.width;
         let time_nodes = nodes.slice(s![.., block.start..split]);
         let covariate_nodes = nodes.slice(s![.., split..block.end]);
         let mut level = time_nodes.dot(&time.level.t());
@@ -1017,7 +918,7 @@ impl IncidenceRule {
     /// A panel is at most one octave, and no cause's `log H` moves by more than about one across
     /// it at `centre`, so a steep cause is resolved as well as a flat one.
     fn new(
-        design: &TimeColumns,
+        design: &TimeDesign,
         times: &[f64],
         centre: &[ArrayView1<'_, f64>],
     ) -> Result<Self, SurvivalPredictError> {
@@ -1027,7 +928,7 @@ impl IncidenceRule {
         if let (Some(&first), Some(&last)) = (ends.first(), ends.last()) {
             let start = first * 0.5_f64.powi(INCIDENCE_ORIGIN_OCTAVES);
             ends.push(start);
-            ends.extend(design.breaks.iter().copied().filter(|t| *t > start && *t < last));
+            ends.extend(design.breaks().filter(|t| *t > start && *t < last));
             ends.sort_by(f64::total_cmp);
             ends.dedup();
             ends = subdivided(&ends, |_, log_ratio| log_ratio / std::f64::consts::LN_2);
@@ -1296,6 +1197,7 @@ pub(super) fn log_hazard_competing_risks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::survival::construction::SurvivalTimeBasisConfig;
 
     /// `Σ f(w)·φ(w)` over a fine uniform grid of the normal law, which converges faster than any
     /// power of the step for these smooth integrands.
@@ -1380,23 +1282,20 @@ mod tests {
     /// survival it must complete to one.
     #[test]
     fn incidence_rule_integrates_causes_of_different_shape() {
-        let design = TimeColumns::new(
-            TimeDesign {
-                basis: SurvivalTimeBasisConfig::Linear,
-                anchor: None,
-                baseline: SurvivalBaselineConfig {
-                    target: SurvivalBaselineTarget::Linear,
-                    scale: None,
-                    shape: None,
-                    rate: None,
-                    makeham: None,
-                },
-                likelihood_mode: SurvivalLikelihoodMode::Weibull,
-                inverse_link: None,
-                width: 1,
+        let design = TimeDesign {
+            basis: SurvivalTimeBasisConfig::Linear,
+            anchor: None,
+            baseline: SurvivalBaselineConfig {
+                target: SurvivalBaselineTarget::Linear,
+                scale: None,
+                shape: None,
+                rate: None,
+                makeham: None,
             },
-            None,
-        );
+            likelihood_mode: SurvivalLikelihoodMode::Weibull,
+            inverse_link: None,
+            width: 1,
+        };
         for (shapes, factors, times) in [
             ([0.5, 4.0], [0.6, 0.05], [0.0, 0.01, 0.7, 3.0, 8.0]),
             ([1.0, 40.0], [0.5, 1.0], [0.0, 0.2, 0.9, 1.05, 1.5]),

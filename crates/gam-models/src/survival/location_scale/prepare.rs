@@ -355,7 +355,15 @@ pub(crate) fn prepare_survival_location_scale_model(
     let level_is_owned = match spec.baseline_theta_tangents.as_ref() {
         Some(tangents) if !time_prepared.pinned_free_row_constant => {
             let rows: Vec<usize> = (0..n).filter(|&row| spec.weights[row] > 0.0).collect();
-            let tangents = tangents.exit.select(Axis(0), &rows);
+            let mut tangents = tangents.exit.select(Axis(0), &rows);
+            // The rank is judged against the largest column, so every column is brought to the
+            // size of the level's; otherwise the units of a baseline parameter would decide.
+            for mut column in tangents.columns_mut() {
+                let largest = column.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                if largest > 0.0 {
+                    column /= largest;
+                }
+            }
             let level = Array2::<f64>::ones((rows.len(), 1));
             let rank = |design: &Array2<f64>| {
                 gam_linalg::faer_ndarray::rrqr_with_permutation(design)

@@ -928,7 +928,7 @@ class Model:
         dict
             ``target``, ``theta_plugin`` (plug-in estimate without debiasing),
             ``theta_debiased`` (Neyman-orthogonal one-step estimate),
-            ``se`` (influence-function standard error),
+            ``se`` (influence-function standard error of ``theta_debiased``),
             ``penalty_bias`` (estimated regularization bias removed),
             ``ci_lower`` / ``ci_upper`` (normal approximation, at ``ci_level``).
         """
@@ -968,7 +968,7 @@ class Model:
         samples: int | None = None,
         seed: int | None = None,
     ) -> PosteriorSamples:
-        """Draw from the model's posterior with NUTS."""
+        """Draw from the posterior of the model's coefficients."""
         rows, _ = self._table(data)
         payload = rust_module().sample_table(
             self._prediction_model, rows, samples, seed

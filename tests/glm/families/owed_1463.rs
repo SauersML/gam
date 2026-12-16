@@ -1,33 +1,11 @@
 //! Regression for #1463 — NB NUTS `model.sample()` must draw the posterior at
 //! the fitted overdispersion `theta_hat`, not the construction seed `theta = 1.0`.
 //!
-//! ## The bug
-//!
-//! `gam::inference::sample::sample_standard` forwards a [`LikelihoodSpec`] into
-//! `run_nuts_sampling_flattened_family`. For Negative-Binomial the NUTS dispatch
-//! (`src/inference/hmc.rs`, the
-//! `(ResponseFamily::NegativeBinomial { theta, .. }, _, _)` arm) destructures
-//! `theta` straight off that spec and passes it through as the NB
-//! log-likelihood / score overdispersion — it does **not** read `theta` from the
-//! `glm.gamma_shape` slot the Gamma arm uses. The spec built for a saved model
-//! carries the *construction seed* `theta = 1.0` (the value that only seeds the
-//! inner solve), so before the fix the NB NUTS likelihood used
-//! `Var(y) = μ + μ²/1` instead of `Var(y) = μ + μ²/θ̂`. Over-stated variance →
-//! every coefficient's posterior SD inflated ~1.4–1.5×. The Wald `summary()`
-//! path was correct; only the HMC/NUTS path was wrong (the HMC sibling of the
-//! replicate-path bug #1124).
-//!
-//! ## The fix (commit `cee906a97`)
-//!
-//! `sample_standard` (`src/inference/sample.rs`) now refreshes the spec's family
-//! `theta` from the fit's jointly-estimated `theta_hat`
-//! (`fit.likelihood_scale.negbin_theta()`) before dispatch — the exact slot the
-//! NUTS arm consumes. The canonical
-//! [`gam::inference::generative::family_noise_parameter`] helper is the single,
-//! public production dispersion picker shared by `gam generate` and
-//! `sample_replicates`. It accepts only family-consistent fitted scale metadata:
-//! estimated NB uses `EstimatedNegBinTheta`, fixed NB uses `FixedNegBinTheta`,
-//! and missing metadata is an error rather than permission to reuse a seed.
+//! The family a model was built with carries the seed `theta = 1.0`. Sampling with it
+//! over-states `Var(y) = μ + μ²/θ` and inflates every coefficient's posterior SD
+//! 1.4 to 1.5 times. The sampler reads the family the fit recorded, whose `theta` is
+//! the fitted one, and `gam generate` and `sample_replicates` read it through
+//! [`gam::inference::generative::family_noise_parameter`].
 //!
 //! ## What this test asserts — against the REAL production function
 //!

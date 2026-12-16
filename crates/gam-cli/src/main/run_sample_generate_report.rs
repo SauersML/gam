@@ -11,16 +11,10 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     require_dataset_rows("sample", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
     let training_headers = model.training_headers.as_ref();
-    let n_base_params = model
-        .fit_result
-        .as_ref()
-        .map(|fr| fr.beta.len())
-        .unwrap_or(0);
-    let adaptive = NutsConfig::for_dimension(n_base_params);
+    let default = NutsConfig::default();
     let cfg = NutsConfig {
-        n_samples: args.samples.unwrap_or(adaptive.n_samples),
-        seed: args.seed.unwrap_or(adaptive.seed),
-        ..adaptive
+        n_samples: args.samples.unwrap_or(default.n_samples),
+        seed: args.seed.unwrap_or(default.seed),
     };
 
     // Unified dispatch over saved model class; the inference::sample module

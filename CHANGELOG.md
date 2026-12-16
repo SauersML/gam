@@ -201,6 +201,66 @@
   event types and 300 or 3,000 people, 2 were accepted before and 12 are now. Most of the others
   stop before their search begins.
 
+- **The smoothing-parameter posterior diagnostic is gone** (#938). It drew smoothing parameters
+  around the fitted ones, graded the plug-in intervals from the weights of those draws, and could go on
+  to quadrature or NUTS over the smoothing parameters. It cost at least 2155 refits, ran only when a Rust
+  caller cleared `skip_rho_posterior_inference`, and no command, summary or Python call showed its
+  result. The uncertainty of the smoothing parameters is still in the smoothing-corrected covariance
+  that `summary()`, `predict()` and `sample()` use. Gone from Rust: `inference::rho_posterior`,
+  `gam_problem::rho_posterior`, the option, the two `FitArtifacts` fields, and
+  `psis::{shape_standard_error, reliable_sample_size}`. `WeightTailShape` lives in `gam_solve::psis`.
+  With it go the `general-mcmc` dependency and 498 of the 931 packages in the lock file. Models saved
+  before this version must be refitted.
+
+- **A debiased functional's standard error is that of the debiased estimate.** `debiased_functional`
+  centred its 95% interval on the penalty-debiased estimate but took its width from the plug-in
+  estimate, which leaves out the noise the correction adds. For a 20-column cubic B-spline fit of a
+  sine at one point (n=150, noise sd 0.5, λ fixed at 1) the reported standard error was 0.109 against
+  a true 0.121, and the interval covered 92.0%. The uncertainty of an estimated λ is still not in it.
+  The low-level `gamfit._rust.debiased_functional` and `gamfit._rust.skovgaard_r_star`, which nothing
+  in the package called, are gone, with the Skovgaard module behind the second.
+
+- **Posterior draws of a survival fit describe the fitted model.** `sample()` on a Royston-Parmar or
+  Weibull fit rebuilt a different likelihood from the one fitted: it dropped the prior weights and
+  the offset column, left the time basis uncentred, added a Weibull fit's saved baseline to the
+  coefficients that already carry it, and let time coefficients go negative, where the cumulative
+  hazard decreases. The draws now come from the fitted posterior inside the fitted cone, by
+  reflective Hamiltonian Monte Carlo (`method == "hmc"`). A survival fit saves its weight column.
+  Competing-risks fits, which `sample()` refused, and marginal-slope fits draw their Laplace
+  posterior.
+
+- **`sample()` draws 1000 per chain unless told otherwise.** The default grew with the number of
+  coefficients, to 10,000 draws per chain from ten coefficients up, on the reasoning that
+  autocorrelation grows with dimension. The draws are nearly independent at any dimension, and `ess`
+  reports what they are worth. `samples=` and `--samples` still set the count.
+
+- **One sampler draws every GLM posterior.** NUTS, the Pólya-Gamma Gibbs samplers and the CUDA
+  Pólya-Gamma path are gone. `sample()` runs Hamiltonian Monte Carlo split around the fit's
+  Laplace approximation and corrected by a Metropolis test. On simulated fits with 500 to 20,000
+  rows it gave 10 to 18 times the effective draws per second of NUTS (Poisson) and 2.5 to 50 times
+  those of Pólya-Gamma Gibbs (logit). Every family and link the solver fits is now sampled exactly:
+  beta regression drew from its Laplace approximation, and Student-t, inverse-Gaussian and the
+  learnable binomial links were refused. `method` is `"hmc"` where it was `"nuts"`, `"polya-gamma"`
+  or `"polya-gamma-jeffreys"`, and draws for a given seed change.
+
+- **The prediction interval of a binomial row hardly slows down with the number of trials.** The
+  band for a new row's observed proportion walked every count from zero to the number of trials, so
+  its cost grew with the trials without limit. Above 2048 trials the tails now come from a short
+  sum, 2.4 to 400 times faster at 65,536 trials. The edges are the same. The Tweedie band sums over
+  the square root of the expected number of jumps where it summed over all of them. A
+  negative-binomial band is right at counts of a million and more, where its distribution function
+  was off by a percent near the median, and at dispersions of 1e14 and more, where rounding cut the
+  band short (68 to 82 for 81 to 120 at a mean of 100 and a dispersion of 1e15).
+
+- **Simultaneous bands keep the spread of a contrast that cancels.** With fewer curve points than
+  coefficients the band was read off `C V C'`. Where the coefficients share a large variance that the
+  contrast removes, rounding made that matrix indefinite and the call failed. It now reads a factor
+  of `V`.
+
+- **`sample()` refuses a direction the fit does not determine.** For a fit that stores no covariance
+  and whose penalized Hessian is singular to rounding, the Laplace draws were exactly zero along
+  that direction. Burn-in that would outgrow memory now ends with the effective sample size reached.
+
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
@@ -440,6 +500,11 @@
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
   71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
+
+- **A fit with a flexible link says where its link falls.** The learned link can turn downwards, so
+  that a larger linear predictor gives a smaller probability. The fit now looks for this, exactly
+  and over the whole link, and its notes name the ranges, those inside the data apart from those
+  beyond it. The cure, a link that cannot fall, is not in yet (#4630).
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
   value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
@@ -501,6 +566,30 @@
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
+
+- **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
+  800 rows could end after 200 iterations without its certificate. When the signs of the residuals
+  cycle, a row's weight now always moves toward the side its residual asks for; it could step back
+  and forth between two weights for ever. Each search for the smoothing parameters then also starts
+  from the last one's result. Fits that do not cycle are unchanged.
+
+- **`warm_start_from` resumes on a table with zero-weight rows.** The model recorded the rows it was
+  fitted on and the refit compared the whole table with them, so the same data counted as other
+  data and the search ran again.
+
+- **A constrained term is refused where the fit does not enforce it.** `shape=`,
+  `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` hold in the standard
+  fit only. Location-scale, transformation-normal, marginal-slope, survival, latent, link-wiggle,
+  multinomial, event-history and response-geometry fits accepted the term and fitted it as if it
+  were free. They now name it.
+
+- **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
+  these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
+  it out. A transformation fit already has a penalized monotone spline in log time beside its
+  `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
+  `survival_likelihood="transformation"`. Location-scale and marginal-slope fits keep the term.
+  A saved model of these kinds that carries one is refused when it is loaded.
+
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
   moved after it was frozen, so a saved model re-centred the term on the rows being predicted.
@@ -518,6 +607,10 @@
 - **A single-hazard survival fit reports its marginal likelihood as `reml_score`.** The field held
   the penalized negative log-likelihood, which does not compare models with different smoothing.
   `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
+  The marginal likelihood needs a positive definite Hessian, so a fit without smoothing is now
+  refused when it ends at a point without one. A column that repeats another is no such case: the
+  marginal likelihood is then the one of the fit without that column.
+
 - **A saved survival surface whose grid starts after time zero is interpolated from the origin**,
   where survival is one. It used to read survival one all the way up to its first knot.
 - **The censoring curve behind the IPCW Brier score counts a tied death as already gone.** On
@@ -4573,7 +4666,6 @@ record. (Two headings, not one, because `.github/workflows/publish.yml`
 extracts the FIRST `## ` section as the GitHub release body, and the record
 below is four hundred kilobytes.)
 
-
 - **A converged, certified fit now says whether the basis it converged on can
   represent what it was asked to model (#2774).** The filed fixture is a
   biobank-shaped association model: a null exposure correlated with 16
@@ -8467,7 +8559,6 @@ below is four hundred kilobytes.)
   data — a response transform — where a boundary knot's multiplicity is
   invisible because the evaluation point never moves across it.
 
-
 - **The multinomial's Firth/Jeffreys separation certificate is now taken on
   `ker(S_λ)` — the directions no smoothing parameter reaches — instead of the
   whole identifiable span (#2612).** `27301d428` fixed which *matrix* the arming
@@ -11936,8 +12027,6 @@ parity reference) actually uses.
   weight `w_s` rather than the observed-information weight `w_h`, with a
   defense-in-depth reject of non-positive `snr_proxy` in the SAE global-optimality
   verdict.
-
-
 
 Broad correctness, inference-accuracy, and performance release on top of
 0.3.142. The headline changes: grouped-**binomial proportion responses** are

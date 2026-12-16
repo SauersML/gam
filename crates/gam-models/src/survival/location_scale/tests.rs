@@ -4132,7 +4132,7 @@ fn survival_ls_wiggle_joint_hessian_matches_assembler_932() {
     let knots = array![-2.5, -2.5, -2.5, -2.5, 3.2, 3.2, 3.2, 3.2];
     let degree = 3usize;
     let xwiggle =
-        survival_wiggle_basis_with_options(q0_exit.view(), &knots, degree, BasisOptions::value())
+        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
             .expect("wiggle design B(q0_exit)");
     let pw = xwiggle.ncols();
     let betaw = Array1::from_shape_fn(pw, |b| 0.25 - 0.08 * b as f64);
@@ -4249,48 +4249,23 @@ fn survival_ls_wiggle_joint_hessian_matches_assembler_932() {
         // and therefore cannot be the composition center without double-warping.
         let u1_index = &dynamic.q_base_exit;
         let u0_index = &dynamic.q_base_entry;
-        let bx0 = survival_wiggle_basis_with_options(
+        let bx0 = monotone_wiggle_basis_with_derivative_order(u1_index.view(), &knots, degree, 0)
+        .unwrap();
+        let bx1 = monotone_wiggle_basis_with_derivative_order(u1_index.view(), &knots, degree, 1)
+        .unwrap();
+        let bx2 = monotone_wiggle_basis_with_derivative_order(u1_index.view(), &knots, degree, 2)
+        .unwrap();
+        let bx3 = monotone_wiggle_basis_with_derivative_order(
             u1_index.view(),
             &knots,
             degree,
-            BasisOptions::value(),
-        )
+            3,
+        ).unwrap();
+        let be0 = monotone_wiggle_basis_with_derivative_order(u0_index.view(), &knots, degree, 0)
         .unwrap();
-        let bx1 = survival_wiggle_basis_with_options(
-            u1_index.view(),
-            &knots,
-            degree,
-            BasisOptions::first_derivative(),
-        )
+        let be1 = monotone_wiggle_basis_with_derivative_order(u0_index.view(), &knots, degree, 1)
         .unwrap();
-        let bx2 = survival_wiggle_basis_with_options(
-            u1_index.view(),
-            &knots,
-            degree,
-            BasisOptions::second_derivative(),
-        )
-        .unwrap();
-        let bx3 = survival_wiggle_third_basis(u1_index.view(), &knots, degree).unwrap();
-        let be0 = survival_wiggle_basis_with_options(
-            u0_index.view(),
-            &knots,
-            degree,
-            BasisOptions::value(),
-        )
-        .unwrap();
-        let be1 = survival_wiggle_basis_with_options(
-            u0_index.view(),
-            &knots,
-            degree,
-            BasisOptions::first_derivative(),
-        )
-        .unwrap();
-        let be2 = survival_wiggle_basis_with_options(
-            u0_index.view(),
-            &knots,
-            degree,
-            BasisOptions::second_derivative(),
-        )
+        let be2 = monotone_wiggle_basis_with_derivative_order(u0_index.view(), &knots, degree, 2)
         .unwrap();
 
         // Coefficient offsets = cumulative block beta widths (time,thr,ls,wiggle).
@@ -4447,7 +4422,7 @@ fn survival_ls_block_diagonal_wiggle_block_matches_single_source_932() {
     let knots = array![-2.5, -2.5, -2.5, -2.5, 3.2, 3.2, 3.2, 3.2];
     let degree = 3usize;
     let xwiggle =
-        survival_wiggle_basis_with_options(q0_exit.view(), &knots, degree, BasisOptions::value())
+        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
             .expect("wiggle design B(q0_exit)");
     let pw = xwiggle.ncols();
     assert!(
@@ -4553,7 +4528,7 @@ fn survival_ls_wiggle_runtime_backend_runs_above_old_width_ceiling_932() {
     ]);
     let degree = 3usize;
     let xwiggle =
-        survival_wiggle_basis_with_options(q0_exit.view(), &knots, degree, BasisOptions::value())
+        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
             .expect("wide wiggle design");
     let pw = xwiggle.ncols();
     assert!(
@@ -4639,7 +4614,7 @@ fn survival_ls_wiggle_zero_weight_row_is_a_structural_zero() {
     let knots = array![-2.5, -2.5, -2.5, -2.5, 3.2, 3.2, 3.2, 3.2];
     let degree = 3usize;
     let xwiggle =
-        survival_wiggle_basis_with_options(q0_exit.view(), &knots, degree, BasisOptions::value())
+        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
             .expect("wiggle design");
     let pw = xwiggle.ncols();
     let inverse_link = residual_distribution_inverse_link(ResidualDistribution::Gaussian);
@@ -4769,7 +4744,7 @@ fn survival_ls_wiggle_third_and_fourth_directional_match_fd_932() {
     let knots = array![-2.5, -2.5, -2.5, -2.5, 3.2, 3.2, 3.2, 3.2];
     let degree = 3usize;
     let xwiggle =
-        survival_wiggle_basis_with_options(q0_exit.view(), &knots, degree, BasisOptions::value())
+        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
             .expect("wiggle design B(q0_exit)");
     let pw = xwiggle.ncols();
     // Wiggle amplitude must keep the survival monotonicity contract
@@ -5161,7 +5136,7 @@ fn survival_ls_wiggle_kernel_value_matches_direct_loglik_932() {
     let knots = array![-2.5, -2.5, -2.5, -2.5, 3.2, 3.2, 3.2, 3.2];
     let degree = 3usize;
     let xwiggle =
-        survival_wiggle_basis_with_options(q0_exit.view(), &knots, degree, BasisOptions::value())
+        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
             .expect("wiggle design B(q0_exit)");
     let pw = xwiggle.ncols();
     let betaw = Array1::from_shape_fn(pw, |b| 0.06 - 0.02 * b as f64);
@@ -5684,7 +5659,7 @@ fn survival_ls_link_wiggle_block_gradient_matches_finite_difference_2695() {
     ]);
     let degree = 3usize;
     let xwiggle =
-        survival_wiggle_basis_with_options(q0_exit.view(), &knots, degree, BasisOptions::value())
+        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
             .expect("link wiggle design");
     let pw = xwiggle.ncols();
     assert!(pw >= 2, "the fixture must install a real wiggle block, got pw={pw}");
@@ -5946,7 +5921,7 @@ fn survival_ls_link_wiggle_real_warp_oracle_2695(knot_half_span: f64) {
     }
     let degree = 3usize;
     let xwiggle =
-        survival_wiggle_basis_with_options(q0_exit.view(), &knots, degree, BasisOptions::value())
+        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
             .expect("link wiggle design");
     let pw = xwiggle.ncols();
     assert!(pw >= 2, "the fixture must install a real wiggle block, got pw={pw}");
@@ -6336,7 +6311,7 @@ fn link_warp_knot_crossing_gap_2695(
 
     let seed_q0 = Array1::from_shape_fn(n, |i| q0_slope(i) * B_STAR);
     let xwiggle =
-        survival_wiggle_basis_with_options(seed_q0.view(), &knots, degree, BasisOptions::value())
+        monotone_wiggle_basis_with_derivative_order(seed_q0.view(), &knots, degree, 0)
             .expect("link wiggle design");
     let pw = xwiggle.ncols();
     assert!(pw >= 2, "the fixture must install a real wiggle block, got pw={pw}");
@@ -6518,11 +6493,11 @@ fn probe_2695_joint_hessian_across_an_interior_knot() {
                 };
 
                 let seed_q0 = Array1::from_shape_fn(n, |i| q0_slope(i) * B_STAR);
-                let xwiggle = survival_wiggle_basis_with_options(
+                let xwiggle = monotone_wiggle_basis_with_derivative_order(
                     seed_q0.view(),
                     &knots,
                     degree,
-                    BasisOptions::value(),
+                    0,
                 )
                 .expect("link wiggle design");
                 let pw = xwiggle.ncols();

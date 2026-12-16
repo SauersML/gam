@@ -52,7 +52,6 @@ fn noiseless_gaussian_smoothing_correction_is_a_valid_covariance_2490() {
         None,
         gaussian_identity_likelihood(),
         &FitOptions {
-            skip_rho_posterior_inference: true,
             max_iter: 80,
             tol: 1e-8,
             nullspace_dims: vec![2],

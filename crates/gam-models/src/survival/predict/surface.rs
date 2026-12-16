@@ -66,8 +66,7 @@ impl TimeDesign {
             probe.keep_cols.as_ref(),
         )?;
         let weibull = likelihood_mode == SurvivalLikelihoodMode::Weibull;
-        let wiggled = model.has_baseline_time_wiggle();
-        if !weibull && !wiggled {
+        if !weibull && !model.has_baseline_time_wiggle() {
             require_structural_survival_time_basis(&probe.basisname, "saved survival prediction")?;
         }
         // The fit centers every time design at its anchor, so the saved coefficients are those of
@@ -81,10 +80,10 @@ impl TimeDesign {
         } else {
             None
         };
-        // A Weibull fit without a time wiggle carries its whole baseline in the coefficient of the
+        // A Weibull fit carries its whole baseline in the coefficient of the
         // centered `log t` column. The scale and shape saved beside it restate that baseline for
         // reporting; as an offset they would count it twice (gam#897).
-        let baseline = if weibull && !wiggled {
+        let baseline = if weibull {
             SurvivalBaselineConfig {
                 target: SurvivalBaselineTarget::Linear,
                 scale: None,
@@ -144,6 +143,16 @@ impl TimeDesign {
             exit_offset,
             exit_rate_offset,
         })
+    }
+
+    /// Times where the basis changes its polynomial piece.
+    pub(super) fn breaks(&self) -> impl Iterator<Item = f64> + '_ {
+        let knots = match &self.basis {
+            SurvivalTimeBasisConfig::None | SurvivalTimeBasisConfig::Linear => None,
+            SurvivalTimeBasisConfig::BSpline { knots, .. }
+            | SurvivalTimeBasisConfig::ISpline { knots, .. } => Some(knots),
+        };
+        knots.into_iter().flatten().map(|knot| knot.exp())
     }
 
     /// The rows at strictly positive `times`.

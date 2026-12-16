@@ -109,13 +109,6 @@ impl LatentWindows {
                 ),
             });
         }
-        if model.has_baseline_time_wiggle() {
-            return Err(SurvivalPredictError::IncompatibleSchema {
-                reason:
-                    "saved latent survival/binary model contains forbidden baseline timewiggle metadata"
-                        .to_string(),
-            });
-        }
         if req.noise_offset.iter().any(|value| *value != 0.0) {
             return Err(SurvivalPredictError::InvalidInput {
                 reason: "latent-window survival has no secondary offset coordinate".to_string(),

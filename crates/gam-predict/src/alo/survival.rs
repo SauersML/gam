@@ -11,7 +11,7 @@ use gam_models::survival::predict::{
 use gam_models::survival::{
     CauseSpecificSurvivalAloRowInput, LatentBinaryAloRowInput, LatentSurvivalAloRowInput,
     LatentSurvivalAloSigma, SurvivalLikelihoodMode, SurvivalLocationScaleAloRowInput,
-    SurvivalLocationScaleAloTimeWiggleInput, SurvivalLocationScaleAloWiggleInput,
+    SurvivalLocationScaleAloWiggleInput,
     SurvivalMarginalSlopeSavedAloReplayInput, cause_specific_survival_alo_row_geometry,
     latent_binary_alo_row_geometry, latent_survival_alo_row_geometry,
     replay_saved_survival_marginal_slope_alo, require_saved_survival_likelihood_mode,
@@ -345,7 +345,7 @@ fn location_scale_alo(
             eta_log_sigma_derivative_exit: log_scale_rate[row],
             entry_active: !entry_at_origin[row],
             time_wiggle: time_wiggle.as_ref().map(|(beta, basis)| {
-                SurvivalLocationScaleAloTimeWiggleInput {
+                SurvivalLocationScaleAloWiggleInput {
                     beta,
                     entry_basis: basis_row(&basis.entry.value, row),
                     entry_basis_d1: basis_row(&basis.entry.d1, row),

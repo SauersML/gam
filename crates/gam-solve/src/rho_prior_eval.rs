@@ -19,8 +19,7 @@
 //! * `GammaPrecision{shape,rate}` — Gamma(shape, rate) hyperprior on the
 //!   precision `λ = exp(r)`, using the REML/LAML MAP-in-lambda convention and
 //!   contributing (up to an additive constant) cost `rate · λ − (shape − 1) · r`,
-//!   grad `rate · λ − (shape − 1)`, Hessian `rate · λ`. Samplers over `r`
-//!   include the `+r` Jacobian and therefore use the transformed density instead.
+//!   grad `rate · λ − (shape − 1)`, Hessian `rate · λ`.
 //! * `Independent`    — one prior per coordinate; the same per-coordinate math
 //!   summed/stacked, with nested `Independent` priors rejected as invalid.
 //!
@@ -54,94 +53,6 @@ pub(crate) fn pc_prior_rate(upper: f64, tail_prob: f64) -> f64 {
 pub(crate) fn pc_prior_terms(theta: f64, r: f64) -> (f64, f64, f64) {
     let e = (-0.5 * r).exp();
     (0.5 * r + theta * e, 0.5 - 0.5 * theta * e, 0.25 * theta * e)
-}
-
-/// Proper prior contribution added at the sampling boundary for one smoothing
-/// coordinate whose deterministic criterion prior is unset.
-///
-/// The fit evaluates `Flat` directly, hence contributes exact zero for every
-/// finite `r`. A sampler over `r` instead needs a proper density, so it adds the
-/// weak PC prior derived by the distribution policy. Keeping this boundary
-/// explicit prevents a future fitting path from mistaking the sampler's derived
-/// prior for part of REML/LAML.
-pub(crate) fn rho_distribution_default_terms(theta: f64, r: f64) -> (f64, f64, f64) {
-    pc_prior_terms(theta, r)
-}
-
-/// The amount [`distribution_correction`] adds to the fitting criterion, with
-/// its derivatives in `ρ`. Every term is per-coordinate, so the curvature is
-/// the diagonal `hessian_diagonal`.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DistributionCorrection {
-    pub(crate) cost: f64,
-    pub(crate) gradient: Array1<f64>,
-    pub(crate) hessian_diagonal: Array1<f64>,
-}
-
-/// Convert the fitting objective's prior contribution to a density with respect
-/// to `dρ`. Numerical integration and sampling must use this same correction.
-/// Unset coordinates receive the existing proper PC distribution prior; an
-/// explicit Gamma prior on precision additionally needs `dλ/dρ = exp(ρ)`, whose
-/// log is linear in `ρ` and so adds no curvature. Normal and PC priors are
-/// already expressed with respect to `dρ`.
-pub(crate) fn distribution_correction(
-    prior: &RhoPrior,
-    rho: &Array1<f64>,
-    default_pc_rate: f64,
-) -> Result<DistributionCorrection, RhoPriorError> {
-    if !default_pc_rate.is_finite() || default_pc_rate <= 0.0 {
-        return Err(RhoPriorError::constraint_violation(
-            "rho distribution requires a finite positive default PC rate".into(),
-        ));
-    }
-    let independent = match prior {
-        RhoPrior::Independent(priors) => {
-            if priors.len() != rho.len() {
-                return Err(RhoPriorError::dimension_mismatch(format!(
-                    "Independent rho prior length mismatch: got {}, expected {}",
-                    priors.len(),
-                    rho.len()
-                )));
-            }
-            Some(priors)
-        }
-        _ => None,
-    };
-    let mut cost = 0.0;
-    let mut gradient = Array1::zeros(rho.len());
-    let mut hessian_diagonal = Array1::zeros(rho.len());
-    for (index, &r) in rho.iter().enumerate() {
-        let scalar = independent.map_or(prior, |priors| &priors[index]);
-        // Share the fitting engine's shape, parameter and scalar-prior checks.
-        scalar_terms(scalar, r, "rho distribution prior")?;
-        let (value, derivative, curvature) = match scalar {
-            RhoPrior::Flat => rho_distribution_default_terms(default_pc_rate, r),
-            RhoPrior::GammaPrecision { shape, rate } if *shape == 1.0 && *rate == 0.0 => {
-                rho_distribution_default_terms(default_pc_rate, r)
-            }
-            RhoPrior::GammaPrecision { rate, .. } if *rate == 0.0 => {
-                return Err(RhoPriorError::constraint_violation(
-                    "a zero-rate Gamma precision prior does not define a proper rho distribution"
-                        .into(),
-                ));
-            }
-            RhoPrior::GammaPrecision { .. } => (-r, -1.0, 0.0),
-            RhoPrior::Normal { .. } | RhoPrior::PenalizedComplexity { .. } => (0.0, 0.0, 0.0),
-            RhoPrior::Independent(_) => {
-                return Err(RhoPriorError::constraint_violation(
-                    "rho distribution prior must not contain nested Independent priors".into(),
-                ));
-            }
-        };
-        cost += value;
-        gradient[index] = derivative;
-        hessian_diagonal[index] = curvature;
-    }
-    Ok(DistributionCorrection {
-        cost,
-        gradient,
-        hessian_diagonal,
-    })
 }
 
 /// What a caller wants done when the configured prior is malformed (e.g. a
@@ -338,87 +249,6 @@ pub(crate) fn evaluate_strict(prior: &RhoPrior, rho: &Array1<f64>) -> Result<Rho
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn distribution_correction_uses_precision_jacobian_1561() {
-        let prior = RhoPrior::GammaPrecision {
-            shape: 3.0,
-            rate: 2.0,
-        };
-        for r in [-4.0_f64, 0.0, 2.0] {
-            let rho = Array1::from_vec(vec![r]);
-            let criterion = evaluate_strict(&prior, &rho).expect("valid Gamma prior");
-            let correction =
-                distribution_correction(&prior, &rho, 0.5).expect("proper Gamma density");
-            // p(λ) ∝ λ² exp(-2λ), hence p(ρ) ∝ exp(3ρ - 2 exp(ρ)).
-            approx(criterion.cost + correction.cost, 2.0 * r.exp() - 3.0 * r);
-            approx(
-                criterion.gradient[0] + correction.gradient[0],
-                2.0 * r.exp() - 3.0,
-            );
-            // The Jacobian is linear in ρ: the density's curvature is the
-            // criterion's own `rate · λ`.
-            let criterion_curvature = criterion.hessian.map_or(0.0, |h| h[[0, 0]]);
-            approx(
-                criterion_curvature + correction.hessian_diagonal[0],
-                2.0 * r.exp(),
-            );
-        }
-    }
-
-    #[test]
-    fn distribution_correction_preserves_coordinate_and_flat_semantics_1561() {
-        let theta = 0.5;
-        let rho = Array1::from_vec(vec![-1.0, 0.0, 2.0]);
-        let flat_gamma = RhoPrior::GammaPrecision {
-            shape: 1.0,
-            rate: 0.0,
-        };
-        let flat = distribution_correction(&RhoPrior::Flat, &rho, theta).unwrap();
-        assert_eq!(
-            flat,
-            distribution_correction(&flat_gamma, &rho, theta).unwrap()
-        );
-        let priors = [
-            RhoPrior::Flat,
-            RhoPrior::Normal { mean: 2.0, sd: 3.0 },
-            flat_gamma,
-        ];
-        let joint =
-            distribution_correction(&RhoPrior::Independent(priors.to_vec()), &rho, theta).unwrap();
-        let mut expected = 0.0;
-        for (index, prior) in priors.iter().enumerate() {
-            let single =
-                distribution_correction(prior, &Array1::from_vec(vec![rho[index]]), theta).unwrap();
-            expected += single.cost;
-            approx(joint.gradient[index], single.gradient[0]);
-            approx(joint.hessian_diagonal[index], single.hessian_diagonal[0]);
-        }
-        approx(joint.cost, expected);
-        approx(joint.gradient[1], 0.0);
-        approx(joint.hessian_diagonal[1], 0.0);
-        // An unset coordinate carries the PC prior's curvature `(θ/4)e^{-ρ/2}`.
-        approx(joint.hessian_diagonal[0], 0.25 * theta * (0.5f64).exp());
-    }
-
-    #[test]
-    fn distribution_correction_rejects_improper_and_malformed_priors_1561() {
-        let rho = Array1::from_vec(vec![1.0]);
-        for prior in [
-            RhoPrior::GammaPrecision {
-                shape: 2.0,
-                rate: 0.0,
-            },
-            RhoPrior::Normal {
-                mean: 0.0,
-                sd: -1.0,
-            },
-            RhoPrior::Independent(vec![]),
-            RhoPrior::Independent(vec![RhoPrior::Independent(vec![RhoPrior::Flat])]),
-        ] {
-            assert!(distribution_correction(&prior, &rho, 0.5).is_err());
-        }
-    }
 
     pub(crate) fn approx(a: f64, b: f64) {
         assert!((a - b).abs() <= 1e-12, "expected {a} ~= {b}");

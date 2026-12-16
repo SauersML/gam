@@ -15,7 +15,7 @@ use crate::inference::model::{
     survival_baseline_config_from_model,
 };
 use gam_data::EncodedDataset;
-use crate::model_types::{BlockRole, FittedBlock, FittedLinkState, UnifiedFitResult};
+use crate::model_types::{BlockRole, FittedLinkState, UnifiedFitResult};
 use crate::probability::signed_probit_logcdf_and_mills_ratio;
 use crate::survival::construction::{
     SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
@@ -1514,53 +1514,6 @@ pub fn predict_competing_risks_survival(
     covariance_mode: InferenceCovarianceMode,
 ) -> Result<CompetingRisksPredictResult, SurvivalPredictError> {
     log_hazard_competing_risks(&req, covariance_mode, None)
-}
-
-fn saved_cause_specific_timewiggles(
-    model: &SavedModel,
-    fit: &UnifiedFitResult,
-    cause_count: usize,
-) -> Result<Vec<Option<SavedBaselineTimeWiggleRuntime>>, SurvivalPredictError> {
-    let (knots, degree, penalty_orders, double_penalty, by_cause) = match (
-        &model.baseline_timewiggle_knots,
-        model.baseline_timewiggle_degree,
-        &model.baseline_timewiggle_penalty_orders,
-        model.baseline_timewiggle_double_penalty,
-        &model.beta_baseline_timewiggle_by_cause,
-    ) {
-        (None, None, None, None, None) => return Ok(vec![None; cause_count]),
-        (Some(knots), Some(degree), Some(orders), Some(double_penalty), Some(by_cause)) => {
-            (knots, degree, orders, double_penalty, by_cause)
-        }
-        _ => {
-            return Err(SurvivalPredictError::MissingFitMetadata {
-                reason: "the saved competing-risks model has only a part of its baseline time wiggle"
-                    .to_string(),
-            });
-        }
-    };
-    let fits = |(beta, block): (&Vec<f64>, &FittedBlock)| beta.len() <= block.beta.len();
-    if by_cause.len() != cause_count || !by_cause.iter().zip(&fit.blocks).all(fits) {
-        return Err(SurvivalPredictError::IncompatibleSchema {
-            reason: format!(
-                "the baseline time wiggles of the saved competing-risks model have {:?} \
-                 coefficients, which are not the ends of its {cause_count} causes' blocks",
-                by_cause.iter().map(Vec::len).collect::<Vec<_>>()
-            ),
-        });
-    }
-    Ok(by_cause
-        .iter()
-        .map(|beta| {
-            Some(SavedBaselineTimeWiggleRuntime {
-                knots: knots.clone(),
-                degree,
-                penalty_orders: penalty_orders.clone(),
-                double_penalty,
-                beta: beta.clone(),
-            })
-        })
-        .collect())
 }
 
 /// The named refusal of a published survival surface whose curve increases,

@@ -417,23 +417,11 @@ fn prediction_into_py(
     Ok(out.into_any().unbind())
 }
 
-fn resolve_nuts_config(
-    model: &FittedModel,
-    samples: Option<usize>,
-    seed: Option<u64>,
-) -> NutsConfig {
-    // Mirror the CLI's adaptive sizing: NUTS draws needed grow with the
-    // coefficient count, so we anchor on the saved beta length.
-    let n_base_params = model
-        .fit_result
-        .as_ref()
-        .map(|fr| fr.beta.len())
-        .unwrap_or(0);
-    let adaptive = NutsConfig::for_dimension(n_base_params);
+fn resolve_nuts_config(samples: Option<usize>, seed: Option<u64>) -> NutsConfig {
+    let default = NutsConfig::default();
     NutsConfig {
-        n_samples: samples.unwrap_or(adaptive.n_samples),
-        seed: seed.unwrap_or(adaptive.seed),
-        ..adaptive
+        n_samples: samples.unwrap_or(default.n_samples),
+        seed: seed.unwrap_or(default.seed),
     }
 }
 
