@@ -63,6 +63,7 @@ bench/**/results*.json
 bench/**/results.json
 bench/**/RESULTS*.md
 bench/**/RESULTS*
+bench/pvalue_calibration/pv-*/results*
 scripts/__pycache__/
 scripts/latest_benchmark_summary.md
 scripts/codex_nightrun.sh
