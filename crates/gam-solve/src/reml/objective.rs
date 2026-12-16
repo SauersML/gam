@@ -1035,7 +1035,8 @@ impl<'a> RemlState<'a> {
             second: det2,
         };
 
-        let ctx = self.build_derivative_context(pirls_result, bundle)?;
+        // Firth fits take the dense builder.
+        let ctx = self.build_derivative_context(pirls_result, None)?;
         // Sparse-exact `log|H|` is the ordinary Cholesky log determinant of
         //
         //     H(ρ) = X'W(ρ)X + S_λ(ρ),
@@ -2249,10 +2250,9 @@ mod tests {
     };
     use crate::pirls::{VarianceJet, e_obs_from_jets};
     use faer::Side;
-    use gam_linalg::faer_ndarray::FaerCholesky;
     use gam_problem::{LinkComponent, MixtureLinkSpec};
     use ndarray::array;
-    use num_dual::{Dual3_64, Dual64, DualNum, third_derivative};
+    use num_dual::{Dual3_64, third_derivative};
 
     #[test]
     pub(crate) fn flat_deterministic_criterion_is_zero_for_every_rho_2623() {

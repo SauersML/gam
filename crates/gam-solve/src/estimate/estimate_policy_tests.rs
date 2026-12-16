@@ -23,6 +23,7 @@ use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, array};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use rayon::prelude::*;
 use std::sync::atomic::Ordering;
 
 /// Two-smooth fixture for the outer-curvature routing check: an intercept plus
