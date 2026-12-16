@@ -220,7 +220,7 @@ that combination produces a confidently significant false association. Read
 ## diagnose()
 
 ```text
-diag = model.diagnose(data, *, y=None, interval=0.95)
+diag = model.diagnose(data, *, interval=0.95)
 ```
 
 `diagnose` calls `predict` on the feature columns of `data` with the
@@ -230,7 +230,6 @@ response.
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `data` | required | Table-like input that includes the response column. |
-| `y` | `None` | Response column name. Defaults to `model.response_name`. Required when the formula does not name a single response (e.g. survival `Surv(...)` formulas). |
 | `interval` | `0.95` | Coverage probability forwarded to `predict`. Set `None` to skip interval columns. |
 
 Returns a frozen `Diagnostics` dataclass:
@@ -243,11 +242,11 @@ Returns a frozen `Diagnostics` dataclass:
 | `residuals` | `list[float]` | `observed - predicted[point_column]`. |
 | `predicted` | `dict[str, ndarray]` | The predict-table columns (at least the point column; with `interval` also its `_lower` / `_upper` bands). |
 | `point_column` | `str` | Name of the response-scale point series in `predicted`: `"posterior_mean"` for standard and location-scale fits, `"mean"` for the transformation-normal and Bernoulli marginal-slope classes. |
-| `metrics` | `dict[str, int \| float]` | `n_obs`, `mae`, `rmse`, `bias`; adds `r_squared` when the response variance is positive. For a response of 0 and 1: `n_obs`, `auc`, `pr_auc`, `brier`, `logloss`, `nagelkerke_r2`, `ece`. |
+| `metrics` | `dict[str, int \| float]` | `n_obs`, `mae`, `rmse`, `bias`; adds `r_squared` when the response variance is positive. For a binomial model whose observed responses are all 0 or 1: `n_obs`, `auc`, `pr_auc`, `brier`, `logloss`, `nagelkerke_r2`, `ece`. |
 
-`diagnose` raises `ValueError` when the response column cannot be
-inferred or is missing from `data`. The point column it reads is the one
-the model's class publishes through `predict(..., return_type="dict")`.
+`diagnose` raises `SchemaMismatchError` when the response column is missing
+from `data`, and refuses a survival model: score that with
+`SurvivalPrediction.concordance`.
 
 ## check()
 
@@ -380,7 +379,7 @@ model.model_class               # str, e.g. "standard", "survival marginal-slope
 model.is_survival               # bool
 model.is_marginal_slope         # bool
 model.is_transformation_normal  # bool
-model.response_name             # str | None (None for Surv(...) or non-simple lhs formulas)
+model.response_name             # str | None (None for Surv(...))
 model.training_table_kind       # "pandas" | "polars" | "pyarrow" | "numpy" | "mapping" | "records" | "rows" | "unknown"
 model.group_metadata            # dict | None, persisted per-group metadata
 model.deployment_extensions     # tuple of dicts, no-refit group extensions

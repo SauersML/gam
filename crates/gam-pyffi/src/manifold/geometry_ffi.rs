@@ -23,7 +23,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<manifold::PyManifold>()?;
     module.add_class::<PyEncodedTable>()?;
     module.add_class::<multinomial::PyMultinomialModel>()?;
-    module.add_function(wrap_pyfunction!(response_column_name, module)?)?;
     module.add_function(wrap_pyfunction!(build_info, module)?)?;
     module.add_function(wrap_pyfunction!(
         crate::ffi::python_log::sync_log_level_from_python,

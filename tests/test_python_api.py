@@ -1249,6 +1249,23 @@ def test_diagnose_keeps_regression_metrics_for_gaussian_family() -> None:
     assert "auc" not in diag.metrics
 
 
+def test_diagnose_reports_no_classes_for_proportions() -> None:
+    """An AUC of proportions would call every response above one half a positive case."""
+    x = np.linspace(-1.0, 1.0, 60)
+    share = np.round(20.0 / (1.0 + np.exp(-x))) / 20.0
+    frame = pd.DataFrame({"x": x, "share": share, "trials": 20.0})
+    model = gamfit.fit(frame, "share ~ x", family="binomial", weights="trials")
+    metrics = model.diagnose(frame).metrics
+    assert "auc" not in metrics
+    assert metrics["rmse"] < 0.05
+
+
+def test_diagnose_needs_a_response_column() -> None:
+    model = gamfit.fit(training_frame(), "y ~ x")
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'y' is missing"):
+        model.diagnose(training_frame().drop(columns="y"))
+
+
 def test_gamclassifier_score_is_accuracy_and_metrics_panel_is_sane() -> None:
     """`GAMClassifier.score` is ClassifierMixin accuracy (the sklearn classifier
     contract), and `.metrics` surfaces the full AUC/Brier/... panel."""

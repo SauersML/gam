@@ -196,10 +196,16 @@ impl PyFittedModel {
         matches!(self.model.payload().family_state, FittedFamily::TransformationNormal { .. })
     }
 
-    /// Whether the response is 0 or 1, so that a prediction is scored as a probability.
+    /// The column of the response, if the formula names one. `Surv(...)` has several.
     #[getter]
-    fn binary_response(&self) -> bool {
-        match &self.model.payload().family_state {
+    fn response_name(&self) -> Option<String> {
+        gam::terms::inference::formula_dsl::formula_response_column(&self.model.payload().formula)
+    }
+
+    /// Whether `observed` are classes, 0 or 1, that the model gives the probability of. A
+    /// binomial model of proportions has no classes.
+    fn predicts_classes(&self, observed: Vec<f64>) -> bool {
+        let binomial = match &self.model.payload().family_state {
             FittedFamily::LatentBinary { .. } => true,
             FittedFamily::Standard { likelihood, .. }
             | FittedFamily::LocationScale { likelihood, .. }
@@ -209,7 +215,8 @@ impl PyFittedModel {
             FittedFamily::Survival { .. }
             | FittedFamily::TransformationNormal { .. }
             | FittedFamily::LatentSurvival { .. } => false,
-        }
+        };
+        binomial && observed.iter().all(|&value| value == 0.0 || value == 1.0)
     }
 
     /// The scale and the degrees of freedom of a Student-t fit.

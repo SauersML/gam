@@ -209,11 +209,6 @@ fn parse_fit_config(config_json: Option<&str>) -> Result<FitConfig, String> {
     gam::config_resolve::parse_fit_config_json(config_json)
 }
 
-#[pyfunction]
-fn response_column_name(formula: &str) -> Option<String> {
-    gam::terms::inference::formula_dsl::formula_response_column(formula)
-}
-
 #[cfg(test)]
 mod prediction_column_tests {
     use super::*;

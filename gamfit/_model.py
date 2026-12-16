@@ -1103,7 +1103,8 @@ class Model:
 
     @property
     def response_name(self) -> str | None:
-        return rust_module().response_column_name(self.formula)
+        """The column of the response. ``None`` for ``Surv(...)``, which has several."""
+        return self._prediction_model.response_name
 
     @property
     def training_table_kind(self) -> str:
@@ -1243,23 +1244,16 @@ class Model:
             return shares[term]
         return shares
 
-    def diagnose(
-        self,
-        data: Any,
-        *,
-        y: str | None = None,
-        interval: float | None = 0.95,
-    ) -> Diagnostics:
-        """Score the fitted model on held-out ``data``."""
+    def diagnose(self, data: Any, *, interval: float | None = 0.95) -> Diagnostics:
+        """Compare the predictions at the rows of ``data`` with its response column."""
         from ._diagnose_plot import diagnose as _diagnose
 
-        return _diagnose(self, data, y=y, interval=interval)
+        return _diagnose(self, data, interval=interval)
 
     def plot(
         self,
         data: Any,
         *,
-        y: str | None = None,
         interval: float | None = 0.95,
         kind: str = "prediction",
         ax: Any | None = None,
@@ -1273,7 +1267,7 @@ class Model:
         """
         from ._diagnose_plot import plot as _plot
 
-        return _plot(self, data, y=y, interval=interval, kind=kind, ax=ax)
+        return _plot(self, data, interval=interval, kind=kind, ax=ax)
 
     def __repr__(self) -> str:
         summary = self.summary()

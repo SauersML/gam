@@ -115,6 +115,13 @@ def test_concordance_scores_the_risk_order() -> None:
     assert np.isnan(curves.concordance([5.0, 15.0, 25.0], np.zeros(3)))
 
 
+def test_diagnose_refuses_a_model_without_one_response_column(weibull) -> None:
+    model, rows = weibull
+    assert model.response_name is None
+    with pytest.raises(ValueError, match="no single response column"):
+        model.diagnose(rows)
+
+
 def test_an_interval_request_returns_the_posterior_interval(weibull) -> None:
     model, rows = weibull
     point = model.predict(rows)

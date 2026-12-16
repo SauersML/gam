@@ -6,7 +6,7 @@ from typing import Any, TYPE_CHECKING
 
 from ._binding import rust_module
 from ._diagnostics import Diagnostics
-from .errors import FormulaError
+from .errors import FormulaError, SchemaMismatchError
 from ._matplotlib import pyplot
 from ._tables import coerce_numeric_vector, table_columns
 
@@ -14,21 +14,16 @@ if TYPE_CHECKING:
     from ._model import Model
 
 
-def diagnose(
-    model: "Model",
-    data: Any,
-    *,
-    y: str | None = None,
-    interval: float | None = 0.95,
-) -> Diagnostics:
+def diagnose(model: "Model", data: Any, *, interval: float | None) -> Diagnostics:
     columns, _kind = table_columns(data)
-    response_name = y or model.response_name
+    response_name = model.response_name
     if response_name is None:
-        raise FormulaError("could not infer the response column; pass y='column_name'")
-    if response_name not in columns:
         raise FormulaError(
-            f"response column '{response_name}' is missing from the diagnostic data"
+            f"{model.formula!r} has no single response column to compare predictions with; score a "
+            "survival model with SurvivalPrediction.concordance"
         )
+    if response_name not in columns:
+        raise SchemaMismatchError(f"response column {response_name!r} is missing from the table")
     prediction_columns = {
         name: values for name, values in columns.items() if name != response_name
     }
@@ -42,7 +37,7 @@ def diagnose(
     point = predicted[fitted.point_column]
     scored = rust_module().diagnostics_from_predictions(observed, point)
     metrics = scored["metrics"]
-    if fitted.binary_response:
+    if fitted.predicts_classes(observed):
         metrics = {
             "n_obs": metrics["n_obs"],
             **rust_module().classification_metrics(observed, point),
@@ -58,22 +53,11 @@ def diagnose(
     )
 
 
-def plot(
-    model: "Model",
-    data: Any,
-    *,
-    y: str | None = None,
-    interval: float | None = 0.95,
-    kind: str = "prediction",
-    ax: Any | None = None,
-) -> Any:
-    """Plot the model's behaviour on ``data`` with matplotlib."""
+def plot(model: "Model", data: Any, *, interval: float | None, kind: str, ax: Any | None) -> Any:
     plt = pyplot()
 
     columns, _table_kind = table_columns(data)
-    diagnostics = diagnose(
-        model, data, y=y, interval=interval if kind == "prediction" else None
-    )
+    diagnostics = diagnose(model, data, interval=interval if kind == "prediction" else None)
     if ax is None:
         _, ax = plt.subplots()
     if ax is None:
@@ -118,7 +102,7 @@ def plot(
                 label="observed",
             )
         ax.set_xlabel(x_name)
-        ax.set_ylabel(diagnostics.response_name or "response")
+        ax.set_ylabel(diagnostics.response_name)
     elif kind == "residuals":
         ax.scatter(
             diagnostics.predicted[diagnostics.point_column],
