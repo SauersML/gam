@@ -3551,7 +3551,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         }
         if active_or_projected > 0 {
             log::debug!(
-                "[CERTIFICATE-PROJECTION] {context}: fidelity={fidelity:?},                  active_or_projected={active_or_projected},                  records(index,rho,model_lo,model_hi,projection_lo,projection_hi,raw_g,projected_g,detector_railed)={projection_records:?}{}",
+                "[CERTIFICATE-PROJECTION] {context}: fidelity={fidelity:?}, active_or_projected={active_or_projected}, records(index,rho,model_lo,model_hi,projection_lo,projection_hi,raw_g,projected_g,detector_railed)={projection_records:?}{}",
                 if active_or_projected > projection_records.len() {
                     " (truncated)"
                 } else {
@@ -4934,7 +4934,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
             .map_err(|err| {
                 EstimationError::RemlOptimizationFailed(format!(
-                    "{context}: failed to re-own the certified point after                      rail/tail probing: {err}"
+                    "{context}: failed to re-own the certified point after rail/tail probing: {err}"
                 ))
             })?;
         result.final_value = restored.cost;
@@ -6479,7 +6479,7 @@ pub(crate) fn run_outer_uncertified(
             || bound_hi.len() != cap.n_params
         {
             return Err(EstimationError::InvalidInput(format!(
-                "{context}: outer bound dimension mismatch: parameters={},                  model_lower={}, model_upper={}, search_lower={}, search_upper={}",
+                "{context}: outer bound dimension mismatch: parameters={}, model_lower={}, model_upper={}, search_lower={}, search_upper={}",
                 cap.n_params,
                 model_lo.len(),
                 model_hi.len(),
@@ -6493,13 +6493,13 @@ pub(crate) fn run_outer_uncertified(
                 || model_lo[i] > model_hi[i]
             {
                 return Err(EstimationError::InvalidInput(format!(
-                    "{context}: outer model-domain bounds are invalid at coordinate {native}:                      lower={}, upper={}",
+                    "{context}: outer model-domain bounds are invalid at coordinate {native}: lower={}, upper={}",
                     model_lo[i], model_hi[i]
                 )));
             }
             if bound_lo[i] < model_lo[i] || bound_hi[i] > model_hi[i] {
                 return Err(EstimationError::InvalidInput(format!(
-                    "{context}: outer search bounds escape the model domain at coordinate {native}:                      model=[{}, {}], search=[{}, {}]",
+                    "{context}: outer search bounds escape the model domain at coordinate {native}: model=[{}, {}], search=[{}, {}]",
                     model_lo[i], model_hi[i], bound_lo[i], bound_hi[i]
                 )));
             }

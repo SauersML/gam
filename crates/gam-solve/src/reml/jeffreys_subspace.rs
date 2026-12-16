@@ -6046,7 +6046,7 @@ mod tests {
             (
                 Array2::<f64>::eye(4) * 2.0,
                 0usize,
-                "a full-rank penalty reaches every direction, so nothing is left                  for the term to bound",
+                "a full-rank penalty reaches every direction, so nothing is left for the term to bound",
             ),
         ] {
             let p = s.nrows();
