@@ -48,12 +48,11 @@
 //! Before the fix the fit collapses (rmse ≈ 0.31, curv_rms ≈ 0.15); after, it
 //! recovers (rmse ≈ 0.05, curv_rms ≈ 6–8).
 
+use crate::common::{config, dataset, eta_at, fit_standard};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -91,32 +90,14 @@ fn convex_shape_smooth_does_not_park_in_linear_corner_at_collapsing_k() {
     let sigma = 0.4_f64;
     let (x, y, t) = make_convex_data(7, n, sigma);
 
-    let headers = vec!["x".to_string(), "y".to_string()];
-    let rows: Vec<csv::StringRecord> = (0..n)
-        .map(|i| csv::StringRecord::from(vec![x[i].to_string(), y[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode convex dataset");
+    let ds = dataset(&[("x", &x), ("y", &y)]);
     let x_idx = ds.column_map()["x"];
     let width = ds.headers.len();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result =
-        fit_from_formula("y ~ s(x, k=20, shape=convex)", &ds, &cfg).expect("gam convex smooth fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("Gaussian convex smooth is a scalar family => expected FitResult::Standard");
-    };
+    let fit = fit_standard("y ~ s(x, k=20, shape=convex)", &ds, &config("gaussian"));
 
     // Fitted mean at the training points => truth-recovery RMSE.
-    let mut train_grid = Array2::<f64>::zeros((n, width));
-    for i in 0..n {
-        train_grid[[i, x_idx]] = x[i];
-    }
-    let train_design = build_term_collection_design(train_grid.view(), &fit.resolvedspec)
-        .expect("rebuild convex design at training points");
-    let fitted: Vec<f64> = train_design.design.apply(&fit.fit.beta).to_vec();
+    let fitted = eta_at(&fit, width, &[(x_idx, &x[..n])]);
     let err = rmse(&fitted, &t);
 
     // Curvature energy of the fitted curve on a dense sorted grid. The collapsed

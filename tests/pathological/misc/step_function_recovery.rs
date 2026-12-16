@@ -9,13 +9,8 @@
 //! peak-to-peak (= 0.50). Several literature smoothers achieve this; ours
 //! does not. This test asserts the bound.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -31,33 +26,12 @@ fn make_step_dataset(sigma: f64, n: usize, seed: u64) -> gam::data::EncodedDatas
         .map(|&t| if t > 0.5 { 1.0 } else { 0.0 } + noise.sample(&mut rng))
         .collect();
 
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y_noisy.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode step dataset")
+    dataset(&[("x", &x), ("y", &y_noisy)])
 }
 
 fn fit_and_predict(formula: &str, data: &gam::data::EncodedDataset, x_test: &[f64]) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("step fit succeeded");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
-    let n = x_test.len();
-    let mut m = Array2::<f64>::zeros((n, 2));
-    for (i, &t) in x_test.iter().enumerate() {
-        m[[i, 0]] = t;
-        m[[i, 1]] = 0.0;
-    }
-    let test_design = build_term_collection_design(m.view(), &fit.resolvedspec)
-        .expect("rebuild design from frozen spec");
-    test_design.design.apply(&fit.fit.beta).to_vec()
+    let fit = fit_standard(formula, data, &config("gaussian"));
+    eta_at(&fit, 2, &[(0, x_test)])
 }
 
 fn max_abs_err(yhat: &[f64], y: &[f64]) -> f64 {

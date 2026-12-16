@@ -54,9 +54,10 @@
 //! cold-store fit converges to the same constrained optimum the warm-start path
 //! reaches, the test passes without edits.
 
+use crate::common::fit_standard;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
+use gam::{FitConfig, init_parallelism, load_csvwith_inferred_schema};
 use ndarray::Array2;
 use std::io::Write;
 
@@ -92,12 +93,7 @@ fn fit_and_predict_on_grid(
     let col = ds.column_map();
     let x_idx = col["x"];
 
-    let result = fit_from_formula(formula, &ds, config).unwrap_or_else(|e| {
-        panic!("fit '{formula}' aborted (cold-store constrained-startup failure): {e}")
-    });
-    let FitResult::Standard(fit) = result else {
-        panic!("1-D gaussian smooth should be a Standard GAM fit");
-    };
+    let fit = fit_standard(formula, &ds, config);
 
     let n_grid = 401usize;
     let mut grid = Array2::<f64>::zeros((n_grid, ds.headers.len()));

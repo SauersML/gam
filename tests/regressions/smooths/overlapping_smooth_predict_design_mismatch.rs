@@ -20,12 +20,13 @@
 //! This is the Rust-core mirror of the committed Python repro
 //! `tests/bug_hunt_overlapping_smooth_predict_design_mismatch_test.py`.
 
+use crate::common::{config, fit_standard};
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::pearson;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
+use gam::init_parallelism;
 use ndarray::Array2;
 
 const N: usize = 600;
@@ -90,15 +91,7 @@ fn dataset() -> (EncodedDataset, Array2<f64>) {
 fn run_one(formula: &str) {
     init_parallelism();
     let (ds, values) = dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result =
-        fit_from_formula(formula, &ds, &cfg).unwrap_or_else(|e| panic!("fit `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit for `{formula}`")
-    };
+    let fit = fit_standard(formula, &ds, &config("gaussian"));
 
     // ── Predict on the model's own training rows ───────────────────────
     // The frozen `resolvedspec` is exactly what the predict path rebuilds the

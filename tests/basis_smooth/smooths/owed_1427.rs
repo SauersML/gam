@@ -32,11 +32,12 @@
 //!
 //! No `let _`, no `#[allow(...)]`, no env vars, no `#[cfg(feature=...)]`.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::{
-    FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
+    FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
     init_parallelism,
 };
 use ndarray::Array2;
@@ -104,13 +105,6 @@ fn n_smooth_lambdas(fit: &FitResult) -> usize {
     smooth_blocks
 }
 
-fn gaussian_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    }
-}
-
 /// #1427 (root 1): `s(x, by=g)` must emit INDEPENDENT per-level penalties — the
 /// λ-coordinate count scales with the number of factor levels. It must equal
 /// `n_levels` × (the λ count of a single standalone `s(x)` of the same basis).
@@ -119,7 +113,7 @@ fn gaussian_cfg() -> FitConfig {
 #[test]
 fn factor_by_emits_independent_per_level_lambda_1427() {
     init_parallelism();
-    let cfg = gaussian_cfg();
+    let cfg = config("gaussian");
 
     // Per-smooth λ count: fit a single standalone `s(x)` (no `by=`), so the
     // factor column is unused. (Robust to `double_penalty`: this is 1 or 2
@@ -293,7 +287,7 @@ fn rmse_to_truth(pred: &[f64], level: usize, grid: &[f64]) -> f64 {
 /// group nearly as well as its own standalone fit; the shared-λ defect made the
 /// joint fit much worse, increasingly so with n.
 fn joint_vs_independent_rmse(seed: u64, n_per_group: usize) -> [(f64, f64); 2] {
-    let cfg = gaussian_cfg();
+    let cfg = config("gaussian");
 
     // --- joint by-factor fit ---
     let ds = recovery_dataset(seed, n_per_group);

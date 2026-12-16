@@ -7,19 +7,14 @@
 //! basis no free coefficient at all, so it must be refused as a formula
 //! error.
 
-#[path = "../../common/misc/smooth_truth_scoring.rs"]
-mod smooth_truth_scoring;
-
+use crate::common::config;
 use csv::StringRecord;
 use gam::data::EncodedDataset;
-use gam::{
-    ErrorCategory, FitConfig, encode_recordswith_inferred_schema, fit_from_formula,
-    init_parallelism,
-};
+use gam::{ErrorCategory, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
-use smooth_truth_scoring::{FAMILY_WISE_ALPHA, fit_and_score, probe_matrix};
+use crate::common::smooth_truth_scoring::{FAMILY_WISE_ALPHA, fit_and_score, probe_matrix};
 
 fn truth(x: f64) -> f64 {
     (std::f64::consts::PI * x).sin()
@@ -84,11 +79,7 @@ fn bc_anchored_both_sides_k4_is_refused_as_a_formula_error() {
     init_parallelism();
     let (data, _) = make_smooth_dataset(200);
     let formula = "y ~ s(x, bc=anchored, k=4)";
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    match fit_from_formula(formula, &data, &cfg) {
+    match fit_from_formula(formula, &data, &config("gaussian")) {
         Ok(_) => panic!("{formula} leaves no free coefficient and must be refused"),
         Err(e) => assert_eq!(
             e.error_category(),

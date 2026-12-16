@@ -4,8 +4,8 @@
 //! combination with a clear actionable error, not silently drop one
 //! constraint or produce a broken fit.
 
-use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use crate::common::{config, dataset};
+use gam::{fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -22,29 +22,19 @@ fn make_periodic_dataset(n: usize) -> gam::data::EncodedDataset {
         .iter()
         .map(|theta| 1.0 + 0.6 * theta.cos() + noise.sample(&mut rng))
         .collect();
-    let headers = ["t", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = t
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("t", &t), ("y", &y)])
 }
 
 #[test]
 fn periodic_with_bc_clamped_rejected() {
     init_parallelism();
     let data = make_periodic_dataset(150);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     for f in [
         "y ~ s(t, periodic=true, period=6.283185307179586, bc=clamped)",
         "y ~ s(t, periodic=true, period=6.283185307179586, bc_left=clamped)",
         "y ~ s(t, periodic=true, period=6.283185307179586, bc_right=clamped)",
     ] {
-        let r = fit_from_formula(f, &data, &cfg);
+        let r = fit_from_formula(f, &data, &config("gaussian"));
         match r {
             Ok(_) => panic!("expected `{f}` to be rejected (periodic + clamped is contradictory)",),
             Err(e) => {
@@ -72,16 +62,12 @@ fn periodic_with_bc_clamped_rejected() {
 fn periodic_with_bc_anchored_rejected() {
     init_parallelism();
     let data = make_periodic_dataset(150);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     for f in [
         "y ~ s(t, periodic=true, period=6.283185307179586, bc=anchored)",
         "y ~ s(t, periodic=true, period=6.283185307179586, bc_left=anchored)",
         "y ~ s(t, periodic=true, period=6.283185307179586, bc_right=anchored)",
     ] {
-        let r = fit_from_formula(f, &data, &cfg);
+        let r = fit_from_formula(f, &data, &config("gaussian"));
         match r {
             Ok(_) => {
                 panic!("expected `{f}` to be rejected (periodic + anchored is contradictory)",)

@@ -39,12 +39,13 @@
 //! `τ_stat = 3.1e-3`; on seed 1 they end `1.7e-10` apart in `ρ`, values `3e-14`
 //! apart.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
 use gam::estimate::{ExternalOptimOptions, optimize_external_designwith_heuristic_log_lambdas};
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{FitConfig, FitRequest, encode_recordswith_inferred_schema, init_parallelism};
+use gam::{FitRequest, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -81,11 +82,7 @@ fn poisson_fixture(seed: u64, n: usize, base_mean: f64, amp: f64, formula: &str)
     }
     let headers = ["x", "z", "y"].into_iter().map(String::from).collect();
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode the fixture");
-    let config = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
-    let model = gam::materialize(formula, &data, &config).expect("materialize the fixture");
+    let model = gam::materialize(formula, &data, &config("poisson")).expect("materialize the fixture");
     let FitRequest::Standard(request) = model.request else {
         panic!("a Poisson smooth is a standard request");
     };

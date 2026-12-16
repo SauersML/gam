@@ -3,12 +3,11 @@
 //! depends on penalty rank too. Verify the credible intervals on a
 //! known truth have proper coverage (~95% empirical) when REML works.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -45,10 +44,6 @@ fn sphere_fit_predictions_stay_finite_and_close_to_truth_across_seeds() {
     // quality (rmse within a fixed envelope). If REML is unstable on any
     // particular seed (e.g. due to a borderline rank-tolerance case)
     // we'd see one seed blow up.
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let mut probes = Vec::new();
     for i in 0..10 {
         let lat = -70.0 + 140.0 * (i as f64) / 9.0;
@@ -61,15 +56,11 @@ fn sphere_fit_predictions_stay_finite_and_close_to_truth_across_seeds() {
     for seed in [3u64, 7, 11, 17, 23] {
         let data = make_dataset(300, seed);
         // The high-order harmonic construction at m=4.
-        let result = fit_from_formula(
+        let fit = fit_standard(
             "y ~ sphere(lat, lon, k=25, penalty_order=4, method=harmonic)",
             &data,
-            &cfg,
-        )
-        .unwrap_or_else(|e| panic!("seed={seed} fit: {e}"));
-        let FitResult::Standard(fit) = result else {
-            panic!()
-        };
+            &config("gaussian"),
+        );
         let n = probes.len();
         let mut m = Array2::<f64>::zeros((n, 3));
         for (i, (lat, lon)) in probes.iter().enumerate() {

@@ -22,11 +22,12 @@
 //! carries the trend across the gap. It does NOT gate coverage / standard errors
 //! (that is the separate contract-5 under-dispersion issue, not #1845).
 
+use crate::common::fit_standard;
 use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::{FitConfig, encode_recordswith_inferred_schema};
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
 
@@ -65,11 +66,7 @@ fn build(seed: u64, n: usize) -> gam::data::EncodedDataset {
 /// sees).
 fn fit_and_predict(formula: &str, data: &gam::data::EncodedDataset, xs: &[f64]) -> Vec<f64> {
     let cfg = FitConfig::default();
-    let FitResult::Standard(fit) =
-        fit_from_formula(formula, data, &cfg).expect("standard measure-jet GAM fit")
-    else {
-        panic!("expected a standard GAM fit for {formula}");
-    };
+    let fit = fit_standard(formula, data, &cfg);
     let xi = data
         .headers
         .iter()

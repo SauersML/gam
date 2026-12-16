@@ -2,13 +2,8 @@
 //! corresponding right variants) should map to the same internal
 //! enum value and produce identical fits.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -23,33 +18,14 @@ fn make_dataset() -> gam::data::EncodedDataset {
         .iter()
         .map(|t| (std::f64::consts::PI * t).sin() + noise.sample(&mut rng))
         .collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 fn fit_predict(formula: &str) -> Vec<f64> {
     let data = make_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let probes: Vec<f64> = (0..20).map(|i| 0.05 + 0.9 * (i as f64) / 19.0).collect();
-    let mut m = Array2::<f64>::zeros((probes.len(), 2));
-    for (i, &v) in probes.iter().enumerate() {
-        m[[i, 0]] = v;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("design");
-    design.design.apply(&fit.fit.beta).to_vec()
+    eta_at(&fit, 2, &[(0, &probes)])
 }
 
 fn assert_equiv(reference: &str, alternatives: &[&str]) {

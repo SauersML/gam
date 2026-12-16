@@ -1,7 +1,6 @@
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 fn sphere_dataset() -> gam::data::EncodedDataset {
     let headers = vec!["lat".to_string(), "lon".to_string(), "y".to_string()];
@@ -35,15 +34,7 @@ fn sphere_dataset() -> gam::data::EncodedDataset {
 fn fit_from_formula_accepts_intrinsic_sphere_smooth() {
     init_parallelism();
     let data = sphere_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ sphere(lat, lon, degree=2)", &data, &config)
-        .expect("sphere formula fit should succeed");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit");
-    };
+    let fit = fit_standard("y ~ sphere(lat, lon, degree=2)", &data, &config("gaussian"));
     assert!(fit.fit.beta.iter().all(|v| v.is_finite()));
     assert_eq!(fit.design.smooth.terms[0].coeff_range.len(), 8);
 }

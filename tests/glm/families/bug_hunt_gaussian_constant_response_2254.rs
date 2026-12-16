@@ -24,11 +24,12 @@
 //! covariance = 0. This test pins that the fit carries that bundle AND that the
 //! end-to-end payload assembly (the code path that previously threw) succeeds.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::data::EncodedDataset;
 use gam::inference::model_payload_builders::{StandardPayloadInputs, assemble_standard_payload};
 use gam::matrix::LinearOperator;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::encode_recordswith_inferred_schema;
 
 fn encode_columns(headers: &[&str], columns: &[&[f64]]) -> EncodedDataset {
     let n = columns[0].len();
@@ -39,13 +40,6 @@ fn encode_columns(headers: &[&str], columns: &[&[f64]]) -> EncodedDataset {
         rows.push(StringRecord::from(row));
     }
     encode_recordswith_inferred_schema(hdrs, rows).expect("encode dataset")
-}
-
-fn gaussian_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    }
 }
 
 /// A constant Gaussian response must produce a complete, usable fit for every
@@ -66,11 +60,7 @@ fn gaussian_constant_response_fits_completely_and_builds_payload_2254() {
             "y ~ duchon(x, centers=8)",
             "y ~ matern(x, centers=8)",
         ] {
-            let result = fit_from_formula(formula, &data, &gaussian_cfg())
-                .unwrap_or_else(|e| panic!("`{formula}` on constant y={yval} failed to fit: {e}"));
-            let FitResult::Standard(fit) = result else {
-                panic!("`{formula}` on constant y did not produce a standard fit");
-            };
+            let fit = fit_standard(formula, &data, &config("gaussian"));
 
             // (1) The fit carries a complete inference bundle. The penalized
             // precision is published in the fit's coefficient gauge. On the
@@ -138,7 +128,7 @@ fn gaussian_constant_response_fits_completely_and_builds_payload_2254() {
             assemble_standard_payload(StandardPayloadInputs {
                 formula: formula.to_string(),
                 dataset: &data,
-                fit_config: &gaussian_cfg(),
+                fit_config: &config("gaussian"),
                 result: fit,
             })
             .unwrap_or_else(|e| {
@@ -158,11 +148,7 @@ fn gaussian_exact_affine_response_uses_deterministic_boundary_2254() {
     let x = [0.0_f64, 1.0, 2.0, 3.0];
     let y = [1.0_f64, 2.0, 3.0, 4.0];
     let data = encode_columns(&["x", "y"], &[&x, &y]);
-    let FitResult::Standard(fit) = fit_from_formula("y ~ x", &data, &gaussian_cfg())
-        .expect("an exact affine Gaussian fit must mint its deterministic boundary")
-    else {
-        panic!("exact affine Gaussian formula did not produce a standard fit");
-    };
+    let fit = fit_standard("y ~ x", &data, &config("gaussian"));
 
     assert_eq!(
         fit.fit.standard_deviation, 0.0,
@@ -215,11 +201,7 @@ fn gaussian_constant_response_inference_bundle_is_self_consistent_2254() {
         "y ~ s(x, k=10)",
         "y ~ matern(x, centers=8)",
     ] {
-        let FitResult::Standard(fit) = fit_from_formula(formula, &data, &gaussian_cfg())
-            .unwrap_or_else(|e| panic!("`{formula}` failed to fit: {e}"))
-        else {
-            panic!("`{formula}` did not produce a standard fit");
-        };
+        let fit = fit_standard(formula, &data, &config("gaussian"));
 
         let n_lambda = fit.fit.lambdas.len();
         let inference = fit
@@ -293,11 +275,7 @@ fn gaussian_constant_shortcut_does_not_absorb_near_constant_response_2254() {
         .collect();
     let data = encode_columns(&["x", "y"], &[&x, &y]);
 
-    let FitResult::Standard(fit) = fit_from_formula("y ~ s(x, k=10)", &data, &gaussian_cfg())
-        .unwrap_or_else(|e| panic!("a near-constant response must fit, not be refused: {e}"))
-    else {
-        panic!("near-constant Gaussian formula did not produce a standard fit");
-    };
+    let fit = fit_standard("y ~ s(x, k=10)", &data, &config("gaussian"));
     assert!(
         fit.fit.standard_deviation > 0.0,
         "a nonconstant response entered the exact zero-dispersion shortcut"

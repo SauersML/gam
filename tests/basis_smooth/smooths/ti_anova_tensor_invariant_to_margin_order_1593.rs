@@ -30,10 +30,11 @@
 //! refit of one order is confirmed deterministic, so any cross-order drift would
 //! be a real frame dependence and not refit noise.
 
+use crate::common::fit_standard;
 use super::bug_hunt_te_tensor_smooth_not_invariant_to_margin_order::build;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{FitConfig, FitResult, fit_from_formula};
+use gam::FitConfig;
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
 
@@ -48,11 +49,7 @@ fn fit_and_predict(
     pts: &[(f64, f64)],
 ) -> Vec<f64> {
     let cfg = FitConfig::default();
-    let FitResult::Standard(fit) =
-        fit_from_formula(formula, data, &cfg).expect("standard ANOVA tensor GAM fit")
-    else {
-        panic!("expected a standard GAM fit for {formula}");
-    };
+    let fit = fit_standard(formula, data, &cfg);
 
     let xi = data
         .headers

@@ -19,13 +19,12 @@
 //! identically. It is R-free: it asserts the frozen replay reproduces the
 //! fitted η exactly and that fresh single-level grids neither panic nor collapse.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::pearson;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -83,16 +82,8 @@ fn assert_by_factor_spatial_freeze_replays(bs: &str) {
     let x_idx = col["x"];
     let g_idx = col["g"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let formula = format!("y ~ s(x, by=g, bs='{bs}', k=15)");
-    let result = fit_from_formula(&formula, &ds, &cfg)
-        .unwrap_or_else(|e| panic!("gam fit for bs='{bs}' failed: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for a gaussian by-factor smooth (bs='{bs}')");
-    };
+    let fit = fit_standard(&formula, &ds, &config("gaussian"));
 
     // (a) Frozen replay reproduces the fit-time basis EXACTLY.
     let eta_fit: Vec<f64> = fit.design.design.apply(&fit.fit.beta).to_vec();

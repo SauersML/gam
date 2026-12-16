@@ -30,11 +30,9 @@
 //! entry the Python wrapper uses) on seed 0 — the seed the issue reports as a
 //! hard failure — and asserts (a) no abort and (b) covariate recovery.
 
+use crate::common::dataset;
 use gam::test_support::rng::TestRng;
-use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
 
 #[test]
 fn transformation_survival_library_path_does_not_abort_on_outer_trial() {
@@ -79,23 +77,7 @@ fn transformation_survival_library_path_does_not_abort_on_outer_trial() {
         "sanity: design should be ordinary right-censored (events={n_events}/{n})"
     );
 
-    let headers = vec![
-        "entry".to_string(),
-        "exit".to_string(),
-        "event".to_string(),
-        "x".to_string(),
-    ];
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| {
-            StringRecord::from(vec![
-                entry[i].to_string(),
-                exit[i].to_string(),
-                event[i].to_string(),
-                x[i].to_string(),
-            ])
-        })
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode survival data");
+    let data = dataset(&[("entry", &entry), ("exit", &exit), ("event", &event), ("x", &x)]);
 
     // The general transformation (Royston-Parmar I-spline) baseline — the mode
     // that builds REML-selected time-smoothing blocks and therefore runs the

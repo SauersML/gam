@@ -12,14 +12,11 @@
 //! does not request it (the formula and Python default) does not pay for it,
 //! and requesting it leaves the fitted model unchanged (#3010).
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::estimate::FitOptions;
-use gam::inference::rho_posterior::{
-    RhoPosteriorNotComputed, RhoPosteriorOutcome, WeightTailShape,
-};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::inference::rho_posterior::{RhoPosteriorNotComputed, RhoPosteriorOutcome, WeightTailShape};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use gam::smooth::{
     ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec,
     fit_term_collection_forspec,
@@ -241,14 +238,7 @@ fn default_formula_fit_does_not_run_the_tier0_diagnostic() {
         .map(|i| StringRecord::from(vec![x[[i, 0]].to_string(), y[i].to_string()]))
         .collect();
     let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode dataset");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let FitResult::Standard(fit) = fit_from_formula("y ~ s(x)", &ds, &cfg).expect("gam fit")
-    else {
-        panic!("expected a standard GAM fit");
-    };
+    let fit = fit_standard("y ~ s(x)", &ds, &config("gaussian"));
     assert!(
         matches!(
             fit.fit.artifacts.rho_posterior,

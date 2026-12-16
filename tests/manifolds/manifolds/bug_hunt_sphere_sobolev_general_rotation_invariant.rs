@@ -26,12 +26,10 @@
 //! `method=harmonic` control (an SO(3)-closed spherical-harmonic space) is
 //! exercised as the positive control.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, fit_standard};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -119,29 +117,12 @@ fn fit_rotated(formula: &str, r: &[[f64; 3]; 3], seed: u64) -> Vec<f64> {
         y.push(resp);
     }
 
-    let headers: Vec<String> = ["lat", "lon", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| {
-            StringRecord::from(vec![
-                lat[i].to_string(),
-                lon[i].to_string(),
-                y[i].to_string(),
-            ])
-        })
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("lat", &lat), ("lon", &lon), ("y", &y)]);
     let col = data.column_map();
     let lat_idx = col["lat"];
     let lon_idx = col["lon"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("sphere fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
 
     // Fixed physical interior grid (away from the poles); rotate every grid point
     // by the SAME `r` so we predict at the rotated image of a fixed physical set.

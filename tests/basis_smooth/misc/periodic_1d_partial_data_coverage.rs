@@ -11,13 +11,8 @@
 //! covers [0, π] but the declared period is 2π, the basis knots might
 //! be placed only over [0, π], leaving [π, 2π] in extrapolation territory.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at};
+use gam::{FitResult, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -36,40 +31,23 @@ fn make_half_period_dataset(n: usize) -> gam::data::EncodedDataset {
         .iter()
         .map(|theta| 1.0 + 0.6 * theta.cos() + noise.sample(&mut rng))
         .collect();
-    let headers = ["t", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = t
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("t", &t), ("y", &y)])
 }
 
 #[test]
 fn periodic_1d_partial_data_predicts_finite_over_full_period() {
     init_parallelism();
     let data = make_half_period_dataset(150);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let result = fit_from_formula(
         "y ~ s(t, periodic=true, period=6.283185307179586)",
         &data,
-        &cfg,
+        &config("gaussian"),
     );
     match result {
         Ok(FitResult::Standard(fit)) => {
             let probes: Vec<f64> = (0..50).map(|i| TAU * (i as f64) / 49.0).collect();
             let n = probes.len();
-            let mut m = Array2::<f64>::zeros((n, 2));
-            for i in 0..n {
-                m[[i, 0]] = probes[i];
-                m[[i, 1]] = 0.0;
-            }
-            let design =
-                build_term_collection_design(m.view(), &fit.resolvedspec).expect("rebuild design");
-            let pred = design.design.apply(&fit.fit.beta).to_vec();
+            let pred = eta_at(&fit, 2, &[(0, &probes)]);
             assert!(
                 pred.iter().all(|v| v.is_finite()),
                 "non-finite predictions: {pred:?}"

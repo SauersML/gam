@@ -25,15 +25,10 @@
 //! R-free / Python-free: the contrast is gam-internal (double vs single penalty),
 //! not a tool comparison. No `let _`, no `#[allow]`, no env vars.
 
+use crate::common::{dataset, eta_at, fit_standard};
 use gam::test_support::rng::TestRng;
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{FitConfig, init_parallelism};
 use std::f64::consts::PI;
 
 const N: usize = 600;
@@ -65,13 +60,7 @@ fn build_data(seed: u64) -> gam::data::EncodedDataset {
         x.push(xi);
         y.push(yi);
     }
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode tweedie xy")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 fn fit_tweedie(double_penalty: bool, data: &gam::data::EncodedDataset, grid_x: &[f64]) -> FitOut {
@@ -80,21 +69,11 @@ fn fit_tweedie(double_penalty: bool, data: &gam::data::EncodedDataset, grid_x: &
         ..FitConfig::default()
     };
     let formula = format!("y ~ s(x, bs=\"ps\", k=10, double_penalty={double_penalty})");
-    let FitResult::Standard(fit) = fit_from_formula(&formula, data, &cfg)
-        .unwrap_or_else(|e| panic!("tweedie ps double_penalty={double_penalty} fit failed: {e:?}"))
-    else {
-        panic!("expected a Standard GAM fit");
-    };
+    let fit = fit_standard(&formula, data, &cfg);
     let edf = fit.fit.edf_total().expect("edf_total");
     let col = data.column_map();
     let x_idx = col["x"];
-    let mut grid = Array2::<f64>::zeros((grid_x.len(), data.headers.len()));
-    for (i, &xv) in grid_x.iter().enumerate() {
-        grid[[i, x_idx]] = xv;
-    }
-    let design =
-        build_term_collection_design(grid.view(), &fit.resolvedspec).expect("rebuild design");
-    let eta = design.design.apply(&fit.fit.beta);
+    let eta = eta_at(&fit, data.headers.len(), &[(x_idx, grid_x)]);
     let mean_on_grid: Vec<f64> = eta.iter().map(|e| e.exp()).collect();
     FitOut { edf, mean_on_grid }
 }

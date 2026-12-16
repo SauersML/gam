@@ -9,42 +9,16 @@
 //!
 //! Currently passing — kept as a regression guard.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
 
 fn fit_predict(formula: &str, x_train: &[f64], y_train: &[f64], x_test: &[f64]) -> Vec<f64> {
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x_train
-        .iter()
-        .zip(y_train.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
-    let n = x_test.len();
-    let mut m = Array2::<f64>::zeros((n, 2));
-    for (i, &v) in x_test.iter().enumerate() {
-        m[[i, 0]] = v;
-        m[[i, 1]] = 0.0;
-    }
-    let design =
-        build_term_collection_design(m.view(), &fit.resolvedspec).expect("rebuild predict design");
-    design.design.apply(&fit.fit.beta).to_vec()
+    let data = dataset(&[("x", x_train), ("y", y_train)]);
+    let fit = fit_standard(formula, &data, &config("gaussian"));
+    eta_at(&fit, 2, &[(0, x_test)])
 }
 
 fn make_sin_data() -> (Vec<f64>, Vec<f64>) {

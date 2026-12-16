@@ -44,9 +44,10 @@
 //! it passes on the same pair — so the two arms really are one model in two
 //! coordinate systems and the gap is the basis, not the fit.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::inference::model_comparison::model_comparison_from_unified;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::encode_recordswith_inferred_schema;
 use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -82,15 +83,7 @@ fn dataset(n: usize, seed: u64, x_scale: f64) -> (gam::data::EncodedDataset, Vec
 /// `(conditional edf, rho-uncertainty df)` for `y ~ x + s(z)` on one arm.
 fn edf_pair(n: usize, seed: u64, x_scale: f64) -> (f64, f64) {
     let (data, ys) = dataset(n, seed, x_scale);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let FitResult::Standard(std_fit) =
-        fit_from_formula("y ~ x + s(z)", &data, &cfg).expect("Gaussian x + s(z) fit")
-    else {
-        panic!("expected a standard fit");
-    };
+    let std_fit = fit_standard("y ~ x + s(z)", &data, &config("gaussian"));
     let fit = &std_fit.fit;
     let y = Array1::from(ys);
     let eta_hat = Array1::from(

@@ -8,13 +8,9 @@
 //! x values. Compare to the in-sample yhat = design.apply(beta). The
 //! per-point difference should be ≤ 1e-9.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, eta_at, fit_standard};
 use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
@@ -33,35 +29,15 @@ fn predict_at_training_points_matches_fitted_values() {
         .map(|&t| 0.6 * (2.0 * std::f64::consts::PI * t).sin() + noise.sample(&mut rng))
         .collect();
 
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("x", &x), ("y", &y)]);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, k=10)", &data, &cfg).expect("fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard("y ~ s(x, k=10)", &data, &config("gaussian"));
 
     // In-sample fitted: use the design captured in the fit
     let fitted = fit.design.design.apply(&fit.fit.beta).to_vec();
 
     // Predict-time rebuild at the same x's
-    let mut new_data = Array2::<f64>::zeros((n, 2));
-    for (i, &t) in x.iter().enumerate() {
-        new_data[[i, 0]] = t;
-        new_data[[i, 1]] = 0.0;
-    }
-    let pred_design = build_term_collection_design(new_data.view(), &fit.resolvedspec)
-        .expect("rebuild predict design");
-    let pred = pred_design.design.apply(&fit.fit.beta).to_vec();
+    let pred = eta_at(&fit, 2, &[(0, &x)]);
 
     assert_eq!(
         fitted.len(),

@@ -4,13 +4,11 @@
 //! fit and is scored against the known truth by the across-the-function
 //! coverage statistic of its own posterior.
 
-use csv::StringRecord;
+use crate::common::{config, dataset};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::calibration::{AcrossFunctionCoverage, audit_across_function_coverage};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, fit_from_formula, init_parallelism};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -31,26 +29,17 @@ fn make_dataset() -> gam::data::EncodedDataset {
         .iter()
         .map(|theta| theta.cos() + 0.3 * (2.0 * theta).sin() + noise.sample(&mut rng))
         .collect();
-    let headers = ["t", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = t
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("t", &t), ("y", &y)])
 }
 
 fn try_fit(degree: usize, alpha: f64) -> Result<AcrossFunctionCoverage, String> {
     let data = make_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let formula = format!(
         "y ~ s(t, periodic=true, period=6.283185307179586, k={}, degree={degree})",
         degree + 10,
     );
-    let result = fit_from_formula(&formula, &data, &cfg).map_err(|e| format!("fit: {e}"))?;
+    let result = fit_from_formula(&formula, &data, &config("gaussian"))
+        .map_err(|e| format!("fit: {e}"))?;
     let FitResult::Standard(fit) = result else {
         return Err("non-standard".into());
     };
@@ -118,14 +107,10 @@ fn periodic_1d_degree_sweep() {
 fn periodic_1d_degree_0_rejected_cleanly() {
     init_parallelism();
     let data = make_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let r = fit_from_formula(
         "y ~ s(t, periodic=true, period=6.283185307179586, k=12, degree=0)",
         &data,
-        &cfg,
+        &config("gaussian"),
     );
     let err = match r {
         Ok(_) => panic!("periodic B-spline degree=0 must be rejected"),

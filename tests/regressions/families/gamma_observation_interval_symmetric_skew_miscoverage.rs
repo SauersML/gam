@@ -21,15 +21,11 @@
 //! variance is correct and the lower edge stays positive, so the miscoverage is
 //! silent.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, fit_standard};
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam::init_parallelism;
+use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -65,23 +61,11 @@ fn gamma_observation_interval_covers_each_tail_not_just_the_total() {
     let (xev, yev) = gen_gamma(15000, &mut rng);
 
     // --- fit y ~ s(x) with a Gamma(log) family ------------------------------
-    let headers: Vec<String> = ["y", "x"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..xtr.len())
-        .map(|i| StringRecord::from(vec![ytr[i].to_string(), xtr[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode gamma training data");
+    let ds = dataset(&[("y", &ytr), ("x", &xtr)]);
     let col = ds.column_map();
     let x_idx = col["x"];
 
-    let cfg = FitConfig {
-        family: Some("gamma".to_string()),
-        ..FitConfig::default()
-    };
-    let FitResult::Standard(fit) =
-        fit_from_formula("y ~ s(x)", &ds, &cfg).expect("gamma fit should succeed")
-    else {
-        panic!("expected a Standard Gamma fit");
-    };
+    let fit = fit_standard("y ~ s(x)", &ds, &config("gamma"));
 
     let phi_hat = fit
         .fit

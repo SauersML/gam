@@ -15,12 +15,10 @@
 //! pred(x=0.005) within ±1.0 of truth, span ratio ≈ 1.0 (no more
 //! 54% overshoot).
 
-use csv::StringRecord;
+use crate::common::{config, dataset, eta_at, fit_standard};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 use ndarray::Array2;
 
 const PI: f64 = std::f64::consts::PI;
@@ -69,13 +67,7 @@ fn make_sparse_dense_dataset() -> gam::data::EncodedDataset {
     }
     let f = |t: f64| (2.0 * PI * t).sin() + 0.3 * t;
     let y_noisy: Vec<f64> = x.iter().map(|&t| f(t) + sigma * rng.normal()).collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y_noisy.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y_noisy)])
 }
 
 fn truth(t: f64) -> f64 {
@@ -86,25 +78,10 @@ fn truth(t: f64) -> f64 {
 fn bc_anchored_sparse_dense_does_not_blow_up_near_pin() {
     init_parallelism();
     let data = make_sparse_dense_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, bc=anchored, k=20)", &data, &cfg)
-        .expect("bc=anchored fit must succeed");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+    let fit = fit_standard("y ~ s(x, bc=anchored, k=20)", &data, &config("gaussian"));
     // Dense probe across the sparse region [0.005, 0.495].
     let probes: Vec<f64> = (0..100).map(|i| 0.005 + 0.49 * (i as f64) / 99.0).collect();
-    let n = probes.len();
-    let mut m = Array2::<f64>::zeros((n, 2));
-    for (i, &v) in probes.iter().enumerate() {
-        m[[i, 0]] = v;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("design");
-    let pred = design.design.apply(&fit.fit.beta).to_vec();
+    let pred = eta_at(&fit, 2, &[(0, &probes)]);
     // Truth across the sparse region has values roughly in [-0.5, 0.5]; with
     // the Hermite pin in place the worst pointwise deviation must stay below
     // ~1.0 (before fix it was 1.78). Use 1.3 as a generous guard with some
@@ -135,14 +112,7 @@ fn bc_anchored_sparse_dense_does_not_blow_up_near_pin() {
 fn bc_anchored_pins_slope_zero_at_basis_boundary() {
     init_parallelism();
     let data = make_sparse_dense_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, bc=anchored, k=20)", &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+    let fit = fit_standard("y ~ s(x, bc=anchored, k=20)", &data, &config("gaussian"));
     // Find training data extremes (the basis knot boundaries).
     let values = data.values.column(0);
     let x_min = values.iter().cloned().fold(f64::INFINITY, f64::min);

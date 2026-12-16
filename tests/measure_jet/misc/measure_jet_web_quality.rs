@@ -34,6 +34,7 @@
 //!    the predict surfaces' shared request a row far off the web must get the
 //!    wider band.
 
+use crate::common::{eta_at, fit_standard};
 use csv::StringRecord;
 use gam::basis::{CenterStrategy, MeasureJetIdentifiability};
 use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
@@ -44,9 +45,7 @@ use gam::predict::input::build_predict_input_for_model;
 use gam::predict::interval_policy::{PredictionRequest, resolve_prediction_request};
 use gam::predict::{FittedModelPredictExt, InferenceCovarianceMode};
 use gam::smooth::{SmoothBasisSpec, build_term_collection_design};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::{Array1, Array2, ArrayView2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -220,11 +219,7 @@ fn fit_web(
     data: &gam::data::EncodedDataset,
     family: &str,
 ) -> gam::StandardFitResult {
-    let result =
-        fit_from_formula(formula, data, &web_fit_config(family)).expect("web fit succeeded");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, data, &web_fit_config(family));
     fit
 }
 

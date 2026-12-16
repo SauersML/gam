@@ -3,12 +3,11 @@
 //! nothing, so the fit reduces to the intercept. We verify that
 //! predictions across a dense grid are nearly constant (std ≪ noise σ).
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -36,15 +35,7 @@ fn make_constant_truth_data(n: usize, sigma: f64, seed: u64) -> gam::data::Encod
 
 fn pred_std(formula: &str) -> (f64, f64, f64) {
     let data = make_constant_truth_data(500, 0.1, 41);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("fit failed for `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let mut pts = Vec::new();
     for i in 0..15 {
         let lat = -75.0 + 150.0 * (i as f64) / 14.0;

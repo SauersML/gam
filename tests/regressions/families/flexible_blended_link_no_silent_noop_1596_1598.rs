@@ -16,25 +16,14 @@
 //! reaches the solver (then either fits or fails with a clear solver error — not
 //! a pre-solve wiring abort).
 
-use csv::StringRecord;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use crate::common::{config, dataset};
+use gam::{FitResult, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Uniform};
 
 fn encode(x: &[f64], y: &[f64]) -> gam::inference::data::EncodedDataset {
-    let headers: Vec<String> = ["y", "x"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..x.len())
-        .map(|i| StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
-}
-
-fn binomial_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("binomial".to_string()),
-        ..FitConfig::default()
-    }
+    dataset(&[("y", y), ("x", x)])
 }
 
 fn standard_deviance(fit: &FitResult) -> f64 {
@@ -71,7 +60,7 @@ fn flexible_logit_binomial_parametric_not_silent_logit_noop_1596() {
         })
         .collect();
     let ds = encode(&x, &y);
-    let cfg = binomial_cfg();
+    let cfg = config("binomial");
 
     // Plain logit baseline (the masquerade the flexible fit must not silently be).
     let plain = fit_from_formula("y ~ x", &ds, &cfg).expect("plain logit must fit");
@@ -130,9 +119,8 @@ fn blended_mixture_link_threads_spec_not_wiring_abort_1598() {
         })
         .collect();
     let ds = encode(&x, &y);
-    let cfg = binomial_cfg();
 
-    match fit_from_formula("y ~ x + link(type=blended(logit, probit))", &ds, &cfg) {
+    match fit_from_formula("y ~ x + link(type=blended(logit, probit))", &ds, &config("binomial")) {
         Ok(fit) => {
             assert!(standard_deviance(&fit).is_finite());
         }

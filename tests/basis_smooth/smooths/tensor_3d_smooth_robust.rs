@@ -9,18 +9,14 @@
 //! truth by its own posterior band around the basis's best approximation
 //! (#4377).
 
-#[path = "../../common/misc/smooth_truth_scoring.rs"]
-mod smooth_truth_scoring;
-
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::data::EncodedDataset;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
-use smooth_truth_scoring::{FAMILY_WISE_ALPHA, fit_and_score, probe_matrix};
+use crate::common::smooth_truth_scoring::{FAMILY_WISE_ALPHA, fit_and_score, probe_matrix};
 
 const TAU: f64 = std::f64::consts::TAU;
 const PI: f64 = std::f64::consts::PI;
@@ -113,17 +109,9 @@ fn tensor_3d_seam_continuity_one_periodic_margin() {
     init_parallelism();
     // Verify that with periodic on the FIRST margin only, f(0, v, w) = f(2π, v, w)
     let (data, _) = build_3d_dataset(12, 8, 5);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let formula =
         "y ~ te(u, v, w, bc=['periodic', 'natural', 'natural'], period=[2*pi, None, None], k=4)";
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|error| panic!("[te3d-seam] prerequisite fit failed: {error}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("[te3d-seam] expected the standard Gaussian fit variant");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let probes = [
         (0.0_f64, 1.0_f64, 0.5_f64),
         (TAU, 1.0, 0.5),

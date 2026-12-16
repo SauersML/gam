@@ -29,15 +29,12 @@
 //!  2. *the SE responds to the overdispersion*: the strong-overdispersion fit's
 //!     mean-`eta` SE is markedly larger (ratio clearly above the buggy ~1.0).
 
+use crate::common::fit_standard;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
+use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -70,11 +67,7 @@ fn fit_negbin_theta_and_se(x: &[f64], y: &[f64]) -> (f64, f64) {
         // No `negative_binomial_theta`: theta is estimated from the data.
         ..FitConfig::default()
     };
-    let FitResult::Standard(fit) =
-        fit_from_formula("y ~ x", &ds, &cfg).expect("gam negbin fit should succeed")
-    else {
-        panic!("negative-binomial GLM should produce a Standard fit");
-    };
+    let fit = fit_standard("y ~ x", &ds, &cfg);
 
     // theta_hat off the recorded scale metadata (the smoking-gun the issue reads).
     let theta_hat = fit

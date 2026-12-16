@@ -25,12 +25,11 @@
 //! recovered surface (predictions on a shifted-back grid) and the smoothing
 //! amount (EDF) match to rounding. They do not.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -78,14 +77,7 @@ fn fit_offset(b: f64, seed: u64) -> (f64, Vec<f64>) {
     let x_idx = col["x"];
     let z_idx = col["z"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ duchon(x, z, k=49)", &data, &cfg).expect("duchon fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard("y ~ duchon(x, z, k=49)", &data, &config("gaussian"));
 
     // EDF of the (single) smooth term.
     let unified = &fit.fit;

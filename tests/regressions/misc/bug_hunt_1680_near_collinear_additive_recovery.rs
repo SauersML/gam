@@ -42,10 +42,11 @@
 //! generous multiple of the noise floor — i.e. the fit actually recovers the
 //! signal rather than smearing it across the over-rich bases.
 
+use crate::common::fit_standard;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::{FitConfig, encode_recordswith_inferred_schema};
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
 
@@ -123,14 +124,7 @@ fn gen_data(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<RowPoint>) {
 /// Fit the 4-smooth additive Gaussian model and return predicted means at `pts`.
 fn fit_and_predict(data: &gam::data::EncodedDataset, pts: &[RowPoint]) -> Vec<f64> {
     let cfg = FitConfig::default();
-    let FitResult::Standard(fit) = fit_from_formula(
-        "y ~ smooth(x1)+smooth(x2)+smooth(x3)+smooth(x4)",
-        data,
-        &cfg,
-    )
-    .expect("standard additive GAM fit") else {
-        panic!("expected a standard Gaussian GAM fit");
-    };
+    let fit = fit_standard("y ~ smooth(x1)+smooth(x2)+smooth(x3)+smooth(x4)", data, &cfg);
 
     let idx = |name: &str| {
         data.headers
@@ -248,11 +242,7 @@ fn fit_and_predict_formula(
     pts: &[RowPoint],
 ) -> Vec<f64> {
     let cfg = FitConfig::default();
-    let FitResult::Standard(fit) =
-        fit_from_formula(formula, data, &cfg).expect("standard additive GAM fit")
-    else {
-        panic!("expected a standard Gaussian GAM fit");
-    };
+    let fit = fit_standard(formula, data, &cfg);
     let idx = |name: &str| {
         data.headers
             .iter()

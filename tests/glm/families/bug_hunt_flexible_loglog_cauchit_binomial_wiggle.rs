@@ -23,8 +23,9 @@
 //!     (distinct fitted coefficients) — a gate re-restriction or a silent
 //!     fallback to a fixed base link would collapse these.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::encode_recordswith_inferred_schema;
 
 // deterministic splitmix64
 struct Rng(u64);
@@ -57,16 +58,8 @@ fn binomial_data(n: usize, seed: u64) -> gam::data::EncodedDataset {
 /// the sealed convergence proof (SPEC 20).
 fn fit_flexible(link: &str) -> (Option<usize>, Option<usize>, f64, Vec<f64>) {
     let d = binomial_data(600, 2155);
-    let cfg = FitConfig {
-        family: Some("binomial".into()),
-        ..FitConfig::default()
-    };
     let formula = format!("y ~ x + link(type=flexible({link}))");
-    let FitResult::Standard(fit) = fit_from_formula(&formula, &d, &cfg)
-        .unwrap_or_else(|e| panic!("binomial flexible({link}) must fit (#2155), got: {e}"))
-    else {
-        panic!("expected a standard binomial GAM fit for flexible({link})");
-    };
+    let fit = fit_standard(&formula, &d, &config("binomial"));
     (
         fit.wiggle_degree,
         fit.wiggle_knots.as_ref().map(|k| k.len()),

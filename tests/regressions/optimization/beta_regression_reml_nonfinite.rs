@@ -39,9 +39,8 @@
 //!     `BetaPrecisionRefinementDidNotConverge`, measured φ 1.1 → 1.0e12 →
 //!     5.1e23 before the refusal existed).
 
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use gam_math::special::logistic;
 
 /// Deterministic, RNG-free data: `mu = logistic(0.3 + 1.6 x)` plus a small
@@ -66,11 +65,7 @@ fn make_dataset() -> (Vec<f64>, Vec<f64>) {
 }
 
 fn encode(x: &[f64], y: &[f64]) -> gam::inference::data::EncodedDataset {
-    let headers = vec!["y".to_string(), "x".to_string()];
-    let rows: Vec<csv::StringRecord> = (0..x.len())
-        .map(|i| csv::StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode beta dataset")
+    dataset(&[("y", y), ("x", x)])
 }
 
 #[test]
@@ -78,15 +73,7 @@ fn gaussian_baseline_fits_the_same_response() {
     init_parallelism();
     let (x, y) = make_dataset();
     let ds = encode(&x, &y);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x)", &ds, &cfg)
-        .expect("gaussian fit on bounded (0,1) data should succeed");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the gaussian baseline");
-    };
+    let fit = fit_standard("y ~ s(x)", &ds, &config("gaussian"));
     assert!(
         fit.fit.beta.iter().all(|b| b.is_finite()),
         "gaussian coefficients must be finite"
@@ -99,15 +86,7 @@ fn beta_regression_fits_with_positive_slope() {
     let (x, y) = make_dataset();
     let ds = encode(&x, &y);
 
-    let cfg = FitConfig {
-        family: Some("beta".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x)", &ds, &cfg)
-        .expect("beta-regression fit on bounded (0,1) data should succeed");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the beta family");
-    };
+    let fit = fit_standard("y ~ s(x)", &ds, &config("beta"));
 
     assert!(
         fit.fit.beta.iter().all(|b| b.is_finite()),
@@ -176,18 +155,7 @@ fn beta_regression_fits_clean_monotone_separation_prone() {
     let (x, y) = make_monotone_dataset();
     let ds = encode(&x, &y);
 
-    let cfg = FitConfig {
-        family: Some("beta".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x)", &ds, &cfg).expect(
-        "beta fit on clean monotone (0,1) data must succeed: a continuous response \
-         that is monotone in x is not perfectly separated, and must not be \
-         misclassified by a binary-outcome separation guard",
-    );
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the beta family");
-    };
+    let fit = fit_standard("y ~ s(x)", &ds, &config("beta"));
 
     assert!(
         fit.fit.beta.iter().all(|b| b.is_finite()),
@@ -226,11 +194,5 @@ fn ds_predict_eta(
     use ndarray::Array2;
     let col = ds.column_map();
     let x_idx = col["x"];
-    let mut grid = Array2::<f64>::zeros((x.len(), ds.headers.len()));
-    for i in 0..x.len() {
-        grid[[i, x_idx]] = x[i];
-    }
-    let design = build_term_collection_design(grid.view(), &fit.resolvedspec)
-        .expect("rebuild design at training points");
-    design.design.apply(&fit.fit.beta).to_vec()
+    eta_at(fit, ds.headers.len(), &[(x_idx, x)])
 }

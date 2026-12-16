@@ -22,12 +22,11 @@
 //! each mode's band, audited by the shared Wilson verdict over the 80/90/95
 //! sweep. Both tails gate: under- and over-coverage are each a miscalibration.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_models::fit_orchestration::{FitResult, fit_from_formula};
+use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
 use gam_test_support::calibration::{CalibrationRng, audit_coverage};
 use ndarray::Array1;
 
@@ -173,11 +172,7 @@ fn gaussian_mean_band_covers_truth_under_both_covariance_modes() {
     for _ in 0..N_REPLICATIONS {
         let truth = AdditiveTruth::draw(&mut rng);
         let data = simulate_dataset(&x1, &x2, &truth, &mut rng);
-        let fit_config = FitConfig {
-            family: Some("gaussian".to_string()),
-            ..FitConfig::default()
-        };
-        let fit = fit_from_formula("y ~ s(x1) + s(x2)", &data, &fit_config)
+        let fit = fit_from_formula("y ~ s(x1) + s(x2)", &data, &config("gaussian"))
             .expect("gaussian additive fit");
 
         let pick = (rng.uniform_open01() * interior.len() as f64) as usize % interior.len();

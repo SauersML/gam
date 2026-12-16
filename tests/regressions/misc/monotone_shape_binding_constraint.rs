@@ -20,9 +20,10 @@
 //! never produce a feasible iterate when the constraint binds, so this test is
 //! a strict, independent guard against a regression of the same defect.
 
+use crate::common::fit_standard;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
+use gam::{FitConfig, init_parallelism, load_csvwith_inferred_schema};
 use ndarray::Array2;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,11 +60,7 @@ fn fit_and_predict_on_grid(formula: &str, x: &[f64], y: &[f64]) -> Vec<f64> {
     let x_idx = col["x"];
 
     let cfg = FitConfig::default(); // gaussian / identity / REML
-    let result = fit_from_formula(formula, &ds, &cfg)
-        .unwrap_or_else(|e| panic!("fit '{formula}' failed: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("1-D gaussian smooth should be a Standard GAM fit");
-    };
+    let fit = fit_standard(formula, &ds, &cfg);
 
     let n_grid = 101usize;
     let mut grid = Array2::<f64>::zeros((n_grid, ds.headers.len()));

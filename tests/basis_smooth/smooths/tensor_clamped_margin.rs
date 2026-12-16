@@ -13,8 +13,9 @@
 //! must NOT be silently accepted as a no-op — it is surfaced as a clean
 //! unsupported-feature error rather than dropped.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 
 fn make_2d_dataset() -> gam::data::EncodedDataset {
     let headers = ["x", "y", "z"].into_iter().map(String::from).collect();
@@ -40,17 +41,13 @@ fn make_2d_dataset() -> gam::data::EncodedDataset {
 fn tensor_with_clamped_open_margin_fits() {
     init_parallelism();
     let data = make_2d_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let formulas = [
         "z ~ te(x, y, bc=['clamped', 'natural'], k=5)",
         "z ~ te(x, y, bc=['natural', 'clamped'], k=5)",
         "z ~ te(x, y, bc=['clamped', 'open'], k=5)",
     ];
     for f in &formulas {
-        fit_from_formula(f, &data, &cfg).unwrap_or_else(|e| {
+        fit_from_formula(f, &data, &config("gaussian")).unwrap_or_else(|e| {
             panic!(
                 "`{f}`: clamped/open/natural are inert non-periodic tensor-margin \
                  markers and must fit (the cylinder/torus tensor analog), got: {e}"
@@ -66,16 +63,12 @@ fn tensor_with_clamped_open_margin_fits() {
 fn tensor_with_endpoint_bc_margin_rejected_cleanly() {
     init_parallelism();
     let data = make_2d_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let formulas = [
         "z ~ te(x, y, bc=['anchored', 'natural'], k=5)",
         "z ~ te(x, y, bc=['clamped', 'anchored'], k=5)",
     ];
     for f in &formulas {
-        let err = match fit_from_formula(f, &data, &cfg) {
+        let err = match fit_from_formula(f, &data, &config("gaussian")) {
             Ok(_) => panic!("`{f}` silently accepted unsupported tensor endpoint bc"),
             Err(err) => err,
         };

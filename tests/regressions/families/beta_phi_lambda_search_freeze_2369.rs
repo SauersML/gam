@@ -30,10 +30,9 @@
 //! Tsang gamma → beta sampler), mirroring
 //! `beta_phi_smooth_plus_parametric`.
 
+use crate::common::{config, dataset, fit_standard};
 use gam::test_support::rng::TestRng;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 
 const N: usize = 800;
 /// True precision of the pure-noise response. Well away from the φ = 1 seed and
@@ -65,21 +64,9 @@ fn make_pure_noise_dataset() -> (Vec<f64>, Vec<f64>) {
 fn beta_pure_noise_smooth_fit_certifies_stationary_optimum() {
     init_parallelism();
     let (y, x) = make_pure_noise_dataset();
-    let headers = vec!["y".to_string(), "x".to_string()];
-    let rows: Vec<csv::StringRecord> = (0..N)
-        .map(|i| csv::StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode beta noise dataset");
+    let ds = dataset(&[("y", &y), ("x", &x)]);
 
-    let cfg = FitConfig {
-        family: Some("beta".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x)", &ds, &cfg)
-        .expect("estimated-phi Beta fit on pure noise must certify a stationary optimum (#2369)");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the beta family");
-    };
+    let fit = fit_standard("y ~ s(x)", &ds, &config("beta"));
     assert!(
         fit.fit.beta.iter().all(|b| b.is_finite()),
         "beta coefficients must be finite"
@@ -129,21 +116,9 @@ fn beta_parametric_fit_certifies_and_recovers_slope() {
         y.push(yi);
     }
 
-    let headers = vec!["y".to_string(), "x".to_string()];
-    let rows: Vec<csv::StringRecord> = (0..N)
-        .map(|i| csv::StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode beta signal dataset");
+    let ds = dataset(&[("y", &y), ("x", &x)]);
 
-    let cfg = FitConfig {
-        family: Some("beta".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ x", &ds, &cfg)
-        .expect("pure-parametric estimated-phi Beta fit must certify (#2369)");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the beta family");
-    };
+    let fit = fit_standard("y ~ x", &ds, &config("beta"));
 
     // Recover the parametric slope by differencing predicted η — the intercept
     // cancels, so this reads B1 directly off the fitted surface. Both grid rows

@@ -32,12 +32,8 @@
 //! - A non-cyclic `s(x)` on the SAME data also returns (control arm: confirms
 //!   the data itself is well-posed and isolates the defect to the cyclic path).
 
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
@@ -58,13 +54,7 @@ fn periodic_dataset(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<f64>
         .map(|&h| (h.sin() + 0.5 * (2.0 * h).cos()) + 0.1 * noise.sample(&mut rng))
         .collect();
 
-    let headers = vec!["hue".to_string(), "y".to_string()];
-    let rows = hue
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| csv::StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect::<Vec<_>>();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode periodic dataset");
+    let ds = dataset(&[("hue", &hue), ("y", &y)]);
     (ds, hue)
 }
 
@@ -84,18 +74,10 @@ fn cyclic_bs_cc_default_period_fit_terminates_and_is_periodic() {
 
     // The failing repro: cyclic basis via `bs='cyclic'` and NO
     // explicit period (defaults to the data range).
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
     // If #874 is present this call never returns and the test times out; the
     // assertion is that it returns at all within the harness timeout.
-    let result =
-        fit_from_formula("y ~ s(hue, bs='cyclic')", &ds, &cfg).expect("cyclic bs='cyclic' fit must return");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for a gaussian cyclic smooth");
-    };
+    let fit = fit_standard("y ~ s(hue, bs='cyclic')", &ds, &config("gaussian"));
 
     // The fit must recognize the converged cyclic optimum and report a sane,
     // finite total EDF — not run away.
@@ -109,13 +91,7 @@ fn cyclic_bs_cc_default_period_fit_terminates_and_is_periodic() {
     // This is the defining property of a cyclic basis and catches a
     // "terminate-but-wrong" regression in addition to the hang itself.
     let probe = [hue_min, hue_max];
-    let mut design_pts = Array2::<f64>::zeros((probe.len(), ds.headers.len()));
-    for (i, &x) in probe.iter().enumerate() {
-        design_pts[[i, hue_idx]] = x;
-    }
-    let design = build_term_collection_design(design_pts.view(), &fit.resolvedspec)
-        .expect("rebuild design at wrap endpoints");
-    let fitted = design.design.apply(&fit.fit.beta).to_vec();
+    let fitted = eta_at(&fit, ds.headers.len(), &[(hue_idx, &probe)]);
     let wrap_gap = (fitted[0] - fitted[1]).abs();
     assert!(
         wrap_gap < 1e-6,
@@ -133,16 +109,8 @@ fn noncyclic_control_on_same_data_terminates() {
     let n = 120usize;
     let (ds, _hue) = periodic_dataset(n, 874);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
-    let result =
-        fit_from_formula("y ~ s(hue)", &ds, &cfg).expect("non-cyclic control fit must return");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the non-cyclic control");
-    };
+    let fit = fit_standard("y ~ s(hue)", &ds, &config("gaussian"));
     let edf = fit.fit.edf_total().expect("gam reports total edf");
     assert!(
         edf.is_finite() && edf > 0.0 && edf < n as f64,

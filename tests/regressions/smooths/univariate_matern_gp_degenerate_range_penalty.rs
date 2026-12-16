@@ -21,8 +21,9 @@
 //! while `λ · 0 = 0`, so the block stays a well-formed PSD matrix and the result
 //! validates. Ordinary finite λ are untouched.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -46,16 +47,12 @@ fn build_dataset(n: usize, seed: u64) -> gam::data::EncodedDataset {
 #[test]
 fn univariate_matern_smooth_fits_ordinary_1d_data_n200() {
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     // Several seeds at n=200 — before the fix the κ optimizer drove a redundant
     // operator's λ to +∞ and the range-penalty eigensolve aborted on a subset of
     // these. They must all fit now.
     for seed in [3u64, 4, 6, 7, 11, 13] {
         let data = build_dataset(200, seed);
-        fit_from_formula("y ~ matern(x)", &data, &cfg).unwrap_or_else(|e| {
+        fit_from_formula("y ~ matern(x)", &data, &config("gaussian")).unwrap_or_else(|e| {
             panic!("matern(x) failed to fit ordinary 200-row 1-D data at seed {seed}: {e}")
         });
     }

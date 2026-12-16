@@ -4,12 +4,11 @@
 //!   - Periodic 1D with very low degree=1 (linear interpolation)
 //!   - Sphere fit on data with NaN response y — must reject before REML
 
+use crate::common::{config, dataset, eta_at, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -37,14 +36,7 @@ fn sphere_wahba_very_fine_k_stable() {
         ]));
     }
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ sphere(lat, lon, k=100)", &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+    let fit = fit_standard("y ~ sphere(lat, lon, k=100)", &data, &config("gaussian"));
     let probes = [(0.0_f64, 0.0_f64), (45.0, 90.0)];
     let mut m = Array2::<f64>::zeros((probes.len(), 3));
     for (i, (lat, lon)) in probes.iter().enumerate() {
@@ -69,34 +61,14 @@ fn periodic_1d_very_fine_k_stable() {
         .iter()
         .map(|theta| theta.cos() + noise.sample(&mut rng))
         .collect();
-    let headers = ["t", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = t
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(
+    let data = dataset(&[("t", &t), ("y", &y)]);
+    let fit = fit_standard(
         "y ~ s(t, periodic=true, period=6.283185307179586, k=50)",
         &data,
-        &cfg,
-    )
-    .expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+        &config("gaussian"),
+    );
     let probes: Vec<f64> = (0..20).map(|i| TAU * (i as f64) / 19.0).collect();
-    let mut m = Array2::<f64>::zeros((probes.len(), 2));
-    for (i, &v) in probes.iter().enumerate() {
-        m[[i, 0]] = v;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("design");
-    let pred = design.design.apply(&fit.fit.beta).to_vec();
+    let pred = eta_at(&fit, 2, &[(0, &probes)]);
     assert!(pred.iter().all(|v| v.is_finite()), "non-finite at k=50");
     let truth: Vec<f64> = probes.iter().map(|t| t.cos()).collect();
     let sumsq: f64 = pred

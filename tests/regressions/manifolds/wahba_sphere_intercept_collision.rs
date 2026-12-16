@@ -30,12 +30,11 @@
 //!   4. The Harmonic method (which starts at degree l = 1 and never spans the
 //!      constant) also fits — guarding against an over-broad orthogonalization.
 
+use crate::common::fit_standard;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -84,12 +83,7 @@ fn grid_points() -> Vec<(f64, f64)> {
 fn fit_predict_and_rmse(formula: &str) -> (Vec<f64>, f64) {
     let data = make_dataset(1200, 532);
     let cfg = FitConfig::default(); // gaussian / identity / REML, intercept on
-    let result = fit_from_formula(formula, &data, &cfg).unwrap_or_else(|e| {
-        panic!("Wahba-sphere + intercept fit refused (#532): `{formula}`: {e}")
-    });
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard GAM fit");
-    };
+    let fit = fit_standard(formula, &data, &cfg);
 
     let pts = grid_points();
     let n = pts.len();

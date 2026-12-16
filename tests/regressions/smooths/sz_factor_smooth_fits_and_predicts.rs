@@ -18,13 +18,12 @@
 //! complements the small-`n` exact-replay unit in
 //! `bug_hunt_factor_smooth_degree_shrink_predict_replay`.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::pearson;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -79,17 +78,9 @@ fn sz_factor_smooth_fits_replays_and_keeps_levels_distinct() {
         })
         .collect();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     // The exact form the #700 quality suite measures (factor-first), which crashed
     // before the fix for every size.
-    let result = fit_from_formula("y ~ s(g, x, bs=\"sz\")", &ds, &cfg)
-        .unwrap_or_else(|e| panic!("#700: sz factor smooth must fit, got: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the sz factor smooth");
-    };
+    let fit = fit_standard("y ~ s(g, x, bs=\"sz\")", &ds, &config("gaussian"));
     assert!(
         fit.fit.beta.iter().all(|v| v.is_finite()),
         "#700: fitted sz coefficients must be finite"
@@ -182,12 +173,8 @@ fn sz_factor_smooth_certifies_under_both_knot_placements_across_seeds_4024() {
                 }
             }
             let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode sz dataset");
-            let cfg = FitConfig {
-                family: Some("gaussian".to_string()),
-                ..FitConfig::default()
-            };
             let formula = format!("y ~ s(g, x, bs=\"sz\", knot_placement=\"{placement}\")");
-            match fit_from_formula(&formula, &ds, &cfg) {
+            match fit_from_formula(&formula, &ds, &config("gaussian")) {
                 Ok(FitResult::Standard(fit)) => {
                     if !fit.fit.beta.iter().all(|v| v.is_finite()) {
                         failures.push(format!("seed {seed} {placement}: non-finite beta"));

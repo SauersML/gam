@@ -86,10 +86,11 @@
 //! Failures name the first offending coordinate and its ulp distance, so a
 //! regression reports how far it moved rather than only that it moved.
 
+use crate::common::fit_standard;
 use crate::basis_smooth::smooths::owed_1378::ulp_distance;
 use gam::inference::data::load_csvwith_inferred_schema;
 use gam::init_parallelism;
-use gam::solver::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
+use gam::solver::fit_orchestration::FitConfig;
 use std::io::Write;
 
 struct InvarianceCase {
@@ -353,15 +354,7 @@ fn fit_once(
         persistent_warm_start_store,
         ..FitConfig::default()
     };
-    let result = fit_from_formula(case.formula, &ds, &cfg).unwrap_or_else(|e| {
-        panic!(
-            "[{}/{}] fit aborted — a {} fit must succeed regardless of cache state: {e}",
-            case.name, arm, arm
-        )
-    });
-    let FitResult::Standard(fit) = result else {
-        panic!("[{}/{}] expected a Standard GAM fit", case.name, arm);
-    };
+    let fit = fit_standard(case.formula, &ds, &cfg);
     assert!(
         fit.fit.reml_score().is_some_and(f64::is_finite),
         "[{}/{}] non-finite criterion value",

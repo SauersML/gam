@@ -30,11 +30,12 @@
 //! curves — a fallback that collapsed loglog/cauchit onto the logit/cloglog map
 //! would fail this.
 
+use crate::common::{config, fit_standard};
 use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{LinkFunction, ResponseFamily};
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::encode_recordswith_inferred_schema;
 use gam_math::special::logistic;
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
@@ -57,13 +58,6 @@ fn binomial_dataset(n: usize, seed: u64) -> gam::data::EncodedDataset {
     encode_recordswith_inferred_schema(headers, rows).expect("encode binomial dataset")
 }
 
-fn binomial_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("binomial".to_string()),
-        ..FitConfig::default()
-    }
-}
-
 /// The `LinkFunction` the resolved fitted family must record for a given
 /// requested link name, so a silent fallback to logit is caught.
 fn expected_link_function(link: &str) -> LinkFunction {
@@ -80,14 +74,9 @@ fn expected_link_function(link: &str) -> LinkFunction {
 /// response-scale probabilities on `grid`. Returns the predicted probabilities.
 fn fit_and_predict(link: &str, grid: &[f64]) -> Vec<f64> {
     let data = binomial_dataset(1200, 20258);
-    let cfg = binomial_cfg();
     let formula = format!("y ~ x + link(type={link})");
 
-    let FitResult::Standard(fit) = fit_from_formula(&formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("binomial {link} fit must succeed (#2158), got: {e:?}"))
-    else {
-        panic!("expected a standard binomial GAM fit for link={link}");
-    };
+    let fit = fit_standard(&formula, &data, &config("binomial"));
 
     // Second-angle guard: the fitted model must actually carry the requested
     // link, not silently fall back to logit while reporting success. Standard

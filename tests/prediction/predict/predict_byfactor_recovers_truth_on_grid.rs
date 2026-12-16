@@ -28,13 +28,12 @@
 //! that the groups stay correctly separated. Pure gam-internal truth recovery —
 //! no external tool.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::{TermCollectionSpec, build_term_collection_design};
 use gam::test_support::reference::pearson;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -100,15 +99,7 @@ fn byfactor_smooth_predict_recovers_per_group_truth_on_fresh_grid() {
         })
         .collect();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, by=g)", &ds, &cfg)
-        .unwrap_or_else(|e| panic!("by-factor Gaussian smooth must fit, got: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the by-factor Gaussian smooth");
-    };
+    let fit = fit_standard("y ~ s(x, by=g)", &ds, &config("gaussian"));
     assert!(
         fit.fit.beta.iter().all(|v| v.is_finite()),
         "fitted by-factor coefficients must be finite"

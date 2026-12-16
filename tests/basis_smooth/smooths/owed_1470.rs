@@ -26,14 +26,9 @@
 //! asserts they are within a small factor. Truth is exact (noiseless `y`), so
 //! recovery RMSE is an absolute quality metric, not a tool-match.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
+use crate::common::{config, dataset, eta_at, fit_standard};
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::init_parallelism;
 use std::f64::consts::PI;
 
 /// Additive main effects + a genuine pure-interaction term. The interaction
@@ -51,34 +46,15 @@ fn anova_ti_recovery_rmse(x: &[f64], z: &[f64]) -> f64 {
     assert_eq!(z.len(), n);
     let y: Vec<f64> = (0..n).map(|i| truth(x[i], z[i])).collect();
 
-    let headers = ["x", "z", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|r| StringRecord::from(vec![x[r].to_string(), z[r].to_string(), y[r].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode anova-ti dataset");
+    let ds = dataset(&[("x", x), ("z", z), ("y", &y)]);
     let col = ds.column_map();
     let x_idx = col["x"];
     let z_idx = col["z"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result =
-        fit_from_formula("y ~ s(x) + s(z) + ti(x, z)", &ds, &cfg).expect("gam anova-ti fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for s(x)+s(z)+ti(x,z)");
-    };
+    let fit = fit_standard("y ~ s(x) + s(z) + ti(x, z)", &ds, &config("gaussian"));
 
     // Fitted values at the training rows (identity link).
-    let mut design_in = Array2::<f64>::zeros((n, ds.headers.len()));
-    for r in 0..n {
-        design_in[[r, x_idx]] = x[r];
-        design_in[[r, z_idx]] = z[r];
-    }
-    let design = build_term_collection_design(design_in.view(), &fit.resolvedspec)
-        .expect("rebuild anova-ti design at training points");
-    let fitted: Vec<f64> = design.design.apply(&fit.fit.beta).to_vec();
+    let fitted = eta_at(&fit, ds.headers.len(), &[(x_idx, x), (z_idx, &z[..n])]);
 
     rmse(&fitted, &y)
 }

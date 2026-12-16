@@ -44,12 +44,11 @@
 //! reference: the paired difference of the two engines' ratios must stay within
 //! three jackknife standard errors over the seed ensemble.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -84,11 +83,7 @@ fn training_data(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
 }
 
 fn fit(formula: &str, data: &gam::data::EncodedDataset) -> gam::StandardFitResult {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    match fit_from_formula(formula, data, &cfg).expect("sphere fit") {
+    match fit_from_formula(formula, data, &config("gaussian")).expect("sphere fit") {
         FitResult::Standard(fit) => fit,
         _ => panic!("expected standard fit"),
     }

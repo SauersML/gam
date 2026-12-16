@@ -10,9 +10,10 @@
 //! them (`fit_model` reported `-641.1167425547742`, the formula path `0`,
 //! neither of which was the fit's criterion).
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::inference::data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam::solver::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
+use gam::solver::fit_orchestration::{FitResult, StandardFitResult, fit_from_formula};
 use serde_json::Value;
 use std::process::Command;
 
@@ -33,11 +34,7 @@ fn fixture(noise: f64) -> EncodedDataset {
 
 fn rust_fit(noise: f64) -> StandardFitResult {
     let data = fixture(noise);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    match fit_from_formula("y ~ x", &data, &cfg).expect("fit") {
+    match fit_from_formula("y ~ x", &data, &config("gaussian")).expect("fit") {
         FitResult::Standard(fit) => fit,
         _ => panic!("expected standard fit"),
     }

@@ -4,13 +4,8 @@
 //! test locks in the full fit path, including REML smoothing selection, and
 //! verifies that predictions agree across the periodic seam.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -31,33 +26,15 @@ fn make_periodic_dataset(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedD
         .iter()
         .map(|theta| 1.0 + 0.6 * theta.cos() + 0.3 * (2.0 * theta).sin() + noise.sample(&mut rng))
         .collect();
-    let headers = ["t", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = t
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("t", &t), ("y", &y)])
 }
 
 fn fit_predict(formula: &str, probes: &[f64]) -> Vec<f64> {
     init_parallelism();
     let data = make_periodic_dataset(240, 0.04, 11);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("periodic Duchon fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     assert!(fit.fit.beta.iter().all(|v| v.is_finite()));
-    let mut m = Array2::<f64>::zeros((probes.len(), 2));
-    for (i, &t) in probes.iter().enumerate() {
-        m[[i, 0]] = t;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("predict design");
-    design.design.apply(&fit.fit.beta).to_vec()
+    eta_at(&fit, 2, &[(0, probes)])
 }
 
 #[test]

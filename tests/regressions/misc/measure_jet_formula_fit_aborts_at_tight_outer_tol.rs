@@ -27,10 +27,9 @@
 //! the fit produces a usable result: finite coefficients and a finite,
 //! genuinely-smoothed effective dof.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 const N: usize = 250;
 
@@ -67,19 +66,8 @@ fn measure_jet_1d_dataset() -> gam::data::EncodedDataset {
 fn measure_jet_formula_fit_succeeds_like_the_cli() {
     init_parallelism();
     let data = measure_jet_1d_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
-    let result = fit_from_formula("y ~ s(x, bs=\"mjs\")", &data, &config).expect(
-        "a 1-D Gaussian measure-jet smooth must fit through the formula API \
-         (the gam CLI fits this exact data)",
-    );
-
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian fit");
-    };
+    let fit = fit_standard("y ~ s(x, bs=\"mjs\")", &data, &config("gaussian"));
 
     assert_eq!(
         fit.design.smooth.terms.len(),

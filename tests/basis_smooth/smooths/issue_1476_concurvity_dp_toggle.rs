@@ -18,34 +18,13 @@
 //! Because it needs no external reference tool, this gate runs in the autonomous
 //! container that has no R.
 
-use csv::StringRecord;
-use gam::data::EncodedDataset;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
+use crate::common::{config, dataset, eta_at, fit_standard};
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
 use std::f64::consts::TAU;
-
-pub(crate) fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
-    let n = cols[0].1.len();
-    let headers: Vec<String> = cols.iter().map(|(h, _)| (*h).to_string()).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| {
-            StringRecord::from(
-                cols.iter()
-                    .map(|(_, c)| c[i].to_string())
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode concurvity dataset")
-}
 
 /// Rank-transform to exact Uniform[0,1] marginals: o = argsort(argsort(a)).
 pub(crate) fn rank_to_unit(a: &[f64]) -> Vec<f64> {
@@ -72,35 +51,21 @@ fn fit_and_score(
     mu: &[f64],
     double_penalty: bool,
 ) -> (f64, f64) {
-    let ds = encode(&[("x1", x1), ("x2", x2), ("y", y)]);
+    let ds = dataset(&[("x1", x1), ("x2", x2), ("y", y)]);
     let col = ds.column_map();
     let (i1, i2) = (col["x1"], col["x2"]);
     let width = ds.headers.len();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let formula = if double_penalty {
         "y ~ s(x1) + s(x2)".to_string()
     } else {
         "y ~ s(x1, double_penalty=False) + s(x2, double_penalty=False)".to_string()
     };
-    let result = fit_from_formula(&formula, &ds, &cfg).expect("gam concurvity fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for s(x1)+s(x2)");
-    };
+    let fit = fit_standard(&formula, &ds, &config("gaussian"));
     let edf = fit.fit.edf_total().expect("gam reports total edf");
 
     let n = x1.len();
-    let mut pts = Array2::<f64>::zeros((n, width));
-    for r in 0..n {
-        pts[[r, i1]] = x1[r];
-        pts[[r, i2]] = x2[r];
-    }
-    let design = build_term_collection_design(pts.view(), &fit.resolvedspec)
-        .expect("rebuild concurvity design at training points");
-    let fitted: Vec<f64> = design.design.apply(&fit.fit.beta).to_vec();
+    let fitted = eta_at(&fit, width, &[(i1, x1), (i2, &x2[..n])]);
     (rmse(&fitted, mu), edf)
 }
 

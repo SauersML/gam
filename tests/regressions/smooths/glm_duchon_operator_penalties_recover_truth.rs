@@ -18,6 +18,7 @@
 //!    converges and recovers the true linear predictor at least as well as the
 //!    fit without them (the structure the gate imposed), averaged over seeds.
 
+use crate::common::fit_standard;
 use gam::basis::{
     CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
     OneDimensionalBoundary, OperatorPenaltySpec, SpatialIdentifiability,
@@ -30,9 +31,7 @@ use gam::smooth::{
 };
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::solver::fit_orchestration::{StandardFitOptionsInputs, canonical_standard_fit_options};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::{Array1, Array2};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -195,11 +194,7 @@ fn assert_formula_path_keeps_operator_penalties(glm: Glm, data: &Array2<f64>) {
         scale_dimensions: true,
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ s(x1, x2)", &ds, &cfg)
-        .unwrap_or_else(|err| panic!("{} scale_dimensions formula fit: {err}", glm.name()));
-    let FitResult::Standard(fit) = result else {
-        panic!("{} s(x1, x2) must be a standard GAM fit", glm.name());
-    };
+    let fit = fit_standard("y ~ s(x1, x2)", &ds, &cfg);
     let ops = fit
         .resolvedspec
         .smooth_terms

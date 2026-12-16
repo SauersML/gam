@@ -22,12 +22,11 @@
 //! match the model's own fitted values), which can only hold if the per-level
 //! marginal dimension is replayed exactly.
 
+use crate::common::fit_standard;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 
 /// Build a dataset with `n_groups` groups and only `per_group` rows each — small
 /// enough to force the cubic-default B-spline marginal to auto-shrink its degree.
@@ -61,11 +60,7 @@ fn small_per_group_dataset(
 fn fit_and_check_replay(formula: &str, n_groups: usize, per_group: usize) {
     let (data, n) = small_per_group_dataset(n_groups, per_group);
     let cfg = FitConfig::default(); // gaussian / identity / REML
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("small-n factor-smooth fit `{formula}` failed: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for a gaussian factor smooth");
-    };
+    let fit = fit_standard(formula, &data, &cfg);
 
     // In-sample fitted values from the design captured AT FIT TIME.
     let fitted = fit.design.design.apply(&fit.fit.beta).to_vec();

@@ -8,8 +8,9 @@
 //! column must error at term construction with a clear actionable message
 //! naming the offending variable.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 
 fn try_fit(formula: &str) -> Result<(), String> {
     let n = 50usize;
@@ -18,11 +19,7 @@ fn try_fit(formula: &str) -> Result<(), String> {
         .map(|i| StringRecord::from(vec!["0.5".to_string(), format!("{:.4}", 0.1 * i as f64)]))
         .collect();
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    fit_from_formula(formula, &data, &cfg).map_err(|e| e.to_string())?;
+    fit_from_formula(formula, &data, &config("gaussian")).map_err(|e| e.to_string())?;
     Ok(())
 }
 

@@ -13,12 +13,11 @@
 //! does not admit the historical m=4 collapse (rmse = 0.43, predictions =
 //! mean).
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -53,11 +52,8 @@ fn truth(lat: f64, lon: f64) -> f64 {
 
 fn rmse_against_truth(formula: &str) -> Result<f64, String> {
     let data = make_dataset(400);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).map_err(|e| format!("fit: {e}"))?;
+    let result = fit_from_formula(formula, &data, &config("gaussian"))
+        .map_err(|e| format!("fit: {e}"))?;
     let FitResult::Standard(fit) = result else {
         return Err("non-standard fit".into());
     };
@@ -170,10 +166,7 @@ fn sphere_harmonic_kernel_fits_smooth_truth_for_all_m() {
 #[test]
 fn sphere_methods_parse_and_removed_method_spellings_name_the_canonical_one() {
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
+    let cfg = config("gaussian");
     let data = make_dataset(200);
     let refusal = |formula: &str| match fit_from_formula(formula, &data, &cfg) {
         Ok(_) => panic!("{formula} must be refused"),

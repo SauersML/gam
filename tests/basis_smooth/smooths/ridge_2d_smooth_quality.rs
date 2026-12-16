@@ -7,13 +7,12 @@
 //! (te, thinplate, matern in 2D, duchon) should achieve RMSE ≤ 0.20 on
 //! this truth.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -41,14 +40,7 @@ fn predict_grid(
     data: &gam::data::EncodedDataset,
     g: &[f64],
 ) -> (Vec<f64>, Vec<(f64, f64)>) {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("ridge 2d fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, data, &config("gaussian"));
     let m = g.len();
     let mut pts: Vec<(f64, f64)> = Vec::with_capacity(m * m);
     let mut design_in = Array2::<f64>::zeros((m * m, 3));

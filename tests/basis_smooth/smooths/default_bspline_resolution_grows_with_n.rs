@@ -18,10 +18,11 @@
 //! * **the linear truth is still recoverable** — a straight line shrinks to ~1
 //!   EDF rather than being bent by the extra resolution.
 
+use crate::common::config;
 use gam::data::EncodedDataset;
 use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
 use gam::matrix::LinearOperator;
-use gam::{FitConfig, FitResult, fit_from_formula_with_notes};
+use gam::{FitResult, fit_from_formula_with_notes};
 
 /// Deterministic uniform/normal draws, independent of the linked sampler.
 struct Lcg(u64);
@@ -83,12 +84,9 @@ struct DefaultFit {
 
 fn fit_default(n: usize, seed: u64, truth: fn(f64) -> f64) -> DefaultFit {
     let (data, mean) = dataset(n, seed, truth);
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let outcome =
-        fit_from_formula_with_notes("y ~ s(x)", &data, &config).expect("default s(x) fits");
+        fit_from_formula_with_notes("y ~ s(x)", &data, &config("gaussian"))
+            .expect("default s(x) fits");
     let FitResult::Standard(fit) = &outcome.result else {
         panic!("a Gaussian s(x) is a standard GAM");
     };

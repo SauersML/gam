@@ -17,12 +17,11 @@
 //! miscalibration. Low-frequency truths keep smoother bias small so a
 //! calibrated band covers at nominal.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_models::fit_orchestration::{FitResult, fit_from_formula};
+use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
 use gam_test_support::calibration::{CalibrationRng, audit_coverage};
 use ndarray::Array1;
 
@@ -133,11 +132,8 @@ fn poisson_glm_mean_band_covers_truth_at_nominal() {
     for _ in 0..N_REPLICATIONS {
         let truth = SmoothLogMean::draw(&mut rng);
         let data = simulate_dataset(&x, &truth, &mut rng);
-        let config = FitConfig {
-            family: Some("poisson".to_string()),
-            ..FitConfig::default()
-        };
-        let fit = fit_from_formula("y ~ s(x)", &data, &config).expect("poisson smooth fit");
+        let fit = fit_from_formula("y ~ s(x)", &data, &config("poisson"))
+            .expect("poisson smooth fit");
 
         let j = interior_lo + (rng.uniform_open01() * span as f64) as usize % span;
         let lambda_true = truth.eta(x[j]).exp();

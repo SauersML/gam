@@ -6,12 +6,11 @@
 //! 3. TORUS: f(θ + 2π·k, φ + 2π·m, ...) == f(θ, φ, ...) for any integers k, m.
 //! 4. TORUS: identical wrap behavior on BOTH margins independently.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 
 const TAU: f64 = std::f64::consts::TAU;
@@ -57,14 +56,7 @@ fn torus_dataset(n_a: usize, n_b: usize) -> gam::data::EncodedDataset {
 }
 
 fn predict(formula: &str, data: &gam::data::EncodedDataset, pts: &[(f64, f64)]) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, data, &config("gaussian"));
     let n = pts.len();
     let mut m = Array2::<f64>::zeros((n, 3));
     for (i, (a, b)) in pts.iter().enumerate() {

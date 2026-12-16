@@ -22,10 +22,9 @@
 //! If both fits agree to 1e-7 in β, the floor lift is not perturbing
 //! the answer at converged ρ.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array1;
 use std::f64::consts::{PI, TAU};
 
@@ -78,14 +77,7 @@ fn encode(headers: &[&str], cols: &[&[f64]]) -> gam::data::EncodedDataset {
 
 /// Fit a Gaussian-identity formula end-to-end and extract β.
 fn fit_beta(formula: &str, data: &gam::data::EncodedDataset) -> Array1<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let res = fit_from_formula(formula, data, &cfg).expect("fit");
-    let FitResult::Standard(fit) = res else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard(formula, data, &config("gaussian"));
     fit.fit.beta.clone()
 }
 
@@ -251,14 +243,7 @@ fn fit_get_predictions(
 ) -> (Array1<f64>, Array1<f64>) {
     use gam::matrix::LinearOperator;
     use gam::smooth::build_term_collection_design;
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let res = fit_from_formula(formula, data, &cfg).expect("fit");
-    let FitResult::Standard(fit) = res else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard(formula, data, &config("gaussian"));
     // Rebuild training-row design via the frozen `resolvedspec`. Pass the
     // raw encoded values so the spec indexes into the same columns it was
     // trained on.

@@ -16,12 +16,13 @@
 //! work so a future change that re-inflates it (the #1689 regression) reddens
 //! here. The printed line is the profiling signal for manual investigation.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
 use gam::{
-    FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
+    FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
     init_parallelism,
 };
 use ndarray::Array2;
@@ -37,12 +38,8 @@ fn fit_and_predict(
     ds: &gam::data::EncodedDataset,
     grid: &Array2<f64>,
 ) -> (StandardFitResult, Vec<f64>, f64, f64) {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let t0 = Instant::now();
-    let result = fit_from_formula(formula, ds, &cfg).expect("gam fit");
+    let result = fit_from_formula(formula, ds, &config("gaussian")).expect("gam fit");
     let fit_secs = t0.elapsed().as_secs_f64();
     let FitResult::Standard(fit) = result else {
         panic!("expected a standard GAM fit for {formula}");

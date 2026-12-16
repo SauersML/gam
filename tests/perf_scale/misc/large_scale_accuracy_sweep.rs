@@ -17,12 +17,11 @@
 //! `build_term_collection_design` so the frozen `resolvedspec` indexes into the
 //! correct columns of the prediction matrix.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use gam_math::special::logistic;
 use ndarray::{Array1, Array2};
 use std::f64::consts::{PI, TAU};
@@ -77,27 +76,6 @@ impl LcgNormal {
 // Common helpers
 // -----------------------------------------------------------------------------
 
-fn gaussian_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    }
-}
-
-fn binomial_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("binomial".to_string()),
-        ..FitConfig::default()
-    }
-}
-
-fn poisson_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    }
-}
-
 /// Build an EncodedDataset from named columns of equal length.
 fn encode_columns(headers: &[&str], columns: &[&[f64]]) -> gam::data::EncodedDataset {
     assert_eq!(
@@ -140,10 +118,7 @@ fn fit_and_predict_eta(
     cfg: &FitConfig,
     test_rows: &Array2<f64>,
 ) -> Array1<f64> {
-    let result = fit_from_formula(formula, data, cfg).expect("fit succeeded");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard(formula, data, cfg);
     let test_design = build_term_collection_design(test_rows.view(), &fit.resolvedspec)
         .expect("rebuild prediction design");
     assert_eq!(
@@ -203,7 +178,7 @@ fn recovery_periodic_1d_cyclic_cos_noise_01() {
     let pred = fit_and_predict_eta(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
         &data,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test,
     );
     let mse = mean_squared_error(&pred, &truth_g);
@@ -248,7 +223,7 @@ fn recovery_cylinder_te_periodic_natural() {
     let pred = fit_and_predict_eta(
         "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None], k=5)",
         &data,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test,
     );
     let mse = mean_squared_error(&pred, &truth_arr);
@@ -295,7 +270,7 @@ fn recovery_sphere_harmonic_low_degree_signal() {
     let pred = fit_and_predict_eta(
         "y ~ sphere(lat, lon, method=harmonic, max_degree=4)",
         &data,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test,
     );
     let mse = mean_squared_error(&pred, &truth_arr);
@@ -331,10 +306,7 @@ fn recovery_bc_anchored_left_endpoint_recovery() {
     let test = predict_matrix(2, &[&x, &vec![0.0; n]]);
     let truth_arr: Array1<f64> = Array1::from(truth.clone());
     let formula = "y ~ s(x, bc_left=anchored, anchor_left=0, k=10)";
-    let result = fit_from_formula(formula, &data, &gaussian_cfg()).expect("anchored fit succeeded");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard anchored Gaussian fit");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let test_design = build_term_collection_design(test.view(), &fit.resolvedspec)
         .expect("rebuild anchored prediction design");
     let pred = test_design.design.apply(&fit.fit.beta);
@@ -402,13 +374,13 @@ fn boundary_cyclic_seam_continuity_zero_vs_tau() {
     let pred_zero = fit_and_predict_eta(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
         &data,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test_zero,
     );
     let pred_tau = fit_and_predict_eta(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
         &data,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test_tau,
     );
     let mut max_gap = 0.0_f64;
@@ -441,7 +413,7 @@ fn boundary_bc_anchored_exact_zero_at_left_endpoint() {
     let pred = fit_and_predict_eta(
         "y ~ s(x, bc_left=anchored, anchor_left=0, k=10)",
         &data,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test,
     );
     eprintln!(
@@ -526,7 +498,7 @@ fn compound_cyclic_plus_anchored_plus_sphere_fits_jointly() {
     let pred = fit_and_predict_eta(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586) + s(x, bc_left=anchored, anchor_left=0) + sphere(lat, lon, method=harmonic, max_degree=3)",
         &data,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test,
     );
     let mse = mean_squared_error(&pred, &truth_arr);
@@ -590,7 +562,7 @@ fn family_binomial_cylinder_recovers_probability_surface() {
     let eta_pred = fit_and_predict_eta(
         "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None], k=6)",
         &data,
-        &binomial_cfg(),
+        &config("binomial"),
         &test,
     );
     let p_pred: Array1<f64> = eta_pred.mapv(logistic);
@@ -649,7 +621,7 @@ fn family_poisson_cylinder_recovers_rate_surface() {
     let eta_pred = fit_and_predict_eta(
         "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None], k=4)",
         &data,
-        &poisson_cfg(),
+        &config("poisson"),
         &test,
     );
     let rate_pred: Array1<f64> = eta_pred.mapv(f64::exp);
@@ -703,7 +675,7 @@ fn family_gaussian_cylinder_recovers_with_tight_tolerance() {
     let pred = fit_and_predict_eta(
         "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None], k=5)",
         &data,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test,
     );
     let mse = mean_squared_error(&pred, &truth_arr);
@@ -730,16 +702,11 @@ fn edge_all_same_y_yields_constant_prediction() {
     let y_const = 1.7_f64;
     let y = vec![y_const; n];
     let data = encode_columns(&["theta", "y"], &[&theta, &y]);
-    let cfg = gaussian_cfg();
-    let result = fit_from_formula(
+    let fit = fit_standard(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
         &data,
-        &cfg,
-    )
-    .expect("zero-variance Gaussian response should fit the constant limit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit")
-    };
+        &config("gaussian"),
+    );
     let mut m = Array2::<f64>::zeros((n, 2));
     for (i, &t) in theta.iter().enumerate() {
         m[[i, 0]] = t;
@@ -780,7 +747,7 @@ fn edge_n_eq_ten_p_overdetermined_fit_within_envelope() {
     let pred = fit_and_predict_eta(
         &format!("y ~ cyclic(theta, k={k}, period_start=0, period_end=6.283185307179586)"),
         &data,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test,
     );
     let mse = mean_squared_error(&pred, &truth_arr);
@@ -818,13 +785,13 @@ fn edge_single_category_unused_covariate_does_not_affect_fit() {
     let pred_with = fit_and_predict_eta(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
         &data_with,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test_with,
     );
     let pred_without = fit_and_predict_eta(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
         &data_without,
-        &gaussian_cfg(),
+        &config("gaussian"),
         &test_without,
     );
     let mut max_diff = 0.0_f64;

@@ -66,10 +66,9 @@
 // `y ~ s(x)` takes whatever route a single default smooth takes, and both
 // report the same profiled criterion (`reml_score`, one constant convention).
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use gam::test_support::reference::{RESOLUTION_TAIL, student_t_upper_quantile};
 use gam_solve::estimate::{SummaryBlockOffset, smooth_term_summary_rows};
 use rand::SeedableRng;
@@ -164,10 +163,7 @@ fn default_double_penalty_is_never_beaten_by_deleting_the_irrelevant_covariate_1
     // coordinate's outward pull is dropped from `outer_gradient_norm`, so it is absent from `band`.
     gam_runtime::test_support::install_diagnostic_logger();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
+    let cfg = config("gaussian");
 
     let mut at_face: Vec<u64> = Vec::new();
     let mut interior: Vec<u64> = Vec::new();
@@ -276,10 +272,7 @@ fn default_double_penalty_is_never_beaten_by_deleting_the_irrelevant_covariate_1
 fn default_double_penalty_shrinks_irrelevant_covariate_edf_below_one() {
     init_parallelism();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
+    let cfg = config("gaussian");
 
     let seeds: Vec<u64> = (200u64..241).collect();
     let mut z_edf: Vec<f64> = Vec::with_capacity(seeds.len());
@@ -435,10 +428,7 @@ fn fitted_mean_slope(fit: &FitResult, xs: &[f64]) -> f64 {
 fn default_double_penalty_keeps_supported_slope_while_shrinking_unsupported() {
     init_parallelism();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
+    let cfg = config("gaussian");
 
     let mut slopes: Vec<f64> = Vec::new();
     let mut x2_double: Vec<f64> = Vec::new();

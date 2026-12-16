@@ -30,12 +30,11 @@
 //! #1127): a `λ̂` drifting under a transform the underlying problem is invariant
 //! to. The principled fix lives in the seeding / normalization, not a tolerance.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -65,11 +64,7 @@ fn dataset_with_covariate_scale(a: f64, n: usize) -> gam::data::EncodedDataset {
 /// predictions of two scale-`a` fits are directly comparable as functions.
 fn fit_grid_predictions(formula: &str, a: f64, n: usize) -> Vec<f64> {
     let data = dataset_with_covariate_scale(a, n);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit ok");
+    let result = fit_from_formula(formula, &data, &config("gaussian")).expect("fit ok");
     let probes: Vec<f64> = (0..15).map(|i| 0.05 + 0.90 * (i as f64) / 14.0).collect();
     match result {
         FitResult::Standard(fit) => {
@@ -102,11 +97,8 @@ fn fit_grid_predictions(formula: &str, a: f64, n: usize) -> Vec<f64> {
 /// `spline_scan_workflow_equivalence`).
 fn fit_scan_log_lambda(a: f64, n: usize) -> f64 {
     let data = dataset_with_covariate_scale(a, n);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    match fit_from_formula("y ~ s(x, double_penalty=false)", &data, &cfg).expect("fit ok") {
+    match fit_from_formula("y ~ s(x, double_penalty=false)", &data, &config("gaussian"))
+        .expect("fit ok") {
         FitResult::SplineScan(scan) => scan.log_lambda(),
         _ => panic!("expected the single-penalty free B-spline to route to the exact spline scan"),
     }
@@ -136,11 +128,7 @@ fn dataset_with_covariate_offset(b: f64, n: usize) -> gam::data::EncodedDataset 
 /// so two offset-`b` fits are directly comparable as functions.
 fn fit_grid_predictions_offset(formula: &str, b: f64, n: usize) -> Vec<f64> {
     let data = dataset_with_covariate_offset(b, n);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit ok");
+    let result = fit_from_formula(formula, &data, &config("gaussian")).expect("fit ok");
     let probes: Vec<f64> = (0..15).map(|i| 0.05 + 0.90 * (i as f64) / 14.0).collect();
     match result {
         FitResult::Standard(fit) => {

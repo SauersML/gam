@@ -6,12 +6,11 @@
 //! Training data: lat ∈ [10°, 80°] (Northern hemisphere only).
 //! Held-out probes include the south pole and the antipodal hemisphere.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -42,15 +41,7 @@ fn make_northern_only_dataset(n: usize, seed: u64) -> gam::data::EncodedDataset 
 
 fn fit_and_extrap(formula: &str) -> (Vec<f64>, f64, f64) {
     let data = make_northern_only_dataset(500, 31);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("fit failed for `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     // Probe BOTH hemispheres — interior (interpolation) + southern hemisphere
     // (full extrapolation).
     let mut pts = Vec::new();

@@ -21,13 +21,11 @@
 //! round-trip then fits a real `d=2` model at `s = 0.5` and predicts, guarding
 //! the `power: f64` metadata change end to end.
 
+use crate::common::{config, fit_standard};
 use gam::basis::DuchonNullspaceOrder;
 use gam::matrix::LinearOperator;
 use gam::smooth::SmoothBasisSpec;
-use gam::{
-    FitConfig, FitRequest, FitResult, encode_recordswith_inferred_schema, fit_from_formula,
-    init_parallelism, materialize,
-};
+use gam::{FitRequest, encode_recordswith_inferred_schema, init_parallelism, materialize};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -68,11 +66,7 @@ fn resolved_duchon(
     formula: &str,
     ds: &gam::inference::data::EncodedDataset,
 ) -> (DuchonNullspaceOrder, f64) {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let materialized = materialize(formula, ds, &cfg).expect("formula materializes");
+    let materialized = materialize(formula, ds, &config("gaussian")).expect("formula materializes");
     let FitRequest::Standard(request) = materialized.request else {
         panic!("expected a standard fit request for a gaussian Duchon smooth");
     };
@@ -158,15 +152,7 @@ fn fractional_power_duchon_fit_predict_round_trip_d2() {
     );
 
     // Fit the model and predict on the training rows; everything must be finite.
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ duchon(x0, x1, power=0.5)", &ds, &cfg)
-        .expect("fractional-power Duchon fit succeeds");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for a gaussian fractional-power Duchon smooth");
-    };
+    let fit = fit_standard("y ~ duchon(x0, x1, power=0.5)", &ds, &config("gaussian"));
 
     // All fitted coefficients finite.
     assert!(

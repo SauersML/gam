@@ -36,11 +36,10 @@
 //! WPS-corrected EDF is at least the conditional EDF (the non-negativity of the
 //! ρ-uncertainty df, up to genuine round-off).
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::inference::model_comparison::model_comparison_from_unified;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -70,16 +69,8 @@ fn build_dataset(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<f64>) {
 fn wps_corrected_edf_is_not_below_conditional_edf() {
     init_parallelism();
     let (data, ys) = build_dataset(400, 7);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
-    let FitResult::Standard(std_fit) = fit_from_formula("y ~ s(x)", &data, &cfg)
-        .expect("ordinary Gaussian s(x) fit should succeed")
-    else {
-        panic!("expected a standard fit for y ~ s(x)");
-    };
+    let std_fit = fit_standard("y ~ s(x)", &data, &config("gaussian"));
     let fit = &std_fit.fit;
 
     // Sanity: this fit actually carries the inputs the WPS correction needs, so

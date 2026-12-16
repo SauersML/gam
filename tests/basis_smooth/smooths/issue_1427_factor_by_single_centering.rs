@@ -14,10 +14,9 @@
 //! proportional to `m` and the lost column is unambiguous (on a shared identical
 //! grid the two constraints can be numerically redundant and mask the bug).
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -66,10 +65,6 @@ fn ncols(fit: &FitResult) -> usize {
 fn factor_by_level_keeps_k_minus_one_smooth_columns() {
     init_parallelism();
     let data = three_group_dataset(1427, 200);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
     // `y ~ s(x, by=g)` auto-adds the factor main effect as a penalized full-level
     // random block (35c8b53864, SPEC rules 12 and 14), so the non-smooth part is
@@ -81,7 +76,8 @@ fn factor_by_level_keeps_k_minus_one_smooth_columns() {
     // The #1427 double-centering bug gives K-2 per level, i.e. total = 1 + L*(K-1).
     const L: usize = 3;
     let byfit =
-        fit_from_formula(&format!("y ~ s(x, by=g, k={K})"), &data, &cfg).expect("by-factor fit ok");
+        fit_from_formula(&format!("y ~ s(x, by=g, k={K})"), &data, &config("gaussian"))
+            .expect("by-factor fit ok");
     let total = ncols(&byfit);
 
     let FitResult::Standard(std_fit) = &byfit else {

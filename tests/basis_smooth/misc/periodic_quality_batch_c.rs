@@ -1,12 +1,7 @@
 //! Batched cycles 59-62: periodic 1D B-spline robustness across truths.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -20,31 +15,12 @@ fn make_data(n: usize, f: impl Fn(f64) -> f64, sigma: f64, seed: u64) -> gam::da
     let mut t: Vec<f64> = (0..n).map(|_| u.sample(&mut rng)).collect();
     t.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let y: Vec<f64> = t.iter().map(|&x| f(x) + noise.sample(&mut rng)).collect();
-    let headers = ["t", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = t
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("t", &t), ("y", &y)])
 }
 
 fn fit_predict(formula: &str, data: gam::data::EncodedDataset, ts: &[f64]) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
-    let mut m = Array2::<f64>::zeros((ts.len(), 2));
-    for (i, &t) in ts.iter().enumerate() {
-        m[[i, 0]] = t;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("design");
-    design.design.apply(&fit.fit.beta).to_vec()
+    let fit = fit_standard(formula, &data, &config("gaussian"));
+    eta_at(&fit, 2, &[(0, ts)])
 }
 
 /// Cycle 59: periodic 1D with k=80 (very fine basis) on smooth truth.

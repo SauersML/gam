@@ -20,11 +20,9 @@
 //!      centering predicts (24 for `te`, 16 for `ti`), which is the
 //!      load-bearing evidence that the marginal main effects were excluded.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
-    init_parallelism,
-};
+use gam::{StandardFitResult, encode_recordswith_inferred_schema, init_parallelism};
 
 fn interaction_dataset() -> gam::data::EncodedDataset {
     let headers = ["a", "b", "y"]
@@ -53,15 +51,7 @@ fn interaction_dataset() -> gam::data::EncodedDataset {
 fn fit_single_smooth(formula: &str) -> StandardFitResult {
     init_parallelism();
     let data = interaction_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &config)
-        .unwrap_or_else(|e| panic!("formula '{formula}' should fit, got error: {e:?}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit for '{formula}'");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     fit
 }
 

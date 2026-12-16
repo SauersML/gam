@@ -15,10 +15,9 @@
 //! stationary function of rho and the loop converges quickly. `theta` is still
 //! ML-refreshed at the single final, reported accept-fit.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Poisson, Uniform};
@@ -54,13 +53,10 @@ fn negbin_te_2d_outer_loop_converges_in_budget_1082() {
     init_parallelism();
     let (headers, rows) = synthetic_count_records(200, 20260530);
     let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode count dataset");
-    let cfg = FitConfig {
-        family: Some("negative-binomial".to_string()),
-        ..FitConfig::default()
-    };
 
     let t0 = Instant::now();
-    let result = fit_from_formula("count ~ te(x, z, k=5)", &ds, &cfg).expect("gam nb te fit");
+    let result = fit_from_formula("count ~ te(x, z, k=5)", &ds, &config("negative-binomial"))
+        .expect("gam nb te fit");
     let elapsed = t0.elapsed();
 
     let FitResult::Standard(fit) = result else {

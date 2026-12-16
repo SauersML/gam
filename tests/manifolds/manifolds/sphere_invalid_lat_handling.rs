@@ -8,11 +8,10 @@
 //!    rejected by the strict validator, not silently clamped, and the error
 //!    names the latitude bound.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 
 fn make_data_with_lats(lats: &[f64]) -> gam::data::EncodedDataset {
@@ -41,11 +40,7 @@ fn sphere_training_rejects_lat_above_90() {
         .chain([95.0])
         .collect();
     let data = make_data_with_lats(&bad_lats);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let err = fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &cfg)
+    let err = fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &config("gaussian"))
         .err()
         .unwrap_or_else(|| panic!("{} failed", "must fail with lat=95"));
     let msg = err.to_string().to_lowercase();
@@ -63,11 +58,7 @@ fn sphere_training_rejects_lat_below_neg90() {
         .chain([-100.0])
         .collect();
     let data = make_data_with_lats(&bad_lats);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let err = fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &cfg)
+    let err = fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &config("gaussian"))
         .err()
         .unwrap_or_else(|| panic!("{} failed", "must fail with lat=-100"));
     let msg = err.to_string().to_lowercase();
@@ -81,15 +72,7 @@ fn assert_predict_with_invalid_lat_rejects_cleanly(formula: &str) {
     init_parallelism();
     let ok_lats: Vec<f64> = (0..40).map(|i| -75.0 + 4.0 * i as f64).collect();
     let data = make_data_with_lats(&ok_lats);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "fit ok", e));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let mut m = Array2::<f64>::zeros((3, 3));
     m[[0, 0]] = 95.0;
     m[[0, 1]] = 0.0;
@@ -126,11 +109,7 @@ fn sphere_lat_exactly_at_pole_accepts() {
         .chain([90.0, -90.0])
         .collect();
     let data = make_data_with_lats(&lats);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &cfg).unwrap_or_else(|e| {
+    fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &config("gaussian")).unwrap_or_else(|e| {
         panic!(
             "{} failed: {:?}",
             "lat=±90 exactly must be accepted as the pole", e
@@ -150,11 +129,7 @@ fn sphere_lat_at_90_plus_tiny_eps_fails_with_useful_message() {
         .chain([90.0 + 1e-12])
         .collect();
     let data = make_data_with_lats(&lats);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let err = fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &cfg)
+    let err = fit_from_formula("y ~ sphere(lat, lon, k=10)", &data, &config("gaussian"))
         .err()
         .unwrap_or_else(|| {
             panic!(

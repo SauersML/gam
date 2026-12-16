@@ -16,13 +16,12 @@
 //! refusal before automatic REML enters an uncertifiable design. The latter
 //! must never be hidden by silently switching to a different estimator.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::solver::residual_cascade::ResidualCascadeDesign;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 
 /// Deterministic low-discrepancy scattered sample on the unit cube with a
@@ -112,22 +111,11 @@ fn probe_grid(dim: usize, per_axis: usize) -> Vec<Vec<f64>> {
     grid
 }
 
-fn gaussian_config() -> FitConfig {
-    FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    }
-}
-
 /// Truth-recovery root-mean-square error of the dense `fit_from_formula` duchon
 /// fit, evaluated at `probes` by rebuilding the term design and applying the
 /// fitted coefficients (the standard dense-prediction path).
 fn dense_duchon_rmse(formula: &str, data: &gam::data::EncodedDataset, probes: &[Vec<f64>]) -> f64 {
-    let cfg = gaussian_config();
-    let result = fit_from_formula(formula, data, &cfg).expect("dense duchon fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("below-cliff duchon must return a dense standard fit, not the cascade");
-    };
+    let fit = fit_standard(formula, data, &config("gaussian"));
     let dim = probes[0].len();
     let mut m = Array2::<f64>::zeros((probes.len(), dim));
     for (i, p) in probes.iter().enumerate() {
@@ -251,8 +239,7 @@ fn past_cliff_fit_from_formula_propagates_refinement_proof_capacity() {
         gam::basis::SPATIAL_CENTER_CENTER_MAX_BYTES
     );
     let data = sample(3, n);
-    let cfg = gaussian_config();
-    let error = match fit_from_formula("y ~ duchon(x1, x2, x3)", &data, &cfg) {
+    let error = match fit_from_formula("y ~ duchon(x1, x2, x3)", &data, &config("gaussian")) {
         Ok(_) => panic!("automatic refinement must propagate its proof capacity"),
         Err(error) => error,
     };

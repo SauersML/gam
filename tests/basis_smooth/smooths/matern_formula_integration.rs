@@ -1,7 +1,6 @@
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 
 fn matern_1d_dataset() -> gam::data::EncodedDataset {
     let headers = ["x", "y"]
@@ -94,16 +93,7 @@ fn univariate_matern_fits_ordinary_uniform_1d_data_1379() {
     // signal far better than the constant-mean baseline.
     for seed in [3u64] {
         let (data, _xs, ys) = matern_1d_uniform_dataset(n, seed);
-        let config = FitConfig {
-            family: Some("gaussian".to_string()),
-            ..FitConfig::default()
-        };
-        let result = fit_from_formula("y ~ matern(x)", &data, &config).unwrap_or_else(|e| {
-            panic!("matern(x) failed to fit ordinary 1-D data at seed {seed}: {e}")
-        });
-        let FitResult::Standard(fit) = result else {
-            panic!("expected standard Gaussian fit at seed {seed}");
-        };
+        let fit = fit_standard("y ~ matern(x)", &data, &config("gaussian"));
         assert!(
             fit.fit.beta.iter().all(|v| v.is_finite()),
             "matern(x) produced non-finite coefficients at seed {seed}"
@@ -146,15 +136,7 @@ fn univariate_matern_fits_ordinary_uniform_1d_data_1379() {
 fn fit_from_formula_accepts_1d_matern_nu_half_decimal_alias() {
     init_parallelism();
     let data = matern_1d_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result =
-        fit_from_formula("y ~ matern(x, nu=.5, centers=12)", &data, &config).expect("1D Matern");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit");
-    };
+    let fit = fit_standard("y ~ matern(x, nu=.5, centers=12)", &data, &config("gaussian"));
     assert_eq!(fit.design.smooth.terms.len(), 1);
     assert!(fit.fit.beta.iter().all(|v| v.is_finite()));
     assert!(fit.fit.edf_total().is_some_and(f64::is_finite));
@@ -164,11 +146,7 @@ fn fit_from_formula_accepts_1d_matern_nu_half_decimal_alias() {
 fn fit_from_formula_rejects_2d_matern_nu_half_decimal_alias_before_pirls() {
     init_parallelism();
     let data = matern_2d_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let err = match fit_from_formula("y ~ matern(x, z, nu=.50)", &data, &config) {
+    let err = match fit_from_formula("y ~ matern(x, z, nu=.50)", &data, &config("gaussian")) {
         Ok(_) => panic!("2D Matern nu=1/2 should be rejected before fit"),
         Err(err) => err,
     };

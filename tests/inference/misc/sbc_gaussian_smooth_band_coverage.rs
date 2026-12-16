@@ -30,12 +30,11 @@
 //! over the domain (the evaluation point is drawn fresh each replication), which
 //! is the Nychka sense in which a Bayesian smooth band is calibrated.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_models::fit_orchestration::{FitResult, fit_from_formula};
+use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
 use gam_test_support::calibration::{CalibrationRng, audit_coverage};
 use ndarray::Array1;
 
@@ -175,12 +174,9 @@ fn gaussian_smooth_confidence_band_covers_truth_at_nominal() {
     for _ in 0..N_REPLICATIONS {
         let truth = AdditiveTruth::draw(&mut rng);
         let data = simulate_dataset(&x1, &x2, &truth, &mut rng);
-        let config = FitConfig {
-            family: Some("gaussian".to_string()),
-            ..FitConfig::default()
-        };
         let fit =
-            fit_from_formula("y ~ s(x1) + s(x2)", &data, &config).expect("gaussian additive fit");
+            fit_from_formula("y ~ s(x1) + s(x2)", &data, &config("gaussian"))
+                .expect("gaussian additive fit");
 
         // One independent interior evaluation point per replication.
         let pick = (rng.uniform_open01() * interior.len() as f64) as usize % interior.len();

@@ -37,12 +37,8 @@
 //! Poisson fit returns a feasible non-decreasing model, so the test passes; the
 //! gaussian control passes throughout.
 
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, eta_at, fit_standard};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 const N: usize = 200;
 
@@ -98,13 +94,7 @@ fn link_predictions_on_grid(
     width: usize,
     grid: &[f64],
 ) -> Vec<f64> {
-    let mut pts = Array2::<f64>::zeros((grid.len(), width));
-    for (r, &xg) in grid.iter().enumerate() {
-        pts[[r, x_idx]] = xg;
-    }
-    let design = build_term_collection_design(pts.view(), &fit.resolvedspec)
-        .expect("rebuild shape-constrained design on grid");
-    design.design.apply(&fit.fit.beta).to_vec()
+    eta_at(fit, width, &[(x_idx, grid)])
 }
 
 fn max_downward_step(pred: &[f64]) -> f64 {
@@ -139,15 +129,7 @@ fn monotone_increasing_shape_smooth_log_link_low_count_fits_and_is_feasible() {
     // machinery is family-independent and correct here. This locks the
     // isolation: if the control also failed, the defect would be in the shape
     // machinery, not the log-link inner solve.
-    let gauss_cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let gauss = fit_from_formula(formula, &ds, &gauss_cfg)
-        .expect("gaussian-identity monotone control fit should succeed");
-    let FitResult::Standard(gauss_fit) = gauss else {
-        panic!("gaussian identity monotone smooth => expected FitResult::Standard");
-    };
+    let gauss_fit = fit_standard(formula, &ds, &config("gaussian"));
     let gauss_pred = link_predictions_on_grid(&gauss_fit, x_idx, width, &grid);
     let gauss_violation = max_downward_step(&gauss_pred);
     assert!(
@@ -157,21 +139,9 @@ fn monotone_increasing_shape_smooth_log_link_low_count_fits_and_is_feasible() {
     );
 
     // ---- the fix under test: poisson/log in the low-count regime ----------
-    let pois_cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
     // A well-posed constrained fit (see the module docs): refusing it is the
     // constrained inner solve failing, not an acceptable resolution.
-    let result = fit_from_formula(formula, &ds, &pois_cfg).unwrap_or_else(|e| {
-        panic!(
-            "poisson/log monotone_increasing fit on a well-posed low-count problem \
-             must succeed; it errored: {e}"
-        )
-    });
-    let FitResult::Standard(pois_fit) = result else {
-        panic!("poisson log-link smooth => expected FitResult::Standard");
-    };
+    let pois_fit = fit_standard(formula, &ds, &config("poisson"));
     let pois_pred = link_predictions_on_grid(&pois_fit, x_idx, width, &grid);
     assert!(
         pois_pred.iter().all(|v| v.is_finite()),

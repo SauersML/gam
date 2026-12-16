@@ -20,31 +20,14 @@
 //! DGP: Tweedie compound-Poisson-gamma (Jørgensen) with a correctly-specified
 //! log-linear mean `log μ = 0.5 + 0.8·x`, x ~ U(0,1), `φ = 1`.
 
-use csv::StringRecord;
+use crate::common::{dataset, fit_standard};
 use rand_distr::Normal;
 use gam::data::EncodedDataset;
 use gam::types::ResponseFamily;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Uniform};
-
-pub(crate) fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
-    let n = cols[0].1.len();
-    let headers: Vec<String> = cols.iter().map(|(h, _)| (*h).to_string()).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| {
-            StringRecord::from(
-                cols.iter()
-                    .map(|(_, c)| c[i].to_string())
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode tweedie dataset")
-}
 
 /// Knuth Poisson sampler — adequate for the small-λ Tweedie DGP.
 pub(crate) fn poisson_sample(lambda: f64, rng: &mut StdRng, unif: &Uniform<f64>) -> u32 {
@@ -133,7 +116,7 @@ fn simulate_tweedie(p_true: f64, n: usize, seed: u64) -> EncodedDataset {
         x.push(xi);
         y.push(yi);
     }
-    encode(&[("x", &x), ("y", &y)])
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 /// Fit `y ~ x` with the given family string and return the power the fitted
@@ -143,11 +126,7 @@ fn fitted_tweedie_power(family: &str, ds: &EncodedDataset) -> f64 {
         family: Some(family.to_string()),
         ..FitConfig::default()
     };
-    let FitResult::Standard(fit) = fit_from_formula("y ~ x", ds, &cfg)
-        .unwrap_or_else(|e| panic!("explicit {family} fit failed: {e:?}"))
-    else {
-        panic!("Tweedie(log) is a scalar GLM => expected FitResult::Standard for {family}");
-    };
+    let fit = fit_standard("y ~ x", ds, &cfg);
     recovered_power(&fit)
 }
 

@@ -50,6 +50,7 @@
 //!   probe.
 //! * `matern low n` — `y ~ matern(x, nu=5/2)` on 15 rows of `t²` plus noise.
 //!
+use crate::common::{config, dataset};
 use gam::data::EncodedDataset;
 use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, load_csvwith_inferred_schema};
 use csv::StringRecord;
@@ -147,12 +148,8 @@ fn build_dataset(n: usize, sigma: f64, seed: u64) -> EncodedDataset {
 fn matern_three_axis_k16_fit_certifies_2644() {
     gam_solve::progress_log::init_logging_at(log::LevelFilter::Debug);
     let ds = build_dataset(N_TRAIN, SIGMA, TRAIN_SEED);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let started = std::time::Instant::now();
-    let outcome = fit_from_formula("y ~ matern(x0, x1, x2, k=16)", &ds, &cfg);
+    let outcome = fit_from_formula("y ~ matern(x0, x1, x2, k=16)", &ds, &config("gaussian"));
     println!("[probe-2644] elapsed={:.2}s", started.elapsed().as_secs_f64());
     if let Err(e) = outcome {
         panic!("[2644-matern] y ~ matern(x0, x1, x2, k=16) must fit; got: {e}");
@@ -192,12 +189,8 @@ fn mk_2d(
 fn te_with_disparate_scales_certifies() {
     gam_solve::progress_log::init_logging_at(log::LevelFilter::Debug);
     let ds = mk_2d(300, |a, b| a + b, (0.0, 1.0), (0.0, 1000.0), 0.05, 7);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let started = std::time::Instant::now();
-    let outcome = fit_from_formula("y~te(a,b,k=5)", &ds, &cfg);
+    let outcome = fit_from_formula("y~te(a,b,k=5)", &ds, &config("gaussian"));
     println!(
         "[probe-2644-te] elapsed={:.2}s",
         started.elapsed().as_secs_f64()
@@ -288,25 +281,15 @@ fn mk_1d(n: usize, f: impl Fn(f64) -> f64, sigma: f64, seed: u64) -> EncodedData
     let mut x: Vec<f64> = (0..n).map(|_| u.sample(&mut rng)).collect();
     x.sort_by(|a, b| a.partial_cmp(b).expect("finite draws"));
     let y: Vec<f64> = x.iter().map(|&t| f(t) + noise.sample(&mut rng)).collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 #[test]
 fn matern_low_n_fit_certifies_2644() {
     gam_solve::progress_log::init_logging_at(log::LevelFilter::Debug);
     let ds = mk_1d(15, |t| t.powi(2), 0.05, 7);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let started = std::time::Instant::now();
-    let outcome = fit_from_formula("y ~ matern(x, nu=5/2)", &ds, &cfg);
+    let outcome = fit_from_formula("y ~ matern(x, nu=5/2)", &ds, &config("gaussian"));
     println!(
         "[probe-2644-lown] elapsed={:.2}s",
         started.elapsed().as_secs_f64()
@@ -391,10 +374,6 @@ fn matern_low_n_fit_certifies_2644() {
 #[test]
 fn joint_route_outer_criterion_is_invariant_to_the_origin_of_y() {
     gam_solve::progress_log::init_logging_at(log::LevelFilter::Debug);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     const SHIFT: f64 = 10.0;
     // Column 1 is `y` (headers are ["x", "y"] in `mk_1d`).
     const Y_COL: usize = 1;
@@ -433,7 +412,7 @@ fn joint_route_outer_criterion_is_invariant_to_the_origin_of_y() {
     for (label, ds) in &arms {
         let mean_y: f64 = (0..n).map(|r| ds.values[[r, Y_COL]]).sum::<f64>() / n as f64;
         means.push(mean_y);
-        match fit_from_formula("y ~ matern(x, nu=5/2)", ds, &cfg) {
+        match fit_from_formula("y ~ matern(x, nu=5/2)", ds, &config("gaussian")) {
             Ok(gam::FitResult::Standard(fitted)) => {
                 let score = fitted.fit.reml_score().unwrap_or(f64::NAN);
                 let beta = fitted.fit.beta.clone();

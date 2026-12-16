@@ -32,8 +32,9 @@
 //! `|Pg| = 5.709e-8` against the per-coordinate gradient band's (#3190)
 //! `1.968e-10`, and the fit was refused.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 const FOLD_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -60,11 +61,7 @@ fn fold_dataset(name: &str) -> gam::data::EncodedDataset {
 fn assert_fold_certifies(name: &str, formula: &str) {
     init_parallelism();
     let data = fold_dataset(name);
-    let config = FitConfig {
-        family: Some("binomial".to_string()),
-        ..FitConfig::default()
-    };
-    let fit = gam::fit_from_formula(formula, &data, &config).unwrap_or_else(|error| {
+    let fit = gam::fit_from_formula(formula, &data, &config("binomial")).unwrap_or_else(|error| {
         panic!("ACC-3: `{formula}` on CV fold `{name}` must fit to a certified optimum: {error}")
     });
     let gam::FitResult::Standard(standard) = &fit else {

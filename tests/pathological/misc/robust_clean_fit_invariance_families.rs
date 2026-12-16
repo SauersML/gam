@@ -38,6 +38,7 @@
 //!
 //! Deterministic: fixed-seed LCG, no time / unseeded RNG.
 
+use crate::common::fit_standard;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
@@ -98,11 +99,7 @@ fn run_standard(
     train_grid: &Array2<f64>,
 ) -> CleanFit {
     let cfg = base_cfg(family);
-    let result = fit_from_formula(formula, data, &cfg)
-        .unwrap_or_else(|e| panic!("clean {family} fit returned Err: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected FitResult::Standard for {family}");
-    };
+    let fit = fit_standard(formula, data, &cfg);
     let design = build_term_collection_design(train_grid.view(), &fit.resolvedspec)
         .expect("rebuild training design");
     let eta_train = design.design.apply(&fit.fit.beta).to_vec();

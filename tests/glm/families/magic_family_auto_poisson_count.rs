@@ -25,15 +25,12 @@
 //!      signal range AND strictly better than a deliberately-wrong
 //!      Gaussian-identity fit scored on the same eta-recovery metric.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, fit_standard};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
 use gam::types::{InverseLink, ResponseColumnKind, ResponseFamily, StandardLink};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-    resolve_family,
-};
+use gam::{FitConfig, init_parallelism, resolve_family};
 use ndarray::{Array2, array};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -192,11 +189,7 @@ fn auto_fit_on_counts_recovers_log_intensity() {
         y.push(count);
     }
 
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..N)
-        .map(|i| StringRecord::from(vec![x[i].to_string(), y[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode count dataset");
+    let ds = dataset(&[("x", &x), ("y", &y)]);
     let col = ds.column_map();
     let x_idx = col["x"];
 
@@ -206,10 +199,7 @@ fn auto_fit_on_counts_recovers_log_intensity() {
         auto_cfg.family.is_none(),
         "the default FitConfig must leave family unset so auto-detection runs"
     );
-    let auto = fit_from_formula("y ~ s(x, k=8)", &ds, &auto_cfg).expect("auto count fit");
-    let FitResult::Standard(auto_fit) = auto else {
-        panic!("auto fit on count data must select a standard GLM family (Poisson)");
-    };
+    let auto_fit = fit_standard("y ~ s(x, k=8)", &ds, &auto_cfg);
 
     // Rebuild the design and read eta_hat = design*beta (log link → eta is the
     // linear predictor). A Gaussian-identity misfire would instead place the
@@ -223,14 +213,7 @@ fn auto_fit_on_counts_recovers_log_intensity() {
     let auto_eta: Vec<f64> = design.design.apply(&auto_fit.fit.beta).to_vec();
 
     // --- WRONG Gaussian-identity fit on the same counts (the old misfire) -
-    let gauss_cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let gauss = fit_from_formula("y ~ s(x, k=8)", &ds, &gauss_cfg).expect("gaussian count fit");
-    let FitResult::Standard(gauss_fit) = gauss else {
-        panic!("forced gaussian fit must be a standard GLM");
-    };
+    let gauss_fit = fit_standard("y ~ s(x, k=8)", &ds, &config("gaussian"));
     let gauss_design = build_term_collection_design(grid.view(), &gauss_fit.resolvedspec)
         .expect("rebuild gaussian design");
     // Gaussian-identity: design*beta IS the fitted mean; the comparable

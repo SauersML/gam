@@ -24,7 +24,7 @@
 
 use super::issue_2026_tweedie_estimated_power::gamma_sample;
 use super::issue_2026_tweedie_estimated_power::poisson_sample;
-use super::issue_2026_tweedie_estimated_power::encode;
+use crate::common::dataset as encode;
 use gam::data::EncodedDataset;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;

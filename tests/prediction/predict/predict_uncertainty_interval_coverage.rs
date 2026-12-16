@@ -26,12 +26,10 @@
 //! centre is the nominal level and the width is the sampling error of this
 //! fixture's own estimate.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, fit_standard};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -62,23 +60,9 @@ fn replicate_acp(seed: u64) -> f64 {
         .map(|&t| truth(t) + noise.sample(&mut rng))
         .collect();
 
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("x", &x), ("y", &y)]);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ smooth(x)", &data, &cfg)
-        .unwrap_or_else(|e| panic!("seed {seed}: Gaussian smooth fit must succeed: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("seed {seed}: expected a standard fit")
-    };
+    let fit = fit_standard("y ~ smooth(x)", &data, &config("gaussian"));
 
     // Held-out points across the interior of the training range.
     let mut new_data = Array2::<f64>::zeros((N_TEST, 2));

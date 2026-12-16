@@ -1,10 +1,9 @@
 //! #2369 repro: estimated-φ Beta cannot certify a stationary optimum, even for
 //! a pure-parametric `y ~ x` with no smooth and no penalty.
 
+use crate::common::{config, dataset};
 use gam::test_support::rng::TestRng;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, fit_from_formula, init_parallelism};
 
 use gam_math::special::logistic;
 fn make_dataset(n: usize, phi: f64, seed: u64) -> (Vec<f64>, Vec<f64>) {
@@ -27,17 +26,9 @@ fn beta_pure_parametric_certifies() {
     init_parallelism();
     let n = 800;
     let (y, x) = make_dataset(n, 8.0, 0);
-    let headers = vec!["y".to_string(), "x".to_string()];
-    let rows: Vec<csv::StringRecord> = (0..n)
-        .map(|i| csv::StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode beta dataset");
+    let ds = dataset(&[("y", &y), ("x", &x)]);
 
-    let cfg = FitConfig {
-        family: Some("beta".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ x", &ds, &cfg);
+    let result = fit_from_formula("y ~ x", &ds, &config("beta"));
     match result {
         Ok(FitResult::Standard(fit)) => {
             let phi = fit.fit.likelihood_scale.fixed_phi();

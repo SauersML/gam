@@ -33,13 +33,12 @@
 //! nominal; a catastrophic collapse of the kind the cluster documents trips
 //! the gate with a wide margin.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_math::special::logistic;
-use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_models::fit_orchestration::{FitResult, fit_from_formula};
+use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
 use gam_test_support::calibration::{CalibrationRng, audit_coverage};
 use ndarray::Array1;
 
@@ -160,11 +159,8 @@ fn binomial_glm_response_band_covers_truth_at_nominal() {
     for _ in 0..N_REPLICATIONS {
         let truth = SmoothTruth::draw(&mut rng);
         let data = simulate_dataset(&x, &truth, &mut rng);
-        let config = FitConfig {
-            family: Some("binomial".to_string()),
-            ..FitConfig::default()
-        };
-        let fit = fit_from_formula("y ~ s(x)", &data, &config).expect("binomial smooth fit");
+        let fit = fit_from_formula("y ~ s(x)", &data, &config("binomial"))
+            .expect("binomial smooth fit");
 
         // One independent interior evaluation point per replication.
         let span = interior_hi - interior_lo;

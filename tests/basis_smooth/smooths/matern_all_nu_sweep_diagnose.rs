@@ -5,13 +5,11 @@
 //! stated family-wise size — a bound derived from the fit, not a multiple of
 //! the observation noise.
 
-use csv::StringRecord;
+use crate::common::{config, dataset};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::calibration::{AcrossFunctionCoverage, audit_across_function_coverage};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, fit_from_formula, init_parallelism};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -28,13 +26,7 @@ fn make_dataset(n: usize, sigma: f64, seed: u64) -> (Vec<f64>, gam::data::Encode
         .map(|&t| (2.0 * std::f64::consts::PI * 2.0 * t).sin() + 0.3 * t)
         .collect();
     let y_noisy: Vec<f64> = truth.iter().map(|&v| v + noise.sample(&mut rng)).collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y_noisy.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("x", &x), ("y", &y_noisy)]);
     (x, data)
 }
 
@@ -43,12 +35,8 @@ const FAMILY_ALPHA: f64 = 0.01;
 
 fn try_fit(nu: &str, alpha: f64) -> (String, Result<AcrossFunctionCoverage, String>) {
     let (_, data) = make_dataset(300, 0.05, 41);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let formula = format!("y ~ matern(x, nu={nu})");
-    let result = match fit_from_formula(&formula, &data, &cfg) {
+    let result = match fit_from_formula(&formula, &data, &config("gaussian")) {
         Ok(r) => r,
         Err(e) => return (formula, Err(format!("fit: {e}"))),
     };

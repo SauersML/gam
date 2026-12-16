@@ -9,13 +9,9 @@
 //! unique x values: average residual should match noise variance, and all
 //! betas / predictions must be finite.
 
+use crate::common::{config, eta_at, fit_standard};
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
@@ -43,15 +39,7 @@ fn duplicate_x_rows_produces_finite_fit_and_reasonable_predictions() {
     )
     .expect("encode duplicate-x dataset");
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, k=4)", &data, &cfg)
-        .expect("fit with duplicate x rows should succeed");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard("y ~ s(x, k=4)", &data, &config("gaussian"));
 
     assert!(
         fit.fit.beta.iter().all(|v| v.is_finite()),
@@ -61,14 +49,7 @@ fn duplicate_x_rows_produces_finite_fit_and_reasonable_predictions() {
     // Predict at unique x values; each prediction should be within 0.10 of
     // the truth (n=40 reps per point, σ=0.05 → SE of mean ≈ 0.008, so 0.10
     // is enormous slack).
-    let mut m = Array2::<f64>::zeros((unique.len(), 2));
-    for (i, &xu) in unique.iter().enumerate() {
-        m[[i, 0]] = xu;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec)
-        .expect("rebuild design from frozen spec");
-    let pred = design.design.apply(&fit.fit.beta).to_vec();
+    let pred = eta_at(&fit, 2, &[(0, &unique)]);
     assert!(
         pred.iter().all(|v| v.is_finite()),
         "duplicate-x predictions contained non-finite values"

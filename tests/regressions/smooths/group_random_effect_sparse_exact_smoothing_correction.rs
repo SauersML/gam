@@ -20,12 +20,11 @@
 //! than the process aborting. We assert exactly that, plus a finite REML score
 //! and recovery of the per-group structure the data were generated from.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::pirls::PirlsStatus;
 use gam::test_support::reference::pearson;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
@@ -72,16 +71,8 @@ fn group_random_intercept_fits_above_sparse_exact_threshold() {
     let per_group = 20;
     let (data, true_group_mean) = make_panel(n_groups, per_group, 0);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
-    let result =
-        fit_from_formula("y ~ group(site)", &data, &cfg).expect("group(site) panel must fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard fit for y ~ group(site)");
-    };
+    let fit = fit_standard("y ~ group(site)", &data, &config("gaussian"));
 
     // The fit must converge with a finite marginal-likelihood objective.
     assert_eq!(
@@ -150,16 +141,8 @@ fn group_random_intercept_just_below_threshold_still_fits() {
     let per_group = 8;
     let (data, true_group_mean) = make_panel(n_groups, per_group, 1);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
-    let result = fit_from_formula("y ~ group(site)", &data, &cfg)
-        .expect("254-group panel must fit (control)");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard fit");
-    };
+    let fit = fit_standard("y ~ group(site)", &data, &config("gaussian"));
     assert_eq!(
         fit.fit.convergence_evidence().inner_status(),
         PirlsStatus::Converged

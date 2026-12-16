@@ -27,10 +27,9 @@
 //! the resolver's reaching is asserted on that record, independently of the
 //! fit.
 
+use crate::common::config;
 use gam::test_support::rng::TestRng;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use gam::test_support::capture_logs;
 use log::LevelFilter;
 
@@ -66,10 +65,7 @@ fn transformation_normal_entry_reaches_the_measure_jet_range_screen_2754() {
             && line.contains("transformation-normal")
     });
     let ds = dataset();
-    let config = FitConfig {
-        family: Some("transformation-normal".to_string()),
-        ..FitConfig::default()
-    };
+    let config = config("transformation-normal");
 
     let fit = fit_from_formula(
         "w ~ mjs(x1, x2, centers=10, learn_length_scale=false)",

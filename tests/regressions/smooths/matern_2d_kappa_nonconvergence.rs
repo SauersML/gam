@@ -1,9 +1,8 @@
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -33,16 +32,8 @@ fn build_dataset(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
 fn matern_formula_fit_succeeds_on_ordinary_2d_data() {
     init_parallelism();
     let data = build_dataset(150, 0.05, 7);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
-    let result = fit_from_formula("y ~ matern(x1, x2)", &data, &cfg)
-        .unwrap_or_else(|e| panic!("matern(x1, x2) failed to fit ordinary 150-row 2-D data: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard fit for matern(x1, x2)");
-    };
+    let fit = fit_standard("y ~ matern(x1, x2)", &data, &config("gaussian"));
 
     let g: Vec<f64> = (0..20).map(|i| 0.05 + 0.90 * i as f64 / 19.0).collect();
     let m = g.len();

@@ -1,9 +1,8 @@
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 
 fn boundary_dataset() -> gam::data::EncodedDataset {
@@ -25,19 +24,11 @@ fn boundary_dataset() -> gam::data::EncodedDataset {
 fn fit_from_formula_accepts_bspline_endpoint_boundary_conditions() {
     init_parallelism();
     let data = boundary_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(
+    let fit = fit_standard(
         "y ~ s(x, bc_left=anchored, anchor_left=0, bc_right=clamped, k=8)",
         &data,
-        &config,
-    )
-    .expect("boundary-conditioned formula fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit");
-    };
+        &config("gaussian"),
+    );
     assert_eq!(fit.design.smooth.terms.len(), 1);
     assert!(fit.fit.beta.iter().all(|v| v.is_finite()));
     assert!(!fit.design.smooth.terms[0].coeff_range.is_empty());
@@ -47,19 +38,11 @@ fn fit_from_formula_accepts_bspline_endpoint_boundary_conditions() {
 fn boundary_conditioned_saved_spec_rebuilds_for_prediction() {
     init_parallelism();
     let data = boundary_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(
+    let fit = fit_standard(
         "y ~ s(x, bc_left=anchored, anchor_left=0, bc_right=clamped, k=8)",
         &data,
-        &config,
-    )
-    .expect("boundary-conditioned formula fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit");
-    };
+        &config("gaussian"),
+    );
 
     let mut new_data = Array2::<f64>::zeros((31, 2));
     for i in 0..31 {
@@ -101,20 +84,12 @@ fn one_sided_anchored_bspline_is_predictable_after_freeze() {
         })
         .collect::<Vec<_>>();
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
     for formula in [
         "y ~ s(x, bc_left=anchored, anchor_left=0, k=10)",
         "y ~ s(x, bc_right=anchored, anchor_right=0, k=10)",
     ] {
-        let result = fit_from_formula(formula, &data, &config)
-            .unwrap_or_else(|e| panic!("one-sided anchored fit `{formula}` must succeed: {e:?}"));
-        let FitResult::Standard(fit) = result else {
-            panic!("expected standard Gaussian fit for `{formula}`");
-        };
+        let fit = fit_standard(formula, &data, &config("gaussian"));
         let p_beta = fit.fit.beta.len();
 
         // Predict on fresh data — this is where #1265 aborted with the 21-vs-22
@@ -171,20 +146,11 @@ fn nonzero_anchors_sum_once_and_survive_multi_term_frozen_replay() {
         })
         .collect::<Vec<_>>();
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode affine dataset");
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(
-        "y ~ s(x, bc_left=anchored, anchor_left=1.25, k=8) + \
-         s(z, bc_right=anchored, anchor_right=-0.75, k=8)",
+    let fit = fit_standard(
+        "y ~ s(x, bc_left=anchored, anchor_left=1.25, k=8) + s(z, bc_right=anchored, anchor_right=-0.75, k=8)",
         &data,
-        &config,
-    )
-    .expect("multi-term non-zero-anchor fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit");
-    };
+        &config("gaussian"),
+    );
 
     // Rebuilding the training design from the frozen specification must be an
     // exact replay, including the particular solutions that are not encoded in

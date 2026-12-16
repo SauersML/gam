@@ -38,13 +38,8 @@
 //! covariate, and (2) a near-linear truth on a `year`-scale axis is recovered
 //! with a sane held-out R² rather than the catastrophic negative value.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at};
+use gam::{FitResult, fit_from_formula, init_parallelism};
 
 /// Fit `y ~ s(x, bs="ps", k=10, double_penalty=<dp>)` on `(x, y)` and return the
 /// predicted curve on `grid`. With the identity link the prediction is
@@ -57,21 +52,12 @@ use ndarray::Array2;
 /// `select=TRUE` is set. The catastrophic-underfit path #1364/#1365 corrected is
 /// the single-penalty (`false`) path.
 fn fit_predict_ps_dp(x: &[f64], y: &[f64], grid: &[f64], double_penalty: bool) -> Vec<f64> {
-    let n = x.len();
-    let headers: Vec<String> = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| StringRecord::from(vec![x[i].to_string(), y[i].to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("x", x), ("y", y)]);
     let x_idx = data.column_map()["x"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let dp = if double_penalty { "true" } else { "false" };
     let formula = format!("y ~ s(x, bs=\"ps\", k=10, double_penalty={dp})");
-    let result = fit_from_formula(&formula, &data, &cfg).expect("ps fit");
+    let result = fit_from_formula(&formula, &data, &config("gaussian")).expect("ps fit");
     match result {
         // Single-penalty 1-D cubic Gaussian p-splines route through the exact
         // O(n) spline-scan fast path (#1030), which returns its posterior
@@ -83,13 +69,7 @@ fn fit_predict_ps_dp(x: &[f64], y: &[f64], grid: &[f64], double_penalty: bool) -
             .map(|&g| scan.predict(g).expect("scan predict at grid").0)
             .collect(),
         FitResult::Standard(fit) => {
-            let mut grid_design = Array2::<f64>::zeros((grid.len(), data.headers.len()));
-            for (row, &g) in grid.iter().enumerate() {
-                grid_design[[row, x_idx]] = g;
-            }
-            let dm = build_term_collection_design(grid_design.view(), &fit.resolvedspec)
-                .expect("rebuild design at grid");
-            dm.design.apply(&fit.fit.beta).to_vec()
+            eta_at(&fit, data.headers.len(), &[(x_idx, grid)])
         }
         _ => panic!("unexpected fit variant for {formula} (expected Standard or SplineScan)"),
     }

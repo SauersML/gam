@@ -23,7 +23,7 @@
 //! test FAILS on current `main` and is the gate the nullspace fix must turn green.
 
 use super::issue_1476_concurvity_dp_toggle::rank_to_unit;
-use super::issue_1476_concurvity_dp_toggle::encode;
+use crate::common::dataset as encode;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::{Column, rmse, run_r};

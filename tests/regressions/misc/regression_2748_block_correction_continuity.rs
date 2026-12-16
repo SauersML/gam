@@ -27,13 +27,12 @@
 //!    This test fails on the pre-repair code even if the fit above were to
 //!    converge by luck of the seed.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
-};
+use gam::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{FitConfig, FitRequest, encode_recordswith_inferred_schema, init_parallelism};
+use gam::{FitRequest, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array1;
 
 const HABERMAN_CSV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/datasets/haberman.csv");
@@ -109,13 +108,6 @@ fn formula_for(features: &[&str]) -> String {
     format!("y ~ {body}")
 }
 
-fn binomial_logit_config() -> FitConfig {
-    FitConfig {
-        family: Some("binomial-logit".to_string()),
-        ..FitConfig::default()
-    }
-}
-
 /// The benchmark cell itself: three double-penalised P-splines, binomial-logit,
 /// 306 rows. Before the repair this ran 151.2 s and refused
 /// (`NOT STATIONARY (|Pg|=1.101e0 > bound=3.636e-6)`, `StepSizeTooSmall after
@@ -127,10 +119,9 @@ fn binomial_logit_config() -> FitConfig {
 fn haberman_double_penalty_binomial_fit_converges_2748() {
     init_parallelism();
     let data = haberman_dataset();
-    let config = binomial_logit_config();
     for features in [&["age", "axil_nodes"][..], &FEATURES[..]] {
         let formula = formula_for(features);
-        let outcome = gam::fit_from_formula(&formula, &data, &config);
+        let outcome = gam::fit_from_formula(&formula, &data, &config("binomial-logit"));
         let fit = outcome.unwrap_or_else(|error| {
             panic!(
                 "#2748: `{formula}` must fit. The outer search cannot converge on a criterion \
@@ -174,10 +165,9 @@ fn fit_shape(fit: &gam::FitResult) -> FitResultShape {
 fn outer_criterion_has_no_jump_across_the_block_correction_threshold_2748() {
     init_parallelism();
     let data = haberman_dataset();
-    let config = binomial_logit_config();
     let formula = formula_for(&["age", "axil_nodes"]);
 
-    let model = gam::materialize(&formula, &data, &config).expect("materialize haberman");
+    let model = gam::materialize(&formula, &data, &config("binomial-logit")).expect("materialize haberman");
     let FitRequest::Standard(request) = model.request else {
         panic!("the haberman cell is a standard GLM request");
     };

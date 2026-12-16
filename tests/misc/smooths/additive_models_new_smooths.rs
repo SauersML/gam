@@ -2,12 +2,11 @@
 //! Each component fits to its data dimension; sum-to-zero identifiability
 //! must hold across all smooth terms.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -51,11 +50,8 @@ fn build_dataset() -> gam::data::EncodedDataset {
 
 fn try_fit_predict(formula: &str) -> Result<(f64, f64), String> {
     let data = build_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).map_err(|e| format!("fit: {e}"))?;
+    let result = fit_from_formula(formula, &data, &config("gaussian"))
+        .map_err(|e| format!("fit: {e}"))?;
     let FitResult::Standard(fit) = result else {
         return Err("non-standard".into());
     };

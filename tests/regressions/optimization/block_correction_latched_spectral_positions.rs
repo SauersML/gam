@@ -29,8 +29,9 @@
 //! call, so the latch there lives for one evaluation and never sees a later ρ;
 //! only a whole fit exercises a latch held across the outer search.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -58,12 +59,8 @@ fn fixture_dataset() -> gam::data::EncodedDataset {
 fn latched_block_correction_keeps_its_block_and_the_fit_certifies() {
     init_parallelism();
     let data = fixture_dataset();
-    let config = FitConfig {
-        family: Some("binomial".to_string()),
-        ..FitConfig::default()
-    };
     let formula = "y ~ s(x0) + s(x1) + s(x2) + s(x3) + s(x4) + s(x5) + s(x6) + s(x7)";
-    let fit = gam::fit_from_formula(formula, &data, &config).unwrap_or_else(|error| {
+    let fit = gam::fit_from_formula(formula, &data, &config("binomial")).unwrap_or_else(|error| {
         panic!(
             "`{formula}` on the fuzzer's case0/binomial/n1000 must fit to a certified optimum. \
              A latched #784 block that is re-selected at each rho jumps wherever two \

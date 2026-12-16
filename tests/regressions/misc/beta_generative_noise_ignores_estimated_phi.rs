@@ -27,11 +27,10 @@
 //! RNG-free and deterministic: a fixed-seed inline Beta sampler builds the data.
 //! The assertion mirrors exactly what the generate CLI composes.
 
+use crate::common::{config, dataset, fit_standard};
 use gam::test_support::rng::TestRng;
 use gam::generative::NoiseModel;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 
 // ----- deterministic sampling primitives (no external RNG crate) -----
 
@@ -61,13 +60,7 @@ fn make_dataset() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 }
 
 pub(crate) fn encode(y: &[f64], x1: &[f64], x2: &[f64]) -> gam::inference::data::EncodedDataset {
-    let headers = vec!["y".to_string(), "x1".to_string(), "x2".to_string()];
-    let rows: Vec<csv::StringRecord> = (0..y.len())
-        .map(|i| {
-            csv::StringRecord::from(vec![y[i].to_string(), x1[i].to_string(), x2[i].to_string()])
-        })
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode beta dataset")
+    dataset(&[("y", y), ("x1", x1), ("x2", x2)])
 }
 
 #[test]
@@ -76,14 +69,7 @@ fn beta_generative_noise_uses_estimated_phi_not_seed() {
     let (y, x1, x2) = make_dataset();
     let ds = encode(&y, &x1, &x2);
 
-    let cfg = FitConfig {
-        family: Some("beta".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ x1 + x2", &ds, &cfg).expect("beta-regression fit succeeds");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the beta family");
-    };
+    let fit = fit_standard("y ~ x1 + x2", &ds, &config("beta"));
 
     // The fit records an estimated precision in its scale metadata. This is the
     // exact value the `generate` CLI forwards as the dispersion argument (see

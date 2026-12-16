@@ -58,31 +58,16 @@
 //! convergence scale by the weighted response variance, mirroring the existing
 //! column conditioning), this test passes unchanged.
 
+use crate::common::{config, eta_at, fit_standard};
 use super::gaussian_reml_lambda_invariant_to_response_rescale::dataset_with_scale;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
-use ndarray::Array2;
+use gam::init_parallelism;
 
 /// Fit `y ~ s(x)` (Gaussian) and return the fitted linear predictor on a fixed
 /// grid of `x` values.
 pub(crate) fn fit_grid_predictions(data: &gam::data::EncodedDataset) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x)", data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian fit");
-    };
+    let fit = fit_standard("y ~ s(x)", data, &config("gaussian"));
     let probes: Vec<f64> = (0..25).map(|i| 0.02 + 0.96 * (i as f64) / 24.0).collect();
-    let mut grid = Array2::<f64>::zeros((probes.len(), 2));
-    for (i, &v) in probes.iter().enumerate() {
-        grid[[i, 0]] = v;
-        grid[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(grid.view(), &fit.resolvedspec).expect("design");
-    design.design.apply(&fit.fit.beta).to_vec()
+    eta_at(&fit, 2, &[(0, &probes)])
 }
 
 /// Subtract the mean: isolate the smooth shape from the intercept.

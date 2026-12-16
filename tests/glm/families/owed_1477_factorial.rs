@@ -46,17 +46,14 @@
 //!   * (double_penalty on) no genuine smooth collapses to EDF≈0 — a real,
 //!     high-curvature truth must spend real degrees of freedom.
 
+use crate::common::{dataset, eta_at};
 use gam::test_support::rng::TestRng;
-use csv::StringRecord;
 use faer::Side;
 use gam::basis::PenaltySource;
 use gam::faer_ndarray::FaerEigh;
-use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
 use ndarray::{Array2, ArrayView2};
 use std::f64::consts::PI;
 
@@ -161,13 +158,7 @@ fn build_data(family: Family, seed: u64) -> gam::data::EncodedDataset {
         x.push(xi);
         y.push(yi);
     }
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode xy")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 /// Dense evaluation grid INCLUDING both boundaries (x=0.0 and the #1477 blow-up
@@ -227,13 +218,7 @@ fn fit_cell(
             let edf_total = fit.fit.edf_total().expect("edf_total available");
 
             // Rebuild the design on the dense grid and read the fitted mean.
-            let mut grid_mat = Array2::<f64>::zeros((grid.len(), data.headers.len()));
-            for (i, &xv) in grid.iter().enumerate() {
-                grid_mat[[i, x_idx]] = xv;
-            }
-            let grid_design = build_term_collection_design(grid_mat.view(), &fit.resolvedspec)
-                .expect("rebuild design on grid");
-            let eta = grid_design.design.apply(&fit.fit.beta);
+            let eta = eta_at(&fit, data.headers.len(), &[(x_idx, grid)]);
             let mean_on_grid: Vec<f64> = eta.iter().map(|&e| family.mean_from_eta(e)).collect();
 
             // For the spectral contract we need the constrained-chart penalty

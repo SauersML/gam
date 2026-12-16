@@ -25,9 +25,9 @@
 //! ~8-9. Healthy seed 900000 already lands at EDF ~9.4 (control). The RNG is a
 //! deterministic TestRng so the test is reproducible with no Python.
 
+use crate::common::{dataset, fit_standard};
 use gam::test_support::rng::TestRng;
-use csv::StringRecord;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::FitConfig;
 
 /// Build the issue's gamma/log DGP at `seed`, returning the encoded dataset.
 fn build_data(seed: u64) -> gam::data::EncodedDataset {
@@ -51,13 +51,7 @@ fn build_data(seed: u64) -> gam::data::EncodedDataset {
         y.push(yi);
     }
 
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 /// Fit `y ~ s(x)` with default k, family=gamma, link=log, returning total EDF.
@@ -67,10 +61,7 @@ fn fit_edf(data: &gam::data::EncodedDataset) -> f64 {
         link: Some("log".to_string()),
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ s(x)", data, &cfg).expect("gamma/log gam fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit");
-    };
+    let fit = fit_standard("y ~ s(x)", data, &cfg);
     // The overfit used to be reported as converged at |g| ≈ 10.9.
     let gradient = fit.fit.outer_gradient_norm;
     assert!(

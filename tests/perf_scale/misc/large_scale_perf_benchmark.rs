@@ -11,6 +11,7 @@
 //! errored measures nothing, so `time_fit` panics with the fit's own error
 //! instead of reporting `p=0` and passing.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec};
 use gam::linalg::matrix::DesignMatrix;
@@ -114,15 +115,11 @@ fn time_fit(
 #[test]
 fn large_scale_perf_cylinder_n1m() {
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let data = cylinder_data(1_000_000);
     let (ms, p, _) = time_fit(
         "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None])",
         &data,
-        &cfg,
+        &config("gaussian"),
     );
     eprintln!("[large-scale-fit] cylinder N=1M p={p}: {ms:.0} ms");
 }
@@ -130,15 +127,11 @@ fn large_scale_perf_cylinder_n1m() {
 #[test]
 fn large_scale_perf_periodic_1d_n1m() {
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let data = periodic_1d_data(1_000_000);
     let (ms, p, _) = time_fit(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
         &data,
-        &cfg,
+        &config("gaussian"),
     );
     eprintln!("[large-scale-fit] periodic_1d N=1M p={p}: {ms:.0} ms");
 }
@@ -146,12 +139,8 @@ fn large_scale_perf_periodic_1d_n1m() {
 #[test]
 fn large_scale_perf_bc_1d_n1m() {
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let data = bc_1d_data(1_000_000);
-    let (ms, p, _) = time_fit("y ~ s(x, bc=anchored)", &data, &cfg);
+    let (ms, p, _) = time_fit("y ~ s(x, bc=anchored)", &data, &config("gaussian"));
     eprintln!("[large-scale-fit] bc_anchored 1D N=1M p={p}: {ms:.0} ms");
 }
 
@@ -161,27 +150,19 @@ fn large_scale_perf_sphere_wahba_n100k() {
     // which dominates. Cap at N=100K for now to keep the test under a
     // minute.
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let data = sphere_data(100_000);
-    let (ms, p, _) = time_fit("y ~ sphere(lat, lon, k=24)", &data, &cfg);
+    let (ms, p, _) = time_fit("y ~ sphere(lat, lon, k=24)", &data, &config("gaussian"));
     eprintln!("[large-scale-fit] sphere_wahba N=100K K=24 p={p}: {ms:.0} ms");
 }
 
 #[test]
 fn large_scale_perf_sphere_harmonic_n1m() {
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let data = sphere_data(1_000_000);
     let (ms, p, _) = time_fit(
         "y ~ sphere(lat, lon, method=harmonic, max_degree=4)",
         &data,
-        &cfg,
+        &config("gaussian"),
     );
     eprintln!("[large-scale-fit] sphere_harmonic N=1M L=4 p={p}: {ms:.0} ms");
 }
@@ -227,17 +208,13 @@ fn large_scale_perf_cylinder_noisy_n100k_accuracy() {
     //   * sampling SD sqrt(2/nu) on sigma_hat^2, i.e. 1/sqrt(2 nu) on sigma_hat.
     // The gate is |sigma_hat/sigma - 1| <= p/n + 4/sqrt(2 (n - p)), using edf <= p.
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let n = 100_000;
     let true_sd = 0.1;
     let data = noisy_cylinder_data(n, true_sd, 42);
     let (ms, p, sigma_hat) = time_fit(
         "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None])",
         &data,
-        &cfg,
+        &config("gaussian"),
     );
     let n_f = n as f64;
     let p_f = p as f64;
@@ -259,10 +236,6 @@ fn large_scale_perf_mixed_three_smooths_n100k() {
     // Compound model: periodic 1D + BC 1D + sphere harmonic. Tests that
     // mixed-feature models build and fit at large scale.
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let n = 100_000;
     let headers = vec![
         "theta".into(),
@@ -295,7 +268,7 @@ fn large_scale_perf_mixed_three_smooths_n100k() {
     let (ms, p, _) = time_fit(
         "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586) + s(x, bc=anchored) + sphere(lat, lon, method=harmonic, max_degree=3)",
         &data,
-        &cfg,
+        &config("gaussian"),
     );
     eprintln!("[large-scale-fit] mixed 3-smooth N={n} p={p}: {ms:.0} ms");
 }
@@ -321,14 +294,10 @@ fn large_scale_perf_binomial_cylinder_n100k() {
         .collect();
     let data = encode_recordswith_inferred_schema(headers, rows)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "bin", e));
-    let cfg = FitConfig {
-        family: Some("binomial".to_string()),
-        ..FitConfig::default()
-    };
     let (ms, p, _) = time_fit(
         "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None])",
         &data,
-        &cfg,
+        &config("binomial"),
     );
     eprintln!("[large-scale-fit] binomial cylinder N={n} p={p}: {ms:.0} ms");
 }

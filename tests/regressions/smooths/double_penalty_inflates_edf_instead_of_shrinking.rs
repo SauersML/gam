@@ -28,11 +28,10 @@
 //     to within the fit's posterior standard deviation at every design point —
 //     the null-space ridge, switched off, changes nothing a user can see.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::linalg::matrix::DesignMatrix;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -130,10 +129,7 @@ fn fitted_curve(fit: &FitResult, xs: &[f64]) -> FittedCurve {
 #[test]
 fn bspline_double_penalty_does_not_distort_a_supported_linear_fit() {
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
+    let cfg = config("gaussian");
     let n = 800usize;
     let mut report: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();

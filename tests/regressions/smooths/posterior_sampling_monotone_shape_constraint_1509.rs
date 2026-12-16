@@ -22,16 +22,15 @@
 //! drawn coefficient vector satisfies the same continuum monotone-cone
 //! inequalities (a tiny tolerance absorbs round-off).
 
+use crate::common::fit_standard;
 use gam::hmc::NutsConfig;
-use gam::inference::model::{
-    FittedFamily, FittedModel, FittedModelPayload, ModelKind,
-};
+use gam::inference::model::{FittedFamily, FittedModel, FittedModelPayload, ModelKind};
 use gam::sample::sample_saved_model;
 use gam::smooth::{
     TermCollectionDesign, build_term_collection_design, freeze_term_collection_from_design,
 };
 use gam::types::{LikelihoodSpec, StandardLink};
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
+use gam::{FitConfig, init_parallelism, load_csvwith_inferred_schema};
 use ndarray::Array1;
 use std::io::Write;
 
@@ -71,10 +70,7 @@ fn saved_monotone_model(
     ds: &gam::inference::data::EncodedDataset,
 ) -> (FittedModel, TermCollectionDesign) {
     let cfg = FitConfig::default();
-    let result = fit_from_formula(formula, ds, &cfg).expect("fit monotone smooth model");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian identity fit");
-    };
+    let fit = fit_standard(formula, ds, &cfg);
 
     let design = build_term_collection_design(ds.values.view(), &fit.resolvedspec)
         .expect("rebuild training design");

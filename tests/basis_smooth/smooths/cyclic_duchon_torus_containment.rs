@@ -10,12 +10,11 @@
 //! the same sane envelope as thin-plate and Matérn smooths on the same cyclic
 //! lift.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -99,15 +98,8 @@ fn max_residual_against_truth(
     formula_body: &str,
 ) -> f64 {
     let data = build_dataset(theta_train, y_noisy);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let formula = format!("y ~ {}", formula_body);
-    let result = fit_from_formula(&formula, &data, &cfg).expect("fit succeeded");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit");
-    };
+    let fit = fit_standard(&formula, &data, &config("gaussian"));
     let beta = &fit.fit.beta;
 
     // Build prediction design at test points using the frozen spec.

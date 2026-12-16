@@ -24,6 +24,7 @@
 //! `tests/residual_cascade_certification.rs`, which certifies the cascade
 //! estimator itself; here we certify the SEAM never mis-fires.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::{
     FitConfig, FitRequest, FitResult, ResidualCascadeSignature, encode_recordswith_inferred_schema,
@@ -61,13 +62,6 @@ fn sample_2d(n: usize) -> gam::data::EncodedDataset {
     sample_2d_with(n, false)
 }
 
-fn gaussian_config() -> FitConfig {
-    FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    }
-}
-
 /// Materialize `formula` and run the pure structural predicate on the
 /// resulting standard request. Materialization must succeed: a refusal there
 /// would mean the negative never reaches the guard it is meant to pin.
@@ -87,7 +81,7 @@ fn structural_signature(
 fn scattered_duchon_positive_control_passes_structural_predicate() {
     // The eligible shape every negative below differs from in one guard.
     let data = sample_2d(800);
-    let signature = structural_signature("y ~ duchon(x1, x2)", &data, &gaussian_config())
+    let signature = structural_signature("y ~ duchon(x1, x2)", &data, &config("gaussian"))
         .expect("a single Gaussian-identity scattered 2-D duchon is structurally eligible");
     assert_eq!(signature.feature_cols.len(), 2);
     assert!(signature.requested_sobolev_order.is_finite());
@@ -100,7 +94,7 @@ fn small_n_scattered_duchon_falls_through_to_dense() {
     // posterior — must NOT swap it. Falling through preserves the user's model.
     // The request is structurally eligible, so the size gate alone refuses it.
     let data = sample_2d(800);
-    let cfg = gaussian_config();
+    let cfg = config("gaussian");
     let mat = materialize("y ~ duchon(x1, x2)", &data, &cfg).expect("materialize");
     let FitRequest::Standard(request) = mat.request else {
         panic!("duchon must materialize as a standard request");
@@ -124,15 +118,11 @@ fn non_gaussian_family_fails_structural_predicate() {
     // difference.
     let data = sample_2d_with(800, true);
     assert!(
-        structural_signature("y ~ duchon(x1, x2)", &data, &gaussian_config()).is_some(),
+        structural_signature("y ~ duchon(x1, x2)", &data, &config("gaussian")).is_some(),
         "the count design is structurally eligible under the Gaussian family"
     );
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
     assert!(
-        structural_signature("y ~ duchon(x1, x2)", &data, &cfg).is_none(),
+        structural_signature("y ~ duchon(x1, x2)", &data, &config("poisson")).is_none(),
         "a non-Gaussian family must never route through the cascade"
     );
 }
@@ -142,7 +132,7 @@ fn one_dimensional_smooth_fails_structural_predicate() {
     // d=1 is the spline-scan's domain, not the cascade's (d ∈ {2,3}).
     let data = sample_2d(800);
     assert!(
-        structural_signature("y ~ duchon(x1)", &data, &gaussian_config()).is_none(),
+        structural_signature("y ~ duchon(x1)", &data, &config("gaussian")).is_none(),
         "a 1-D smooth must fall through (cascade domain is d ∈ {{2,3}})"
     );
 }
@@ -153,7 +143,7 @@ fn tensor_te_fails_structural_predicate() {
     // it is NEVER a cascade candidate (the grid engine #1031 is its own lane).
     let data = sample_2d(800);
     assert!(
-        structural_signature("y ~ te(x1, x2)", &data, &gaussian_config()).is_none(),
+        structural_signature("y ~ te(x1, x2)", &data, &config("gaussian")).is_none(),
         "a tensor te() smooth must fall through (not a scattered radial smooth)"
     );
 }
@@ -164,7 +154,7 @@ fn extra_linear_term_fails_structural_predicate() {
     // term means the dense additive machinery must own the fit.
     let data = sample_2d(800);
     assert!(
-        structural_signature("y ~ x1 + duchon(x1, x2)", &data, &gaussian_config()).is_none(),
+        structural_signature("y ~ x1 + duchon(x1, x2)", &data, &config("gaussian")).is_none(),
         "a smooth + linear term must fall through to the dense path"
     );
 }
@@ -181,8 +171,8 @@ fn extra_linear_term_fails_structural_predicate() {
 #[test]
 fn fit_from_formula_below_cliff_does_not_return_cascade_variant() {
     let data = sample_2d(800);
-    let cfg = gaussian_config();
-    let result = fit_from_formula("y ~ duchon(x1, x2)", &data, &cfg).expect("dense fit ok");
+    let result = fit_from_formula("y ~ duchon(x1, x2)", &data, &config("gaussian"))
+        .expect("dense fit ok");
     assert!(
         !matches!(result, FitResult::ResidualCascade(_)),
         "below-cliff scattered duchon must NOT auto-route to the cascade variant"

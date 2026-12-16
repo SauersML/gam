@@ -55,13 +55,12 @@
 //! cost is measured (matern carries the same kind of coordinate in its `kappa`), and
 //! it still guards against the prior 12x regression returning.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -126,13 +125,10 @@ fn fit_and_time(
     ds: &gam::data::EncodedDataset,
 ) -> (std::time::Duration, gam::StandardFitResult) {
     let formula = format!("y ~ {formula_body}");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let start = Instant::now();
     let result =
-        fit_from_formula(&formula, ds, &cfg).unwrap_or_else(|e| panic!("gam fit '{formula}': {e}"));
+        fit_from_formula(&formula, ds, &config("gaussian"))
+            .unwrap_or_else(|e| panic!("gam fit '{formula}': {e}"));
     let elapsed = start.elapsed();
     let FitResult::Standard(fit) = result else {
         panic!("expected standard fit for '{formula}'");

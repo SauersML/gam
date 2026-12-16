@@ -17,6 +17,7 @@
 //! plus the κ-differentiability contract: the kernel κ-jets agree with
 //! central finite differences across the series/closed-form boundary.
 
+use crate::common::{config, fit_standard};
 use gam::basis::{CenterStrategy, ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, build_constant_curvature_basis, constant_curvature_kernel_matrix};
 use gam::inference::formula_dsl::parse_formula;
 use gam::matrix::LinearOperator;
@@ -24,7 +25,7 @@ use gam::smooth::build_term_collection_design;
 use gam::terms::basis::{BasisMetadata, PenaltySource};
 use gam::terms::smooth::SmoothBasisSpec;
 use gam::terms::term_builder::build_termspec;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula};
 use ndarray::{Array2, array};
 
 const LENGTH_SCALE: f64 = 1.5;
@@ -400,14 +401,7 @@ fn fit_and_score(
         })
         .collect();
     let data = encode_recordswith_inferred_schema(headers, records).expect("encode");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     // What geometry did the fit actually realize? The range is the smooth's
     // second outer coordinate (gam#2747) and this file's whole subject is what
     // limits the recovery, so the realized κ and ℓ belong in the record rather
@@ -687,14 +681,7 @@ fn fitted_kappa_and_pin(formula: &str, rows: &[(f64, f64, f64, f64)]) -> (f64, b
         })
         .collect();
     let data = encode_recordswith_inferred_schema(headers, records).expect("encode");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     // What geometry did the fit actually realize? The range is the smooth's
     // second outer coordinate (gam#2747) and this file's whole subject is what
     // limits the recovery, so the realized κ and ℓ belong in the record rather
@@ -800,11 +787,11 @@ fn pinned_out_of_chart_kappa_is_rejected() {
         })
         .collect();
     let data = encode_recordswith_inferred_schema(headers, records).expect("encode");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ curv(x1, x2, kappa=-50, centers=20)", &data, &cfg);
+    let result = fit_from_formula(
+        "y ~ curv(x1, x2, kappa=-50, centers=20)",
+        &data,
+        &config("gaussian"),
+    );
     assert!(
         result.is_err(),
         "a pinned out-of-chart kappa=-50 must be rejected (design genuinely built \

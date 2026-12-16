@@ -20,9 +20,10 @@
 //! (the betareg fixed point) and is clearly NOT the moment estimate at the null
 //! predictor. It is RNG-free and deterministic (same fixed-seed sampler).
 
+use crate::common::{config, fit_standard};
 use super::beta_generative_noise_ignores_estimated_phi::encode;
 use gam::test_support::rng::TestRng;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
+use gam::init_parallelism;
 
 // ----- deterministic sampling primitives (no external RNG crate) -----
 
@@ -103,15 +104,7 @@ fn beta_reported_phi_is_estimated_at_the_fitted_mean_not_the_null_predictor() {
     let (y, x1, x2) = make_dataset();
     let ds = encode(&y, &x1, &x2);
 
-    let cfg = FitConfig {
-        family: Some("beta".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ x1 + x2", &ds, &cfg)
-        .expect("beta-regression parametric fit succeeds");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the beta family");
-    };
+    let fit = fit_standard("y ~ x1 + x2", &ds, &config("beta"));
 
     // The precision the fit persists — the exact value `gam generate` and every
     // prediction-variance consumer read (issues #769 / #770).

@@ -35,22 +35,14 @@
 //! commit introduced has regressed (or the build-breaking dead binding has been
 //! re-introduced under a different guise).
 
+use crate::common::{config, eta_at, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 
 const TWO_PI: f64 = std::f64::consts::TAU;
-
-fn gaussian_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    }
-}
 
 /// Doubly-periodic truth on `[0, 1)^2` (period 1 on both axes).
 fn doubly_periodic_surface(x: f64, z: f64) -> f64 {
@@ -92,11 +84,7 @@ fn tensor_cc_margins_without_period_wrap_on_data_range() {
     // (periodic margins require an explicit period) this `fit_from_formula`
     // returns Err and the `.expect` below fails — catching the exact regression
     // from a behavioural angle the compiler alone would miss.
-    let result = fit_from_formula("y ~ te(x, z, bs=c('cyclic','cyclic'))", &data, &gaussian_cfg())
-        .expect("te(x,z,bs=c('cyclic','cyclic')) with no period must fit by wrapping on the data range");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for a gaussian cyclic tensor smooth");
-    };
+    let fit = fit_standard("y ~ te(x, z, bs=c('cyclic','cyclic'))", &data, &config("gaussian"));
 
     let edf = fit.fit.edf_total().expect("gam reports total edf");
     assert!(
@@ -189,11 +177,7 @@ fn periodic_radial_duchon_1d_fits_and_wraps() {
     }
     let data = encode_xzy(&training);
 
-    let result = fit_from_formula("y ~ duchon(x, periodic=true)", &data, &gaussian_cfg())
-        .expect("y ~ duchon(x, periodic=true) must fit (period derived from the center lattice)");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for a 1-D periodic Duchon smooth");
-    };
+    let fit = fit_standard("y ~ duchon(x, periodic=true)", &data, &config("gaussian"));
 
     // The whole coefficient vector must be finite — the issue's core assertion.
     assert!(
@@ -211,13 +195,7 @@ fn periodic_radial_duchon_1d_fits_and_wraps() {
     let x_min = 0.0;
     let x_max = (n - 1) as f64 / n as f64;
     let probe = [x_min, x_max];
-    let mut design_pts = Array2::<f64>::zeros((probe.len(), 2));
-    for (i, &x) in probe.iter().enumerate() {
-        design_pts[[i, 0]] = x;
-    }
-    let design = build_term_collection_design(design_pts.view(), &fit.resolvedspec)
-        .expect("rebuild 1-D periodic Duchon design at wrap endpoints");
-    let fitted = design.design.apply(&fit.fit.beta).to_vec();
+    let fitted = eta_at(&fit, 2, &[(0, &probe)]);
     let span = fitted.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
     let gap = (fitted[0] - fitted[1]).abs();
     assert!(

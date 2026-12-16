@@ -11,11 +11,12 @@
 //! vector reaches 0.04 there. For K ≥ 6 the floor is negligible and the bar is
 //! 0.04.
 
+use crate::common::{config, fit_standard};
 use super::matern_nu_sweep_easy_truth::build_data;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
+use gam::init_parallelism;
 use ndarray::{Array1, Array2};
 
 /// Fit `formula`, then return its predictions on `x_test` and the dense design
@@ -25,14 +26,7 @@ fn fit_predict(
     data: &gam::data::EncodedDataset,
     x_test: &[f64],
 ) -> (Vec<f64>, Array2<f64>) {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("spline-k fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, data, &config("gaussian"));
     let n = x_test.len();
     let mut m = Array2::<f64>::zeros((n, 2));
     for (i, &t) in x_test.iter().enumerate() {

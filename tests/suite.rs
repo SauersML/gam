@@ -8,6 +8,7 @@
 mod arrow_gpu;
 mod autodiff;
 mod basis_smooth;
+mod common;
 mod glm;
 mod identifiability;
 mod inference;

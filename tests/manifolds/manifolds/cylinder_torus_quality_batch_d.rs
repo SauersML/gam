@@ -1,11 +1,10 @@
 //! Batched cycles 63-66: cylinder + torus tensor smooth quality.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 
 const TAU: f64 = std::f64::consts::TAU;
@@ -34,14 +33,7 @@ fn cylinder_dataset(
 }
 
 fn predict(formula: &str, data: &gam::data::EncodedDataset, pts: &[(f64, f64)]) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+    let fit = fit_standard(formula, data, &config("gaussian"));
     let mut m = Array2::<f64>::zeros((pts.len(), 3));
     for (i, (a, b)) in pts.iter().enumerate() {
         m[[i, 0]] = *a;

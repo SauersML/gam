@@ -4,12 +4,11 @@
 //! produce a clean actionable error rather than silently propagating
 //! NaN into the predicted vector (which corrupts downstream analyses).
 
+use crate::common::{config, dataset, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -47,13 +46,7 @@ fn make_periodic_dataset() -> gam::data::EncodedDataset {
         .iter()
         .map(|theta| 1.0 + 0.6 * theta.cos() + noise.sample(&mut rng))
         .collect();
-    let headers = ["t", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = t
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("t", &t), ("y", &y)])
 }
 
 fn make_cylinder_dataset() -> gam::data::EncodedDataset {
@@ -79,14 +72,7 @@ fn predict_with_nan(
     data: &gam::data::EncodedDataset,
     nan_inputs: Vec<(f64, f64)>,
 ) -> Result<Vec<f64>, String> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        return Err("expected standard".to_string());
-    };
+    let fit = fit_standard(formula, data, &config("gaussian"));
     let n = nan_inputs.len();
     let mut m = Array2::<f64>::zeros((n, 3));
     for (i, (a, b)) in nan_inputs.iter().enumerate() {
@@ -137,19 +123,11 @@ fn sphere_harmonic_predict_nan_rejected() {
 fn periodic_1d_predict_nan_rejected() {
     init_parallelism();
     let data = make_periodic_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(
+    let fit = fit_standard(
         "y ~ s(t, periodic=true, period=6.283185307179586)",
         &data,
-        &cfg,
-    )
-    .expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+        &config("gaussian"),
+    );
     let mut m = Array2::<f64>::zeros((3, 2));
     m[[0, 0]] = f64::NAN;
     m[[1, 0]] = f64::INFINITY;

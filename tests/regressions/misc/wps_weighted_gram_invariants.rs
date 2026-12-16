@@ -22,13 +22,12 @@
 //!     linear (heavy penalty, small EDF — the large-λ regime where `X'WX = H − S`
 //!     is most cancellation-prone).
 
+use crate::common::config;
 use csv::StringRecord;
 use faer::Side;
 use gam::faer_ndarray::FaerEigh;
 use gam::inference::model_comparison::model_comparison_from_unified;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -58,12 +57,9 @@ fn build_dataset(n: usize, seed: u64, wiggle: f64) -> (gam::data::EncodedDataset
 }
 
 fn fit_standard(data: &gam::data::EncodedDataset) -> gam::StandardFitResult {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let FitResult::Standard(std_fit) =
-        fit_from_formula("y ~ s(x)", data, &cfg).expect("Gaussian s(x) fit should succeed")
+        fit_from_formula("y ~ s(x)", data, &config("gaussian"))
+            .expect("Gaussian s(x) fit should succeed")
     else {
         panic!("expected a standard fit for y ~ s(x)");
     };
@@ -346,12 +342,9 @@ fn build_conditioned_dataset(
 }
 
 fn fit_conditioned(data: &gam::data::EncodedDataset) -> gam::StandardFitResult {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let FitResult::Standard(std_fit) =
-        fit_from_formula("y ~ x + s(z)", data, &cfg).expect("Gaussian x + s(z) fit should succeed")
+        fit_from_formula("y ~ x + s(z)", data, &config("gaussian"))
+            .expect("Gaussian x + s(z) fit should succeed")
     else {
         panic!("expected a standard fit for y ~ x + s(z)");
     };

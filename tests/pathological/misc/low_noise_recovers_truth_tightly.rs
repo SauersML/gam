@@ -8,30 +8,14 @@
 //! plateauing too early, (b) a hidden penalty floor that prevents
 //! λ → 0, or (c) a basis representation defect.
 
+use crate::common::{config, eta_at, fit_standard};
 use crate::basis_smooth::smooths::matern_nu_sweep_easy_truth::build_data;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
-use ndarray::Array2;
+use gam::init_parallelism;
 
 fn fit_predict(formula: &str, data: &gam::data::EncodedDataset, x_test: &[f64]) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("low-noise fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
-    let n = x_test.len();
-    let mut m = Array2::<f64>::zeros((n, 2));
-    for (i, &t) in x_test.iter().enumerate() {
-        m[[i, 0]] = t;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("rebuild");
-    design.design.apply(&fit.fit.beta).to_vec()
+    let fit = fit_standard(formula, data, &config("gaussian"));
+    eta_at(&fit, 2, &[(0, x_test)])
 }
 
 #[test]

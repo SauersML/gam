@@ -13,16 +13,12 @@
 //!
 //! No `let _`, no `#[allow(...)]`, no env vars, no `#[cfg(feature=...)]`.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, fit_standard};
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use gam_predict::{
-    PredictUncertaintyOptions, PredictUncertaintyResult, predict_gamwith_uncertainty,
-};
+use gam::init_parallelism;
+use gam_predict::{PredictUncertaintyOptions, PredictUncertaintyResult, predict_gamwith_uncertainty};
 use ndarray::{Array1, Array2};
 use std::f64::consts::PI;
 
@@ -117,11 +113,7 @@ fn poisson_tensor_grid(seed: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 }
 
 fn encode_xzy(x: &[f64], z: &[f64], y: &[f64]) -> gam::data::EncodedDataset {
-    let headers = vec!["x".to_string(), "z".to_string(), "y".to_string()];
-    let rows: Vec<StringRecord> = (0..x.len())
-        .map(|i| StringRecord::from(vec![x[i].to_string(), z[i].to_string(), y[i].to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode xzy dataset")
+    dataset(&[("x", x), ("z", z), ("y", y)])
 }
 
 /// Fit the Poisson tensor and predict through the production posterior API.
@@ -130,14 +122,7 @@ fn fit_te_mean(x: &[f64], z: &[f64], y: &[f64]) -> (f64, PredictUncertaintyResul
     let col = ds.column_map();
     let x_idx = col["x"];
     let z_idx = col["z"];
-    let cfg = FitConfig {
-        family: Some("poisson".into()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ te(x, z, k=[6,6])", &ds, &cfg).expect("gam te fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a Standard GAM fit for Poisson + te()");
-    };
+    let fit = fit_standard("y ~ te(x, z, k=[6,6])", &ds, &config("poisson"));
     let edf = fit.fit.edf_total().expect("edf_total");
     let n = x.len();
     let mut grid = Array2::<f64>::zeros((n, ds.headers.len()));

@@ -12,13 +12,8 @@
 //!   so the knots — and the whole fit — should be bit-stable. A drift would mean
 //!   a row-order leak (RRQR pivot / summation order / tie-break).
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -74,30 +69,12 @@ fn fit_and_predict_formula(
     grid_x: &[f64],
     grid_z: &[f64],
 ) -> (f64, Vec<f64>) {
-    let n = xcol.len();
-    let headers: Vec<String> = ["x", "z", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| {
-            StringRecord::from(vec![
-                xcol[i].to_string(),
-                zcol[i].to_string(),
-                ycol[i].to_string(),
-            ])
-        })
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("x", xcol), ("z", zcol), ("y", ycol)]);
     let col = data.column_map();
     let x_idx = col["x"];
     let z_idx = col["z"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let FitResult::Standard(fit) = fit_from_formula(formula, &data, &cfg).expect("spatial fit")
-    else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
 
     let unified = &fit.fit;
     let design = &fit.design;
@@ -113,14 +90,7 @@ fn fit_and_predict_formula(
     }
 
     let m = grid_x.len();
-    let mut grid = Array2::<f64>::zeros((m, data.headers.len()));
-    for i in 0..m {
-        grid[[i, x_idx]] = grid_x[i];
-        grid[[i, z_idx]] = grid_z[i];
-    }
-    let dm = build_term_collection_design(grid.view(), &fit.resolvedspec)
-        .expect("rebuild duchon design at grid");
-    let preds: Vec<f64> = dm.design.apply(&fit.fit.beta).to_vec();
+    let preds = eta_at(&fit, data.headers.len(), &[(x_idx, grid_x), (z_idx, &grid_z[..m])]);
     (edf, preds)
 }
 

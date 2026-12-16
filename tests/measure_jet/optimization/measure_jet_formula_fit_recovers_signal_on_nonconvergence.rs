@@ -20,13 +20,9 @@
 //! original report notes the Python path failed on ~60% of random datasets while
 //! the CLI fit every one.
 
+use crate::common::{config, eta_at, fit_standard};
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 const N: usize = 220;
 
@@ -78,20 +74,12 @@ fn jittered_sine_dataset() -> gam::data::EncodedDataset {
 fn measure_jet_formula_fit_recovers_signal_after_kappa_nonconvergence() {
     init_parallelism();
     let data = jittered_sine_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
     // The formula path runs the joint spatial-κ optimizer at the tightened
     // outer tolerance (tol = 1e-10, the #893 replication-invariance tolerance).
     // Before #1126 a non-converged κ run aborted this fit; it must now degrade
     // to the frozen baseline geometry and return a usable model.
-    let result = fit_from_formula("y ~ s(x, bs=\"mjs\")", &data, &config)
-        .expect("measure-jet formula fit must succeed via graceful κ fallback (#1126)");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian fit");
-    };
+    let fit = fit_standard("y ~ s(x, bs=\"mjs\")", &data, &config("gaussian"));
 
     assert!(
         fit.fit.beta.iter().all(|v| v.is_finite()),
@@ -102,14 +90,7 @@ fn measure_jet_formula_fit_recovers_signal_after_kappa_nonconvergence() {
     // *noise-free* truth. A genuine smooth recovers the sine; a degenerate
     // (flat / mis-penalized) fallback would sit near the mean with RMSE ~0.71.
     let grid: Vec<f64> = (0..400).map(|i| 0.002 + 0.996 * i as f64 / 399.0).collect();
-    let mut m = Array2::<f64>::zeros((grid.len(), 2));
-    for (i, &t) in grid.iter().enumerate() {
-        m[[i, 0]] = t;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec)
-        .expect("rebuild measure-jet design on the held-out grid");
-    let preds = design.design.apply(&fit.fit.beta).to_vec();
+    let preds = eta_at(&fit, 2, &[(0, &grid)]);
 
     let mut sse = 0.0;
     for (&t, &p) in grid.iter().zip(preds.iter()) {

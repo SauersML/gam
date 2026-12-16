@@ -4,12 +4,10 @@
 //! "succeed". We check that RMSE against truth in the interior is within
 //! a small multiple of the unconstrained fit's RMSE.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, eta_at, fit_standard};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -32,35 +30,14 @@ fn make_data(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
         .iter()
         .map(|t| truth(*t) + noise.sample(&mut rng))
         .collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 fn rmse_against_truth(formula: &str, eval_xs: &[f64]) -> f64 {
     let data = make_data(300, 0.05, 7);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("fit failed for `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit for `{formula}`")
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let n = eval_xs.len();
-    let mut m = Array2::<f64>::zeros((n, 2));
-    for (i, &x) in eval_xs.iter().enumerate() {
-        m[[i, 0]] = x;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec)
-        .unwrap_or_else(|e| panic!("predict design failed for `{formula}`: {e:?}"));
-    let pred = design.design.apply(&fit.fit.beta);
+    let pred = eta_at(&fit, 2, &[(0, eval_xs)]);
     let mut sumsq = 0.0_f64;
     for (i, &x) in eval_xs.iter().enumerate() {
         let d = pred[i] - truth(x);
@@ -140,15 +117,7 @@ fn bc_anchored_zero_pins_smooth_to_constant_intercept_at_basis_boundaries() {
     let x_min = values.iter().cloned().fold(f64::INFINITY, f64::min);
     let x_max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result =
-        fit_from_formula("y ~ s(x, k=12, bc=anchored)", &data, &cfg).expect("anchored fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard("y ~ s(x, k=12, bc=anchored)", &data, &config("gaussian"));
     let mut m = Array2::<f64>::zeros((2, 2));
     m[[0, 0]] = x_min;
     m[[0, 1]] = 0.0;

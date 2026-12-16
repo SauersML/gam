@@ -17,11 +17,9 @@
 //! true conditional dispersion computed model-independently from the *known*
 //! means. It is the originally-committed failing repro from the issue.
 
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use crate::common::{config, dataset, fit_standard};
+use gam::init_parallelism;
 
-use csv::StringRecord;
 
 /// Deterministic Gamma(shape) quantiles via the Wilson–Hilferty cube-root
 /// normal approximation, evaluated on a fixed grid of standard-normal quantiles.
@@ -140,20 +138,9 @@ fn gamma_dispersion_is_conditional_noise_not_mean_spread() {
         / (n as f64);
 
     // --- fit y ~ s(x, k=10) with a Gamma(log) family ------------------------
-    let headers: Vec<String> = ["y", "x"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode gamma dataset");
+    let ds = dataset(&[("y", &y), ("x", &x)]);
 
-    let cfg = FitConfig {
-        family: Some("gamma".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, k=10)", &ds, &cfg).expect("gam gamma fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for Gamma(log)");
-    };
+    let fit = fit_standard("y ~ s(x, k=10)", &ds, &config("gamma"));
 
     let phi_hat = fit
         .fit
@@ -184,20 +171,8 @@ fn gamma_dispersion_is_conditional_noise_not_mean_spread() {
 /// Fit a Gamma(log) GAM on `y ~ s(x, k=10)` and return the stored
 /// `dispersion_phi()`. Shared by the invariance test below.
 fn fit_gamma_dispersion(x: &[f64], y: &[f64]) -> f64 {
-    let n = x.len();
-    let headers: Vec<String> = ["y", "x"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode gamma dataset");
-    let cfg = FitConfig {
-        family: Some("gamma".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, k=10)", &ds, &cfg).expect("gam gamma fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for Gamma(log)");
-    };
+    let ds = dataset(&[("y", y), ("x", x)]);
+    let fit = fit_standard("y ~ s(x, k=10)", &ds, &config("gamma"));
     fit.fit
         .dispersion_phi()
         .expect("Gamma fit must retain a valid scalar response dispersion")

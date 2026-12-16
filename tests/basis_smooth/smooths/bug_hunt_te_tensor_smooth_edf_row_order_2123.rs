@@ -33,8 +33,9 @@
 //! the fix and GREEN once the outer REML converges robustly regardless of row
 //! order.
 
+use crate::common::fit_standard;
 use gam::utils::splitmix64;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::{FitConfig, encode_recordswith_inferred_schema};
 
 /// Seeds naming the four permutations. These replace the committed
 /// `te_2123_perm{1,7,101,2024}.csv` fixtures, which were byte-for-byte row
@@ -87,11 +88,7 @@ struct FitSummary {
 
 fn fit_te(data: &gam::data::EncodedDataset) -> FitSummary {
     let cfg = FitConfig::default();
-    let FitResult::Standard(res) =
-        fit_from_formula("y ~ te(x, z)", data, &cfg).expect("te(x,z) fit should succeed")
-    else {
-        panic!("expected a standard GAM fit for te(x, z)");
-    };
+    let res = fit_standard("y ~ te(x, z)", data, &cfg);
     let fit = &res.fit;
     let inference = fit.inference.as_ref().expect("inference present");
     let se_sum = fit

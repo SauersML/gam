@@ -10,12 +10,11 @@
 //!   3. Predictions do not explode — bounded by some multiple of training
 //!      y range, indicating the penalty is doing its job.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -48,15 +47,7 @@ fn make_dataset(n_lat: usize, n_lon: usize, sigma: f64, seed: u64) -> gam::data:
 
 fn fit_and_grid_predict(formula: &str) -> (Vec<f64>, f64, f64) {
     let data = make_dataset(25, 25, 0.05, 41); // 625 samples
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("fit failed for `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     // Dense held-out grid.
     let mut pts = Vec::new();
     for i in 0..30 {
@@ -116,14 +107,10 @@ fn sphere_harmonic_l12_stable_finite_bounded() {
 fn sphere_harmonic_above_cap_l13_rejected_cleanly() {
     init_parallelism();
     let data = make_dataset(20, 20, 0.05, 41);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let err = fit_from_formula(
         "y ~ sphere(lat, lon, method=harmonic, max_degree=33)",
         &data,
-        &cfg,
+        &config("gaussian"),
     )
     .err()
     .expect("max_degree=33 must be rejected (cap is 32)");

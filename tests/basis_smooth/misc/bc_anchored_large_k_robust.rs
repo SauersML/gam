@@ -2,13 +2,8 @@
 //! large k (where the basis has many DoF that could otherwise oscillate
 //! near the pin).
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 
 const PI: f64 = std::f64::consts::PI;
 
@@ -54,34 +49,14 @@ fn make_sparse_dense() -> gam::data::EncodedDataset {
     }
     let f = |t: f64| (2.0 * PI * t).sin() + 0.3 * t;
     let y_noisy: Vec<f64> = x.iter().map(|&t| f(t) + sigma * rng.n()).collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y_noisy.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y_noisy)])
 }
 
 fn fit_predict_sparse(formula: &str) -> f64 {
     let data = make_sparse_dense();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result =
-        fit_from_formula(formula, &data, &cfg).unwrap_or_else(|e| panic!("`{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let probes: Vec<f64> = (0..100).map(|i| 0.005 + 0.49 * (i as f64) / 99.0).collect();
-    let mut m = Array2::<f64>::zeros((probes.len(), 2));
-    for (i, &v) in probes.iter().enumerate() {
-        m[[i, 0]] = v;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("design");
-    let pred = design.design.apply(&fit.fit.beta).to_vec();
+    let pred = eta_at(&fit, 2, &[(0, &probes)]);
     let truth: Vec<f64> = probes
         .iter()
         .map(|&t| (2.0 * PI * t).sin() + 0.3 * t)

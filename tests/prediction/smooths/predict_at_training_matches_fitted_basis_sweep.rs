@@ -13,12 +13,11 @@
 //! ps / cr / tp / cc / ds / te / ti / fs / re and a Poisson (log-link) arm,
 //! which is where replay drift historically hides.
 
+use crate::common::{config, dataset, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -35,13 +34,7 @@ fn numeric_data(n: usize, seed: u64) -> (Vec<f64>, gam::data::EncodedDataset) {
         .iter()
         .map(|&t| 0.6 * (2.0 * std::f64::consts::PI * t).sin() + noise.sample(&mut rng))
         .collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("x", &x), ("y", &y)]);
     (x, data)
 }
 
@@ -105,12 +98,7 @@ fn replay_max_diff(
     data: &gam::data::EncodedDataset,
     new_data: Array2<f64>,
 ) -> (f64, usize, usize) {
-    let result = fit_from_formula(formula, data, cfg).unwrap_or_else(|e| {
-        panic!("fit failed for `{formula}`: {e:?}");
-    });
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit for `{formula}`");
-    };
+    let fit = fit_standard(formula, data, cfg);
     let fitted = fit.design.design.apply(&fit.fit.beta).to_vec();
     let pred_design = build_term_collection_design(new_data.view(), &fit.resolvedspec)
         .unwrap_or_else(|e| panic!("predict rebuild failed for `{formula}`: {e:?}"));
@@ -142,10 +130,6 @@ fn predict_at_training_matches_fitted_across_1d_bases() {
     init_parallelism();
     let n = 200usize;
     let (x, data) = numeric_data(n, 229);
-    let gaussian = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let mut new_data = Array2::<f64>::zeros((n, 2));
     for (i, &t) in x.iter().enumerate() {
         new_data[[i, 0]] = t;
@@ -161,7 +145,7 @@ fn predict_at_training_matches_fitted_across_1d_bases() {
 
     let mut failures = Vec::<String>::new();
     for (label, formula) in bases {
-        let (max_diff, bad, _n) = replay_max_diff(formula, &gaussian, &data, new_data.clone());
+        let (max_diff, bad, _n) = replay_max_diff(formula, &config("gaussian"), &data, new_data.clone());
         eprintln!("[replay-1d] {label:4} max_diff={max_diff:.3e} bad={bad}");
         if max_diff > TOL {
             failures.push(format!(
@@ -194,22 +178,12 @@ fn predict_at_training_matches_fitted_poisson_log_link() {
             p.sample(&mut rng)
         })
         .collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
+    let data = dataset(&[("x", &x), ("y", &y)]);
     let mut new_data = Array2::<f64>::zeros((n, 2));
     for (i, &t) in x.iter().enumerate() {
         new_data[[i, 0]] = t;
     }
-    let (max_diff, bad, _n) = replay_max_diff("y ~ s(x, k=10)", &cfg, &data, new_data);
+    let (max_diff, bad, _n) = replay_max_diff("y ~ s(x, k=10)", &config("poisson"), &data, new_data);
     eprintln!("[replay-poisson] max_diff={max_diff:.3e} bad={bad}");
     assert!(
         max_diff <= TOL,
@@ -222,10 +196,6 @@ fn predict_at_training_matches_fitted_tensor_bases() {
     init_parallelism();
     let n = 256usize;
     let (pts, data) = numeric_data_2d(n, 451);
-    let gaussian = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let mut new_data = Array2::<f64>::zeros((n, 3));
     for (i, p) in pts.iter().enumerate() {
         new_data[[i, 0]] = p[0];
@@ -234,7 +204,7 @@ fn predict_at_training_matches_fitted_tensor_bases() {
     let bases: &[(&str, &str)] = &[("te", "y ~ te(x, z, k=5)"), ("ti", "y ~ ti(x, z, k=5)")];
     let mut failures = Vec::<String>::new();
     for (label, formula) in bases {
-        let (max_diff, bad, _n) = replay_max_diff(formula, &gaussian, &data, new_data.clone());
+        let (max_diff, bad, _n) = replay_max_diff(formula, &config("gaussian"), &data, new_data.clone());
         eprintln!("[replay-tensor] {label:4} max_diff={max_diff:.3e} bad={bad}");
         if max_diff > TOL {
             failures.push(format!(
@@ -255,10 +225,6 @@ fn predict_at_training_matches_fitted_factor_and_random_effect() {
     let n = 240usize;
     let levels = 4usize;
     let (x, g, data) = grouped_data(n, levels, 919);
-    let gaussian = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     // new_data column order follows the encoded schema [x, g, y]; the factor
     // column carries the integer code, but the predict rebuild resolves it
     // from the resolved spec, so we replay the same numeric design rows by
@@ -270,11 +236,7 @@ fn predict_at_training_matches_fitted_factor_and_random_effect() {
     let mut failures = Vec::<String>::new();
     for (label, formula) in bases {
         // Rebuild predict design from the same encoded dataset's design rows.
-        let result = fit_from_formula(formula, &data, &gaussian)
-            .unwrap_or_else(|e| panic!("fit failed for `{formula}`: {e:?}"));
-        let FitResult::Standard(fit) = result else {
-            panic!("expected standard fit for `{formula}`");
-        };
+        let fit = fit_standard(formula, &data, &config("gaussian"));
         let fitted = fit.design.design.apply(&fit.fit.beta).to_vec();
         // Re-encode identical rows to obtain a fresh numeric design matrix that
         // the predict rebuild can consume with the SAME factor coding.

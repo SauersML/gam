@@ -9,12 +9,11 @@
 //!
 //! Currently passing — kept as a regression guard.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -45,14 +44,7 @@ fn group_random_effect_recovers_per_group_means() {
         .collect();
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ group(g)", &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard("y ~ group(g)", &data, &config("gaussian"));
 
     // Predict for one anchor per group.
     let mut nd = Array2::<f64>::zeros((true_means.len(), 2));

@@ -2,12 +2,11 @@
 //! prevalence/risk modeling. Both Wahba and harmonic methods must
 //! produce finite predictions and a plausible-looking surface.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -43,15 +42,7 @@ fn make_binom_dataset(n: usize, seed: u64) -> gam::data::EncodedDataset {
 
 fn fit_and_predict_grid(formula: &str) -> Vec<f64> {
     let data = make_binom_dataset(800, 17);
-    let cfg = FitConfig {
-        family: Some("binomial(logit)".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("fit failed for `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, &data, &config("binomial(logit)"));
     let mut pts = Vec::new();
     for i in 0..10 {
         let lat = -60.0 + 120.0 * (i as f64) / 9.0;

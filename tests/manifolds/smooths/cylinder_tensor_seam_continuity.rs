@@ -3,12 +3,11 @@
 //! the prediction at θ = 0 (for any h) must equal the prediction at θ = 2π,
 //! within a tight numerical tolerance.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 
 const TAU: f64 = std::f64::consts::TAU;
@@ -59,14 +58,7 @@ fn predict(
     thetas: &[f64],
     hs: &[f64],
 ) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("cylinder fit succeeded");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, data, &config("gaussian"));
     let new_data = predict_data(thetas, hs);
     let test_design = build_term_collection_design(new_data.view(), &fit.resolvedspec)
         .expect("rebuild design from frozen spec");

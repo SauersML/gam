@@ -28,10 +28,8 @@
 //! the rank-guarded H-side fix in `intrinsic_hessian_pseudo_logdet_parts`)
 //! localizes the remaining defect to the PENALTY pseudo-logdet side.
 
-use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use crate::common::{dataset, fit_standard};
+use gam::{FitConfig, init_parallelism};
 use gam::test_support::capture_logs;
 use log::LevelFilter;
 
@@ -59,11 +57,7 @@ fn build_data(seed: u64, n: usize) -> gam::data::EncodedDataset {
         let u2 = nxt();
         y.push(-scale * (u1.ln() + u2.ln()));
     }
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| StringRecord::from(vec![x[i].to_string(), y[i].to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode gammalog dataset")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 /// Parse a `key=<f64>` token out of a `[#1271-diag]` line (e.g. `logS=-3.21`).
@@ -99,10 +93,7 @@ fn gammalog_determinant_pair_has_correct_occam_sign() {
         link: Some("log".to_string()),
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ s(x)", &data, &cfg).expect("gamma/log gam fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit"); // SAFETY: y~s(x) gamma/log is always a standard GAM; any other variant is an engine contract break worth surfacing.
-    };
+    let fit = fit_standard("y ~ s(x)", &data, &cfg);
     let edf = fit.fit.edf_total().expect("gam reports total edf");
 
     // Collect (lambda_max, logS, half_diff) from every captured evaluation.

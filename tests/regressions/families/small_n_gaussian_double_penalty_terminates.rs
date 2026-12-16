@@ -12,8 +12,9 @@
 //! defect was purely in the outer smoothing-parameter optimizer's
 //! termination on this tiny, fully-penalized design.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -59,13 +60,6 @@ const WINE_SHAPED_FORMULA: &str = "y ~ s(x0, bs=ps, knots=7, double_penalty=true
      + s(x3, bs=ps, knots=7, double_penalty=true) \
      + s(x4, bs=ps, knots=7, double_penalty=true)";
 
-fn gaussian_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    }
-}
-
 /// The literal wine_gamair regime: n=30 against five `select=TRUE`
 /// (double-penalty) `ps` smooths whose summed basis (p ≈ 51) is wider than the
 /// data. mgcv fits this exact shape in milliseconds because the shrinkage
@@ -82,7 +76,7 @@ fn wine_shaped_double_penalty_fit_converges_promptly() {
     let data = build_data(30, 0.1, 1089);
 
     let start = std::time::Instant::now();
-    let result = fit_from_formula(WINE_SHAPED_FORMULA, &data, &gaussian_cfg())
+    let result = fit_from_formula(WINE_SHAPED_FORMULA, &data, &config("gaussian"))
         .expect("n=30 wine-shaped fit");
     let elapsed = start.elapsed();
 
@@ -124,7 +118,7 @@ fn small_n_gaussian_double_penalty_outer_loop_terminates() {
 
     let start = std::time::Instant::now();
     let result =
-        fit_from_formula(WINE_SHAPED_FORMULA, &data, &gaussian_cfg()).expect("well-posed fit");
+        fit_from_formula(WINE_SHAPED_FORMULA, &data, &config("gaussian")).expect("well-posed fit");
     let elapsed = start.elapsed();
 
     let FitResult::Standard(fit) = result else {

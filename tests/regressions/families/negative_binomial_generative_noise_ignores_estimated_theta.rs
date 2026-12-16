@@ -27,12 +27,11 @@
 //!     metadata, and `NoiseModel::from_likelihood` then carries `theta_hat` for
 //!     every row — never the seed.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::generative::{NoiseModel, family_noise_parameter};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Gamma, Poisson, Uniform};
@@ -73,15 +72,7 @@ fn negative_binomial_generative_noise_uses_estimated_theta_not_seed() {
         .collect();
     let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode negbin dataset");
 
-    let cfg = FitConfig {
-        family: Some("negative-binomial".to_string()),
-        ..FitConfig::default()
-    };
-    let FitResult::Standard(fit) =
-        fit_from_formula("y ~ smooth(x)", &ds, &cfg).expect("gam negbin fit should succeed")
-    else {
-        panic!("negative-binomial GLM should produce a Standard fit");
-    };
+    let fit = fit_standard("y ~ smooth(x)", &ds, &config("negative-binomial"));
 
     // Angle 1: the fit recorded the overdispersion theta_hat ~ 3, far above the
     // seed theta = 1. (If this fails the test is mis-set-up, not the bug.)

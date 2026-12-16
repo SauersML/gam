@@ -2,12 +2,11 @@
 //! cluster at north pole, one at south pole). Wahba kernel at cos γ=−1
 //! hits the bounded antipode limit; verify both methods fit correctly.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -47,11 +46,8 @@ fn make_antipodal_dataset(n_north: usize, n_south: usize, seed: u64) -> gam::dat
 
 fn try_fit(formula: &str) -> Result<Vec<(f64, f64)>, String> {
     let data = make_antipodal_dataset(200, 200, 7);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).map_err(|e| format!("fit: {e}"))?;
+    let result = fit_from_formula(formula, &data, &config("gaussian"))
+        .map_err(|e| format!("fit: {e}"))?;
     let FitResult::Standard(fit) = result else {
         return Err("non-standard".into());
     };

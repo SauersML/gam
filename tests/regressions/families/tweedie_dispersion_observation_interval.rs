@@ -38,12 +38,10 @@
 //! (the `≥ 0.90` of an earlier version, which scored a symmetric band the engine
 //! does not produce) is what this test replaced.
 
-use csv::StringRecord;
+use crate::common::{dataset, fit_standard};
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, init_parallelism};
 use gam_predict::{
     InferenceCovarianceMode, IntervalReference, PredictUncertaintyOptions,
     predict_gamwith_uncertainty,
@@ -194,12 +192,7 @@ struct TweedieFit {
 /// Fit `y ~ x` as Tweedie(log) and return the fitted φ plus the response-scale
 /// observation interval on the supplied evaluation grid.
 fn fit_tweedie(x: &[f64], y: &[f64], eval: &[f64]) -> TweedieFit {
-    let n = x.len();
-    let headers: Vec<String> = ["y", "x"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode tweedie data");
+    let ds = dataset(&[("y", y), ("x", x)]);
     let col = ds.column_map();
     let x_idx = col["x"];
 
@@ -207,11 +200,7 @@ fn fit_tweedie(x: &[f64], y: &[f64], eval: &[f64]) -> TweedieFit {
         family: Some(format!("tweedie(p={TWEEDIE_P})")),
         ..FitConfig::default()
     };
-    let FitResult::Standard(fit) =
-        fit_from_formula("y ~ x", &ds, &cfg).expect("gam tweedie fit should succeed")
-    else {
-        panic!("expected a Standard Tweedie fit");
-    };
+    let fit = fit_standard("y ~ x", &ds, &cfg);
 
     let phi_hat = fit
         .fit

@@ -32,9 +32,9 @@
 //! fit path (a different tolerance, a skipped/added validation pass, a dropped
 //! config field), one of these assertions fails.
 
+use crate::common::fit_standard;
 use gam::solver::fit_orchestration::{
-    self, FitRequest, FitResult, StandardFitOptionsInputs, canonical_standard_fit_options,
-    fit_from_formula, materialize,
+    self, FitRequest, StandardFitOptionsInputs, canonical_standard_fit_options, materialize,
 };
 use gam::{FitConfig, init_parallelism, load_csvwith_inferred_schema};
 use std::io::Write;
@@ -175,12 +175,7 @@ fn assert_parity_for(formula: &str, ds: &gam::inference::data::EncodedDataset, c
     // wraps materialize + fast-path dispatch + fit_model. The two binaries are
     // (modulo persistence-payload assembly) thin wrappers over this orchestration,
     // so agreement here is agreement across the entry points.
-    let shared = fit_from_formula(formula, ds, &cfg).unwrap_or_else(|e| {
-        panic!("fit_from_formula('{formula}') failed: {e}");
-    });
-    let FitResult::Standard(shared) = shared else {
-        panic!("'{formula}' fit_from_formula must return a Standard result for this fixture");
-    };
+    let shared = fit_standard(formula, ds, &cfg);
     let beta_shared = shared.fit.beta.clone();
 
     assert_eq!(

@@ -37,11 +37,12 @@
 //! tight fraction of the signal range. It is RED today (≈2–6 % disagreement)
 //! and turns GREEN once the tensor REML fit is made margin-order invariant.
 
+use crate::common::fit_standard;
 use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::{FitConfig, encode_recordswith_inferred_schema};
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
 
@@ -82,11 +83,7 @@ fn fit_and_predict(
     pts: &[(f64, f64)],
 ) -> (f64, Vec<f64>, Vec<f64>) {
     let cfg = FitConfig::default();
-    let FitResult::Standard(fit) =
-        fit_from_formula(formula, data, &cfg).expect("standard tensor GAM fit")
-    else {
-        panic!("expected a standard GAM fit for {formula}");
-    };
+    let fit = fit_standard(formula, data, &cfg);
     let edf = fit.fit.edf_total().expect("fit reports total edf");
     let lambdas = fit.fit.lambdas.to_vec();
 

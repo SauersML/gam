@@ -5,12 +5,11 @@
 //! the parser produced `SmoothKind::Te` (canonicalized to type="tensor") with
 //! no matching arm in the smooth-basis builder.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -52,19 +51,11 @@ fn te_x1_x2_formula_fits_separable_truth() {
 
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode dataset");
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
     // The headline mgcv-style tensor-product smooth. With no explicit `type=`
     // it must canonicalize to a tensor-product basis (no longer surfaces
     // `unsupported smooth type 'tensor'`).
-    let result =
-        fit_from_formula("y ~ te(x1, x2)", &data, &cfg).expect("te(x1, x2) formula must fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard("y ~ te(x1, x2)", &data, &config("gaussian"));
 
     // Rebuild the design at the training points and predict, then check
     // residual RMSE is well below the unit signal amplitude: the smooth

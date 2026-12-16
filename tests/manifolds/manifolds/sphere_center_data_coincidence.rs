@@ -3,12 +3,11 @@
 //! many data points (e.g. all data at lat=0 lon=0 with centers chosen
 //! at the same point) produce finite predictions.
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -46,11 +45,8 @@ fn dataset_with_replicates_at(
 }
 
 fn try_fit(formula: &str, data: gam::data::EncodedDataset) -> Result<Vec<f64>, String> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).map_err(|e| format!("fit: {e}"))?;
+    let result = fit_from_formula(formula, &data, &config("gaussian"))
+        .map_err(|e| format!("fit: {e}"))?;
     let FitResult::Standard(fit) = result else {
         return Err("non-standard".into());
     };

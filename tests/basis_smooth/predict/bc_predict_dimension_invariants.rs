@@ -23,12 +23,10 @@
 //! attribution stays sharp. Assertions: predict must not panic, must return
 //! the exact number of rows asked for, and must contain only finite values.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, eta_at, fit_standard};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 use ndarray::Array2;
 
 const N_TRAIN: usize = 200;
@@ -49,13 +47,7 @@ fn make_training_data() -> (Vec<f64>, gam::data::EncodedDataset) {
         .iter()
         .map(|t| (2.0 * std::f64::consts::PI * t).sin())
         .collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode training data");
+    let data = dataset(&[("x", &x), ("y", &y)]);
     (x, data)
 }
 
@@ -78,15 +70,7 @@ fn run_one(bc_left: &str, bc_right: &str) -> usize {
     init_parallelism();
     let (x_train, data) = make_training_data();
     let formula = formula_for(bc_left, bc_right);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result =
-        fit_from_formula(&formula, &data, &cfg).unwrap_or_else(|e| panic!("fit `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit for `{formula}`")
-    };
+    let fit = fit_standard(&formula, &data, &config("gaussian"));
 
     // ── Grid 1: predict at the exact training rows ─────────────────────
     {
@@ -156,16 +140,7 @@ fn run_one(bc_left: &str, bc_right: &str) -> usize {
             1.0,
         ];
         let n = probes.len();
-        let mut m = Array2::<f64>::zeros((n, 2));
-        for (i, &x) in probes.iter().enumerate() {
-            m[[i, 0]] = x;
-            m[[i, 1]] = 0.0;
-        }
-        let design =
-            build_term_collection_design(m.view(), &fit.resolvedspec).unwrap_or_else(|e| {
-                panic!("predict-at-boundary rebuild failed for `{formula}`: {e:?}")
-            });
-        let pred = design.design.apply(&fit.fit.beta).to_vec();
+        let pred = eta_at(&fit, 2, &[(0, &probes)]);
         assert_eq!(
             pred.len(),
             n,

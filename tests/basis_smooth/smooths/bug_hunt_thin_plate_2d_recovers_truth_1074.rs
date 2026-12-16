@@ -18,14 +18,10 @@
 //! REML-penalized thin-plate smooth shrinks the noise away and lands near the
 //! truth (RMSE well under σ); the #1074 defect did not.
 
+use crate::common::{config, eta_at, fit_standard};
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use std::f64::consts::PI;
 
 /// Deterministic standard-normal stream (splitmix64 → Box–Muller), identical to
@@ -104,23 +100,9 @@ fn thin_plate_2d_recovers_truth_under_noise_floor() {
     let x_idx = col["x"];
     let z_idx = col["z"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, z, bs=\"tps\", k=10)", &ds, &cfg).expect("gam fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for a gaussian 2-D thin-plate smooth");
-    };
+    let fit = fit_standard("y ~ s(x, z, bs=\"tps\", k=10)", &ds, &config("gaussian"));
 
-    let mut grid = Array2::<f64>::zeros((n, ds.headers.len()));
-    for i in 0..n {
-        grid[[i, x_idx]] = x[i];
-        grid[[i, z_idx]] = z[i];
-    }
-    let design = build_term_collection_design(grid.view(), &fit.resolvedspec)
-        .expect("rebuild thin-plate 2-D design at training points");
-    let gam_fitted: Vec<f64> = design.design.apply(&fit.fit.beta).to_vec();
+    let gam_fitted = eta_at(&fit, ds.headers.len(), &[(x_idx, &x[..n]), (z_idx, &z[..n])]);
 
     let gam_rmse = rmse(&gam_fitted, &truth);
     let truth_max = truth.iter().cloned().fold(f64::NEG_INFINITY, f64::max);

@@ -27,12 +27,11 @@
 //! sweep of `n` spanning the previously-collapsing range it requires EDF ≈ 2 and
 //! that the fitted curve tracks `y = x` to floating-point precision.
 
+use crate::common::{config, dataset, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 
 /// Fit `y ~ s(x)` on the exact line `y = x` at `n` evenly spaced points and
@@ -48,14 +47,7 @@ fn fit_linear(n: usize) -> (f64, f64, f64) {
     let col = ds.column_map();
     let x_idx = col["x"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x)", &ds, &cfg).expect("gam gaussian s(x) fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for Gaussian s(x)");
-    };
+    let fit = fit_standard("y ~ s(x)", &ds, &config("gaussian"));
     let edf = fit.fit.edf_total().expect("gam reports total edf");
 
     let mut grid = Array2::<f64>::zeros((n, ds.headers.len()));
@@ -88,21 +80,8 @@ fn fit_linear(n: usize) -> (f64, f64, f64) {
 
 /// Fit `y ~ s(x)` on the given `(x, y)` rows and return the total EDF.
 fn fit_edf(xs: &[f64], ys: &[f64]) -> f64 {
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = xs
-        .iter()
-        .zip(ys.iter())
-        .map(|(&x, &y)| StringRecord::from(vec![x.to_string(), y.to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode dataset");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x)", &ds, &cfg).expect("gam gaussian s(x) fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit");
-    };
+    let ds = dataset(&[("x", xs), ("y", ys)]);
+    let fit = fit_standard("y ~ s(x)", &ds, &config("gaussian"));
     fit.fit.edf_total().expect("gam reports total edf")
 }
 

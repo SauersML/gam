@@ -10,10 +10,8 @@
 //!      penalized Hessian"
 //! on any standard Gaussian fit — the most common usage.
 
-use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use crate::common::{config, dataset, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -32,22 +30,9 @@ fn gaussian_smooth_fit_exposes_conditional_covariance() {
         .map(|t| (2.0 * std::f64::consts::PI * t).sin() + noise.sample(&mut rng))
         .collect();
 
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("x", &x), ("y", &y)]);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ smooth(x)", &data, &cfg).expect("gaussian fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard("y ~ smooth(x)", &data, &config("gaussian"));
 
     let p = fit.fit.beta.len();
     let cov = fit

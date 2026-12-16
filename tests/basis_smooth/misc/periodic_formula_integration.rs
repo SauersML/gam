@@ -1,7 +1,6 @@
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 fn periodic_dataset() -> gam::data::EncodedDataset {
     let headers = ["theta", "h", "y"]
@@ -25,14 +24,7 @@ fn assert_standard_fit_has_finite_coefficients(
 ) -> usize {
     init_parallelism();
     let data = periodic_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &config).expect("periodic formula fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     assert_eq!(fit.design.smooth.terms.len(), expected_smooth_terms);
     assert!(fit.fit.beta.iter().all(|v| v.is_finite()));
     assert!(

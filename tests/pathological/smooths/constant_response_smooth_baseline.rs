@@ -8,13 +8,8 @@
 //! the smoothing-parameter optimizer is not properly going to the
 //! infinite-smoothness limit.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -26,32 +21,12 @@ fn build_data(n: usize, sigma: f64, c: f64, seed: u64) -> gam::data::EncodedData
     let mut x: Vec<f64> = (0..n).map(|_| ux.sample(&mut rng)).collect();
     x.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let y: Vec<f64> = (0..n).map(|_| c + noise.sample(&mut rng)).collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 fn fit_predict(formula: &str, data: &gam::data::EncodedDataset, x_test: &[f64]) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("constant-truth fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
-    let n = x_test.len();
-    let mut m = Array2::<f64>::zeros((n, 2));
-    for (i, &t) in x_test.iter().enumerate() {
-        m[[i, 0]] = t;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("rebuild");
-    design.design.apply(&fit.fit.beta).to_vec()
+    let fit = fit_standard(formula, data, &config("gaussian"));
+    eta_at(&fit, 2, &[(0, x_test)])
 }
 
 fn span(v: &[f64]) -> f64 {

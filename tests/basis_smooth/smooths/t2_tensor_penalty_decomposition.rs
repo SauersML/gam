@@ -3,12 +3,10 @@
 //! margin.  `t2(x, z)` emits mgcv-style separable penalties for the marginal
 //! penalized/null tensor subspaces.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::basis::PenaltySource;
-use gam::{
-    FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
-    init_parallelism,
-};
+use gam::{StandardFitResult, encode_recordswith_inferred_schema, init_parallelism};
 
 fn grid_dataset() -> gam::data::EncodedDataset {
     let headers = ["x", "z", "y"]
@@ -35,15 +33,7 @@ fn grid_dataset() -> gam::data::EncodedDataset {
 fn fit(formula: &str) -> StandardFitResult {
     init_parallelism();
     let data = grid_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &config)
-        .unwrap_or_else(|err| panic!("{formula} should fit: {err:?}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit for {formula}");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     fit
 }
 

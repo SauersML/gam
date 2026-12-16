@@ -15,14 +15,13 @@
 //! `model.curvature()` surfaces), so this drives exactly the user-visible
 //! full-fit path the issue reports on.
 
+use crate::common::{config, fit_standard};
 use gam::inference::formula_dsl::parse_formula;
 use gam::smooth::{SmoothBasisSpec, get_constant_curvature_kappa};
 use gam::terms::basis::build_constant_curvature_basis;
 use gam::terms::term_builder::build_termspec;
 use ndarray::{Array1, Array2};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 use csv::StringRecord;
 
@@ -129,15 +128,7 @@ fn curved_dataset(kappa_star: f64, seed: u64) -> gam::data::EncodedDataset {
 /// the fitted curvature κ̂ read back from the resolved term spec.
 fn fit_kappa_hat(kappa_star: f64, seed: u64) -> f64 {
     let data = curved_dataset(kappa_star, seed);
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(FIT_FORMULA, &data, &config)
-        .expect("curv formula fit should succeed");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian fit");
-    };
+    let fit = fit_standard(FIT_FORMULA, &data, &config("gaussian"));
     // The single smooth term is the constant-curvature term (index 0); κ̂ is the
     // outer-optimized curvature persisted in the resolved spec.
     get_constant_curvature_kappa(&fit.resolvedspec, 0)

@@ -3,13 +3,9 @@
 //! evaluates `(1 - cos γ).max(EPS·1e-4)` to keep `log(u)` finite, but
 //! we want to verify the predicted *function* is also continuous.
 
+use crate::common::{config, eta_at, fit_standard};
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -36,22 +32,9 @@ fn make_dataset(n: usize) -> gam::data::EncodedDataset {
 
 fn predict_at(formula: &str, lats: &[f64], lons: &[f64]) -> Vec<f64> {
     let data = make_dataset(400);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let n = lats.len();
-    let mut m = Array2::<f64>::zeros((n, 3));
-    for i in 0..n {
-        m[[i, 0]] = lats[i];
-        m[[i, 1]] = lons[i];
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("design");
-    design.design.apply(&fit.fit.beta).to_vec()
+    eta_at(&fit, 3, &[(0, lats), (1, &lons[..n])])
 }
 
 #[test]

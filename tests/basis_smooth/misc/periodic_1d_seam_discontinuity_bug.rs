@@ -12,13 +12,8 @@
 //! Kept as a regression guard so any future loss of seam continuity in
 //! the periodic basis surfaces immediately.
 
-use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use crate::common::{config, dataset, eta_at, fit_standard};
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -39,39 +34,18 @@ fn periodic_bspline_1d_seam_predictions_match_at_zero_and_two_pi() {
         .map(|theta| 1.0 + 0.6 * theta.cos() + 0.3 * (2.0 * theta).sin() + noise.sample(&mut rng))
         .collect();
 
-    let headers = ["t", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = t
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("t", &t), ("y", &y)]);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(
+    let fit = fit_standard(
         "y ~ s(t, periodic=true, period=6.283185307179586)",
         &data,
-        &cfg,
-    )
-    .expect("periodic 1D fit should succeed");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+        &config("gaussian"),
+    );
 
     // Predict at exactly t=0 and t=2π (also a near-seam pair to confirm
     // local continuity vs the seam jump).
     let probe = [0.0, 1e-9, TAU - 1e-9, TAU];
-    let mut new_data = Array2::<f64>::zeros((probe.len(), 2));
-    for (i, &v) in probe.iter().enumerate() {
-        new_data[[i, 0]] = v;
-        new_data[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(new_data.view(), &fit.resolvedspec)
-        .expect("rebuild predict design");
-    let pred = design.design.apply(&fit.fit.beta);
+    let pred = eta_at(&fit, 2, &[(0, &probe)]);
 
     eprintln!(
         "  f(0)     = {:.6}\n  f(ε)     = {:.6}\n  f(2π−ε)  = {:.6}\n  f(2π)    = {:.6}",

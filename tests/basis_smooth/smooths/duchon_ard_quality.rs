@@ -8,12 +8,11 @@
 //! non-working relevance mechanism would let the flexible 2-D basis chase `x2`
 //! noise, inflating the `x2` variation and the truth-recovery error.
 
+use crate::common::{config, dataset, fit_standard};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -43,25 +42,11 @@ fn scale_dims_shrinks_an_irrelevant_axis() {
         .map(|&t| (two_pi * t).sin() + noise.sample(&mut rng))
         .collect();
 
-    let headers = ["x1", "x2", "y"].into_iter().map(String::from).collect();
-    let rows = (0..n)
-        .map(|i| {
-            csv::StringRecord::from(vec![x1[i].to_string(), x2[i].to_string(), y[i].to_string()])
-        })
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode dataset");
+    let ds = dataset(&[("x1", &x1), ("x2", &x2), ("y", &y)]);
     let x1_idx = ds.column_map()["x1"];
     let x2_idx = ds.column_map()["x2"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ duchon(x1, x2, k=24, scale_dims=true)", &ds, &cfg)
-        .expect("gam duchon scale_dims fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit");
-    };
+    let fit = fit_standard("y ~ duchon(x1, x2, k=24, scale_dims=true)", &ds, &config("gaussian"));
 
     let predict = |grid: &Array2<f64>| -> Vec<f64> {
         let design = build_term_collection_design(grid.view(), &fit.resolvedspec)

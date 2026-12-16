@@ -8,11 +8,9 @@
 //! prediction at 20 new interior points. If any variant errors at fit or
 //! predict, this test fails with the variant in the assertion message.
 
-use csv::StringRecord;
+use crate::common::{config, dataset};
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -29,22 +27,13 @@ fn make_data() -> gam::data::EncodedDataset {
         .iter()
         .map(|t| (2.0 * std::f64::consts::PI * t).sin() + noise.sample(&mut rng))
         .collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 fn try_fit_and_predict(formula: &str) -> Result<Vec<f64>, String> {
     let data = make_data();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).map_err(|e| format!("fit failed: {e}"))?;
+    let result = fit_from_formula(formula, &data, &config("gaussian"))
+        .map_err(|e| format!("fit failed: {e}"))?;
     let FitResult::Standard(fit) = result else {
         return Err("expected standard fit".to_string());
     };

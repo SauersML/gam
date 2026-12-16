@@ -4,16 +4,13 @@
 //! and a successful fit is scored against the truth by the fit's own
 //! posterior band around the basis's best approximation (#4377).
 
-#[path = "../../common/misc/smooth_truth_scoring.rs"]
-mod smooth_truth_scoring;
-
 use csv::StringRecord;
 use gam::data::EncodedDataset;
 use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
-use smooth_truth_scoring::{FAMILY_WISE_ALPHA, fit_and_score, probe_matrix};
+use crate::common::smooth_truth_scoring::{FAMILY_WISE_ALPHA, fit_and_score, probe_matrix};
 
 const TAU: f64 = std::f64::consts::TAU;
 const PI: f64 = std::f64::consts::PI;

@@ -27,10 +27,9 @@
 // summary does (`per_term_edf` over the term's coefficient block and penalty
 // cursor).
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -111,10 +110,6 @@ fn max_lambda(fit: &FitResult) -> f64 {
 fn default_double_penalty_keeps_both_correlated_smooths_alive() {
     init_parallelism();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
     let mut x1_edf: Vec<f64> = Vec::new();
     let mut x2_edf: Vec<f64> = Vec::new();
@@ -125,7 +120,8 @@ fn default_double_penalty_keeps_both_correlated_smooths_alive() {
         // DEFAULT smooths: no `bs=`/`double_penalty=` => mgcv `select = TRUE`
         // (double penalty true) on the default B-spline basis — exactly what a
         // user writing `s(x1)+s(x2)` gets.
-        let fit = fit_from_formula("y ~ s(x1) + s(x2)", &data, &cfg).expect("fit ok");
+        let fit = fit_from_formula("y ~ s(x1) + s(x2)", &data, &config("gaussian"))
+            .expect("fit ok");
         let e1 = smooth_term_edf(&fit, "x1");
         let e2 = smooth_term_edf(&fit, "x2");
         x1_edf.push(e1);

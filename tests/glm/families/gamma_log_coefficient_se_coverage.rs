@@ -16,15 +16,12 @@
 //! gap between 0.95 and 0.78 is enormous relative to the Monte-Carlo error of a
 //! few-hundred-replicate experiment, making this a sharp, non-flaky guard.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
+use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -80,15 +77,7 @@ fn fit_and_predict_eta(seed: u64, n: usize, eval: &[(f64, f64)]) -> Vec<(f64, f6
     let x_idx = col["x"];
     let z_idx = col["z"];
 
-    let cfg = FitConfig {
-        family: Some("gamma".to_string()),
-        ..FitConfig::default()
-    };
-    let FitResult::Standard(fit) = fit_from_formula("y ~ x + z", &ds, &cfg)
-        .unwrap_or_else(|e| panic!("seed {seed}: parametric Gamma(log) fit refused: {e}"))
-    else {
-        panic!("seed {seed}: parametric Gamma(log) fit must be a Standard fit");
-    };
+    let fit = fit_standard("y ~ x + z", &ds, &config("gamma"));
 
     // Build gam's frozen design at the fixed evaluation points (log link: η = Xβ).
     let m = eval.len();

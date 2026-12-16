@@ -12,12 +12,11 @@
 // and R^2 against the noise-free truth comfortably positive) on the seeds the
 // issue flagged as failing.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -47,16 +46,8 @@ fn build_dataset(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
 /// plus the fitted total EDF.
 fn matern_fit_quality(seed: u64) -> (f64, f64) {
     let data = build_dataset(400, 0.1, seed);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
-    let result = fit_from_formula("y ~ matern(x1, x2)", &data, &cfg)
-        .unwrap_or_else(|e| panic!("matern(x1, x2) failed to fit (seed {seed}): {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard fit for matern(x1, x2)");
-    };
+    let fit = fit_standard("y ~ matern(x1, x2)", &data, &config("gaussian"));
     let edf = fit.fit.edf_total().expect("edf_total present");
 
     // Interior eval grid in [-0.9, 0.9]^2 (avoid the boundary where any radial

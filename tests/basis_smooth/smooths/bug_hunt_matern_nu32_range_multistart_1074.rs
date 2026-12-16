@@ -19,13 +19,9 @@
 //! (edge ≈ 0.11, overall ≈ 0.055) violate every bound below; the post-fix numbers
 //! clear them with comfortable margin.
 
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
+use crate::common::{config, dataset, eta_at, fit_standard};
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::init_parallelism;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -47,33 +43,15 @@ fn matern_nu32_recovery(seed: u64) -> (f64, f64, f64) {
         .map(|&t| truth(t) + noise.sample(&mut rng))
         .collect();
 
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<csv::StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| csv::StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ matern(x, nu=1.5, k=18)", &ds, &cfg).expect("matern fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian fit");
-    };
+    let ds = dataset(&[("x", &x), ("y", &y)]);
+    let fit = fit_standard("y ~ matern(x, nu=1.5, k=18)", &ds, &config("gaussian"));
 
     let grid_n = 200usize;
     let x_grid: Vec<f64> = (0..grid_n)
         .map(|i| 0.005 + 0.99 * i as f64 / (grid_n - 1) as f64)
         .collect();
     let truth_grid: Vec<f64> = x_grid.iter().map(|&t| truth(t)).collect();
-    let mut g = Array2::<f64>::zeros((grid_n, 2));
-    for (i, &t) in x_grid.iter().enumerate() {
-        g[[i, 0]] = t;
-    }
-    let design = build_term_collection_design(g.view(), &fit.resolvedspec).expect("grid design");
-    let fitted: Vec<f64> = design.design.apply(&fit.fit.beta).to_vec();
+    let fitted = eta_at(&fit, 2, &[(0, &x_grid)]);
 
     let edge = grid_n / 10; // first/last 10%
     let all = rmse(&fitted, &truth_grid);

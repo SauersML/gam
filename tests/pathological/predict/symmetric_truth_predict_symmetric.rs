@@ -9,13 +9,9 @@
 //! which is exactly even about 0.5. We assert that the fitted prediction
 //! satisfies |fit(0.5-d) - fit(0.5+d)| ≤ 0.02 for d ∈ [0.05, 0.45].
 
+use crate::common::{config, eta_at, fit_standard};
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 fn build_symmetric_data(n_pairs: usize) -> gam::data::EncodedDataset {
     let f = |t: f64| (2.0 * std::f64::consts::PI * t).cos();
@@ -33,22 +29,8 @@ fn build_symmetric_data(n_pairs: usize) -> gam::data::EncodedDataset {
 }
 
 fn fit_predict(formula: &str, data: &gam::data::EncodedDataset, x_test: &[f64]) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("symmetric fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
-    let n = x_test.len();
-    let mut m = Array2::<f64>::zeros((n, 2));
-    for (i, &t) in x_test.iter().enumerate() {
-        m[[i, 0]] = t;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("rebuild");
-    design.design.apply(&fit.fit.beta).to_vec()
+    let fit = fit_standard(formula, data, &config("gaussian"));
+    eta_at(&fit, 2, &[(0, x_test)])
 }
 
 #[test]

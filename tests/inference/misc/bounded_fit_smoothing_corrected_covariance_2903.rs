@@ -23,9 +23,10 @@
 //! 3. `C = V_c − V_cond` never shrinks a variance, and strictly widens at least
 //!    one;
 //! 4. symmetry and finiteness of the corrected matrix.
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::model_types::SmoothingCorrectionMethod;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::encode_recordswith_inferred_schema;
 
 const N: usize = 400;
 
@@ -86,15 +87,7 @@ fn build_poisson_frame() -> gam::data::EncodedDataset {
 #[test]
 fn bounded_fit_publishes_smoothing_corrected_covariance_2903() {
     let data = build_poisson_frame();
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ bounded(x, min=0, max=1) + s(z)", &data, &cfg)
-        .expect("bounded Poisson fit with a smooth");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard fit for the bounded Poisson formula");
-    };
+    let fit = fit_standard("y ~ bounded(x, min=0, max=1) + s(z)", &data, &config("poisson"));
     let fit = &fit.fit;
     let selected = fit
         .lambdas

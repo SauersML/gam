@@ -11,8 +11,8 @@
 //! Companion to `gamma_smooth_reml_startup_rejects_all_seeds.rs` (shape ≈ 4,
 //! CV ≈ 0.5). Data is RNG-free and deterministic.
 
-use csv::StringRecord;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use crate::common::dataset;
+use gam::{FitConfig, FitResult, fit_from_formula};
 
 /// Deterministic Gamma(shape ≈ 2) dataset on a log-linear mean
 /// `μ = exp(0.2 + 1.5 x)`, x ∈ [0, 1]. A Gamma(2, μ/2) draw (mean μ,
@@ -51,13 +51,7 @@ fn build_data() -> gam::data::EncodedDataset {
         );
     }
 
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
+    dataset(&[("x", &x), ("y", &y)])
 }
 
 fn fit_family(

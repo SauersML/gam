@@ -35,10 +35,11 @@
 //! is estimated from the fitted predictor (or jointly with the mean) the test
 //! passes without edits.
 
+use crate::common::{config, fit_standard};
 use crate::regressions::misc::beta_generative_noise_ignores_estimated_phi::encode;
 use crate::regressions::misc::beta_phi_reported_at_fitted_eta::predict_eta;
 use gam::test_support::rng::TestRng;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
+use gam::init_parallelism;
 
 // ----- deterministic sampling primitives (no external RNG crate) -----
 
@@ -78,15 +79,7 @@ fn beta_regression_recovers_known_slopes_under_high_precision() {
     let (y, x1, x2) = make_dataset();
     let ds = encode(&y, &x1, &x2);
 
-    let cfg = FitConfig {
-        family: Some("beta".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ x1 + x2", &ds, &cfg)
-        .expect("beta-regression parametric fit succeeds");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the beta family");
-    };
+    let fit = fit_standard("y ~ x1 + x2", &ds, &config("beta"));
     assert!(
         fit.fit.beta.iter().all(|b| b.is_finite()),
         "beta coefficients must be finite, got {:?}",

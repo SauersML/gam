@@ -10,12 +10,11 @@
 //! invariants should hold to machine precision (the sphere itself is
 //! continuous; any discontinuity is a basis bug).
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -48,14 +47,7 @@ fn make_data() -> gam::data::EncodedDataset {
 
 fn predict_all(formula: &str, points: &[(f64, f64)]) -> Vec<f64> {
     let data = make_data();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("sphere fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let n = points.len();
     let mut m = Array2::<f64>::zeros((n, 3));
     for (i, (lat, lon)) in points.iter().enumerate() {

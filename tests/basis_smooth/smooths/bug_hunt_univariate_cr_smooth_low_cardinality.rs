@@ -19,11 +19,12 @@
 //!       recovered (x=1 ≈ +2, x=2 ≈ -1 relative to x=0), proving the *capped* cr
 //!       basis still carries enough functions to represent all 3 levels.
 
+use crate::common::fit_standard;
 use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::{FitConfig, encode_recordswith_inferred_schema};
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
 
@@ -70,11 +71,7 @@ fn fit_and_predict(
     pts: &[(f64, f64)],
 ) -> Vec<f64> {
     let cfg = FitConfig::default();
-    let FitResult::Standard(fit) = fit_from_formula(formula, data, &cfg)
-        .expect("low-cardinality cr fit must SUCCEED (#1541: capped to data support, not errored)")
-    else {
-        panic!("expected a standard Gaussian fit for {formula}");
-    };
+    let fit = fit_standard(formula, data, &cfg);
 
     let xi = data
         .headers

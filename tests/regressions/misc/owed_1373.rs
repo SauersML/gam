@@ -53,8 +53,8 @@
 //!
 //! No `let _`, no `#[allow(...)]`, no env vars, no `#[cfg(feature=...)]`.
 
+use crate::common::{config, dataset, eta_at, fit_standard};
 use csv::StringRecord;
-use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Poisson, Uniform};
@@ -63,11 +63,7 @@ use std::f64::consts::PI;
 use gam::families::multinomial::{
     MultinomialFitRequest, fit_penalized_multinomial_formula, predict_multinomial_formula,
 };
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 
 const K: usize = 3;
 const N_HETERO: usize = 200;
@@ -291,33 +287,15 @@ fn poisson_tensor_recovers_true_mean_surface_gam_side_1373() {
     let n = x.len();
     assert_eq!(n, 300, "grid 15x20 => n=300");
 
-    let headers = vec!["x".to_string(), "z".to_string(), "y".to_string()];
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| StringRecord::from(vec![x[i].to_string(), z[i].to_string(), y[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode poisson dataset");
+    let ds = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
     let col = ds.column_map();
     let x_idx = col["x"];
     let z_idx = col["z"];
 
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ te(x, z, k=[6,6])", &ds, &cfg).expect("gam poisson te fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for poisson(log) + te()");
-    };
+    let fit = fit_standard("y ~ te(x, z, k=[6,6])", &ds, &config("poisson"));
     let gam_edf = fit.fit.edf_total().expect("gam reports total edf");
 
-    let mut grid = Array2::<f64>::zeros((n, ds.headers.len()));
-    for i in 0..n {
-        grid[[i, x_idx]] = x[i];
-        grid[[i, z_idx]] = z[i];
-    }
-    let design = build_term_collection_design(grid.view(), &fit.resolvedspec)
-        .expect("rebuild tensor design at training points");
-    let gam_eta = design.design.apply(&fit.fit.beta);
+    let gam_eta = eta_at(&fit, ds.headers.len(), &[(x_idx, &x), (z_idx, &z[..n])]);
     let gam_mean: Vec<f64> = gam_eta.iter().map(|e| e.exp()).collect();
 
     let mut sse = 0.0_f64;

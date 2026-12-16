@@ -3,8 +3,9 @@
 //! either reject it with a clear error or silently ignore it. Silent
 //! application would be the bug to guard against.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -33,10 +34,6 @@ fn make_dataset() -> gam::data::EncodedDataset {
 fn sphere_rejects_bc_option() {
     init_parallelism();
     let data = make_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     for opt in [
         "bc=clamped",
         "bc=anchored",
@@ -44,7 +41,7 @@ fn sphere_rejects_bc_option() {
         "bc_right=anchored",
     ] {
         let f = format!("y ~ sphere(lat, lon, k=10, {opt})");
-        let r = fit_from_formula(&f, &data, &cfg);
+        let r = fit_from_formula(&f, &data, &config("gaussian"));
         match r {
             Ok(_) => {
                 panic!("sphere accepted meaningless `{opt}` silently — must reject or document",)

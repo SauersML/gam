@@ -64,12 +64,10 @@
 //! both arms fail on it. The curve is a function of the basis and λ̂, so its drift
 //! is reported rather than bounded a second time.
 
-use csv::StringRecord;
+use crate::common::{config, dataset};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -140,20 +138,11 @@ struct FitOutcome {
 /// fixed grid in `[-1.8, 1.8]` (the issue's prediction grid), with the fit's
 /// certified optimum.
 fn fit_predict(bs: &str, x: &[f64], y: &[f64], grid: &[f64]) -> FitOutcome {
-    let n = x.len();
-    let headers: Vec<String> = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| StringRecord::from(vec![x[i].to_string(), y[i].to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("x", x), ("y", y)]);
     let x_idx = data.column_map()["x"];
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let formula = format!("y ~ s(x, bs=\"{bs}\")");
-    let result = fit_from_formula(&formula, &data, &cfg).expect("fit");
+    let result = fit_from_formula(&formula, &data, &config("gaussian")).expect("fit");
 
     match result {
         FitResult::Standard(fit) => {

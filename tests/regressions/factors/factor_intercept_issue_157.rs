@@ -7,12 +7,11 @@
 //! 1-variable `s(g, bs='re')` form was rejected because the factor-smooth
 //! path demanded a numeric companion.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::inference::formula_dsl::{ParsedTerm, parse_formula};
 use gam::pirls::PirlsStatus;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -87,29 +86,18 @@ fn fit_factor_group_recovers_group_means() {
     init_parallelism();
     let data = synth_categorical_dataset(200, 0);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
+    let cfg = config("gaussian");
 
     // End-to-end: `factor(group)` must reach a Standard fit (no panic, no
     // "unknown term function") and PIRLS must converge.
-    let result =
-        fit_from_formula("y ~ s(x) + factor(group)", &data, &cfg).expect("factor(group) must fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard("y ~ s(x) + factor(group)", &data, &cfg);
     assert_eq!(
         fit.fit.convergence_evidence().inner_status(),
         PirlsStatus::Converged
     );
 
     // `s(group, bs='re')` shorthand must take the same code path successfully.
-    let result_re = fit_from_formula("y ~ s(x) + s(group, bs='re')", &data, &cfg)
-        .expect("s(group, bs='re') must fit");
-    let FitResult::Standard(fit_re) = result_re else {
-        panic!("expected standard fit for s(group, bs='re')");
-    };
+    let fit_re = fit_standard("y ~ s(x) + s(group, bs='re')", &data, &cfg);
     assert_eq!(
         fit_re.fit.convergence_evidence().inner_status(),
         PirlsStatus::Converged

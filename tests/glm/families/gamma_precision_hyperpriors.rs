@@ -1,3 +1,4 @@
+use crate::common::config;
 use approx::assert_relative_eq;
 use csv::StringRecord;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
@@ -53,16 +54,13 @@ fn penalty_block_gamma_prior_shrinks_random_effect_coefficients() {
 #[test]
 fn omitted_gamma_prior_matches_uninformed_fit_bitwise() {
     let data = grouped_fixture(12);
-    let base_cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let explicit_empty_cfg = FitConfig {
         family: Some("gaussian".to_string()),
         penalty_block_gamma_priors: Vec::new(),
         ..FitConfig::default()
     };
-    let base = match fit_from_formula("y ~ group(g)", &data, &base_cfg).expect("base fit") {
+    let base = match fit_from_formula("y ~ group(g)", &data, &config("gaussian"))
+        .expect("base fit") {
         FitResult::Standard(fit) => fit,
         _ => panic!("expected standard fit"),
     };

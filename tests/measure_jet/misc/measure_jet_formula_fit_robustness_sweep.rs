@@ -18,13 +18,9 @@
 //! The datasets are bit-reproducible (a SplitMix64 finalizer, no RNG crate) so
 //! the sweep is identical on every machine and the pass/fail verdict is stable.
 
+use crate::common::{config, eta_at};
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 
 /// SplitMix64 finalizer mapped to [0, 1): deterministic, RNG-free per-index
 /// pseudo-noise so every dataset in the sweep is bit-reproducible.
@@ -122,12 +118,8 @@ impl CaseReport {
 /// unchanged, and the caller still fails the test on any failing case.
 fn check_case_fits(case: &SweepCase) -> Result<CaseReport, String> {
     let data = case.dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
-    let result = fit_from_formula("y ~ s(x, bs=\"mjs\")", &data, &config).map_err(|e| {
+    let result = fit_from_formula("y ~ s(x, bs=\"mjs\")", &data, &config("gaussian")).map_err(|e| {
         format!(
             "measure-jet formula fit aborted on sweep case (seed={}, n={}, freq={}, \
              phase={:.2}, noise={}, jitter={}): {e}; \
@@ -162,14 +154,7 @@ fn check_case_fits(case: &SweepCase) -> Result<CaseReport, String> {
     // below that. The budget scales loosely so higher-frequency cases (harder to
     // resolve at fixed n) and noisier cases still clear it without flaking.
     let grid: Vec<f64> = (0..300).map(|i| 0.003 + 0.994 * i as f64 / 299.0).collect();
-    let mut m = Array2::<f64>::zeros((grid.len(), 2));
-    for (i, &t) in grid.iter().enumerate() {
-        m[[i, 0]] = t;
-        m[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec)
-        .expect("rebuild measure-jet design on the held-out grid");
-    let preds = design.design.apply(&fit.fit.beta).to_vec();
+    let preds = eta_at(&fit, 2, &[(0, &grid)]);
     let mut sse = 0.0;
     for (&t, &p) in grid.iter().zip(preds.iter()) {
         let e = p - case.signal(t);

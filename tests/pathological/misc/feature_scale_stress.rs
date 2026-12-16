@@ -7,6 +7,7 @@
 //! symmetry, rotation invariance of intrinsic S² smooths) all still hold
 //! at large scale.
 
+use crate::common::config;
 use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineIdentifiability, BSplineKnotSpec, CenterStrategy, OneDimensionalBoundary, PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_first_derivative_nd};
 use ndarray::{Array1, Array2, Axis};
 use std::time::Instant;
@@ -226,15 +227,11 @@ fn cylinder_tensor_via_te_formula_scales_and_seam_wraps() {
         })
         .collect();
     let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let t = Instant::now();
     let res = fit_from_formula(
         "y ~ te(theta, h, periodic=[0], period=[6.283185307179586, None])",
         &data,
-        &cfg,
+        &config("gaussian"),
     )
     .expect("cylinder fit");
     eprintln!(

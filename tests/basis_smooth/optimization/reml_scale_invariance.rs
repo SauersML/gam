@@ -11,12 +11,11 @@
 //! near-equivalent fit quality on the same data — neither collapses to the
 //! response mean purely on account of its penalty scale.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -58,14 +57,7 @@ fn truth(lat: f64, lon: f64) -> f64 {
 /// with the number of fitted coefficients `p`.
 fn fit_predict(formula: &str) -> (Vec<f64>, usize) {
     let data = make_dataset(N_OBS);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let mut pts = Vec::new();
     for i in 0..15 {
         let lat = -75.0 + 150.0 * (i as f64) / 14.0;

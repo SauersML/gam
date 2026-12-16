@@ -31,10 +31,11 @@
 //! retreat-to-incumbent must also satisfy, so they still fail if the retreat
 //! ever ships a geometry that cannot fit the helix.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::encode_recordswith_inferred_schema;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -111,22 +112,13 @@ fn training_r2(fit: &gam::StandardFitResult, data: &gam::data::EncodedDataset) -
 /// helix signal is recovered without the spatial-κ gate spuriously aborting.
 fn assert_mjs_converges_and_recovers(d: usize, seed: u64) {
     let data = helix_dataset(d, seed);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
 
     let axes: Vec<String> = (0..d).map(|k| format!("x{k}")).collect();
     let formula = format!("v ~ mjs({}, centers=32)", axes.join(","));
 
     // Before the fix this returned `Err(RemlOptimizationFailed("spatial kappa
     // optimization made REML score worse (... -> ...)"))`.
-    let result = fit_from_formula(&formula, &data, &cfg).unwrap_or_else(|e| {
-        panic!("{d}-D measure-jet fit must converge, not abort on a spurious score-worse gate: {e}")
-    });
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard fit result");
-    };
+    let fit = fit_standard(&formula, &data, &config("gaussian"));
 
     let r2 = training_r2(&fit, &data);
     assert!(

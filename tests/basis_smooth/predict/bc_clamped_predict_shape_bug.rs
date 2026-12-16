@@ -16,12 +16,10 @@
 //! See `bc_predict_dimension_invariants.rs` for broader BC-variant
 //! dimension coverage.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, fit_standard};
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -41,23 +39,9 @@ fn bspline_bc_clamped_predict_at_new_points_succeeds() {
         .map(|t| (2.0 * std::f64::consts::PI * t).sin() + noise.sample(&mut rng))
         .collect();
 
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let data = dataset(&[("x", &x), ("y", &y)]);
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, bc=clamped)", &data, &cfg)
-        .expect("BC clamped fit should succeed");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
+    let fit = fit_standard("y ~ s(x, bc=clamped)", &data, &config("gaussian"));
 
     // Predict at 50 new uniform points.
     let n_test = 50;

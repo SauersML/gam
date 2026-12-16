@@ -1,12 +1,11 @@
 //! Batched cycles 51-54: sphere fit robustness across edge cases.
 //! Each test is short; we co-locate them to amortise compile time.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -33,14 +32,7 @@ fn make_dataset(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
 }
 
 fn fit_pred(formula: &str, data: gam::data::EncodedDataset) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let mut pts = Vec::new();
     for i in 0..10 {
         let lat = -70.0 + 140.0 * (i as f64) / 9.0;

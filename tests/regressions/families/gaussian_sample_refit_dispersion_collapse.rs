@@ -10,14 +10,13 @@
 //! training fit: passing fewer prediction rows cannot make the coefficient
 //! posterior tighter.
 
+use crate::common::fit_standard;
 use gam::hmc::NutsConfig;
-use gam::inference::model::{
-    FittedFamily, FittedModel, FittedModelPayload, ModelKind,
-};
+use gam::inference::model::{FittedFamily, FittedModel, FittedModelPayload, ModelKind};
 use gam::sample::sample_saved_model;
 use gam::smooth::{build_term_collection_design, freeze_term_collection_from_design};
 use gam::types::{LikelihoodSpec, StandardLink};
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
+use gam::{FitConfig, init_parallelism, load_csvwith_inferred_schema};
 use ndarray::{Array2, s};
 use std::io::Write;
 
@@ -55,10 +54,7 @@ fn saved_standard_gaussian_model(
     ds: &gam::inference::data::EncodedDataset,
 ) -> (FittedModel, usize) {
     let cfg = FitConfig::default();
-    let result = fit_from_formula(formula, ds, &cfg).expect("fit full Gaussian model");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian identity fit");
-    };
+    let fit = fit_standard(formula, ds, &cfg);
 
     let design = build_term_collection_design(ds.values.view(), &fit.resolvedspec)
         .expect("rebuild full training design");

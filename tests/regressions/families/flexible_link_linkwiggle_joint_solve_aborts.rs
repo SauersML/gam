@@ -17,26 +17,15 @@
 //! spline essentially flat — the easiest case) plus a parametric-mean case where
 //! the link warp is genuinely non-redundant with the mean term.
 
-use csv::StringRecord;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use crate::common::{config, dataset};
+use gam::{FitResult, fit_from_formula};
 use gam_math::probability::normal_cdf;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Uniform};
 
 fn encode(x: &[f64], y: &[f64]) -> gam::inference::data::EncodedDataset {
-    let headers: Vec<String> = ["y", "x"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..x.len())
-        .map(|i| StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
-}
-
-fn binomial_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("binomial".to_string()),
-        ..FitConfig::default()
-    }
+    dataset(&[("y", y), ("x", x)])
 }
 
 fn in_sample_deviance(fit: &FitResult) -> f64 {
@@ -58,7 +47,7 @@ fn assert_wiggle_engages_or_fails_loud(
     formula_base: &str,
     ds: &gam::inference::data::EncodedDataset,
 ) {
-    let cfg = binomial_cfg();
+    let cfg = config("binomial");
 
     let baseline = fit_from_formula(formula_base, ds, &cfg)
         .unwrap_or_else(|e| panic!("flexible(probit) baseline must fit ({formula_base}): {e:?}"));

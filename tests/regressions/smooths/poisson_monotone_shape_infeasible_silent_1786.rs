@@ -39,6 +39,7 @@
 //! kept as a regression anchor: the shape-constraint machinery itself is
 //! correct, so the Gaussian fit must honor the constraint exactly.
 
+use crate::common::config;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
@@ -228,17 +229,13 @@ fn poisson_low_count_monotone_increasing_fits_and_is_feasible_1786() {
         y.len()
     );
 
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
 
     // Contract: the well-posed constrained fit succeeds and is non-decreasing.
     assert_fits_monotone(fit_formula(
         "y ~ s(x, shape=monotone_increasing)",
         &x,
         &y,
-        &cfg,
+        &config("poisson"),
     ));
 }
 
@@ -259,16 +256,12 @@ fn poisson_binding_hump_monotone_increasing_fits_and_is_feasible_1786() {
         y.len()
     );
 
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
 
     assert_fits_monotone(fit_formula(
         "y ~ s(x, k=15, shape=monotone_increasing)",
         &x,
         &y,
-        &cfg,
+        &config("poisson"),
     ));
 }
 

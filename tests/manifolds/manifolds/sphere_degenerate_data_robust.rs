@@ -2,12 +2,11 @@
 //! single-longitude band, polar-only. The fit must produce finite
 //! bounded predictions (does not have to be accurate where extrapolating).
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -20,15 +19,7 @@ fn predict_bounded(
     probes: Vec<(f64, f64)>,
     bound: f64,
 ) {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("fit failed for `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let n = probes.len();
     let mut m = Array2::<f64>::zeros((n, 3));
     for (i, (lat, lon)) in probes.iter().enumerate() {

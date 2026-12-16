@@ -1,12 +1,8 @@
 //! Batched cycles 75-78: rare sphere option combinations.
 
+use crate::common::{config, eta_at, fit_standard};
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -48,21 +44,8 @@ fn fit_predict(
     lats: &[f64],
     lons: &[f64],
 ) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
-    let mut m = Array2::<f64>::zeros((lats.len(), 3));
-    for i in 0..lats.len() {
-        m[[i, 0]] = lats[i];
-        m[[i, 1]] = lons[i];
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec).expect("design");
-    design.design.apply(&fit.fit.beta).to_vec()
+    let fit = fit_standard(formula, &data, &config("gaussian"));
+    eta_at(&fit, 3, &[(0, lats), (1, &lons[..lats.len()])])
 }
 
 /// Cycle 75: sphere with radians=true input.

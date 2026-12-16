@@ -24,10 +24,9 @@
 //! at the single final, reported accept-fit. This mirrors the sibling
 //! Negative-Binomial-theta (#1082) and Tweedie-phi (#1477) lambda-search freezes.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Gamma, Uniform};
@@ -71,16 +70,8 @@ fn gamma_te_2d_outer_loop_converges_1074() {
     init_parallelism();
     let (headers, rows) = synthetic_gamma_records(300, 20260602);
     let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode gamma dataset");
-    let cfg = FitConfig {
-        family: Some("Gamma".to_string()),
-        ..FitConfig::default()
-    };
 
-    let result = fit_from_formula("y ~ te(x, z, k=7)", &ds, &cfg).expect("gam gamma te fit");
-
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for Gamma te(x, z)");
-    };
+    let fit = fit_standard("y ~ te(x, z, k=7)", &ds, &config("Gamma"));
 
     let edf = fit.fit.edf_total().unwrap_or(f64::NAN);
     eprintln!(
@@ -147,19 +138,10 @@ fn gamma_single_smooth_outer_loop_converges_from_cold_start_2361() {
     let headers = ["x", "y"].into_iter().map(String::from).collect();
     let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode gamma dataset");
 
-    let cfg = FitConfig {
-        family: Some("gamma".to_string()),
-        ..FitConfig::default()
-    };
 
     // Pre-fix on a cold machine this call FAILS outright: the outer loop burns
     // its whole 200-iteration budget and returns RemlDidNotConverge.
-    let result = fit_from_formula("y ~ s(x)", &ds, &cfg)
-        .expect("#2361: plain single-smooth Gamma fit must certify a stationary outer optimum");
-
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for Gamma s(x)");
-    };
+    let fit = fit_standard("y ~ s(x)", &ds, &config("gamma"));
 
     let phi_hat = fit
         .fit

@@ -21,11 +21,10 @@
 //! misses its co-located bending block; a regression that collapsed or dropped
 //! levels would fail the ≥2-per-level-terms premise.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::basis::PenaltySource;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use gam::faer_ndarray::FaerEigh;
 use faer::Side;
 use ndarray::Array2;
@@ -79,15 +78,7 @@ fn support(m: &Array2<f64>) -> (usize, usize) {
 fn factor_by_double_penalty_ridge_is_per_level_in_constrained_chart() {
     init_parallelism();
     let data = three_group_dataset();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(&format!("y ~ s(x, by=g, k={K})"), &data, &cfg)
-        .expect("by-factor double-penalty fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian fit");
-    };
+    let fit = fit_standard(&format!("y ~ s(x, by=g, k={K})"), &data, &config("gaussian"));
 
     // #1981 changed a factor-`by` smooth from ONE term carrying per-level
     // coefficient blocks to a SEPARATE per-level smooth term (term_builder.rs,

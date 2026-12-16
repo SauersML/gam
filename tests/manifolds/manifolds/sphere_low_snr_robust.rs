@@ -2,12 +2,11 @@
 //! must choose a large λ and produce a nearly flat fit (not overfit the
 //! noise).
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -36,15 +35,7 @@ fn make_low_snr_dataset(n: usize, sigma: f64) -> gam::data::EncodedDataset {
 
 fn pred_stats(formula: &str, sigma: f64) -> (f64, f64, f64) {
     let data = make_low_snr_dataset(500, sigma);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("fit failed for `{formula}` σ={sigma}: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!()
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
     let mut pts = Vec::new();
     for i in 0..15 {
         let lat = -70.0 + 140.0 * (i as f64) / 14.0;

@@ -15,10 +15,9 @@
 //! RNG-free and deterministic (fixed-seed splitmix64 → Box-Muller → Marsaglia-
 //! Tsang gamma → beta sampler).
 
+use crate::common::{config, dataset, fit_standard};
 use gam::test_support::rng::TestRng;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 
 use gam_math::special::logistic;
 const N: usize = 6000;
@@ -49,22 +48,9 @@ fn make_dataset() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 fn beta_smooth_plus_parametric_recovers_slope_and_precision() {
     init_parallelism();
     let (y, x1, x2) = make_dataset();
-    let headers = vec!["y".to_string(), "x1".to_string(), "x2".to_string()];
-    let rows: Vec<csv::StringRecord> = (0..N)
-        .map(|i| {
-            csv::StringRecord::from(vec![y[i].to_string(), x1[i].to_string(), x2[i].to_string()])
-        })
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode beta dataset");
+    let ds = dataset(&[("y", &y), ("x1", &x1), ("x2", &x2)]);
 
-    let cfg = FitConfig {
-        family: Some("beta".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ x1 + s(x2)", &ds, &cfg).expect("beta smooth fit succeeds");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for the beta family");
-    };
+    let fit = fit_standard("y ~ x1 + s(x2)", &ds, &config("beta"));
     assert!(
         fit.fit.beta.iter().all(|b| b.is_finite()),
         "beta coefficients must be finite"

@@ -3,11 +3,12 @@
 //! statistic of its own posterior, at a Bonferroni share of a stated
 //! family-wise size.
 
+use crate::common::config;
 use super::sphere_both_kernels_fit_smooth_truth::make_dataset;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::calibration::{AcrossFunctionCoverage, audit_across_function_coverage};
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
+use gam::{FitResult, fit_from_formula, init_parallelism};
 use ndarray::{Array1, Array2};
 
 /// Family-wise upper-tail size of each sweep's coverage gates.
@@ -22,11 +23,8 @@ struct SweepFit {
 
 fn run(formula: &str, alpha: f64) -> Result<SweepFit, String> {
     let data = make_dataset(400);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg).map_err(|e| format!("fit: {e}"))?;
+    let result = fit_from_formula(formula, &data, &config("gaussian"))
+        .map_err(|e| format!("fit: {e}"))?;
     let FitResult::Standard(fit) = result else {
         return Err("non-standard".into());
     };
@@ -185,13 +183,9 @@ fn sphere_harmonic_penalty_order_sweep() {
 fn sphere_invalid_penalty_order_rejected_cleanly() {
     init_parallelism();
     let data = make_dataset(100);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     for bad_m in [0usize, 5, 10, 99] {
         let formula = format!("y ~ sphere(lat, lon, k=20, penalty_order={bad_m})");
-        let r = fit_from_formula(&formula, &data, &cfg);
+        let r = fit_from_formula(&formula, &data, &config("gaussian"));
         match r {
             Ok(_) => panic!("m={bad_m} must be rejected (valid range is 1..=4)"),
             Err(e) => {

@@ -9,8 +9,8 @@
 //! The data are the heteroscedastic-truth draws of the expectile band coverage
 //! quality test, `simulate(1001)`.
 
-use csv::StringRecord;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use crate::common::dataset;
+use gam::{FitConfig, FitResult, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -31,13 +31,7 @@ fn simulate(seed: u64) -> (Vec<f64>, Vec<f64>) {
 }
 
 fn encode(x: &[f64], y: &[f64]) -> gam::data::EncodedDataset {
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows = x
-        .iter()
-        .zip(y)
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode expectile data")
+    dataset(&[("x", x), ("y", y)])
 }
 
 #[test]

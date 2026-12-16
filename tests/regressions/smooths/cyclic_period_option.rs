@@ -20,14 +20,10 @@
 //! domain origin defaults to the data minimum) and the `period_start=0` form
 //! describe the *same* domain `[0, 2π)` and must produce bitwise-identical fits.
 
+use crate::common::{config, eta_at, fit_standard};
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::max_abs_diff;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
@@ -56,22 +52,8 @@ fn partial_period_dataset(n: usize) -> gam::data::EncodedDataset {
 fn fit_predict(formula: &str, probes: &[f64]) -> Vec<f64> {
     init_parallelism();
     let data = partial_period_dataset(120);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, &data, &cfg)
-        .unwrap_or_else(|e| panic!("fit failed for `{formula}`: {e}"));
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard Gaussian fit for `{formula}`");
-    };
-    let mut m = Array2::<f64>::zeros((probes.len(), 2));
-    for (i, &x) in probes.iter().enumerate() {
-        m[[i, 0]] = x;
-    }
-    let design = build_term_collection_design(m.view(), &fit.resolvedspec)
-        .unwrap_or_else(|e| panic!("rebuild design for `{formula}`: {e}"));
-    design.design.apply(&fit.fit.beta).to_vec()
+    let fit = fit_standard(formula, &data, &config("gaussian"));
+    eta_at(&fit, 2, &[(0, probes)])
 }
 
 /// A dense grid over the full declared period plus the wrap point, used both
@@ -183,14 +165,10 @@ fn cyclic_declared_period_wraps_at_seam() {
 fn cyclic_unparseable_endpoint_is_hard_error() {
     init_parallelism();
     let data = partial_period_dataset(60);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     let err = match fit_from_formula(
         "y ~ cyclic(theta, period_start=0, period_end=banana)",
         &data,
-        &cfg,
+        &config("gaussian"),
     ) {
         Ok(_) => panic!("an unparseable period_end must be rejected, not silently dropped"),
         Err(e) => e,
@@ -208,11 +186,11 @@ fn cyclic_unparseable_endpoint_is_hard_error() {
 fn cyclic_rejects_unknown_option() {
     init_parallelism();
     let data = partial_period_dataset(60);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let err = match fit_from_formula("y ~ cyclic(theta, perdiod=2*pi)", &data, &cfg) {
+    let err = match fit_from_formula(
+        "y ~ cyclic(theta, perdiod=2*pi)",
+        &data,
+        &config("gaussian"),
+    ) {
         Ok(_) => panic!("a misspelled option must be rejected by the cyclic arm"),
         Err(e) => e,
     };

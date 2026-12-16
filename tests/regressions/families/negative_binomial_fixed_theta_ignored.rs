@@ -31,11 +31,10 @@
 //! Today both fits ignore the knob and record the same data-driven theta_hat, so
 //! both assertions fail. When fixed-theta is honoured they pass unchanged.
 
+use crate::common::fit_standard;
 use csv::StringRecord;
 use gam::types::ResponseFamily;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Gamma, Poisson, Uniform};
@@ -67,11 +66,7 @@ fn fit_with_fixed_theta(x: &[f64], y: &[i64], fixed_theta: f64) -> f64 {
         negative_binomial_theta: Some(fixed_theta),
         ..FitConfig::default()
     };
-    let FitResult::Standard(fit) =
-        fit_from_formula("y ~ x", &ds, &cfg).expect("gam negbin fit should succeed")
-    else {
-        panic!("negative-binomial GLM should produce a Standard fit");
-    };
+    let fit = fit_standard("y ~ x", &ds, &cfg);
 
     let scale_theta = fit
         .fit

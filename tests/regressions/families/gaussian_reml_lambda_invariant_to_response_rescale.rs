@@ -26,10 +26,9 @@
 //! The fix makes the floor a fixed *fraction* of the weighted null deviance
 //! `D₀ ∝ a²`, restoring the exact `λ̂` / EDF / σ̂ scaling tested here.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -56,14 +55,7 @@ pub(crate) fn dataset_with_scale(a: f64, n: usize) -> gam::data::EncodedDataset 
 
 /// Fit `y ~ s(x)` (Gaussian REML) and return `(λ̂, σ̂)`.
 fn fit_lambdas_and_sigma(a: f64, n: usize) -> (Vec<f64>, f64) {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x)", &dataset_with_scale(a, n), &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian fit");
-    };
+    let fit = fit_standard("y ~ s(x)", &dataset_with_scale(a, n), &config("gaussian"));
     (fit.fit.lambdas.to_vec(), fit.fit.standard_deviation)
 }
 

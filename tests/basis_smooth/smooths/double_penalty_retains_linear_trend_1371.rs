@@ -20,10 +20,9 @@
 //! the lower-level term-collection path in
 //! `double_penalty_edf_inflation_repro_1266.rs` does not reproduce it.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -72,10 +71,6 @@ fn fitted_slope(fit: &FitResult, xs: &[f64]) -> (f64, f64) {
 #[test]
 fn double_penalty_retains_linear_trend_1371() {
     init_parallelism();
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
     // Pre-fix this collapsed on ~5/16 of these seeds at σ=0.15 (slope EXACTLY 0,
     // EDF = 1). The fix must restore slope ≈ 3 on EVERY seed.
     let n = 800usize;
@@ -84,7 +79,7 @@ fn double_penalty_retains_linear_trend_1371() {
     let mut worst_slope_err = 0.0_f64;
     for seed in 7000u64..7016 {
         let (data, xs) = linear_trend_dataset(seed, n, sd);
-        let fit = fit_from_formula("y ~ s(x)", &data, &cfg).expect("gam fit");
+        let fit = fit_from_formula("y ~ s(x)", &data, &config("gaussian")).expect("gam fit");
         let (slope, edf) = fitted_slope(&fit, &xs);
         eprintln!("[1371] seed={seed} slope={slope:.4} edf={edf:.4}");
         if slope.abs() < 0.5 {

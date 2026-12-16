@@ -20,10 +20,9 @@
 //! (dense cluster alone) is well-posed and fits; adding the leverage spike must
 //! still fit and return finite coefficients.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 
 fn encode_columns(headers: &[&str], columns: &[&[f64]]) -> gam::data::EncodedDataset {
     let n = columns[0].len();
@@ -43,11 +42,7 @@ fn signal(x: f64, i: usize) -> f64 {
 
 fn fit_gaussian_smooth(x: &[f64], y: &[f64]) -> Result<(), String> {
     let ds = encode_columns(&["x", "y"], &[x, y]);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    match fit_from_formula("y ~ s(x)", &ds, &cfg) {
+    match fit_from_formula("y ~ s(x)", &ds, &config("gaussian")) {
         Ok(FitResult::Standard(fit)) => {
             if fit.fit.beta.iter().all(|b| b.is_finite()) {
                 Ok(())

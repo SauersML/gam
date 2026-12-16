@@ -22,10 +22,8 @@
 //! predicts both at the issue's grid, and asserts the mirror curves agree to
 //! `< 1e-3` (well below the ~0.076 observed defect, well above reorder noise).
 
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
-use ndarray::Array2;
+use crate::common::{config, eta_at, fit_standard};
+use gam::{init_parallelism, load_csvwith_inferred_schema};
 use std::path::PathBuf;
 
 /// Load one of the committed numpy `RandomState(seed)` fixtures as (x, y).
@@ -65,22 +63,9 @@ fn fit_and_predict(x: &[f64], y: &[f64], grid: &[f64], tag: &str) -> (Vec<f64>, 
     let x_idx = col["x"];
     let n_cols = ds.headers.len();
 
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x, bs='ps')", &ds, &cfg).expect("gam p-spline fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for a gaussian p-spline smooth");
-    };
+    let fit = fit_standard("y ~ s(x, bs='ps')", &ds, &config("gaussian"));
 
-    let mut grid_design = Array2::<f64>::zeros((grid.len(), n_cols));
-    for (i, &g) in grid.iter().enumerate() {
-        grid_design[[i, x_idx]] = g;
-    }
-    let design = build_term_collection_design(grid_design.view(), &fit.resolvedspec)
-        .expect("rebuild design on grid");
-    let pred: Vec<f64> = design.design.apply(&fit.fit.beta).to_vec();
+    let pred = eta_at(&fit, n_cols, &[(x_idx, grid)]);
     let lambdas: Vec<f64> = fit.fit.lambdas.to_vec();
     (pred, lambdas)
 }

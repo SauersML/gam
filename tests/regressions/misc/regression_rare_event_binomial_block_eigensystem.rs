@@ -28,8 +28,9 @@
 //! without a smoothing-corrected covariance because `Δ_b` had no ρ-Hessian.
 //! The two-smooth model is included because it is the minimal failing cell.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -79,10 +80,6 @@ fn rare_event_binomial_on_raw_covariates_fits() {
     // Registers the Laplace marginal corrector; without it the #784 correction
     // declines before its diagnostic and the continuation is never exercised.
     init_parallelism();
-    let config = FitConfig {
-        family: Some("binomial-logit".to_string()),
-        ..FitConfig::default()
-    };
     const FACTOR_MODEL: &str = "y ~ factor(student) + s(balance) + s(income)";
     const ADDITIVE_MODEL: &str = "y ~ s(balance) + s(income)";
     for (seed, formula) in [
@@ -103,7 +100,8 @@ fn rare_event_binomial_on_raw_covariates_fits() {
             (0.01..0.06).contains(&prevalence),
             "seed {seed}: the fixture is a rare-event cell, prevalence {prevalence:.3}"
         );
-        let fit = gam::fit_from_formula(formula, &data, &config).unwrap_or_else(|error| {
+        let fit = gam::fit_from_formula(formula, &data, &config("binomial-logit"))
+            .unwrap_or_else(|error| {
             panic!(
                 "seed {seed} `{formula}` (prevalence {prevalence:.3}) must fit. A search \
                  whose criterion carries the #784 correction can only certify when the \

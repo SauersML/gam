@@ -19,12 +19,11 @@
 //! fitted/resolved spec. They assert the prediction-design builds, returns
 //! finite values, and recovers the generating surface.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array2;
 
 const TWO_PI: f64 = std::f64::consts::TAU;
@@ -48,13 +47,6 @@ fn encode_xyz(rows_xyz: &[(f64, f64, f64)]) -> gam::data::EncodedDataset {
     encode_recordswith_inferred_schema(headers, rows).expect("encode dataset")
 }
 
-fn gaussian_cfg() -> FitConfig {
-    FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    }
-}
-
 /// Singly-periodic margin: `s(theta, h, periodic=[0], ...)`.
 #[test]
 fn tensor_periodic_margin_predict_recovers_cylinder_surface() {
@@ -74,10 +66,7 @@ fn tensor_periodic_margin_predict_recovers_cylinder_surface() {
     let data = encode_xyz(&training);
 
     let formula = "y ~ s(theta, h, periodic=[0], period=[2*pi, None], k=6)";
-    let result = fit_from_formula(formula, &data, &gaussian_cfg()).expect("periodic tensor fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
 
     // Predict at interior points (including theta values that exercise the
     // periodic wrap, e.g. near and across the 0/2pi seam).
@@ -139,11 +128,7 @@ fn tensor_doubly_periodic_margin_predict_recovers_torus_surface() {
     let data = encode_xyz(&training);
 
     let formula = "y ~ s(theta, h, periodic=[0,1], period=[2*pi, 2*pi], k=6)";
-    let result =
-        fit_from_formula(formula, &data, &gaussian_cfg()).expect("doubly-periodic tensor fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit");
-    };
+    let fit = fit_standard(formula, &data, &config("gaussian"));
 
     let test_pts = [
         (0.0, 0.0),
