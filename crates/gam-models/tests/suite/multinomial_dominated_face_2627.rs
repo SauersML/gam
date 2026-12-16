@@ -1,6 +1,6 @@
 //! One start of the search for the smoothing parameters stopped at once on a face of their box,
-//! where all effects are gone. Its criterion was 315, and another start had come down to 231 without a
-//! certificate. The face was published (#561, #2627).
+//! where all effects are gone. Its criterion was 315, and another start had come down to 231
+//! without a certificate. The face was published (#561, #2627).
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
