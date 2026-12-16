@@ -3494,6 +3494,48 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
     assert!(sd > 0.5 * count && sd < 3.0 * count, "the unseen mark's count is {count} ± {sd}");
 }
 
+/// A covariate level at which nobody had an event, under a term no penalty reaches.
+///
+/// The two levels share no coefficient but the intercept, so the likelihood sends the
+/// effect to minus infinity. Jeffreys' prior counts half an event at the empty level:
+/// the fitted rate there is `1/(2E₁)`, and the other level keeps its own events over
+/// its exposure to within that half event.
+#[test]
+fn a_level_without_events_is_fitted_at_half_an_event() {
+    install_diagnostic_logger();
+    let mut cohort = competing_risks_cohort(66);
+    let (mut events, mut exposure) = ([0.0; 2], [0.0; 2]);
+    for (at, subject) in cohort.subjects.iter_mut().enumerate() {
+        let level = at % 2;
+        for segment in &subject.segments {
+            cohort.covariates[[segment.row, 0]] = level as f64;
+        }
+        subject.events.retain(|event| level == 0 || event.mark != 2);
+        events[level] += subject.events.iter().filter(|event| event.mark == 2).count() as f64;
+        exposure[level] += subject.exit - subject.entry;
+    }
+    let formula = "linear(x, double_penalty=false)";
+    let fit = fit_event_history_formulas(&mut cohort, &[formula], BlockwiseFitOptions::default(), None).expect("fit");
+    let predictor = predictor_of(&fit, &cohort);
+    let beta = fit.mark_coefficients(2).to_vec();
+    let fitted = predictor.baseline_rates(array![[0.0, 1.0], [1.0, 1.0]].view(), 0).expect("baseline rates");
+    let counted = [fitted[[0, 2]] * exposure[0], fitted[[1, 2]] * exposure[1]];
+    emit(&format!("[empty level] rank {}, {events:?} events: coefficients {beta:?}, mean rates {counted:?} over the exposures", fit.rank()));
+    assert!(beta.iter().all(|b| b.abs() < 20.0), "a coefficient ran away: {beta:?}");
+    assert!((counted[0] - events[0]).abs() < events[0].sqrt(), "the full level: {} for {} events", counted[0], events[0]);
+    assert!(counted[1] > 0.2 && counted[1] < 1.5, "the empty level: {} events", counted[1]);
+    let f = predictor
+        .population_forecast(&PopulationForecastRequest {
+            start: 0.0,
+            horizons: &[1.0],
+            future: &[FutureSegment { start: 0.0, covariates: vec![1.0] }],
+            stratum: 0,
+        })
+        .expect("forecast");
+    let (count, sd) = (f.expected_counts[[0, 2]], f.expected_count_sds[[0, 2]]);
+    assert!(count > 0.0 && sd > 0.5 * count && sd < 3.0 * count, "the empty level's count is {count} ± {sd}");
+}
+
 /// A rare mark's forecast has the mean of the rate's own posterior, which is
 /// not Gaussian on the log scale.
 ///
