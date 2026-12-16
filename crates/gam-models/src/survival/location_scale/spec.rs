@@ -833,6 +833,7 @@ pub fn survival_fit_from_parts(
         constraint_kkt: None,
         artifacts: crate::model_types::FitArtifacts {
             pirls: None,
+            posterior_center: Default::default(),
             null_space_logdet: None,
             null_space_dim: None,
             null_deviance: None,

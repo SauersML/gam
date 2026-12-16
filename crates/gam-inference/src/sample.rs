@@ -355,7 +355,10 @@ pub(crate) fn laplace_gaussian_fallback(
     // draws the caller never asked for.
     validate_nuts_config(cfg).map_err(String::from)?;
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    let mode = fit.beta.clone();
+    let mut mode = fit.beta.clone();
+    if let Some(shift) = fit.posterior_shift().map_err(|error| error.to_string())? {
+        mode += shift;
+    }
     let p = mode.len();
     if p == 0 {
         return Err(format!(
