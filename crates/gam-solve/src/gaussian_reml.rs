@@ -10,7 +10,7 @@ use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 use gam_problem::StationarityStandard;
 use gam_terms::construction::CanonicalPenalty;
 use gam_terms::smooth::BlockwisePenalty;
-use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use opt::{DecrementBands, ObjectiveEvalError, SecondOrderSample};
 
 const EIGEN_REL_TOL: f64 = 1.0e-10;
@@ -3346,88 +3346,6 @@ fn dense_xt_diag_x(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Array2<f64
     fast_xt_diag_x(&x, &w)
 }
 
-/// Build eigen caches for K problems that share the same penalty matrix in a
-/// single phased pipeline. X'WX construction is batched by the caller; each
-/// cache then uses the same Cholesky/eigendecomposition implementation as the
-/// single-fit path.
-pub fn build_gaussian_reml_eigen_cache_batched(
-    xtwx_matrices: Vec<Array2<f64>>,
-    penalty: ArrayView2<'_, f64>,
-    nullspace_dim: Option<usize>,
-) -> Vec<Result<GaussianRemlEigenCache, EstimationError>> {
-    let penalty_owned = canonicalize_penalty(penalty);
-    let penalty = penalty_owned.view();
-    let k = xtwx_matrices.len();
-    if k == 0 {
-        return Vec::new();
-    }
-    let fingerprints: Vec<u64> = xtwx_matrices.iter().map(array2_bits_fingerprint).collect();
-
-    let p = xtwx_matrices[0].nrows();
-    let uniform_square = p > 0 && xtwx_matrices.iter().all(|matrix| matrix.dim() == (p, p));
-    if uniform_square && k > 1 {
-        let mut lower_matrices = xtwx_matrices.clone();
-        // A `NotPositiveDefinite` batch verdict falls to the per-block path so
-        // each block gets its own definiteness verdict instead of one block
-        // failing every other block.
-        if gam_gpu::try_cholesky_batched_lower_inplace(&mut lower_matrices)
-            == Some(gam_gpu::CholeskyVerdict::Factored)
-        {
-            // The batched penalty transform is an optional accelerator. On
-            // failure we must NOT fabricate an empty Vec (indexing it per-block
-            // would silently drop the transform for every block and could index
-            // out of range) — instead route every block through the same
-            // no-GPU-transform path used when the batched transform is
-            // unavailable, which recomputes the whitened penalty on CPU from the
-            // already-valid Cholesky factor `lower`.
-            let transforms = batched_whitened_penalty_transforms(&lower_matrices, penalty);
-            return lower_matrices
-                .into_iter()
-                .enumerate()
-                .map(|(b, lower)| {
-                    let precomputed_transform = transforms.as_ref().map(|t| t[b].clone());
-                    gaussian_reml_eigen_cache_from_lower_with_transform(
-                        lower,
-                        penalty,
-                        nullspace_dim,
-                        fingerprints[b],
-                        precomputed_transform,
-                    )
-                })
-                .collect();
-        }
-    }
-
-    xtwx_matrices.into_iter()
-        .map(|xtwx| gaussian_reml_eigen_cache_from_xtwx(xtwx, penalty, nullspace_dim))
-        .collect()
-}
-
-fn batched_whitened_penalty_transforms(
-    lowers: &[Array2<f64>],
-    penalty: ArrayView2<'_, f64>,
-) -> Option<Vec<Array2<f64>>> {
-    let first = lowers.first()?;
-    let p = first.nrows();
-    if p == 0 || first.ncols() != p || lowers.iter().any(|lower| lower.dim() != (p, p)) {
-        return None;
-    }
-    let mut linv_stack = Array3::<f64>::zeros((lowers.len(), p, p));
-    for (idx, lower) in lowers.iter().enumerate() {
-        let l_inv = invert_lower_triangular(lower).ok()?;
-        linv_stack.slice_mut(s![idx, .., ..]).assign(&l_inv);
-    }
-    let penalty_in_metric = gam_gpu::try_fast_ab_broadcast_b_batched(linv_stack.view(), penalty)?;
-    let transformed =
-        gam_gpu::try_fast_abt_strided_batched(penalty_in_metric.view(), linv_stack.view())?;
-    Some(
-        transformed
-            .axis_iter(Axis(0))
-            .map(|matrix| matrix.to_owned())
-            .collect(),
-    )
-}
-
 /// Householder QR `W½X = Q·R` of the weighted design, with the row signs `D` that give
 /// `D·R` a positive diagonal. `D·R` is the Cholesky factor of `XᵀWX` the cache is built
 /// on, so `Q·D` is the orthonormal basis its `coefficient_basis = (D·R)⁻¹·V` speaks in.
@@ -3769,43 +3687,12 @@ fn gaussian_reml_weights(
     }
 }
 
-fn gaussian_reml_eigen_cache_from_xtwx(
-    xtwx: Array2<f64>,
-    penalty: ArrayView2<'_, f64>,
-    nullspace_dim: Option<usize>,
-) -> Result<GaussianRemlEigenCache, EstimationError> {
-    let xtwx_fingerprint = array2_bits_fingerprint(&xtwx);
-    let lower = gaussian_reml_cholesky_lower(xtwx)?;
-    gaussian_reml_eigen_cache_from_lower(lower, penalty, nullspace_dim, xtwx_fingerprint)
-}
-
-/// Cache-build entry point for callers that have already computed `L =
-/// chol(X'WX, lower)`. Used by the batched K-way fit path so a single
-/// `cusolverDnDpotrfBatched` call factors all K matrices, then each cache
-/// finishes per-fit without re-doing the Cholesky.
+/// The cache of a design whose weighted Gram is `L·Lᵀ` with `L = lower`.
 pub(crate) fn gaussian_reml_eigen_cache_from_lower(
     lower: Array2<f64>,
     penalty: ArrayView2<'_, f64>,
     nullspace_dim: Option<usize>,
     xtwx_fingerprint: u64,
-) -> Result<GaussianRemlEigenCache, EstimationError> {
-    gaussian_reml_eigen_cache_from_lower_with_transform(
-        lower,
-        penalty,
-        nullspace_dim,
-        xtwx_fingerprint,
-        None,
-    )
-}
-
-/// Cache-build variant that accepts a pre-computed whitened penalty
-/// `L⁻¹·S·L⁻ᵀ`. Callers pass `None` to compute it from the Cholesky factor.
-fn gaussian_reml_eigen_cache_from_lower_with_transform(
-    lower: Array2<f64>,
-    penalty: ArrayView2<'_, f64>,
-    nullspace_dim: Option<usize>,
-    xtwx_fingerprint: u64,
-    precomputed_transform: Option<Array2<f64>>,
 ) -> Result<GaussianRemlEigenCache, EstimationError> {
     let p = lower.nrows();
     if lower.ncols() != p {
@@ -3827,37 +3714,26 @@ fn gaussian_reml_eigen_cache_from_lower_with_transform(
         .filter(|&&value| value > natural_tolerance)
         .count();
     let nullity = p - penalty_rank;
-    let (mut penalty_eigenvalues, eigenvectors) = match precomputed_transform {
-        Some(transformed) => transformed
-            .eigh(Side::Lower)
-            .map_err(EstimationError::EigendecompositionFailed)?,
-        None => {
-            // S = C'C. Singular values of C L^-T preserve relative accuracy
-            // without forming the ill-conditioned squared operator L^-1 S L^-T.
-            let root_transpose = Array2::from_shape_fn((p, p), |(row, col)| {
-                if col < nullity {
-                    0.0
-                } else {
-                    natural_eigenvectors[[row, col]] * natural_eigenvalues[col].sqrt()
-                }
-            });
-            let whitened_root = solve_lower_triangular_matrix(&lower, &root_transpose)?;
-            let (_, singular, vt) = whitened_root
-                .t()
-                .svd(false, true)
-                .map_err(EstimationError::EigendecompositionFailed)?;
-            let vt = vt.ok_or_else(|| {
-                EstimationError::FitResultInvariantViolated(
-                    "the whitened penalty root's SVD returned no right factor although one \
-                     was requested"
-                        .to_string(),
-                )
-            })?;
-            let values = Array1::from_shape_fn(p, |col| singular[p - 1 - col].powi(2));
-            let vectors = Array2::from_shape_fn((p, p), |(row, col)| vt[[p - 1 - col, row]]);
-            (values, vectors)
+    // S = C'C. Singular values of C L^-T preserve relative accuracy
+    // without forming the ill-conditioned squared operator L^-1 S L^-T.
+    let root_transpose = Array2::from_shape_fn((p, p), |(row, col)| {
+        if col < nullity {
+            0.0
+        } else {
+            natural_eigenvectors[[row, col]] * natural_eigenvalues[col].sqrt()
         }
-    };
+    });
+    let whitened_root = solve_lower_triangular_matrix(&lower, &root_transpose)?;
+    let (_, singular, vt) =
+        whitened_root.t().svd(false, true).map_err(EstimationError::EigendecompositionFailed)?;
+    let vt = vt.ok_or_else(|| {
+        EstimationError::FitResultInvariantViolated(
+            "the whitened penalty root's SVD returned no right factor although one was requested"
+                .to_string(),
+        )
+    })?;
+    let mut penalty_eigenvalues = Array1::from_shape_fn(p, |col| singular[p - 1 - col].powi(2));
+    let eigenvectors = Array2::from_shape_fn((p, p), |(row, col)| vt[[p - 1 - col, row]]);
     // Rank tolerance must be RELATIVE to the largest eigenvalue — never
     // floored at an absolute value. The old `.max(1.0)` clamped the
     // tolerance up whenever max|eig| < 1, classifying genuine modes as
@@ -3908,29 +3784,6 @@ fn gaussian_reml_eigen_cache_from_lower_with_transform(
         penalty_rank,
         nullity,
     })
-}
-
-fn gaussian_reml_cholesky_lower(xtwx: Array2<f64>) -> Result<Array2<f64>, EstimationError> {
-    // The cache whitens by X'WX, so X'WX itself must factor. A failed Cholesky
-    // means the unpenalized Gram is numerically singular, which is the same
-    // verdict `weighted_design_qr` reaches from the design. Adding a diagonal
-    // ridge here would build the cache of `X'WX + δI`, a different model whose
-    // `logdet_xtwx` is the log of δ (#3090), so the failure is reported.
-    let mut gpu_candidate = xtwx.clone();
-    match gam_gpu::try_cholesky_lower_inplace(&mut gpu_candidate) {
-        Some(gam_gpu::CholeskyVerdict::Factored) => return Ok(gpu_candidate),
-        Some(gam_gpu::CholeskyVerdict::NotPositiveDefinite) => {
-            return Err(EstimationError::ModelIsUnidentified {
-                context: "the unpenalized Gram X'WX is not positive definite",
-            });
-        }
-        None => {}
-    }
-    xtwx.cholesky(Side::Lower)
-        .map(|chol| chol.lower_triangular())
-        .map_err(|_| EstimationError::ModelIsUnidentified {
-            context: "the unpenalized Gram X'WX is not positive definite",
-        })
 }
 
 fn validate_gaussian_reml_eigen_cache(
@@ -5303,15 +5156,6 @@ fn evaluate_reml_profile(
     eval
 }
 
-fn invert_lower_triangular(lower: &Array2<f64>) -> Result<Array2<f64>, EstimationError> {
-    let n = lower.nrows();
-    if lower.ncols() != n {
-        crate::bail_invalid_estim!("lower-triangular solve requires a square matrix");
-    }
-    let eye = Array2::eye(n);
-    solve_lower_triangular_matrix(lower, &eye)
-}
-
 fn solve_lower_triangular_matrix(
     lower: &Array2<f64>,
     rhs: &Array2<f64>,
@@ -6536,7 +6380,7 @@ mod tests {
         rhs: &Array2<f64>,
         penalty: &Array2<f64>,
     ) -> (GaussianRemlEigenCache, Array2<f64>, Array1<f64>) {
-        let lower = gaussian_reml_cholesky_lower(gram.clone()).unwrap();
+        let lower = gram.cholesky(Side::Lower).unwrap().lower_triangular();
         let head = solve_lower_triangular_matrix(&lower, rhs).unwrap();
         let cache = gaussian_reml_eigen_cache_from_lower(
             lower,
@@ -7057,7 +6901,7 @@ mod tests {
                 let ridge = Array2::<f64>::eye(p_block) * lambda;
                 let hessian = canonicalize_penalty((&gram + &ridge).view());
                 let lower =
-                    gaussian_reml_cholesky_lower(hessian).expect("the block Hessian factors");
+                    hessian.cholesky(Side::Lower).expect("the block Hessian factors").lower_triangular();
                 let forward = solve_lower_triangular_matrix(&lower, &rhs).unwrap();
                 let beta = solve_upper_triangular_matrix(&lower.t().to_owned(), &forward).unwrap();
                 explained += (&rhs * &beta).sum();
@@ -7855,105 +7699,6 @@ mod tests {
                 fd_s
             );
         }
-    }
-
-    #[test]
-    fn batched_eigen_cache_matches_per_fit_build() {
-        // Three K=3 problems sharing the same penalty matrix. The batched
-        // pipeline must produce caches that are bit-exact identical to what
-        // the per-fit `gaussian_reml_eigen_cache_from_xtwx` builder produces,
-        // regardless of whether the GPU batched Cholesky kicks in or the
-        // helper falls through to per-fit Cholesky.
-        let xtwx_a = array![[4.0, 1.0], [1.0, 3.0]];
-        let xtwx_b = array![[2.5, -0.5], [-0.5, 1.7]];
-        let xtwx_c = array![[7.2, 0.3], [0.3, 5.1]];
-        let penalty = array![[0.0, 0.0], [0.0, 1.0]];
-
-        let batched = build_gaussian_reml_eigen_cache_batched(
-            vec![xtwx_a.clone(), xtwx_b.clone(), xtwx_c.clone()],
-            penalty.view(),
-            None,
-        );
-        assert_eq!(batched.len(), 3);
-
-        for (xtwx, batched_cache) in [&xtwx_a, &xtwx_b, &xtwx_c].into_iter().zip(batched.iter()) {
-            let single = gaussian_reml_eigen_cache_from_xtwx(xtwx.clone(), penalty.view(), None)
-                .expect("per-fit cache");
-            let batched_cache = batched_cache.as_ref().expect("batched cache");
-            assert_eq!(batched_cache.penalty_rank, single.penalty_rank);
-            assert_eq!(batched_cache.nullity, single.nullity);
-            assert_eq!(batched_cache.xtwx_fingerprint, single.xtwx_fingerprint);
-            assert_eq!(
-                batched_cache.penalty_fingerprint,
-                single.penalty_fingerprint
-            );
-            assert!((batched_cache.logdet_xtwx - single.logdet_xtwx).abs() <= 1.0e-12);
-            assert!(
-                (batched_cache.logdet_penalty_positive - single.logdet_penalty_positive).abs()
-                    <= 1.0e-12
-            );
-            for (a, b) in batched_cache
-                .penalty_eigenvalues
-                .iter()
-                .zip(single.penalty_eigenvalues.iter())
-            {
-                assert!((a - b).abs() <= 1.0e-12);
-            }
-            for ((a, b), _) in batched_cache
-                .coefficient_basis
-                .iter()
-                .zip(single.coefficient_basis.iter())
-                .zip(0..)
-            {
-                assert!((a - b).abs() <= 1.0e-12);
-            }
-        }
-    }
-
-    #[test]
-    fn batched_eigen_cache_rejects_singular_gram_instead_of_ridging_it() {
-        // #3090: a Gram whose Cholesky fails used to be retried at
-        // `X'WX + δI` for a geometric δ schedule, and the cache of that
-        // different model came back as `Ok`. Its `logdet_xtwx` is then the log
-        // of the invented ridge, not of the data. The Gram-only batched path
-        // has no design to rank-reveal, so it must refuse a singular Gram
-        // rather than invent a ridge, and its well-posed siblings must be
-        // unaffected. (The design-based builder resolves an identified
-        // singular Gram exactly through the penalty pencil, #3366; with a
-        // penalty that vanishes on null(X) the design is unidentified and it
-        // refuses too.)
-        let singular = array![[1.0, 1.0], [1.0, 1.0]];
-        let regular = array![[4.0, 1.0], [1.0, 3.0]];
-        let penalty = array![[0.0, 0.0], [0.0, 1.0]];
-        let design = array![[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]];
-        let blind_penalty = array![[1.0, 1.0], [1.0, 1.0]];
-        assert!(matches!(
-            prepare_gaussian_reml(
-                design.view(), array![[1.0], [2.0], [4.0]].view(), blind_penalty.view(), None, None, None,
-            ),
-            Err(EstimationError::ModelIsUnidentified { .. })
-        ));
-
-        let batched = build_gaussian_reml_eigen_cache_batched(
-            vec![singular.clone(), regular.clone()],
-            penalty.view(),
-            None,
-        );
-        assert_eq!(batched.len(), 2);
-        match &batched[0] {
-            Err(EstimationError::ModelIsUnidentified { .. }) => {}
-            Err(other) => panic!("singular Gram gave the wrong error: {other}"),
-            Ok(cache) => panic!(
-                "singular Gram produced a cache with logdet_xtwx={:.6e}",
-                cache.logdet_xtwx
-            ),
-        }
-        let regular_cache = batched[1].as_ref().expect("regular Gram factors");
-        assert!((regular_cache.logdet_xtwx - 11.0_f64.ln()).abs() <= 1.0e-12);
-        assert!(matches!(
-            gaussian_reml_eigen_cache_from_xtwx(singular, penalty.view(), None),
-            Err(EstimationError::ModelIsUnidentified { .. })
-        ));
     }
 
     /// Deterministic linear-congruential generator (Knuth/MMIX constants) so the
@@ -9529,6 +9274,18 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
             "the disputed band's contribution {disputed_trace} does not clear the bound \
              {bound:e}; the assertion above cannot distinguish the two predicates"
         );
+    }
+
+    /// A penalty that vanishes on the null space of the design leaves it unidentified (#3090).
+    #[test]
+    fn a_design_that_the_penalty_does_not_identify_is_refused() {
+        let design = array![[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]];
+        let response = array![[1.0], [2.0], [4.0]];
+        let blind = array![[1.0, 1.0], [1.0, 1.0]];
+        assert!(matches!(
+            prepare_gaussian_reml(design.view(), response.view(), blind.view(), None, None, None),
+            Err(EstimationError::ModelIsUnidentified { .. })
+        ));
     }
 }
 
