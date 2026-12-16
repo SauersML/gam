@@ -168,7 +168,7 @@ fn gam_conditional_transformation_pit_is_calibrated_on_bone() {
     // gam does, so mlt's PIT lives on the same scale as gam's for a fair KS
     // ceiling. mlt is a baseline to match-or-beat on calibration, NOT ground
     // truth.
-    let clip_eps = gam::inference::model::TRANSFORMATION_SCORE_PIT_CLIP_EPS;
+    let clip_eps = gam::transformation_normal::CTN_SCORE_CLIP_PROBABILITY;
     let r = run_r(
         &[Column::new("t", &t), Column::new("trt", &trt)],
         &format!(

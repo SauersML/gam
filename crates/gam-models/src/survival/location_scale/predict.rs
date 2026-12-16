@@ -75,7 +75,7 @@ pub(crate) fn prediction_linear_predictors_from_parts(
                 .to_string()
         })?;
         let design =
-            survival_wiggle_basis_with_options(q0.view(), knots, degree, BasisOptions::value())?;
+            monotone_wiggle_basis_with_derivative_order(q0.view(), knots, degree, 0)?;
         if design.ncols() != betaw.len() {
             return Err(SurvivalLocationScaleError::DimensionMismatch {
                 reason: format!(
@@ -86,12 +86,7 @@ pub(crate) fn prediction_linear_predictors_from_parts(
             }
             .into());
         }
-        let basis_d1 = survival_wiggle_basis_with_options(
-            q0.view(),
-            knots,
-            degree,
-            BasisOptions::first_derivative(),
-        )?;
+        let basis_d1 = monotone_wiggle_basis_with_derivative_order(q0.view(), knots, degree, 1)?;
         let dq = Some(fast_av(&basis_d1, betaw) + 1.0);
         let etaw = fast_av(&design, betaw);
         (Some(design), dq, Some(etaw))

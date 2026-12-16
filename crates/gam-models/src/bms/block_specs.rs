@@ -2929,7 +2929,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let z = Arc::new(
         FittedLatentScoreMap {
             normalization: &saved_normalization,
-            rank_int: None,
             conditional: conditional_calibration,
             span: LatentConditioningSpan::PrimaryDesign,
         }
@@ -3629,10 +3628,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             Ok(layout)
         };
 
-    // Bernoulli marginal-slope is a multi-block family with β-dependent
-    // joint Hessian: EFS/HybridEFS fixed-point structural invariant fails,
-    // so we disable fixed-point at plan time rather than burning cycles on
-    // a stalled first attempt that silently falls back.
     let outer_policy = initial_family.outer_derivative_policy(&initial_blocks, options);
     let exact_spatial_outer_tol = kappa_options_ref.rel_tol;
     // `warm_start_from` resumes the outer search that `fit_custom_family` owns on
@@ -3660,7 +3655,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
         &setup,
         analytic_joint_gradient_available,
         analytic_joint_hessian_available,
-        true,
         Some(walk_signals),
         outer_policy,
         |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
@@ -3870,11 +3864,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 hessian: selection.result.outer_hessian.clone(),
                 mode: selection,
             })
-        },
-        |_, _, _| {
-            Err::<ExactJointEfsEvaluation<CustomFamilyJointHyperModeSelection>, _>(
-                "bernoulli marginal-slope EFS callback invoked even though fixed-point optimization is disabled for beta-dependent exact curvature".to_string().into(),
-            )
         },
         crate::marginal_slope_shared::make_beta_seed_validator(&pending_beta_seed),
     )?;

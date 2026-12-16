@@ -6,7 +6,7 @@ use survival_prediction::{
 
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
-    saved_model_summary, scan_introspection, scan_smooth_label,
+    saved_model_summary,
 };
 use gam::families::inference::summary_text::render_summary_text;
 
@@ -149,7 +149,7 @@ impl PyFittedModel {
 
     #[getter]
     fn used_device(&self) -> bool {
-        self.model.payload().used_device
+        self.model.payload().used_device()
     }
 
     /// The columns a prediction reads.
@@ -194,9 +194,8 @@ impl PyFittedModel {
     /// survival"`, `"latent survival"`, `"gaussian location-scale"`,
     /// `"transformation-normal"`, or `"standard"`.
     ///
-    /// The persisted `model_kind` field is the *coarse* [`ModelKind`] enum,
-    /// which collapses distinct model classes onto a single tag; this label is
-    /// derived from the fitted family state.
+    /// Derived from the fitted family state, as the predict payloads and the CLI
+    /// derive it.
     #[getter]
     fn predict_class_name(&self) -> String {
         prediction_model_class_label(&self.model)

@@ -207,7 +207,7 @@ fn oracle_compare(
         y,
         &unit_weights(n),
         s_lambda,
-        Some(1),
+        1,
         x_star,
         alpha,
         0.5,
@@ -334,7 +334,7 @@ fn honest_set_does_not_depend_on_the_stored_strength() {
             &y,
             &unit_weights(25),
             &(&s * scale),
-            Some(1),
+            1,
             &x_star,
             0.1,
             0.5,
@@ -369,15 +369,8 @@ fn unsupported_penalty_structures_are_refused_loudly() {
             .prediction_set(0.1)
             .expect("prediction set");
     for (count, expected) in [
-        (
-            None,
-            ConformalCertificate::Refused(ConformalRefusal::UnknownPenaltyStructure),
-        ),
-        (
-            Some(2),
-            ConformalCertificate::Refused(ConformalRefusal::MultiPenalty),
-        ),
-        (Some(0), ConformalCertificate::ExactFrozen),
+        (2, ConformalCertificate::Refused(ConformalRefusal::MultiPenalty)),
+        (0, ConformalCertificate::ExactFrozen),
     ] {
         let row = honest_full_conformal_with_uniform(
             &x,
@@ -390,9 +383,8 @@ fn unsupported_penalty_structures_are_refused_loudly() {
             0.5,
         )
         .expect("row");
-        assert_eq!(row.certificate, expected, "penalty count {count:?}");
-        assert_eq!(row.certificate.is_guaranteed(), count == Some(0));
-        assert_eq!(row.set.intervals, frozen.intervals, "penalty count {count:?}");
+        assert_eq!(row.certificate, expected, "penalty count {count}");
+        assert_eq!(row.set.intervals, frozen.intervals, "penalty count {count}");
     }
 }
 
@@ -513,7 +505,7 @@ fn exchangeability_identity(
             &y_aug.select(ndarray::Axis(0), &keep),
             &unit_weights(n),
             penalty,
-            Some(0),
+            0,
             &x_aug.row(fold).to_owned(),
             alpha,
             tie_uniform,
@@ -552,13 +544,8 @@ fn replicate(scenario: Scenario, n: usize, seed: u64) -> Result<Replicate, Strin
     let mut honest_z_cells = [0; 2];
     for (a, &alpha) in ALPHAS.iter().enumerate() {
         // K = 1: the honest map. K = 0: a fixed penalty, nothing re-selected.
-        // K = 2, and a payload without the count: refused, frozen set.
-        for (count, penalty) in [
-            (Some(1), &s_lambda),
-            (Some(0), &s),
-            (Some(2), &s_lambda),
-            (None, &s_lambda),
-        ] {
+        // K = 2: refused, frozen set.
+        for (count, penalty) in [(1, &s_lambda), (0, &s), (2, &s_lambda)] {
             // One U per test row, shared by every α and penalty class, as
             // production draws it once per row.
             let row = honest_full_conformal_with_uniform(
@@ -571,8 +558,8 @@ fn replicate(scenario: Scenario, n: usize, seed: u64) -> Result<Replicate, Strin
                 alpha,
                 tie_uniform,
             )
-            .map_err(|error| format!("α={alpha} penalty_count={count:?}: {error}"))?;
-            if count == Some(1) {
+            .map_err(|error| format!("α={alpha} penalty_count={count}: {error}"))?;
+            if count == 1 {
                 honest_extra_refits[a] = row.cost.extra_refits;
                 honest_factorizations[a] = row.cost.factorizations;
                 honest_z_cells[a] = row.cost.z_cells;
