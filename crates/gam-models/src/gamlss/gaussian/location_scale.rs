@@ -269,16 +269,7 @@ impl GaussianLocationScaleFamily {
             .map(Some)
     }
 
-    /// Assemble the joint log-likelihood gradient `g = ∇_β log L` from the SAME
-    /// per-row score the inner-solve / ψ path consumes
-    /// (`gaussian_joint_psi_firstweights.{scoremu, score_ls}`), so the analytic
-    /// joint gradient can never disagree with the derivation feeding the joint
-    /// Hessian. Those fields are the negative-log-likelihood (objective) score
-    /// w.r.t. η (`scoremu = -m`, `score_ls = κ(a−n)`); the log-likelihood
-    /// gradient is their negation contracted with the block designs,
-    /// `g = [Xμᵀ·(−scoreμ); X_lsᵀ·(−score_ls)]`. The ψ-direction inputs only
-    /// feed the drift / objective fields, not `scoremu`/`score_ls`, so passing
-    /// zero directions yields exactly the plain per-row score.
+    /// The joint log-likelihood gradient, from the rows the joint Hessian reads.
     pub(crate) fn exact_newton_joint_gradient_from_designs(
         &self,
         block_states: &[ParameterBlockState],
@@ -301,18 +292,10 @@ impl GaussianLocationScaleFamily {
             }
             .into());
         }
-        let rows = self.get_or_compute_row_scalars(etamu, eta_ls)?;
-        let zero = Array1::<f64>::zeros(n);
-        let weights = gaussian_joint_psi_firstweights(&rows, &zero, &zero);
-        let grad_eta_mu = -&weights.scoremu;
-        let grad_eta_ls = -&weights.score_ls;
-        let grad_mu = fast_atv(xmu, &grad_eta_mu);
-        let grad_ls = fast_atv(x_ls, &grad_eta_ls);
-        let gradient = gaussian_pack_joint_score(&grad_mu, &grad_ls);
-        let log_likelihood = self.log_likelihood_only(block_states)?;
+        let loss_gradient = self.likelihood_rows(block_states, 0)?.gradient(&[xmu, x_ls])?;
         Ok(ExactNewtonJointGradientEvaluation {
-            log_likelihood,
-            gradient,
+            log_likelihood: self.log_likelihood_only(block_states)?,
+            gradient: -loss_gradient,
         })
     }
 
@@ -487,12 +470,14 @@ impl ChannelRowFamily<2> for GaussianLocationScaleFamily {
     type Row = GaussianLsRow;
     const PREDICTORS: usize = 2;
 
-    /// The certified row scalars serve every order.
     fn likelihood_rows(
         &self,
         block_states: &[ParameterBlockState],
-        _: usize,
+        directions: usize,
     ) -> Result<LikelihoodRows<GaussianLsRow>, String> {
+        if directions > 2 {
+            return Err("the Gaussian location-scale row ends at its fourth derivative".to_string());
+        }
         validate_block_count::<GamlssError>("GaussianLocationScaleFamily", 2, block_states.len())?;
         let scalars = self.get_or_compute_row_scalars(
             &block_states[Self::BLOCK_MU].eta,

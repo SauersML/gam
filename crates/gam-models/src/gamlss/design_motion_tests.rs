@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! The design-motion terms of every family with likelihood rows against
 //! Richardson differences of the quantity one order below, starting from the
 //! log-likelihood; a row subsample against reweighted rows; an implicit design

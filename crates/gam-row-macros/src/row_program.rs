@@ -4863,7 +4863,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
     } = input;
 
     // The fifth derivative reads one more entry of every stack.
-    let depth = if emissions.fifth || emissions.fifth_contracted { 6 } else { 5 };
+    let depth: usize = if emissions.fifth || emissions.fifth_contracted { 6 } else { 5 };
     let mut constants = Vec::new();
     let mut constant_parameters = Vec::new();
     let mut parameter_scalars = Vec::new();
