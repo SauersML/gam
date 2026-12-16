@@ -66,7 +66,7 @@ use gam_models::family_runtime::{
     strategy_from_fit,
 };
 use gam_models::inference::model::{
-    FittedFamily, FittedModel, PredictModelClass, SavedLinkWiggleRuntime,
+    FittedModel, PredictModelClass, SavedLinkWiggleRuntime,
     binomial_location_scale_threshold_beta, gaussian_location_scale_mean_beta,
     location_scale_noise_beta,
 };
@@ -3229,7 +3229,7 @@ mod tests {
     use super::*;
     use gam_math::probability::{normal_pdf, standard_normal_quantile};
     use gam_models::bms::LatentMeasureKind;
-    use gam_models::inference::model::SavedLatentZNormalization;
+    use gam_models::inference::model::{FittedFamily, SavedLatentZNormalization};
     use gam_problem::BlockRole;
     use gam_solve::model_types::{
         FitArtifacts, FitInference, FittedBlock, FittedLinkState, SmoothingCorrectionMethod,

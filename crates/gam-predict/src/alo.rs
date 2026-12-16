@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use gam_data::EncodedDataset;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, ReparamOperator};
@@ -30,7 +30,7 @@ use gam_terms::basis::BasisOptions;
 use gam_terms::inference::formula_dsl::parse_formula;
 use gam_terms::smooth::{TermCollectionSpec, build_term_collection_design};
 use gam_terms::term_builder::resolve_role_col;
-use ndarray::{Array1, Array2, ArrayView2, s};
+use ndarray::{Array1, Array2, s};
 
 use crate::{FittedModelPredictExt, PredictInput, PredictOptions};
 
