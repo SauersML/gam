@@ -3994,6 +3994,13 @@ mod tests {
             assert!(!audit.fatal, "{}", audit.summary);
             assert_eq!(audit.blocks[0].design_range_rank, 3);
             assert!(audit.dropped_columns.is_empty());
+            // The MAP-uniqueness gate behind the audit reads the same null space.
+            crate::canonical::canonicalize_for_identifiability_with_operating_scalars(
+                &[spec.clone()],
+                &[gam_problem::CoefficientCoordinate::Spanning],
+                None,
+            )
+            .unwrap_or_else(|error| panic!("({first:e}, {second:e}): {error}"));
 
             // Removing one penalty leaves a real unidentified direction even
             // at the extreme scale. Normalization must not manufacture rank.
