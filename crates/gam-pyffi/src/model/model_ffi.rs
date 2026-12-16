@@ -4638,7 +4638,7 @@ fn gaussian_reml_fit_formula_table<'py>(
                 &formula,
                 &y_values,
                 &fit_config,
-                fisher_values.as_ref().map(|w| w.view()),
+                fisher_values,
             )
         },
         response_geometry_error_to_pyerr,
