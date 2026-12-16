@@ -262,6 +262,18 @@ fn fit_term_collection_on_realized_design(
         );
     }
     let base_fit_opts = adaptive_fit_options_base(options, design);
+    let carried_start = options
+        .start_log_strengths
+        .as_ref()
+        .filter(|start| start.len() == design.penaltyinfo.len())
+        .map(|start| {
+            start
+                .iter()
+                .zip(&design.penaltyinfo)
+                .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
+                .collect::<Vec<_>>()
+        });
+    let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
             design.design.clone(),
@@ -281,23 +293,9 @@ fn fit_term_collection_on_realized_design(
 
 fn adaptive_fit_options_base(options: &FitOptions, design: &TermCollectionDesign) -> FitOptions {
     FitOptions {
-        resource_policy: options.resource_policy.clone(),
-        latent_cloglog: options.latent_cloglog,
-        mixture_link: options.mixture_link.clone(),
-        optimize_mixture: options.optimize_mixture,
-        sas_link: options.sas_link,
-        optimize_sas: options.optimize_sas,
-        compute_inference: options.compute_inference,
-        skip_rho_posterior_inference: options.skip_rho_posterior_inference,
-        max_iter: options.max_iter,
-        tol: options.tol,
         nullspace_dims: design.nullspace_dims.clone(),
         linear_constraints: design.linear_constraints.clone(),
-        firth_bias_reduction: options.firth_bias_reduction,
-        // Propagate user-supplied rho_prior so the baseline/refit and the
-        // joint optimizer minimize the same REML objective.
-        rho_prior: options.rho_prior.clone(),
-        persistent_warm_start_store: options.persistent_warm_start_store.clone(),
+        ..options.clone()
     }
 }
 

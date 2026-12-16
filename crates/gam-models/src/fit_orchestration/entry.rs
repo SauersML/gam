@@ -87,6 +87,7 @@ pub fn canonical_standard_fit_options(
         // Explicit opt-in only. Clones share the same lazy/opened store handle;
         // no formula fit consults ambient process state.
         persistent_warm_start_store: config.persistent_warm_start_store.clone(),
+        start_log_strengths: None,
     }
 }
 
@@ -445,6 +446,8 @@ fn expectile_kkt_residual(
 ///
 ///   `∂r_j/∂a_l = base_l·(−x_jᵀH⁻¹x_l r_l + Σ_k (x_jᵀH⁻¹u_k)(dρ̂_k/dw_l))`.
 ///
+/// Returned with it is `∂ρ̂/∂a_F`, one column per row of `F`.
+///
 /// `H⁻¹` is `Vb/φ̂`, which already carries any identifiability or active
 /// constraint projection `Z(ZᵀHZ)⁻¹Zᵀ`. A railed or unidentified ρ direction
 /// has zero `V_ρ` rows, i.e. it does not move with the weights.
@@ -454,7 +457,7 @@ fn expectile_free_row_jacobian(
     residual: ArrayView1<'_, f64>,
     base_weights: ArrayView1<'_, f64>,
     rows: &[usize],
-) -> Result<Array2<f64>, String> {
+) -> Result<(Array2<f64>, Array2<f64>), String> {
     let n = design.design.nrows();
     let p = fit.beta.len();
     let k_count = fit.lambdas.len();
@@ -525,6 +528,7 @@ fn expectile_free_row_jacobian(
 
     let m = rows.len();
     let mut jacobian = Array2::<f64>::zeros((m, m));
+    let mut rho_jacobian = Array2::<f64>::zeros((k_count, m));
     for (l_slot, &l) in rows.iter().enumerate() {
         let z_l = &rows_z[l_slot];
         let r_l = residual[l];
@@ -537,6 +541,7 @@ fn expectile_free_row_jacobian(
             log_det_term + quadratic_term
         });
         let rho_response = -v_rho.dot(&mixed);
+        rho_jacobian.column_mut(l_slot).assign(&(&rho_response * base_weights[l]));
         for (j_slot, x_j) in rows_x.iter().enumerate() {
             let through_rho = (0..k_count)
                 .map(|k| x_j.dot(&penalty_scores[k].1) * rho_response[k])
@@ -544,10 +549,10 @@ fn expectile_free_row_jacobian(
             jacobian[[j_slot, l_slot]] = base_weights[l] * (-x_j.dot(z_l) * r_l + through_rho);
         }
     }
-    if jacobian.iter().any(|value| !value.is_finite()) {
+    if jacobian.iter().chain(&rho_jacobian).any(|value| !value.is_finite()) {
         return Err("the residual-weight Jacobian is not finite".to_string());
     }
-    Ok(jacobian)
+    Ok((jacobian, rho_jacobian))
 }
 
 /// Solve the square system `a·x = b` through the workspace's partial-pivoting
@@ -3525,7 +3530,7 @@ fn fit_expectile_laws(
         offset,
         spec,
         family: materialized_family,
-        options,
+        mut options,
         kappa_options,
         wiggle,
         coefficient_groups,
@@ -3684,6 +3689,9 @@ fn fit_expectile_laws(
         }
         last_kkt = (kkt, kkt_bound);
         last_rho_checkpoint = result.fit.log_lambdas.to_vec();
+        // The next weights differ from these in the rows that changed sides, so
+        // its search starts where this one ended.
+        options.start_log_strengths = result.log_strengths();
         let target_asymmetry = Array1::from_shape_fn(n, |i| if sign[i] { tau } else { 1.0 - tau });
         let (entered_at, cycle_length) = match generalized_since {
             Some(entered) => entered,
@@ -3716,6 +3724,12 @@ fn fit_expectile_laws(
         // a sign-consistent endpoint are complementary already and stay
         // fixed. Acceptance is still the KKT certificate above, whose defect on
         // a fractional row is `(a_i − target_i)·base_i·r_i → 0` as `r_i → 0`.
+        //
+        // A search returns λ̂ only to its own tolerance, which is coarser than
+        // that certificate. So the next one starts where the step sends λ̂,
+        // `ρ̂ + (∂ρ̂/∂a_F)·Δa_F`. As soon as that point is within the search's
+        // tolerance it is returned as it stands, `r_F` misses zero only by the
+        // second order of the step, and the certificate is reached.
         let generalized_failure = |reason: String| {
             raised_fit_failure(
                 FailureCategory::Convergence,
@@ -3741,7 +3755,7 @@ fn fit_expectile_laws(
                         || current[i] != target_asymmetry[i])
             })
             .collect();
-        let jacobian = expectile_free_row_jacobian(
+        let (jacobian, rho_jacobian) = expectile_free_row_jacobian(
             &result.fit,
             &result.design,
             residual.view(),
@@ -3759,6 +3773,7 @@ fn fit_expectile_laws(
             free.iter().fold(0.0_f64, |worst, &i| worst.max(residual[i].abs())),
             result.fit.log_lambdas.to_vec(),
         );
+        let before = Array1::from_iter(free.iter().map(|&i| current[i]));
         let mut moved = false;
         for (slot, &i) in free.iter().enumerate() {
             let projected = (current[i] + step[slot]).clamp(asym_lo, asym_hi);
@@ -3810,6 +3825,12 @@ fn fit_expectile_laws(
                      interval the complementarity root can lie in",
                     free.len()
                 )));
+            }
+        }
+        if let Some(start) = options.start_log_strengths.as_mut() {
+            let change = Array1::from_iter(free.iter().map(|&i| current[i])) - &before;
+            for (strength, response) in start.iter_mut().zip(rho_jacobian.dot(&change)) {
+                *strength += response;
             }
         }
         weights = Arc::new(Array1::from_shape_fn(n, |i| base_weights[i] * current[i]));

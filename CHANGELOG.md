@@ -6,6 +6,11 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
+  800 rows could end after 200 iterations without its certificate, because every iteration searched
+  the smoothing parameters again from a cold start and found them too coarsely. Each iteration now
+  starts from the last one's.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
