@@ -32,6 +32,7 @@ use gam_models::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_survival,
 };
+use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
 use ndarray::{Array1, Array2};
 use std::collections::HashMap;
 
@@ -46,20 +47,6 @@ const CORRELATION_AMPLITUDE: f64 = 0.8;
 
 fn next_unit(state: &mut u64) -> f64 {
     ((splitmix64(state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-}
-
-/// Standard-normal quantile by bisection on `Φ`, independent of the crate.
-fn normal_quantile(p: f64) -> f64 {
-    let (mut low, mut high) = (-12.0_f64, 12.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if normal_cdf(mid) < p {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    0.5 * (low + high)
 }
 
 fn planted_index(time: f64) -> f64 {

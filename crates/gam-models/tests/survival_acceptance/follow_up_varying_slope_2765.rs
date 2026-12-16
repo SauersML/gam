@@ -46,6 +46,7 @@ const LOCATION_LEVEL: f64 = -1.15;
 const LOCATION_TREND: f64 = 0.95;
 
 use gam_linalg::utils::splitmix64;
+use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
 
 fn next_unit(state: &mut u64) -> f64 {
     (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
@@ -66,23 +67,6 @@ fn planted_eta(time: f64, z: f64) -> f64 {
     let slope = planted_slope(time);
     let location = LOCATION_LEVEL + LOCATION_TREND * time.ln();
     location * (1.0 + slope * slope).sqrt() + slope * z
-}
-
-/// Standard-normal quantile by bisection on `Φ`. Deliberately not imported from
-/// the crate under test: the fixture's truth must not be produced by the same
-/// code path the fit uses.
-fn normal_quantile(p: f64) -> f64 {
-    let cdf = |x: f64| gam_math::probability::normal_cdf(x);
-    let (mut low, mut high) = (-12.0_f64, 12.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if cdf(mid) < p {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    0.5 * (low + high)
 }
 
 /// Invert `Φ(−η(T)) = u` for `T` by bisection on `log T`. `η` is increasing in

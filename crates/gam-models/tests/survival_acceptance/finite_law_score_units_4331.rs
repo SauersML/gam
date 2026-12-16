@@ -16,6 +16,7 @@
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_linalg::utils::splitmix64;
+use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
@@ -46,10 +47,6 @@ fn next_gauss(state: &mut u64) -> f64 {
     let u1 = next_unit(state).max(f64::MIN_POSITIVE);
     let u2 = next_unit(state);
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-fn normal_cdf(x: f64) -> f64 {
-    gam_math::probability::normal_cdf(x)
 }
 
 /// Root of a monotone decreasing function on `[low, high]` by bisection.

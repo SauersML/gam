@@ -31,6 +31,7 @@ use gam_models::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_survival,
 };
+use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
 use ndarray::Array1;
 use std::collections::HashMap;
 
@@ -49,21 +50,6 @@ const LOCATION_TREND: f64 = 0.95;
 
 fn next_unit(state: &mut u64) -> f64 {
     (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// Standard-normal quantile by bisection on `Φ`. Deliberately not imported from
-/// the crate under test.
-fn normal_quantile(p: f64) -> f64 {
-    let (mut low, mut high) = (-12.0_f64, 12.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if normal_cdf(mid) < p {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    0.5 * (low + high)
 }
 
 /// A finite law: ascending nodes and weights summing to one.

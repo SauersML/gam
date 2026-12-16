@@ -13,6 +13,7 @@
 //! silent, which is why the assertions below are on the surface itself rather
 //! than on shapes.
 
+use gam::test_support::calibration::standard_normal_quantile as normal_quantile;
 use std::collections::HashMap;
 
 use csv::StringRecord;
@@ -37,20 +38,6 @@ fn planted_eta(time: f64, z: f64) -> f64 {
     let slope = SLOPE_LEVEL + SLOPE_TREND * time.ln();
     let location = LOCATION_LEVEL + LOCATION_TREND * time.ln();
     location * (1.0 + slope * slope).sqrt() + slope * z
-}
-
-fn normal_quantile(p: f64) -> f64 {
-    let cdf = |x: f64| gam_math::probability::normal_cdf(x);
-    let (mut low, mut high) = (-12.0_f64, 12.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if cdf(mid) < p {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    0.5 * (low + high)
 }
 
 fn planted_event_time(u: f64, z: f64) -> f64 {

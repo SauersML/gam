@@ -59,6 +59,7 @@
 //!      survival path ever stops anchoring on the conditional law.
 
 use csv::StringRecord;
+use gam::test_support::calibration::standard_normal_quantile;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
@@ -75,23 +76,6 @@ const TRUE_BETA_X: f64 = 0.5;
 /// True marginal-index intercept and `log t` coefficient.
 const TRUE_INTERCEPT: f64 = -1.0;
 const TRUE_LOG_TIME: f64 = 0.8;
-
-/// `Φ⁻¹` by bisection on the shared `normal_cdf`. Deterministic, and accurate
-/// well past what the fixture needs; the fit is what is under test, not the
-/// quantile.
-fn standard_normal_quantile(p: f64) -> f64 {
-    let p = p.clamp(1e-9, 1.0 - 1e-9);
-    let (mut lo, mut hi) = (-8.0_f64, 8.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if gam::probability::normal_cdf(mid) < p {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
-}
 
 struct Fixture {
     dataset: gam::inference::data::EncodedDataset,
@@ -265,8 +249,8 @@ fn survival_marginal_slope_removes_the_conditional_latent_shift() {
     eprintln!(
         "[2768] default z: law={} beta_x={:.4} slope={:.4} | default zeta: law={} beta_x={:.4} \
          slope={:.4} | location-scale z: law={} beta_x={:.4} slope={:.4} | truth \
-         beta_x={TRUE_BETA_X:.4} slope(zeta axis)={TRUE_SLOPE:.4} slope(z axis)={raw_axis_slope:.4} \
-         | gaussian on raw z beta_x={uncalibrated:.4}",
+         beta_x={TRUE_BETA_X:.4} slope(zeta axis)={TRUE_SLOPE:.4} \
+         slope(z axis)={raw_axis_slope:.4} | gaussian on raw z beta_x={uncalibrated:.4}",
         shifted.law,
         shifted.marginal_x_slope,
         shifted.mean_slope,
@@ -297,14 +281,15 @@ fn survival_marginal_slope_removes_the_conditional_latent_shift() {
     // trigger-happy span test would make every clean fit local instead.
     let Some((clean_excess_kl, clean_null_p_value)) = clean.certificate else {
         panic!(
-            "a conditionally standard score must pass the adequacy screen and carry the closed-form \
-             certificate; got law={}",
+            "a conditionally standard score must pass the adequacy screen and carry the \
+             closed-form certificate; got law={}",
             clean.law
         )
     };
+    let level = gam::families::bms::CLOSED_FORM_CERTIFICATE_ALPHA;
     assert_eq!(
         clean.law,
-        if clean_null_p_value.is_some_and(|p| p >= gam::families::bms::CLOSED_FORM_CERTIFICATE_ALPHA) {
+        if clean_null_p_value.is_some_and(|p| p >= level) {
             "estimated-gaussian-adequate"
         } else {
             "estimated-global-by-residual"

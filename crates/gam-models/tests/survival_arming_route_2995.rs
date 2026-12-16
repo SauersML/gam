@@ -26,6 +26,7 @@ use gam_data::encode_recordswith_inferred_schema;
 use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
+use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SLOPE: f64 = 0.85;
@@ -90,20 +91,6 @@ fn next_gaussian(state: &mut u64) -> f64 {
     let u1 = next_unit(state).max(f64::MIN_POSITIVE);
     let u2 = next_unit(state);
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-/// Standard-normal quantile by bisection on `Φ`, independent of the crate.
-fn normal_quantile(p: f64) -> f64 {
-    let (mut low, mut high) = (-12.0_f64, 12.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if normal_cdf(mid) < p {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    0.5 * (low + high)
 }
 
 /// Event time from `Φ(−η(T)) = u`, `η = q(t, x)·√(1 + b²) + b·z` with the
