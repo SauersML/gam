@@ -4,6 +4,7 @@ use super::*;
 use crate::inference::model_payload_builders::standard_fit_comparable_reml_score;
 use gam_linalg::matrix::LinearOperator;
 use gam_problem::FailureCategory;
+use gam_runtime::resource::ResourcePolicy;
 use gam_solve::model_types::NEGLIGIBLE_MOVE;
 use gam_terms::smooth::AdaptiveResolution;
 
@@ -553,13 +554,17 @@ fn standard_result(outcome: &FormulaFitResult) -> Option<&StandardFitResult> {
     }
 }
 
-/// Residual degrees of freedom the design leaves after one for the scale, so
-/// every refit keeps `p < n` (a `p >= n` design is not identified by the data,
-/// and the REML surface is flat along directions the data never see).
+/// The coefficients a refit can add to the design. It keeps `p < n` with one
+/// degree of freedom for the scale (a `p >= n` design is not identified by the
+/// data, and the REML surface is flat along directions the data never see), and
+/// its dense `p × p` Hessian has to fit this machine's memory.
 fn spare_design_rank(result: &StandardFitResult, data: &Dataset) -> usize {
+    let bytes = ResourcePolicy::default_library().max_single_materialization_bytes;
+    let widest = (bytes / size_of::<f64>()).isqrt();
     data.values
         .nrows()
         .saturating_sub(1)
+        .min(widest)
         .saturating_sub(result.design.design.ncols())
 }
 
@@ -662,9 +667,10 @@ fn adaptive_refinements(
 #[cfg(test)]
 mod adaptive_spatial_resolution_tests {
     use super::{
-        AdaptiveRefinement, AdaptiveResolution, CertifiedEvidence, certified_evidence_gain,
-        chain_proposal, joint_refinement_prefix,
+        AdaptiveRefinement, AdaptiveResolution, CertifiedEvidence, FitConfig, adaptive_refinements,
+        certified_evidence_gain, chain_proposal, fit_once, joint_refinement_prefix, standard_result,
     };
+    use csv::StringRecord;
     use gam_solve::rho_optimizer::CriterionErrorBound;
 
     fn width(resolution: &AdaptiveResolution) -> usize {
@@ -684,6 +690,45 @@ mod adaptive_spatial_resolution_tests {
             proposed: AdaptiveResolution::InternalKnots(17),
             added_width,
         }
+    }
+
+    /// A tone of 20 cycles asks for several levels at once. With that size
+    /// declined, the next proposal lies strictly between it and the current one.
+    #[test]
+    fn a_declined_size_leaves_only_smaller_ones_open() {
+        let turn = std::f64::consts::TAU;
+        let rows = (0..1500).map(|i| {
+            let x = (f64::from(i) + 0.5) / 1500.0;
+            let noise = 0.3 * (turn * (0.618_033_988_749_895 * f64::from(i * i)).fract()).sin();
+            StringRecord::from(vec![((turn * 20.0 * x).sin() + noise).to_string(), x.to_string()])
+        });
+        let headers = vec!["y".to_string(), "x".to_string()];
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the tone");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            adaptive_resolution: Some(Vec::new()),
+            evidence_only: true,
+            ..FitConfig::default()
+        };
+        let outcome = fit_once("y ~ s(x)", &data, &config).expect("the tone fits");
+        let fit = standard_result(&outcome).expect("a standard fit");
+        let ask = |open: usize| {
+            adaptive_refinements(fit, &data, &mut [open]).expect("a matching term list").pop()
+        };
+        let knots = |resolution: &AdaptiveResolution| match resolution {
+            AdaptiveResolution::InternalKnots(knots) => *knots,
+            _ => 0,
+        };
+        let first = ask(usize::MAX).expect("the tone needs a larger basis");
+        let (current, declined) = (knots(&first.current), knots(&first.proposed));
+        let next_level = gam_terms::basis::refined_internal_knots(current);
+        assert!(current > 0 && declined > next_level, "{current} -> {declined} is one level");
+        let below = ask(first.sizes_left()).map(|next| knots(&next.proposed));
+        assert!(
+            below.is_none_or(|below| current < below && below < declined),
+            "{current} -> {declined} declined, then {below:?}"
+        );
     }
 
     #[test]
