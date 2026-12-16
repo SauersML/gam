@@ -62,19 +62,21 @@ gamfit picks it; `posterior.method` names it.
 
 | `method` | Used for | Draws from |
 | --- | --- | --- |
-| `"conjugate-gaussian"` | Gaussian models | the exact posterior |
-| `"polya-gamma"`, `"polya-gamma-jeffreys"` | Logistic regression, without and with the Jeffreys prior | the exact posterior |
-| `"nuts"` | Other GLMs and most survival models | the exact posterior |
-| `"laplace"` | Location-scale, binary marginal-slope, transformation-normal and latent survival models | a normal approximation |
-| `"truncated-laplace"` | Shape-constrained smooths | a normal approximation, cut to the constraint |
+| `"hmc"` | Every GLM that is not Gaussian; Royston-Parmar and Weibull survival models with one event type | the exact posterior |
+| `"laplace"` | Gaussian models; location-scale, marginal-slope, latent and competing-risks models; models with a `bounded(...)` term | a normal distribution, exact for a Gaussian model and an approximation for the others |
+| `"truncated-laplace"` | Any of these with a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link; transformation-normal models | a normal distribution, cut to the constraint |
+
+A Royston-Parmar model stays with `"hmc"` though its time coefficients are
+constrained: every draw has an increasing cumulative hazard.
 
 All of them hold the smoothing parameters at their estimates. For ordinary models
 the draws are then widened to include smoothing uncertainty where the fit has it;
-see `posterior.covariance_source`.
+see `posterior.covariance_source`. Whatever else the fit estimated stays fixed too:
+the dispersion or shape of the family, and the parameters of a learned link.
 
 ## Has it converged?
 
+There are two chains of 1000 draws each; `samples=` changes the 1000.
 `posterior.converged` is true when R-hat is below 1.1 and the effective sample size
-is above 100. If not, raise `samples=`, or try another `seed`. For `"laplace"` and
-`"conjugate-gaussian"` the draws are independent, so these numbers carry no
-information.
+is above 100. If not, raise `samples=`, or try another `seed`. For `"laplace"` the
+draws are independent, so these numbers carry no information.
