@@ -574,14 +574,7 @@ pub(crate) fn compute_outer_hessian(
                 } else if let Some(kernel) = subspace {
                     kernel.trace_projected_logdet(&coord.scaled_dense_matrix(curvature_lambdas[kk]))
                 } else if let Some(dense_hop) = spectral {
-                    let (block, start, end) = coord.scaled_block_local(1.0);
-                    dense_hop.fused_logdet_hessian_diagonal_block(
-                        kk,
-                        &block,
-                        start,
-                        end,
-                        curvature_lambdas[kk],
-                    )
+                    dense_hop.fused_logdet_hessian_diagonal_block(kk, &root_drift(kk))
                 } else {
                     penalty_logdet_trace(hop, kk, coord, curvature_lambdas[kk])
                 };

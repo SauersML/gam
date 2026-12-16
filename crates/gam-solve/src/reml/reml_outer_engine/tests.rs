@@ -477,7 +477,9 @@ pub(crate) fn fused_rail_logdet_hessian_diagonal_beats_naive_and_restores_tail_s
     let cross = op.trace_logdet_hessian_cross(&a_dense, &a_dense);
     let naive = base + cross;
     // Fused production form.
-    let fused = op.fused_logdet_hessian_diagonal_block(0, &s_block, 0, 1, lambda);
+    let root = array![[s_scalar.sqrt()]];
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: 1, scale: lambda };
+    let fused = op.fused_logdet_hessian_diagonal_block(0, &drift);
 
     // Compensated (Neumaier) reference over the SAME per-eigenpair fused terms —
     // the ground truth for the diagonal value on this eigendecomposition.
@@ -773,6 +775,29 @@ pub(crate) fn fused_rank_projector_uses_root_chart_when_gram_leaks_into_nullspac
         (fused - naive).abs() <= 1.0e-12 * (1.0 + naive.abs()),
         "root-chart fusion must subtract structural rank 1: fused={fused:.15e} naive={naive:.15e}"
     );
+}
+
+/// The fused diagonal is `tr(G·A)` plus the cross trace of `A` with itself for a spectrum with a
+/// dropped mode too, where that cross trace pairs the kept modes with the dropped one.
+#[test]
+fn fused_logdet_hessian_diagonal_keeps_the_dropped_mode_coupling() {
+    let (c, s) = (0.8, 0.6);
+    let rotation = array![[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+    let h = (&rotation * &array![3.0, 0.0, 1.0]).dot(&rotation.t());
+    let root = array![[1.0, 0.5, -0.3], [0.2, -0.7, 0.4]];
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: 3, scale: 0.7 };
+    for op in [
+        DenseSpectralOperator::from_symmetric_with_mode(&h, PseudoLogdetMode::HardPseudo),
+        DenseSpectralOperator::from_symmetric_with_structural_rank(&h, 2),
+    ] {
+        let op = op.expect("a rank-two spectrum");
+        assert_eq!(op.active_rank(), 2);
+        let part = |root| EigenbasisDrift::Root { penalty: None, root };
+        let cross = op.trace_logdet_hessian_crosses(vec![part(drift), part(drift)])[[0, 1]];
+        let explicit = drift.scale * op.trace_logdet_block_root(root.view(), 0, 3);
+        let fused = op.fused_logdet_hessian_diagonal_block(0, &drift);
+        assert_relative_eq!(fused, explicit + cross, max_relative = 1e-12);
+    }
 }
 
 // ─── Fused rank-deficient reduces to the full-rank fusion on a full-rank block ─

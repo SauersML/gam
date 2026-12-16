@@ -820,23 +820,21 @@ impl DenseSpectralOperator {
     /// `Γ_ab = O(1/λ²)`, so they are single products with no cancellation.
     ///
     /// Value-identical to `trace_logdet_block_local(S_k, λ_k, ..) +
-    /// trace_logdet_hessian_cross(A, A)`, masked eigenpairs included: both read the
-    /// active ones alone.
+    /// trace_logdet_hessian_cross(A, A)`, the kept–dropped share of a rank-deficient
+    /// spectrum included.
     ///
-    /// `Ã` reads `S_k` as a squared block, whose rounding is linear in `ε·λ_k‖S_k‖`
-    /// and which a soft mode then divides by its `σ²`: at `λ = 1.2e15` this returned
+    /// `Ã` is read through the penalty's root. The squared block's rounding is linear in
+    /// `ε·λ_k‖S_k‖`, which a soft mode divides by its `σ²`: at `λ = 1.2e15` that gave
     /// `-5.96e4` for a curvature of zero. An operator priced from a root that carries
     /// this penalty reads the same number off the root's left factor as a sum of
     /// squares, so it can neither cancel nor change sign.
     pub(crate) fn fused_logdet_hessian_diagonal_block(
         &self,
         penalty: usize,
-        s_block: &Array2<f64>,
-        start: usize,
-        end: usize,
-        scale: f64,
+        drift: &BlockRootDrift<'_>,
     ) -> f64 {
-        if let (Some(root), Some(rows)) = (&self.root, self.root_penalty_rows(penalty, scale)) {
+        if let (Some(root), Some(rows)) = (&self.root, self.root_penalty_rows(penalty, drift.scale))
+        {
             // `tr L − tr L² = tr L(I − L)` with `L = U_kᵀU_k`, and `I − L` is the Gram
             // of every other row of `U`.
             let own = &root.penalties[penalty].as_ref().expect("its rows were read").0;
@@ -847,11 +845,9 @@ impl DenseSpectralOperator {
                 .map(|(_, value)| value * value)
                 .sum();
         }
-        let u_block = self.eigenvectors.slice(ndarray::s![start..end, ..]);
-        // Ã = scale · u_blkᵀ (S · u_blk): n × n, symmetric.
-        let su = s_block.dot(&u_block);
-        let mut a_tilde = u_block.t().dot(&su);
-        a_tilde.mapv_inplace(|v| v * scale);
+        let mut a_tilde =
+            gam_linalg::faer_ndarray::fast_ata(&Self::block_root_through(&self.eigenvectors, drift));
+        a_tilde *= drift.scale;
 
         let four_eps_sq = 4.0 * self.epsilon * self.epsilon;
         let mut fused = 0.0;
@@ -866,11 +862,13 @@ impl DenseSpectralOperator {
             let residual = sigma - t;
             fused += phi_prime * t * (sigma * residual + four_eps_sq) / disc;
             for b in 0..self.n_dim {
-                if b == a || !self.active_mask[b] {
+                if b == a {
                     continue;
                 }
+                // A pair of two active modes is met once from each side.
+                let sides = if self.active_mask[b] { 1.0 } else { 2.0 };
                 let cross = a_tilde[[a, b]];
-                fused += self.logdet_hessian_kernel[[a, b]] * cross * cross;
+                fused += sides * self.logdet_hessian_kernel[[a, b]] * cross * cross;
             }
         }
         fused
@@ -1045,7 +1043,7 @@ impl DenseSpectralOperator {
     fn discarded_coupling(&self, discarded: &[usize], drift: &EigenbasisDrift<'_>) -> Array2<f64> {
         let mut coupling = match drift {
             EigenbasisDrift::Rotated(rotated) => rotated.select(ndarray::Axis(1), discarded),
-            EigenbasisDrift::Root(root) => {
+            EigenbasisDrift::Root { root, .. } => {
                 let b = Self::block_root_through(&self.eigenvectors, root);
                 let mut coupled = gam_linalg::faer_ndarray::fast_atb(
                     &b,
