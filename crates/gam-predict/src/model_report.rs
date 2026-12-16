@@ -25,7 +25,7 @@ use gam_solve::model_types::UnifiedFitResult;
 use gam_problem::ResponseFamily;
 use gam_terms::basis::{BasisMetadata, PenaltySource};
 use gam_terms::smooth::{
-    SmoothBasisSpec, TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
+    SmoothBasisSpec, TermCollectionDesign, build_term_collection_design,
     term_collection_has_nonzero_anchor,
 };
 use ndarray::{Array1, ArrayView1, s};
