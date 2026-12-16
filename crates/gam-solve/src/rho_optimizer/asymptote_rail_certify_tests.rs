@@ -934,7 +934,7 @@ fn asymptote_rail_requires_psd_interior_sub_block() {
 fn asymptote_rails_share_one_value_resolution() {
     let config = test_config();
     let resolution = outer_criterion_resolution(&config);
-    let rho = array![12.0, 12.0];
+    let rho = array![12.0_f64, 12.0];
     let c = 0.6 * resolution * rho[0].exp();
     let mut obj = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
