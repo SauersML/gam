@@ -184,7 +184,7 @@ fn matern_3d_aniso_fits_successfully() {
                 feature_cols: (0..d).collect(),
                 spec: MaternBasisSpec {
                     center_strategy: CenterStrategy::FarthestPoint { num_centers: 14 },
-                    length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
+                    length_scale: gam::terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
                     double_penalty: true,
@@ -206,7 +206,7 @@ fn matern_3d_aniso_fits_successfully() {
 
     let kappa_options = SpatialLengthScaleOptimizationOptions {
         enabled: true,
-        max_outer_iter: 3,
+        max_outer_iter: 30,
         rel_tol: 1e-5,
     };
 
