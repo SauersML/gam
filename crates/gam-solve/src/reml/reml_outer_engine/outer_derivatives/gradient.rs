@@ -77,7 +77,30 @@ impl<'a> OuterFirstOrder<'a> {
         }
     }
 
-    /// `Ḣ = ∂H/∂θ|_β + D_βH[dβ̂/dθ]`.
+    /// Passes `D_β(∂ᵢM)[β̇ⱼ]` and `D_β(∂ⱼM)[β̇ᵢ]` to `visit`, each with how often it counts. They
+    /// are one on the diagonal, and each costs the family a pass over the rows.
+    pub(crate) fn visit_moving_drifts(
+        &self,
+        i: usize,
+        j: usize,
+        mut visit: impl FnMut(f64, &DriftDerivResult),
+    ) -> Result<(), String> {
+        let Some(drift_fn) = self.solution.fixed_drift_deriv.as_ref() else { return Ok(()) };
+        let both = [(i, j), (j, i)];
+        let orders = if i == j { &both[..1] } else { &both[..] };
+        for &(moved, along) in orders {
+            if let Some(ext) = moved.checked_sub(self.lambdas.len())
+                && self.solution.ext_coords[ext].b_depends_on_beta
+                && let Some(drift) = drift_fn(ext, &-&self.mode_responses[along])?
+            {
+                visit(2.0 / orders.len() as f64, &drift);
+            }
+        }
+        Ok(())
+    }
+
+    /// `Ḣ = ∂H/∂θ|_β + D_βH[dβ̂/dθ]`. The first call forms it on the rayon pool, so a parallel loop
+    /// may only read a drift that no other of its tasks can be forming.
     pub(crate) fn drift(&self, idx: usize) -> &DriftDerivResult {
         self.drifts[idx].get_or_init(|| {
             let correction = self.corrections[idx].as_ref();

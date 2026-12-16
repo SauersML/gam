@@ -27,7 +27,6 @@ struct OuterCoordinate<'a> {
     /// The frozen drift of a `ρ` coordinate.
     penalty: Option<BlockRootDrift<'a>>,
     ext: Option<usize>,
-    b_depends_on_beta: bool,
 }
 
 impl OuterCoordinate<'_> {
@@ -101,9 +100,6 @@ pub(crate) fn compute_outer_hessian(
             penalty_root_drift(&solution.penalty_coords[idx], first.curvature_lambdas[idx])
         }),
         ext: idx.checked_sub(k),
-        b_depends_on_beta: idx
-            .checked_sub(k)
-            .is_some_and(|ext| solution.ext_coords[ext].b_depends_on_beta),
     };
     let coords: Vec<OuterCoordinate<'_>> = (0..total).map(coordinate).collect();
 
@@ -131,7 +127,7 @@ pub(crate) fn compute_outer_hessian(
         ld_s: penalty_logdet[[i, j]],
         drift_trace: 0.0,
     };
-    let pairs = outer_pairs(solution, &coords, &indices, rho_pair, &trace)?;
+    let pairs = outer_pairs(first, &coords, &indices, rho_pair, &trace)?;
 
     let logdet_h = if incl_logdet_h {
         let cross = logdet_cross_traces(first, &coords, &indices, spectral)?;
@@ -197,12 +193,13 @@ pub(crate) fn penalty_root_drift(penalty: &PenaltyCoordinate, scale: f64) -> Blo
 
 /// Every pair's fixed-β second derivatives and the drifts that move with one mode response.
 fn outer_pairs(
-    solution: &InnerSolution<'_>,
+    first: &OuterFirstOrder<'_>,
     coords: &[OuterCoordinate<'_>],
     indices: &[(usize, usize)],
     rho_pair: impl Fn(usize, usize) -> OuterPair,
     trace: &(impl Fn(&DriftDerivResult) -> f64 + Sync),
 ) -> Result<Vec<OuterPair>, String> {
+    let solution = first.solution;
     let mut psi_pairs = psi_pairs(solution, trace)?.into_iter();
     indices
         .iter()
@@ -217,15 +214,9 @@ fn outer_pairs(
                 // The ψ coordinates follow the ρ ones, so these pairs come in `psi_pairs`' order.
                 (Some(_), _) => psi_pairs.next().ok_or_else(|| missing_pairs(solution))?,
             };
-            if let Some(fixed_drift_deriv) = solution.fixed_drift_deriv.as_ref() {
-                for (moving, along) in [(i, j), (j, i)] {
-                    if let (Some(ext), true) = (coords[moving].ext, coords[moving].b_depends_on_beta)
-                        && let Some(drift) = fixed_drift_deriv(ext, &-coords[along].v)?
-                    {
-                        pair.drift_trace += trace(&drift);
-                    }
-                }
-            }
+            first.visit_moving_drifts(i, j, |count, drift| {
+                pair.drift_trace += count * trace(drift);
+            })?;
             Ok(pair)
         })
         .collect()

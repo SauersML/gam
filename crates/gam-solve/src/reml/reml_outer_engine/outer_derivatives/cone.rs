@@ -310,18 +310,11 @@ impl<'a> ConeDerivatives<'a> {
 
     /// `(D_β(∂ᵢM)[β̇ⱼ] + D_β(∂ⱼM)[β̇ᵢ]) δ̄`.
     fn moving_drifts_on_mean(&self, i: usize, j: usize) -> Result<Array1<f64>, String> {
-        let first = self.first;
         let mean_offset = self.term.laplace.mean_offset();
         let mut image = Array1::<f64>::zeros(mean_offset.len());
-        let Some(drift_fn) = first.solution.fixed_drift_deriv.as_ref() else { return Ok(image) };
-        for (moved, along) in [(i, j), (j, i)] {
-            if let Some(ext) = moved.checked_sub(first.lambdas.len())
-                && first.solution.ext_coords[ext].b_depends_on_beta
-                && let Some(drift) = drift_fn(ext, &-&first.mode_responses[along])?
-            {
-                image += &drift.apply(mean_offset);
-            }
-        }
+        self.first.visit_moving_drifts(i, j, |count, drift| {
+            image.scaled_add(count, &drift.apply(mean_offset));
+        })?;
         Ok(image)
     }
 
