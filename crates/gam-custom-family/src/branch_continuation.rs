@@ -629,12 +629,12 @@ pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static
         }
     };
     let incumbent_seed = SeedIdentity::of(starts.incumbent);
-    let rivals: Vec<(usize, Option<&ConstrainedWarmStart>)> = starts
+    let fixed = starts.fixed.iter().map(Option::as_ref).enumerate();
+    let rivals: Vec<(ModeStart, Option<&ConstrainedWarmStart>)> = starts
         .walk
-        .map(Some)
+        .map(|walk| (ModeStart::Walk, Some(walk)))
         .into_iter()
-        .chain(starts.fixed.iter().map(Option::as_ref))
-        .enumerate()
+        .chain(fixed.map(|(index, seed)| (ModeStart::FixedSeed(index), seed)))
         .filter(|(_, seed)| SeedIdentity::of(*seed) != incumbent_seed)
         .collect();
     let incumbent = match starts
@@ -717,11 +717,11 @@ pub(crate) fn evaluate_on_branch<F: CustomFamily + Clone + Send + Sync + 'static
             Err(Ok(refusal)) => Some(refusal),
             Err(Err(error)) => return Err(error),
         };
-        for &(index, seed) in &rivals {
+        for &(start, seed) in &rivals {
             match direct(seed) {
-                Ok(inner) => candidates.push(candidate(ModeStart::FixedSeed(index), inner)?),
+                Ok(inner) => candidates.push(candidate(start, inner)?),
                 Err(refusal) if refusal.is_trial_point_infeasible() => log::debug!(
-                    "[mode selection #3173] rho=[{}]: fixed seed {index} certified no mode: \
+                    "[mode selection #3173] rho=[{}]: the {start} start certified no mode: \
                      {refusal}",
                     join_rho(rho)
                 ),
