@@ -1916,47 +1916,46 @@ impl<'a> RemlState<'a> {
                 // refused, or it is masked, and `½·ln σ` is missing from the criterion: 14 for a
                 // mode of 5e-13 that the penalty alone holds up. A root that reproduces this `H`
                 // and resolves every mode shows that the mode is there (gam#2735). Where the root
-                // declines, the assembled answer stands, and so it does beside a Firth term,
-                // which lies outside the sum.
-                let every_mode = |op: &DenseSpectralOperator| {
-                    op.logdet_regularization_lift().is_some()
-                };
+                // declines, the assembled answer stands. A Firth term lies outside the sum, and
+                // its curvature can be smaller than the root's own tolerance, so the root is not
+                // asked beside one.
                 if structural_rank.is_none()
-                    && !assembled.as_ref().is_ok_and(every_mode)
                     && let Some(exact) = bundle.root_scale_hessian_operator.get_or_init(|| {
-                        super::laml_logdet::root_scale_hessian_operator_for_refused_assembly(
-                            &root_inputs,
-                            &h_total_original,
-                            PseudoLogdetMode::PositiveDefinite,
-                        )
-                        .map(std::sync::Arc::new)
+                        let whole = assembled
+                            .as_ref()
+                            .ok()
+                            .and_then(|op| Some((op, op.logdet_regularization_lift()?)));
+                        let root = if let Some((op, lift)) = whole {
+                            let exact_spectrum =
+                                lift.abs() <= f64::EPSILON.sqrt() * (1.0 + op.logdet().abs());
+                            if !exact_spectrum
+                                || super::laml_logdet::assembled_logdet_is_resolved(
+                                    op.raw_spectrum(),
+                                    op.logdet(),
+                                )
+                            {
+                                return None;
+                            }
+                            super::laml_logdet::root_scale_hessian_operator(
+                                &root_inputs,
+                                &h_total_original,
+                                op.raw_spectrum(),
+                                op.logdet(),
+                                PseudoLogdetMode::PositiveDefinite,
+                            )
+                        } else {
+                            super::laml_logdet::root_scale_hessian_operator_for_refused_assembly(
+                                &root_inputs,
+                                &h_total_original,
+                                PseudoLogdetMode::PositiveDefinite,
+                            )
+                        };
+                        root.map(std::sync::Arc::new)
                     })
                 {
                     return Ok(std::sync::Arc::clone(exact));
                 }
-                let op = assembled.map_err(refused)?;
-                if let Some(lift) = op.logdet_regularization_lift()
-                    && lift.abs() <= f64::EPSILON.sqrt() * (1.0 + op.logdet().abs())
-                    && let Some(exact) = bundle.root_scale_hessian_operator.get_or_init(|| {
-                        if super::laml_logdet::assembled_logdet_is_resolved(
-                            op.raw_spectrum(),
-                            op.logdet(),
-                        ) {
-                            return None;
-                        }
-                        super::laml_logdet::root_scale_hessian_operator(
-                            &root_inputs,
-                            &h_total_original,
-                            op.raw_spectrum(),
-                            op.logdet(),
-                            PseudoLogdetMode::PositiveDefinite,
-                        )
-                        .map(std::sync::Arc::new)
-                    })
-                {
-                    return Ok(std::sync::Arc::clone(exact));
-                }
-                Ok(std::sync::Arc::new(op))
+                assembled.map(std::sync::Arc::new).map_err(refused)
             };
             // The scalar objective and its derivatives must be projections of
             // one numerical operator.  A former value-only shortcut priced
