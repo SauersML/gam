@@ -12,6 +12,12 @@
   generated data treated every row as having weight one. `gam generate` now reads that column;
   before, it failed for every weighted model.
 
+- **Transformation-normal observation intervals exist at every level.** They were read from a
+  closed form of the predictive distribution that treats the slope of the transformation as
+  Gaussian. Where that slope is uncertain it reaches no level past a limit, or does not increase,
+  and the prediction was refused. The limits now use the expansion the posterior mean uses, which
+  agrees with the closed form to the order of the Laplace approximation.
+
 - **Saved models have to be fitted again** (format 42). The format states each fact once, and a
   document with a field the reader does not know is refused.
 
