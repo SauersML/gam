@@ -4,6 +4,9 @@
 use crate::common::{config, dataset, eta_at, fit_standard, grid, noisy_curve, spectrum};
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, StandardFitResult};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand_distr::{Distribution, Normal, Uniform};
 use std::f64::consts::PI;
 
 const SHAPES: [&str; 4] = ["monotone_increasing", "monotone_decreasing", "convex", "concave"];
@@ -55,7 +58,9 @@ fn monotone_shapes_bind_on_a_hump() {
     let free = curve(&data, ", k=12", &gaussian, 101);
     let size = range(&free);
     assert!(size > 0.5, "the free fit has range {size}");
-    for (shape, sign, edge) in [("monotone_increasing", 1.0, 100), ("monotone_decreasing", -1.0, 0)] {
+    for (shape, sign, edge) in
+        [("monotone_increasing", 1.0, 100), ("monotone_decreasing", -1.0, 0)]
+    {
         let against: f64 = free.windows(2).map(|w| (sign * (w[0] - w[1])).max(0.0)).sum();
         assert!(against > 0.5 * size, "the free fit is already {shape}");
         let fit = curve(&data, &format!(", k=12, shape={shape}"), &gaussian, 101);
@@ -87,6 +92,28 @@ fn a_shape_the_data_have_costs_no_accuracy() {
     }
 }
 
+/// Of the two penalties only one was carried over to the coordinates of the constraint. For
+/// some draws the fit was then a straight line, 0.31 from the truth (#1654).
+#[test]
+fn convex_shape_smooth_does_not_park_in_linear_corner_at_collapsing_k() {
+    let truth = |x: f64| 4.0 * (x - 0.5).powi(2);
+    let mut rng = StdRng::seed_from_u64(7);
+    let unit = Uniform::new(0.0_f64, 1.0).expect("a law");
+    let noise = Normal::new(0.0, 0.4).expect("a law");
+    let mut draw = || {
+        let x = unit.sample(&mut rng);
+        (x, truth(x) + noise.sample(&mut rng))
+    };
+    let (x, y): (Vec<f64>, Vec<f64>) = (0..100).map(|_| draw()).unzip();
+    let curve = curve(&[x, y], ", k=20, shape=convex", &config("gaussian"), 201);
+    assert_shape("convex", &curve, range(&curve));
+    let bend = curve[0] + curve[200] - 2.0 * curve[100];
+    assert!(bend > 1.0, "the curve bends by {bend}, the truth by 2");
+    let gaps = grid(201).into_iter().zip(&curve).map(|(x, value)| (value - truth(x)).powi(2));
+    let error = (gaps.sum::<f64>() / 201.0).sqrt();
+    assert!(error < 0.12, "the curve is {error} from the truth");
+}
+
 /// These fits once stopped at a leave-one-out score that was not finite (#1191), at the
 /// moments of the constrained posterior and in the correction for the smoothing
 /// parameters (#2601), and they published negative variances (#2705).
@@ -108,8 +135,9 @@ fn every_shape_fits_rising_data_with_the_default_basis() {
             let fit = &fit.fit;
             corrected += usize::from(fit.covariance_corrected.is_some());
             let conditional = fit.covariance_conditional.as_ref().expect("a covariance");
-            for covariance in [Some(conditional), fit.covariance_corrected.as_ref()].into_iter().flatten() {
-                assert!(covariance.diag().iter().all(|&v| v >= 0.0), "{shape}: a negative variance");
+            for covariance in std::iter::once(conditional).chain(&fit.covariance_corrected) {
+                let least = covariance.diag().iter().copied().fold(f64::INFINITY, f64::min);
+                assert!(least >= 0.0, "{shape}: the variance {least}");
                 let scale = covariance.iter().fold(1.0_f64, |a, v| a.max(v.abs()));
                 let rounding = 64.0 * covariance.nrows() as f64 * f64::EPSILON * scale;
                 let (least, _) = spectrum(covariance);

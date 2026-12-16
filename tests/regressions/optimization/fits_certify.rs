@@ -209,6 +209,21 @@ fn both_knot_placements_certify_4024() {
     }
 }
 
+/// The leverage of three points far from the others is near one. The criterion had a term for
+/// that without a second derivative, and the search stopped (#574).
+#[test]
+fn a_curve_with_three_far_points_certifies_574() {
+    let near = (0..200).map(|i| -2.0 + 4.0 * f64::from(i) / 199.0);
+    let x: Vec<f64> = near.chain([6.0, 6.05, -6.0]).collect();
+    let wiggle = |i: usize| 0.3 * (i as f64 * 2.399_96).sin();
+    let y: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, x)| x.sin() + 0.1 * (3.0 * x).cos() + wiggle(i))
+        .collect();
+    certifies("y ~ s(x)", &dataset(&[("x", &x), ("y", &y)]), "gaussian");
+}
+
 /// The dispersion of the counts was once estimated again at every step, so the search
 /// followed a moving criterion for 200 steps (#1082). The other two took many inner steps
 /// where the likelihood no longer changed.

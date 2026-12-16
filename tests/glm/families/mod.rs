@@ -1,5 +1,4 @@
 mod family_scalars_contract_uniform;
-mod gamma_precision_hyperpriors;
 mod gaussian_closed_form_reml;
 mod gaussian_fixed_dispersion_is_ignored_in_pirls_geometry_and_deviance;
 mod gaussian_sparse_xtwx_cache_correctness;

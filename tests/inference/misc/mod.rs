@@ -4,7 +4,6 @@ mod coefficient_groups;
 mod marginal_slope_neyman_orthogonal_reference;
 mod margslope_flex_large_scale_repro;
 mod margslope_smallcondition_smoke;
-mod random_effect_recovers_group_means;
 mod riesz_functionals_contract;
 mod saved_posterior_draws;
 mod smoothing_priors;

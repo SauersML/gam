@@ -17,7 +17,6 @@ mod softmax_entropy_majorizer_not_psd;
 mod subsample_k_cap_and_audit;
 mod torch_dispatch_penalties;
 mod uv_lock_gamfit_version_stale;
-mod wps_corrected_edf_below_conditional;
 mod wps_weighted_gram_invariants;
 mod bms_residual_repair_2924;
 mod bms_estimated_latent_law_2926;

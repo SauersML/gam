@@ -133,6 +133,29 @@ fn every_name_of_a_penalty_sets_its_gamma_prior() {
     }
 }
 
+/// The name of one penalty wins over the name of its term, in any order. Two names of the same
+/// penalty are refused.
+#[test]
+fn the_name_of_a_penalty_wins_over_the_name_of_its_term() {
+    let (data, _) = groups(466, 1.0, 0.1);
+    let fit = |priors: &[(&str, f64)]| {
+        let priors = priors.iter().map(|&(name, shape)| (name.to_string(), shape, 1.0)).collect();
+        let config = FitConfig { penalty_block_gamma_priors: priors, ..config("gaussian") };
+        fit_from_formula("y ~ group(g)", &data, &config)
+    };
+    let held = ("g:0", 1000.0);
+    for priors in [&[("g", 1000.0)][..], &[("g", 1.0), held], &[held, ("g", 1.0)]] {
+        let lambda = match fit(priors) {
+            Ok(FitResult::Standard(fit)) => fit.fit.lambdas[0],
+            Ok(_) => panic!("{priors:?}: not the standard fit"),
+            Err(error) => panic!("{priors:?}: {error}"),
+        };
+        assert!((lambda / 1000.0 - 1.0).abs() < 0.1, "{priors:?}: λ is {lambda}");
+    }
+    let error = fit(&[held, ("penalty:0", 1.0)]).err().expect("two names").to_string();
+    assert!(error.contains("ambiguous"), "{error}");
+}
+
 #[test]
 fn a_flat_gamma_prior_changes_nothing() {
     let [x, y] = noisy_curve(60, 465, 0.3, |x| 2.0 * x);

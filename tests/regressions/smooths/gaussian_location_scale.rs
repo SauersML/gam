@@ -90,6 +90,20 @@ fn gaussian_location_scale_recovers_sinusoidal_mean_and_scale() {
     }
 }
 
+/// The scale is constant here. Away from the optimum the Hessian of a smooth for it is
+/// indefinite, and the search ended there, with an error of the mean of 1.5 (#365).
+#[test]
+fn smooth_noise_formula_recovers_mean_on_homoscedastic_data_365() {
+    let mut rng = TestRng::new(365);
+    let x: Vec<f64> = (0..2000).map(|_| 6.0 * rng.unit() - 3.0).collect();
+    let mean: Vec<f64> = x.iter().map(|x| 1.0 + 0.7 * x + x.sin()).collect();
+    let y: Vec<f64> = mean.iter().map(|m| m + (-0.5_f64).exp() * rng.normal()).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let [found, log_sigma] = curves(&fit("y ~ s(x)", "s(x)", &data), data.values.view());
+    let errors = [rmse(&found, &mean), rmse(&log_sigma, &[-0.5; 2000])];
+    assert!(errors.iter().all(|error| *error < 0.15), "{errors:?}");
+}
+
 /// A model is fitted to `y / s`, and its coefficients are then moved to the units of `y`: the
 /// intercept of the log scale takes `ln s`. The predictor multiplied by `s` once more (#1874,
 /// #1928).

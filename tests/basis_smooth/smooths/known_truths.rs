@@ -6,6 +6,7 @@ use crate::common::{config, dataset, eta_at, fit_standard, grid, refusal, term_s
 use gam::basis::DuchonNullspaceOrder;
 use gam::data::EncodedDataset;
 use gam::smooth::{SmoothBasisSpec, build_term_collection_design};
+use gam::test_support::reference::rmse;
 use gam::test_support::rng::TestRng;
 use gam::{ErrorCategory, fit_from_formula};
 use std::f64::consts::{PI, TAU};
@@ -34,14 +35,18 @@ fn lattice(n: usize) -> Vec<Vec<f64>> {
 }
 
 /// A search for the range of a Matérn kernel that starts at 1 once gave a flat fit to the
-/// eight waves. A redundant penalty once had an infinite trace (#1379).
+/// eight waves. Two or three functions are a line or a parabola, not an error (#1130).
 #[test]
 fn smooths_of_one_covariate_recover_the_truth() {
     let wave: Truth = |x| (TAU * x[0]).sin();
     let two: Truth = |x| (2.0 * TAU * x[0]).sin();
     let eight: Truth = |x| (8.0 * TAU * x[0]).sin();
     let cubic: Truth = |x| x[0].powi(3);
-    let cases: [(&str, Truth); 24] = [
+    let line: Truth = |x| 2.0 * x[0] - 1.0;
+    let bowl: Truth = |x| 9.0 * (x[0] - 0.5).powi(2);
+    let cases: [(&str, Truth); 26] = [
+        ("y ~ s(x, k=2)", line),
+        ("y ~ s(x, k=3)", bowl),
         ("y ~ s(x, k=4)", wave),
         ("y ~ s(x, k=6)", wave),
         ("y ~ s(x, k=10)", wave),
@@ -70,6 +75,33 @@ fn smooths_of_one_covariate_recover_the_truth() {
     ];
     let probes: Vec<Vec<f64>> = grid(60).iter().map(|u| vec![0.01 + 0.98 * u]).collect();
     assert_recovery(&["x"], &cube(300, 1), &probes, 0.05, &cases);
+}
+
+/// On most draws like these a redundant penalty got an infinite weight (#1379), or the search
+/// for the range ended where the kernel is flat (#1357).
+#[test]
+fn matern_smooths_recover_the_truth_on_every_draw() {
+    let wave: Truth = |x| (TAU * x[0]).sin();
+    let surface: Truth = |x| {
+        let [a, b] = [2.0 * x[0] - 1.0, 2.0 * x[1] - 1.0];
+        (2.0 * a).sin() + (1.5 * b).cos() + 0.5 * a * b
+    };
+    let mut rng = TestRng::new(1357);
+    for (formula, d, n, truth) in [
+        ("y ~ matern(x)", 1, 200, wave),
+        ("y ~ matern(x, z)", 2, 150, surface),
+        ("y ~ matern(x, z)", 2, 400, surface),
+    ] {
+        for (draw, rows) in cube(5 * n, d).chunks(n).enumerate() {
+            let [x, z] = [0, d - 1].map(|j| rows.iter().map(|row| row[j]).collect::<Vec<f64>>());
+            let signal: Vec<f64> = rows.iter().map(|row| truth(row)).collect();
+            let y: Vec<f64> = signal.iter().map(|mean| mean + 0.1 * rng.normal()).collect();
+            let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+            let fit = fit_standard(formula, &data, &config("gaussian"));
+            let error = rmse(&fit.design.design.dot(&fit.fit.beta).to_vec(), &signal);
+            assert!(error < 0.1, "`{formula}`, draw {draw} of {n} rows: the error is {error}");
+        }
+    }
 }
 
 /// The search for the range of a Matérn kernel once stopped early and gave the mean (#2122),
