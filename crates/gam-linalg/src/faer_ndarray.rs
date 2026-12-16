@@ -4140,6 +4140,10 @@ pub struct FaerCholeskyFactor {
 }
 
 impl FaerCholeskyFactor {
+    pub fn nrows(&self) -> usize {
+        self.factor.nrows()
+    }
+
     pub fn solvevec(&self, rhs: &Array1<f64>) -> Array1<f64> {
         let mut rhs = rhs.to_owned();
         let mut rhsview = array1_to_col_matmut(&mut rhs);

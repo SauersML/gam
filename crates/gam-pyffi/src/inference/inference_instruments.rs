@@ -763,7 +763,7 @@ mod tests {
             use gam::linalg::faer_ndarray::FaerCholesky;
             h.cholesky(faer::Side::Lower).expect("SPD")
         };
-        let sensitivity = gam::solver::sensitivity::FitSensitivity::from_faer_cholesky(&factor, p);
+        let sensitivity = gam::solver::sensitivity::FitSensitivity::from_faer_cholesky(&factor);
         let beta_hat = sensitivity.apply(&rhs);
         let mu = x.dot(&beta_hat);
         let mut row_scores = Array2::<f64>::zeros((n, p));
