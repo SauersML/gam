@@ -83,7 +83,6 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip "maturin>=1.7,<2"
-          rm -rf dist
           maturin build --release -i python3 -o dist
           python -m pip install --force-reinstall dist/*.whl
 
