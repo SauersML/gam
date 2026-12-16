@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import math
+import re
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -48,6 +49,15 @@ class Split:
 
 
 Scores = Sequence[float]
+
+
+class InvalidPrediction(AssertionError):
+    """gam returned values that cannot be right, such as a negative probability."""
+
+
+def require(ok: Any, what: str) -> None:
+    if not ok:
+        raise InvalidPrediction(what)
 
 
 # --------------------------------------------------------------------- data
@@ -99,10 +109,14 @@ def predict(model: Any, data: pd.DataFrame, **options: Any) -> dict[str, np.ndar
     return out
 
 
-def finite(name: str, values: Any) -> np.ndarray:
+def finite(name: str, values: Any, *, tool: bool = False) -> np.ndarray:
+    """`values` as an array. `tool` says that they are the reference tool's, not gam's."""
     array = np.asarray(values, dtype=float)
     bad = int(np.sum(~np.isfinite(array)))
-    assert bad == 0, f"{name}: {bad} of {array.size} values are not finite"
+    what = f"{name}: {bad} of {array.size} values are not finite"
+    if tool:
+        assert bad == 0, what
+    require(bad == 0, what)
     return array
 
 
@@ -164,7 +178,8 @@ def run_r(body: str, splits: Sequence[Split], packages: Iterable[str] = ("mgcv",
         script.append("close(.con); cat('REFERENCE-COMPLETE\\n')")
         source = Path(folder) / "reference.R"
         source.write_text("\n".join(script))
-        done = subprocess.run(["Rscript", "--vanilla", str(source)], capture_output=True, text=True, check=False)
+        # Within the limit of a case, so that a tool that hangs is not taken for a slow gam.
+        done = subprocess.run(["Rscript", "--vanilla", str(source)], capture_output=True, text=True, check=False, timeout=150)
         assert done.returncode == 0 and done.stdout.rstrip().endswith("REFERENCE-COMPLETE"), (
             f"the R reference failed (exit {done.returncode}):\n{done.stderr[-3000:]}"
         )
@@ -172,7 +187,7 @@ def run_r(body: str, splits: Sequence[Split], packages: Iterable[str] = ("mgcv",
         with out.open() as handle:
             for index, name, value in csv.reader(handle):
                 results[int(index)].setdefault(name, []).append(float(value))
-    return [{name: finite(f"R {name}", values) for name, values in result.items()} for result in results]
+    return [{name: finite(f"R {name}", values, tool=True) for name, values in result.items()} for result in results]
 
 
 def _r_string(value: str) -> str:
@@ -199,6 +214,17 @@ class Quality:
             limit = f"at most {most:.6g}" if most is not None else f"at least {least:.6g}"
             self.failures.append(f"{metric} = {value:.6g}, required {limit}")
 
+    def refuses(self, says: str, call: Callable[[], object]) -> None:
+        """gam must refuse the call with a message that matches `says`."""
+        said = "nothing"
+        try:
+            call()
+        except Exception as error:
+            said = str(error)
+        self.bar("refused", float(re.search(says, said) is not None), least=1.0)
+        if self.failures:
+            self.failures.append(f"it said: {said[:500]}")
+
     def versus(
         self,
         tool: str,
@@ -219,7 +245,7 @@ class Quality:
         """
         if ceiling is None:
             ceiling = MATERIAL if scale == "difference" else CEILING
-        a, b = finite(f"gam {metric}", gam), finite(f"{tool} {metric}", reference)
+        a, b = finite(f"gam {metric}", gam), finite(f"{tool} {metric}", reference, tool=True)
         assert a.shape == b.shape and a.ndim == 1 and a.size > 0, f"{metric}: unpaired scores {a.shape} {b.shape}"
         if scale == "score":
             assert a.max() < 1 and b.max() < 1, f"{metric}: a perfect score has no ratio"
@@ -286,6 +312,16 @@ def interval_score(target: np.ndarray, low: np.ndarray, high: np.ndarray, level:
     """Winkler score of a central interval: its width plus a penalty per miss."""
     miss = np.maximum(low - target, 0) + np.maximum(target - high, 0)
     return float(np.mean(high - low + 2 / (1 - level) * miss))
+
+
+def lean(target: np.ndarray, low: np.ndarray, high: np.ndarray) -> float:
+    """How much more often the target lies above the interval than below it."""
+    return float(np.mean(target > high) - np.mean(target < low))
+
+
+def noise(values: Sequence[float]) -> float:
+    """What the mean of the values may differ by from its expectation, at 99 %."""
+    return 2.576 * float(np.std(values, ddof=1)) / math.sqrt(len(values))
 
 
 def class_log_loss(labels: np.ndarray, p: np.ndarray) -> float:

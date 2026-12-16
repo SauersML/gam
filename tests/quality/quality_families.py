@@ -23,7 +23,9 @@ from quality_harness import (
     fit,
     folds,
     gamma_deviance,
+    lean,
     log_loss,
+    noise,
     poisson_deviance,
     predict,
     replicates,
@@ -233,10 +235,17 @@ def test_recovers_probability_by_age(quality: Quality) -> None:
     splits = replicates(lambda rng: Split(data.assign(y=rng.binomial(1, truth)), data), 25, seed=39)
     gam = [predict(fit(s, "y ~ s(age)", family="binomial"), data, interval=0.95) for s in splits]
     ours = [rmse(p["posterior_mean"], truth) for p in gam]
-    theirs = [rmse(logistic(r["eta"]), truth) for r in run_r(mgcv("y ~ s(age)", "binomial()"), splits)]
+    body = """
+  m <- gam(y ~ s(age), family = binomial(), data = train, method = "REML")
+  p <- predict(m, test, se.fit = TRUE, unconditional = TRUE)
+  out$p <- plogis(p$fit); out$low <- plogis(p$fit - 1.96 * p$se.fit); out$high <- plogis(p$fit + 1.96 * p$se.fit)"""
+    mgcv_fits = run_r(body, splits)
+    theirs = [rmse(r["p"], truth) for r in mgcv_fits]
     quality.bar("rmse_share_of_range", float(np.mean(ours) / np.ptp(truth)), most=0.25)
-    covered = [np.mean((p["posterior_mean_lower"] <= truth) & (truth <= p["posterior_mean_upper"])) for p in gam]
-    quality.bar("coverage", float(np.mean(covered)), least=0.80)
+    bands = [(p["posterior_mean_lower"], p["posterior_mean_upper"]) for p in gam]
+    quality.bar("coverage", float(np.mean([np.mean((low <= truth) & (truth <= high)) for low, high in bands])), least=0.80)
+    shift = [lean(truth, *band) - lean(truth, r["low"], r["high"]) for band, r in zip(bands, mgcv_fits)]
+    quality.bar("lean_beyond_mgcv", abs(float(np.mean(shift))), most=noise(shift) + 0.01)
     quality.versus("mgcv", "probability_rmse_to_truth", ours, theirs)
 
 

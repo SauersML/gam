@@ -78,6 +78,13 @@ def sample(ranges: dict[str, tuple[float, float]], rng: np.random.Generator, n: 
     return data
 
 
+def judge(quality: Quality, terms: str, splits: list[Split], target: np.ndarray) -> None:
+    fits = [predict(fit(s, f"y ~ {terms}"), s.test, interval=0.95) for s in splits]
+    standardized = [(p["eta"] - target) / p["linear_predictor_standard_error"] for p in fits]
+    quality.bar("standardized_error", float(np.sqrt(np.mean(np.square(standardized)))), most=1.4)
+    quality.bar("error_share_of_signal", float(np.mean([rmse(p["eta"], target) for p in fits]) / target.std()), most=0.25)
+
+
 @pytest.mark.parametrize(("terms", "ranges", "truth"), CASES, ids=[case[0].replace(" ", "") for case in CASES])
 def test_error_matches_reported_uncertainty(quality: Quality, terms: str, ranges: dict[str, tuple[float, float]], truth: Truth) -> None:
     grid = sample(ranges, np.random.default_rng(1), 400)
@@ -89,10 +96,51 @@ def test_error_matches_reported_uncertainty(quality: Quality, terms: str, ranges
             train.loc[:1, "x"] = [0.0, 1.0]  # an anchored end is pinned where the data end
         return Split(train.assign(y=truth(train) + rng.normal(0, 0.3, 400)), grid)
 
-    fits = [predict(fit(s, f"y ~ {terms}"), grid, interval=0.95) for s in replicates(simulate, 6, seed=29)]
-    standardized = [(p["eta"] - target) / p["linear_predictor_standard_error"] for p in fits]
-    quality.bar("standardized_error", float(np.sqrt(np.mean(np.square(standardized)))), most=1.4)
-    quality.bar("error_share_of_signal", float(np.mean([rmse(p["eta"], target) for p in fits]) / target.std()), most=0.25)
+    judge(quality, terms, replicates(simulate, 6, seed=29), target)
+
+
+def test_one_distant_point_leaves_the_rest_resolved(quality: Quality) -> None:
+    """Evenly spaced knots would all lie between the data and the outlier, and the fit would be flat."""
+    grid = pd.DataFrame({"x": np.linspace(0.05, 0.95, 200)})
+
+    def simulate(rng: np.random.Generator) -> Split:
+        x = rng.uniform(size=300)
+        x[0] = 1e6
+        return Split(pd.DataFrame({"x": x, "y": np.sin(6 * x) + rng.normal(0, 0.2, 300)}), grid)
+
+    judge(quality, "s(x)", replicates(simulate, 6, seed=41), np.sin(6 * grid.x.to_numpy()))
+
+
+def test_fast_waves_are_not_taken_for_noise(quality: Quality) -> None:
+    """A flat line is a second optimum here, and the search must not end in it.
+
+    The error of the flat line is the spread of the waves. mgcv's Duchon smooth
+    of the same size ends there, so it is no reference for this case.
+    """
+    x = np.linspace(0, 1, 200)
+    grid = pd.DataFrame({"x": np.linspace(0.005, 0.995, 201)})
+    truth = np.sin(16 * PI * grid.x.to_numpy())
+    splits = replicates(lambda rng: Split(pd.DataFrame({"x": x, "y": np.sin(16 * PI * x) + rng.normal(0, 0.05, 200)}), grid), 4, seed=42)
+    errors = [rmse(predict(fit(s, "y ~ duchon(x, k=20)"), grid)["eta"], truth) for s in splits]
+    quality.bar("largest_error_share_of_signal", max(errors) / float(truth.std()), most=0.5)
+
+
+def test_default_tensor_refines_its_margins(quality: Quality) -> None:
+    """The first margins are too coarse for this surface: they leave a third of its spread.
+
+    This looks at the middle one of five data sets. Whether every single one is
+    refined is asked above, by `te(x, z)`.
+    """
+    ranges = {"x": (-5.0, 5.0), "z": (-5.0, 5.0)}
+    grid = sample(ranges, np.random.default_rng(1), 400)
+    truth = (grid.x * np.sin(grid.z)).to_numpy()
+
+    def simulate(rng: np.random.Generator) -> Split:
+        train = sample(ranges, rng, 1500)
+        return Split(train.assign(y=train.x * np.sin(train.z) + rng.normal(0, 0.1, 1500)), grid)
+
+    errors = [rmse(predict(fit(s, "y ~ te(x, z)"), grid)["eta"], truth) for s in replicates(simulate, 5, seed=43)]
+    quality.bar("median_error_share_of_signal", float(np.median(errors)) / float(truth.std()), most=0.05)
 
 
 def test_flat_function_stays_flat(quality: Quality) -> None:
@@ -119,9 +167,7 @@ def test_flat_function_stays_flat(quality: Quality) -> None:
 def test_refuses_ill_posed_sphere(quality: Quality, terms: str, change: dict[str, float], says: str) -> None:
     rng = np.random.default_rng(31)
     data = sample(GLOBE, rng, 200).assign(y=rng.normal(size=200), **change)
-    with pytest.raises(Exception, match=says):
-        gamfit.fit(data, f"y ~ {terms}")
-    quality.bar("refused", 1.0, least=1.0)
+    quality.refuses(says, lambda: gamfit.fit(data, f"y ~ {terms}"))
 
 
 def test_longitude_is_meaningless_at_the_pole(quality: Quality) -> None:

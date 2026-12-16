@@ -27,10 +27,12 @@
 //! pointwise coverage of the 95% posterior-mean band on a grid, both over the
 //! whole grid and over the high-noise half (`x > 0.5`, where `σ(x)` exceeds its
 //! median), must not fall below nominal by more than a one-sided Monte Carlo
-//! margin `z·SE`. `SE` is the across-replicate standard deviation of the
+//! margin `z·SE`. Neither may the truth lie above the band, or below it, more
+//! often than half of what is left, by the same margin: a band that is shifted
+//! and too wide can still reach its total. `SE` is the across-replicate standard deviation of the
 //! per-replicate coverage over `√replicates` — the sampling error of the
 //! estimate itself — and `z` is the one-sided normal quantile at family-wise
-//! false-alarm rate `FAMILY_ALPHA`, Bonferroni-split over every check.
+//! false-alarm rate `FAMILY_ALPHA`, Bonferroni-split over the levels and regions.
 //! Bayesian bands average their coverage across the function (Nychka 1988), so
 //! only under-coverage is a defect; conservative coverage is not asserted
 //! against.
@@ -63,8 +65,8 @@ const NOMINAL: f64 = 0.95;
 const N: usize = 800;
 const REPLICATES: usize = 20;
 const GRID: usize = 100;
-/// Family-wise probability that a correctly calibrated estimator fails this
-/// test by Monte Carlo chance alone.
+/// Family-wise probability that a correctly calibrated estimator fails one of
+/// the three counts (total, above, below) by Monte Carlo chance alone.
 const FAMILY_ALPHA: f64 = 0.01;
 
 fn truth_mean(x: f64) -> f64 {
@@ -142,18 +144,16 @@ fn design_at(fit: &gam::StandardFitResult, x: &[f64]) -> Array2<f64> {
         .to_dense()
 }
 
-/// Fraction of `rows` on which the 95% posterior-mean band covers the truth.
-fn covered_fraction(
+/// Fractions of `rows` on which the truth lies above and below the 95% band.
+fn missed_fractions(
     lower: &Array1<f64>,
     upper: &Array1<f64>,
     truth: &[f64],
     rows: &[usize],
-) -> f64 {
-    let hits = rows
-        .iter()
-        .filter(|&&i| lower[i] <= truth[i] && truth[i] <= upper[i])
-        .count();
-    hits as f64 / rows.len() as f64
+) -> [f64; 2] {
+    let above = rows.iter().filter(|&&i| truth[i] > upper[i]).count();
+    let below = rows.iter().filter(|&&i| truth[i] < lower[i]).count();
+    [above, below].map(|count| count as f64 / rows.len() as f64)
 }
 
 fn mean_and_se(values: &[f64]) -> (f64, f64) {
@@ -206,35 +206,33 @@ fn assert_bands_cover(tau: f64) {
             &options,
         )
         .expect("expectile band");
-        overall.push(covered_fraction(
-            &pred.mean_lower,
-            &pred.mean_upper,
-            &truth,
-            &all_rows,
-        ));
-        noisy.push(covered_fraction(
-            &pred.mean_lower,
-            &pred.mean_upper,
-            &truth,
-            &noisy_rows,
-        ));
+        let missed = |rows: &[usize]| {
+            missed_fractions(&pred.mean_lower, &pred.mean_upper, &truth, rows)
+        };
+        overall.push(missed(&all_rows));
+        noisy.push(missed(&noisy_rows));
     }
     for (region, values) in [("whole grid", &overall), ("x > 0.5", &noisy)] {
-        let (mean, se) = mean_and_se(values);
-        let floor = NOMINAL - z * se;
-        report.push(format!(
-            "tau={tau} {region}: coverage {mean:.3} (MC se {se:.3}, floor {floor:.3})"
-        ));
-        if mean < floor {
-            failures.push(format!(
-                "tau={tau} {region}: coverage {mean:.3} < {floor:.3} = {NOMINAL} - {z:.2}*{se:.3}"
+        let count = |f: fn(&[f64; 2]) -> f64| values.iter().map(f).collect::<Vec<_>>();
+        for (side, missed, nominal) in [
+            ("outside", count(|[above, below]| above + below), 1.0 - NOMINAL),
+            ("above", count(|[above, _]| *above), 0.5 * (1.0 - NOMINAL)),
+            ("below", count(|[_, below]| *below), 0.5 * (1.0 - NOMINAL)),
+        ] {
+            let (mean, se) = mean_and_se(&missed);
+            let most = nominal + z * se;
+            report.push(format!(
+                "tau={tau} {region}: truth {side} the band {mean:.3} (MC se {se:.3}, at most {most:.3})"
             ));
+            if mean > most {
+                failures.push(report[report.len() - 1].clone());
+            }
         }
     }
     eprintln!("{}", report.join("\n"));
     assert!(
         failures.is_empty(),
-        "expectile 95% bands under-cover the true expectile:\n{}\n\nall checks:\n{}",
+        "expectile 95% bands miss the true expectile too often:\n{}\n\nall checks:\n{}",
         failures.join("\n"),
         report.join("\n")
     );

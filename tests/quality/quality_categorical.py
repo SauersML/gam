@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 import pytest
-from quality_harness import Quality, Split, class_log_loss, dataset, fit, folds, replicates, rmse, run_r
+from quality_harness import Quality, Split, class_log_loss, dataset, fit, folds, replicates, require, rmse, run_r
 
 PI = np.pi
 CLASSES = ["a", "b", "c"]
@@ -34,7 +34,7 @@ def multinom(response: str, terms: str) -> str:
 def probabilities(split: Split, formula: str, classes: list[str]) -> np.ndarray:
     model = fit(split, formula, family="multinomial")
     p = np.asarray(model.predict(split.test), float)
-    assert np.abs(p.sum(axis=1) - 1).max() < 1e-9 and p.min() >= 0
+    require(np.abs(p.sum(axis=1) - 1).max() < 1e-9 and p.min() >= 0, "the class probabilities are negative or do not add up to one")
     return p[:, [list(model.classes_).index(name) for name in classes]]
 
 

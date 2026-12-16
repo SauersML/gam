@@ -14,7 +14,7 @@ import gamfit
 import numpy as np
 import pandas as pd
 import pytest
-from quality_harness import Quality, Split, concordance, dataset, fit, folds, replicates, rmse, run_r
+from quality_harness import Quality, Split, concordance, dataset, fit, folds, replicates, require, rmse, run_r
 from scipy import stats
 
 PI = np.pi
@@ -28,8 +28,9 @@ def unseen(data: pd.DataFrame, times: np.ndarray) -> pd.DataFrame:
 def curves(model: Any, data: pd.DataFrame, times: np.ndarray) -> np.ndarray:
     """S(t | x), one row per row of `data`: within [0, 1] and never increasing."""
     surface = np.asarray(model.predict(unseen(data, times), time_grid=times).survival, float)
-    assert surface.shape == (len(data), times.size) and np.isfinite(surface).all()
-    assert surface.min() >= 0 and surface.max() <= 1 and np.diff(surface, axis=1).max(initial=0) <= 1e-9
+    require(surface.shape == (len(data), times.size) and np.isfinite(surface).all(), "the survival curves are incomplete")
+    require(surface.min() >= 0 and surface.max() <= 1, "a survival probability lies outside [0, 1]")
+    require(np.diff(surface, axis=1).max(initial=0) <= 1e-9, "a survival curve rises")
     return surface
 
 

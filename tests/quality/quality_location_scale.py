@@ -293,6 +293,4 @@ def test_refuses_smooth_scale_for_single_trials(quality: Quality, data: str) -> 
         rng = np.random.default_rng(33)
         x = rng.uniform(-2, 2, 100)
         frame, terms = pd.DataFrame({"x": x, "y": rng.binomial(1, logistic(0.7 * np.sin(x)))}), "s(x, bs='tps')"
-    with pytest.raises(Exception, match="identify only the composite"):
-        fit(Split(frame, frame), f"y ~ {terms}", family="binomial", noise_formula=terms)
-    quality.bar("refused", 1.0, least=1.0)
+    quality.refuses("identify only the composite", lambda: fit(Split(frame, frame), f"y ~ {terms}", family="binomial", noise_formula=terms))

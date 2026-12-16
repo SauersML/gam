@@ -4,6 +4,10 @@ The suite writes one JSON record per case to `$QUALITY_RESULTS`. The file first
 says `complete: false`; only a session that finished every collected case turns
 that to true, so a run that was killed cannot be read as a pass. A skipped case
 counts as a failure, and so does a case that recorded no measurement.
+
+Each failure also says whether it is gam's: a missed limit, an error gam raised,
+an invalid prediction, or a worker that died. Anything else (a missing package, a reference tool that
+fails, a mistake in the case) means that nothing was measured.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -21,7 +26,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from quality_harness import Quality  # noqa: E402
+from quality_harness import InvalidPrediction, Quality  # noqa: E402
 
 
 @pytest.fixture
@@ -33,10 +38,18 @@ def quality(request: pytest.FixtureRequest) -> Generator[Quality, None, None]:
 
 @pytest.hookimpl(wrapper=True)
 def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> Generator[None, Any, Any]:
-    result = yield
     measured = pyfuncitem.funcargs.get("quality")
     assert isinstance(measured, Quality), "a quality case takes the `quality` fixture"
-    measured.finish()
+    try:
+        result = yield
+        measured.finish()
+    except Exception as error:
+        package = Path(gamfit.__file__).parent
+        raised_by_gam = isinstance(error, InvalidPrediction) or type(error).__module__.startswith("gamfit") or any(
+            package in Path(frame.filename).parents for frame in traceback.extract_tb(error.__traceback__)
+        )
+        pyfuncitem.user_properties.append(("gam_failed", raised_by_gam or bool(measured.failures)))
+        raise
     return result
 
 
@@ -49,6 +62,7 @@ class _Account:
         # The commit the engine was built from, which need not be the checkout's.
         self.engine = gamfit.build_info().get("commit")
         self.collected: set[str] = set()
+        self.uncollected: list[str] = []
         self.cases: dict[str, dict[str, Any]] = {}
         self.write(complete=False)
 
@@ -57,10 +71,14 @@ class _Account:
             "complete": complete,
             "engine": self.engine,
             "seconds": round(time.time() - self.started, 1),
-            "unfinished": sorted(self.collected - {k for k, v in self.cases.items() if v["finished"]}),
+            "unfinished": self.uncollected + sorted(self.collected - {k for k, v in self.cases.items() if v["finished"]}),
             "cases": [{"case": name, **case} for name, case in sorted(self.cases.items())],
         }
         self.path.write_text(json.dumps(document, indent=1) + "\n")
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        if report.failed:
+            self.uncollected.append(f"{report.nodeid} (cannot be loaded)")
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         self.collected.update(item.nodeid for item in session.items)
@@ -71,13 +89,14 @@ class _Account:
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         case = self.cases.setdefault(
-            report.nodeid, {"outcome": "passed", "finished": False, "seconds": 0.0, "message": "", "records": []}
+            report.nodeid, {"outcome": "passed", "finished": False, "gam_failed": False, "seconds": 0.0, "message": "", "records": []}
         )
         case["seconds"] = round(case["seconds"] + report.duration, 2)
         if report.outcome != "passed":
             case["outcome"] = "failed"
             case["message"] = str(report.longrepr)[-4000:]
             if "crashed while running" in case["message"]:
+                case["gam_failed"] = True
                 case["message"] += "\n(a case over --timeout ends its worker the same way)"
         # A worker that died reports its case once, as "???".
         if report.when in ("teardown", "???"):
@@ -85,11 +104,13 @@ class _Account:
             for name, value in report.user_properties:
                 if name == "quality":
                     case["records"] = json.loads(str(value))
+                elif name == "gam_failed":
+                    case["gam_failed"] = bool(value)
         self.write(complete=False)
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         finished = {name for name, case in self.cases.items() if case["finished"]}
-        complete = bool(self.collected) and self.collected == finished and exitstatus in (0, 1)
+        complete = bool(self.collected) and self.collected == finished and not self.uncollected and exitstatus in (0, 1)
         self.write(complete=complete)
         if not complete or any(case["outcome"] != "passed" for case in self.cases.values()):
             session.exitstatus = max(int(session.exitstatus), 1)

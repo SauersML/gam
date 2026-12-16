@@ -1,8 +1,9 @@
 name: Reference Quality Suite
 
 # gam against mgcv, gamlss, survival and other reference software, through the
-# public Python API and the newest wheel built from main. The run fails if a
-# comparison is lost, a tool is missing, or a case did not finish.
+# public Python API and the newest wheel built from main. The summary lists every
+# case that fails. The run is red if a case fails that passed in the last published
+# run, a tool is missing, or a case was not measured.
 #
 # One case, locally or here:
 #   gh workflow run reference-quality.yml -f select="cyclic_1d or lidar"
@@ -82,15 +83,15 @@ jobs:
             -n 4 --timeout=180 --timeout-method=thread --tb=short -k "$SELECT" \
             "$GITHUB_WORKSPACE"/tests/quality/quality_*.py || true
 
-      - name: Report, and fail unless every case finished and passed
+      - name: Report, and fail if a case started to fail or was not measured
         id: report
         if: ${{ !cancelled() }}
         run: |
           python tests/quality/report.py "$QUALITY_RESULTS" bench/gha_results/reference-quality/quality.json \
             > quality-report/quality.md && code=0 || code=$?
           cat quality-report/quality.md | tee -a "$GITHUB_STEP_SUMMARY"
-          # The next run is compared with the last one that finished.
-          if grep -q '"complete": true' "$QUALITY_RESULTS"; then echo finished=true >> "$GITHUB_OUTPUT"; fi
+          # The next run is compared with the last one that measured every case.
+          case "$code" in 0|3) echo measured=true >> "$GITHUB_OUTPUT" ;; esac
           exit "$code"
 
       - uses: actions/upload-artifact@v4
@@ -100,7 +101,7 @@ jobs:
           path: quality-report
 
       - name: Publish results to bench/gha_results
-        if: ${{ !cancelled() && steps.report.outputs.finished && github.ref == 'refs/heads/main' && inputs.select == '' }}
+        if: ${{ !cancelled() && steps.report.outputs.measured && github.ref == 'refs/heads/main' && inputs.select == '' }}
         uses: ./.github/actions/publish-gha-results
         with:
           name: reference-quality

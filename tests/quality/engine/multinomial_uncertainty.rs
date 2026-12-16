@@ -102,7 +102,7 @@ fn multinomial_covariance_inverts_the_observed_information() {
 
 /// Refits to new samples: the 95% intervals of the class probabilities cover the
 /// truth, and the standard errors match the errors made, neither too small nor
-/// too large.
+/// too large. No probability is too high or too low on average.
 #[test]
 fn multinomial_probability_errors_are_as_large_as_stated() {
     const REFITS: usize = 150;
@@ -111,6 +111,7 @@ fn multinomial_probability_errors_are_as_large_as_stated() {
     let truth = points.map(|x| probabilities(&TRUTH, x));
     let mut rng = StdRng::seed_from_u64(0x1234_5678);
     let (mut stated, mut made) = (0.0, 0.0);
+    let mut lean = [[0.0; 3]; 4];
     let covered: Vec<f64> = (0..REFITS)
         .map(|_| {
             let model = fit(&draw(&mut rng, 1200), "y ~ x1 + x2");
@@ -125,6 +126,7 @@ fn multinomial_probability_errors_are_as_large_as_stated() {
                     hits += usize::from(miss.abs() <= 1.959_964 * errors[class]);
                     stated += errors[class].powi(2);
                     made += miss.powi(2);
+                    lean[point][class] += miss / errors[class] / REFITS as f64;
                 }
             }
             hits as f64 / 12.0
@@ -135,10 +137,17 @@ fn multinomial_probability_errors_are_as_large_as_stated() {
     let variance = covered.iter().map(|c| (c - mean).powi(2)).sum::<f64>() / (n - 1.0);
     let noise = (variance / n).sqrt();
     let ratio = f64::sqrt(stated / made);
+    let lean = lean
+        .as_flattened()
+        .iter()
+        .fold(0.0_f64, |worst, lean| worst.max(lean.abs()));
     println!("coverage {mean:.3} (noise {noise:.3}), stated / made error {ratio:.3}");
+    println!("largest mean error {lean:.3} standard errors");
     assert!(
         mean > 0.95 - 3.1 * noise,
         "coverage {mean:.3}, noise {noise:.3}"
     );
     assert!((ratio - 1.0).abs() < 0.15, "stated / made error {ratio:.3}");
+    // The mean of 150 standardised errors has the standard error 1 / sqrt(150).
+    assert!(lean < 4.0 / n.sqrt(), "mean error {lean:.3} standard errors");
 }
