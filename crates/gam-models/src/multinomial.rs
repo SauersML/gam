@@ -87,7 +87,8 @@ use crate::vector_response::{
     MultinomialLogitLikelihood, VectorLikelihood, validate_multinomial_simplex,
 };
 use gam_data::{
-    ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy, project_encoded_to_schema,
+    ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy,
+    project_encoded_to_schema,
 };
 use gam_problem::{
     FixedLambdaCheckpoint, FixedLambdaResidualKind, FixedLambdaSolverStage, FixedLambdaStallReason,
