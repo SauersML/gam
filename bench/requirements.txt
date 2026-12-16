@@ -1,0 +1,5 @@
+# What the benchmarks need besides gamfit. Never runtime dependencies of gamfit.
+# pyGAM is pinned so that numbers stay comparable from one run to the next.
+pygam==0.12.0
+pandas
+psutil>=5.9

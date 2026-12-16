@@ -22,15 +22,15 @@ larger ``--reps`` only runs the new seeds.
 
 Parallel: ``--jobs`` worker processes at a time (default: one per CPU), each
 running one chunk of seeds of one cell. Every worker gets the one-thread env of
-``bench/pygam_compare``, so ``J`` jobs use ``J`` cores.
+``bench/isolated.py``, so ``J`` jobs use ``J`` cores.
 
 Memory-bounded: every worker's process tree is capped at ``--memcap-mb``
 (default: half of total RAM split across the jobs), the driver streams records
 to disk as they arrive, and the report reads back only the p-values.
 
-The worker subprocess runner is ``bench/pygam_compare``'s ``police``: the same
-pinned thread env, the same process-tree RSS / wall-time safety net, and the
-same scratch working directory. The timeout and memory cap are a HARNESS SAFETY
+The worker subprocess runner is ``police`` in ``bench/isolated.py``: a pinned
+thread env, a process-tree RSS / wall-time safety net, and a scratch working
+directory. The timeout and memory cap are a HARNESS SAFETY
 NET, not a solver budget, and nothing inside gamfit ever sees them.
 """
 
@@ -57,10 +57,10 @@ from .plans import PLANS, Cell, Plan
 HERE = Path(__file__).resolve().parent
 
 try:  # imported as bench.pvalue_calibration
-    from ..pygam_compare import run as policing
+    from .. import isolated
 except ImportError:  # imported as a top-level package (pytest's importlib mode)
     sys.path.insert(0, str(HERE.parent))
-    from pygam_compare import run as policing  # type: ignore[no-redef]
+    import isolated  # type: ignore[no-redef]
 
 WORKER = HERE / "worker.py"
 SCHEMA_VERSION = 1
@@ -121,7 +121,7 @@ def run_chunk(
         str(stop),
         ",".join(libs),
     ]
-    run = policing.police(cmd, cwd, timeout_s, memcap_mb)
+    run = isolated.police(cmd, cwd, timeout_s, memcap_mb)
     by_seed: dict[int, dict[str, Any]] = {}
     for line in run.stdout.splitlines():
         if line.startswith("RESULT "):
@@ -190,7 +190,7 @@ def run_plan(
         "python": platform.python_version(),
         "nproc": os.cpu_count(),
         "total_ram_mb": psutil.virtual_memory().total / 2**20,
-        "git_sha": policing.git_sha(),
+        "git_sha": isolated.git_sha(),
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     meta: dict[str, Any] = (
@@ -203,7 +203,7 @@ def run_plan(
             "timeout_s (per chunk) and memcap_mb (per worker) are a harness "
             "safety net, not a solver budget"
         ),
-        thread_env=policing.THREAD_ENV,
+        thread_env=isolated.THREAD_ENV,
     )
     meta.setdefault("invocations", []).append(invocation)
     lock = threading.Lock()
