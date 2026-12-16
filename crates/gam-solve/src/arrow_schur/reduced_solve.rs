@@ -4461,7 +4461,7 @@ pub(crate) fn rational_reduced_schur_plan_derived<B: BatchedBlockSolver + Sync>(
                 )
                 .map(|found| {
                     format!(
-                        " The spectrum's most-negative direction is vᵀSv = {:.6e} (Ritz {:.6e}                          under the fold σ = {:.6e}); the arrow elimination lifts it to a                          full-space displacement of {} eliminated coordinates, whose curvature                          is that same number by the Schur identity — so the descent direction                          is available, not merely implied.",
+                        " The spectrum's most-negative direction is vᵀSv = {:.6e} (Ritz {:.6e} under the fold σ = {:.6e}); the arrow elimination lifts it to a full-space displacement of {} eliminated coordinates, whose curvature is that same number by the Schur identity — so the descent direction is available, not merely implied.",
                         found.curvature,
                         found.ritz_eigenvalue,
                         found.shift,
@@ -4469,7 +4469,7 @@ pub(crate) fn rational_reduced_schur_plan_derived<B: BatchedBlockSolver + Sync>(
                     )
                 })
                 .unwrap_or_else(|| {
-                    " The shifted Lanczos did not certify a negative eigenpair within its                      step budget, so the probe above is the whole of the evidence."
+                    " The shifted Lanczos did not certify a negative eigenpair within its step budget, so the probe above is the whole of the evidence."
                         .to_string()
                 });
                 return Err(format!(
