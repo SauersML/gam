@@ -3664,7 +3664,6 @@ mod ift_warm_start_tests {
             nullity,
             local: local.into_shared(),
             positive_eigenvalues,
-            op: None,
         }
     }
 

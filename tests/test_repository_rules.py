@@ -88,7 +88,9 @@ def _cluster_details(root: Path) -> list[str]:
 
 def _uncollected_python_tests(root: Path) -> list[str]:
     files = _git(root, "grep", "-lE", r"^[[:space:]]*(async )?def test_", "--", "*.py")
-    collected = re.compile(r"(tests|bench|scripts/tests)/(.*/)?(test_[^/]*|[^/]*_test)\.py")
+    collected = re.compile(
+        r"(tests|bench|scripts/tests)/(.*/)?(test_[^/]*|[^/]*_test)\.py|tests/quality/quality_[^/]*\.py"
+    )
     return [name for name in files if not collected.fullmatch(name)]
 
 
@@ -144,7 +146,7 @@ RULES: dict[str, tuple[Callable[[Path], list[str]], str, *tuple[str, ...]]] = {
         "bench/run.sh",
         "#S" + "BATCH --time=1:00\n",
     ),
-    "CI collects Python tests from test_*.py in tests/, bench/ and scripts/tests/": (
+    "CI collects Python tests from test_*.py in tests/, bench/ and scripts/tests/, and tests/quality/quality_*.py": (
         _uncollected_python_tests,
         "tests/workflow_checks.py",
         "def test_a_workflow():\n    assert True\n",

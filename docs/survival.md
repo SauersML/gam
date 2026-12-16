@@ -18,6 +18,16 @@ print(prediction.survival_at([180, 365, 730]))   # one row per person, one colum
 More about the returned object is under
 [Survival predictions](predictions.md#survivalprediction).
 
+To see how well the model ranks people, compute the concordance on rows it has not
+seen. It is the share of comparable pairs in which the person with the higher
+predicted risk died first; 0.5 is chance.
+
+```python
+train, test = data[::2], data[1::2]
+half = gamfit.fit(train, "Surv(time, dead) ~ s(age) + sex")
+print(half.predict(test).concordance(test.time, test.dead))
+```
+
 ## The response
 
 | Response | Data |

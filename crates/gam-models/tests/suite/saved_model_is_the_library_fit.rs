@@ -14,7 +14,6 @@ use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula_with_
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use gam_solve::estimate::UnifiedFitResult;
-use gam_terms::smooth::{CoefficientGroupSpec, CoefficientSelector};
 
 fn next_unit(state: &mut u64) -> f64 {
     ((splitmix64(state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
@@ -374,37 +373,23 @@ fn automatic_term() {
     assert_eq!(payload.inference_notes, library.inference_notes.advisories);
 }
 
-/// The bounded solver and the link-wiggle stage read neither coefficient groups
-/// nor precision priors. Both used to fit without them.
+/// The bounded solver and the link-wiggle stage do not read precision priors. Both used
+/// to fit without them.
 #[test]
-fn groups_and_priors_are_refused_where_the_fit_would_drop_them() {
+fn priors_are_refused_where_the_fit_would_drop_them() {
     let data = table(120);
-    let grouped = |config: FitConfig| FitConfig {
-        coefficient_groups: vec![CoefficientGroupSpec {
-            name: "g".to_string(),
-            selectors: vec![CoefficientSelector::LinearTerm("z".to_string())],
-            parent: None,
-            prior: None,
-        }],
-        ..config
-    };
-    let with_prior = |config: FitConfig| FitConfig {
-        penalty_block_gamma_priors: vec![("z".to_string(), 2.0, 1.0)],
-        ..config
-    };
     for (formula, model) in [
         ("y ~ bounded(x, min=0, max=1) + z", "gaussian"),
         ("binary ~ x + z + linkwiggle(internal_knots=3)", "binomial"),
     ] {
-        for (setting, config) in [
-            ("coefficient_groups", grouped(family(model))),
-            ("precision_hyperpriors", with_prior(family(model))),
-        ] {
-            let error = fit_from_formula_with_notes(formula, &data, &config)
-                .err()
-                .unwrap_or_else(|| panic!("{formula} was fitted without {setting}"))
-                .to_string();
-            assert!(error.contains(setting), "{formula}: {error}");
-        }
+        let config = FitConfig {
+            penalty_block_gamma_priors: vec![("z".to_string(), 2.0, 1.0)],
+            ..family(model)
+        };
+        let error = fit_from_formula_with_notes(formula, &data, &config)
+            .err()
+            .unwrap_or_else(|| panic!("{formula} was fitted without the prior"))
+            .to_string();
+        assert!(error.contains("precision_hyperpriors"), "{formula}: {error}");
     }
 }

@@ -97,7 +97,7 @@ pub(crate) fn select_equal_mass_centers(
     // rotation-equivariant: under a rigid rotation of the inputs the per-leaf
     // coordinate spans change, "the widest coordinate" can flip, and a different
     // center set results — which is the root cause of #1456 (default
-    // `thinplate(x,z)` drifting under rotation). The principal axis rotates with
+    // `tps(x,z)` drifting under rotation). The principal axis rotates with
     // the data, so projecting onto it and splitting at the equal-mass median
     // along that axis selects the SAME points (up to the rotation), making the
     // low-rank center set rotation-equivariant while staying deterministic and

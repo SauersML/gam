@@ -594,6 +594,22 @@ mod tests {
         assert!(error.contains("estimate_curvature"), "{error}");
     }
 
+    /// The joint tangent fit solves without inequalities.
+    #[test]
+    fn a_constrained_term_is_refused() {
+        let (dataset, request) = (directions(20, 0.02), request("sphere", &SPHERE));
+        for term in ["s(x, shape=monotone_increasing)", "linear(x, min=0)"] {
+            let refusal = fit_response_geometry(&dataset, &format!("y0 ~ {term}"), &request, "{}")
+                .err()
+                .expect("the constraint would not be held")
+                .to_string();
+            assert!(
+                refusal.contains("a response-geometry fit does not support constrained terms"),
+                "{term}: {refusal}"
+            );
+        }
+    }
+
     /// A request field the joint tangent fit cannot see is refused by its front-door name.
     #[test]
     fn a_request_field_the_joint_fit_cannot_honour_is_refused() {
@@ -620,22 +636,5 @@ mod tests {
         }
         // `family = "auto"` names no family, and a `false` flag sets nothing.
         assert!(fit(r#"{"family": "auto", "firth": false}"#).is_ok());
-    }
-
-    /// The joint tangent fit solves without inequalities.
-    #[test]
-    fn a_constrained_term_is_refused() {
-        let dataset = directions(20, 0.02);
-        for term in ["s(x, shape=monotone_increasing)", "linear(x, min=0)"] {
-            let formula = format!("y0 ~ {term}");
-            let refusal = fit_response_geometry(&dataset, &formula, &request("sphere", &SPHERE), "{}")
-                .err()
-                .map(|error| error.to_string())
-                .unwrap_or_default();
-            assert!(
-                refusal.contains("a response-geometry fit does not support constrained terms"),
-                "{term}: {refusal:?}"
-            );
-        }
     }
 }

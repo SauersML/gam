@@ -218,18 +218,14 @@ fn matern_kernels_are_polynomials_times_an_exponential() {
     assert!((limit.expect("a limit").3 + 3.0 / (1.7 * 1.7)).abs() < 1e-12);
     let polynomial = [0.0, 0.0, -2.0 / 7.0, -2.0 / 7.0, -3.0 / 35.0, 1.0 / 105.0, 1.0 / 105.0];
     let expected = polynomial.iter().rev().fold(0.0_f64, |sum, c| sum * 3.0 + c) * (-3.0_f64).exp();
-    let got =
-        matern_kernel_log_kappasecond_derivative_from_distance(1.0, 1.0, MaternNu::NineHalves);
-    assert!((got.expect("a derivative") - expected).abs() < 1e-15);
+    let got = maternvalue_psi_triplet(1.0, 1.0, MaternNu::NineHalves).expect("the triplet").2;
+    assert!((got - expected).abs() < 1e-14, "{got} is not {expected}");
 }
 
 #[test]
 fn matern_kernels_vanish_far_away() {
     let (r, nu) = (1e308, MaternNu::NineHalves);
-    let value = matern_kernel_from_distance(r, 1.0, nu).expect("the kernel");
-    let first = matern_kernel_log_kappa_derivative_from_distance(r, 1.0, nu).expect("∂");
-    let second = matern_kernel_log_kappasecond_derivative_from_distance(r, 1.0, nu).expect("∂²");
-    assert_eq!([value, first, second], [0.0; 3]);
+    assert_eq!(matern_kernel_from_distance(r, 1.0, nu).expect("the kernel"), 0.0);
     assert_eq!(maternvalue_psi_triplet(r, 1.0, nu).expect("the triplet"), (0.0, 0.0, 0.0));
     let t = matern_operator_psi_triplet(r, 1.0, nu, 3).expect("the operators");
     assert_eq!([t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8], [0.0; 9]);
@@ -307,7 +303,6 @@ fn matern_penalties_have_mixed_derivatives_for_two_axes() {
         length_scale: MaternLengthScale::fixed(0.9),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: Some(vec![0.1, -0.1]),
     };
@@ -362,8 +357,8 @@ fn each_axis_has_its_scale_in_the_distance() {
         (parts[0], 4.0),
         (parts[1], 1.0),
         (r, 5.0_f64.sqrt()),
-        (aniso_distance(&x, &center, &eta), 5.0_f64.sqrt()),
-        (aniso_distance(&x, &center, &[0.0; 3]), 5.0_f64.sqrt()),
+        (aniso_distance_with_scales(&x, &center, &aniso_axis_scales(&eta)), 5.0_f64.sqrt()),
+        (aniso_distance_with_scales(&x, &center, &[1.0; 3]), 5.0_f64.sqrt()),
     ] {
         assert_abs_diff_eq!(got, expected, epsilon = 1e-12);
     }

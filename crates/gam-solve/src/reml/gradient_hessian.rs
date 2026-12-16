@@ -3624,6 +3624,17 @@ impl<'a> RemlState<'a> {
         })
     }
 
+    /// The residual variance of the least-squares fit, and the energy `β̂ᵀSβ̂` it gives to each
+    /// penalty. `None` for a fit without products, so for every family but the Gaussian.
+    pub(crate) fn least_squares_energies(&self) -> Option<(f64, Vec<f64>)> {
+        let products = self.gaussian_fixed_cache_if_eligible()?;
+        let fit = products.reference.as_ref()?;
+        let (deviance, ..) =
+            crate::estimate::smooth_floor_dp(fit.weighted_rss, self.gaussian_dp_floor_scale());
+        let energies = self.canonical_penalties.iter().map(|penalty| penalty.quadratic(&fit.beta, 1.0));
+        Some((deviance / self.positive_weight_observation_count() as f64, energies.collect()))
+    }
+
     /// The weighted sum of squares of `y − offset` that a least-squares fit on the columns outside
     /// the smooths leaves: those without a penalty, and the linear terms with a ridge of their own.
     /// In a model of linear terms alone the ridges are all there is to choose, and they count.
@@ -4075,12 +4086,6 @@ impl<'a> RemlState<'a> {
         X: Into<DesignMatrix>,
     {
         let x = x.into();
-
-        // Single-shot structural redundancy diagnostic. Fires exactly once
-        // per RemlState construction — see
-        // `gam_terms::construction::report_penalty_pair_redundancy` for the
-        // logging policy. O(k² · block_dim²); negligible at fit-prep.
-        gam_terms::construction::report_penalty_pair_redundancy(canonical_penalties.as_ref());
 
         let expected_len = canonical_penalties.len();
         let nullspace_dims = match nullspace_dims {

@@ -202,7 +202,7 @@ def test_a_term_that_does_not_exist_is_refused_with_what_does(term, message):
 
 
 def test_a_document_that_is_no_model_is_refused_in_words():
-    with pytest.raises(gamfit.errors.SchemaMismatchError, match="names no kind"):
+    with pytest.raises(gamfit.errors.DataError, match="names no kind"):
         gamfit.loads(b'{"a": 1}')
 
 

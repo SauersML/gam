@@ -277,12 +277,7 @@ fn standard_conformal_penalty(
     });
     // The conformal refits minimize the plain penalized likelihood: an
     // inequality-constrained coefficient space is a different fitting map.
-    let constrained = design.linear_constraints.is_some()
-        || design
-            .coefficient_lower_bounds
-            .as_ref()
-            .is_some_and(|bounds| bounds.iter().any(|bound| bound.is_finite()));
-    if expectile || fit_config.weight_column.is_some() || constrained {
+    if expectile || fit_config.weight_column.is_some() || design.linear_constraints.is_some() {
         return None;
     }
     let normal_matrix = fit.penalized_hessian()?;

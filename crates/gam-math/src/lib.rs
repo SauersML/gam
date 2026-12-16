@@ -3,7 +3,6 @@ pub mod branch_free;
 pub mod categorical;
 mod double_double;
 pub mod edm_row;
-pub mod fractional_rank;
 pub mod gaussian_reciprocal;
 pub mod jet_scalar;
 pub mod jet_tower;

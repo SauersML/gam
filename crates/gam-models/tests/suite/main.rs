@@ -74,3 +74,7 @@ mod survival_summary_block_offsets_3568;
 mod warm_start_from;
 #[cfg(test)]
 mod weibull_survival_summary_3297;
+#[cfg(test)]
+mod basis_check_reads_each_curve;
+#[cfg(test)]
+mod saved_model_is_the_library_fit;

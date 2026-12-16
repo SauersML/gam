@@ -80,9 +80,7 @@ fn termspec(request: Request) -> TermCollectionSpec {
     TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "sex".to_string(),
-            feature_col: 1,
             feature_cols: linear_feature_cols,
-            categorical_levels: Vec::new(),
             double_penalty: true,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -109,7 +107,6 @@ fn termspec(request: Request) -> TermCollectionSpec {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
             frozen_parametric_residualization: None,
         }],
         level: Default::default(),

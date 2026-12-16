@@ -1,12 +1,11 @@
 # p-values
 
-gamfit reports a p-value in three places. Each answers its own question.
+`model.summary()` has two kinds of p-value. Each answers its own question.
 
 | Where | Question | Small means |
 | --- | --- | --- |
-| `model.summary()`, or `gam summary` | Is this term zero? | The term matters. |
-| `model.smooth_significance(data)` | Is this smooth zero? Refits the model without it. | The term matters. |
-| `model.basis_check(data)` | Is this smooth's basis too small? | Raise or drop `k`. |
+| The tables of terms, also in `gam summary` | Is this term zero? | The term matters. |
+| `model.summary().basis_checks` | Is this smooth's basis too small? | Raise or drop `k`. |
 
 ```python
 import numpy as np
@@ -18,36 +17,36 @@ data = {"x": x, "z": z, "y": np.sin(6 * x) + rng.normal(0, 0.3, 300)}
 
 model = gamfit.fit(data, "y ~ s(x) + s(z)")
 print(model.summary().smooth_terms_frame())
-for row in model.smooth_significance(data):
+for row in model.summary().basis_checks:
     print(row)
 ```
 
-## Which one to use
-
-Read `summary()` first: it needs no data and covers every kind of term. Use
-`smooth_significance` when a decision depends on one smooth. It is a
-likelihood-ratio test, takes one extra fit per smooth, and also accounts for the
-smoothing parameters having been chosen from the same data.
-
-`smooth_significance` reports `p_value_corrected`; use that one. The other
-p-values in the row show what it would be without the small-sample correction.
-
 ## What the tests are
 
-- **Smooths and groups in `summary()`** use a score test that the term's variance
-  is zero (Lin 1997; Zhang and Lin 2003). It does not depend on how strongly the
-  term itself was smoothed. A Wald test on the fitted curve does, and is badly
-  calibrated when the curve has been shrunk to nothing. How strongly the other terms
-  were smoothed does not matter either, except for groups: a covariate that is constant
-  within groups is judged against the variation between groups.
-- **Linear terms** are shrunk by default, so they get the same score test,
-  reported as a signed value. Unpenalized coefficients get the usual t or z test.
-- **`smooth_significance`** compares twice the log-likelihood ratio with its exact
-  distribution at the fitted smoothing parameters, then applies a Bartlett
-  correction.
+- **Smooths, factors and groups** are tested for a variance of zero, with the
+  likelihood ratio averaged over the possible sizes of the effect. It does not depend
+  on how strongly the term itself was smoothed. A Wald test on the fitted curve does,
+  and is badly calibrated when the curve has been shrunk to nothing.
+- **The other terms** do not matter either, neither their curves nor how strongly they
+  were smoothed. The price is some power: whatever the term shares with the others
+  counts for neither, so a real effect needs more rows when the other terms have many
+  coefficients.
+- **A covariate that is constant within groups** is judged against the variation
+  between the groups. With few groups its p-value can be too small. In 3,000 simulated
+  datasets of 100 rows without an effect, 7.7% of the p-values of such a smooth were
+  below 0.05 with 10 groups, and 6.1% with 20. The excess comes from fits that put the
+  variance between groups at zero, which you see as an `edf` near zero for the group.
+  Don't rely on the p-value then. With groups of equal size, a fit to one average row
+  per group avoids the problem. In a model with a second formula, few groups can make
+  the p-value too small in other fits too.
+- **Linear terms** are shrunk by default, so they get the same test, reported as a
+  signed value. Unpenalized coefficients get the usual t or z test.
+- **Expectile regression** has no likelihood, so its p-values are approximate. Far
+  from `tau = 0.5` and with few rows they are too small.
 
 When no valid test exists there is no p-value, and `p_value_unavailable` gives the
-reason. Shape-constrained smooths are one such case.
+reason. Shape-constrained smooths are one such case. A coefficient that a fit holds at a
+bound counts as fixed while the other terms are tested.
 
 p-values assume that you chose the model before you looked at the data. After
 trying many formulas, they are too small.
@@ -60,9 +59,10 @@ A p-value is calibrated if, when the term really is zero, it falls below 0.05 in
 measures that, with pyGAM on the same datasets.
 
 **The table below describes gamfit 0.1.268.** That version still used Wald tests
-in `summary()` and gave groups no p-value. Most of its gamfit rows fail. The score
-tests described above replaced those tests and have not been measured in this
-table yet, so it is not evidence for or against them.
+in `summary()` and gave groups no p-value. Most of its gamfit rows fail. The rows
+"gamfit LR" are a test that gamfit no longer has. The tests described above replaced
+both and have not been measured in this table yet, so it is not evidence for or
+against them.
 
 - *size@a* is the share of null datasets with p at most `a`; it should equal `a`.
 - *KS D* is the distance of the null p-values from uniform.

@@ -188,45 +188,8 @@ pub(crate) fn validate_positive_optional_usize(
 }
 
 pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize> {
-    match &term.basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            smooth_term_primary_column(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: term.name.clone(),
-                basis: (**inner).clone(),
-                shape: term.shape.clone(),
-                joint_null_rotation: None,
-            })
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_term_primary_column(&SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: term.name.clone(),
-            basis: (**smooth).clone(),
-            shape: term.shape.clone(),
-            joint_null_rotation: None,
-        }),
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            if spec.continuous_cols.len() == 1 {
-                Some(spec.continuous_cols[0])
-            } else {
-                None
-            }
-        }
-        SmoothBasisSpec::BSpline1D { feature_col, .. } => Some(*feature_col),
-        SmoothBasisSpec::ThinPlate { feature_cols, .. }
-        | SmoothBasisSpec::Sphere { feature_cols, .. }
-        | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }
-        | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::MeasureJet { feature_cols, .. }
-        | SmoothBasisSpec::Duchon { feature_cols, .. }
-        | SmoothBasisSpec::Pca { feature_cols, .. }
-        | SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
-            if feature_cols.len() == 1 {
-                Some(feature_cols[0])
-            } else {
-                None
-            }
-        }
+    match term.basis.structural_feature_cols()[..] {
+        [column] => Some(column),
+        _ => None,
     }
 }

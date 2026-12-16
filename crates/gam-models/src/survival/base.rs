@@ -296,8 +296,8 @@ pub struct CauseSpecificRoystonParmarBlock {
 /// Cause-specific competing-risks survival as a blockwise custom family.
 ///
 /// Each cause is represented by one `ParameterBlockState`, so endpoint-specific
-/// coefficients, shared smoothing labels, and user-defined coefficient groups
-/// stay on the existing `CustomFamily` / `BlockwiseFitOptions` joint-fit path.
+/// coefficients and shared smoothing labels stay on the existing
+/// `CustomFamily` / `BlockwiseFitOptions` joint-fit path.
 #[derive(Debug, Clone)]
 pub struct CauseSpecificRoystonParmarFamily {
     blocks: Vec<CauseSpecificRoystonParmarBlock>,
@@ -3209,8 +3209,7 @@ impl WorkingModelSurvival {
             RawInnerReparamContext, assemble_reparameterized_inner,
         };
         use gam_terms::construction::{
-            canonicalize_penalty_specs, precompute_reparam_invariant_from_canonical,
-            stable_reparameterizationwith_invariant,
+            PenaltyFrame, canonicalize_penalty_specs, stable_reparameterization,
         };
         use gam_terms::penalty_spec::PenaltySpec;
 
@@ -3395,7 +3394,7 @@ impl WorkingModelSurvival {
         //     matrices+ranges — λ-INDEPENDENT, fixed across the whole outer loop
         //     (a future WorkingModelSurvival cache can memoize them; see the cost
         //     note in the Inc-2 handoff).
-        //   * `stable_reparameterizationwith_invariant` embeds λ = e^{ρ} into
+        //   * `stable_reparameterization` embeds λ = e^{ρ} into
         //     `e_transformed` / `canonical_transformed`, so it MUST be recomputed
         //     at every outer iterate. This is the only λ-dependent piece here.
         //
@@ -3410,7 +3409,6 @@ impl WorkingModelSurvival {
                 local: b.matrix.clone(),
                 col_range: b.range.clone(),
                 structure_hint: None,
-                op: None,
             })
             .collect();
         let nullspace_dims: Vec<usize> = active_penalty_blocks
@@ -3433,14 +3431,12 @@ impl WorkingModelSurvival {
                 k_count
             )));
         }
-        let reparam_invariant =
-            precompute_reparam_invariant_from_canonical(&canonical_penalties, p)
-                .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
-        let reparam = stable_reparameterizationwith_invariant(
+        let reparam = stable_reparameterization(
             &canonical_penalties,
             &lambdas,
             p,
-            &reparam_invariant,
+            None,
+            PenaltyFrame::Transformed,
         )
         .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
 

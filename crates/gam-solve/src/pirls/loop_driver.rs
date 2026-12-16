@@ -59,7 +59,6 @@ use gam_problem::{
 };
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2, s};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The stationarity band a converged-η scale refresh holds the reported pair
 /// `(β̂, scale)` to.
@@ -324,44 +323,6 @@ fn scale_estimator_resolution(n: usize) -> f64 {
     gam_linalg::roundoff::accumulation_growth(n)
 }
 
-/// #1868 deterministic n-independence instrument.
-///
-/// Process-global accumulator of the number of length-`n` row-element touches
-/// (array allocations / row-wise scans) performed by the Gaussian
-/// zero-iteration inner synthesis on the **#1033 n-free κ-trial skip path**
-/// (`row_prediction_is_stale`). On that path the outer criterion, gradient and
-/// inner solve are all served from the k-space ψ-Gram sufficient statistics, so
-/// the architectural invariant (#1033: "each hyperparameter trial touches only
-/// k×k objects") requires this counter to stay FLAT — it must not grow with `n`.
-/// A value that scales with `n` is exactly the #1868 O(n)-per-callback
-/// regression (the stale-row lane re-materialising `offset`/`y`/`weights` and
-/// the constant working-weight derivative arrays per trial instead of sharing
-/// the once-built frozen row bundle).
-///
-/// This is the *deterministic* replacement for the old wall-clock
-/// per-callback-ratio gate (#1868 / #2055): the same invariant, read as an exact
-/// integer in milliseconds at small `n` instead of a noisy timing ratio that
-/// needed a multi-hour 320k sweep to surface. Monotonic; callers snapshot the
-/// value before and after the κ-trial phase and assert on the delta.
-pub(crate) static NFREE_SKIP_ROW_ELEMENT_TOUCHES: AtomicU64 = AtomicU64::new(0);
-
-/// Record `elems` length-`n` row-element touches on the n-free κ-trial skip
-/// path (see [`NFREE_SKIP_ROW_ELEMENT_TOUCHES`]). Called at each length-`n`
-/// materialisation the stale-row Gaussian synthesis performs; after the #1868
-/// frozen-row-bundle fix the skip path performs none, so the accumulator holds
-/// flat across `n`.
-#[inline]
-pub(crate) fn record_nfree_skip_row_touches(elems: usize) {
-    NFREE_SKIP_ROW_ELEMENT_TOUCHES.fetch_add(elems as u64, Ordering::Relaxed);
-}
-
-/// Read the process-global n-free κ-trial skip-path row-touch accumulator.
-/// Exposed so the spatial length-scale driver can snapshot deltas across the
-/// κ-optimisation phase and thread them into the reported timing.
-pub fn nfree_skip_row_element_touches() -> u64 {
-    NFREE_SKIP_ROW_ELEMENT_TOUCHES.load(Ordering::Relaxed)
-}
-
 pub(crate) fn exact_lambdas_from_rho(rho: LogSmoothingParamsView<'_>) -> Array1<f64> {
     rho.exact_exp()
 }
@@ -499,10 +460,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     let link_function = config.link_function();
 
-    use gam_terms::construction::{
-        EngineDims, stable_reparameterization_engine_canonical,
-        stable_reparameterization_original_frame,
-    };
+    use gam_terms::construction::{PenaltyFrame, stable_reparameterization};
 
     let x_original: DesignMatrix = x.into();
     // Auto-detect sparse structure in dense designs so the sparse-native path
@@ -561,16 +519,17 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // result, so `H = XᵀWX + S` and the penalty's log-determinant belong to one penalty. The
     // sparse solve stays in the design's coordinates (`qs = I`), and its penalty is decomposed
     // block by block: a random effect with thousands of levels never meets a p×p factorization.
-    let reparameterize = if use_sparse_native {
-        stable_reparameterization_original_frame
+    let frame = if use_sparse_native {
+        PenaltyFrame::Original
     } else {
-        stable_reparameterization_engine_canonical
+        PenaltyFrame::Transformed
     };
-    let reparam = reparameterize(
+    let reparam = stable_reparameterization(
         penalty.canonical_penalties,
         lambdas_slice,
-        EngineDims::new(penalty.p, penalty.canonical_penalties.len()),
+        penalty.p,
         penalty.reparam_invariant,
+        frame,
     )?;
     let transform_active =
         (!use_sparse_native).then(|| WorkingReparamTransform(Arc::new(reparam.qs.clone())));
@@ -746,9 +705,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             } else {
                 // No bundle attached (producer could not build it): fall back to
                 // the correct-but-O(n) re-materialisation so the fit is never
-                // wrong. Counted so the deterministic gate still sees this work.
-                let n_rows = offset.len();
-                record_nfree_skip_row_touches(11 * n_rows);
+                // wrong.
                 let final_eta = offset.to_owned();
                 let priorweights_owned = priorweights.to_owned();
                 let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
@@ -1026,7 +983,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .map(|beta| beta.to_owned())
         .unwrap_or_else(|| {
             Coefficients::new(start_coefficients(
-                penalty.p,
+                &x_original,
                 &config.likelihood.spec.response,
                 &config.link_kind,
                 y,

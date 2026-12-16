@@ -525,11 +525,6 @@ fn deterministic_gaussian_standard_fit(
         // `Z'X'WX Z` is the penalized Hessian itself.
         weighted_gram: Some(penalized_hessian.clone()),
         identified_subspace: None,
-        // Exact fit ⇒ no working residual on any row that carries weight.
-        working_residual: Some(gam_terms::inference::smooth_score_test::WorkingResidual {
-            weighted_norm: 0.0,
-            rows: weights.iter().filter(|&&w| w > 0.0).count(),
-        }),
     };
     let geometry = Some(gam_solve::estimate::FitGeometry {
         coefficient_gauge,
@@ -602,6 +597,7 @@ fn deterministic_gaussian_standard_fit(
         resolvedspec,
         basis_adequacy: Vec::new(),
         adaptive_bases: adaptive_bases(&request.spec),
+        evidence_only: false,
         kappa_timing: None,
         saved_link_state: gam_solve::estimate::FittedLinkState::Standard(None),
         wiggle_knots: None,
@@ -1068,10 +1064,7 @@ fn exact_gaussian_boundary(
     let design = realize_standard_design(request).map_err(|err| WorkflowError::InvalidConfig {
         reason: format!("deterministic Gaussian candidate could not build its design: {err}"),
     })?;
-    if design.design.ncols() == 0
-        || design.coefficient_lower_bounds.is_some()
-        || design.linear_constraints.is_some()
-    {
+    if design.design.ncols() == 0 || design.linear_constraints.is_some() {
         return Ok(ExactGaussianVerdict::Interior(design));
     }
     let adjusted_response = request.y.as_ref() - request.offset.as_ref() - &design.affine_offset;

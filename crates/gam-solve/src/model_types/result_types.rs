@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::model_types::{Dispersion, EstimationError};
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::utils::stack_offsets;
-use gam_terms::inference::smooth_score_test::WorkingResidual;
+use gam_terms::inference::smooth_score_test::WorkingModel;
 use gam_problem::{
     FitStationarityEvidence, GlmLikelihoodSpec, InverseLink, LatentCLogLogState,
     LikelihoodScaleMetadata, LikelihoodSpec, LogLikelihoodNormalization, MixtureLinkSpec,
@@ -168,7 +168,6 @@ mod per_term_edf_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -281,7 +280,6 @@ mod per_term_edf_tests {
                 coefficient_influence: Some(influence),
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -358,7 +356,6 @@ mod per_term_edf_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -563,7 +560,6 @@ mod per_term_edf_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -1392,14 +1388,6 @@ pub struct CriterionErrorBound {
     pub value_band: f64,
 }
 
-impl CriterionErrorBound {
-    /// The reported value's error below its exact minimum is at most
-    /// `value_band`; above it, at most `decrease_left + value_band`.
-    pub fn above_minimum(&self) -> f64 {
-        self.decrease_left + self.value_band
-    }
-}
-
 /// The Newton polish a mint took before certifying (#2954).
 ///
 /// The mint's Newton-decrement verdict is stricter than any search stop, so the
@@ -1983,6 +1971,10 @@ pub struct FitOptions {
     /// Prior on the smoothing parameters, added to the criterion. `Flat` leaves
     /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
+    /// Fit for the evidence alone: the search ends at its certified Laplace
+    /// optimum and admits no block correction there. The basis-growth loop
+    /// compares sizes by that evidence and returns none of these fits.
+    pub evidence_only: bool,
     /// Where the search starts, one entry per penalty block, when an earlier fit
     /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
     /// normalized by. That is the strength of the penalty itself, which a nested
@@ -2006,6 +1998,7 @@ impl Default for FitOptions {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: gam_problem::RhoPrior::default(),
+            evidence_only: false,
             start_log_strengths: None,
         }
     }
@@ -2869,26 +2862,12 @@ pub struct FitArtifacts {
     /// [`CoefficientModeSelection::NotRecorded`], which claims nothing.
     #[serde(default)]
     pub coefficient_mode_selection: CoefficientModeSelection,
-    /// The variance-component score test of every random-effect term, computed
-    /// once on the training fit's own IRLS row state
-    /// (`gam_terms::inference::random_effect_test`). The summary's
-    /// random-effect rows read their p-value (or its typed absence) from here,
-    /// so the CLI, Rust and persisted-model surfaces report the same number.
-    /// Empty on a model with no such term and on a payload written before the
-    /// test existed; a summary treats a term missing from it as not recorded.
-    /// Ridged linear terms are recorded in `linear_term_tests`, never here.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub random_effect_tests:
-        Vec<gam_terms::inference::random_effect_test::RandomEffectTestRecord>,
-    /// The same variance-component score test for every linear term carrying
-    /// the null-recovery ridge (`TermCollectionDesign::ridged_linear_ranges`),
-    /// computed on the same row state (#3573). The summary's ridged linear
-    /// rows read their statistic and p-value from here instead of from the
-    /// Wald ratio of the shrunk coefficient. Empty when no linear term is
-    /// ridged; a summary treats a ridged term missing from it as not recorded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linear_term_tests:
-        Vec<gam_terms::inference::random_effect_test::RandomEffectTestRecord>,
+    /// The working linear model a standard fit's score tests read
+    /// (`gam_terms::inference::smooth_score_test`), in the frame of `beta`: a
+    /// saved fit keeps no rows to rebuild it from. `None` for a family that
+    /// records none, whose tests read its stationarity instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_model: Option<WorkingModel>,
 }
 
 /// A certified outer point (gam#3002): `theta`, the outer coordinates in the order
@@ -3048,8 +3027,7 @@ impl std::fmt::Debug for FitArtifacts {
                     .as_ref()
                     .map(|seed| (seed.theta.len(), seed.beta.len())),
             )
-            .field("random_effect_tests", &self.random_effect_tests)
-            .field("linear_term_tests", &self.linear_term_tests)
+            .field("working_model", &self.working_model)
             .finish()
     }
 }
@@ -3392,13 +3370,6 @@ pub struct FitInference {
     /// does not form this Hessian.
     #[serde(default)]
     pub identified_subspace: Option<IdentifiedCoefficientSubspace>,
-    /// The working residual `‖z − Xβ̂‖²_W` over the `n⁺` rows that carry
-    /// curvature, in the metric of [`Self::weighted_gram`]. The smooth score
-    /// test's estimated scale reads the full model's unpenalized residual off
-    /// it (gam#3832). `None` where the fit publishes no working model in that
-    /// metric.
-    #[serde(default)]
-    pub working_residual: Option<WorkingResidual>,
 }
 
 /// The wire form [`FitInference`] deserializes through.
@@ -3444,8 +3415,6 @@ struct FitInferenceWire {
     weighted_gram: Option<Array2<f64>>,
     #[serde(default)]
     identified_subspace: Option<IdentifiedCoefficientSubspace>,
-    #[serde(default)]
-    working_residual: Option<WorkingResidual>,
 }
 
 impl From<FitInferenceWire> for FitInference {
@@ -3474,7 +3443,6 @@ impl From<FitInferenceWire> for FitInference {
             coefficient_influence: wire.coefficient_influence,
             weighted_gram: wire.weighted_gram,
             identified_subspace: wire.identified_subspace,
-            working_residual: wire.working_residual,
         }
     }
 }
@@ -4118,6 +4086,7 @@ mod training_response_fingerprint_tests {
 #[cfg(test)]
 mod assembly_inner_status_gate_tests {
     use super::*;
+    use crate::estimate::smooth_term_summary::ScoreTestFit;
     use crate::pirls::PirlsStatus;
 
     /// Assemble a minimal, otherwise-valid fit whose only variable is the inner
@@ -4175,7 +4144,6 @@ mod assembly_inner_status_gate_tests {
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             }),
             fitted_link: FittedLinkState::Standard(None),
             geometry: None,
@@ -5046,28 +5014,144 @@ mod assembly_inner_status_gate_tests {
             constrained_posterior: None,
             working: None,
         });
-        UnifiedFitResult::try_from_parts(parts).expect("identity-frame fixture assembles")
+        let mut fit =
+            UnifiedFitResult::try_from_parts(parts).expect("identity-frame fixture assembles");
+        // A family of two blocks, whose scale is one.
+        fit.likelihood_family = None;
+        fit.likelihood_scale = LikelihoodScaleMetadata::Unspecified;
+        fit
     }
 
     fn score_test_p_value(fit: &UnifiedFitResult) -> f64 {
-        let hessian = fit.saved_frame_penalized_hessian().unwrap().unwrap();
-        let gram = fit.saved_frame_weighted_gram().unwrap().unwrap();
-        let beta = fit.beta_from_gauge_shift().unwrap();
-        gam_terms::inference::smooth_score_test::smooth_score_test(
-            gam_terms::inference::smooth_score_test::SmoothScoreTestInput {
-                beta: beta.view(),
-                penalized_hessian: &hessian,
-                weighted_gram: &gram,
-                coeff_range: 0..2,
-                structural_penalties: &[Array2::eye(2)],
-                random_effects: &[],
-                scale: gam_terms::inference::smooth_score_test::ScoreTestScale::Known {
-                    covariance_scale: 1.0,
-                },
-            },
-        )
-        .expect("the term is testable")
-        .p_value
+        score_test_p_value_beside(fit, &[])
+    }
+
+    fn score_test_p_value_beside(
+        fit: &UnifiedFitResult,
+        random_effects: &[std::ops::Range<usize>],
+    ) -> f64 {
+        ScoreTestFit::of(fit, random_effects.to_vec())
+            .expect("the fit carries its curvatures")
+            .test(0..2, gam_terms::inference::smooth_score_test::EffectPrior::Independent)
+            .expect("the term is testable")
+            .p_value
+    }
+
+    /// gam#3568: the test belongs to the saved coefficients. A gauge that ties a smooth to a
+    /// penalized coefficient of another block, however strongly, and one that holds a further
+    /// coefficient fixed give the p-value of the fit expressed in the saved frame, also when that
+    /// other coefficient is a random effect, which keeps its prior.
+    #[test]
+    fn the_score_test_does_not_depend_on_the_gauge_3568() {
+        let gram = ndarray::array![[3.0, 0.5, 0.2], [0.5, 2.0, 0.1], [0.2, 0.1, 1.5]];
+        let hessian = &gram + &(Array2::<f64>::eye(3) * 0.7);
+        let saved = ndarray::array![0.3, -0.2, 1.0];
+        let last = 2..3;
+        let beside: [&[std::ops::Range<usize>]; 2] = [&[], std::slice::from_ref(&last)];
+        let in_saved_frame = identity_frame_fit(&saved, &hessian, &gram);
+        let expected = beside.map(|random| score_test_p_value_beside(&in_saved_frame, random));
+        assert!(expected.iter().all(|&p| p > 0.0 && p < 1.0));
+        assert!((expected[0] - expected[1]).abs() > 1e-4, "the prior of a random effect counts");
+        for coupling in [-0.4, -5.0] {
+            let mix = ndarray::array![[2.0, 1.0, coupling], [0.5, 1.0, 0.3], [0.0, 0.0, 1.0]];
+            let first = (0.8 - coupling) / 1.5;
+            let theta = ndarray::array![first, -0.5 - 0.5 * first, 1.0];
+            let pull = |form: &Array2<f64>| mix.t().dot(&form.dot(&mix));
+            for fixed in [0, 1] {
+                let mut fit = identity_frame_fit(&theta, &pull(&hessian), &pull(&gram));
+                let lift =
+                    ndarray::concatenate![ndarray::Axis(0), mix, Array2::zeros((fixed, 3))];
+                fit.lift_to_saved_frame(&gam_problem::Gauge::from_t(
+                    lift,
+                    &[2, 1 + fixed],
+                    &[2, 1],
+                ))
+                .expect("a section lifts");
+                for (a, b) in fit.beta.iter().zip([0.3, -0.2, 1.0, 0.0]) {
+                    assert!((a - b).abs() <= 1e-14, "{a} vs {b}");
+                }
+                for (expected, random) in expected.iter().zip(beside) {
+                    let got = score_test_p_value_beside(&fit, random);
+                    assert!(
+                        (expected - got).abs() <= 1e-10,
+                        "coupling {coupling}, {fixed} fixed, random {}: {expected} vs {got}",
+                        random.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// gam#3568: a constrained fit is tested on the face its mode lies on, so also when its
+    /// posterior moments were declined. That is the test of the model without the
+    /// coefficient the active row fixes, whatever the curvature off the face.
+    #[test]
+    fn declined_moments_keep_the_score_test_3568() {
+        use crate::constrained_posterior::{
+            ConePosteriorMomentDecline, ConstrainedPosteriorGeometry,
+        };
+        use crate::estimate::PValueUnavailable;
+        use gam_terms::inference::smooth_score_test::{
+            EffectPrior, ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
+        };
+        let gram = ndarray::array![[3.0, 0.5, 0.2], [0.5, 2.0, 0.1], [0.2, 0.1, 1.5]];
+        let mut hessian = gram.clone();
+        hessian[[0, 0]] += 0.7;
+        hessian[[1, 1]] += 0.7;
+        hessian[[2, 2]] = -1.0;
+        let p_value = |beta: Array1<f64>, row: [f64; 3], bound: f64| {
+            let mut fit = identity_frame_fit(&beta, &hessian, &gram);
+            let constraints = gam_problem::LinearInequalityConstraints::new(
+                Array2::from_shape_vec((1, 3), row.to_vec()).expect("one row"),
+                ndarray::array![bound],
+            )
+            .expect("a finite row");
+            let decline = ConePosteriorMomentDecline::at_converged_mode(
+                hessian.view(),
+                &constraints,
+                &beta,
+                "the precision is indefinite".to_string(),
+            )
+            .expect("the mode is feasible");
+            assert_eq!(decline.active_rows, vec![0]);
+            fit.geometry.as_mut().expect("the fixture has a geometry").constrained_posterior =
+                Some(ConstrainedPosteriorGeometry::with_decline(constraints, beta, decline));
+            ScoreTestFit::of(&fit, Vec::new())
+                .expect("the face carries a working moment")
+                .test(0..1, EffectPrior::Independent)
+                .map(|test| test.p_value)
+        };
+
+        let on_face = |form: &Array2<f64>| form.slice(ndarray::s![0..2, 0..2]).to_owned();
+        let expected = smooth_score_test(SmoothScoreTestInput {
+            working_moment: on_face(&hessian).dot(&ndarray::array![0.3, -0.2]).view(),
+            penalized_hessian: &on_face(&hessian),
+            weighted_gram: &on_face(&gram),
+            score_gram: &on_face(&gram),
+            coeff_range: 0..1,
+            prior: EffectPrior::Independent,
+            random_effects: &[],
+            prior_uncertainty: None,
+            scale: ScoreTestScale::Known { covariance_scale: 1.0 },
+        })
+        .expect("the model without the fixed coefficient is testable")
+        .p_value;
+        for bound in [0.0, 1.5] {
+            let got = p_value(ndarray::array![0.3, -0.2, bound], [0.0, 0.0, 1.0], bound)
+                .expect("the active row leaves the term alone");
+            assert!((expected - got).abs() <= 1e-12, "bound {bound}: {expected} vs {got}");
+        }
+        assert!(expected > 0.0 && expected < 1.0);
+        assert_eq!(
+            p_value(ndarray::array![0.0, -0.2, 1.0], [1.0, 0.0, 0.0], 0.0).err(),
+            Some(PValueUnavailable::NotIdentified),
+            "the active row fixes the term itself"
+        );
+        assert_eq!(
+            p_value(ndarray::array![0.3, -0.2, 1.0], [1.0, 0.0, 0.0], 0.3).err(),
+            Some(PValueUnavailable::FitCurvatureUnavailable),
+            "the active row holds the term away from the centre of its penalty"
+        );
     }
 
     /// gam#3346 acceptance: under a square gauge (the mean-wiggle de-alias

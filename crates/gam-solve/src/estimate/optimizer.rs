@@ -13,7 +13,6 @@ use crate::model_types::{FaceProbe, PosteriorCenter};
 use gam_problem::{EtaFeasibility, OrderedRhoBounds};
 use gam_problem::dispersion_cov::se_from_covariance;
 use gam_problem::{NegbinRootDisplacementGap, NegbinThetaRootDisplacement};
-use gam_terms::inference::smooth_score_test::WorkingResidual;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -954,6 +953,7 @@ where
         specs,
         heuristic_log_lambdas,
         None,
+        false,
         opts,
     )
 }
@@ -1450,6 +1450,7 @@ pub(crate) fn optimize_external_designwith_heuristic_log_lambdas_andwarm_start<X
     s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
     warm_start_beta: Option<ArrayView1<'_, f64>>,
+    evidence_only: bool,
     opts: &ExternalOptimOptions,
 ) -> Result<ExternalOptimResult, EstimationError>
 where
@@ -1656,13 +1657,19 @@ where
     } else {
         reml_state.start_curvature_weights()?
     };
-    let rho_resolvability =
+    let mut rho_resolvability =
         crate::estimate::rho_domain::resolvability_domain_and_limit_faces_from_design(
             domain_weights.view(),
             &reml_state.x,
             canonical_shared.as_slice(),
         )
         .map_err(EstimationError::LayoutError)?;
+    // Where every term has lost its penalty. The criterion only rises below it, except along a
+    // penalty whose energy still counts, so a second minimum is looked for here, not at the edge.
+    let least_penalized = rho_resolvability.lower.clone();
+    if let Some((variance, energies)) = reml_state.least_squares_energies() {
+        rho_resolvability.lower_past_energies(variance, &energies);
+    }
     let crate::estimate::rho_domain::ResolvabilityDomain {
         lower: rho_domain_lower,
         upper: rho_domain_upper,
@@ -2008,10 +2015,13 @@ where
             // (`rho_optimizer::probe_face_for_a_lower_basin`, the rule every
             // face probe shares).
             let strategy_result = if first_round && k > 0 {
+                // The energy of a ridge that ended below that would hide every gain of the others.
+                let mut face = least_penalized.clone();
+                face.zip_mut_with(&first.rho, |edge, &rho| *edge = edge.min(rho));
                 let (published, probe) = crate::rho_optimizer::probe_face_for_a_lower_basin(
                     &mut reml_state,
                     first,
-                    rho_model_domain.0.clone(),
+                    face,
                     |state, rho| state.compute_cost(rho),
                     |state, start| run_search(state, &problem.clone().with_initial_rho(start)),
                 )?;
@@ -2591,20 +2601,11 @@ where
                 );
                 // #1082: the certified joint Laplace optimum decides the #784
                 // correction's admission, as for the rho-only search below.
-                if mixture_dim == 0
+                if !evidence_only
+                    && mixture_dim == 0
                     && sas_dim == 0
                     && reml_state.block_correction_admission_deferred()
-                    && reml_state.decide_block_correction_admission(
-                        &final_rho,
-                        // The certificate's own value resolution at the point the
-                        // admission is decided: the correction's Gauss–Hermite
-                        // order target (#3004).
-                        outer_result
-                            .criterion_certificate
-                            .as_ref()
-                            .and_then(|certificate| certificate.criterion_error)
-                            .map(|error| error.value_band),
-                    )?
+                    && reml_state.decide_block_correction_admission(&final_rho, &outer_result)?
                 {
                     // The corrected search continues from that optimum, its one
                     // start (#1082).
@@ -2678,7 +2679,8 @@ where
         // admission. An admitted correction changes the criterion, so the search
         // continues from this optimum under it. A search that did not certify
         // never decides, and the certificate gate after the loop refuses it typed.
-        if mixture_dim == 0
+        if !evidence_only
+            && mixture_dim == 0
             && sas_dim == 0
             && student_t_dim == 0
             && outer_result.converged()
@@ -2687,16 +2689,7 @@ where
                 .as_ref()
                 .is_some_and(|certificate| certificate.certifies())
             && reml_state.block_correction_admission_deferred()
-            && reml_state.decide_block_correction_admission(
-                &final_rho,
-                // As above: the order target is the band the certificate at this
-                // point judges the criterion against (#3004).
-                outer_result
-                    .criterion_certificate
-                    .as_ref()
-                    .and_then(|certificate| certificate.criterion_error)
-                    .map(|error| error.value_band),
-            )?
+            && reml_state.decide_block_correction_admission(&final_rho, &outer_result)?
         {
             // The corrected search continues from that optimum, its one start
             // (#1082).
@@ -3863,7 +3856,7 @@ where
             // matrix) AND corrupts the frequentist covariance `Ve = F·H⁻¹·φ`
             // (since (F_sym)·H⁻¹ ≠ H⁻¹·X'WX·H⁻¹) AND distorts the
             // Wood-corrected reference d.f. `tr(F_jj)² / tr(F_jj²)` consumed
-            // by `smooth_test::reference_df` (tr(F²) ≠ tr(F_sym²) in general).
+            // by `edf1` (tr(F²) ≠ tr(F_sym²) in general).
             // See issue #1027.
             let f_mat = posterior_factor.solve_matrix(&xwx).map_err(|error| {
                 EstimationError::RemlOptimizationFailed(format!(
@@ -4453,22 +4446,6 @@ where
                 ))
             })?;
     }
-    // The working residual in its Pearson form: at the accepted step the score
-    // is `u = W_F(z − η)` with `W_F` the score-side Fisher weight, and the norm
-    // is `Σ u²/W_F`, each row of null mean `φ` (not `Σ u²/W_H` in the observed
-    // curvature `finalweights`, which is biased for a non-canonical link;
-    // gam#3832). The identity-link weighted RSS is that sum, formed from the
-    // response directly and snapped with the dispersion it sets.
-    let working_residual = if cfg.likelihood.spec.is_gaussian_identity() {
-        Some(WorkingResidual {
-            weighted_norm: weighted_rss,
-            rows: n as usize,
-        })
-    } else {
-        let scores =
-            &pirls_res.solveweights * &(&pirls_res.solveworking_response - &pirls_res.final_eta);
-        WorkingResidual::of(pirls_res.solveweights.view(), scores.view())
-    };
     let inference = opts.compute_inference.then(|| FitInference {
         edf_by_block,
         penalty_block_trace,
@@ -4487,7 +4464,6 @@ where
         coefficient_influence,
         weighted_gram,
         identified_subspace,
-        working_residual,
     });
 
     let pirls_status = pirls_res.status;
@@ -4641,6 +4617,21 @@ where
         )
     };
 
+    let mut reml_score = outer_result.final_value;
+    let mut criterion_certificate = outer_result.criterion_certificate.clone();
+    if let Some(correction) = reml_state.negligible_block_correction() {
+        reml_score += correction.cost;
+        if let Some(certificate) = criterion_certificate.as_mut() {
+            if let Some(band) = certificate.value_band.as_mut() {
+                *band += correction.error;
+            }
+            if let Some(error) = certificate.criterion_error.as_mut() {
+                error.value_band += correction.error;
+                error.decrease_left += correction.decrease_left;
+            }
+        }
+    }
+
     // Beside the wall of a link's domain a prediction averages over a law that ends there, and a
     // Firth fit's score has one more term. Both still average around the mode.
     let curved = pirls_res.likelihood.spec.link_function() != LinkFunction::Identity
@@ -4702,7 +4693,7 @@ where
         }),
         artifacts: FitArtifacts {
             pirls: Some(pirls_res),
-            criterion_certificate: outer_result.criterion_certificate.clone(),
+            criterion_certificate,
             lower_face_probe,
             rho_covariance,
             // Persist the optimized target's Firth state so saved-model
@@ -4715,7 +4706,7 @@ where
         inference,
         covariance_conditional: beta_covariance.map(Array2::from),
         covariance_corrected: beta_covariance_corrected,
-        reml_score: (!zero_covariance_boundary).then_some(outer_result.final_value),
+        reml_score: (!zero_covariance_boundary).then_some(reml_score),
         outer_cost_evals: usize::try_from(
             // A panic elsewhere can poison this lock, but the count it guards is
             // a diagnostic that is still perfectly readable; recover it rather

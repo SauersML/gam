@@ -22,13 +22,13 @@ use gam_problem::RhoPrior;
 
 use faer::Side;
 
-use faer::sparse::{SparseColMat, Triplet};
+use faer::sparse::SparseColMat;
 
 use ndarray::parallel::prelude::*;
 
 use ndarray::{
-    Array, Array1, Array2, Array3, Array4, ArrayView1, ArrayView2, ArrayViewMut1,
-    ArrayViewMut2, Axis, s,
+    Array, Array1, Array2, Array3, Array4, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2,
+    Axis, s,
 };
 
 use rayon::prelude::*;

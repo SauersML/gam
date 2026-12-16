@@ -267,8 +267,9 @@ fn refuse_what_the_likelihood_does_not_read(
             return Err(WorkflowError::InvalidConfig { reason });
         }
     }
-    let one_hazard = matches!(mode, Transformation | Weibull);
-    reject_unrealized_precision_priors(config, &chosen, one_hazard)?;
+    if !matches!(mode, Transformation | Weibull) {
+        reject_unrealized_precision_priors(config, &chosen)?;
+    }
     if !matches!(mode, LocationScale | MarginalSlope) {
         refuse_link_spellings(parsed.linkspec.as_ref(), config, &chosen)?;
     }
@@ -781,6 +782,7 @@ impl<'a> SurvivalModel<'a, '_> {
                 slope_offset,
                 score_warp: routing.score_warp,
                 link_dev: routing.link_dev,
+                score_influence_jacobian: None,
                 latent_z_policy: config.marginal_slope_latent_policy(),
                 declared_latent_law: config.declared_latent_law_grid()?,
             },

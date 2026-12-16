@@ -30,8 +30,8 @@ mod polylog;
 // ---- Core types, evaluation, planning, and the (ψ) derivative engine ----
 mod bspline_build;
 mod bspline_eval;
+mod bspline_rows;
 mod center_selection;
-pub mod closed_form_operator;
 mod cubic_regression;
 mod derivative_penalty;
 pub(crate) mod duchon_kernel_math;
@@ -81,9 +81,7 @@ pub use constant_curvature_smooth::{
     realized_constant_curvature_length_scale,
 };
 
-pub(crate) use constant_curvature_smooth::{
-    constant_curvature_center_chart_radius2, constant_curvature_data_chart_radius2,
-};
+pub(crate) use constant_curvature_smooth::constant_curvature_chart_radius2;
 
 pub use measure_jet_predict::{
     MeasureJetExtrapolationSpectrum, measure_jet_ambient_gradient,
@@ -107,16 +105,13 @@ pub use sphere_spec::{
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
 };
 
-pub(crate) use cyclic::{
-    create_cyclic_bspline_basis_dense, cyclic_knot_anchor, cyclic_uniform_knot_vector,
-    wrap_to_period,
-};
+pub(crate) use cyclic::{cyclic_uniform_knot_vector, wrap_to_period};
 
 // Concern modules: flatten each onto `basis::` so external paths are unchanged.
 pub use bspline_build::*;
 pub use bspline_eval::*;
+pub(crate) use bspline_rows::{BandedRows, BsplineRows, PeriodicBsplineRows, ROWS_PER_TASK};
 pub use center_selection::*;
-pub use closed_form_operator::ClosedFormPenaltyOperator;
 pub use cubic_regression::CubicRegressionBasis;
 pub(crate) use cubic_regression::select_cr_knots;
 pub use derivative_penalty::*;
@@ -157,10 +152,6 @@ mod zz_measure_polar_harmonic_jet_tests;
 mod zz_basis_is_capacity_determined_2684_tests;
 
 #[cfg(test)]
-mod zz_aniso_psi_rotation_2760_tests;
-#[cfg(test)]
 mod zz_duchon_axis_psi_2735_tests;
 #[cfg(test)]
 mod zz_duchon_chart_psi_979_tests;
-#[cfg(test)]
-mod zz_exterior_boundary_slopes_tests;

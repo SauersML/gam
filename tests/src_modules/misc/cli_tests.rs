@@ -49,7 +49,7 @@ use gam::inference::data::{
     load_dataset_projected,
 };
 use gam::inference::formula_dsl::{
-    LinkChoice, LinkMode, ParsedTerm, effectivelinkwiggle_formulaspec, parse_link_choice,
+    LinkChoice, ParsedTerm, effectivelinkwiggle_formulaspec, parse_link_choice,
     parse_linkwiggle_formulaspec, parse_surv_response,
 };
 use gam::inference::model::{
@@ -1332,7 +1332,7 @@ fn required_columns_for_fit_includes_auxiliary_formula_columns() {
     let parsed = parse_formula("y ~ x + te(pc1, pc2)")
         .expect("parse main formula");
     let Ok(Command::Fit(args)) = parse_cli(&[
-        "fit", "train.csv", "y ~ x + te(pc1, pc2)", "--predict-noise", "z + smooth(w)",
+        "fit", "train.csv", "y ~ x + te(pc1, pc2)", "--predict-noise", "z + s(w)",
         "--slope-formula", "slope_x + slope_z", "--z-column", "z_anchor", "--out", "model.json",
     ]) else {
         panic!("the fit arguments should parse");
@@ -2600,7 +2600,6 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -2622,7 +2621,6 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -2644,7 +2642,6 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -2677,7 +2674,6 @@ fn does_notwarn_for_singlemultivariate_matern_spatial_term() {
                     center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
                     nu: MaternNu::ThreeHalves,
-                    double_penalty: true,
                     include_intercept: false,
                     identifiability: gam::basis::MaternIdentifiability::default(),
                     aniso_log_scales: None,
@@ -2686,7 +2682,6 @@ fn does_notwarn_for_singlemultivariate_matern_spatial_term() {
                 input_scale: None,
             },
             shape: gam::smooth::ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2719,7 +2714,6 @@ fn warns_for_repeated_univariate_thinplate_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -2737,7 +2731,6 @@ fn warns_for_repeated_univariate_thinplate_spatial_terms() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -2747,9 +2740,9 @@ fn warns_for_repeated_univariate_thinplate_spatial_terms() {
     let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
 
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("2 separate 1D thinplate/tps spatial smooths"));
+    assert!(warnings[0].contains("2 separate 1D tps spatial smooths"));
     assert!(warnings[0].contains("s(pc1, bs=tps) + s(pc2, bs=tps)"));
-    assert!(warnings[0].contains("thinplate(pc1, pc2)"));
+    assert!(warnings[0].contains("tps(pc1, pc2)"));
 }
 
 #[test]
@@ -2757,9 +2750,7 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "pc1".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: LinearCoefficientGeometry::default(),
             coefficient_min: None,
@@ -2787,7 +2778,6 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
                 input_scale: None,
             },
             shape: gam::smooth::ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2796,11 +2786,12 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
     let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
 
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("feature(s) [pc1]"));
-    assert!(warnings[0].contains("duchon(pc1, pc2, pc3)"));
-    assert!(warnings[0].contains("linear(pc1)"));
-    assert!(warnings[0].contains("residualizes the smooth against the intercept"));
-    assert!(warnings[0].contains("nonlinear remainder"));
+    assert!(warnings[0].contains("`duchon(pc1, pc2, pc3)` leaves `pc1` to the linear terms"));
+
+    // `pc1:x` is no function of the smooth's variables, so nothing is shared.
+    let mut interaction = spec;
+    interaction.linear_terms[0].feature_cols = vec![0, 3];
+    assert!(collect_smooth_structure_warnings(&interaction, &headers, "model").is_empty());
 }
 
 #[test]
@@ -2829,7 +2820,6 @@ fn warns_for_nested_smooth_terms_with_hierarchical_ownership() {
                     input_scale: None,
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
                 frozen_parametric_residualization: None,
@@ -2850,7 +2840,6 @@ fn warns_for_nested_smooth_terms_with_hierarchical_ownership() {
                     },
                 },
                 shape: gam::smooth::ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -3067,7 +3056,7 @@ fn parse_linkwiggle_rejects_unknown_options() {
         .expect_err("unknown linkwiggle options should be rejected");
     assert!(
         err.to_string()
-            .contains("linkwiggle() does not support option(s) knots")
+            .contains("linkwiggle() does not accept option `knots`")
     );
 }
 
@@ -3197,7 +3186,7 @@ fn parse_timewiggle_rejects_unknown_options() {
         .expect_err("unknown timewiggle options should be rejected");
     assert!(
         err.to_string()
-            .contains("timewiggle() does not support option(s) knots")
+            .contains("timewiggle() does not accept option `knots`")
     );
 }
 
@@ -3720,7 +3709,7 @@ fn build_termspec_rejects_duchon_double_penalty_option() {
         &mut inference_notes,
     )
     .expect_err("Duchon double_penalty should be rejected");
-    assert!(err.to_string().contains("does not support double_penalty"));
+    assert!(err.to_string().contains("does not accept option `double_penalty`"));
     assert!(inference_notes.is_empty());
 }
 
@@ -5249,13 +5238,24 @@ fn parse_link_choice_rejects_flexible_blended_link() {
 }
 
 #[test]
-fn parse_link_choice_flexible_shorthand_defaults_to_probit() {
-    let choice = parse_link_choice(None, true)
-        .expect("parse flexible shorthand")
+fn parse_link_choice_accepts_binomial_aliases() {
+    let probit = parse_link_choice(Some("binomial-probit"))
+        .expect("parse binomial-probit")
         .expect("link choice");
-    assert!(matches!(choice.mode, LinkMode::Flexible));
-    assert!(matches!(choice.link, LinkFunction::Probit));
-    assert!(choice.mixture_components.is_none());
+    assert!(matches!(probit.link, LinkFunction::Probit));
+    assert!(probit.mixture_components.is_none());
+
+    let logit = parse_link_choice(Some("binomial-logit"))
+        .expect("parse binomial-logit")
+        .expect("link choice");
+    assert!(matches!(logit.link, LinkFunction::Logit));
+    assert!(logit.mixture_components.is_none());
+
+    let cloglog = parse_link_choice(Some("binomial-cloglog"))
+        .expect("parse binomial-cloglog")
+        .expect("link choice");
+    assert!(matches!(cloglog.link, LinkFunction::CLogLog));
+    assert!(cloglog.mixture_components.is_none());
 }
 
 fn parse_survival_inverse_link(
@@ -5386,7 +5386,7 @@ fn parse_survival_inverse_link_supports_loglog_and_cauchit() {
 
 #[test]
 fn flexible_link_injects_default_linkwiggle_config() {
-    let link_choice = parse_link_choice(Some("flexible(logit)"), false)
+    let link_choice = parse_link_choice(Some("flexible(logit)"))
         .expect("parse flexible link choice");
     let cfg = effectivelinkwiggle_formulaspec(None, link_choice.as_ref())
         .expect("flexible link should inject wiggle config");
@@ -5871,19 +5871,6 @@ fn saved_linkwiggle_derivative_matches_exact_constrained_basis_chain_rule() {
             expected[i]
         );
     }
-}
-
-#[test]
-fn parse_formula_allows_nested_expression_arguments_in_smooth_calls() {
-    let parsed = parse_formula("y ~ s(log(x + 1), bs=duchon, centers=12, power=0, order=1)")
-        .expect("formula");
-    let ParsedTerm::Smooth { vars, options, .. } = &parsed.terms[0] else {
-        panic!("expected smooth term");
-    };
-    assert_eq!(vars, &vec!["log(x + 1)".to_string()]);
-    assert_eq!(options.get("bs").map(String::as_str), Some("duchon"));
-    assert_eq!(options.get("power").map(String::as_str), Some("0"));
-    assert_eq!(options.get("order").map(String::as_str), Some("1"));
 }
 
 #[test]

@@ -28,7 +28,6 @@ macro_rules! bail_invalid_estim {
     };
 }
 
-pub mod analytic_penalties;
 pub mod basis;
 pub mod chunked_kernel_design;
 pub mod construction;
@@ -39,7 +38,6 @@ pub mod penalty_spec;
 mod removed_spellings;
 pub mod smooth;
 pub mod smooth_descriptor;
-pub mod structure;
 pub mod term_builder;
 pub mod topology;
 
@@ -54,15 +52,3 @@ pub use fit_notes::{FitNoteSink, FitNotes};
 pub use isotropic_scale::{IsotropicScale, IsotropicScaleError, OriginalUnits, StandardizedUnits};
 pub use penalty_spec::{PenaltySpec, validate_penalty_spec_shape};
 
-pub use analytic_penalties::{
-    ARDPenalty, AnalyticPenalty, AnalyticPenaltyKind, AnalyticPenaltyRegistry,
-    BlockOrthogonalityPenalty, BlockSparsityPenalty, DecoderIncoherencePenalty, DifferenceOpKind,
-    EdgeRestriction, HarmonicRoughnessPenalty, IsometryEvaluationOrder, IsometryPenalty,
-    IsometryReference, IvaeRidgeMeanGauge, MechanismSparsityPenalty, NestedPrefixPenalty,
-    NuclearNormPenalty, OrderedBetaBernoulliHessianDiagThirdChannels, OrderedBetaBernoulliPenalty,
-    OrthogonalityPenalty, ParametricRowPrecisionPriorPenalty, PenaltyConcavity, PenaltyTier,
-    PsiSlice, RhoCoordinateKind, RowPrecisionPriorPenalty, ScadMcpPenalty,
-    ShapeMonotonicityPenalty,
-    SheafConsistencyPenalty, SmoothThresholdPenalty, SoftmaxAssignmentSparsityPenalty,
-    SparsityKind, SparsityPenalty, TopKActivationPenalty, TotalVariationPenalty, WeightField,
-};

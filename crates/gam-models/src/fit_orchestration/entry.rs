@@ -53,9 +53,8 @@ pub fn canonical_standard_fit_options(
         linear_constraints: inputs.linear_constraints,
         firth_bias_reduction: inputs.firth_bias_reduction,
         rho_prior: Default::default(),
-        // Explicit opt-in only. Clones share the same lazy/opened store handle;
-        // no formula fit consults ambient process state.
-        start_log_strengths: None,
+        evidence_only: false,
+        start_log_strengths: config.start_log_strengths.clone(),
     }
 }
 
@@ -606,12 +605,10 @@ mod unread_firth_and_family_refusal_tests {
             let message = refusal("Surv(t, e) ~ x", config(family));
             assert!(message.contains("conflicts with a Surv(...) response"), "{message}");
         }
-        for family in ["royston-parmar", "survival"] {
-            let message = refusal("y ~ x", config(family));
-            assert!(message.contains("requires a Surv(entry, exit, event)"), "{message}");
-            materialize("Surv(t, e) ~ x", &dataset(), &config(family))
-                .unwrap_or_else(|error| panic!("{family} names the survival fit: {error}"));
-        }
+        let message = refusal("y ~ x", config("royston-parmar"));
+        assert!(message.contains("requires a Surv(entry, exit, event)"), "{message}");
+        materialize("Surv(t, e) ~ x", &dataset(), &config("royston-parmar"))
+            .unwrap_or_else(|error| panic!("the family names the survival fit: {error}"));
     }
 
     #[test]

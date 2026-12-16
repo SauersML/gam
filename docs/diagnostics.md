@@ -12,7 +12,7 @@ data["y"] = np.sin(data.x) + 0.5 * data.z + rng.normal(0, 0.3, n)
 
 model = gamfit.fit(data, "y ~ s(x) + s(z)")
 print(model.summary())
-print(model.basis_check(data))
+print(model.summary().basis_checks)
 model.plot(data, kind="residuals")
 ```
 
@@ -21,7 +21,7 @@ there are three questions left, in this order.
 
 ## 1. Is each basis large enough?
 
-`basis_check` tests whether the residuals still have structure that a smooth's
+`basis_checks` tests whether the residuals still have structure that a smooth's
 basis cannot represent.
 
 | Field | Meaning |
@@ -42,9 +42,10 @@ print(report.metrics)                   # mae, rmse, bias, r_squared
 model.plot(data, kind="observed_vs_predicted")
 ```
 
-`diagnose` compares predictions with any labelled table, so pass held-out rows to
-measure how well the model predicts. `model.residuals(data)` returns residuals
-alone.
+`diagnose` compares predictions with any table that has the response, so pass
+held-out rows to measure how well the model predicts. `model.residuals(data)`
+returns residuals alone. For a survival model use the
+[concordance](survival.md#survival-models) instead.
 
 | You see | Try |
 | --- | --- |

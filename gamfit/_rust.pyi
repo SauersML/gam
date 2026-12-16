@@ -34,7 +34,6 @@ __all__ = [
     "__version__",
     "affine_design_table",
     "auc_from_predictions",
-    "basis_adequacy_json",
     "brier_from_predictions",
     "build_info",
     "classification_metrics",
@@ -83,7 +82,6 @@ __all__ = [
     "select_topology_table",
     "simplex_frechet_mean",
     "sklearn_fit_metadata",
-    "smooth_significance",
     "sphere_frechet_mean",
     "survival_concordance",
     "survival_curve_at",
@@ -299,7 +297,6 @@ def affine_design_table(model: _FittedModel, rows: _EncodedTable) -> dict[Any, A
 
 def auc_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
 
-def basis_adequacy_json(model: _FittedModel, rows: _EncodedTable) -> str: ...
 
 def brier_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> float: ...
 
@@ -397,7 +394,6 @@ def simplex_frechet_mean(values: ArrayLike, weights: ArrayLike | None = ...) -> 
 
 def sklearn_fit_metadata(columns: Sequence[str], formula: str | None, target: str | None, external: bool) -> tuple[str, list[str], str, str]: ...
 
-def smooth_significance(model: _FittedModel, rows: _EncodedTable) -> Any: ...
 
 def sphere_frechet_mean(values: ArrayLike, weights: ArrayLike | None = ...) -> NDArray[np.float64]: ...
 

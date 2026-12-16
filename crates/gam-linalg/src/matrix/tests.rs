@@ -183,7 +183,7 @@ use super::operator::certified_quadratic_form_diag;
 use crate::matrix::LinearOperator;
 use faer::sparse::{SparseColMat, SymbolicSparseColMat, Triplet};
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError, ResourcePolicy};
-use ndarray::{Array1, Array2, ArrayViewMut2, Axis, array, s};
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis, array, s};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -864,57 +864,55 @@ fn weighted_operator_certification_reports_smallest_nonfinite_row() {
     }
 }
 
-/// Perf (#1017): the fused scale-once + `fast_atb` Dense×Dense cross-block
-/// assembly in `BlockDesignOperator::diag_xtw_x` must equal the full stacked
-/// reference Gram `Xᵀ diag(w) X` for a multi-block dense layout with SIGNED
-/// weights (the observed-Hessian regime that exercises the sign-correct
-/// asymmetric cross kernel). Several dense blocks of differing widths so the
-/// off-diagonal slicing and the symmetric transpose fill are both covered.
+/// The Gram matrix and the row variances of a design in blocks are those of the
+/// written-out matrix, for every pair of block kinds, over several row chunks and
+/// with weights of both signs.
 #[test]
-fn block_design_fused_dense_cross_matches_stacked_reference_xtwx() {
-    let b0 = array![
-        [1.0, 2.0],
-        [0.5, -1.0],
-        [3.0, 0.25],
-        [-2.0, 1.5],
-        [0.75, -0.5],
-    ];
-    let b1 = array![
-        [-1.0, 0.5, 2.0],
-        [1.5, -0.25, 0.0],
-        [0.0, 1.0, -1.5],
-        [2.0, 0.5, 1.0],
-        [-0.5, -1.0, 0.25],
-    ];
-    let b2 = array![[0.5], [-1.0], [2.0], [0.25], [-0.75]];
+fn every_pair_of_blocks_matches_the_written_out_design() {
+    const N: usize = 1_000;
+    let dense = |p: usize, phase: f64| {
+        Array2::from_shape_fn((N, p), |(i, j)| ((i * (j + 2)) as f64 * 0.37 + phase).sin())
+    };
+    let level = |groups: usize| {
+        let ids = (0..N).map(|i| (i % 11 != 3).then_some(i * i % groups)).collect();
+        DesignBlock::RandomEffect(Arc::new(RandomEffectOperator::new(ids, groups)))
+    };
+    let entries: Vec<_> = (0..N)
+        .flat_map(|i| [Triplet::new(i, i % 4, 1.0 + i as f64 / 500.0), Triplet::new(i, 4, -0.5)])
+        .collect();
+    let sparse = SparseColMat::try_new_from_triplets(N, 5, &entries).expect("sparse block");
+    let lazy = ColumnReadOperator { values: dense(2, 0.9), apply_calls: AtomicUsize::new(0) };
+    let op = BlockDesignOperator::new(vec![
+        DesignBlock::Intercept(N),
+        level(5),
+        DesignBlock::Dense(DenseDesignMatrix::from(dense(3, 0.1))),
+        DesignBlock::Sparse(SparseDesignMatrix::new(sparse)),
+        DesignBlock::Dense(DenseDesignMatrix::from(Arc::new(lazy))),
+        level(7),
+        DesignBlock::Dense(DenseDesignMatrix::from(dense(4, 1.7))),
+    ])
+    .expect("block design");
+    let x = DenseDesignOperator::to_dense(&op);
+    let agree = |what: &str, got: ArrayView2<'_, f64>, expected: ArrayView2<'_, f64>| {
+        assert_eq!(got.dim(), expected.dim());
+        for (at, &value) in expected.indexed_iter() {
+            let error = (got[at] - value).abs();
+            assert!(error < 1e-9, "{what} at {at:?}: {} instead of {value}", got[at]);
+        }
+    };
 
-    let mut stacked = Array2::<f64>::zeros((5, 6));
-    stacked.slice_mut(s![.., 0..2]).assign(&b0);
-    stacked.slice_mut(s![.., 2..5]).assign(&b1);
-    stacked.slice_mut(s![.., 5..6]).assign(&b2);
+    let weights = Array1::from_shape_fn(N, |i| (i as f64 * 0.71).cos());
+    let gram = op.diag_xtw_x(&weights).expect("block Gram");
+    let expected = x.t().dot(&(&x * &weights.view().insert_axis(Axis(1))));
+    agree("Gram", gram.view(), expected.view());
 
-    let blocks = vec![
-        DesignBlock::Dense(DenseDesignMatrix::from(b0)),
-        DesignBlock::Dense(DenseDesignMatrix::from(b1)),
-        DesignBlock::Dense(DenseDesignMatrix::from(b2)),
-    ];
-    let op = BlockDesignOperator::new(blocks).expect("block design");
-
-    // Signed weights: the cross kernel must NOT clamp to PSD here.
-    let weights = array![1.5, -0.5, 2.0, -1.0, 0.75];
-    let weighted = stacked.clone() * weights.view().insert_axis(Axis(1));
-    let expected = stacked.t().dot(&weighted);
-
-    let got = op.diag_xtw_x(&weights).expect("block fused xtwx");
-    assert_eq!(got.dim(), (6, 6));
-    let max_diff = (&got - &expected)
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_diff < 1e-10,
-        "fused block Dense×Dense Gram mismatch: max_diff={max_diff}"
-    );
+    let p = x.ncols();
+    let root = Array2::from_shape_fn((p, p), |(i, j)| ((3 * i + 5 * j) as f64).cos() / (1 + i) as f64);
+    let middle = root.dot(&root.t());
+    let diagonal = op.quadratic_form_diag(&middle).expect("block quadratic form");
+    let expected = (&x.dot(&middle) * &x).sum_axis(Axis(1));
+    let column = |values: Array1<f64>| values.insert_axis(Axis(1));
+    agree("row variance", column(diagonal).view(), column(expected).view());
 }
 
 #[test]
