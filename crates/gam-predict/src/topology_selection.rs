@@ -231,7 +231,7 @@ pub fn select_topology(
                 Some(latent) => Some(retopologized_document(&document, latent, &name)?),
                 None => request.config_json.map(str::to_string),
             };
-            let config = gam_config::parse_fit_config_json(config_json.as_deref())?;
+            let config = gam_models::fit_request::parse_fit_config_json(config_json.as_deref())?;
             Ok((formula, config))
         });
         let (formula, config) = match prepared {

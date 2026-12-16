@@ -20,11 +20,13 @@ pub mod block_count_error;
 pub mod block_role;
 pub mod block_spec;
 mod constraint_set;
+pub mod custom_family;
 pub mod custom_family_blockwise;
 pub mod custom_family_error;
 pub mod diagnostics;
 pub mod dispersion;
 pub mod dispersion_cov;
+mod error_category;
 pub mod estimation_error;
 pub mod execution_path;
 pub mod failure_category;
@@ -38,6 +40,7 @@ pub mod jeffreys_arming;
 pub mod joint_penalty;
 mod linear_constraints;
 pub mod log_strength;
+pub mod model_spec;
 pub mod monotone_root_error;
 pub mod outer_subsample;
 pub mod penalty_coordinate;
@@ -47,22 +50,17 @@ mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
 pub mod riemannian_retraction;
-// `ρ`-posterior certificate/escalation DATA types contract-downed (#1521) so
-// gam-solve can store/return them without a back-edge into gam-inference; the
-// computation stays UP in the monolith `inference::rho_posterior`.
 pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
 pub mod row_metric;
+pub mod saved_model;
 pub mod schedule;
 // JSON-representation contracts for numeric payloads: `serde_extended_real`
 // gives `+∞` an encoding (JSON has none), and `serde_finite` refuses every
 // OTHER non-finite float structurally, naming its path (#2601).
 pub mod serde_extended_real;
 pub mod serde_finite;
-// #1521 contract-downs: pure-data carriers + caller-supplied sampler/verdict
-// traits so gam-solve can call up-tier work (NUTS sampling, topology verdicts)
-// without a back-edge into gam-inference/gam-sae; computation stays UP.
 pub mod laplace_sampler_contract;
 #[cfg(test)]
 mod projected_factor_cache_tests;
@@ -136,7 +134,7 @@ pub use estimation_error::{
 pub use estimation_error::FitStationarityEvidence;
 pub use execution_path::ExecutionPath;
 pub use failure_category::FailureCategory;
-pub use gam_spec::ErrorCategory;
+pub use error_category::ErrorCategory;
 pub use family_options::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
 pub use finite_validation::{
     bail_if_cached_beta_non_finite,
@@ -225,6 +223,7 @@ pub use solver_contract::{
     HessianValue,
     ObjectiveEvalError,
     OuterEval,
+    OuterEvalOrder,
     OuterStrategyError,
 };
 pub use types::*;
