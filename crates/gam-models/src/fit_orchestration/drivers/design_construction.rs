@@ -3552,7 +3552,13 @@ fn fit_bounded_term_collection_with_design(
     // so it needs the latent posterior covariance `(H_latent + S_λ)⁻¹`, not the
     // user-scale one. Invert the same latent precision that produced the
     // reported user precision so the two are an exact transform pair.
-    let latent_cov = if options.compute_inference {
+    // A Gaussian fit that searched no dispersion reads its residual variance off the EDF.
+    let variance_from_residuals = fit_adapter.log_dispersion.is_none()
+        && matches!(
+            resolved_likelihood_scale,
+            gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
+        );
+    let latent_cov = if options.compute_inference || variance_from_residuals {
         Some(certified_bounded_posterior_covariance(
             &latent_precision,
             "bounded latent posterior precision",
@@ -3589,18 +3595,12 @@ fn fit_bounded_term_collection_with_design(
     // never drift from the standard contract (gam#1514).
     let profiled_gaussian_standard_deviation = if fit_adapter.log_dispersion.is_some() {
         Some(fit_phi.sqrt())
-    } else if matches!(
-        resolved_likelihood_scale,
-        gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
-    ) {
-        let residual_dof = if options.compute_inference {
-            y.len() as f64 - edf_total
-        } else {
-            y.len() as f64
-        };
+    } else if variance_from_residuals {
+        // A row without weight carries no information about the variance.
+        let rows = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
         Some(certified_profiled_gaussian_scale(
             deviance,
-            residual_dof,
+            rows - edf_total,
             "bounded Gaussian",
         )?)
     } else {
