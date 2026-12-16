@@ -1,6 +1,7 @@
 //! A failure local to a trial point shortens the step on every route (#2273,
 //! #2627, #2685). The same error stays fatal at a seed and at the terminal
 //! certificate, where it can describe the problem itself.
+#![cfg(test)]
 
 use super::*;
 use ndarray::array;

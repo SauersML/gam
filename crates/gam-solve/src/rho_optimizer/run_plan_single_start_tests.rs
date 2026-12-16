@@ -3,6 +3,7 @@
 // one point — the caller's `initial_rho`, else the problem's data-derived
 // heuristic, else ρ=0 — projected into the box, and follows one trajectory
 // from it. Child modules see the parent's entire scope via `use super::*`.
+#![cfg(test)]
 
 use super::*;
 use ndarray::array;
