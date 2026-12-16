@@ -4060,11 +4060,13 @@ fn certified_ln1p_forward_error() -> f64 {
 /// [`certified_exp`]'s reduced argument and either endpoint of its result.
 ///
 /// A directed operation rounds to nearest and then steps outward by one ulp:
-/// three. In Horner's order the reduced argument, at most `1/16`, scales the
-/// error a step inherits by less than `1/13`, so the Taylor sum ends within
-/// `(3 + 6/13)/(1 - 1/13) < 4` and its widening by the tail adds three. Each
-/// squaring doubles what it inherits, so six of them multiply the sum's by 64
-/// and make `3 * 63` of their own. The product with `2^k` is the last three.
+/// three. A step of Horner's order makes nine before its addition: a product, a
+/// reciprocal and its product. The reduced argument, at most `1/16`, scales
+/// those and the error the step inherits by less than `1/13`, so the Taylor sum
+/// ends within `(3 + 9/13)/(1 - 1/13) = 4`, and its widening by the tail adds
+/// three. Each squaring doubles what it inherits, so six of them multiply the
+/// sum's by 64 and make `3 * 63` of their own. The product with `2^k` is the
+/// last three.
 const EXP_ROUNDINGS: usize = {
     let directed = 3;
     let restored = 1 << EXP_RANGE_SQUARINGS;
