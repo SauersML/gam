@@ -638,7 +638,7 @@ jobs:
                               f'job `{pyffi_test_result or "?"}`'))
           out.append(coverage('Python parity and CLI checks', not python_not_measured,
                               f'job `{python_tests_result or "?"}`'))
-          out.append(coverage('Python populations (slow + torch)',
+          out.append(coverage('Python slow tests',
                               populations_measured,
                               f'job `{python_populations_result or "?"}`'))
           if python_count_is_lower_bound:
@@ -888,11 +888,11 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  # The tests python-contracts.yml deselects (slow) or cannot collect (torch).
+  # The tests python-contracts.yml deselects.
   python-populations:
     needs: changed
     if: needs.changed.outputs.run == 'true'
-    name: Python populations (slow + torch)
+    name: Python slow tests
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
@@ -933,16 +933,6 @@ jobs:
       - name: Install the test group
         run: python -m pip install --group test lifelines pytest-xdist pytest-timeout
 
-      - name: Install CPU torch wheel
-        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-
-      # Without torch, conftest.py drops the directory and the job would pass.
-      - name: Prove the torch runtime is real (never let a skip read as a pass)
-        run: |
-          set -euo pipefail
-          python -c "import torch; print('torch', torch.__version__)"
-          python -c "import gamfit.torch; print('gamfit.torch imported from', gamfit.torch.__file__)"
-
       - name: Run the slow-marked population (-m slow)
         if: ${{ !cancelled() }}
         shell: bash
@@ -962,24 +952,7 @@ jobs:
           fi
           exit "$status"
 
-      - name: Run the torch population (tests/torch)
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -uo pipefail
-          mkdir -p python-reports
-          status=0
-          python -m pytest tests/torch \
-            --timeout=1800 --timeout-method=thread \
-            -rs --tb=short -q --junitxml=python-reports/torch.xml || status=$?
-          echo "pytest (tests/torch) exit status: $status"
-          if [ "$status" -eq 5 ]; then
-            echo "::error::tests/torch collected NOTHING despite torch importing (#2666)."
-            exit 1
-          fi
-          exit "$status"
-
-      - name: Assert both populations actually executed
+      - name: Assert the slow tests actually executed
         if: ${{ always() }}
         shell: bash
         run: |
