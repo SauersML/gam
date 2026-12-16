@@ -41,8 +41,8 @@ use rayon::prelude::*;
 /// Points of the rule over `s`. The rule defines the statistic, whose law is
 /// exact for any finite mixture, so its order affects power only.
 const NODES: usize = 16;
-/// Directions per node: a relative standard error of the p-value near 2% for
-/// ten coordinates and 4% for a hundred, and below 1% near one.
+/// Directions per node: a relative standard error of the p-value of at most 2% for
+/// ten coordinates and 5% for a hundred.
 const DIRECTIONS: usize = 256;
 
 /// What the dispersion `u` is divided by was.

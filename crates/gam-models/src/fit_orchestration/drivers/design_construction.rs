@@ -3257,6 +3257,11 @@ fn fit_bounded_term_collection_with_design(
             adapter: BoundedLinearFamily,
         }
         let n_obs = y.len() as f64;
+        // A residual rounds to within `growth` of its response, so a residual sum of
+        // squares below this bound is that of an exact fit.
+        let growth = gam_linalg::roundoff::accumulation_growth(p_fit + 2);
+        let energy: f64 = y.iter().zip(weights.iter()).map(|(&y, &w)| w * y * y).sum();
+        let rss_rounding = growth * growth * energy;
         let measure = |phi: f64,
                        fit: UnifiedFitResult,
                        adapter: BoundedLinearFamily|
@@ -3279,16 +3284,21 @@ fn fit_bounded_term_collection_with_design(
             let rss = -2.0 * unit_state.log_likelihood;
             let sigma = certified_profiled_gaussian_scale(rss, n_obs - edf, "bounded Gaussian")?;
             let u = phi.ln();
+            let h = if rss <= rss_rounding {
+                f64::NEG_INFINITY
+            } else {
+                (sigma * sigma).ln() - u
+            };
             Ok(ScaleProbe {
                 phi,
                 u,
-                h: (sigma * sigma).ln() - u,
+                h,
                 fit,
                 adapter,
             })
         };
-        // An exact fit (`g = 0`, `h = -inf`) leaves no residual variance to
-        // profile: the data outweigh any finite prior and that fit is the answer.
+        // An exact fit (`h = -inf`) leaves no residual variance to profile: the
+        // data outweigh any finite prior and that fit is the answer.
         let settled = |probe: &ScaleProbe| {
             probe.h.abs() <= BOUNDED_GAUSSIAN_SCALE_TOL || probe.h == f64::NEG_INFINITY
         };

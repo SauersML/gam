@@ -230,6 +230,10 @@ fn read_penalty(
                 Some("log") => {
                     SparsityPenalty::log(fields.positive("smoothing_eps", 1.0e-3)?)
                 }
+                Some("hoyer") if len < 2 => {
+                    let reason = format!("\"hoyer\" needs more than one value; '{}' has {len}", block.name);
+                    return Err(fields.error("variant", reason));
+                }
                 Some("hoyer") => Ok(SparsityPenalty::hoyer()),
                 Some(other) => {
                     let reason =
@@ -358,6 +362,7 @@ mod tests {
         let latents = json!({
             "z": { "name": "z", "n": 4, "d": 3 },
             "w": { "name": "w", "n": 5, "d": 2 },
+            "one": { "name": "one", "n": 1, "d": 1 },
         });
         build_analytic_penalty_registry_from_descriptors(Some(&latents), Some(&penalties))
     }
@@ -504,5 +509,8 @@ mod tests {
             let error = reject(penalty);
             assert!(error.starts_with("penalties[0]: ") && error.contains(reason), "{error}");
         }
+        let one = json!([{ "kind": "sparsity", "variant": "hoyer", "target": "one" }]);
+        let error = build(one).err().expect("one value has no sparsity");
+        assert!(error.contains("needs more than one value; 'one' has 1"), "{error}");
     }
 }

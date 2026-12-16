@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use super::structure_analysis::{
-    SmoothStructureAnalysis, analyze_smooth_ownership, smooth_term_feature_cols,
+    SmoothStructureAnalysis, analyze_smooth_ownership,
 };
 use super::term_design::parametric_products;
 use super::{SmoothBasisSpec, TermCollectionSpec};

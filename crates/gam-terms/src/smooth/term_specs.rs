@@ -8069,8 +8069,6 @@ pub(crate) fn build_smooth_design_from_planned_terms(
             .collect::<Result<Vec<_>, _>>()?
     };
 
-    let total_p: usize = local_builds.iter().map(|built| built.dim).sum();
-
     let mut local_designs: Vec<DesignMatrix> = Vec::with_capacity(local_builds.len());
     let mut affine_offset = Array1::<f64>::zeros(data.nrows());
     let mut terms_out = Vec::<SmoothTerm>::with_capacity(planned_terms.len());
