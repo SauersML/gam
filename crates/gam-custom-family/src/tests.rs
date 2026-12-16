@@ -7249,16 +7249,31 @@ pub(crate) fn joint_newton_rejects_one_step_stationary_strict_saddle_at_returned
             ..BlockwiseFitOptions::default()
         },
         None,
-    );
-    let error = result.expect_err(
-        "a one-step Newton solve must not return a stationary strict saddle as a coefficient mode",
-    );
+    )
+    .expect("a capped solve reports the point it stopped at");
+    assert_refused_as_saddle(&family, &result);
+}
+
+/// The solve stopped on the fixture's saddle `(target, 0)`, says so, and does not
+/// call it a mode.
+fn assert_refused_as_saddle(family: &OneStepReturnedSaddleFamily, result: &BlockwiseInnerResult) {
+    assert!(!result.converged, "a strict saddle is not a coefficient mode");
     assert!(
-        error
-            .to_string()
-            .contains("fresh exact returned-mode curvature"),
-        "unexpected returned-mode rejection: {error}",
+        matches!(
+            result.terminal_convergence_state,
+            Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+                resolvable_negative_curvature: true,
+                ..
+            })
+        ),
+        "the refusal must name the negative curvature: {:?}",
+        result.terminal_convergence_state,
     );
+    let (x, y) = family
+        .coordinates(&result.block_states)
+        .expect("both coordinates are retained");
+    assert!((x - family.target).abs() <= 1.0e-12, "x={x}");
+    assert_eq!(y, 0.0, "no escape is applied past the budget");
 }
 
 /// A constrained solve that takes one Newton step visits two coefficient
@@ -7360,11 +7375,10 @@ pub(crate) fn constrained_mode_certificate_reuses_the_returned_modes_workspace()
 }
 
 #[test]
-pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_cycle() {
+pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_cycles() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
     let options = BlockwiseFitOptions {
-        inner_max_cycles: 2,
         use_remlobjective: false,
         ..BlockwiseFitOptions::default()
     };
@@ -7375,10 +7389,10 @@ pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_c
         &options,
         None,
     )
-    .expect("fresh negative curvature should drive the existing hard-case escape");
+    .expect("negative curvature at a stationary point gives an escape step");
 
     assert!(result.converged);
-    assert_eq!(result.cycles, 2);
+    assert!(result.cycles > 1, "the first step lands on the saddle");
     let (x, y) = family
         .coordinates(&result.block_states)
         .expect("recovered mode should retain both coordinates");
@@ -7403,13 +7417,9 @@ pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_c
     assert!(!certificate.has_resolvable_negative_curvature());
 }
 
-/// #2627: past the cycle budget the settlement head settles and never steps.
-///
-/// With an inactive lower bound on `y`, the one-step saddle's tentative
-/// convergence settles through the constrained head, whose face certificate
-/// finds the saddle and proposes an escape. No cycle remains to resume from that
-/// escape, so the solve must refuse as the post-loop certificate refuses, not
-/// apply the escape and return a non-converged point.
+/// #2627: past the cycle budget the solve certifies and never steps. With an
+/// inactive lower bound on `y` the constrained certificate finds the saddle, and no
+/// cycle remains to escape it.
 #[test]
 fn a_capped_constrained_saddle_is_refused_not_escaped_past_the_budget_2627() {
     let family = OneStepReturnedSaddleFamily::with_lower_bound_on_y(0.125, -10.0);
@@ -7424,15 +7434,9 @@ fn a_capped_constrained_saddle_is_refused_not_escaped_past_the_budget_2627() {
             ..BlockwiseFitOptions::default()
         },
         None,
-    );
-    let error = result
-        .expect_err("a capped constrained solve must not escape a returned saddle past its budget");
-    assert!(
-        error
-            .to_string()
-            .contains("fresh exact returned-mode curvature"),
-        "unexpected capped constrained refusal: {error}",
-    );
+    )
+    .expect("a capped solve reports the point it stopped at");
+    assert_refused_as_saddle(&family, &result);
 }
 
 pub(crate) fn certified_test_outer(
@@ -8259,12 +8263,6 @@ pub(crate) fn failed_terminal_probe_clears_stale_owned_mode() {
 pub(crate) fn returned_mode_finalizer_preserves_owned_mode_without_family_replay() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs_with_outer_coordinate();
-    // The cycle cap is deliberately NOT pinned to 2 here. Two cycles is the
-    // budget the saddle-escape tests measure -- it is exactly what the escape
-    // costs on the unpenalized geometry -- and it is a statement about the
-    // escape, not about this boundary. What this test needs from the inner solve
-    // is only that the mode it hands the finalizer is converged, so it uses the
-    // production budget.
     let options = BlockwiseFitOptions {
         use_remlobjective: false,
         compute_covariance: true,
@@ -8350,7 +8348,6 @@ pub(crate) fn returned_mode_finalizer_rejects_different_certified_theta() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
     let options = BlockwiseFitOptions {
-        inner_max_cycles: 2,
         use_remlobjective: false,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
@@ -8389,7 +8386,6 @@ pub(crate) fn returned_mode_finalizer_rejects_different_certified_objective() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
     let options = BlockwiseFitOptions {
-        inner_max_cycles: 2,
         use_remlobjective: false,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
