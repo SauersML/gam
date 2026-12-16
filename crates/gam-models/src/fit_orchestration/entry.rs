@@ -2336,7 +2336,7 @@ fn finish_adaptive_spatial_fit(
             declined.push(format!(
                 "Adaptive resolution: kept {}, because this fit states no error for its criterion \
                  and so cannot be compared with a larger basis. Choose a size with k= to check.",
-                refinements.iter().map(kept).collect::<Vec<_>>().join(", ")
+                refinements.iter().filter(|level| level.last).map(kept).collect::<Vec<_>>().join(", ")
             ));
             return Ok(with_declined_refinements(current, &mut declined));
         };
