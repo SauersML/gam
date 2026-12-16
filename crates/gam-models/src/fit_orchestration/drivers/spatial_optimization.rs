@@ -5075,6 +5075,9 @@ fn spatial_kappa_incumbent(
         }
     }
 
+    // The fits up to the joint route only choose where it starts. Each of them that is
+    // published after all is refitted with the caller's own options.
+    let preliminary = FitOptions { preliminary: true, ..options.clone() };
     let best = fit_term_collection_forspec(
         data,
         y.view(),
@@ -5082,7 +5085,7 @@ fn spatial_kappa_incumbent(
         offset.view(),
         &resolvedspec,
         family.clone(),
-        options,
+        &preliminary,
     )?;
     resolvedspec = freeze_term_collection_from_design(&resolvedspec, &best.design)?;
     // The freeze step can rewrite a term's basis variant — most notably when
@@ -5114,7 +5117,7 @@ fn spatial_kappa_incumbent(
         resolvedspec,
         best,
         &family,
-        options,
+        &preliminary,
         &spatial_terms,
     )?;
     resolvedspec = next_spec;

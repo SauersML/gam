@@ -705,6 +705,7 @@ where
         specs,
         heuristic_log_lambdas,
         None,
+        false,
         opts,
     )
 }
@@ -1222,6 +1223,7 @@ pub(crate) fn optimize_external_designwith_heuristic_log_lambdas_andwarm_start<X
     s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
     warm_start_beta: Option<ArrayView1<'_, f64>>,
+    preliminary: bool,
     opts: &ExternalOptimOptions,
 ) -> Result<ExternalOptimResult, EstimationError>
 where
@@ -1550,6 +1552,7 @@ where
             // (48-61 outer iterations on a one-smooth n=1000 logistic fit).
             let n_obs = y_o.len();
             let problem = OuterProblem::new(k)
+                .with_preliminary(preliminary)
                 .with_gradient(Derivative::Analytic)
                 .with_hessian(if analytic_outer_hessian_available {
                     DeclaredHessianForm::Either
@@ -1925,6 +1928,7 @@ where
                 Array1::from_iter(rho_model_domain.1.iter().copied().chain(link_upper));
             let n_obs = y_o.len();
             let problem = OuterProblem::new(theta_dim)
+                .with_preliminary(preliminary)
                 .with_gradient(Derivative::Analytic)
                 .with_hessian(DeclaredHessianForm::Either)
                 // The joint link evaluator already assembles exact curvature

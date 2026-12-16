@@ -1364,8 +1364,9 @@ pub struct OuterCriterionCertificate {
     pub newton_polish: Option<NewtonPolishRecord>,
     /// How far the reported criterion value can sit from the criterion's true
     /// minimum, when the certificate's own evidence bounds it (#3331). `Some`
-    /// only when the Newton decrement certified the point: the decrement is the
-    /// one verdict that bounds the decrease left to the minimum. A first-order
+    /// only when a Newton decrement was formed at the point: it is the one
+    /// verdict that bounds the decrease left to the minimum, also where the
+    /// value's own rounding is above what the data can resolve. A first-order
     /// (gradient-band) certificate bounds the slope, not the value, so it
     /// carries `None`, as does a certificate stored before this field existed.
     #[serde(default)]
@@ -1998,6 +1999,10 @@ pub struct FitOptions {
     /// normalized by. That is the strength of the penalty itself, which a nested
     /// basis of another size shares and the normalized `λ` does not.
     pub start_log_strengths: Option<Vec<f64>>,
+    /// The fit is only where another search starts. Its own search stops at the first
+    /// certified point and does not follow the criterion along level smoothing parameters:
+    /// the later search does that at its own end, on the model that is published.
+    pub preliminary: bool,
 }
 
 impl Default for FitOptions {
@@ -2018,6 +2023,7 @@ impl Default for FitOptions {
             rho_prior: gam_problem::RhoPrior::default(),
             persistent_warm_start_store: None,
             start_log_strengths: None,
+            preliminary: false,
         }
     }
 }
@@ -2036,10 +2042,8 @@ impl Default for FitOptions {
 /// MAP in ρ, with an underived `sd = 3.0` — for as long as nobody re-read the
 /// `Default` impl. The damage was not only statistical: a prior whose gradient
 /// survives into the λ→∞ tail makes `ĉ = −e^ρ ∂V/∂ρ` divergent, and the
-/// measured rail-reasoning paths (`try_certify_asymptote_rail`,
-/// `detect_wrong_rail_pullback`) decide by testing that `ĉ` is CONSTANT. One
-/// `Default` disabled the face certificate and the repair path for a
-/// coordinate stuck on the wrong bound.
+/// measured rail certificate (`try_certify_asymptote_rail`) decides by testing
+/// that `ĉ` is CONSTANT. One `Default` disabled it.
 #[cfg(test)]
 mod tests_certification_refusal_2550 {
     use super::{

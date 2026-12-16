@@ -284,6 +284,7 @@ where
         specs.clone(),
         heuristic_log_lambdas,
         warm_start_beta,
+        opts.preliminary,
         &ext_opts,
     )?;
     // `log_lambdas` is the canonical optimizer coordinate and `lambdas` was
