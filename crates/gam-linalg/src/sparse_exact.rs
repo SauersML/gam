@@ -80,10 +80,10 @@ impl SparseExactFactor {
 ///
 /// This encoding is required by sparse SPD routines in this module that interpret
 /// entries as symmetric-upper storage and mirror off-diagonals when reconstructing
-/// dense diagnostics.
+/// dense diagnostics. Exact zeros are left out; a `NaN` is stored, so it reaches
+/// the factorization's finiteness check.
 pub(crate) fn dense_to_sparse_symmetric_upper(
     matrix: &Array2<f64>,
-    tol: f64,
 ) -> Result<SparseColMat<usize, f64>, LinalgError> {
     let nrows = matrix.nrows();
     let ncols = matrix.ncols();
@@ -99,7 +99,7 @@ pub(crate) fn dense_to_sparse_symmetric_upper(
             let mut count = 0usize;
             let row_end = (col + 1).min(row_limit);
             for row in 0..row_end {
-                if is_stored_entry(matrix[[row, col]], tol) {
+                if matrix[[row, col]] != 0.0 {
                     count += 1;
                 }
             }
@@ -112,7 +112,6 @@ pub(crate) fn dense_to_sparse_symmetric_upper(
     let mut values = vec![0.0; nnz];
     fill_dense_symmetric_upper_columns(
         matrix,
-        tol,
         row_limit,
         0,
         ncols,
@@ -122,16 +121,6 @@ pub(crate) fn dense_to_sparse_symmetric_upper(
     );
     let symbolic = SymbolicSparseColMat::<usize>::new_checked(nrows, ncols, col_ptr, None, row_idx);
     Ok(SparseColMat::<usize, f64>::new(symbolic, values))
-}
-
-/// Whether a dense entry is carried into the sparse pattern: everything except
-/// a finite value of magnitude at most `tol`. Written as the negation so that a
-/// `NaN` entry (for which every comparison is false) is kept and reaches the
-/// factorization's finiteness check, instead of being deleted as if it were a
-/// structural zero.
-#[inline]
-fn is_stored_entry(value: f64, tol: f64) -> bool {
-    !(value.abs() <= tol)
 }
 
 fn prefix_sum_counts(counts: &[usize]) -> Vec<usize> {
@@ -147,7 +136,6 @@ fn prefix_sum_counts(counts: &[usize]) -> Vec<usize> {
 
 fn fill_dense_symmetric_upper_columns(
     matrix: &Array2<f64>,
-    tol: f64,
     row_limit: usize,
     col_start: usize,
     col_end: usize,
@@ -162,7 +150,7 @@ fn fill_dense_symmetric_upper_columns(
             let mut write = col_ptr[col] - base;
             for row in 0..row_end {
                 let value = matrix[[row, col]];
-                if is_stored_entry(value, tol) {
+                if value != 0.0 {
                     row_idx[write] = row;
                     values[write] = value;
                     write += 1;
@@ -180,7 +168,6 @@ fn fill_dense_symmetric_upper_columns(
         || {
             fill_dense_symmetric_upper_columns(
                 matrix,
-                tol,
                 row_limit,
                 col_start,
                 mid,
@@ -192,7 +179,6 @@ fn fill_dense_symmetric_upper_columns(
         || {
             fill_dense_symmetric_upper_columns(
                 matrix,
-                tol,
                 row_limit,
                 mid,
                 col_end,
@@ -1383,7 +1369,7 @@ mod tests {
     fn dense_to_sparse_symmetric_upper_stores_only_upper_triangle() {
         // Full symmetric 3x3 matrix — only upper triangle (i<=j) should be stored.
         let m = array![[4.0, 1.0, 2.0], [1.0, 5.0, 3.0], [2.0, 3.0, 6.0]];
-        let s = dense_to_sparse_symmetric_upper(&m, 0.0).unwrap();
+        let s = dense_to_sparse_symmetric_upper(&m).unwrap();
         // Upper triangle has 3 diagonal + 3 off-diagonal = 6 entries.
         assert_eq!(s.compute_nnz(), 6);
     }
@@ -1397,7 +1383,7 @@ mod tests {
         let a = array![[4.0, 2.0, 0.0], [2.0, 5.0, 3.0], [0.0, 3.0, 6.0]];
         let v = array![1.0, 2.0, 3.0];
         let expected = a.dot(&v); // dense reference
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let got = sparse_symmetric_upper_matvec_public(&a_sparse, &v);
         for i in 0..3 {
             approx_eq(got[i], expected[i], 1e-13);
@@ -1409,7 +1395,7 @@ mod tests {
         // Pure diagonal matrix: matvec should scale each component.
         let a = array![[3.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 7.0]];
         let v = array![2.0, 4.0, 6.0];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let got = sparse_symmetric_upper_matvec_public(&a_sparse, &v);
         approx_eq(got[0], 6.0, 1e-14);
         approx_eq(got[1], 20.0, 1e-14);
@@ -1481,7 +1467,7 @@ mod tests {
                     }
                 }
             }
-            dense_to_sparse_symmetric_upper(&h, 0.0).expect("spline normal system")
+            dense_to_sparse_symmetric_upper(&h).expect("spline normal system")
         };
         for (label, h) in [("laplacian side 12", laplacian(12)), ("laplacian side 20", laplacian(20)), ("spline normal system", spline)] {
             let n = h.nrows();
@@ -1524,7 +1510,7 @@ mod tests {
     fn solve_sparse_spd_recovers_known_solution() {
         // A = [[4,2],[2,5]]; A^{-1} b = [0.5, 2.0] for b = [6, 11].
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let rhs = array![6.0, 11.0];
         let x = solve_sparse_spd(&factor, &rhs).unwrap();
@@ -1537,7 +1523,7 @@ mod tests {
     fn strict_sparse_spd_preserves_sub_threshold_stored_entries() {
         let tiny = 5.0e-13;
         let matrix = array![[1.0, tiny], [tiny, 1.0]];
-        let sparse = dense_to_sparse_symmetric_upper(&matrix, 0.0).unwrap();
+        let sparse = dense_to_sparse_symmetric_upper(&matrix).unwrap();
         let factor = factorize_sparse_spd_strict(&sparse).unwrap();
         let solution = solve_sparse_spd(&factor, &array![0.0, 1.0]).unwrap();
         assert!(solution[0] < 0.0, "tiny coupling must not be dropped");
@@ -1622,14 +1608,13 @@ mod tests {
     }
 
     /// The dense→sparse conversion keeps a `NaN` entry instead of reading it as
-    /// a structural zero (`NaN.abs() > tol` is false), so the factorization
-    /// sees it and refuses. Finite entries at or below `tol` are still dropped.
+    /// a structural zero, so the factorization sees it and refuses.
     #[test]
     fn dense_to_sparse_keeps_nan_entries() {
         let m = array![[4.0, f64::NAN, 0.0], [f64::NAN, 5.0, 1.0e-20], [0.0, 1.0e-20, 6.0]];
-        let s = dense_to_sparse_symmetric_upper(&m, 1.0e-12).unwrap();
-        // Three diagonals plus the NaN; the zero and the sub-tolerance entry go.
-        assert_eq!(s.compute_nnz(), 4);
+        let s = dense_to_sparse_symmetric_upper(&m).unwrap();
+        // Three diagonals, the NaN and the tiny entry; only the exact zero goes.
+        assert_eq!(s.compute_nnz(), 5);
         let (symbolic, values) = s.parts();
         let col1 = symbolic.col_ptr()[1]..symbolic.col_ptr()[2];
         assert_eq!(&symbolic.row_idx()[col1.clone()], &[0, 1]);
@@ -1641,7 +1626,7 @@ mod tests {
     #[test]
     fn solve_sparse_spd_3x3_round_trip() {
         let a: Array2<f64> = array![[9.0, 3.0, 1.0], [3.0, 8.0, 2.0], [1.0, 2.0, 7.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         for j in 0..3 {
             let mut ej = Array1::<f64>::zeros(3);
@@ -1659,7 +1644,7 @@ mod tests {
     fn logdet_from_factor_matches_dense_logdet_diagonal() {
         // Diagonal matrix diag(4,9,16): log-det = log(4)+log(9)+log(16)
         let a: Array2<f64> = array![[4.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 16.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let logdet = logdet_from_factor(&factor).unwrap();
         let expected = 4.0_f64.ln() + 9.0_f64.ln() + 16.0_f64.ln();
@@ -1670,7 +1655,7 @@ mod tests {
     fn logdet_from_factor_matches_2x2_formula() {
         // A = [[4,2],[2,5]]; det(A) = 20-4 = 16; log-det = log(16)
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let logdet = logdet_from_factor(&factor).unwrap();
         approx_eq(logdet, 16.0_f64.ln(), 1e-12);
@@ -1679,7 +1664,7 @@ mod tests {
     #[test]
     fn solve_sparse_spd_dimension_mismatch_returns_error() {
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let rhs = array![1.0, 2.0, 3.0]; // wrong length
         assert!(solve_sparse_spd(&factor, &rhs).is_err());
@@ -1694,7 +1679,7 @@ mod tests {
             [0.0, 0.1, 2.5, 0.3],
             [0.0, 0.0, 0.3, 2.0]
         ];
-        let h_sparse = dense_to_sparse_symmetric_upper(&h, 0.0).unwrap();
+        let h_sparse = dense_to_sparse_symmetric_upper(&h).unwrap();
 
         // Dense inverse for reference via column solves
         let chol = h.cholesky(Side::Lower).unwrap();
@@ -1726,7 +1711,7 @@ mod tests {
             [0.0, 0.1, 2.5, 0.3],
             [0.0, 0.0, 0.3, 2.0]
         ];
-        let h_sparse = dense_to_sparse_symmetric_upper(&h, 0.0).unwrap();
+        let h_sparse = dense_to_sparse_symmetric_upper(&h).unwrap();
 
         // Genuinely DENSE reference: log det(H) = 2 · Σ_i log L_ii read off a
         // dense LLT (`FaerCholesky`), which shares no AMD ordering, no CSC
@@ -1754,7 +1739,7 @@ mod tests {
     fn solve_sparse_spdmulti_recovers_identity_inverse() {
         // A = diag(4,9): A^{-1} * A = I
         let a = array![[4.0, 0.0], [0.0, 9.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         // Solve against the identity matrix
         let rhs = Array2::<f64>::eye(2);
@@ -1768,7 +1753,7 @@ mod tests {
     #[test]
     fn solve_sparse_spdmulti_3x3_matches_column_wise_solve() {
         let a: Array2<f64> = array![[9.0, 3.0, 1.0], [3.0, 8.0, 2.0], [1.0, 2.0, 7.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         // multi-rhs: two distinct RHS vectors as columns
         let rhs = array![[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
@@ -1787,7 +1772,7 @@ mod tests {
     fn solve_sparse_spdmulti_rows_selects_subset_of_rows() {
         // A = [[4,2],[2,5]]; A^{-1} has known entries.
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         // Solve against a 2x2 RHS, requesting only row 0..1 (first row only).
         let rhs = Array2::<f64>::eye(2);
@@ -1804,7 +1789,7 @@ mod tests {
         // A = [[4,2],[2,5]]; A^{-1} diagonal = [5/16, 4/16] = [0.3125, 0.25].
         // diagonal_sum from row_start=0, rhs=I_2 sums diag(A^{-1})[0..2] = trace.
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a).unwrap();
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let rhs = Array2::<f64>::eye(2);
         let diag_sum = solve_sparse_spdmulti_diagonal_sum(&factor, &rhs, 0).unwrap();
@@ -1820,7 +1805,7 @@ mod tests {
             [0.0, 1.0, 2.5, 1.0],
             [0.0, 0.0, 1.0, 2.0]
         ];
-        let h_sparse = dense_to_sparse_symmetric_upper(&h, 0.0).unwrap();
+        let h_sparse = dense_to_sparse_symmetric_upper(&h).unwrap();
 
         let chol = h.cholesky(Side::Lower).unwrap();
         let mut h_inv = Array2::<f64>::zeros((4, 4));

@@ -3684,7 +3684,7 @@ impl<'a> RemlState<'a> {
             invariance.resolution(),
         );
         let lambdas = rho.mapv(f64::exp);
-        invariance.theta_directions(&lambdas, k, 0)
+        invariance.theta_directions(&lambdas, k)
     }
 
     // Gamma(a, b) precision hyperprior identity.

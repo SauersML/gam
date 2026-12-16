@@ -1753,7 +1753,7 @@ pub(crate) fn compute_smoothing_correction(
             }
         };
     let structural_nullity = invariance.dimension();
-    let lifted_invariance = invariance.theta_directions(lambdas, n_rho, 0);
+    let lifted_invariance = invariance.theta_directions(lambdas, n_rho);
 
     // Step 1: Compute the Jacobian J = d(beta)/d(rho) in transformed space.
     //

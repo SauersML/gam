@@ -3958,20 +3958,14 @@ impl ResidualCascadeDesign {
         Ok(self.core.reml_profile()?.evaluate(log_lambda)?.jet.value)
     }
 
-    /// Fit at a FIXED `log λ`, with σ² either supplied or profiled.
-    pub fn fit_at(
-        &self,
-        log_lambda: f64,
-        sigma2: Option<f64>,
-    ) -> Result<ResidualCascadeFit, String> {
-        self.fit_at_with_warm(log_lambda, sigma2, None, None)
+    /// Fit at a FIXED `log λ`, with σ² profiled.
+    pub fn fit_at(&self, log_lambda: f64) -> Result<ResidualCascadeFit, String> {
+        self.fit_with_logdet(log_lambda, None)
     }
 
-    fn fit_at_with_warm(
+    fn fit_with_logdet(
         &self,
         log_lambda: f64,
-        sigma2: Option<f64>,
-        warm: Option<&[f64]>,
         profile_normalized_logdet: Option<f64>,
     ) -> Result<ResidualCascadeFit, String> {
         let core = &self.core;
@@ -3987,25 +3981,15 @@ impl ResidualCascadeDesign {
         } else {
             None
         };
-        let (coeff, rel_res, iters) = core.solve_coeff(lambda, &core.rhs, warm)?;
+        let (coeff, rel_res, iters) = core.solve_coeff(lambda, &core.rhs, None)?;
         let rss_pen = core.rss_pen(lambda, &coeff);
         let dof = (core.y.len() - core.nullity()) as f64;
-        let sigma2 = match sigma2 {
-            Some(s) => {
-                if !(s.is_finite() && s > 0.0) {
-                    return Err(format!("residual cascade: invalid sigma2 {s}"));
-                }
-                s
-            }
-            None => {
-                if !(rss_pen > 0.0) {
-                    return Err(format!(
-                        "residual cascade: degenerate penalized residual {rss_pen}"
-                    ));
-                }
-                rss_pen / dof
-            }
-        };
+        if !(rss_pen > 0.0) {
+            return Err(format!(
+                "residual cascade: degenerate penalized residual {rss_pen}"
+            ));
+        }
+        let sigma2 = rss_pen / dof;
         let r = (core.m - core.nullity()) as f64;
         let (logdet, logdet_method) = match profile_normalized_logdet {
             // Supplied only by `fit_reml`, which refuses unless the exact
@@ -4183,12 +4167,7 @@ impl ResidualCascadeDesign {
         }
         let selected_log_lambda = search.optimum.x;
         let selected = profile.evaluate(selected_log_lambda)?;
-        Ok(self.fit_at_with_warm(
-            selected_log_lambda,
-            None,
-            None,
-            Some(selected.normalized_logdet),
-        )?)
+        Ok(self.fit_with_logdet(selected_log_lambda, Some(selected.normalized_logdet))?)
     }
 
     /// Assess the candidate level at `exponent` AND decide what the refinement
@@ -5397,7 +5376,7 @@ impl CascadeRequest<'_> {
             });
         }
         let refined_design = self.build(&refined_plan)?;
-        let refined = refined_design.fit_at(fit.log_lambda, None)?;
+        let refined = refined_design.fit_at(fit.log_lambda)?;
         if refined.certificate.logdet_method == LogdetMethod::Slq {
             // Past the sparse factor's fill budget the candidate design's
             // log-determinant is a stochastic point estimate, and a point
@@ -5805,7 +5784,7 @@ mod refinement_decision_tests {
             ResidualCascadeDesign::build_from_plan(&axes, &y, &weights, &metric, sobolev_s, &plan)
                 .expect("cascade design");
         for log_lambda in [-4.0_f64, -1.0, 2.0] {
-            let fit = design.fit_at(log_lambda, None).expect("fixed-lambda fit");
+            let fit = design.fit_at(log_lambda).expect("fixed-lambda fit");
             let exponent = plan.len() as f64;
             let planned = design
                 .plan_level_at_exponent(&fit, exponent, None)
@@ -5833,7 +5812,7 @@ mod refinement_decision_tests {
             )
             .expect("refined design");
             let refined_fit = refined
-                .fit_at(log_lambda, None)
+                .fit_at(log_lambda)
                 .expect("refined fixed-lambda fit");
             let truth = fit.rss_pen - refined_fit.rss_pen;
 
@@ -6406,7 +6385,7 @@ mod refinement_decision_tests {
             let comparison = level_evidence(
                 &selected,
                 &next
-                    .fit_at(selected.log_lambda, None)
+                    .fit_at(selected.log_lambda)
                     .expect("next 2628 fixed-lambda fit"),
                 (y.len() - next.core.nullity()) as f64,
             )
@@ -6522,7 +6501,7 @@ mod refinement_decision_tests {
             let remaining_comparison = level_evidence(
                 &sublevel_fit,
                 &completed
-                    .fit_at(sublevel_fit.log_lambda, None)
+                    .fit_at(sublevel_fit.log_lambda)
                     .expect("completed dyadic 2628 fixed-lambda fit"),
                 (y.len() - completed.core.nullity()) as f64,
             )
@@ -6814,7 +6793,7 @@ mod refinement_decision_tests {
         ));
 
         let fixed = design
-            .fit_at(0.0, None)
+            .fit_at(0.0)
             .expect("the same iterative design remains fit-capable at fixed lambda");
         assert_eq!(fixed.log_lambda(), 0.0);
         // Refusing the PROOF is not the same as accepting a stochastic number.
@@ -7829,7 +7808,7 @@ mod refinement_decision_tests {
         let axes: [&[f64]; 2] = [&x1, &x2];
         let design = ResidualCascadeDesign::build(&axes, &y, &weights, &[1.0, 1.0], 2.0, 2)
             .expect("cascade design");
-        let fit = design.fit_at(0.0, None).expect("fixed-lambda fit");
+        let fit = design.fit_at(0.0).expect("fixed-lambda fit");
         assert_eq!(fit.training_sample_size(), y.len());
 
         let state = fit.to_state().expect("persist cascade fit");
@@ -8261,7 +8240,7 @@ mod refinement_decision_tests {
         let dof = (y.len() - core.nullity()) as f64;
         let mut checked = 0_usize;
         for log_lambda in [-4.0_f64, -1.0, 2.0] {
-            let fit = design.fit_at(log_lambda, None).expect("fixed-lambda fit");
+            let fit = design.fit_at(log_lambda).expect("fixed-lambda fit");
             let mut extended = plan.clone();
             extended.push(LevelPlan {
                 exponent,
@@ -8277,7 +8256,7 @@ mod refinement_decision_tests {
             )
             .expect("refined design");
             let refined = refined_design
-                .fit_at(log_lambda, None)
+                .fit_at(log_lambda)
                 .expect("refined fixed-lambda fit");
             let comparison =
                 level_evidence(&fit, &refined, (y.len() - refined_design.core.nullity()) as f64)
@@ -8401,7 +8380,7 @@ mod refinement_decision_tests {
             );
             let selected = design.fit_reml().expect("certified REML fit");
             let replayed = design
-                .fit_at(selected.log_lambda, None)
+                .fit_at(selected.log_lambda)
                 .expect("fixed-lambda replay");
             // Both sides are sums over `m` modes of O(1) logarithms; charge the
             // agreement per mode rather than in absolute nats.
@@ -8556,7 +8535,7 @@ mod refinement_decision_tests {
                     )
                     .expect("one level deeper, complete");
                     let deeper_fit = deeper
-                        .fit_at(fit.log_lambda, None)
+                        .fit_at(fit.log_lambda)
                         .expect("deeper fixed-lambda fit");
                     let deeper_comparison = level_evidence(
                         &fit,
@@ -8587,7 +8566,7 @@ mod refinement_decision_tests {
                     // that mattered only through λ would have to matter and not
                     // matter at once.)
                     for step in [-3.0_f64, -2.0, -1.0, 1.0, 2.0, 3.0] {
-                        let Ok(other) = deeper.fit_at(fit.log_lambda + step, None) else {
+                        let Ok(other) = deeper.fit_at(fit.log_lambda + step) else {
                             continue;
                         };
                         assert!(

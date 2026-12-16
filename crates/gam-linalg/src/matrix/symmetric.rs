@@ -184,7 +184,7 @@ impl SymmetricMatrix {
                 Ok(Self::Dense(out))
             }
             Self::Sparse(mat) => {
-                let other_sparse = crate::sparse_exact::dense_to_sparse_symmetric_upper(other, 0.0)
+                let other_sparse = crate::sparse_exact::dense_to_sparse_symmetric_upper(other)
                     .map_err(|e| format!("SymmetricMatrix::add_dense failed: {e}"))?;
                 Ok(Self::Sparse(add_sparse_symmetric_upper(
                     mat,
