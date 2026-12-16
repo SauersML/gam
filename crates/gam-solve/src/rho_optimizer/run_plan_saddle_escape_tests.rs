@@ -1398,8 +1398,8 @@ impl OuterObjective for RecordingValley {
 
 /// What the certify-last loop did, read off the requests.
 ///
-/// Every search ends by finalizing its selected point, and the loop finalizes the
-/// same point again before certifying it, so a round is a distinct finalized point.
+/// The loop finalizes the point a search selected before certifying it, so a round is
+/// a distinct finalized point.
 /// A round whose point is a strict saddle (det H < 0) was refused. A restart that
 /// stopped at iteration 0 is a finalize at a new point `q` whose search requested
 /// derivatives nowhere else: every gradient- or Hessian-order request since the

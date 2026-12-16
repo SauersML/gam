@@ -1214,10 +1214,14 @@ impl HessianFactorization for DenseCholeskyOperator {
 
     /// `H⁻¹ = F·Fᵀ` for the inverse root `F`, so `F`'s singular values are `1/√σ_i` and its largest
     /// is `H`'s softest mode (gam#2765). The factor is exact for `H + δH` with
-    /// `‖H^(-1/2) δH H^(-1/2)‖₂` at most the bound `δ` of [`Self::logdet_forward_error`], so every
-    /// `σ_i` is off by at most `δ·σ_i` (Ostrowski) and the softest is resolved from zero exactly
-    /// when `δ < 1`. An eigensolver's band `p·ε·‖H‖₂` is not this factor's error: it moves with
-    /// the units of a coefficient and with the largest smoothing strength, and the solves do not.
+    /// `‖H^(-1/2) δH H^(-1/2)‖₂` at most the bound `δ` of [`Self::logdet_forward_error`], so the
+    /// softest `σ` is off by at most `δ·σ` (Ostrowski) and is resolved from zero when `δ < 1`. An
+    /// eigensolver's band `p·ε·‖H‖₂` is not this factor's error: it moves with the units of a
+    /// coefficient and with the largest smoothing strength, and the solves do not.
+    ///
+    /// Read only the softest pair: the SVD resolves a stiffer `σ_i` only to a relative
+    /// `p·ε·√(σ_i/σ_min)`. `δ` bounds the factorization of `H`, not the forming of `H`: roundoff a
+    /// penalty carries in a row that should be zero is part of the matrix that was factored.
     fn inverted_span(&self) -> Option<InvertedSpan> {
         use gam_linalg::faer_ndarray::FaerSvd;
         let (basis, singular, _) = self.inverse_root.svd(true, false).ok()?;

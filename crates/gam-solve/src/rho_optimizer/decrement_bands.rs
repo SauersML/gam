@@ -1,7 +1,7 @@
 //! The bands a Newton-decrement stationarity verdict is decided against, the
 //! face it is taken on, and the gradient bound it publishes (#2954).
 
-use super::run::{OuterConfig, StationarityBoundSource};
+use super::run::{OuterConfig, StationarityBound, StationarityBoundSource};
 use crate::estimate::outer_eval_capture::CertificateEvidence;
 use ndarray::{Array1, Array2};
 
@@ -437,7 +437,7 @@ pub(crate) struct OuterDecrementDecision {
 pub(crate) fn decrement_stationarity_bound(
     projected_grad_norm: f64,
     verdict: &opt::DecrementVerdict,
-) -> Option<(f64, StationarityBoundSource)> {
+) -> Option<StationarityBound> {
     let along_direction = |evidence: &opt::DecrementEvidence| {
         let headroom = evidence.tolerance - evidence.band_lambda_sq;
         if !(headroom > 0.0) {
@@ -449,15 +449,20 @@ pub(crate) fn decrement_stationarity_bound(
         }
     };
     match verdict {
-        opt::DecrementVerdict::Certified(evidence) => Some((
+        opt::DecrementVerdict::Certified(evidence) => Some(StationarityBound::from_ladder(
             along_direction(evidence).max(projected_grad_norm),
             StationarityBoundSource::NewtonDecrement,
         )),
-        opt::DecrementVerdict::DecrementAboveTolerance(evidence) => Some((
-            along_direction(evidence).min(projected_grad_norm.next_down()),
-            StationarityBoundSource::NewtonDecrement,
-        )),
+        opt::DecrementVerdict::DecrementAboveTolerance(evidence) => {
+            Some(StationarityBound::from_ladder(
+                along_direction(evidence).min(projected_grad_norm.next_down()),
+                StationarityBoundSource::NewtonDecrement,
+            ))
+        }
         opt::DecrementVerdict::NotPositiveDefinite { .. } => None,
-        _ => Some((0.0, StationarityBoundSource::NewtonDecrementUndecided)),
+        _ => Some(StationarityBound::from_ladder(
+            0.0,
+            StationarityBoundSource::NewtonDecrementUndecided,
+        )),
     }
 }
