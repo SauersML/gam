@@ -18,6 +18,8 @@
 //! ran at once. When a run that did not certify ended below that
 //! value by more than the dominance band, the certified optimum is not the lowest
 //! point the starts found, and the fit is refused instead ([`DominatedWinner`]).
+//! A value that left directions out is compared with what it lacks added
+//! ([`CriterionShortfall`]).
 //!
 //! Once a second certified run confirms the optimum keep-best would publish, a
 //! seed still searching whose own local model no longer forecasts a value below
@@ -35,6 +37,7 @@
 //! (#3238).
 
 use super::*;
+use crate::rho_optimizer::{CriterionShortfall, SeedState};
 
 /// One parallel multistart: the seeds, each run's outcome, the keep-best winner
 /// among the certified runs, the one payload a caller publishes, and how they
@@ -63,39 +66,41 @@ pub struct MultistartOutcome<R> {
 /// lower by more than [`outer_dominance_band`] measured a better point of the same
 /// criterion, so the certified run sits in a worse basin: on a flat corner where every
 /// smoothing parameter is large, for one. The single search declines its optimum by the
-/// same band (#2596).
+/// same band (#2596). Both values are over every direction, and the band includes what is
+/// not known about that ([`CriterionShortfall`]); a run that cannot say what its value
+/// lacks neither beats another nor is beaten.
 struct DominatedWinner {
     /// Where the lowest certified run sits, and its value.
     rho: Vec<f64>,
     value: f64,
-    /// The uncertified run that ended lowest.
+    /// The uncertified run that ended lowest, and its value.
     lower: usize,
+    lower_value: f64,
     gap: f64,
     band: f64,
 }
 
 impl DominatedWinner {
-    fn of(
-        outcomes: &[Result<CertifiedOuterResult, EstimationError>],
-        lowest: usize,
-        config: &OuterConfig,
-    ) -> Option<Self> {
-        let certified = outcomes[lowest].as_ref().ok()?;
-        let value = certified.final_value();
-        let (lower, checkpoint) = outcomes
+    fn of(ends: &[SeedEnd], lowest: usize, config: &OuterConfig) -> Option<Self> {
+        let certified = ends[lowest].outcome.as_ref().ok()?;
+        let lacks = ends[lowest].shortfall?;
+        let value = certified.final_value() + lacks.amount;
+        let (lower, lower_value, lower_error) = ends
             .iter()
             .enumerate()
-            .filter_map(|(index, outcome)| {
-                let (_, checkpoint, _) = refused_checkpoint(outcome.as_ref().err()?)?;
-                Some((index, checkpoint))
+            .filter_map(|(index, end)| {
+                let (_, checkpoint, _) = refused_checkpoint(end.outcome.as_ref().err()?)?;
+                let lacks = end.shortfall?;
+                Some((index, checkpoint + lacks.amount, lacks.error))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))?;
-        let gap = value - checkpoint;
-        let band = outer_dominance_band(config, value, checkpoint);
+        let gap = value - lower_value;
+        let band = outer_dominance_band(config, value, lower_value) + lacks.error + lower_error;
         (gap > band).then(|| Self {
             rho: certified.rho().to_vec(),
             value,
             lower,
+            lower_value,
             gap,
             band,
         })
@@ -131,7 +136,7 @@ impl<R> MultistartOutcome<R> {
         let mut runs = std::mem::take(&mut self.outcomes);
         if let Some(dominated) = self.dominated.take()
             && let Err(error) = runs.swap_remove(dominated.lower)
-            && let Some((incumbent_rho, incumbent_value, gradient)) = refused_checkpoint(&error)
+            && let Some((incumbent_rho, _, gradient)) = refused_checkpoint(&error)
         {
             return EstimationError::DominatedCertifiedPlateau {
                 context: context.to_string(),
@@ -139,7 +144,7 @@ impl<R> MultistartOutcome<R> {
                 plateau_rho: dominated.rho,
                 plateau_value: dominated.value,
                 incumbent_rho,
-                incumbent_value,
+                incumbent_value: dominated.lower_value,
                 incumbent_projected_grad_norm: gradient,
                 gap: dominated.gap,
                 band: dominated.band,
@@ -262,8 +267,37 @@ type RetiredSeed<R> = (
     std::sync::Arc<gam_runtime::resource::SearchLaneBudget>,
 );
 
-/// What one seed's run ended with: its outcome and wall time, or its panic.
-type SeedRun = std::thread::Result<(Result<CertifiedOuterResult, EstimationError>, f64)>;
+/// A finished search and what the value it ended on lacks.
+struct SeedEnd {
+    outcome: Result<CertifiedOuterResult, EstimationError>,
+    shortfall: Option<CriterionShortfall>,
+}
+
+impl SeedEnd {
+    fn new(
+        outcome: Result<CertifiedOuterResult, EstimationError>,
+        state: &impl SeedState,
+    ) -> Self {
+        let shortfall = match &outcome {
+            Ok(certified) => state.shortfall_at(&certified.rho().to_vec()),
+            Err(error) => {
+                refused_checkpoint(error).and_then(|(rho, _, _)| state.shortfall_at(&rho))
+            }
+        };
+        Self { outcome, shortfall }
+    }
+
+    /// The certified value over every direction, by which the runs are compared, or `None`
+    /// when the run did not certify. It is the value as it is where the run cannot say what
+    /// that lacks.
+    fn certified_value(&self) -> Option<f64> {
+        let certified = self.outcome.as_ref().ok()?;
+        Some(certified.final_value() + self.shortfall.map_or(0.0, |lacks| lacks.amount))
+    }
+}
+
+/// What one seed's run ended with and its wall time, or its panic.
+type SeedRun = std::thread::Result<(SeedEnd, f64)>;
 
 /// A finished seed run: how it ended and, while its payload can still be the
 /// one published, that payload with the lane whose grant charges it.
@@ -298,7 +332,7 @@ impl<R> FinishedSeeds<R> {
     fn file(
         &self,
         index: usize,
-        ran: std::thread::Result<(Result<CertifiedOuterResult, EstimationError>, R, f64)>,
+        ran: std::thread::Result<(SeedEnd, R, f64)>,
         lane: &std::sync::Arc<gam_runtime::resource::SearchLaneBudget>,
     ) -> Vec<RetiredSeed<R>> {
         let mut seeds = self
@@ -307,8 +341,8 @@ impl<R> FinishedSeeds<R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut retired = Vec::new();
         seeds[index] = Some(match ran {
-            Ok((outcome, payload, seconds)) => FinishedSeed {
-                ran: Ok((outcome, seconds)),
+            Ok((end, payload, seconds)) => FinishedSeed {
+                ran: Ok((end, seconds)),
                 held: Some((payload, std::sync::Arc::clone(lane))),
             },
             Err(panic) => {
@@ -344,10 +378,7 @@ impl<R> FinishedSeeds<R> {
 /// The value keep-best compares for a finished run, or `None` when the run did not
 /// certify (a panic included).
 fn certified_value(ran: &SeedRun) -> Option<f64> {
-    match ran {
-        Ok((Ok(certified), _)) => Some(certified.final_value()),
-        _ => None,
-    }
+    ran.as_ref().ok()?.0.certified_value()
 }
 
 /// Whether each seed's payload can still be the one a multistart publishes, from
@@ -356,7 +387,7 @@ fn certified_value(ran: &SeedRun) -> Option<f64> {
 /// did not certify (#3238).
 ///
 /// The published payload is the winner's, or the first seed's when no seed
-/// certifies. Keep-best ([`multistart_winner`]) walks the seeds in order, and a run
+/// certifies. Keep-best ([`keep_best`]) walks the seeds in order, and a run
 /// it displaces never becomes the incumbent again, so a certified run cannot win
 /// once
 /// - every seed before it has finished and the walk up to it leaves another
@@ -472,15 +503,18 @@ impl SeedQuorum {
 
     /// File seed `index`'s finished run, `None` when it did not certify, and set the
     /// floor once the finished seeds in front hold a quorum.
-    fn finish(&self, index: usize, certified: Option<&CertifiedOuterResult>, context: &str) {
+    fn finish(&self, index: usize, end: Option<&SeedEnd>, context: &str) {
         let mut finished = self
             .finished
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        finished[index] = Some(certified.map(|certified| QuorumMember {
-            value: certified.final_value(),
-            rho: certified.rho().clone(),
-            hessian: certified.final_hessian().cloned(),
+        finished[index] = Some(end.and_then(|end| {
+            let certified = end.outcome.as_ref().ok()?;
+            Some(QuorumMember {
+                value: end.certified_value()?,
+                rho: certified.rho().clone(),
+                hessian: certified.final_hessian().cloned(),
+            })
         }));
         if self.floor().is_some() {
             return;
@@ -911,7 +945,7 @@ struct SeedLanes<'a, R, Run> {
 
 impl<R, Run> SeedLanes<'_, R, Run>
 where
-    R: Send,
+    R: Send + SeedState,
     Run: Fn(
             usize,
             OuterProblem,
@@ -946,10 +980,13 @@ where
                         })
                     })
                 }))
-                .map(|(outcome, payload)| (outcome, payload, seed_started.elapsed().as_secs_f64()));
+                .map(|(outcome, payload)| {
+                    let end = SeedEnd::new(outcome, &payload);
+                    (end, payload, seed_started.elapsed().as_secs_f64())
+                });
                 if let Some(quorum) = &self.quorum {
-                    let certified = outcome.as_ref().ok().and_then(|(run, _, _)| run.as_ref().ok());
-                    quorum.finish(index, certified, self.context);
+                    let end = outcome.as_ref().ok().map(|(end, _, _)| end);
+                    quorum.finish(index, end, self.context);
                 }
                 self.finished.file(index, outcome, &budget)
             } else {
@@ -1032,7 +1069,7 @@ impl OuterProblem {
         run_seed: Run,
     ) -> Result<MultistartOutcome<R>, EstimationError>
     where
-        R: Send,
+        R: Send + SeedState,
         Run: Fn(
                 usize,
                 OuterProblem,
@@ -1061,7 +1098,7 @@ impl OuterProblem {
         run_seed: Run,
     ) -> Result<MultistartOutcome<R>, EstimationError>
     where
-        R: Send,
+        R: Send + SeedState,
         Run: Fn(
                 usize,
                 OuterProblem,
@@ -1156,7 +1193,7 @@ impl OuterProblem {
         run_seed: &Run,
     ) -> Result<MultistartOutcome<R>, EstimationError>
     where
-        R: Send,
+        R: Send + SeedState,
         Run: Fn(
                 usize,
                 OuterProblem,
@@ -1222,7 +1259,7 @@ impl OuterProblem {
             ..
         } = lanes;
         let most_live = admission.most_live.load(Ordering::Relaxed);
-        let mut outcomes = Vec::with_capacity(seeds.len());
+        let mut ends = Vec::with_capacity(seeds.len());
         let mut held = Vec::with_capacity(seeds.len());
         for (index, seed) in finished.into_inner().into_iter().enumerate() {
             let seed = seed.ok_or_else(|| {
@@ -1230,10 +1267,10 @@ impl OuterProblem {
                     "{context}: multistart seed {index} produced no outcome"
                 ))
             })?;
-            let (outcome, seconds) = seed
+            let (end, seconds) = seed
                 .ran
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            match &outcome {
+            match &end.outcome {
                 Ok(certified) => log::debug!(
                     "[OUTER] {context}: multistart seed {index} rho={:?} certified value={:?} at \
                      rho={:?} after {} iterations in {seconds:.3}s",
@@ -1248,13 +1285,20 @@ impl OuterProblem {
                     seeds[index].to_vec(),
                 ),
             }
-            outcomes.push(outcome);
+            if end.shortfall != Some(CriterionShortfall::NONE) {
+                log::debug!(
+                    "[OUTER] {context}: the value multistart seed {index} ended on lacks {:?}",
+                    end.shortfall
+                );
+            }
+            ends.push(end);
             held.push(seed.held);
         }
-        let lowest = multistart_winner(&outcomes, resolution);
+        let lowest = keep_best(ends.iter().map(SeedEnd::certified_value), resolution);
         let dominated = lowest
             .zip(config)
-            .and_then(|(lowest, config)| DominatedWinner::of(&outcomes, lowest, &config));
+            .and_then(|(lowest, config)| DominatedWinner::of(&ends, lowest, &config));
+        let outcomes: Vec<_> = ends.into_iter().map(|end| end.outcome).collect();
         let winner = lowest.filter(|_| dominated.is_none());
         // Every other payload was dropped when the outcomes ruled it out.
         let published = lowest.unwrap_or(0);
@@ -1300,23 +1344,10 @@ impl OuterProblem {
     }
 }
 
-/// Keep-best over the certified runs in seed order. A run that did not certify never
-/// wins, but one that ended lower takes the win away ([`DominatedWinner`]).
-pub(crate) fn multistart_winner(
-    outcomes: &[Result<CertifiedOuterResult, EstimationError>],
-    resolution: f64,
-) -> Option<usize> {
-    keep_best(
-        outcomes
-            .iter()
-            .map(|outcome| outcome.as_ref().ok().map(CertifiedOuterResult::final_value)),
-        resolution,
-    )
-}
-
 /// Keep-best over certified values in seed order (`None`: that run did not
 /// certify): the first certified value is the incumbent, and each later one
-/// replaces it when it [`displaces`] it.
+/// replaces it when it [`displaces`] it. A run that did not certify never wins, but one
+/// that ended lower takes the win away ([`DominatedWinner`]).
 fn keep_best(
     values: impl IntoIterator<Item = Option<f64>>,
     resolution: f64,

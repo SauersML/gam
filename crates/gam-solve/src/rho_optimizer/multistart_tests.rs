@@ -4,6 +4,19 @@
 use super::*;
 use ndarray::array;
 
+/// The fixtures' criteria leave nothing out.
+impl SeedState for () {
+    fn shortfall_at(&self, _: &[f64]) -> Option<CriterionShortfall> {
+        Some(CriterionShortfall::NONE)
+    }
+}
+
+impl SeedState for Vec<f64> {
+    fn shortfall_at(&self, _: &[f64]) -> Option<CriterionShortfall> {
+        Some(CriterionShortfall::NONE)
+    }
+}
+
 /// What each seed's run reported, by seed index. A multistart publishes one
 /// payload (#3238), so a test that inspects every run records it here.
 struct SeedRecords<T>(std::sync::Mutex<Vec<Option<T>>>);
@@ -468,6 +481,84 @@ fn a_certified_run_that_another_start_ended_below_is_refused() {
     }
 }
 
+/// What a run says its value lacks, whatever the point.
+struct Lacking(Option<CriterionShortfall>);
+
+impl SeedState for Lacking {
+    fn shortfall_at(&self, _: &[f64]) -> Option<CriterionShortfall> {
+        self.0
+    }
+}
+
+fn lacks(amount: f64) -> Lacking {
+    Lacking(Some(CriterionShortfall { amount, error: 1.0e-6 }))
+}
+
+/// A heavily smoothed start whose value leaves directions out ends below the certified
+/// optimum on paper only. Here the certified run of the first start ends on the rail at
+/// `V ≈ 1`, and the second start, uncertified, on `V ≈ 0`.
+///
+/// Lacking 2, the second start's point is worse than the certified one, and the right fit
+/// stands. Lacking 0.5 it is still better, and the wrong fit is refused, as it is without
+/// a correction. When the certified value lacks something itself, it is that much worse.
+/// A run that cannot say what it lacks proves nothing.
+#[test]
+fn a_lower_value_that_left_directions_out_is_compared_with_what_it_lacks() {
+    let (problem, levels) = problem_with_starts(0.0, &[4.0]);
+    let search = |certified: fn() -> Lacking, uncertified: fn() -> Lacking| {
+        problem
+            .run_certified_multistart(&levels, "lacking", 0, 1, |index, seed_problem, _| {
+                let (outcome, _) =
+                    run_fixture_seed(&seed_problem, 1.0, 6.0, std::time::Duration::ZERO);
+                if index == 0 {
+                    return (outcome, certified());
+                }
+                let reached = outcome.expect("the fixture's searches certify");
+                let refusal = EstimationError::RemlDidNotConverge {
+                    context: "lacking".to_string(),
+                    reason: "planted: the gradient missed its bound".to_string(),
+                    iterations: reached.iterations(),
+                    final_value: reached.final_value(),
+                    projected_grad_norm: Some(1.0e-3),
+                    stationarity_standard: StationarityStandard::NoComparison,
+                    rho_checkpoint: reached.rho().to_vec(),
+                };
+                (Err(refusal), uncertified())
+            })
+            .expect("multistart runs")
+    };
+    assert_eq!(search(|| lacks(0.0), || lacks(0.0)).winner, None, "nothing lacks: refused");
+    assert_eq!(search(|| lacks(0.0), || lacks(2.0)).winner, Some(0), "a right fit stands");
+    let mut wrong = search(|| lacks(0.0), || lacks(0.5));
+    assert_eq!(wrong.winner, None, "a wrong fit is still refused");
+    let EstimationError::DominatedCertifiedPlateau { plateau_value, incumbent_value, gap, .. } =
+        wrong.refusal("lacking")
+    else {
+        panic!("the refusal names both points");
+    };
+    assert!((incumbent_value - 0.5).abs() < 1.0e-3 && gap == plateau_value - incumbent_value);
+    assert_eq!(search(|| lacks(1.5), || lacks(2.0)).winner, None, "both lack something");
+    assert_eq!(search(|| Lacking(None), || lacks(0.0)).winner, Some(0));
+    assert_eq!(search(|| lacks(0.0), || Lacking(None)).winner, Some(0));
+}
+
+/// Between two certified runs the same holds: the first start's rail at `V ≈ 1` beats the
+/// second start's well at `V ≈ 0` when the well's value lacks 2.
+#[test]
+fn a_certified_value_that_left_directions_out_does_not_win_by_that() {
+    let (problem, levels) = problem_with_starts(0.0, &[4.0]);
+    for (amount, winner) in [(0.0, 1), (0.5, 1), (2.0, 0)] {
+        let outcome = problem
+            .run_certified_multistart(&levels, "lacking", 0, 1, |index, seed_problem, _| {
+                let (outcome, _) =
+                    run_fixture_seed(&seed_problem, 1.0, 6.0, std::time::Duration::ZERO);
+                (outcome, lacks(if index == 0 { 0.0 } else { amount }))
+            })
+            .expect("multistart runs");
+        assert_eq!(outcome.winner, Some(winner), "the well lacks {amount}");
+    }
+}
+
 /// The availability the admission tests read before launch.
 const PRE_LAUNCH_AVAILABLE: u64 = 123_456_789;
 
@@ -835,6 +926,12 @@ impl CountedPayload {
             seed,
             alive: std::sync::Arc::clone(alive),
         }
+    }
+}
+
+impl SeedState for CountedPayload {
+    fn shortfall_at(&self, _: &[f64]) -> Option<CriterionShortfall> {
+        Some(CriterionShortfall::NONE)
     }
 }
 
