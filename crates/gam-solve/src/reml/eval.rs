@@ -823,7 +823,7 @@ mod smoothing_correction_outcome_tests {
             s[[j, j]] = 1.0;
         }
 
-        let run = |scale: f64| -> Array2<f64> {
+        let run = |scale: f64, judged: Option<Array2<f64>>| -> Array2<f64> {
             let (x, y) = design(scale);
             let n = x.nrows();
             let w = Array1::<f64>::ones(n);
@@ -907,15 +907,12 @@ mod smoothing_correction_outcome_tests {
                 gam_problem::checked_exp_log_strengths(final_rho.iter().copied())
                     .expect("test rho lies in exact strength domain"),
             );
-            // This harness has no outer solver behind it, so there is no second
-            // assembly of the rho-Hessian to compare against: an absent
-            // measurement, not a zero (#2748).
             let outcome = state.compute_smoothing_correction_outcome(
                 &final_rho,
                 &final_lambdas,
                 final_fit.as_ref(),
                 &finalgrad,
-                None,
+                judged.as_ref(),
                 &[],
                 &[],
             );
@@ -940,8 +937,15 @@ mod smoothing_correction_outcome_tests {
         let c = 1000.0_f64;
         let c2 = c * c;
 
-        let corr1 = run(1.0);
-        let corrc = run(c);
+        let corr1 = run(1.0, None);
+        let corrc = run(c, None);
+
+        // The matrix the outer certificate judged is the one inverted (#2748).
+        let judged = run(1.0, Some(Array2::from_elem((1, 1), 1.0)));
+        let doubled = run(1.0, Some(Array2::from_elem((1, 1), 2.0)));
+        for (&once, &half) in judged.iter().zip(doubled.iter()) {
+            assert!((once - 2.0 * half).abs() <= 1e-12 * once.abs(), "{once:e} against {half:e}");
+        }
 
         // The correction must be materially non-zero (so the equivariance check
         // is not vacuous) and finite.

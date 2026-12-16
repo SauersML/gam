@@ -178,10 +178,17 @@ pub(crate) fn optimize_external_design_with_specs(
                 lower_face_probe = probe;
                 cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
                 install_shape(&mut state, &cfg);
-                // The curvature in ρ at this shape.
+                // What follows reads the certified derivatives in ρ at this shape.
                 outer.final_hessian = outer
                     .final_hessian
                     .map(|hessian| hessian.slice(s![..k, ..k]).to_owned());
+                outer.final_measurement = outer.final_measurement.map(|measured| {
+                    OuterFirstOrderMeasurement::new(
+                        measured.rho().slice(s![..k]).to_owned(),
+                        measured.value(),
+                        measured.gradient().slice(s![..k]).to_owned(),
+                    )
+                });
                 outer
             }
             _ => {
@@ -245,7 +252,6 @@ pub(crate) fn optimize_external_design_with_specs(
             Some(&(search.domain.lower.clone(), search.domain.upper.clone())),
         );
         outer.final_value = value;
-        outer.final_measurement = Some(OuterFirstOrderMeasurement::new(rho.clone(), value, gradient));
         outer.final_grad_norm = Some(finalgrad_norm);
     }
 
