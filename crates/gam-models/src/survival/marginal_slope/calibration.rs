@@ -336,14 +336,14 @@ impl SurvivalMarginalSlopeFamily {
         let values = self.row_dynamic_q_values(row, block_states)?;
         let [exit_slopes, entry_slopes] =
             self.joint_row_slopes(row, block_states, &mut workspace.slopes)?;
-        law.read_row(row, &mut workspace.row_law)?;
+        law.row_nodes_into(row, &mut workspace.nodes)?;
         let scale = self.probit_frailty_scale();
         let covariance = self.score_covariance.at_row(row);
         let mut anchor = |q: f64, slopes: &[f64]| -> Result<(f64, f64, f64, Vec<f64>), String> {
             let variance = scale * scale * covariance.quadratic_form_unchecked(slopes);
             let alpha = q * (1.0 + variance).sqrt();
             workspace.probabilities.clear();
-            for node in workspace.row_law.nodes.chunks_exact(k) {
+            for node in workspace.nodes.chunks_exact(k) {
                 let drive = scale
                     * slopes
                         .iter()
@@ -357,7 +357,7 @@ impl SurvivalMarginalSlopeFamily {
             let (residual, law_sd, pi_scale) =
                 crate::bms::estimated_latent_law::anchoring_residual_from_tail_probabilities(
                     q,
-                    &workspace.row_law.weights,
+                    law.weights(),
                     &workspace.probabilities,
                 );
             if !(residual.is_finite() && law_sd.is_finite()) {
@@ -427,7 +427,7 @@ impl SurvivalMarginalSlopeFamily {
 /// one per rayon job.
 pub(crate) struct JointCertificateWorkspace {
     slopes: SlopeRowWorkspace,
-    row_law: JointRowLaw,
+    nodes: Vec<f64>,
     probabilities: Vec<f64>,
 }
 
@@ -438,7 +438,7 @@ impl JointCertificateWorkspace {
     ) -> Result<Self, String> {
         Ok(Self {
             slopes: family.slope_row_workspace()?,
-            row_law: JointRowLaw::new(law.node_count(), law.score_dim()),
+            nodes: vec![0.0; law.node_count() * law.score_dim()],
             probabilities: Vec::with_capacity(law.node_count()),
         })
     }

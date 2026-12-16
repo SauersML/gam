@@ -337,7 +337,7 @@ pub(super) fn conditioning_is_reproducible(
     let joint_law_conditions = latent
         .joint
         .as_ref()
-        .is_some_and(SurvivalJointLatentLaw::moves_on_the_span);
+        .is_some_and(|law| law.conditional.is_some());
     let Some(gate) = latent.calibration.conditioning.as_ref() else {
         return Ok(true);
     };

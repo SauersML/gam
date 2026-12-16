@@ -2165,10 +2165,10 @@ fn payload_for_survival_marginal_slope(
             ) {
                 return Err(reason);
             }
-            if law.moves_on_the_span() && !ms_result.latent_conditioning_reproducible {
+            if law.conditional.is_some() && !ms_result.latent_conditioning_reproducible {
                 return Err(
-                    "survival marginal-slope joint latent law moves with the context by maps \
-                     fitted on the marginal design frozen before the spatial \
+                    "survival marginal-slope joint latent law transports its law by a conditional \
+                     covariance fitted on the marginal design frozen before the spatial \
                      length-scale search, and that search then moved the design: prediction \
                      would rebuild a different span. Pin the marginal formula's spatial \
                      length_scale= if this model must be saved"
@@ -2841,7 +2841,6 @@ mod joint_latent_law_save_tests {
                 score_location: vec![0.0, 0.0],
                 score_scale: vec![1.0, 1.0],
                 score_calibrations: maps,
-                shape: None,
             }
         };
         let uncalibrated = vec![LatentMeasureCalibration::None; 2];

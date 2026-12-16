@@ -11,12 +11,12 @@
 //! 2. the closed form on the calibrated scores `ζ_j = (z_j − m_j(a))/√v_j(a)`, where
 //!    some score's mean or variance moves;
 //! 3. the finite joint law of the calibrated scores, transported by their `Σ(a)`
-//!    ([`JointLatentLawRuntime`]);
-//! 4. where the shape of some calibrated score moves on the span, the same nodes at
-//!    weights that move with it ([`JointLawShape`]).
+//!    ([`JointLatentLawRuntime`]).
+//!
+//! A joint law whose shape moves with the context is not among them; the fit's record
+//! names every score whose shape does.
 
 use super::*;
-use super::joint_law_shape::dot;
 use crate::bms::moving_law_rule::{
     MovingLawAnchor, MovingLawArm, MovingLawCandidates, MovingLawCertificate, MovingLawError,
     MovingLawFolds, MovingLawRowLaw, location_at, moving_law_row_losses,
@@ -140,6 +140,10 @@ fn one_point(at: f64) -> MovingLawRowLaw {
     MovingLawRowLaw::Finite(EmpiricalZGrid { nodes: vec![at], weights: vec![1.0] })
 }
 
+fn dot(left: &[f64], right: &[f64]) -> f64 {
+    left.iter().zip(right).map(|(a, b)| a * b).sum()
+}
+
 /// `Σ̄` of a score vector, and the model of `Σ(a)` where it moves.
 type ScoreCovarianceFit = (MarginalSlopeCovariance, Option<ConditionalScoreCovariance>);
 
@@ -152,8 +156,7 @@ struct HeldOutJointLaws {
     given: Option<ScoreCovarianceFit>,
     /// `Σ(a)` of the calibrated scores.
     calibrated: ScoreCovarianceFit,
-    /// The finite joint law of the calibrated scores, with its moving shape where an arm
-    /// follows one.
+    /// The finite joint law of the calibrated scores.
     finite: SurvivalJointLatentLaw,
 }
 
@@ -161,6 +164,8 @@ struct HeldOutJointLaws {
 /// what persists.
 pub(crate) struct JointMovingLawCandidates {
     evidence: ConditionalLawEvidence,
+    /// The calibrated scores whose shape still moves on the span, which no arm follows.
+    unfollowed: Option<String>,
     /// The arms, simplest first, each with the adequacy screen of its Gaussian
     /// residual: the first score that fails it, or the first score.
     arms: Vec<(MovingLawArm, Option<LatentNormalAdequacy>)>,
@@ -224,10 +229,7 @@ impl JointMovingLawCandidates {
         } else {
             arms.push((MovingLawArm::PooledEmpirical, None));
         }
-        let [.., (gaussian_arm, _), (finite_arm, _)] = arms[..] else {
-            return Err(law("joint arms")("fewer than two arms".to_string()));
-        };
-        let fitted = if finite { finite_arm } else { gaussian_arm };
+        let fitted = arms[arms.len() - if finite { 1 } else { 2 }].0;
         let grids = calibrated
             .columns()
             .into_iter()
@@ -241,14 +243,23 @@ impl JointMovingLawCandidates {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(law("residual law"))?;
-        let mut shape_moves = false;
-        for score in calibrated.columns() {
-            shape_moves |= conditional_law_evidence(&score.to_owned(), weights, Some(conditioning))
-                .map_err(law("calibrated score's structure test"))?
-                .shape_moves();
+        let mut unfollowed = Vec::new();
+        for (col, score) in calibrated.columns().into_iter().enumerate() {
+            let evidence = conditional_law_evidence(&score.to_owned(), weights, Some(conditioning))
+                .map_err(law("calibrated score's structure test"))?;
+            if evidence.shape_moves() {
+                unfollowed.push(format!("score {col}, {}", evidence.summary()));
+            }
         }
-        if shape_moves {
-            arms.push((MovingLawArm::Local, None));
+        let unfollowed = (!unfollowed.is_empty()).then(|| {
+            format!(
+                "the shape of a calibrated score's law moves on the marginal-index span, and no \
+                 law of several scores follows it (gam#2949): {}",
+                unfollowed.join("; ")
+            )
+        });
+        if let Some(reason) = &unfollowed {
+            log::warn!("[survival-marginal-slope latent-z] {reason}");
         }
         let mut location = vec![(0.0, 1.0); n * k];
         for (col, map) in maps.iter().enumerate() {
@@ -303,7 +314,7 @@ impl JointMovingLawCandidates {
             } else {
                 None
             };
-            let calibrated_covariance = covariance(&calibrated, gaussian_arm)?;
+            let calibrated_covariance = covariance(&calibrated, arms[arms.len() - 2].0)?;
             let finite = build_joint_latent_law(
                 calibrated.view(),
                 training.view(),
@@ -313,9 +324,8 @@ impl JointMovingLawCandidates {
                 &vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; k],
                 &vec![LatentMeasureCalibration::None; k],
                 DEFAULT_JOINT_LATENT_NODES,
-                shape_moves,
             )
-            .map_err(refused(finite_arm))?;
+            .map_err(refused(arms[arms.len() - 1].0))?;
             Ok((located, HeldOutJointLaws { given, calibrated: calibrated_covariance, finite }))
         };
         let built =
@@ -330,6 +340,7 @@ impl JointMovingLawCandidates {
         }
         Ok(Self {
             evidence,
+            unfollowed,
             arms,
             fitted,
             calibrations: calibrations.to_vec(),
@@ -389,6 +400,9 @@ impl JointMovingLawCandidates {
                     .collect(),
             ),
         };
+        // Without its certificate the record is provisional and states no reason, so a
+        // fit whose certificate pass never ran is not saved.
+        let uncertified = certificate.as_ref().and_then(|_| self.unfollowed.clone());
         LatentLawChoice {
             calibrations,
             measures,
@@ -398,7 +412,7 @@ impl JointMovingLawCandidates {
                 arm,
                 contexts: 0,
                 certificate,
-                uncertified: None,
+                uncertified,
             },
         }
     }
@@ -429,23 +443,17 @@ impl JointMovingLawCandidates {
             };
             Ok(MovingLawRowLaw::Gaussian { mean, sd: variance.max(0.0).sqrt() })
         };
-        let drives = || -> Result<Vec<_>, String> {
-            let mut drives = Vec::with_capacity(self.arms.len());
-            if let Some(covariance) = &laws.given {
-                drives.push(gaussian(covariance, &given, given_shift)?);
-            }
-            drives.push(gaussian(&laws.calibrated, &calibrated, calibrated_shift)?);
-            let law = laws.finite.runtime(Some(span), 1)?;
-            let moving = law.drive_law(0, &calibrated, calibrated_shift)?;
-            // The finite arm is the same nodes at their pooled weights.
-            let pooled = EmpiricalZGrid { nodes: moving.nodes.clone(), weights: law.weights().to_vec() };
-            drives.push(MovingLawRowLaw::Finite(pooled));
-            if drives.len() < self.arms.len() {
-                drives.push(MovingLawRowLaw::Finite(moving));
-            }
-            Ok(drives)
-        };
-        drives().map_err(|reason| MovingLawError::Law { what: "held-out joint law", reason })
+        let finite = laws
+            .finite
+            .runtime(Some(span), 1)
+            .and_then(|law| law.drive_law(0, &calibrated, calibrated_shift))
+            .map(MovingLawRowLaw::Finite);
+        let given = laws.given.as_ref().map(|covariance| gaussian(covariance, &given, given_shift));
+        given
+            .into_iter()
+            .chain([gaussian(&laws.calibrated, &calibrated, calibrated_shift), finite])
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|reason| MovingLawError::Law { what: "held-out joint law", reason })
     }
 
     fn row_losses(
@@ -598,8 +606,11 @@ mod tests {
         }
     }
 
-    /// The arm the certificate chooses.
-    fn certified(residual: impl Fn(f64, f64) -> f64, finite: bool) -> Result<MovingLawArm, MovingLawError> {
+    /// The arm the certificate chooses, and the reason recorded beside it.
+    fn certified(
+        residual: impl Fn(f64, f64) -> f64,
+        finite: bool,
+    ) -> Result<(MovingLawArm, Option<String>), MovingLawError> {
         let n = 6000;
         let (candidates, fitted, x) = two_scores(n, residual, finite);
         let losses = (0..n)
@@ -611,9 +622,9 @@ mod tests {
         let arms = MovingLawArms::Joint(Box::new(candidates));
         let record = arms.choice(arms.certify(&Array1::ones(n), &losses)?)?.consumed;
         record.require_recorded("save").expect("a certified fit is saved");
-        record.require_certified("use").expect("every joint arm has its certificate");
+        let reason = record.uncertified_reason().map(str::to_string);
         match record {
-            LatentLawConsumed::EstimatedMovingLaw { arm, .. } => Ok(arm),
+            LatentLawConsumed::EstimatedMovingLaw { arm, .. } => Ok((arm, reason)),
             other => panic!("a joint arm is recorded as a moving law; got {other:?}"),
         }
     }
@@ -623,12 +634,15 @@ mod tests {
         -gam_math::probability::normal_cdf(-g).ln() - 1.0
     }
 
-    /// Where the skewness turns with the sign of `x`, a fit on the pooled finite law is
-    /// certified on the law whose weights turn with it.
+    /// No arm follows a shape that moves with the context: the record names the scores
+    /// beside the certificate, and names none where the shape stays.
     #[test]
-    fn the_certificate_follows_a_moving_shape_2949() {
-        let turning = |g: f64, x: f64| if x > 0.0 { skewed(g) } else { -skewed(g) };
-        assert_eq!(certified(turning, true).expect("certificate"), MovingLawArm::Local);
+    fn a_moving_shape_is_named_beside_the_certificate_2949() {
+        let (_, reason) = certified(|g, x| if x > 0.0 { skewed(g) } else { -skewed(g) }, true)
+            .expect("certificate");
+        let reason = reason.expect("both shapes turn with the sign of x");
+        assert!(reason.contains("score 0") && reason.contains("score 1"), "{reason}");
+        assert_eq!(certified(|g, _| skewed(g), true).expect("certificate").1, None);
     }
 
     /// The certificate follows the residual's shape: where the moving mean leaves a
@@ -640,12 +654,12 @@ mod tests {
     fn the_joint_certificate_chooses_the_law_the_scores_follow_2949() {
         for finite in [false, true] {
             assert_eq!(
-                certified(|g, _| g, finite).expect("certificate"),
+                certified(|g, _| g, finite).expect("certificate").0,
                 MovingLawArm::LocationScaleGaussian
             );
         }
         assert_eq!(
-            certified(|g, _| skewed(g), true).expect("certificate"),
+            certified(|g, _| skewed(g), true).expect("certificate").0,
             MovingLawArm::LocationScaleEmpirical
         );
         let refused = certified(|g, _| skewed(g), false);

@@ -159,8 +159,7 @@ impl FitLatentLaw {
     }
 
     /// The joint law of the scores, transported to each row's context by the
-    /// covariance field (gam#2929), its shape moving with the row where the gate
-    /// chose the local arm (gam#2949).
+    /// covariance field (gam#2929).
     pub(super) fn joint_law(
         &self,
         spec: &SurvivalMarginalSlopeTermSpec,
@@ -175,13 +174,6 @@ impl FitLatentLaw {
             &self.score_maps,
             &self.calibration.per_score,
             DEFAULT_JOINT_LATENT_NODES,
-            matches!(
-                self.calibration.consumed,
-                crate::bms::LatentLawConsumed::EstimatedMovingLaw {
-                    arm: crate::bms::MovingLawArm::Local,
-                    ..
-                }
-            ),
         )
         .map_err(FitFailure::unclassified)?;
         let runtime = law

@@ -86,8 +86,7 @@ pub enum MovingLawArm {
     /// `m(a)`, `v(a)` fitted on the span and the standardised residual on its
     /// empirical law.
     LocationScaleEmpirical,
-    /// A finite law whose shape moves: local laws by context, mixed per row, of one
-    /// score; node weights tilted on the span, of several.
+    /// Local finite laws by context, mixed per row.
     Local,
 }
 

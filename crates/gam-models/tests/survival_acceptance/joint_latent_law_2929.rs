@@ -647,12 +647,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
 /// recorded as `0.6·x + 0.8·z₀`, so the model simulated on `z₀` is the closed form on
 /// the calibrated score, and the certificate must keep it. With the upper half of
 /// `z₀` halved the residual is no Gaussian law: the finite joint law is chosen, saved
-/// with the first score's map, and read back by prediction. Where one side of `z₀` is
-/// doubled and the side turns with the sign of `x`, so does the shape, and the chosen
-/// law's weights move with it. That `z₀` is centred at every `x`. Its mean would jump by
-/// 0.8 at `x = 0`, which no arm follows, because a score's calibration is linear in the
-/// model's terms: with the slopes and the shape exactly right, that alone leaves
-/// `mean |Ŝ − S| = 0.029`. The certificate compares the arms and does not see it.
+/// with the first score's map, and read back by prediction.
 #[test]
 fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
     use gam_models::bms::{LatentLawConsumed, MovingLawArm};
@@ -686,34 +681,26 @@ fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
         );
     }
 
-    let bent = |e: f64, side: f64, by: f64| if e * side > 0.0 { by * e } else { e };
-    // `E[max(e, 0)]`, what doubling the upper half adds to the mean.
-    let half_mean = (0.5 * std::f64::consts::FRAC_1_PI).sqrt();
-    for (fixture, arm) in [
-        (moving(0x2949_0000_0002, &|e, _| bent(e, 1.0, 0.5)), MovingLawArm::LocationScaleEmpirical),
-        (moving(0x2949_0000_0003, &|e, x| bent(e, x, 2.0) - x.signum() * half_mean), MovingLawArm::Local),
-    ] {
-        let payload = fit_formula_to_payload(formula.to_string(), &fixture.data, &config("auto"))
-            .expect("fit the default K=2 model to a saved payload");
-        let consumed = payload.latent_law_consumed.as_ref().expect("the saved model records its law");
-        assert_eq!(certified(consumed), arm);
-        let law = payload.survival_marginal_slope_joint_latent_law.as_ref().expect("a joint law");
-        assert!(
-            law.score_calibrations.first().is_some_and(Option::is_some),
-            "the moving score's map travels with the law"
-        );
-        assert_eq!(law.shape.is_some(), arm == MovingLawArm::Local);
-        let saved = serde_json::to_string(&payload).expect("serialize the saved payload");
-        let read = serde_json::from_str(&saved).expect("deserialize the saved payload");
-        let prediction = predict_at_training_rows(&FittedModel::from_payload(payload), &fixture.data);
-        let replayed = predict_at_training_rows(&FittedModel::from_payload(read), &fixture.data);
-        assert_eq!(prediction.survival, replayed.survival, "a saved law predicts bit for bit");
-        let truth = &fixture.survival;
-        let error = (0..N).map(|row| (prediction.survival[[row, 0]] - truth[row]).abs()).sum::<f64>()
-            / N as f64;
-        eprintln!("[2949 K=2 {}] mean |Ŝ − S| = {error:.4}", arm.label());
-        assert!(error < 0.02, "the saved fit must be calibrated in context; mean |Ŝ − S| = {error:.4}");
-    }
+    let fixture = moving(0x2949_0000_0002, &|e, _| if e > 0.0 { 0.5 * e } else { e });
+    let payload = fit_formula_to_payload(formula.to_string(), &fixture.data, &config("auto"))
+        .expect("fit the default K=2 model to a saved payload");
+    let consumed = payload.latent_law_consumed.as_ref().expect("the saved model records its law");
+    assert_eq!(certified(consumed), MovingLawArm::LocationScaleEmpirical);
+    let law = payload.survival_marginal_slope_joint_latent_law.as_ref().expect("a joint law");
+    assert!(
+        law.score_calibrations.first().is_some_and(Option::is_some),
+        "the moving score's map travels with the law"
+    );
+    let saved = serde_json::to_string(&payload).expect("serialize the saved payload");
+    let read = serde_json::from_str(&saved).expect("deserialize the saved payload");
+    let prediction = predict_at_training_rows(&FittedModel::from_payload(payload), &fixture.data);
+    let replayed = predict_at_training_rows(&FittedModel::from_payload(read), &fixture.data);
+    assert_eq!(prediction.survival, replayed.survival, "a saved law predicts bit for bit");
+    let truth = &fixture.survival;
+    let error = (0..N).map(|row| (prediction.survival[[row, 0]] - truth[row]).abs()).sum::<f64>()
+        / N as f64;
+    eprintln!("[2949 K=2 skewed residual] mean |Ŝ − S| = {error:.4}");
+    assert!(error < 0.02, "the saved fit must be calibrated in context; mean |Ŝ − S| = {error:.4}");
 }
 
 /// gam#2926: the default on the same two conditionally standard-normal scores.
