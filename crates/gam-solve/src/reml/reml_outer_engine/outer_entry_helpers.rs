@@ -1555,11 +1555,9 @@ impl HessianFactorization for TangentProjectedHessianOperator {
     /// `Z · U_T` over the tangent operator's active eigenpairs: the span `solve` lifts through `Z`
     /// (gam#2765).
     fn inverted_span(&self) -> Option<InvertedSpan> {
-        let tangent = InvertedSpan::from_dense_spectral(&self.h_t_op)?;
-        Some(InvertedSpan {
-            basis: self.z.dot(&tangent.basis),
-            eigenvalues: tangent.eigenvalues,
-        })
+        let mut span = InvertedSpan::from_dense_spectral(&self.h_t_op)?;
+        span.basis = self.z.dot(&span.basis);
+        Some(span)
     }
 
     fn dim(&self) -> usize {

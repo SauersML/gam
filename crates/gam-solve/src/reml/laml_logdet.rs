@@ -514,7 +514,7 @@ fn root_scale_hessian_operator_inner(
         mode,
         None,
     )?
-    .with_root_penalty_leverage(leverage))
+    .with_root(root_band, leverage))
 }
 
 #[cfg(test)]
@@ -1000,6 +1000,45 @@ mod tests {
 
         cache.clear();
         assert!(cache.lookup(moved.view()).is_none());
+    }
+
+    /// A mode the assembled spectrum cannot resolve but the root can is a mode, not
+    /// a fold: one penalty at `λ = 6.2e11` puts the assembled band `p·ε·‖H‖₂` at
+    /// 8.2e-4, above the data curvature 5e-5 of a direction that penalty does not
+    /// touch, while the root resolves it to `2·band/√5e-5 ≈ 4e-7` relative.
+    #[test]
+    fn a_mode_only_the_root_resolves_is_not_a_fold() {
+        use super::super::reml_outer_engine::{InvertedSpan, grade_inner_mode_fold};
+        let p = 6usize;
+        let q = dense_orthogonal(p);
+        let d_pen = [1.0_f64, 0.7, 0.44];
+        let d_data = [105.0_f64, 15.5, 8.1, 3.3, 1.03, 5.0e-5];
+        let lambda = 6.193e11_f64;
+        let h = rotated_diagonal(&q, &d_data) + rotated_diagonal(&q, &d_pen).mapv(|v| v * lambda);
+        let design = gam_linalg::matrix::DesignMatrix::from(scaled_mode_rows(&q, &d_data));
+        let weights = Array1::<f64>::ones(p);
+        let penalty = CanonicalPenalty::from_dense_root(scaled_mode_rows(&q, &d_pen), p);
+        let root = root_scale_hessian_operator_for_refused_assembly(
+            &HessianRootInputs {
+                design: &design,
+                weights: weights.view(),
+                penalties: std::slice::from_ref(&penalty),
+                lambdas: &[lambda],
+                data_root: None,
+            },
+            &h,
+            PseudoLogdetMode::PositiveDefinite,
+        )
+        .expect("the root reproduces H and resolves every mode");
+        let grade = |span: Option<InvertedSpan>| {
+            grade_inner_mode_fold(&span.expect("a dense operator names its span"), 1.0, None)
+                .expect("a non-empty span is graded")
+        };
+        let resolved = grade(InvertedSpan::from_dense_spectral(&root));
+        assert!(resolved.is_valid(), "{resolved}");
+        assert!((resolved.sigma / 5.0e-5 - 1.0).abs() < 1.0e-6, "{resolved}");
+        let assembled = grade(InvertedSpan::from_symmetric(&h));
+        assert!(!assembled.is_valid(), "{assembled}");
     }
 
     /// gam#2735. A root whose smallest singular value is inside its own rounding
