@@ -361,8 +361,9 @@ impl ShapeSearch {
         })
     }
 
-    /// Whether the #784 correction is derived for this likelihood, so that its
-    /// admission is decided at the joint optimum.
+    /// Whether the #784 correction is derived for this likelihood. It is admitted at
+    /// the joint optimum, and the search under it moves `ρ` alone: `θ` stays where the
+    /// uncorrected criterion put it.
     pub(super) fn takes_block_correction(&self) -> bool {
         matches!(self, Self::NegativeBinomial(_))
     }
