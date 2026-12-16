@@ -274,7 +274,6 @@ impl<'a> SurvivalFitSearch<'a> {
             setup,
             derivatives.gradient,
             derivatives.hessian,
-            true,
             Some(walk_signals.clone()),
             outer_policy,
             |theta, _: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
@@ -423,13 +422,6 @@ impl<'a> SurvivalFitSearch<'a> {
                     hessian: selection.result.outer_hessian.clone(),
                     mode: selection,
                 })
-            },
-            |_, _, _| {
-                Err::<ExactJointEfsEvaluation<CustomFamilyJointHyperModeSelection>, _>(
-                    ExactJointRefusal::Reason(
-                        "survival marginal-slope has no fixed-point outer step".to_string(),
-                    ),
-                )
             },
             crate::marginal_slope_shared::make_beta_seed_validator(&pending_beta_seed),
         )

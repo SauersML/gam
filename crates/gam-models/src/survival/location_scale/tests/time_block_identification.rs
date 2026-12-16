@@ -101,7 +101,7 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
 
 #[test]
 fn latent_time_constraints_use_exact_derivative_guard_rows() {
-    let constraints = structural_time_coefficient_constraints(
+    let constraints = time_derivative_guard_constraints(
         &DesignMatrix::from(array![[1.0, 1.0], [2.0, -1.0]]),
         &array![0.25, 0.75],
         1.0,
@@ -1221,6 +1221,7 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
         (array![[2.0], [2.0], [2.0], [2.0]], 1),
         (array![[0.2, 0.8], [0.4, 0.6], [0.7, 0.3], [0.9, 0.1]], 1),
         (array![[0.2], [0.4], [0.7], [0.9]], 0),
+        (array![[2e-17], [4e-17], [7e-17], [9e-17]], 0),
     ] {
         let mut baseline_spec = spec.clone();
         baseline_spec.baseline_theta_tangents = Some(Arc::new(SurvivalBaselineThetaTangents {
