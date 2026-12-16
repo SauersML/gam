@@ -84,10 +84,9 @@ days = [180, 365, 730]
 print(prediction.survival_at(days))                 # one row per person, one column per time
 print(prediction.hazard_at(days))
 print(prediction.cumulative_hazard_at(days))
-prediction.write_survival_at_csv("survival.csv", times=days)
+pd.DataFrame(prediction.survival_at(days), columns=days).to_csv("survival.csv")
 ```
 
-For many people and times, `survival_at_chunks` returns the same matrix in pieces.
 Competing risks are under [Survival models](survival.md#competing-risks).
 
 ## The design matrix
