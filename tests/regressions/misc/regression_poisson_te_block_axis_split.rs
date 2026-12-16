@@ -15,12 +15,10 @@
 //! second-order expansion no single axis carries. What is left is `O(n_eff⁻²)`,
 //! below the correction's own resolution target, and the cost is linear in `m`.
 //!
-//! The fixture is a smaller instance of the same model, on the speed cell's
-//! generator: at `n = 2000` its optimum admits an `m = 3` block, resolved at
-//! axis orders `[9, 9, 8]` — 26 nodes where the tensor rule needs 648 per
-//! evaluation, and the gap grows geometrically with `m`. There the split and
-//! the tensor rule agree to `9.9e-7` on `Δ_b = −1.96e-3`, while `Φ = 1.1e-4`,
-//! so the mixed-axis term is what closes the gap between them. The test
+//! The fixture is a smaller instance of the same model at a lower rate. An axis's
+//! skewness falls with the total count while the threshold it is held to falls
+//! with the row count, so few events per row are what engage the correction. The
+//! test
 //! asserts that the fit certifies, that the correction engaged on a block of
 //! more than one axis — so the axis split is what ran, not a decline — and
 //! that every axis resolved at a one-dimensional order.
@@ -40,7 +38,8 @@ const SEED: u64 = 0;
 const ROWS: usize = 2000;
 
 /// The speed cell's generator: `x0, x1 ~ U(0, 1)`,
-/// `log μ = 0.5 + 0.7·sin(2πx0)·cos(2πx1)`, Poisson counts.
+/// `log μ = −1 + 0.7·sin(2πx0)·cos(2πx1)`, Poisson counts (the cell's own
+/// intercept is 0.5).
 fn tensor_poisson_dataset(seed: u64, n: usize) -> gam::data::EncodedDataset {
     let mut rng = StdRng::seed_from_u64(seed);
     let unit = Uniform::new(0.0_f64, 1.0).expect("uniform [0,1]");
@@ -48,7 +47,7 @@ fn tensor_poisson_dataset(seed: u64, n: usize) -> gam::data::EncodedDataset {
     for _ in 0..n {
         let x0 = unit.sample(&mut rng);
         let x1 = unit.sample(&mut rng);
-        let eta = 0.5 + 0.7 * (2.0 * PI * x0).sin() * (2.0 * PI * x1).cos();
+        let eta = -1.0 + 0.7 * (2.0 * PI * x0).sin() * (2.0 * PI * x1).cos();
         let count: f64 = Poisson::new(eta.exp())
             .expect("a finite positive Poisson rate")
             .sample(&mut rng);

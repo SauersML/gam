@@ -20,6 +20,9 @@ use gam::{
     fit_model, fit_spline_scan_from_formula, init_parallelism, materialize,
 };
 use ndarray::Array2;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand_distr::{Distribution, Normal};
 
 /// Dense reference fit on a scan-eligible formula, bypassing the `fit_from_formula`
 /// auto-route (#1030) so the dense reduced-rank path is available as a
@@ -361,60 +364,25 @@ fn scan_routed_fit_recovers_truth_at_least_as_well_as_dense_path() {
     );
 }
 
-/// #1030, #2627: the scan recovers the truth at the largest size this lane can
-/// run, and reports a sane EDF there.
-///
-/// # What this test used to assert, and why it no longer does
-///
-/// It fitted `n = 1e5` and `n = 1e6` and gated `t_big <= 30 * t_small` as a
-/// sub-quadratic check, under the name `..._scales_linearly_...`. Three things
-/// were wrong with that and #2627 measured all of them.
-///
-/// **The fit is not linear.** Its cost is `evaluations x O(n)`, and the left
-/// factor is not flat: the certified log-lambda search spends
-/// `411.7 + 5.67*sqrt(n)` criterion evaluations, measured across two disjoint
-/// size ranges agreeing on the coefficient to 5%. Per evaluation the cost is
-/// cleanly linear, exponent `0.994`. The fit is therefore `n^1.5`. The
-/// attribution names the mechanism: the growth is the dominated-cell census of
-/// the subdivision search, not its enclosure.
-///
-/// **The bar admitted the defect.** On that law the ratio from `1e5` to `1e6` is
-/// `27.6` against a bar of `30`, so the test passed with 8% to spare while the
-/// cost was superlinear, and its comment attributed the slack to a logarithmic
-/// search overhead that is really the square-root census.
-///
-/// **The sizes could not run.** One fit at `n = 1e5` is about 4.5 hours and at
-/// `n = 1e6` about 123 hours, from a law that reproduces the three measured
-/// wall-clocks to within 2%.
-///
-/// The deterministic content — how the evaluation count grows — is now asserted
-/// directly against the search's own subdivision budget in
-/// `certified_search_evaluation_count_stays_inside_its_subdivision_budget_2627`
-/// (`gam-solve`, about 285 s). A deterministic assertion on the mechanism beats
-/// a wall-clock ratio in a shared binary, which measures the machine as much as
-/// the code. Nothing here times anything.
-///
-/// # What it asserts now
-///
-/// Truth recovery and the EDF, at `n = 4_000`: the largest size that stays well
-/// inside the per-test cap, at about 230 s measured. The recovery bar is
-/// match-or-beat against the dense reduced-rank path on the same formula, the
-/// shape `scan_routed_fit_recovers_truth_at_least_as_well_as_dense_path` already
-/// uses, which needs no absolute constant. The retired `mse < 1e-3` was chosen
-/// for `n = 1e6` and does not transfer: the variance floor `sigma^2*edf/n`, with
-/// the fixture's injected `sigma^2 = 0.0075` and an EDF near 50, is `9.4e-5` at
-/// `n = 4_000` against `3.8e-7` at `n = 1e6`, so an absolute bar would have to
-/// move with `n` while a match-or-beat does not.
-///
-/// This is not biobank scale, and it does not claim to be. That the scan cannot
-/// be exercised at biobank scale in any lane until the evaluation count is fixed
-/// is the finding, recorded on #2627, not something for a bar to paper over.
+/// Truth recovery and the EDF at `n = 4_000`, the largest size that stays inside
+/// the per-test cap. The bar is match-or-beat against the dense reduced-rank path
+/// on the same formula. The noise is random: `training_xy`'s rotation noise
+/// averages out to an error about 1000 times below the sampling floor
+/// `sigma^2*edf/n`, where a 10% comparison of two estimators says nothing.
+/// How the search's evaluation count grows with `n` is asserted in
+/// `certified_search_evaluation_count_stays_inside_its_subdivision_budget_2627`.
 #[test]
 fn spline_scan_recovers_truth_and_a_sane_edf_at_scale() {
     init_parallelism();
     const N: usize = 4_000;
     let cfg = gaussian_config();
-    let (x, y) = training_xy(N);
+    let (x, _) = training_xy(N);
+    let mut rng = StdRng::seed_from_u64(1034);
+    let noise = Normal::new(0.0, 0.0075_f64.sqrt()).expect("noise law");
+    let y: Vec<f64> = x
+        .iter()
+        .map(|&t| truth_fn(t) + noise.sample(&mut rng))
+        .collect();
     let data = encode_xy(&x, &y);
 
     let scan = fit_spline_scan_from_formula(SCAN_FORMULA, &data, &cfg)
