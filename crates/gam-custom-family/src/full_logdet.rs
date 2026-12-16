@@ -57,6 +57,8 @@ pub(crate) fn full_logdet(
     let mut value = 0.0;
     let mut spectrum = Array1::<f64>::zeros(p);
     let mut formation = 0.0;
+    // The logarithms' sizes, which their sum is rounded against.
+    let mut logs = 0.0;
     // The first round finds the coordinates, the second one measures in them.
     for _ in 0..2 {
         let mut congruent = basis.t().dot(curvature).dot(&basis);
@@ -73,6 +75,7 @@ pub(crate) fn full_logdet(
         congruent = congruent.t().to_owned() / &scales;
         symmetrize_dense_in_place(&mut congruent);
         value += 2.0 * scales.mapv(f64::ln).sum();
+        logs += 2.0 * scales.mapv(|scale| scale.ln().abs()).sum();
         formation = formation_band(curvature, roots, &basis);
         let (values, vectors) = congruent.eigh(Side::Lower).ok()?;
         basis = basis.dot(&vectors);
@@ -82,10 +85,13 @@ pub(crate) fn full_logdet(
     if !spectrum.iter().all(|&sigma| sigma > band) {
         return None;
     }
+    logs += spectrum.mapv(|sigma| sigma.ln().abs()).sum();
     Some(FullLogdet {
         value: value + spectrum.mapv(f64::ln).sum(),
-        // An eigenvalue moves by at most the band.
-        error: spectrum.mapv(|sigma| -(-band / sigma).ln_1p()).sum(),
+        // An eigenvalue moves by at most the band. The rest is the sum of the logarithms and
+        // what the computed eigenvectors' determinant misses of one.
+        error: spectrum.mapv(|sigma| -(-band / sigma).ln_1p()).sum()
+            + accumulation_growth(8 * p) * (p as f64 + logs),
     })
 }
 
@@ -140,7 +146,7 @@ mod tests {
             let full = full_logdet(&curvature, &[WeightedRoot { lambda, root: &root, start: 0 }])
                 .expect("positive definite");
             assert!(
-                (full.value - exact).abs() <= full.error + 1e-13 * exact,
+                (full.value - exact).abs() <= full.error + 4.0 * f64::EPSILON * exact,
                 "lambda={lambda:e}: {full:?} against {exact}"
             );
             assert!(full.error < 1e-2, "lambda={lambda:e}: {full:?}");
@@ -176,7 +182,7 @@ mod tests {
         .expect("positive definite");
         // |B1| = 3, rᵀB1⁻¹r = 2; |B2| = 4, rᵀB2⁻¹r = 2.
         let exact = 3.0_f64.ln() + 2e17_f64.ln_1p() + 4.0_f64.ln() + 6.0_f64.ln_1p();
-        assert!((full.value - exact).abs() <= full.error + 1e-13 * exact, "{full:?} {exact}");
+        assert!((full.value - exact).abs() <= full.error + 4.0 * f64::EPSILON * exact, "{full:?} {exact}");
     }
 
     #[test]

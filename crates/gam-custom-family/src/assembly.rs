@@ -796,11 +796,17 @@ pub(crate) fn assembled_joint_operator(
 }
 
 /// How much a criterion with `½·log|M|₊` from `operator` lacks because `operator` lost
-/// directions of `M = curvature + scale·S_λ` ([`full_logdet`]); `None` when `M` has a
-/// direction nothing determines, or is no minimum's Hessian.
+/// directions of `M = H + scale·(H_Φ + S_λ)` ([`full_logdet`]).
+///
+/// `None` when that cannot be said: `M` has a direction nothing determines, or is no
+/// minimum's Hessian, or the mode is `constrained`. The constrained Laplace term then takes
+/// its determinant on another matrix with no rank rule, where a lost direction enters as
+/// rounding noise.
 fn logdet_shortfall(
     operator: &dyn HessianFactorization,
-    mut curvature: Array2<f64>,
+    constrained: bool,
+    h_joint_unpen: &JointHessianSource,
+    jeffreys: Option<&Array2<f64>>,
     specs: &[ParameterBlockSpec],
     per_block: &[Array1<f64>],
     ranges: &[(usize, usize)],
@@ -809,6 +815,17 @@ fn logdet_shortfall(
 ) -> Result<Option<CriterionShortfall>, CustomFamilyError> {
     if operator.active_rank() == operator.dim() {
         return Ok(Some(CriterionShortfall::NONE));
+    }
+    if constrained {
+        return Ok(None);
+    }
+    let mut curvature = materialize_joint_hessian_source(
+        h_joint_unpen,
+        operator.dim(),
+        "directions a log-determinant lost",
+    )?;
+    if let Some(hphi) = jeffreys {
+        curvature.scaled_add(scale, hphi);
     }
     let mut terms = Vec::new();
     for (b, spec) in specs.iter().enumerate() {
@@ -1263,24 +1280,21 @@ pub(crate) fn joint_outer_evaluate(
     // keyed on the assembled matrix itself, which includes `J`, so the two
     // objects never collide and a hit is the operator a fresh build would
     // return. See `AssembledOperatorCache`.
-    // Beside the operator comes the same matrix without its penalties.
     let assemble_operator = |jeffreys_for_operator: Option<&Array2<f64>>| -> Result<
-        (Arc<dyn HessianFactorization>, Array2<f64>),
+        Arc<dyn HessianFactorization>,
         CustomFamilyError,
     > {
-        let mut curvature = materialize_joint_hessian_source(
+        let mut j_for_traces = materialize_joint_hessian_source(
             &h_joint_unpen,
             total,
             "joint exact-newton Hessian materialization",
         )?;
-        let mut j_for_traces = curvature.clone();
         add_joint_penalty_to_matrix(&mut j_for_traces, ranges, &scaled_s_lambdas, 0.0, None);
         if let Some(joint) = scaled_joint_penalty.as_ref() {
             j_for_traces += joint;
         }
         if let Some(hphi) = jeffreys_for_operator {
             j_for_traces.scaled_add(rho_curvature_scale, hphi);
-            curvature.scaled_add(rho_curvature_scale, hphi);
         }
         // gam#1395/#1854: `BlockCoupledOperator::from_joint_hessian_with_mode`
         // eigendecomposes via `eigh(Side::Lower)`, which reads ONLY the lower
@@ -1294,23 +1308,10 @@ pub(crate) fn joint_outer_evaluate(
         // (and logdet) than the symmetrized matrix. Symmetrize so the operator
         // realizes the penalized joint Hessian its logdet is meant to price.
         symmetrize_dense_in_place(&mut j_for_traces);
-        Ok((assembled_joint_operator(j_for_traces, pseudo_logdet_mode)?, curvature))
+        assembled_joint_operator(j_for_traces, pseudo_logdet_mode)
     };
 
-    let (hessian_op, curvature) = assemble_operator(robust_jeffreys_hphi_for_operator.as_ref())?;
-    let shortfall = if include_logdet_h && pseudo_logdet_mode == PseudoLogdetMode::HardPseudo {
-        logdet_shortfall(
-            hessian_op.as_ref(),
-            curvature,
-            specs,
-            per_block,
-            ranges,
-            options.joint_penalties.as_deref(),
-            rho_curvature_scale,
-        )?
-    } else {
-        Some(CriterionShortfall::NONE)
-    };
+    let hessian_op = assemble_operator(robust_jeffreys_hphi_for_operator.as_ref())?;
 
     // THE IFT OPERATOR IS NOT THE LOGDET OPERATOR (#2612).
     //
@@ -1345,7 +1346,7 @@ pub(crate) fn joint_outer_evaluate(
         robust_jeffreys_hphi.as_ref(),
         robust_jeffreys_completion.as_ref(),
     ) {
-        (Some(hphi), Some(completion)) => Some(assemble_operator(Some(&(hphi + completion)))?.0),
+        (Some(hphi), Some(completion)) => Some(assemble_operator(Some(&(hphi + completion)))?),
         _ => None,
     };
 
@@ -1418,6 +1419,23 @@ pub(crate) fn joint_outer_evaluate(
             .as_ref()
             .map_or(0, |kernel| kernel.h_proj_inverse.nrows())
     });
+    let shortfall = match criterion_rank {
+        _ if !include_logdet_h => Some(CriterionShortfall::NONE),
+        // What a projected determinant dropped is not measured.
+        Some(rank) => (rank == face_tangent.as_ref().map_or(total, |tangent| tangent.ncols()))
+            .then_some(CriterionShortfall::NONE),
+        None => logdet_shortfall(
+            hessian_op.as_ref(),
+            inner.cone_normalizer.is_some(),
+            &h_joint_unpen,
+            robust_jeffreys_hphi_for_operator.as_ref(),
+            specs,
+            per_block,
+            ranges,
+            options.joint_penalties.as_deref(),
+            rho_curvature_scale,
+        )?,
+    };
 
     // Option C: when the caller already has the batched first-order
     // logdet traces, let the unified VGH path keep all mode-response,
@@ -3058,5 +3076,71 @@ mod assembled_operator_cache_tests {
             .expect("-0.0 and +0.0 are the same entry");
         assert!(Arc::ptr_eq(&zero_hit, &zero_operator));
         assert_eq!(cache.entries.len(), AssembledOperatorCache::CAPACITY);
+    }
+}
+
+#[cfg(test)]
+mod logdet_shortfall_tests {
+    use super::*;
+    use ndarray::array;
+
+    /// Two coefficients with curvature `[[2, -1], [-1, 2]]` and a penalty on their sum. The
+    /// eigenvalues are `1 + 2λ` and 3, so where the heavy one hides the other the value
+    /// lacks `½·ln 3`. Under a constraint that cannot be said, and a value that lost nothing
+    /// lacks nothing either way.
+    #[test]
+    fn a_lost_direction_is_priced_and_under_a_constraint_unknown() {
+        let curvature = array![[2.0, -1.0], [-1.0, 2.0]];
+        let penalty = array![[1.0, 1.0], [1.0, 1.0]];
+        let specs = [ParameterBlockSpec {
+            name: "pair".to_string(),
+            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[
+                1.0, 1.0
+            ]])),
+            offset: array![0.0],
+            penalties: vec![PenaltyMatrix::Dense(penalty.clone())],
+            nullspace_dims: vec![1],
+            initial_log_lambdas: array![0.0],
+            initial_beta: None,
+            gauge_priority: 100,
+            jacobian_callback: None,
+            stacked_design: None,
+            stacked_offset: None,
+        }];
+        let source = JointHessianSource::Dense(curvature.clone());
+        for (rho, rank) in [(0.0_f64, 2), (40.0, 1)] {
+            let operator = assembled_joint_operator(
+                &curvature + &(&penalty * rho.exp()),
+                PseudoLogdetMode::HardPseudo,
+            )
+            .expect("spectrum");
+            assert_eq!(operator.active_rank(), rank, "fixture precondition at rho={rho}");
+            let lacks = |constrained: bool| {
+                logdet_shortfall(
+                    operator.as_ref(),
+                    constrained,
+                    &source,
+                    None,
+                    &specs,
+                    &[array![rho]],
+                    &[(0, 2)],
+                    None,
+                    1.0,
+                )
+                .expect("a dense source")
+            };
+            if rank == 2 {
+                assert_eq!(lacks(false), Some(CriterionShortfall::NONE));
+                assert_eq!(lacks(true), Some(CriterionShortfall::NONE));
+                continue;
+            }
+            let found = lacks(false).expect("the penalty and the curvature determine both");
+            assert!(
+                (found.amount - 0.5 * 3.0_f64.ln()).abs() <= found.error + 1e-13
+                    && found.error < 1e-3,
+                "{found:?}"
+            );
+            assert_eq!(lacks(true), None);
+        }
     }
 }
