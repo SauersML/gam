@@ -132,7 +132,6 @@ impl Predictor for StandardPredictor {
     /// at first order.
     fn posterior_moments(
         &self,
-        _: &PredictInput,
         posterior: &EtaPosterior<'_>,
     ) -> Result<MeanMoments, EstimationError> {
         let mut moments = law_moments(&self.law, posterior)?;
@@ -206,11 +205,12 @@ mod tests {
         let input = input_of(array![[1.0]], array![0.0]);
         let certain = Array2::zeros((1, 1));
         let posterior = EtaPosterior {
+            input: &input,
             eta: &array![0.4],
             standard_error: array![0.0],
-            covariance: &PredictionCovarianceBackend::from_dense(certain.view()),
+            covariance: &PredictionCovarianceBackend::from_dense(&certain),
         };
-        let moments = predictor.posterior_moments(&input, &posterior).expect("moments");
+        let moments = predictor.posterior_moments(&posterior).expect("moments");
         let step = 1e-5;
         let gradient = Array1::from_shape_fn(2, |parameter| {
             let at = |shift: f64| {

@@ -226,11 +226,10 @@ impl Predictor for BinomialLocationScalePredictor {
 
     fn posterior_mean(
         &self,
-        input: &PredictInput,
         posterior: &EtaPosterior<'_>,
     ) -> Result<(Array1<f64>, Option<ScoreDerivative>), EstimationError> {
         let law = self.law();
-        let mean = self.expectations(input, posterior.covariance, |_, argument, error| {
+        let mean = self.expectations(posterior.input, posterior.covariance, |_, argument, error| {
             law.posterior_mean(&QUADRATURE, argument, error)
         })?;
         Ok((Array1::from(mean), None))
@@ -238,12 +237,11 @@ impl Predictor for BinomialLocationScalePredictor {
 
     fn posterior_moments(
         &self,
-        input: &PredictInput,
         posterior: &EtaPosterior<'_>,
     ) -> Result<MeanMoments, EstimationError> {
         let law = self.law();
         let centre = law.inverse_link_array(posterior.eta.view())?;
-        let about = self.expectations(input, posterior.covariance, |row, argument, error| {
+        let about = self.expectations(posterior.input, posterior.covariance, |row, argument, error| {
             let (mean, variance) = law.posterior_meanvariance(&QUADRATURE, argument, error)?;
             let deviation = mean - centre[row];
             Ok((deviation, variance + deviation * deviation))
@@ -321,7 +319,7 @@ mod tests {
     fn the_standard_error_keeps_the_covariance_of_threshold_and_scale() {
         let beta = array![-0.5, 2.0_f64.ln()];
         let input = intercepts(array![0.0], array![0.0]);
-        for cross in [-0.02, 0.02] {
+        for cross in [-0.02_f64, 0.02] {
             let covariance = array![[0.04, cross], [cross, 0.09]] * 1e-6;
             let gradient = array![-0.5, -0.25];
             let expected = gradient.dot(&covariance.dot(&gradient)).sqrt();

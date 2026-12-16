@@ -81,7 +81,7 @@ fn usable_penalized_hessian<'a>(
     fit: &'a UnifiedFitResult,
     expected_dim: usize,
     label: &str,
-) -> Option<(&'a Array2<f64>, Option<ArrayView2<'a, f64>>)> {
+) -> Option<(&'a Array2<f64>, Option<&'a Array2<f64>>)> {
     let gauge = fit
         .geometry
         .as_ref()
@@ -103,7 +103,7 @@ fn usable_penalized_hessian<'a>(
                 );
                 return None;
             }
-            (gauge.reduced_total(), Some(gauge.t_full.view()))
+            (gauge.reduced_total(), Some(&gauge.t_full))
         }
         None => (expected_dim, None),
     };
@@ -136,7 +136,7 @@ pub(crate) fn conditional_covariance<'a>(
     let mut rejected = String::new();
     if let Some(covariance) = fit.beta_covariance() {
         match validate_dense_prediction_covariance(covariance.view(), expected_dim, label) {
-            Ok(()) => return Ok(PredictionCovarianceBackend::from_dense(covariance.view())),
+            Ok(()) => return Ok(PredictionCovarianceBackend::from_dense(covariance)),
             Err(reason) => rejected = format!(" (rejected: {reason})"),
         }
     }
@@ -197,7 +197,7 @@ pub fn reported_covariance<'a>(
     if let Some(covariance) = fit.beta_covariance_corrected() {
         validate_dense_prediction_covariance(covariance.view(), expected_dim, label)
             .map_err(EstimationError::InvalidInput)?;
-        return Ok(PredictionCovarianceBackend::from_dense(covariance.view()));
+        return Ok(PredictionCovarianceBackend::from_dense(covariance));
     }
     if let Some(backend) = smoothing_corrected_factorized_backend(fit, expected_dim, label)? {
         return Ok(backend);
@@ -295,7 +295,7 @@ fn smoothing_mixture_backend<'a>(
     mixture: &gam_solve::constrained_posterior::SmoothingMixture,
     hessian: &Array2<f64>,
     posterior: &ConstrainedPosteriorGeometry,
-    gauge_lift: Option<ArrayView2<'a, f64>>,
+    gauge_lift: Option<&'a Array2<f64>>,
 ) -> Result<PredictionCovarianceBackend<'a>, String> {
     struct NodeFactor(Box<dyn gam_linalg::matrix::FactorizedSystem>);
     impl gam_solve::constrained_posterior::NodeSolve for NodeFactor {

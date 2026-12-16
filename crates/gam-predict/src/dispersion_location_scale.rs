@@ -9,14 +9,12 @@
 //! | Tweedie | `1/φ` | `φ·μ^p` |
 
 use crate::PredictInput;
-use crate::linalg::block_gradient;
+use crate::linalg::{PredictionCovarianceBackend, block_gradient};
 use crate::linear_block::{LinearBlock, second_design, second_predictor};
-use crate::observation::MeanMoments;
-use crate::predictor::{EtaPosterior, Predictor, bivariate_expectations};
+use crate::predictor::{FittedScale, Predictor, ScaleMoments, bivariate_expectations};
 use gam_models::family_runtime::{FamilyStrategy, ResolvedFamilyStrategy, strategy_for_spec};
 use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
-use gam_solve::model_types::UnifiedFitResult;
-use ndarray::{Array1, Array2, ArrayView1};
+use ndarray::{Array1, Array2};
 use std::ops::Range;
 
 /// The coefficients are `[mean | log precision]`.
@@ -76,22 +74,41 @@ impl Predictor for DispersionLocationScalePredictor {
         self.mean(input).gradient(rows, self.coefficients())
     }
 
-    /// `E[Var(Y | μ, precision)] + Var(μ)`, over the joint posterior of both linear predictors. The
-    /// plug-in law would leave out the uncertainty of the precision and its covariance with the mean.
-    fn fresh_response_variance(
+    fn fitted_scale(&self) -> Option<&dyn FittedScale> {
+        Some(self)
+    }
+}
+
+impl FittedScale for DispersionLocationScalePredictor {
+    fn standard_deviation(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {
+        let mean = self.predict_plugin_response(input)?.mean;
+        let log_precision = second_predictor(input, &self.beta_noise)?;
+        mean.iter()
+            .zip(&log_precision)
+            .map(|(&mean, &value)| Ok(self.response_variance(mean, precision(value))?.sqrt()))
+            .collect()
+    }
+
+    fn family_scale(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {
+        let log_precision = second_predictor(input, &self.beta_noise)?;
+        let sign = match self.likelihood.response {
+            ResponseFamily::Tweedie { .. } => -1.0,
+            _ => 1.0,
+        };
+        Ok(log_precision.mapv(|value| precision(sign * value)))
+    }
+
+    /// Over the joint posterior of both linear predictors, which `σ` reads.
+    fn scale_moments(
         &self,
         input: &PredictInput,
-        posterior: &EtaPosterior<'_>,
-        moments: &MeanMoments,
-        _: &UnifiedFitResult,
-        _: Option<ArrayView1<'_, f64>>,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
+        covariance: &PredictionCovarianceBackend<'_>,
+    ) -> Result<ScaleMoments, EstimationError> {
         let law = self.law();
         let design_noise = second_design(input)?;
-        let log_precision = second_predictor(input, &self.beta_noise)?;
-        let noise = bivariate_expectations(
-            posterior.covariance,
-            [posterior.eta, &log_precision],
+        let moments = bivariate_expectations(
+            covariance,
+            [&self.linear_predictor(input)?, &second_predictor(input, &self.beta_noise)?],
             |rows| {
                 Ok([
                     self.gradient(input, rows.clone())?,
@@ -99,44 +116,23 @@ impl Predictor for DispersionLocationScalePredictor {
                 ])
             },
             |_, eta, log_precision| {
-                self.response_variance(law.inverse_link(eta)?, precision(log_precision))
+                let variance =
+                    self.response_variance(law.inverse_link(eta)?, precision(log_precision))?;
+                Ok((variance.sqrt(), variance))
             },
         )?;
-        Ok(Some(Array1::from(noise) + &moments.variance))
-    }
-
-    fn predict_noise_scale(
-        &self,
-        input: &PredictInput,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        let mean = self.predict_plugin_response(input)?.mean;
-        let log_precision = second_predictor(input, &self.beta_noise)?;
-        mean.iter()
-            .zip(&log_precision)
-            .map(|(&mean, &value)| Ok(self.response_variance(mean, precision(value))?.sqrt()))
-            .collect::<Result<Array1<f64>, _>>()
-            .map(Some)
-    }
-
-    fn predict_dispersion_scale(
-        &self,
-        input: &PredictInput,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        let log_precision = second_predictor(input, &self.beta_noise)?;
-        let sign = match self.likelihood.response {
-            ResponseFamily::Tweedie { .. } => -1.0,
-            _ => 1.0,
-        };
-        Ok(Some(log_precision.mapv(|value| precision(sign * value))))
+        Ok(ScaleMoments {
+            mean: moments.iter().map(|row| row.0).collect(),
+            square: moments.iter().map(|row| row.1).collect(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linalg::PredictionCovarianceBackend;
-    use crate::predictor::law_moments;
-    use crate::test_support::{intercepts, mean_fit};
+    use crate::predictor::{EtaPosterior, law_moments};
+    use crate::test_support::intercepts;
     use gam_problem::{InverseLink, StandardLink};
     use ndarray::array;
 
@@ -154,18 +150,16 @@ mod tests {
         covariance: Array2<f64>,
     ) -> f64 {
         let eta = model.linear_predictor(input).expect("η");
-        let backend = PredictionCovarianceBackend::from_dense(covariance.view());
+        let backend = PredictionCovarianceBackend::from_dense(&covariance);
         let posterior = EtaPosterior {
+            input,
             eta: &eta,
             standard_error: Array1::from_elem(eta.len(), covariance[[0, 0]].sqrt()),
             covariance: &backend,
         };
         let moments = law_moments(&model.law(), &posterior).expect("moments of the mean");
-        let fit = mean_fit(array![0.0], array![[1.0]]);
-        model
-            .fresh_response_variance(input, &posterior, &moments, &fit, None)
-            .expect("a variance")
-            .expect("a variance")[0]
+        let noise = model.scale_moments(input, &backend).expect("the moments of σ");
+        noise.square[0] + moments.variance[0]
     }
 
     #[test]
@@ -188,9 +182,9 @@ mod tests {
             };
             let model = model(response, link);
             let input = intercepts(array![eta], array![f64::ln(precision)]);
-            let sigma = model.predict_noise_scale(&input).expect("σ").expect("σ")[0];
+            let sigma = model.standard_deviation(&input).expect("σ")[0];
             assert!((sigma * sigma / variance - 1.0).abs() < 1e-14, "{sigma}² vs {variance}");
-            let found = model.predict_dispersion_scale(&input).expect("a scale").expect("a scale");
+            let found = model.family_scale(&input).expect("a scale");
             assert!((found[0] / dispersion - 1.0).abs() < 1e-14);
             let certain = fresh_variance(&model, &input, Array2::zeros((2, 2)));
             assert!((certain / variance - 1.0).abs() < 1e-14);
@@ -202,8 +196,8 @@ mod tests {
     fn the_noise_integrates_the_joint_posterior_of_both_predictors() {
         let model = model(ResponseFamily::Gamma, StandardLink::Log);
         let input = intercepts(array![0.7], array![1.6]);
-        for cross in [-0.03, 0.03] {
-            let (v, w) = (0.04, 0.09);
+        for cross in [-0.03_f64, 0.03] {
+            let (v, w) = (0.04_f64, 0.09_f64);
             let noise = (2.0 * 0.7 - 1.6 + 0.5 * (4.0 * v + w - 4.0 * cross)).exp();
             let of_the_mean = (1.4 + v).exp() * v.exp_m1();
             let found = fresh_variance(&model, &input, array![[v, cross], [cross, w]]);
@@ -216,13 +210,13 @@ mod tests {
     fn a_family_or_an_input_without_a_dispersion_is_refused() {
         let gaussian = model(ResponseFamily::Gaussian, StandardLink::Identity);
         let input = intercepts(array![0.0], array![0.0]);
-        let refused = gaussian.predict_noise_scale(&input).expect_err("a Gaussian");
+        let refused = gaussian.standard_deviation(&input).expect_err("a Gaussian");
         assert!(refused.to_string().contains("not a dispersion location-scale"), "{refused}");
         let gamma = model(ResponseFamily::Gamma, StandardLink::Log);
         let input = PredictInput {
             design_noise: None,
             ..input
         };
-        assert!(gamma.predict_noise_scale(&input).is_err());
+        assert!(gamma.standard_deviation(&input).is_err());
     }
 }

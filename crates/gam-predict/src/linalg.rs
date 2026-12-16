@@ -2,14 +2,14 @@ use gam_linalg::matrix::{DesignMatrix, FactorizedSystem, SymmetricMatrix};
 use gam_problem::EstimationError;
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::ConstrainedPosteriorCorrection;
-use ndarray::{Array1, Array2, ArrayView2, Zip, s};
+use ndarray::{Array1, Array2, Zip, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::array::from_fn;
 use std::borrow::Cow;
 use std::ops::Range;
 
 pub enum PredictionCovarianceBackend<'a> {
-    Dense(ArrayView2<'a, f64>),
+    Dense(&'a Array2<f64>),
     Factorized {
         factor: Box<dyn FactorizedSystem>,
         dim: usize,
@@ -36,7 +36,7 @@ pub enum PredictionCovarianceBackend<'a> {
         /// saved coefficients. The backend then applies `T·Cov(θ)·Tᵀ`, the
         /// covariance of the saved coefficients; the affine shift moves no
         /// covariance.
-        gauge_lift: Option<ArrayView2<'a, f64>>,
+        gauge_lift: Option<&'a Array2<f64>>,
     },
     /// The smoothing-corrected law of a constrained fit whose inference stayed
     /// factorized (gam#3229): the equally weighted mixture of its node laws,
@@ -51,7 +51,7 @@ pub enum PredictionCovarianceBackend<'a> {
 }
 
 impl<'a> PredictionCovarianceBackend<'a> {
-    pub fn from_dense(covariance: ArrayView2<'a, f64>) -> Self {
+    pub fn from_dense(covariance: &'a Array2<f64>) -> Self {
         Self::Dense(covariance)
     }
 
@@ -216,7 +216,7 @@ impl<'a> PredictionCovarianceBackend<'a> {
 
     /// Carry a factorized active-coordinate precision to the saved coefficient
     /// frame through the coefficient gauge section `T` (#1561).
-    pub fn with_gauge_lift(self, lift: ArrayView2<'a, f64>) -> Result<Self, String> {
+    pub fn with_gauge_lift(self, lift: &'a Array2<f64>) -> Result<Self, String> {
         match self {
             Self::Dense(covariance) => Err(format!(
                 "a dense {}x{} prediction covariance is already on the saved coefficients; \
@@ -487,7 +487,7 @@ mod tests {
         let second = Array2::from_shape_fn((n, p), |(i, j)| {
             ((i % 13) as f64) * 0.003 - ((j % 7) as f64) * 0.004
         });
-        let backends = [&near, &wide].map(|v| PredictionCovarianceBackend::from_dense(v.view()));
+        let backends = [&near, &wide].map(PredictionCovarianceBackend::from_dense);
         let found = rowwise_covariances(&[&backends[0], &backends[1]], n, |rows| {
             Ok([&first, &second].map(|g| g.slice(s![rows.clone(), ..]).to_owned()))
         })
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn a_covariance_negative_along_a_row_is_refused() {
         let indefinite = array![[1.0, 0.0], [0.0, -1.0]];
-        let backend = PredictionCovarianceBackend::from_dense(indefinite.view());
+        let backend = PredictionCovarianceBackend::from_dense(&indefinite);
         let refused = rowwise_covariances(&[&backend], 1, |_| Ok([array![[0.0, 1.0]]]));
         assert!(refused.is_err());
     }
@@ -624,7 +624,7 @@ mod tests {
             Some(&correction),
         )
         .expect("factorized constrained covariance")
-        .with_gauge_lift(lift.view())
+        .with_gauge_lift(&lift)
         .expect("a 5x3 section lifts a 3x3 precision");
         assert_eq!(backend.nrows(), 5);
         let rhs = array![[1.0, -0.5], [0.2, 2.0], [-0.7, 0.3], [0.4, 0.0], [-1.1, 0.6]];
@@ -644,14 +644,14 @@ mod tests {
             phi,
         )
         .expect("factorized covariance")
-        .with_gauge_lift(narrow.view());
+        .with_gauge_lift(&narrow);
         assert!(
             refusal.is_err(),
             "a 5x2 section must not lift a 3x3 precision"
         );
-        let dense = PredictionCovarianceBackend::from_dense(saved_covariance.view());
+        let dense = PredictionCovarianceBackend::from_dense(&saved_covariance);
         assert!(
-            dense.with_gauge_lift(lift.view()).is_err(),
+            dense.with_gauge_lift(&lift).is_err(),
             "a dense saved covariance takes no gauge lift"
         );
     }

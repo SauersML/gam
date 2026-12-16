@@ -82,7 +82,7 @@ use gam::estimate::BlockRole;
 use gam::gamlss::GaussianLocationScaleFitResult;
 use gam::matrix::LinearOperator;
 use gam::predict::gaussian_location_scale::GaussianLocationScalePredictor;
-use gam::predict::{PredictInput, Predictor};
+use gam::predict::{FittedScale, PredictInput};
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::{
     Column, PairedFoldComparison, QualityPair, assert_paired_match_or_beat, relative_l2, rmse,
@@ -244,7 +244,7 @@ fn gam_surfaces_on_grid(
         response_scale,
         link_wiggle: None,
     }
-    .predict_noise_scale(&PredictInput {
+    .standard_deviation(&PredictInput {
         design: mean_design_grid.design,
         offset: Array1::zeros(grid_n),
         design_noise: Some(scale_design_grid.design),
@@ -253,7 +253,6 @@ fn gam_surfaces_on_grid(
         auxiliary_matrix: None,
     })
     .expect("production Gaussian location-scale sigma at grid")
-    .expect("Gaussian location-scale predictor exposes a noise scale")
     .to_vec();
 
     assert_eq!(gam_mu.len(), grid_n);

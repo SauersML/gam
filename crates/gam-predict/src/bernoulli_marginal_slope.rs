@@ -101,7 +101,6 @@ impl Predictor for BernoulliMarginalSlopePredictor {
     /// order in the coefficients, and no derivative is reported.
     fn posterior_mean(
         &self,
-        input: &PredictInput,
         posterior: &EtaPosterior<'_>,
     ) -> Result<(Array1<f64>, Option<ScoreDerivative>), EstimationError> {
         if !anchored(self) {
@@ -115,11 +114,11 @@ impl Predictor for BernoulliMarginalSlopePredictor {
             return Ok((mean, None));
         }
         let per_slope: Option<Vec<f64>> = self
-            .anchored_row_kernels(input)?
+            .anchored_row_kernels(posterior.input)?
             .iter()
             .map(|kernel| kernel.eta_raw_score_derivative_per_slope())
             .collect();
-        let rows = anchored_expectations(self, input, posterior.covariance, |row, b, eta| {
+        let rows = anchored_expectations(self, posterior.input, posterior.covariance, |row, b, eta| {
             let score_slope = per_slope.as_ref().map_or(0.0, |per_slope| per_slope[row] * b);
             Ok((normal_cdf(eta), normal_pdf(eta) * score_slope))
         })?;
@@ -150,14 +149,13 @@ impl Predictor for BernoulliMarginalSlopePredictor {
 
     fn posterior_moments(
         &self,
-        input: &PredictInput,
         posterior: &EtaPosterior<'_>,
     ) -> Result<MeanMoments, EstimationError> {
         if !anchored(self) {
             return law_moments(&self.law(), posterior);
         }
         let centre = posterior.eta.mapv(normal_cdf);
-        let about = anchored_expectations(self, input, posterior.covariance, |row, _, eta| {
+        let about = anchored_expectations(self, posterior.input, posterior.covariance, |row, _, eta| {
             let deviation = normal_cdf(eta) - centre[row];
             Ok((deviation, deviation * deviation))
         })?;

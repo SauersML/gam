@@ -44,8 +44,8 @@ pub use model_predictor::FittedModelPredictExt;
 pub use observation::{MeanMoments, ObservationBand};
 pub use posterior_predict::*;
 pub use predictor::{
-    BandRequest, CredibleBand, EtaPosterior, Posterior, PosteriorPrediction, Predictor, RowTerms,
-    ScoreDerivative, predict_gam, predict_gam_posterior, with_posterior,
+    BandRequest, CredibleBand, EtaPosterior, FittedScale, Posterior, PosteriorPrediction, Predictor,
+    RowTerms, ScaleMoments, ScoreDerivative, predict_gam, predict_gam_posterior, with_posterior,
 };
 pub use survival_table::{SurvivalSurfaces, predict_survival_surfaces};
 pub use table::*;

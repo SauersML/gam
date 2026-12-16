@@ -1,19 +1,16 @@
 //! The Gaussian location-scale model: an identity-link mean and `σ = s·f + exp(η_σ)`.
 
 use crate::PredictInput;
-use crate::covariance::conditional_covariance;
 use crate::linalg::{PredictionCovarianceBackend, block_gradient, rowwise_covariances};
 use crate::linear_block::{LinearBlock, second_design, second_predictor};
-use crate::observation::MeanMoments;
-use crate::predictor::{EtaPosterior, Predictor};
+use crate::predictor::{FittedScale, Predictor, ScaleMoments};
 use gam_models::family_runtime::{ResolvedFamilyStrategy, strategy_for_spec};
 use gam_models::inference::model::SavedLinkWiggleRuntime;
 use gam_models::sigma_link::{
     logb_sigma_from_eta_scalar, logb_sigma_posterior_mean_with_floor_scalar,
 };
 use gam_problem::{EstimationError, LikelihoodSpec};
-use gam_solve::model_types::UnifiedFitResult;
-use ndarray::{Array1, Array2, ArrayView1};
+use ndarray::{Array1, Array2, Zip};
 use std::ops::Range;
 
 /// The coefficients are `[mean | log σ | link warp]`. `beta_noise` is in raw response units: the fit
@@ -48,20 +45,6 @@ impl GaussianLocationScalePredictor {
     fn floor(&self) -> f64 {
         self.response_scale * self.sigma_floor
     }
-
-    /// The posterior mean and variance of `η_σ` at every row.
-    fn log_sigma_posterior(
-        &self,
-        input: &PredictInput,
-        covariance: &PredictionCovarianceBackend<'_>,
-    ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-        let (design, eta) = (second_design(input)?, second_predictor(input, &self.beta_noise)?);
-        let mut projected = rowwise_covariances(&[covariance], eta.len(), |rows| {
-            Ok([block_gradient(design, rows, self.beta_mu.len(), self.coefficients())?])
-        })?;
-        let [[variance]] = projected.swap_remove(0);
-        Ok((eta, variance))
-    }
 }
 
 impl Predictor for GaussianLocationScalePredictor {
@@ -87,42 +70,40 @@ impl Predictor for GaussianLocationScalePredictor {
         self.mean(input).gradient(rows, self.coefficients())
     }
 
-    /// `E[σ²] + Var(μ)`. The plug-in `σ(η̂_σ)²` in place of `E[σ²]` would leave out the uncertainty
-    /// of the scale.
-    fn fresh_response_variance(
-        &self,
-        input: &PredictInput,
-        posterior: &EtaPosterior<'_>,
-        moments: &MeanMoments,
-        _: &UnifiedFitResult,
-        _: Option<ArrayView1<'_, f64>>,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        let (mean, mut variance) = self.log_sigma_posterior(input, posterior.covariance)?;
-        variance.zip_mut_with(&mean, |variance, &mean| {
-            *variance = shifted_lognormal_second_moment(mean, *variance, self.floor());
-        });
-        Ok(Some(variance + &moments.variance))
+    fn fitted_scale(&self) -> Option<&dyn FittedScale> {
+        Some(self)
     }
+}
 
-    fn predict_noise_scale(
-        &self,
-        input: &PredictInput,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
+impl FittedScale for GaussianLocationScalePredictor {
+    fn standard_deviation(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {
         let eta = second_predictor(input, &self.beta_noise)?;
-        Ok(Some(eta.mapv(|eta| logb_sigma_from_eta_scalar(self.floor(), eta))))
+        Ok(eta.mapv(|eta| logb_sigma_from_eta_scalar(self.floor(), eta)))
     }
 
-    fn predict_posterior_mean_noise_scale(
+    fn family_scale(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {
+        self.standard_deviation(input)
+    }
+
+    fn scale_moments(
         &self,
         input: &PredictInput,
-        fit: &UnifiedFitResult,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        let covariance = conditional_covariance(fit, self.coefficients(), "posterior-mean σ")?;
-        let (mut mean, variance) = self.log_sigma_posterior(input, &covariance)?;
-        mean.zip_mut_with(&variance, |mean, &variance| {
-            *mean = logb_sigma_posterior_mean_with_floor_scalar(self.floor(), *mean, variance);
-        });
-        Ok(Some(mean))
+        covariance: &PredictionCovarianceBackend<'_>,
+    ) -> Result<ScaleMoments, EstimationError> {
+        let (design, eta) = (second_design(input)?, second_predictor(input, &self.beta_noise)?);
+        let mut projected = rowwise_covariances(&[covariance], eta.len(), |rows| {
+            Ok([block_gradient(design, rows, self.beta_mu.len(), self.coefficients())?])
+        })?;
+        let [[variance]] = projected.swap_remove(0);
+        let (rows, floor) = (Zip::from(&eta).and(&variance), self.floor());
+        Ok(ScaleMoments {
+            mean: rows.clone().map_collect(|&eta, &variance| {
+                logb_sigma_posterior_mean_with_floor_scalar(floor, eta, variance)
+            }),
+            square: rows.map_collect(|&eta, &variance| {
+                shifted_lognormal_second_moment(eta, variance, floor)
+            }),
+        })
     }
 }
 
@@ -135,6 +116,7 @@ mod tests {
         with_posterior,
     };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
+    use gam_solve::model_types::UnifiedFitResult;
     use ndarray::array;
 
     fn model(log_sigma: f64, response_scale: f64) -> GaussianLocationScalePredictor {
@@ -150,26 +132,23 @@ mod tests {
     #[test]
     fn sigma_is_the_scaled_floor_plus_the_exponential_of_its_predictor() {
         let input = intercepts(array![0.0, 0.0], array![3.0_f64.ln(), 5.0_f64.ln()]);
-        let sigma = model(0.0, 2.0).predict_noise_scale(&input);
-        for (found, expected) in sigma.expect("σ").expect("σ").iter().zip([3.02, 5.02]) {
+        let sigma = model(0.0, 2.0).standard_deviation(&input);
+        for (found, expected) in sigma.expect("σ").iter().zip([3.02, 5.02]) {
             assert!((found - expected).abs() < 1e-14);
         }
     }
 
     #[test]
-    fn the_posterior_mean_of_sigma_is_the_lognormal_one() {
+    fn the_posterior_moments_of_sigma_are_the_lognormal_ones() {
         let model = model(0.3, 2.0);
         let input = intercepts(array![0.0], array![0.0]);
-        let mut fit =
-            location_scale_fit(array![0.0], array![0.3], array![[1.0, 0.0], [0.0, 0.4]]);
-        let sigma = model.predict_posterior_mean_noise_scale(&input, &fit);
-        let expected = 0.02 + 0.5_f64.exp();
-        assert!((sigma.expect("E[σ]").expect("E[σ]")[0] / expected - 1.0).abs() < 1e-14);
-        fit.covariance_conditional = None;
-        let refused = model
-            .predict_posterior_mean_noise_scale(&input, &fit)
-            .expect_err("a plug-in σ is not its posterior mean");
-        assert!(refused.to_string().contains("requires a coefficient covariance"), "{refused}");
+        let covariance = array![[1.0, 0.0], [0.0, 0.4]];
+        let sigma = model
+            .scale_moments(&input, &PredictionCovarianceBackend::from_dense(&covariance))
+            .expect("the moments of σ");
+        let (mean, square) = (0.5_f64.exp(), 1.4_f64.exp());
+        assert!((sigma.mean[0] / (0.02 + mean) - 1.0).abs() < 1e-14);
+        assert!((sigma.square[0] / (4e-4 + 0.04 * mean + square) - 1.0).abs() < 1e-14);
     }
 
     /// gam#4326: `E[σ²]` is taken under the covariance of the band it belongs to, and the mean's

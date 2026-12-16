@@ -121,13 +121,12 @@ fn pooled_scale_law(
         .map_err(|error| error.to_string())
 }
 
-/// Each row's plug-in mean, and its fitted noise scale or dispersion where the class has one.
+/// Each row's plug-in mean, and its fitted scale where the class has one.
 fn plugin_law(
     model: &FittedModel,
     table: &EncodedDataset,
     col_map: &HashMap<String, usize>,
 ) -> Result<(Array1<f64>, Option<Array1<f64>>), String> {
-    let class = model.predict_model_class();
     let predictor = model.predictor()?;
     let inputs = RowInputs::new(model, table, col_map, &PredictOptions::default())?;
     let chunk = chunk_rows(saved_fit_result(model)?.beta.len());
@@ -137,12 +136,11 @@ fn plugin_law(
             .predict_plugin_response(&input)
             .map_err(|error| error.to_string())?
             .mean;
-        let scale = if class == PredictModelClass::DispersionLocationScale {
-            predictor.predict_dispersion_scale(&input)
-        } else {
-            predictor.predict_noise_scale(&input)
-        }
-        .map_err(|error| error.to_string())?;
+        let scale = predictor
+            .fitted_scale()
+            .map(|scale| scale.family_scale(&input))
+            .transpose()
+            .map_err(|error| error.to_string())?;
         Ok(columns([Some(mean), scale].into_iter().flatten()))
     })?;
     let mut columns = law.columns.into_iter().map(|(_, values)| Array1::from_vec(values));

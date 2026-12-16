@@ -65,7 +65,7 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use gam_predict::gaussian_location_scale::GaussianLocationScalePredictor;
-use gam_predict::{PredictInput, Predictor};
+use gam_predict::{FittedScale, PredictInput};
 use ndarray::{Array1, Array2};
 
 /// Deterministic heteroscedastic recipe (seed-42 LCG), matching the #1874
@@ -195,9 +195,8 @@ fn gaussian_location_scale_predict_sigma_matches_fit_reconstruction() {
         auxiliary_matrix: None,
     };
     let sigma_pred = predictor
-        .predict_noise_scale(&input)
-        .expect("predict_noise_scale")
-        .expect("predict_noise_scale returned Some");
+        .standard_deviation(&input)
+        .expect("σ at the training rows");
 
     // ---- assert the predict path reports the raw-unit σ ---------------------
     let mut max_rel = 0.0_f64;

@@ -14,6 +14,7 @@ use gam_solve::model_types::UnifiedFitResult;
 use ndarray::Array1;
 
 use crate::Predictor;
+use crate::covariance::conditional_covariance;
 
 /// Posterior-mean curves `(column, values)` of a joint expectile fit, in
 /// increasing level order, or `None` for any other estimator. `posterior_mean`
@@ -32,13 +33,14 @@ pub fn joint_expectile_curves(
     else {
         return Ok(None);
     };
-    let sigma = predictor
-        .predict_posterior_mean_noise_scale(input, fit)?
-        .ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "joint expectile prediction requires a model with a noise scale".to_string(),
-            )
-        })?;
+    let scale = predictor.fitted_scale().ok_or_else(|| {
+        EstimationError::InvalidInput(
+            "joint expectile prediction requires a model with a noise scale".to_string(),
+        )
+    })?;
+    let covariance =
+        conditional_covariance(fit, predictor.coefficients(), "joint expectile prediction")?;
+    let sigma = scale.scale_moments(input, &covariance)?.mean;
     if sigma.len() != posterior_mean.len() {
         return Err(EstimationError::InvalidInput(format!(
             "joint expectile prediction: {} noise-scale rows for {} location rows",

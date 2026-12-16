@@ -422,7 +422,9 @@ impl RowPass<'_> {
         }
         let noise_scale = self
             .predictor
-            .predict_noise_scale(&input)
+            .fitted_scale()
+            .map(|scale| scale.standard_deviation(&input))
+            .transpose()
             .map_err(|error| format!("noise-scale prediction failed: {error}"))?;
         let curves =
             joint_expectile_curves(model, self.predictor, self.fit, &input, &prediction.mean)

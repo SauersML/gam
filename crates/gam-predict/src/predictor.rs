@@ -27,6 +27,8 @@ pub(crate) static QUADRATURE: LazyLock<QuadratureContext> = LazyLock::new(Quadra
 /// The Gaussian posterior `η ~ N(η̂, SE²)` of every row's linear predictor under one covariance of
 /// the coefficients.
 pub struct EtaPosterior<'a> {
+    /// The rows.
+    pub input: &'a PredictInput,
     pub eta: &'a Array1<f64>,
     pub standard_error: Array1<f64>,
     pub covariance: &'a PredictionCovarianceBackend<'a>,
@@ -64,7 +66,6 @@ pub trait Predictor: Sync {
     /// `E[μ]`, and its derivative in the score column of a model that has one.
     fn posterior_mean(
         &self,
-        _: &PredictInput,
         posterior: &EtaPosterior<'_>,
     ) -> Result<(Array1<f64>, Option<ScoreDerivative>), EstimationError> {
         let law = self.law();
@@ -77,50 +78,14 @@ pub trait Predictor: Sync {
     /// The posterior moments of `μ` behind a band.
     fn posterior_moments(
         &self,
-        _: &PredictInput,
         posterior: &EtaPosterior<'_>,
     ) -> Result<MeanMoments, EstimationError> {
         law_moments(&self.law(), posterior)
     }
 
-    /// `Var(Y)` of a fresh response. The posterior behind its noise term is the one behind
-    /// `moments`, so the two terms of the law of total variance are one law's (gam#4326).
-    fn fresh_response_variance(
-        &self,
-        _: &PredictInput,
-        _: &EtaPosterior<'_>,
-        moments: &MeanMoments,
-        fit: &UnifiedFitResult,
-        weights: Option<ArrayView1<'_, f64>>,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        fresh_response_variance(&self.law().family().response, moments, fit, weights)
-    }
-
-    /// The fitted standard deviation of a response around its mean, in a model that fits one per
-    /// row.
-    fn predict_noise_scale(
-        &self,
-        _: &PredictInput,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        Ok(None)
-    }
-
-    /// `E[σ]` under the posterior of the scale's coefficients.
-    fn predict_posterior_mean_noise_scale(
-        &self,
-        _: &PredictInput,
-        _: &UnifiedFitResult,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        Ok(None)
-    }
-
-    /// The fitted dispersion of each row in the units of the response's own family: the negative
-    /// binomial `θ`, the Gamma shape, the Beta and the Tweedie `φ`.
-    fn predict_dispersion_scale(
-        &self,
-        _: &PredictInput,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        Ok(None)
+    /// The scale of the response, in a model that fits one per row.
+    fn fitted_scale(&self) -> Option<&dyn FittedScale> {
+        None
     }
 
     /// The linear predictor and the mean at the fitted coefficients.
@@ -134,11 +99,35 @@ pub trait Predictor: Sync {
     }
 }
 
+/// The standard deviation `σ` of a response around its mean, fitted at every row.
+pub trait FittedScale {
+    /// `σ` at the fitted coefficients.
+    fn standard_deviation(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError>;
+
+    /// The same scale in the units of the response's own family: the Gaussian `σ`, the negative
+    /// binomial `θ`, the Gamma shape, the Beta and the Tweedie `φ`.
+    fn family_scale(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError>;
+
+    /// The moments of `σ` over the posterior of the coefficients.
+    fn scale_moments(
+        &self,
+        input: &PredictInput,
+        covariance: &PredictionCovarianceBackend<'_>,
+    ) -> Result<ScaleMoments, EstimationError>;
+}
+
+pub struct ScaleMoments {
+    /// `E[σ]`.
+    pub mean: Array1<f64>,
+    /// `E[σ²]`.
+    pub square: Array1<f64>,
+}
+
 fn over_rows<T: Send>(
     rows: usize,
     row: impl Fn(usize) -> Result<T, EstimationError> + Sync,
 ) -> Result<Vec<T>, EstimationError> {
-    (0..rows).into_par_iter().map(row).collect()
+    (0..rows).into_par_iter().map(&row).collect()
 }
 
 /// The moments of `g⁻¹(η)` over `η ~ N(η̂, SE²)`.
@@ -333,6 +322,7 @@ impl Posterior<'_> {
         .into_iter()
         .zip(&self.covariances)
         .map(|([[variance]], covariance)| EtaPosterior {
+            input,
             eta: &eta,
             standard_error: variance.mapv(f64::sqrt),
             covariance,
@@ -340,13 +330,13 @@ impl Posterior<'_> {
         .collect();
         let (mean, score_derivative) = match posteriors.first() {
             Some(posterior) if self.integrates => {
-                self.predictor.posterior_mean(input, posterior)?
+                self.predictor.posterior_mean(posterior)?
             }
             _ => (mean_plugin.clone(), None),
         };
         let (credible, observation) = match (&self.bands, posteriors.pop()) {
             (Some(bands), Some(posterior)) => {
-                let (credible, observation) = self.bands(bands, input, posterior, terms)?;
+                let (credible, observation) = self.bands(bands, posterior, terms)?;
                 (Some(credible), observation)
             }
             _ => (None, None),
@@ -367,12 +357,11 @@ impl Posterior<'_> {
     fn bands(
         &self,
         bands: &Bands<'_>,
-        input: &PredictInput,
         mut posterior: EtaPosterior<'_>,
         terms: RowTerms<'_>,
     ) -> Result<(CredibleBand, Option<ObservationBand>), EstimationError> {
         let refuse = |reason: String| Err(EstimationError::InvalidInput(reason));
-        let eta = posterior.eta;
+        let (input, eta) = (posterior.input, posterior.eta);
         if let Some(extra) = terms.extrapolation_variance {
             if bands.truncated.is_some() || self.predictor.coefficients() != input.design.ncols() {
                 return refuse(
@@ -407,7 +396,7 @@ impl Posterior<'_> {
         let (lower, upper) = transform_eta_interval(&eta_lower, &eta_upper, bands.domain, |eta| {
             self.law.inverse_link_array(eta.view())
         })?;
-        let moments = self.predictor.posterior_moments(input, &posterior)?;
+        let moments = self.predictor.posterior_moments(&posterior)?;
         if let Some(row) = moments.variance.iter().position(|value| value.is_nan()) {
             return refuse(format!(
                 "the posterior variance of the mean at row {row} is not a number (η = {:e}, \
@@ -416,7 +405,7 @@ impl Posterior<'_> {
             ));
         }
         let observation = if observation {
-            self.observation(bands, input, &posterior, &moments, terms.weights)?
+            self.observation(bands, &posterior, &moments, terms.weights)?
         } else {
             None
         };
@@ -437,19 +426,25 @@ impl Posterior<'_> {
     fn observation(
         &self,
         bands: &Bands<'_>,
-        input: &PredictInput,
         posterior: &EtaPosterior<'_>,
         moments: &MeanMoments,
         weights: Option<ArrayView1<'_, f64>>,
     ) -> Result<Option<ObservationBand>, EstimationError> {
-        let variance = self
-            .predictor
-            .fresh_response_variance(input, posterior, moments, self.fit, weights)?;
+        let response = self.law.family().response;
+        let variance = match self.predictor.fitted_scale() {
+            // The noise integrates the posterior behind `moments`, so that both terms of the law of
+            // total variance are one law's (gam#4326).
+            Some(scale) => {
+                let noise = scale.scale_moments(posterior.input, posterior.covariance)?;
+                Some(noise.square + &moments.variance)
+            }
+            None => fresh_response_variance(&response, moments, self.fit, weights)?,
+        };
         let Some(variance) = variance else {
             return Ok(None);
         };
         observation_band(
-            &self.law.family().response,
+            &response,
             moments,
             &variance,
             weights.filter(|_| self.fit.artifacts.binomial_trial_counts),

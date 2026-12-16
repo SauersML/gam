@@ -299,7 +299,7 @@ mod tests {
     use super::*;
     use crate::linalg::PredictionCovarianceBackend;
     use crate::predictor::{EtaPosterior, law_moments};
-    use crate::test_support::mean_fit;
+    use crate::test_support::{input_of, mean_fit};
     use gam_models::family_runtime::strategy_for_spec;
     use gam_problem::{InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, StandardLink};
     use ndarray::{Array2, array};
@@ -366,9 +366,10 @@ mod tests {
             ));
             let covariance = Array2::eye(1);
             let posterior = EtaPosterior {
+                input: &input_of(array![[1.0]], array![eta]),
                 eta: &array![eta],
                 standard_error: array![standard_error],
-                covariance: &PredictionCovarianceBackend::from_dense(covariance.view()),
+                covariance: &PredictionCovarianceBackend::from_dense(&covariance),
             };
             let moments = law_moments(&law, &posterior).expect("posterior moments");
             assert_eq!(moments.mean[0], 1.0, "the fixture saturates");
