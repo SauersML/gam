@@ -2337,8 +2337,7 @@ mod tests {
         for theta in [0.7_f64, 4.5] {
             for y in [0.0_f64, 3.0, 17.0] {
                 for eta in [-2.0_f64, 0.3, 1.7, 5.0] {
-                    let mu = eta.exp();
-                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, mu, prior_weight);
+                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, eta, prior_weight);
                     // −∂²ℓ/∂η² for ℓ = y·η − (y+θ)·log(e^η + θ) is (y+θ)·θ·e^η/(e^η+θ)².
                     assert_observed_tower_matches_dual3(
                         &format!("NB2 log theta={theta} y={y}"),
@@ -2360,8 +2359,7 @@ mod tests {
         let (phi, prior_weight) = (0.4_f64, 1.75_f64);
         for y in [0.3_f64, 2.1] {
             for eta in [-3.0_f64, 0.2, 4.0] {
-                let mu = eta.exp();
-                let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, mu, prior_weight);
+                let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, eta, prior_weight);
                 // −∂²ℓ/∂η² for ℓ = −(y·e^{−η} + η)/φ is y·e^{−η}/φ.
                 assert_observed_tower_matches_dual3(
                     &format!("Gamma log y={y}"),
@@ -2499,8 +2497,7 @@ mod tests {
         for p in [1.2_f64, 1.5, 1.9] {
             for y in [0.0_f64, 0.7, 3.0] {
                 for eta in [-2.0_f64, 0.3, 2.5] {
-                    let mu = eta.exp();
-                    let closed = LogLinkRule::Tweedie { p, phi }.observed_information(y, mu, prior_weight);
+                    let closed = LogLinkRule::Tweedie { p, phi }.observed_information(y, eta, prior_weight);
                     // −∂²ℓ/∂η² for ℓ = [y·e^{(1−p)η}/(1−p) − e^{(2−p)η}/(2−p)]/φ is
                     // [(p−1)·y·e^{(1−p)η} + (2−p)·e^{(2−p)η}]/φ.
                     assert_observed_tower_matches_dual3(
@@ -2515,6 +2512,79 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A row far from the mode has a curvature wherever it has a value and a score, and the
+    /// curvature is the derivative of that score. The nodes of the block correction reach
+    /// `|η|` near 1700, where `μ` and `1 − μ` have long left the range of a double.
+    #[test]
+    fn a_row_far_from_the_mode_has_the_curvature_of_its_score() {
+        use gam_problem::SasLinkState;
+        let log = InverseLink::Standard(StandardLink::Log);
+        let state = |epsilon: f64, log_delta: f64| SasLinkState {
+            epsilon,
+            log_delta,
+            delta: log_delta.exp(),
+        };
+        let beta_logistic = InverseLink::BetaLogistic(state(0.35, 0.6));
+        let sas = InverseLink::Sas(state(-0.3, 0.25));
+        let negative_binomial = ResponseFamily::NegativeBinomial {
+            theta: 2.5,
+            theta_fixed: true,
+        };
+        let cases = [
+            (ResponseFamily::Tweedie { p: 1.2 }, &log, 0.0, -986.5),
+            (ResponseFamily::Tweedie { p: 1.2 }, &log, 3.0, -986.5),
+            (ResponseFamily::Tweedie { p: 1.5 }, &log, 0.0, -1361.5),
+            (ResponseFamily::Tweedie { p: 1.5 }, &log, 3.0, 1.5),
+            (negative_binomial.clone(), &log, 4.0, 1700.0),
+            (negative_binomial.clone(), &log, 4.0, -735.0),
+            (negative_binomial, &log, 4.0, 0.8),
+            (ResponseFamily::Gamma, &log, 2.0, 720.0),
+            (ResponseFamily::Gamma, &log, 2.0, -0.4),
+            (ResponseFamily::InverseGaussian, &log, 2.0, 340.0),
+            (ResponseFamily::InverseGaussian, &log, 2.0, 0.6),
+            (ResponseFamily::Binomial, &beta_logistic, 1.0, 300.0),
+            (ResponseFamily::Binomial, &beta_logistic, 0.0, 764.0),
+            (ResponseFamily::Binomial, &beta_logistic, 0.25, -900.0),
+            (ResponseFamily::Binomial, &beta_logistic, 1.0, -3.0),
+            (ResponseFamily::Binomial, &sas, 1.0, 8.0),
+            (ResponseFamily::Binomial, &sas, 0.0, 60.0),
+            (ResponseFamily::Binomial, &sas, 0.25, -60.0),
+            (ResponseFamily::Binomial, &sas, 1.0, -1.5),
+        ];
+        let prior_weight = 1.3;
+        for (response, link, y, eta) in cases {
+            let label = format!("{response:?} y={y} eta={eta}");
+            let likelihood =
+                GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, link.clone()));
+            let (w, _, _) = compute_observed_hessian_curvature_arrays(
+                &likelihood,
+                link,
+                &array![eta],
+                array![y].view(),
+                array![prior_weight].view(),
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let score = |at: f64| {
+                deviance_eta_row(0, y, at, &likelihood, link, prior_weight)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"))
+                    .eta_score
+            };
+            // Five points: the error is `h⁴/30` of the score's fifth derivative, and the score's
+            // rounding over `h`.
+            let h = 0.01;
+            let slope = (8.0 * (score(eta + h) - score(eta - h))
+                - (score(eta + 2.0 * h) - score(eta - 2.0 * h)))
+                / (12.0 * h);
+            let scale = w[0].abs() + score(eta).abs();
+            assert!(scale > 0.0, "{label}: the row is flat to the last bit");
+            assert!(
+                (w[0] - slope).abs() <= 1.0e-7 * scale,
+                "{label}: curvature {:e}, slope of the score {slope:e}",
+                w[0]
+            );
         }
     }
 
@@ -2569,8 +2639,7 @@ mod tests {
         for theta in [1.0e7_f64, 1.0e12] {
             for y in [0.0_f64, 2.0] {
                 for eta in [-27.6_f64, -5.0, 0.0] {
-                    let mu = eta.exp();
-                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, mu, prior_weight);
+                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, eta, prior_weight);
                     assert!(closed[0] > 0.0, "theta={theta} eta={eta}: W collapsed to {closed:?}");
                     assert_observed_tower_matches_dual3(
                         &format!("NB2 log Poisson limit theta={theta} y={y}"),
@@ -2590,10 +2659,9 @@ mod tests {
     /// `ω y/(φ μ)` and its derivatives stay ordinary numbers.
     #[test]
     fn gamma_log_observed_curvature_avoids_the_overflow_of_its_variance() {
-        let (y, phi, prior_weight) = (1.25, 0.5, 1.75);
-        let mu = 400.0_f64.exp();
-        let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, mu, prior_weight);
-        let weight = prior_weight * y / (phi * mu);
+        let (y, eta, phi, prior_weight) = (1.25, 400.0_f64, 0.5, 1.75);
+        let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, eta, prior_weight);
+        let weight = prior_weight * y / (phi * eta.exp());
         for (got, want) in closed.into_iter().zip([weight, -weight, weight, -weight]) {
             assert_relative_eq!(got, want, epsilon = 0.0, max_relative = 1e-12);
         }
