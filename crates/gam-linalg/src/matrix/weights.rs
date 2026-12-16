@@ -198,19 +198,12 @@ impl<'a> PsdWeightsView<'a> {
 
 /// Owned, shareable counterpart to [`SignedWeightsView`].
 ///
-/// A handful of long-lived hyper-derivative operator structs in
-/// `solver/reml/{hyper,unified}.rs` (`TauTauPairHyperOperator`,
-/// `SparseDirectionalHyperOperator`) cache the
-/// observed-Hessian working weight diagonal as `Arc<Array1<f64>>` and consume
-/// it via several distinct signed kernels inside their `mul_vec` bodies
-/// (`Wᵀ X v`, `Wᵀ X_τ v`, ...). Encoding the sign character at the struct
-/// boundary closes the residual implicit-sign gap that a function-boundary
-/// borrowed view could not reach: those views are constructed at the call site, so
-/// the cached struct field is the only place the sign character could
-/// otherwise leak as untyped `Arc<Array1<f64>>`.
+/// The operators of the outer derivatives keep the observed-Hessian weights
+/// beyond the call that computed them, so the sign character is part of the
+/// field's type rather than of a view taken at each use.
 ///
 /// The newtype derefs to `Array1<f64>` so existing arithmetic like
-/// `&*self.w_diag * &x_v` is unchanged.
+/// `&*weights * &x_v` works.
 #[derive(Clone)]
 #[repr(transparent)]
 pub struct SignedWeightsArc(Arc<Array1<f64>>);

@@ -381,63 +381,85 @@ fn design_product_key(
     ProjectedFactorKey::from_factor_view(hasher.finish() as usize, factor.view())
 }
 
-/// Operator-backed fixed-β Hessian drift of a τ coordinate.
-///
-/// The exact first-order τ Hessian drift, in the original coefficient basis,
-///   B_τ = X_τᵀ W X + Xᵀ W X_τ + Xᵀ diag(c ⊙ X_τ β̂) X + S_τ − (H_φ)_{τ}|_β
-/// without materializing the full dense matrix up front.
-pub(crate) struct SparseDirectionalHyperOperator {
-    /// Original-basis design derivative X_τ.
-    pub(crate) x_tau: std::sync::Arc<super::super::HyperDesignDerivative>,
-    /// Design matrix X in the sparse-native basis.
-    pub(crate) x_design: DesignMatrix,
-    /// Working weights W (diagonal) — observed-information curvature, signed
-    /// for non-canonical links.  Carried as the owned [`gam_linalg::matrix::SignedWeightsArc`]
-    /// newtype so the sign character is construction-enforced at the operator
-    /// struct boundary.
-    pub(crate) w_diag: gam_linalg::matrix::SignedWeightsArc,
-    /// The dense part `S_τ − (H_φ)_τ|_β`; the Firth term is absent without Firth.
-    pub(crate) dense: Array2<f64>,
-    /// Fixed-β non-Gaussian curvature term c ⊙ (X_τ β̂), if applicable.
-    pub(crate) c_x_tau_beta: Option<Array1<f64>>,
-    /// Total coefficient dimension.
-    pub(crate) p: usize,
+/// `out += scale · diag(w) · values`.
+fn add_weighted_rows(
+    out: &mut Array2<f64>,
+    scale: f64,
+    w: ArrayView1<'_, f64>,
+    values: ArrayView2<'_, f64>,
+) {
+    for ((mut row, &w), value) in out.rows_mut().into_iter().zip(w).zip(values.rows()) {
+        row.scaled_add(scale * w, &value);
+    }
 }
 
-impl HyperOperator for SparseDirectionalHyperOperator {
+/// A symmetric Hessian drift through the design:
+///
+/// ```text
+///   B = Σ_k (D_kᵀ diag(w_k) X + Xᵀ diag(w_k) D_k) + Xᵀ diag(c) X
+///       + D_aᵀ diag(w) D_b + D_bᵀ diag(w) D_a + S
+/// ```
+///
+/// where the `D_k` are derivatives of the design. Every fixed-β drift of a
+/// design-moving coordinate has this form in the original coefficient basis: the
+/// first drift, its motion along the coefficients, and the second drift of a pair.
+/// The weights are signed: a non-canonical link has negative observed curvature.
+pub(crate) struct DesignDriftOperator {
+    pub(crate) x: Arc<DesignMatrix>,
+    /// `(D_k, w_k)`; an absent weight is zero.
+    pub(crate) moved: Vec<(
+        Arc<super::super::HyperDesignDerivative>,
+        Option<gam_linalg::matrix::SignedWeightsArc>,
+    )>,
+    /// `(a, b, w)`, where `a` and `b` are positions in `moved`.
+    pub(crate) cross: Option<(usize, usize, gam_linalg::matrix::SignedWeightsArc)>,
+    /// `c`.
+    pub(crate) curvature: Option<gam_linalg::matrix::SignedWeightsArc>,
+    /// `S`.
+    pub(crate) dense: Option<Arc<Array2<f64>>>,
+}
+
+impl HyperOperator for DesignDriftOperator {
     fn dim(&self) -> usize {
-        self.p
+        self.x.ncols()
     }
 
     fn mul_vec(&self, v: &Array1<f64>) -> Array1<f64> {
-        assert_eq!(v.len(), self.p);
-
-        // X v
-        let x_v = self.x_design.matrixvectormultiply(v);
-
-        // X_tauᵀ (W (X v))
-        let w_x_v = &*self.w_diag * &x_v;
-        let term1 = self
-            .x_tau
-            .transpose_mul_original(&w_x_v)
-            .expect("SparseDirectionalHyperOperator transpose product should be shape-consistent");
-
-        // Xᵀ (W (X_tau v))
-        let x_tau_v = self
-            .x_tau
-            .forward_mul_original(v)
-            .expect("SparseDirectionalHyperOperator forward product should be shape-consistent");
-        let w_x_tau_v = &*self.w_diag * &x_tau_v;
-        let term2 = self.x_design.transpose_vector_multiply(&w_x_tau_v);
-
-        let mut out = term1 + term2 + self.dense.dot(v);
-
-        // Non-Gaussian fixed-beta curvature: Xᵀ diag(c ⊙ X_tau β̂) X v
-        if let Some(c_x_tau_beta) = self.c_x_tau_beta.as_ref() {
-            let weighted = c_x_tau_beta * &x_v;
-            out += &self.x_design.transpose_vector_multiply(&weighted);
+        let x_v = self.x.matrixvectormultiply(v);
+        let moved_v: Vec<Array1<f64>> = self
+            .moved
+            .iter()
+            .map(|(derivative, _)| {
+                derivative
+                    .forward_mul_original(v)
+                    .expect("a design derivative has the design's width")
+            })
+            .collect();
+        // The row weights are gathered under each transpose, so each is applied once.
+        let mut under_x = self
+            .curvature
+            .as_ref()
+            .map_or_else(|| Array1::zeros(x_v.len()), |c| &**c * &x_v);
+        let mut under_moved = vec![Array1::<f64>::zeros(x_v.len()); self.moved.len()];
+        for (((_, w), d_v), under) in self.moved.iter().zip(&moved_v).zip(&mut under_moved) {
+            if let Some(w) = w {
+                under_x += &(&**w * d_v);
+                *under += &(&**w * &x_v);
+            }
         }
-
+        if let Some((a, b, w)) = self.cross.as_ref() {
+            under_moved[*a] += &(&**w * &moved_v[*b]);
+            under_moved[*b] += &(&**w * &moved_v[*a]);
+        }
+        let mut out = self.x.transpose_vector_multiply(&under_x);
+        for ((derivative, _), under) in self.moved.iter().zip(&under_moved) {
+            out += &derivative
+                .transpose_mul_original(under)
+                .expect("a design derivative has the design's rows");
+        }
+        if let Some(dense) = self.dense.as_ref() {
+            out += &dense.dot(v);
+        }
         out
     }
 
@@ -468,76 +490,91 @@ impl HyperOperator for SparseDirectionalHyperOperator {
     fn is_implicit(&self) -> bool {
         false
     }
-    fn as_any(&self) -> &(dyn std::any::Any + 'static) {
-        self
-    }
 }
 
-impl SparseDirectionalHyperOperator {
-    /// Visit `(rows, X_τF, XF)` one row chunk at a time. `None` for a
-    /// latent-coordinate `X_τ`, whose rows exist only through its matvecs.
-    fn for_each_projected_chunk(
+impl DesignDriftOperator {
+    /// Visit row blocks `(L, R)` with `Fᵀ(B − S)F = Σ (LᵀR + RᵀL)`, one row
+    /// chunk at a time. `None` when one of the `D_k` is a latent-coordinate
+    /// derivative, whose rows exist only through its matvecs.
+    fn for_each_half(
         &self,
         factor: &Array2<f64>,
         cache: Option<&ProjectedFactorCache>,
-        mut visit: impl FnMut(std::ops::Range<usize>, Array2<f64>, ArrayView2<'_, f64>),
+        mut visit: impl FnMut(ArrayView2<'_, f64>, ArrayView2<'_, f64>),
     ) -> Option<()> {
-        assert_eq!(factor.nrows(), self.p);
-        if !self.x_tau.has_rows() {
+        assert_eq!(factor.nrows(), self.dim());
+        if !self.moved.iter().all(|(derivative, _)| derivative.has_rows()) {
             return None;
         }
-        for_each_shared_projected_row_chunk(&self.x_design, factor, cache, |rows, xf| {
-            let x_tau_f = self
-                .x_tau
-                .dense_rows_times(rows.clone(), factor)
-                .expect("a derivative with rows has every row");
-            visit(rows, x_tau_f, xf);
+        for_each_shared_projected_row_chunk(&self.x, factor, cache, |rows, xf| {
+            let moved: Vec<Array2<f64>> = self
+                .moved
+                .iter()
+                .map(|(derivative, _)| {
+                    derivative
+                        .dense_rows_times(rows.clone(), factor)
+                        .expect("a derivative with rows has every row")
+                })
+                .collect();
+            if let Some((a, b, w)) = self.cross.as_ref() {
+                let mut left = Array2::<f64>::zeros(xf.raw_dim());
+                let w = w.slice(ndarray::s![rows.clone()]);
+                add_weighted_rows(&mut left, 1.0, w, moved[*a].view());
+                visit(left.view(), moved[*b].view());
+            }
+            let mut left = Array2::<f64>::zeros(xf.raw_dim());
+            for (values, (_, w)) in moved.iter().zip(&self.moved) {
+                if let Some(w) = w {
+                    let w = w.slice(ndarray::s![rows.clone()]);
+                    add_weighted_rows(&mut left, 1.0, w, values.view());
+                }
+            }
+            if let Some(c) = self.curvature.as_ref() {
+                add_weighted_rows(&mut left, 0.5, c.slice(ndarray::s![rows]), xf);
+            }
+            visit(left.view(), xf);
         });
         Some(())
     }
 
-    /// `tr(Fᵀ B_τ F) = 2⟨W ⊙ X_τF, XF⟩ + ⟨c ⊙ XF, XF⟩ + tr(Fᵀ (S_τ − H_φ) F)`.
-    /// The trait default applies `mul_vec` once per factor column, four `n × p`
-    /// level-2 products each (#2735).
+    /// `tr(FᵀBF) = 2 Σ ⟨L, R⟩ + tr(FᵀSF)`. The trait default applies `mul_vec`
+    /// once per factor column, two or more `n × p` level-2 products for each
+    /// derivative of the design (#2735).
     fn trace_over_rows(&self, factor: &Array2<f64>, cache: Option<&ProjectedFactorCache>) -> f64 {
-        let mut design = 0.0_f64;
-        self.for_each_projected_chunk(factor, cache, |rows, x_tau_f, xf| {
-            for (local, i) in rows.enumerate() {
-                let xf_row = xf.row(local);
-                design += 2.0 * self.w_diag[i] * x_tau_f.row(local).dot(&xf_row);
-                if let Some(c) = self.c_x_tau_beta.as_ref() {
-                    design += c[i] * xf_row.dot(&xf_row);
-                }
-            }
+        let mut half = 0.0_f64;
+        self.for_each_half(factor, cache, |left, right| {
+            half += Zip::from(left)
+                .and(right)
+                .fold(0.0, |sum, &l, &r| sum + l * r);
         })
         .map_or_else(
             || (factor * &self.mul_mat(factor)).sum(),
-            |()| design + dense_trace_projected_factor(&self.dense, factor),
+            |()| {
+                let dense = self.dense.as_ref();
+                2.0 * half + dense.map_or(0.0, |s| dense_trace_projected_factor(s, factor))
+            },
         )
     }
 
-    /// `Fᵀ B_τ F = M + Mᵀ + Fᵀ (S_τ − H_φ) F`, with
-    /// `M = (W ⊙ X_τF + ½ c ⊙ XF)ᵀ XF`.
+    /// `FᵀBF = M + Mᵀ + FᵀSF`, with `M = Σ LᵀR`.
     fn project_over_rows(
         &self,
         factor: &Array2<f64>,
         cache: Option<&ProjectedFactorCache>,
     ) -> Array2<f64> {
-        let rank = factor.ncols();
-        let mut half = Array2::<f64>::zeros((rank, rank));
-        self.for_each_projected_chunk(factor, cache, |rows, mut x_tau_f, xf| {
-            for (local, i) in rows.enumerate() {
-                let mut row = x_tau_f.row_mut(local);
-                row *= self.w_diag[i];
-                if let Some(c) = self.c_x_tau_beta.as_ref() {
-                    row.scaled_add(0.5 * c[i], &xf.row(local));
-                }
-            }
-            half += &gam_linalg::faer_ndarray::fast_atb(&x_tau_f, &xf);
+        let mut half = Array2::<f64>::zeros((factor.ncols(), factor.ncols()));
+        self.for_each_half(factor, cache, |left, right| {
+            half += &gam_linalg::faer_ndarray::fast_atb(&left, &right);
         })
         .map_or_else(
             || gam_linalg::faer_ndarray::fast_atb(factor, &self.mul_mat(factor)),
-            |()| dense_projected_matrix(&self.dense, factor) + &half + &half.t(),
+            |()| {
+                let mut out = &half + &half.t();
+                if let Some(dense) = self.dense.as_ref() {
+                    out += &dense_projected_matrix(dense, factor);
+                }
+                out
+            },
         )
     }
 }

@@ -3557,7 +3557,6 @@ trait DerivativeStorageBackend {
     fn design_nrows(&self) -> usize;
     fn design_ncols(&self) -> usize;
     fn penalty_dim(&self) -> usize;
-    fn uses_implicit_storage(&self) -> bool;
     fn any_nonzero(&self) -> bool;
     fn materialize(&self) -> Array2<f64>;
     fn implicit_axis_count_hint(&self) -> Option<usize>;
@@ -3794,9 +3793,6 @@ impl DerivativeStorageBackend for Array2<f64> {
     fn penalty_dim(&self) -> usize {
         Array2::nrows(self)
     }
-    fn uses_implicit_storage(&self) -> bool {
-        false
-    }
     fn any_nonzero(&self) -> bool {
         self.iter().any(|v| *v != 0.0)
     }
@@ -3865,9 +3861,6 @@ impl DerivativeStorageBackend for ZeroDerivativeMatrix {
     }
     fn penalty_dim(&self) -> usize {
         self.cols
-    }
-    fn uses_implicit_storage(&self) -> bool {
-        false
     }
     fn any_nonzero(&self) -> bool {
         false
@@ -3944,9 +3937,6 @@ impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
     }
     fn penalty_dim(&self) -> usize {
         self.total_dim
-    }
-    fn uses_implicit_storage(&self) -> bool {
-        false
     }
     fn any_nonzero(&self) -> bool {
         self.local.iter().any(|v| *v != 0.0)
@@ -4025,9 +4015,6 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
     fn penalty_dim(&self) -> usize {
         self.nrows()
     }
-    fn uses_implicit_storage(&self) -> bool {
-        true
-    }
     fn any_nonzero(&self) -> bool {
         true
     }
@@ -4095,9 +4082,6 @@ impl DerivativeStorageBackend for LatentCoordDerivativeOp {
     }
     fn penalty_dim(&self) -> usize {
         self.nrows()
-    }
-    fn uses_implicit_storage(&self) -> bool {
-        true
     }
     fn any_nonzero(&self) -> bool {
         true
@@ -4224,10 +4208,6 @@ impl HyperDesignDerivative {
 
     pub(crate) fn ncols(&self) -> usize {
         storage_dispatch!(&self.storage, b => b.design_ncols())
-    }
-
-    pub(crate) fn uses_implicit_storage(&self) -> bool {
-        storage_dispatch!(&self.storage, b => b.uses_implicit_storage())
     }
 
     /// The global columns this derivative can be nonzero in, or `None` for a

@@ -1,5 +1,6 @@
 use super::*;
-use gam_linalg::matrix::DesignMatrix;
+use super::reml_outer_engine::DesignDriftOperator;
+use gam_linalg::matrix::{DesignMatrix, SignedWeightsArc};
 use ndarray::Zip;
 
 #[inline]
@@ -166,11 +167,11 @@ impl TauObjects {
 /// One ψ direction's inputs at the converged mode.
 pub(super) struct TauDirection {
     x_tau: Arc<HyperDesignDerivative>,
-    pub(super) s_tau: Array2<f64>,
+    pub(super) s_tau: Arc<Array2<f64>>,
     /// `X_τ β̂`.
     pub(super) eta_tau: Array1<f64>,
     /// `c ⊙ X_τ β̂`, absent where the working weights do not move with `η`.
-    c_eta_tau: Option<Array1<f64>>,
+    c_eta_tau: Option<SignedWeightsArc>,
     /// The rows of `X_τ`, held exactly when the criterion carries the Jeffreys
     /// term, whose partials read them.
     pub(super) rows: Option<Arc<Array2<f64>>>,
@@ -192,8 +193,8 @@ fn gram_first_partials(
 
 /// `X_{τ_iτ_j}` and `S_{τ_iτ_j}`, each absent where it is zero.
 pub(super) struct TauSecondPartials {
-    pub(super) x: Option<HyperDesignDerivative>,
-    pub(super) s: Option<Array2<f64>>,
+    pub(super) x: Option<Arc<HyperDesignDerivative>>,
+    pub(super) s: Option<Arc<Array2<f64>>>,
 }
 
 /// What every ψ object of one evaluation reads, in the original basis.
@@ -203,7 +204,7 @@ pub(super) struct TauGeometry {
     /// `u = ∂ℓ/∂η`.
     score: Array1<f64>,
     /// Observed-information working weights, signed for non-canonical links.
-    weights: gam_linalg::matrix::SignedWeightsArc,
+    weights: SignedWeightsArc,
     /// `∂W/∂η` and `∂²W/∂η²`.
     c: Array1<f64>,
     d: Array1<f64>,
@@ -235,12 +236,12 @@ impl TauGeometry {
     /// | Field  | Formula |
     /// | `a`    | `η_iᵀWη_j − uᵀη_ij + ½βᵀS_ijβ − Φ_ij` |
     /// | `g`    | `X_iᵀWη_j + X_jᵀWη_i + Xᵀ(c⊙η_i⊙η_j + Wη_ij) − X_ijᵀu + S_ijβ − (g_Φ)_ij` |
-    /// | `B`    | [`TauTauPairHyperOperator`] |
+    /// | `B`    | `X_iᵀWX_j + X_ijᵀWX + X_iᵀdiag(c⊙η_j)X + X_jᵀdiag(c⊙η_i)X` and its transpose, `+ Xᵀdiag(d⊙η_i⊙η_j + c⊙η_ij)X + S_ij` |
     /// | `ld_s` | `∂²log\|S\|₊/∂τ_i∂τ_j` |
     ///
     /// with `η_i = X_{τ_i}β̂` and `η_ij = X_{τ_iτ_j}β̂`.
     fn tau_tau_pair(
-        self: &Arc<Self>,
+        &self,
         i: usize,
         j: usize,
     ) -> super::reml_outer_engine::HyperCoordPairResult {
@@ -254,7 +255,7 @@ impl TauGeometry {
             + dj.x_tau.transpose_mul_original(&(w * &di.eta_tau)).map_err(shape)?;
         let mut under_x = Array1::<f64>::zeros(self.score.len());
         let mut curvature = di.c_eta_tau.as_ref().map(|c_eta_i| {
-            under_x += &(c_eta_i * &dj.eta_tau);
+            under_x += &(&**c_eta_i * &dj.eta_tau);
             &(&self.d * &di.eta_tau) * &dj.eta_tau
         });
         if let Some(x_ij) = second.x.as_ref() {
@@ -275,25 +276,40 @@ impl TauGeometry {
         if let (Some(op), Some(along_i), Some(along_j)) =
             (self.firth.as_ref(), di.jeffreys.as_ref(), dj.jeffreys.as_ref())
         {
-            let x_ij = second.x.as_ref().map(HyperDesignDerivative::materialize);
+            let x_ij = second.x.as_ref().map(|x| x.materialize());
             let eta_ij = x_ij.as_ref().map(|x| x.dot(&self.beta));
             let (phi, g_phi) = op.curvature(along_i, along_j, x_ij.as_ref(), eta_ij.as_ref());
             a -= phi;
             g -= &g_phi;
         }
+        let mut moved = vec![(Arc::clone(&di.x_tau), dj.c_eta_tau.clone())];
+        if i == j {
+            // Both terms are one, so its rows are formed once.
+            moved[0].1 = di
+                .c_eta_tau
+                .as_ref()
+                .map(|c_eta| SignedWeightsArc::from_array(&**c_eta * 2.0));
+        } else {
+            moved.push((Arc::clone(&dj.x_tau), di.c_eta_tau.clone()));
+        }
+        let cross = Some((0, moved.len() - 1, self.weights.clone()));
+        if let Some(x_ij) = second.x.as_ref() {
+            moved.push((Arc::clone(x_ij), Some(self.weights.clone())));
+        }
         Ok(super::reml_outer_engine::HyperCoordPair {
             a,
             g,
             b_mat: Array2::zeros((0, 0)),
-            b_operator: Some(Arc::new(TauTauPairHyperOperator {
-                geometry: Arc::clone(self),
-                i,
-                j,
-                curvature,
+            b_operator: Some(Arc::new(DesignDriftOperator {
+                x: Arc::clone(&self.x),
+                moved,
+                cross,
+                curvature: curvature.map(SignedWeightsArc::from_array),
+                dense: second.s.clone(),
             })),
             ld_s: self
                 .pld
-                .tau_hessian_component(&di.s_tau, &dj.s_tau, second.s.as_ref()),
+                .tau_hessian_component(&di.s_tau, &dj.s_tau, second.s.as_deref()),
         })
     }
 
@@ -320,122 +336,17 @@ impl TauGeometry {
             .chain(under_x.iter())
             .any(|value| *value != 0.0)
             .then(|| {
-                DriftDerivResult::Operator(Arc::new(TauBetaDriftDerivOperator {
-                    x_tau: Arc::clone(&direction.x_tau),
-                    x_design: Arc::clone(&self.x),
-                    c_x_u: c_x_delta,
-                    c_x_tau_u_plus_d_cross: under_x,
-                    p: delta.len(),
+                DriftDerivResult::Operator(Arc::new(DesignDriftOperator {
+                    x: Arc::clone(&self.x),
+                    moved: vec![(
+                        Arc::clone(&direction.x_tau),
+                        Some(SignedWeightsArc::from_array(c_x_delta)),
+                    )],
+                    cross: None,
+                    curvature: Some(SignedWeightsArc::from_array(under_x)),
+                    dense: None,
                 }))
             }))
-    }
-}
-
-/// `∂²H/∂τ_i∂τ_j|_β`, with `H = XᵀWX + S`:
-///
-/// ```text
-///   X_iᵀWX_j + X_ijᵀWX + X_iᵀdiag(c⊙η_j)X + X_jᵀdiag(c⊙η_i)X  + transposes
-///   + Xᵀdiag(d⊙η_i⊙η_j + c⊙η_ij)X + S_ij
-/// ```
-struct TauTauPairHyperOperator {
-    geometry: Arc<TauGeometry>,
-    i: usize,
-    j: usize,
-    /// `d⊙η_i⊙η_j + c⊙η_ij`.
-    curvature: Option<Array1<f64>>,
-}
-
-impl super::reml_outer_engine::HyperOperator for TauTauPairHyperOperator {
-    fn dim(&self) -> usize {
-        self.geometry.beta.len()
-    }
-
-    fn mul_vec(&self, v: &Array1<f64>) -> Array1<f64> {
-        let geometry = self.geometry.as_ref();
-        let (di, dj) = (
-            &geometry.directions[self.i],
-            &geometry.directions[self.j],
-        );
-        let second = geometry.second(self.i, self.j);
-        let forward = |x: &HyperDesignDerivative| {
-            x.forward_mul_original(v)
-                .expect("a ψ design derivative has the model's width")
-        };
-        let transpose = |x: &HyperDesignDerivative, rows: &Array1<f64>| {
-            x.transpose_mul_original(rows)
-                .expect("a ψ design derivative has the model's rows")
-        };
-        let w = &*geometry.weights;
-        let x_v = geometry.x.dot(v);
-        let xi_v = forward(&di.x_tau);
-        let xj_v = forward(&dj.x_tau);
-        // The row weights gathered under each transpose, so each is applied once.
-        let mut under_i = w * &xj_v;
-        let mut under_j = w * &xi_v;
-        let mut under_x = match self.curvature.as_ref() {
-            Some(curvature) => curvature * &x_v,
-            None => Array1::zeros(x_v.len()),
-        };
-        if let (Some(c_eta_i), Some(c_eta_j)) = (di.c_eta_tau.as_ref(), dj.c_eta_tau.as_ref()) {
-            under_i += &(c_eta_j * &x_v);
-            under_j += &(c_eta_i * &x_v);
-            under_x += &(c_eta_i * &xj_v);
-            under_x += &(c_eta_j * &xi_v);
-        }
-        let mut out = transpose(&di.x_tau, &under_i) + transpose(&dj.x_tau, &under_j);
-        if let Some(x_ij) = second.x.as_ref() {
-            under_x += &(w * &forward(x_ij));
-            out += &transpose(x_ij, &(w * &x_v));
-        }
-        out += &geometry.x.transpose_vector_multiply(&under_x);
-        if let Some(s_ij) = second.s.as_ref() {
-            out += &s_ij.dot(v);
-        }
-        out
-    }
-
-    fn is_implicit(&self) -> bool {
-        let geometry = self.geometry.as_ref();
-        geometry.directions[self.i].x_tau.uses_implicit_storage()
-            || geometry.directions[self.j].x_tau.uses_implicit_storage()
-            || geometry
-                .second(self.i, self.j)
-                .x
-                .as_ref()
-                .is_some_and(HyperDesignDerivative::uses_implicit_storage)
-    }
-}
-
-pub(crate) struct TauBetaDriftDerivOperator {
-    /// Shared by every drift derivative taken at this evaluation.
-    pub(crate) x_tau: Arc<HyperDesignDerivative>,
-    pub(crate) x_design: Arc<DesignMatrix>,
-    pub(crate) c_x_u: Array1<f64>,
-    pub(crate) c_x_tau_u_plus_d_cross: Array1<f64>,
-    pub(crate) p: usize,
-}
-
-impl super::reml_outer_engine::HyperOperator for TauBetaDriftDerivOperator {
-    fn dim(&self) -> usize {
-        self.p
-    }
-
-    fn mul_vec(&self, v: &Array1<f64>) -> Array1<f64> {
-        assert_eq!(v.len(), self.p);
-        let x_v = self.x_design.matrixvectormultiply(v);
-        let x_tau_v = self
-            .x_tau
-            .forward_mul_original(v)
-            .expect("tau fixed-drift derivative forward product should be shape-consistent");
-        let under_x = &self.c_x_u * &x_tau_v + &self.c_x_tau_u_plus_d_cross * &x_v;
-        self.x_tau
-            .transpose_mul_original(&(&self.c_x_u * &x_v))
-            .expect("tau fixed-drift derivative transpose product should be shape-consistent")
-            + self.x_design.transpose_vector_multiply(&under_x)
-    }
-
-    fn is_implicit(&self) -> bool {
-        false
     }
 }
 
@@ -575,9 +486,7 @@ impl<'a> RemlState<'a> {
         hyper_dirs: &[DirectionalHyperParam],
         second_order: bool,
     ) -> Result<TauObjects, EstimationError> {
-        use super::reml_outer_engine::{
-            HyperCoord, HyperCoordDrift, HyperCoordPair, SparseDirectionalHyperOperator,
-        };
+        use super::reml_outer_engine::{HyperCoord, HyperCoordDrift, HyperCoordPair};
         if hyper_dirs.is_empty() {
             return Ok(TauObjects {
                 coords: Vec::new(),
@@ -648,9 +557,10 @@ impl<'a> RemlState<'a> {
                 let rows = firth.as_ref().map(|_| Arc::new(dir.x_tau_dense()));
                 Ok(TauDirection {
                     x_tau: Arc::new(dir.x_tau_original.clone()),
-                    s_tau: dir.penalty_total_at(rho, p)?,
-                    c_eta_tau: (!is_gaussian_identity)
-                        .then(|| directional_curvature_weights(&c, &eta_tau)),
+                    s_tau: Arc::new(dir.penalty_total_at(rho, p)?),
+                    c_eta_tau: (!is_gaussian_identity).then(|| {
+                        SignedWeightsArc::from_array(directional_curvature_weights(&c, &eta_tau))
+                    }),
                     jeffreys: firth.as_ref().map(|op| op.motion(rows.as_ref(), eta_tau.clone())),
                     eta_tau,
                     rows,
@@ -688,16 +598,17 @@ impl<'a> RemlState<'a> {
                     let x = hyper_dirs[i]
                         .x_tau_tau_entry_at(j)
                         .or_else(|| hyper_dirs[j].x_tau_tau_entry_at(i));
-                    second.push(TauSecondPartials { x, s });
+                    second.push(TauSecondPartials {
+                        x: x.map(Arc::new),
+                        s: s.map(Arc::new),
+                    });
                 }
             }
         }
         let geometry = Arc::new(TauGeometry {
             x: Arc::new(self.x().clone()),
             score: pirls_result.likelihood_score(),
-            weights: gam_linalg::matrix::SignedWeightsArc::from_array(
-                pirls_result.finalweights.to_owned(),
-            ),
+            weights: SignedWeightsArc::from_array(pirls_result.finalweights.to_owned()),
             c,
             d: pirls_result.solve_d_array.to_owned(),
             beta,
@@ -731,13 +642,12 @@ impl<'a> RemlState<'a> {
             coords.push(HyperCoord {
                 a,
                 g,
-                drift: HyperCoordDrift::from_operator(Arc::new(SparseDirectionalHyperOperator {
-                    x_tau: Arc::clone(&direction.x_tau),
-                    x_design: self.x().clone(),
-                    w_diag: geometry.weights.clone(),
-                    dense: direction.s_tau.clone(),
-                    c_x_tau_beta: direction.c_eta_tau.clone(),
-                    p,
+                drift: HyperCoordDrift::from_operator(Arc::new(DesignDriftOperator {
+                    x: Arc::clone(&geometry.x),
+                    moved: vec![(Arc::clone(&direction.x_tau), Some(geometry.weights.clone()))],
+                    cross: None,
+                    curvature: direction.c_eta_tau.clone(),
+                    dense: Some(Arc::clone(&direction.s_tau)),
                 })),
                 ld_s: geometry.pld.tau_gradient_component(&direction.s_tau),
                 b_depends_on_beta: !is_gaussian_identity,
@@ -1549,79 +1459,6 @@ struct LinkParamJets2 {
     aux_dim: usize,
     /// `None` for a saturated, perfectly-predicted row (zero Fisher weight).
     rows: Vec<Option<LinkParamJetRow>>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::reml_outer_engine::HyperOperator;
-    use super::*;
-    use std::sync::Arc;
-
-    /// `TauBetaDriftDerivOperator` over an implicit `X_τ` equals the same operator
-    /// over the materialized derivative (#2735). The term spans global columns
-    /// 1..4 of 5.
-    #[test]
-    pub(crate) fn tau_beta_drift_deriv_operator_multiplies_implicit_terms_like_their_dense_rows_2735()
-    {
-        use gam_terms::basis::ImplicitDesignPsiDerivative;
-
-        let n = 6usize;
-        let n_knots = 3usize;
-        let n_axes = 2usize;
-        let p_full = 5usize;
-        let pairs = n * n_knots;
-        let implicit = HyperDesignDerivative::from_implicit(
-            Arc::new(ImplicitDesignPsiDerivative::new(
-                Array1::from_shape_fn(pairs, |k| 0.45 + 0.25 * (k as f64 * 0.8).cos()),
-                Array1::from_shape_fn(pairs, |k| (k as f64 * 0.57).sin()),
-                Array1::zeros(pairs),
-                Array2::from_shape_fn((pairs, n_axes), |(k, a)| {
-                    0.25 + ((3 * k + a) as f64 * 0.33).cos()
-                }),
-                None,
-                None,
-                n,
-                n_knots,
-                0,
-                n_axes,
-            )),
-            crate::estimate::reml::ImplicitDerivLevel::First(1),
-            1..4,
-            p_full,
-        );
-        let x_design = Arc::new(DesignMatrix::Dense(
-            gam_linalg::matrix::DenseDesignMatrix::from(Array2::from_shape_fn(
-                (n, p_full),
-                |(i, j)| ((i * p_full + j) as f64 * 0.47).sin(),
-            )),
-        ));
-        let make = |x_tau: HyperDesignDerivative| TauBetaDriftDerivOperator {
-            x_tau: Arc::new(x_tau),
-            x_design: Arc::clone(&x_design),
-            c_x_u: Array1::from_shape_fn(n, |i| 0.2 * (i as f64 * 0.9).cos()),
-            c_x_tau_u_plus_d_cross: Array1::from_shape_fn(n, |i| 0.1 + 0.05 * i as f64),
-            p: p_full,
-        };
-        let from_dense = make(HyperDesignDerivative::from(implicit.materialize()));
-        let from_implicit = make(implicit);
-        for probe in 0..p_full {
-            let v = Array1::from_shape_fn(p_full, |j| ((probe * p_full + j) as f64 * 0.53).sin());
-            let got = from_implicit.mul_vec(&v);
-            let want = from_dense.mul_vec(&v);
-            let scale = want.iter().fold(1.0_f64, |acc, value| acc.max(value.abs()));
-            // Both sides accumulate a few hundred rounded products.
-            let band = 1.0e3 * f64::EPSILON * scale;
-            for j in 0..p_full {
-                assert!(
-                    (got[j] - want[j]).abs() <= band,
-                    "probe {probe} component {j}: implicit {:.15e} vs dense {:.15e}",
-                    got[j],
-                    want[j]
-                );
-            }
-        }
-    }
-
 }
 
 /// #2665 — the per-observation second-order link-parameter chain rule.

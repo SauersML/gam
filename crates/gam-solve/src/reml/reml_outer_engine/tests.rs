@@ -6057,8 +6057,8 @@ pub(crate) fn test_pseudoinverse_times_vec_singular() {
 
 /// `Fᵀ B_τ F` by row chunks, streamed and from the shared `XF`, against the
 /// column products `B_τ F`; and the cached trace against the matrix's.
-fn assert_sparse_directional_projections_agree(
-    op: &SparseDirectionalHyperOperator,
+fn assert_design_drift_projections_agree(
+    op: &DesignDriftOperator,
     factor: &Array2<f64>,
     column_products: &Array2<f64>,
     band: f64,
@@ -6081,12 +6081,12 @@ fn assert_sparse_directional_projections_agree(
     assert!((trace - want.diag().sum()).abs() <= band);
 }
 
-/// Contract: `SparseDirectionalHyperOperator::trace_projected_factor`, which
+/// Contract: `DesignDriftOperator::trace_projected_factor`, which
 /// contracts `X_τF` against `XF` row by row, equals `Σ_c f_cᵀ (B_τ f_c)` taken
 /// through `mul_vec` one factor column at a time, with the non-Gaussian and
 /// Firth summands present.
 #[test]
-pub(crate) fn sparse_directional_trace_projected_factor_matches_column_matvecs() {
+pub(crate) fn design_drift_trace_projected_factor_matches_column_matvecs() {
     let n = 7usize;
     let p = 4usize;
     let rank = 3usize;
@@ -6103,13 +6103,15 @@ pub(crate) fn sparse_directional_trace_projected_factor_matches_column_matvecs()
     });
     let hphi = Array2::from_shape_fn((p, p), |(i, j)| 0.01 * (i + j + 1) as f64);
     let factor = Array2::from_shape_fn((p, rank), |(i, k)| ((i * rank + k) as f64 * 0.29).sin());
-    let op = SparseDirectionalHyperOperator {
-        x_tau: std::sync::Arc::new(crate::estimate::reml::HyperDesignDerivative::from(x_tau_data)),
-        x_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_data)),
-        w_diag: gam_linalg::matrix::SignedWeightsArc::from_array(weights),
-        dense: s_tau - hphi,
-        c_x_tau_beta: Some(c_x_tau_beta),
-        p,
+    let op = DesignDriftOperator {
+        x: Arc::new(DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_data))),
+        moved: vec![(
+            Arc::new(crate::estimate::reml::HyperDesignDerivative::from(x_tau_data)),
+            Some(gam_linalg::matrix::SignedWeightsArc::from_array(weights)),
+        )],
+        cross: None,
+        curvature: Some(gam_linalg::matrix::SignedWeightsArc::from_array(c_x_tau_beta)),
+        dense: Some(Arc::new(s_tau - hphi)),
     };
     let column_products = op.mul_mat(&factor);
     let want: f64 = factor
@@ -6124,27 +6126,28 @@ pub(crate) fn sparse_directional_trace_projected_factor_matches_column_matvecs()
         (got - want).abs() <= band,
         "fused trace {got:.15e} vs column matvecs {want:.15e} (band {band:.3e})"
     );
-    assert_sparse_directional_projections_agree(&op, &factor, &column_products, band);
+    assert_design_drift_projections_agree(&op, &factor, &column_products, band);
 }
 
-/// Contract: an implicit `X_τ` for a term spanning global columns 1..4 of 5
-/// contracts by row chunks in `SparseDirectionalHyperOperator::trace_projected_factor`,
-/// and equals `Σ_c f_cᵀ (B_τ f_c)` taken through `mul_vec` (#2735).
+/// Contract: a drift through implicit derivatives of a term spanning global
+/// columns 1..4 of 5 equals the matrix written out from their dense rows, both by
+/// columns and by row chunks (#2735). The three cases are one moving derivative,
+/// a pair with its mixed second derivative, and a derivative paired with itself.
 #[test]
-pub(crate) fn sparse_directional_trace_projected_factor_reads_implicit_rows_2735() {
-    use gam_terms::basis::ImplicitDesignPsiDerivative;
+pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_2735() {
+    use crate::estimate::reml::{HyperDesignDerivative, ImplicitDerivLevel};
+    use gam_linalg::matrix::{DenseDesignMatrix, SignedWeightsArc};
     use std::sync::Arc;
 
-    let n = 7usize;
-    let n_knots = 3usize;
-    let n_axes = 2usize;
-    let p = 5usize;
-    let rank = 3usize;
+    let (n, n_knots, n_axes, p, rank) = (7usize, 3usize, 2usize, 5usize, 3usize);
     let pairs = n * n_knots;
-    let implicit = Arc::new(ImplicitDesignPsiDerivative::new(
-        Array1::from_shape_fn(pairs, |k| 0.5 + 0.2 * (k as f64 * 0.9).sin()),
-        Array1::from_shape_fn(pairs, |k| (k as f64 * 0.61).cos()),
-        Array1::zeros(pairs),
+    let wave = |len: usize, base: f64, size: f64, step: f64| {
+        Array1::from_shape_fn(len, |k| base + size * (k as f64 * step).sin())
+    };
+    let implicit = Arc::new(gam_terms::basis::ImplicitDesignPsiDerivative::new(
+        wave(pairs, 0.5, 0.2, 0.9),
+        wave(pairs, 0.1, 0.8, 0.61),
+        wave(pairs, -0.2, 0.5, 0.47),
         Array2::from_shape_fn((pairs, n_axes), |(k, a)| {
             0.3 + ((2 * k + a) as f64 * 0.37).sin()
         }),
@@ -6155,39 +6158,68 @@ pub(crate) fn sparse_directional_trace_projected_factor_reads_implicit_rows_2735
         0,
         n_axes,
     ));
-    let x_data = Array2::from_shape_fn((n, p), |(i, j)| {
+    let derivative = |level: ImplicitDerivLevel| {
+        Arc::new(HyperDesignDerivative::from_implicit(Arc::clone(&implicit), level, 1..4, p))
+    };
+    let weights = |base: f64, size: f64, step: f64| {
+        SignedWeightsArc::from_array(wave(n, base, size, step))
+    };
+    let x = Array2::from_shape_fn((n, p), |(i, j)| {
         ((i * p + j) as f64 * 0.43).cos() + 0.05 * j as f64
     });
-    let op = SparseDirectionalHyperOperator {
-        x_tau: std::sync::Arc::new(crate::estimate::reml::HyperDesignDerivative::from_implicit(
-            implicit,
-            crate::estimate::reml::ImplicitDerivLevel::First(1),
-            1..4,
-            p,
-        )),
-        x_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_data)),
-        w_diag: gam_linalg::matrix::SignedWeightsArc::from_array(Array1::from_shape_fn(n, |i| {
-            0.8 + 0.05 * i as f64
-        })),
-        dense: Array2::from_shape_fn((p, p), |(i, j)| if i == j { 0.2 } else { 0.03 }),
-        c_x_tau_beta: Some(Array1::from_shape_fn(n, |i| 0.1 * (i as f64 * 0.7).cos())),
-        p,
-    };
+    let design = Arc::new(DesignMatrix::Dense(DenseDesignMatrix::from(x.clone())));
+    let penalty = Array2::from_shape_fn((p, p), |(i, j)| if i == j { 0.2 } else { 0.03 });
     let factor = Array2::from_shape_fn((p, rank), |(i, k)| ((i * rank + k) as f64 * 0.31).sin());
-    let column_products = op.mul_mat(&factor);
-    let want: f64 = factor
-        .iter()
-        .zip(column_products.iter())
-        .map(|(&f, &bf)| f * bf)
-        .sum();
-    let got = op.trace_projected_factor(&factor);
-    // Both sides accumulate `n · p · rank` rounded products.
-    let band = (n * p * rank) as f64 * f64::EPSILON * want.abs().max(1.0);
-    assert!(
-        (got - want).abs() <= band,
-        "row-chunk trace {got:.15e} vs column matvecs {want:.15e} (band {band:.3e})"
-    );
-    assert_sparse_directional_projections_agree(&op, &factor, &column_products, band);
+    let curvature = weights(0.0, 0.3, 1.1);
+    let cross_weights = weights(0.6, 0.2, 0.9);
+    // `LᵀWR + RᵀWL`.
+    let gram = |left: &Array2<f64>, w: &Array1<f64>, right: &Array2<f64>| {
+        let half = left.t().dot(&(right * &w.view().insert_axis(ndarray::Axis(1))));
+        &half + &half.t()
+    };
+
+    let one = vec![(derivative(ImplicitDerivLevel::First(1)), Some(weights(0.8, 0.1, 0.5)))];
+    let mixed = vec![
+        (derivative(ImplicitDerivLevel::First(0)), Some(weights(-0.1, 0.3, 0.7))),
+        (derivative(ImplicitDerivLevel::First(1)), Some(weights(0.2, 0.4, 0.3))),
+        (derivative(ImplicitDerivLevel::SecondCross(0, 1)), Some(weights(0.8, 0.1, 0.5))),
+    ];
+    let square = vec![
+        (derivative(ImplicitDerivLevel::First(1)), None),
+        (derivative(ImplicitDerivLevel::SecondDiag(1)), Some(weights(0.8, 0.1, 0.5))),
+    ];
+    for (name, moved, cross) in
+        [("one", one, None), ("mixed", mixed, Some((0, 1))), ("square", square, Some((0, 0)))]
+    {
+        let mut want = &penalty + &(gram(&x, &curvature, &x) * 0.5);
+        for (moving, w) in &moved {
+            if let Some(w) = w {
+                want += &gram(&moving.materialize(), w, &x);
+            }
+        }
+        if let Some((a, b)) = cross {
+            let (left, right) = (moved[a].0.materialize(), moved[b].0.materialize());
+            want += &gram(&left, &cross_weights, &right);
+        }
+        let op = DesignDriftOperator {
+            x: Arc::clone(&design),
+            moved,
+            cross: cross.map(|(a, b)| (a, b, cross_weights.clone())),
+            curvature: Some(curvature.clone()),
+            dense: Some(Arc::new(penalty.clone())),
+        };
+        // Both sides accumulate a few hundred rounded products.
+        let scale = want.iter().fold(1.0_f64, |acc, value| acc.max(value.abs()));
+        let band = 1.0e3 * f64::EPSILON * scale;
+        for (index, &value) in op.mul_mat(&Array2::eye(p)).indexed_iter() {
+            assert!(
+                (value - want[index]).abs() <= band,
+                "{name}, entry {index:?}: {value:.15e} vs {:.15e} (band {band:.3e})",
+                want[index]
+            );
+        }
+        assert_design_drift_projections_agree(&op, &factor, &want.dot(&factor), band);
+    }
 }
 
 #[test]
