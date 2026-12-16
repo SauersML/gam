@@ -7,6 +7,14 @@
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
 
+- **Binary marginal-slope fits with `linkwiggle()` are many times faster when the score's
+  distribution is taken from the data** (gam#3290, gam#4564). Every row built derivatives of the
+  deviations' full width at every node of that distribution. A node now adds to a few sums whose
+  size does not depend on the width, and the columns are filled once per span of a deviation. Two
+  small fits with deviations in both formulas went from 96 s to 3 s (64 rows) and from 24 s to
+  0.9 s (50 rows), three runs each on the same 16 cores, with the same objective and the same mean
+  fitted risk to the digits printed.
+
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
   value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
