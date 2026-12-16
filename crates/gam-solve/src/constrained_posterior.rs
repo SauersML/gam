@@ -224,6 +224,13 @@ const ORTHANT_MOMENT_INITIAL_POINTS: usize = 1 << 9;
 /// which costs 2.5 times the nodes. On 31 degrees of freedom it reads 1.3 times.
 const ORTHANT_MOMENT_REPLICATES: usize = 32;
 
+/// Replicate lattices of a [`ConstrainedPosteriorJointRule`], and the nodes each
+/// starts from. Fewer and longer than the moments' own: its consumers keep one
+/// accumulator per replicate for every row they predict, and the lattice converges
+/// faster than the replicates average.
+const JOINT_RULE_REPLICATES: usize = 8;
+const JOINT_RULE_INITIAL_POINTS: usize = 1 << 11;
+
 /// Total node count, over all replicates, past which the cubature refuses
 /// rather than keep doubling. The refusal names the proposal's measured
 /// efficiency, because that is what this bound is about: a proposal whose
@@ -1248,7 +1255,7 @@ impl ConstrainedPosteriorJointRule {
                 upper_limits,
                 normal_covariance,
                 tangent_dimension,
-                MomentAccuracy::SINGLE,
+                MomentAccuracy { replicates: JOINT_RULE_REPLICATES, ..MomentAccuracy::SINGLE },
             )?,
         })
     }
@@ -1256,13 +1263,13 @@ impl ConstrainedPosteriorJointRule {
     /// Independently shifted replicate lattices the rule carries. A certificate
     /// read from their spread has one degree of freedom fewer.
     pub fn replicates(&self) -> usize {
-        ORTHANT_MOMENT_REPLICATES
+        self.rule.replicates()
     }
 
     /// Nodes per replicate at a certified consumer's first pass: a starting point,
     /// not a budget.
     pub fn initial_points(&self) -> usize {
-        ORTHANT_MOMENT_INITIAL_POINTS
+        JOINT_RULE_INITIAL_POINTS
     }
 
     /// Nodes over all replicates past which a certified consumer refuses rather

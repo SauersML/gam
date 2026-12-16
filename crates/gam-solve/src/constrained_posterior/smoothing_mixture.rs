@@ -755,7 +755,7 @@ mod tests {
     use super::super::{ConstrainedProjectionLaw, scalar_truncated_moments};
     use super::*;
     use gam_linalg::roundoff::accumulation_band;
-    use gam_math::probability::normal_cdf_and_pdf;
+    use gam_math::probability::{normal_cdf_and_pdf, normal_logsf};
     use ndarray::array;
 
     fn bound() -> LinearInequalityConstraints {
