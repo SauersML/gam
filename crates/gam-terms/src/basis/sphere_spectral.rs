@@ -2,15 +2,13 @@
 //! for intrinsic S² (sphere) Wahba smooths.
 //!
 //! These routines are pure scalar math (no dependency on the rest of the
-//! basis machinery): one builds the truncated per-degree coefficient array the
-//! `s2_wahba_legendre_colmajor` GPU kernel uploads, and one evaluates the
-//! corresponding zonal kernel `Σ_ℓ c_ℓ P_ℓ(cos γ)` via the same Legendre
-//! 3-term recurrence the kernel runs, so CPU and GPU paths stay bit-aligned.
+//! basis machinery): one builds the truncated per-degree coefficient array and
+//! one evaluates the zonal kernel `Σ_ℓ c_ℓ P_ℓ(cos γ)` by the Legendre 3-term
+//! recurrence.
 
 /// Build the truncated Sobolev coefficient array
 /// `c_0 = 0`, `c_ℓ = (2ℓ+1) / (4π · [ℓ(ℓ+1)]^m)` for `ℓ = 1..=lmax`.
-/// Returned vector has length `lmax + 1` with `result[ℓ] = c_ℓ`. The
-/// GPU `s2_wahba_legendre_colmajor` kernel uploads exactly this array.
+/// Returned vector has length `lmax + 1` with `result[ℓ] = c_ℓ`.
 pub(crate) fn sobolev_s2_truncated_coefficients(lmax: usize, m: usize) -> Vec<f64> {
     let four_pi = 4.0 * std::f64::consts::PI;
     let mut coeffs = vec![0.0_f64; lmax + 1];
@@ -23,9 +21,8 @@ pub(crate) fn sobolev_s2_truncated_coefficients(lmax: usize, m: usize) -> Vec<f6
     coeffs
 }
 
-/// Evaluate `Σ_{ℓ=0..=lmax} c_ℓ · P_ℓ(cos γ)` via the same Legendre
-/// 3-term recurrence the GPU kernel runs. `coeffs[ℓ] = c_ℓ` with
-/// `coeffs.len() = lmax + 1`. The recurrence is
+/// Evaluate `Σ_{ℓ=0..=lmax} c_ℓ · P_ℓ(cos γ)`, `coeffs[ℓ] = c_ℓ`, by the
+/// Legendre 3-term recurrence
 /// `p_{ℓ+1} = ((2ℓ+1)·t·p_ℓ − ℓ·p_{ℓ−1}) / (ℓ + 1)`.
 #[inline]
 pub(crate) fn sphere_truncated_spectral_eval(cos_gamma: f64, coeffs: &[f64]) -> f64 {
@@ -137,4 +134,73 @@ pub(crate) fn sphere_truncated_spectral_second_derivative_eval(cos_gamma: f64, c
         s_curr = s_next;
     }
     acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::basis::sphere_half_angle::{SphereTrig, half_angle_separation_scalar};
+    use crate::basis::{SphereWahbaKernel, spherical_wahba_kernel_matrix_with_kind};
+    use ndarray::array;
+
+    /// The constant mode is penalty-null and the rest decay like `ℓ^{1−2m}`; at the point
+    /// itself `P_ℓ(1) = 1` and at its antipode `P_ℓ(−1) = (−1)^ℓ`.
+    #[test]
+    fn truncated_series_has_its_exact_values_at_the_poles() {
+        for m in 1..=4 {
+            for lmax in [5_usize, 20, 50] {
+                let coeffs = sobolev_s2_truncated_coefficients(lmax, m);
+                assert_eq!((coeffs.len(), coeffs[0]), (lmax + 1, 0.0));
+                assert!(coeffs[1..].windows(2).all(|pair| pair[0] > pair[1] && pair[1] > 0.0));
+                let same: f64 = coeffs.iter().sum();
+                let opposite: f64 = coeffs.iter().step_by(2).sum::<f64>()
+                    - coeffs.iter().skip(1).step_by(2).sum::<f64>();
+                for (cos_gamma, expected) in [(1.0, same), (-1.0, opposite)] {
+                    let got = sphere_truncated_spectral_eval(cos_gamma, &coeffs);
+                    assert!(
+                        (got - expected).abs() < 1e-13,
+                        "m={m}, lmax={lmax}, cos γ={cos_gamma}: {got:e} against {expected:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The kernel matrix is the series at each pair's separation, whichever point comes first,
+    /// also for a pair so close that the dot product rounds its separation away.
+    #[test]
+    fn truncated_kernel_matrix_is_the_series_at_every_pair() {
+        let points = array![
+            [12.5, -34.0],
+            [12.5 + 1.0e-8, -34.0],
+            [40.0, 10.0],
+            [-30.0, 100.0],
+            [-89.0, 0.0],
+            [0.0, 180.0],
+            [60.0, -179.9],
+        ];
+        let trig: Vec<SphereTrig<f64>> = points
+            .outer_iter()
+            .map(|p| SphereTrig::from_radians(p[0].to_radians(), p[1].to_radians()))
+            .collect();
+        for (m, lmax) in [(1_usize, 10_u16), (2, 20), (4, 30)] {
+            let coeffs = sobolev_s2_truncated_coefficients(usize::from(lmax), m);
+            let matrix = spherical_wahba_kernel_matrix_with_kind(
+                points.view(),
+                points.view(),
+                m,
+                false,
+                SphereWahbaKernel::SobolevTruncated { lmax },
+            )
+            .expect("kernel matrix");
+            for ((i, j), &got) in matrix.indexed_iter() {
+                let separation = half_angle_separation_scalar(trig[i], trig[j]);
+                let expected = sphere_truncated_spectral_eval(separation.cos_gamma(), &coeffs);
+                assert!(
+                    (got - expected).abs() < 1e-12,
+                    "m={m}, lmax={lmax}, pair ({i}, {j}): {got:e} against {expected:e}"
+                );
+            }
+        }
+    }
 }
