@@ -196,7 +196,9 @@
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
   the next size would have the better criterion, and a `te(x, z)` splits a margin only when the
   residuals follow the columns this would add. Whether a larger basis is kept is decided by the
-  refit's criterion, as before.
+  refit's criterion, as before. A `te(x, z)` can therefore end with a smaller basis than before, and
+  its fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
+  3,000 rows, with no larger error against the truth.
 
 - **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
   They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
@@ -237,6 +239,14 @@
 
 - **`Model.used_device` is gone.** It was `False` in every fit.
 
+- **`compare_models` and `gam compare` give a tie to the smaller model.** A smooth that the data
+  switch off leaves two models with the same fit. Their AICs then differed only by where the
+  searches for the smoothing parameters had stopped, and that difference, often below 0.002, chose
+  the winner. A gap of up to `2 / n`, which is as closely as the searches resolve an AIC, is now a
+  tie: the model with fewer coefficients goes first, and `evidence_summary` says so. The result has
+  a new field `aic_resolution` with that limit. In Rust, `ComparisonCandidate` has a new field
+  `coefficients`.
+
 - **The gradient of the smoothing criterion no longer counts a penalized direction once too often.**
   With several penalties on the same coefficients, one form of the gradient used the assembled sum
   of the penalties. Beside a large smoothing parameter that sum loses weak directions, and each one
@@ -254,6 +264,9 @@
   once when the data file and the formula are swapped or when the folder given in `--out` does not
   exist; the missing folder used to show only after the fit. Code that compares message texts has to
   change. In Rust, `WorkflowError::FormulaDsl` has no `context` field any more.
+
+- **Two parts of the Rust crates that no fit called are gone**: the mixed-precision device solve
+  `gam_gpu::solver::cholesky_solve_only_gpu`, and `gam_linalg::gaussian_weighted_ridge_backward`.
 
 - **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
   The saved deviation block was checked again for every evaluated value, which took 94 % of the
@@ -1115,8 +1128,13 @@
   An interval can also become narrower, where the chosen parameter smooths less than most of those
   the data allow, so a corrected standard error can lie below the conditional one. For a response
   that is not Gaussian the average rests on the quadratic approximation of the likelihood at the fit.
-  Other survival and location-scale models, and fits too large for a dense covariance, keep the
-  first-order correction. The corrected AIC counts the first-order one everywhere.
+  The corrected AIC counts the first-order correction everywhere.
+
+  **Not covered yet:** other survival models, models with several predictors (location-scale,
+  flexible-link and marginal-slope models) and fits too large for a dense covariance keep the
+  first-order correction. Their intervals are still too narrow where the data hardly support a term.
+  In a Gaussian location-scale fit with thirty weak groups the 95 % intervals hold the truth in 88 %
+  of cases, and in 63 % where the group variance is estimated at zero, exactly as before.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:
@@ -1139,9 +1157,10 @@
   smoothing strengths per direction, one standard deviation of `log λ` to each side, and an
   unconstrained custom-family fit added the matching term `½ tr(V″ V_ρ)`. Both leave out the shift
   of the mean of `log λ` from its estimate, which is of the same order. The standard errors were
-  too wide, and without limit where `log λ` is poorly determined: in 32 of 232 simulated
-  flexible-link fits of 500 rows the corrected one was more than ten times the conditional one, and
-  with the new law none is twice as large. At the same smoothing strengths, a bound that is not
+  too wide, and without limit where `log λ` is poorly determined. Of 594 simulated flexible-link
+  fits of 500 rows, 237 had a corrected covariance, and in 30 of them a standard error was more than
+  ten times the conditional one. Now 593 have one, and the largest standard error is 1.35 times the
+  conditional one. At the same smoothing strengths, a bound that is not
   active no longer changes a standard error. Beside an active bound the wider law keeps the slope its
   density has at the mode, so the centre moves with the width. The predictor, the summary and the
   survival location-scale response moments read the same law. Constrained custom-family fits with a design
@@ -1158,13 +1177,12 @@
   the fit without the bound did in 89.9 %. The gap was in the tables whose group variance is
   estimated at zero, one in six, where they held it in 64 % of cases; in the others it was 95 %. The
   extra width had hidden it. With the average, on 200 tables of this kind, they hold the truth in
-  95.0 % of cases, with the bound and without it. The tables with a group variance of zero were not
-  counted separately again.
+  95.0 % of cases, with the bound and without it, and in 91 % where the group variance is estimated
+  at zero. Without the bound that was 65 % before, and with it 97 % at 1.8 times the width.
 
-  An increasing smooth with flat stretches still covers too little (gam#4633): with this change alone
-  its 95 % band held the truth in 80 % of cases, where the smooth without the constraint is at 95 %;
-  it was 81 % before. This was not measured again with the average. Of 400 increasing smooths, 9 had
-  no corrected interval before; with this change all have one.
+  An increasing smooth with flat stretches still covers too little (gam#4633): its 95 % band holds
+  the truth in 81 % of cases, as before, where the smooth without the constraint is at 95 %. Of 400
+  increasing smooths, 9 had no corrected interval before; now all have one.
 
 - **`curv()` recovers the sign of κ on data from its own kernel family, reports its range on the
   distance-kernel face when the profile reaches it, and certifies a κ̂ resting on a derived chart
