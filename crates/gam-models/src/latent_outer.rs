@@ -652,6 +652,7 @@ pub struct LatentOptimum {
     pub objective_value: f64,
 }
 
+#[derive(Debug)]
 pub enum LatentOptimizeError {
     Invalid(String),
     /// The terminal latent failed the certificate. No fit is built from it (SPEC
@@ -917,16 +918,15 @@ mod latent_reml_tests {
     fn circle_latent_optimize_recovers_the_circle_876() {
         let n_obs = 40;
         let (true_theta, problem) = circle_problem(n_obs);
-        let Ok(optimum) = optimize_gaussian_reml_latent(
+        let optimum = optimize_gaussian_reml_latent(
             problem,
             Array1::zeros(n_obs),
             "circle",
             LatentStart::Spectral,
             &trust_region(200),
             None,
-        ) else {
-            panic!("the circle latent optimize must certify");
-        };
+        )
+        .expect("the circle latent optimize must certify");
         assert!(optimum.stationarity.grad_t_norm_scaled <= optimum.stationarity.grad_tol);
         assert!(
             optimum.latent_t_std > 0.3,
@@ -972,16 +972,15 @@ mod latent_reml_tests {
         };
         assert!(stationarity.grad_t_norm_scaled > stationarity.grad_tol);
         assert_eq!(stationarity.iterations, 1);
-        let Ok(resumed) = optimize_gaussian_reml_latent(
+        let resumed = optimize_gaussian_reml_latent(
             circle_problem(n_obs).1,
             checkpoint_t,
             "circle",
             LatentStart::Caller,
             &trust_region(200),
             Some(stationarity.reference),
-        ) else {
-            panic!("the resumed circle latent optimize must certify");
-        };
+        )
+        .expect("the resumed circle latent optimize must certify");
         assert_eq!(
             resumed.stationarity.reference.to_bits(),
             stationarity.reference.to_bits()
