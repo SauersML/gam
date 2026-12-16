@@ -2881,10 +2881,10 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
                         smooth_penalty_idx, term_idx
                     ))
                 })?;
-            // With per-term block-local penalties, col_range already targets
-            // this specific term, so .local is p_k × p_k.
-            smooth_penalty.local.assign(penalty_local);
-            smooth_penalty.op = active_penalty.op.clone();
+            *smooth_penalty = gam_terms::smooth::BlockwisePenalty::from_active(
+                smooth_penalty.col_range.clone(),
+                active_penalty,
+            );
 
             let full_bp = self
                 .design
@@ -2896,10 +2896,10 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
                         full_penalty_idx, term_idx
                     ))
                 })?;
-            // With per-term block-local penalties, col_range already targets
-            // this specific term, so .local is p_k × p_k.
-            full_bp.local.assign(penalty_local);
-            full_bp.op = active_penalty.op.clone();
+            *full_bp = gam_terms::smooth::BlockwisePenalty::from_active(
+                full_bp.col_range.clone(),
+                active_penalty,
+            );
 
             self.design.smooth.nullspace_dims[smooth_penalty_idx] = active_penalty.nullity;
             self.design.nullspace_dims[full_penalty_idx] = active_penalty.nullity;

@@ -400,19 +400,7 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         // Offset the per-term block range from smooth-local to model-global.
         let offset_range =
             (bp_smooth.col_range.start + smooth_start)..(bp_smooth.col_range.end + smooth_start);
-        let bp = if let Some(factors) = localinfo.penalty.kronecker_factors.as_ref() {
-            BlockwisePenalty::kronecker(offset_range, bp_smooth.local.clone(), factors.clone())
-                .with_op(bp_smooth.op.clone())
-        } else if matches!(
-            localinfo.penalty.source,
-            PenaltySource::Other(ref s) if s.starts_with("RandomEffectRidge")
-        ) {
-            BlockwisePenalty::ridge(offset_range, 1.0)
-        } else {
-            BlockwisePenalty::new(offset_range, bp_smooth.local.clone())
-                .with_op(bp_smooth.op.clone())
-        };
-        penalties.push(bp);
+        penalties.push(BlockwisePenalty { col_range: offset_range, ..bp_smooth.clone() });
         nullspace_dims.push(ns);
         penaltyinfo.push(PenaltyBlockInfo {
             global_index,
@@ -2654,10 +2642,8 @@ fn apply_global_smooth_identifiability(
 
         for active_penalty in &local_active_penalties[idx] {
             let global_index = penalties_global.len();
-            penalties_global.push(BlockwisePenalty::new(
-                col_start..col_end,
-                active_penalty.matrix.clone(),
-            ));
+            penalties_global
+                .push(BlockwisePenalty::from_active(col_start..col_end, active_penalty));
             nullspace_dims_global.push(active_penalty.nullity);
             penaltyinfo_global.push(PenaltyBlockInfo {
                 global_index,
