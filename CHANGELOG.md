@@ -746,7 +746,7 @@
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected.
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
-  71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
+  76% to 87% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
 - **Binary marginal-slope fits with `linkwiggle()` are many times faster when the score's
   distribution is taken from the data** (gam#3290, gam#4564). Every row built derivatives of the

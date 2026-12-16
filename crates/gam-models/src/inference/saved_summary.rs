@@ -1405,8 +1405,8 @@ pub struct SummaryPayload {
 /// `flexible(base)` in `docs/families-and-links.md`.
 const FLEXIBLE_LINK_INTERVALS: &str = "The link of this fit is learned from the data, and its \
      intervals are less certain than stated in the tails. In simulations where the true link was \
-     not the base link, 95% intervals covered the truth 71% to 88% of the time for a true linear \
-     predictor beyond 1.5 in size, and 84% to 95% in between.";
+     not the base link, 95% intervals covered the truth 76% to 87% of the time for a true linear \
+     predictor beyond 1.5 in size, and 88% to 96% in between.";
 
 /// Every note the fit recorded, advisories first, then what is known about its intervals.
 fn summary_notes(model: &FittedModel) -> Vec<String> {
