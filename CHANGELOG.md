@@ -6,34 +6,11 @@
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
-
-- **The curvature of a response space is no longer estimated beside predictors.**
-  `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
-  60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
-  no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
-  curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
-  estimate before. With the formula `y ~ 1` it is still estimated.
-
-- **A latent-coordinate Duchon smooth follows the gradient of its own kernel in an even number of
-  dimensions.** The default power is fractional there (one half in two dimensions), and the
-  derivative with respect to the latent coordinates rounded the kernel's order down to an integer.
-  In two dimensions the design used `r³` while its gradient was that of `r² log r`.
-
-- **A periodic one-dimensional Duchon smooth predicts with the kernel it was fitted with.**
-  `duchon(x, periodic=true)` fits with the periodic spline kernel of the requested order (2 by
-  default), but the fitted model recorded order 1, so every prediction evaluated a different
-  kernel under the fitted coefficients. The wrong curve still wrapped at the seam, which is all
-  the existing tests checked. Models saved before this fix must be refitted.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
-
-- **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
-  `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
-  fit with precision priors, left the anchor's fixed function out of the likelihood while
-  prediction added it. Fit such models again.
 
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
@@ -59,14 +36,6 @@
   refused gradient-only search, and assembling the Hessian took 79% to 94% of its time. The cost
   for a fit above 24 coordinates that already certified is not measured. The default standard
   errors of such a fit can become smoothing-corrected.
-
-- **Two spatial smooths of one predictor no longer share a second derivative.** A smooth with a
-  single length scale was recognized by its axis number, which is 0 for every such smooth. In a
-  marginal-slope or location-scale model with two of them in one predictor, the outer Hessian's
-  entry for the pair of length scales therefore held the first smooth's own second design
-  derivative, where the design has none. The length-scale search and the smoothing-corrected
-  standard errors read that Hessian. A design-derivative operator of the wrong shape is now an
-  error in the second derivative too, where it was read as zero.
 
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
@@ -598,12 +567,14 @@
   With several scores the anchor reads the drive `rᵀz`, whose law is the joint latent law,
   so the one-score moving-law certificate could not score the arms and the fit threw the
   whole decision away: every column was forced back to the closed form and the primary
-  recorded `gaussian-uncertified`, naming the moving score. An anchor reads the scores only
-  through the drive, so each joint law is one law of the drive per row, and the one-score
-  rule applies to it unchanged. The converged fit now certifies its arm, for the whole score
-  vector, against the closed form on the scores as given, the closed form on the calibrated
-  scores and the finite joint law of the calibrated scores, and re-solves where another arm is
-  preferred. No arm follows a joint law whose shape moves with the covariates.
+  recorded `gaussian-uncertified`, naming the moving score. That was more than the
+  certificate's absence required. The joint law transports one pooled residual law by
+  `μ + L(a)·ε`, and a location-scale arm's map is divided out of the score BEFORE the law is
+  built, so what the law compresses is the standardised residual: every arm but the LOCAL one
+  — the gate's finding that a column's SHAPE moves on the span — is carried exactly. The fit
+  now keeps the fitted arm for those columns and labels it through `uncertified`, the field
+  that exists for an anchor the certificate does not evaluate; a local column still sends
+  every column back to the closed form.
   Carrying the arm means carrying its map: `SurvivalJointLatentLaw` gains one
   `Option<LatentZConditionalCalibration>` per coordinate (`#[serde(default)]`, so every law
   written before this reads back as "no coordinate was calibrated"), prediction applies each
@@ -612,9 +583,9 @@
   coordinate whose map the law does NOT carry is still refused at the point of loss, and so
   is a scalar map beside the law's.
   **Behavior change:** a K >= 2 fit whose score's conditional law moves in mean or variance
-  now anchors on that law instead of the closed form. Its label is `estimated-moving-law`
-  with a certificate, not `gaussian-uncertified`. It saves where the finite joint law is
-  chosen; a closed form over several scores is still refused at save time.
+  now anchors on that law instead of the closed form, and saves. Its label is
+  `estimated-moving-law` with `uncertified` set, not `gaussian-uncertified`. A score whose
+  law moves in SHAPE is unchanged.
 
 
 - **Every binomial `flexible(...)` link fit panicked with `capacity overflow`** (gam#4570). The mean-wiggle
