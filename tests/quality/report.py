@@ -13,7 +13,8 @@ says what the run adds to that list:
        be compared with this one.
 
 With an earlier run at hand, the report opens with the checks that started to fail,
-those that stopped, and the numbers that got worse without crossing a limit.
+those that stopped, and the numbers that got worse without crossing a limit. A
+case that broke off has failed every check that it did not reach.
 """
 
 from __future__ import annotations
@@ -24,6 +25,9 @@ from pathlib import Path
 from typing import Any
 
 from scipy.stats import binomtest
+
+
+ENDED = "ran to its end"
 
 
 def worsened(run: dict[str, Any], earlier: dict[str, Any]) -> list[str]:
@@ -37,7 +41,7 @@ def worsened(run: dict[str, Any], earlier: dict[str, Any]) -> list[str]:
         found = {}
         for case in one["cases"]:
             for r in case["records"]:
-                key = (case["case"].split("::", 1)[-1], r["metric"], r.get("tool", ""), 0.2 if r.get("most") else 0.05)
+                key = (case["case"].split("::", 1)[-1], r["metric"], r["tool"], 0.2 if r.get("most") else 0.05)
                 if r["kind"] == "versus":
                     found[key] = r["log_ratio"]
                 elif r["most"]:
@@ -52,11 +56,12 @@ def worsened(run: dict[str, Any], earlier: dict[str, Any]) -> list[str]:
 
 
 def verdicts(run: dict[str, Any]) -> dict[tuple[str, str], bool]:
-    """What passed: every case as a whole, under the name "", and each of its checks."""
+    """What passed: every case as a whole, under the name "", whether it ran to its end, and each of its checks."""
     found = {}
     for case in run["cases"]:
         name = case["case"].split("::", 1)[-1]
         found[name, ""] = case["outcome"] == "passed"
+        found[name, ENDED] = case["ended"]
         for r in case["records"]:
             key = name, f"{r['metric']} against {r['tool']}" if r["kind"] == "versus" else r["metric"]
             found[key] = r["ok"] and found.get(key, True)
@@ -65,9 +70,16 @@ def verdicts(run: dict[str, Any]) -> dict[tuple[str, str], bool]:
 
 def changed(now: dict[tuple[str, str], bool], then: dict[tuple[str, str], bool], *, to: bool) -> list[str]:
     """What is `to` now and was not before. A new case that fails counts, a new check of a case that failed before does not."""
+    now = now | {key: False for key in then if key not in now and not now.get((key[0], ENDED), True)}
     keys = [key for key, ok in now.items() if ok == to and then.get(key, not key[1] or to) != to]
     whole = {name for name, check in keys if not check}
     return sorted(whole) + [f"{name}: {check}" for name, check in keys if check and name not in whole]
+
+
+def dropped(now: dict[tuple[str, str], bool], then: dict[tuple[str, str], bool]) -> list[str]:
+    """What the earlier run measured and the suite no longer asks for."""
+    gone = [f"{name}: {check}" if (name, "") in now else name for name, check in then if (name, check) not in now and now.get((name, ENDED), True)]
+    return list(dict.fromkeys(gone))
 
 
 def report(run: dict[str, Any], earlier: dict[str, Any] | None = None) -> tuple[list[str], int]:
@@ -90,6 +102,9 @@ def report(run: dict[str, Any], earlier: dict[str, Any] | None = None) -> tuple[
             ("Stopped failing", changed(now, then, to=True)),
         ):
             lines.append(f"{what} since the engine of {earlier['engine'] or 'an unknown commit'}: {', '.join(names) or 'none'}.\n")
+        gone = dropped(now, then)
+        if gone:
+            lines.append(f"{len(gone)} cases or checks of that run are not in this one: {', '.join(gone[:20])}{', ...' if len(gone) > 20 else ''}.\n")
         lines.append(f"Got worse, also among the failing: {', '.join(worsened(run, earlier)) or 'none'}.\n")
     lines.append(f"{len(cases)} cases, {len(failed)} failed, {run['seconds']:.0f} s. Engine built from {run['engine'] or 'an unknown commit'}.")
     versus = [(case["case"].split("::", 1)[-1], r) for case in cases for r in case["records"] if r["kind"] == "versus"]

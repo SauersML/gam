@@ -6,8 +6,9 @@ that to true, so a run that was killed cannot be read as a pass. A skipped case
 counts as a failure, and so does a case that recorded no measurement.
 
 Each failure also says whether it is gam's: a missed limit, an error gam raised,
-an invalid prediction, or a worker that died. Anything else (a missing package, a reference tool that
-fails, a mistake in the case) means that nothing was measured.
+an invalid prediction, or a worker that died. Anything else (a missing package, a
+reference tool that fails, a mistake in the case) means that nothing was measured.
+A case that broke off is marked, because the checks after that point are missing.
 """
 
 from __future__ import annotations
@@ -40,16 +41,20 @@ def quality(request: pytest.FixtureRequest) -> Generator[Quality, None, None]:
 def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> Generator[None, Any, Any]:
     measured = pyfuncitem.funcargs.get("quality")
     assert isinstance(measured, Quality), "a quality case takes the `quality` fixture"
+    ended = False
     try:
         result = yield
+        ended = True
         measured.finish()
     except Exception as error:
         package = Path(gamfit.__file__).parent
         raised_by_gam = isinstance(error, InvalidPrediction) or type(error).__module__.startswith("gamfit") or any(
             package in Path(frame.filename).parents for frame in traceback.extract_tb(error.__traceback__)
         )
-        pyfuncitem.user_properties.append(("gam_failed", raised_by_gam or bool(measured.failures)))
+        pyfuncitem.user_properties.append(("gam_failed", raised_by_gam or (ended and bool(measured.failures))))
         raise
+    finally:
+        pyfuncitem.user_properties.append(("ended", ended))
     return result
 
 
@@ -89,7 +94,8 @@ class _Account:
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         case = self.cases.setdefault(
-            report.nodeid, {"outcome": "passed", "finished": False, "gam_failed": False, "seconds": 0.0, "message": "", "records": []}
+            report.nodeid,
+            {"outcome": "passed", "finished": False, "ended": False, "gam_failed": False, "seconds": 0.0, "message": "", "records": []},
         )
         case["seconds"] = round(case["seconds"] + report.duration, 2)
         if report.outcome != "passed":
@@ -104,8 +110,8 @@ class _Account:
             for name, value in report.user_properties:
                 if name == "quality":
                     case["records"] = json.loads(str(value))
-                elif name == "gam_failed":
-                    case["gam_failed"] = bool(value)
+                elif name in ("gam_failed", "ended"):
+                    case[name] = bool(value)
         self.write(complete=False)
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:

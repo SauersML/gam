@@ -204,12 +204,17 @@ class Quality:
     records: list[dict[str, Any]] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
 
+    def record(self, kind: str, metric: str, ok: bool, tool: str = "", **numbers: Any) -> None:
+        """Runs are compared by these names, so a second check of the same name would hide behind the first."""
+        assert all((metric, tool) != (r["metric"], r["tool"]) for r in self.records), f"two checks are called {metric!r}"
+        self.records.append({"kind": kind, "metric": metric, "tool": tool, "ok": ok, **numbers})
+
     def bar(self, metric: str, value: float, *, most: float | None = None, least: float | None = None) -> None:
         """An absolute requirement on gam alone, such as error against the truth."""
         assert (most is None) != (least is None), "give exactly one of most= and least="
         value = float(value)
         ok = bool(math.isfinite(value) and (value <= most if most is not None else value >= least))  # type: ignore[operator]
-        self.records.append({"kind": "bar", "metric": metric, "gam": value, "most": most, "least": least, "ok": ok})
+        self.record("bar", metric, ok, gam=value, most=most, least=least)
         if not ok:
             limit = f"at most {most:.6g}" if most is not None else f"at least {least:.6g}"
             self.failures.append(f"{metric} = {value:.6g}, required {limit}")
@@ -262,20 +267,18 @@ class Quality:
         lower = mean - float(stats.t.ppf(RESOLVED_LEVEL, n - 1)) * sem if n > 1 else -math.inf
         beyond, resolved = mean > math.log(ceiling), lower > math.log(MATERIAL)
         ok = not (beyond or resolved)
-        self.records.append(
-            {
-                "kind": "versus",
-                "tool": tool,
-                "metric": metric,
-                "gam": a.tolist(),
-                "reference": b.tolist(),
-                "scale": scale,
-                "log_ratio": mean,
-                "sem": None if n == 1 else sem,
-                "gam_wins": int(np.sum(effect < 0)),
-                "splits": n,
-                "ok": bool(ok),
-            }
+        self.record(
+            "versus",
+            metric,
+            bool(ok),
+            tool,
+            gam=a.tolist(),
+            reference=b.tolist(),
+            scale=scale,
+            log_ratio=mean,
+            sem=None if n == 1 else sem,
+            gam_wins=int(np.sum(effect < 0)),
+            splits=n,
         )
         if not ok:
             why = f"above the ceiling {math.log(ceiling):.4f}" if beyond else "a resolved loss"
