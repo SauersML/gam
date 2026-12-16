@@ -3607,7 +3607,6 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         &inputs.external_opts,
         &resolvedspec,
         &best.design,
-        family,
         &fit_opts,
         &spatial_terms,
         &seed.dims_per_term,
