@@ -374,7 +374,7 @@ impl PenaltyCoordinate {
     /// `zᵀ S_k z`.
     ///
     /// This keeps `dim()` equal to the reduced `beta.len()`, which
-    /// `InnerSolutionBuilder::build` asserts.
+    /// `InnerAssembly::build` asserts.
     pub fn project_into_subspace(&self, z: &Array2<f64>, face_point: ArrayView1<'_, f64>) -> Self {
         assert_eq!(
             z.nrows(),

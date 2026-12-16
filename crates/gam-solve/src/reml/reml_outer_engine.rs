@@ -32,7 +32,7 @@
 //! - `penalty_coordinate`: the penalty-logdet derivative coordinates
 //!   ([`PenaltyCoordinate`], [`PenaltySubspaceTrace`]) and the constrained /
 //!   KKT-residual subspace kernels.
-//! - `inner_solution`: the converged inner state [`InnerSolution`], its builder,
+//! - `inner_solution`: the converged inner state [`InnerSolution`],
 //!   dispersion handling, [`EvalMode`], and [`RemlLamlResult`].
 //! - `outer_entry_helpers`: the per-coordinate outer gradient / Hessian entry
 //!   helpers and the tangent-projected evaluation path.

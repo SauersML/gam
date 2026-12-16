@@ -6,14 +6,14 @@
 //! The original failure was a hard panic inside the REML inner-solution builder:
 //!
 //! ```text
-//! InnerSolutionBuilder: penalty coordinate 0 has dimension 2 but beta length is 1
+//! InnerAssembly: penalty coordinate 0 has dimension 2 but beta length is 1
 //! ```
 //!
 //! When the linear-inequality active set is non-empty, the inner solve and the
 //! penalized Hessian are reduced to the free subspace `β = z β_f` of dimension
 //! `p − active_set_size`. The Hessian operator and the penalty log-determinant
 //! root were projected onto that subspace, but the penalty *coordinates* fed to
-//! `InnerSolutionBuilder::build` kept their full pre-reduction width, so the
+//! `InnerAssembly::build` kept their full pre-reduction width, so the
 //! `coord.dim() == beta.len()` invariant fired. The fix projects each penalty
 //! coordinate onto the same free basis (`R_k → R_k z`) so the dimensions move
 //! in lockstep.
