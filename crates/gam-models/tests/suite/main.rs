@@ -29,6 +29,7 @@ mod multinomial_predict_factor_levels;
 mod multinomial_predictive_ratio_2612;
 mod multinomial_separation_arming_2612;
 mod negbin_theta_joint_certificate_3349;
+mod noiseless_fits;
 mod null_rail_outer_certify;
 mod offset_shift;
 mod poisson_chicago_like_refinement_3425;
