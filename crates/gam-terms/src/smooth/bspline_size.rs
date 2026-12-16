@@ -29,9 +29,23 @@ pub struct WorkingData<'a> {
     pub scale: Option<f64>,
 }
 
+impl WorkingData<'_> {
+    /// Whether the weighted sum of squares `misfit` is at most a millionth of the
+    /// response's own: the curve is then missed by a thousandth of its spread.
+    ///
+    /// The evidence sets no such limit. Without noise every larger basis is
+    /// better, down to rounding, and nobody sees the difference.
+    pub fn is_met_by(&self, misfit: f64) -> bool {
+        let mean = self.weights.dot(&self.response) / self.weights.sum();
+        let rows = self.weights.iter().zip(&self.response);
+        misfit <= 1e-6 * rows.map(|(weight, y)| weight * (y - mean).powi(2)).sum::<f64>()
+    }
+}
+
 /// The internal knots `basis` needs for `data`, at least those it has: the
-/// smallest size of its nested chain, up to `limit`, whose evidence no other
-/// size betters by more than its criterion resolves.
+/// smallest size of its nested chain, up to `limit`, that meets the data
+/// ([`WorkingData::is_met_by`]) or whose evidence no other size betters by more
+/// than its criterion resolves.
 ///
 /// `None` for a basis this score does not cover: it needs one automatically
 /// sized open B-spline of one column under `∫(f″)²`, with no end fixed at a value
@@ -71,13 +85,16 @@ pub fn needed_internal_knots(
         .map(|&size| {
             let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
             let model = SizeModel::new(&x, &data, &knots, spec.degree, &ends);
-            Ok(model.best_evidence().map(|value| (value, model.resolution())))
+            let best = model.best_evidence();
+            Ok(best.map(|best| (best.value, model.resolution(), data.is_met_by(best.misfit))))
         })
         .collect::<Result<Vec<_>, BasisError>>()?;
     // The first size without a finite evidence ends the chain.
     let scored = || optima.iter().map_while(|&optimum| optimum);
-    let bar = scored().map(|(value, resolution)| value + resolution).fold(f64::INFINITY, f64::min);
-    let needed = scored().position(|(value, _)| value <= bar).map_or(sizes[0], |at| sizes[at]);
+    let bars = scored().map(|(value, resolution, _)| value + resolution);
+    let bar = bars.fold(f64::INFINITY, f64::min);
+    let enough = |(value, _, met): (f64, f64, bool)| met || value <= bar;
+    let needed = scored().position(enough).map_or(sizes[0], |at| sizes[at]);
     Ok(Some(needed))
 }
 
@@ -301,6 +318,7 @@ struct SizeModel {
 
 /// The evidence of one size at one `ρ = ln λ`, with the quantities whose
 /// monotonicity in `ρ` bounds its slope between two points.
+#[derive(Clone, Copy)]
 struct Evidence {
     rho: f64,
     /// The negative log restricted likelihood, up to a constant all sizes
@@ -312,6 +330,8 @@ struct Evidence {
     roughness: f64,
     /// `φ`: fixed, or profiled and then increasing in `ρ`.
     scale: f64,
+    /// The weighted squares the curve leaves, with those of its penalty.
+    misfit: f64,
 }
 
 impl SizeModel {
@@ -428,6 +448,7 @@ impl SizeModel {
                 })
                 .sum(),
             scale,
+            misfit,
         })
     }
 
@@ -436,11 +457,11 @@ impl SizeModel {
         0.5 / self.observations
     }
 
-    /// The least value over `ρ`, to within the resolution. The monotone parts of
-    /// the slope `½[λβ̂ᵀSβ̂/φ + tr((G + λS)⁻¹λS) − rank S]` bound it on a cell from
-    /// the cell's two ends, so a cell is dropped once it provably holds nothing
-    /// better and halved otherwise.
-    fn best_evidence(&self) -> Option<f64> {
+    /// The evidence at its least value over `ρ`, to within the resolution. The
+    /// monotone parts of the slope `½[λβ̂ᵀSβ̂/φ + tr((G + λS)⁻¹λS) − rank S]` bound
+    /// it on a cell from the cell's two ends, so a cell is dropped once it provably
+    /// holds nothing better and halved otherwise.
+    fn best_evidence(&self) -> Option<Evidence> {
         let penalty_rank = (self.seen.rhs.len() - self.lines) as f64;
         let slope = |lambda_at: &Evidence, curve_at: &Evidence, trace_at: &Evidence| {
             0.5 * (lambda_at.rho.exp() * curve_at.roughness / curve_at.scale + trace_at.penalized
@@ -473,7 +494,7 @@ impl SizeModel {
             }
             cells = halves;
         }
-        Some(points[best].value)
+        Some(points[best])
     }
 }
 
@@ -628,18 +649,13 @@ mod tests {
             let scanned = (0..=4000)
                 .filter_map(|i| model.evidence(low + (high - low) * f64::from(i) / 4000.0))
                 .fold(f64::INFINITY, |least, point| least.min(point.value));
-            let found = model.best_evidence().expect("a scale");
+            let found = model.best_evidence().expect("a scale").value;
             assert!(found <= scanned + 0.5 / 400.0, "frequency {frequency}: {found} above {scanned}");
         }
     }
 
-    /// 200 cycles over the range in noise of a third of their power: no size below
-    /// two knots per cycle shows a gain, and the line's evidence there has to stay
-    /// exact for the search to get past them. The second time one far row
-    /// stretches the range, and most functions of every size see nothing.
-    #[test]
-    fn a_tone_far_beyond_the_first_size_is_found() {
-        let basis = SmoothBasisSpec::BSpline1D {
+    fn uniform_basis() -> SmoothBasisSpec {
+        SmoothBasisSpec::BSpline1D {
             feature_col: 0,
             spec: BSplineBasisSpec {
                 degree: DEGREE,
@@ -654,7 +670,29 @@ mod tests {
                 boundary: OneDimensionalBoundary::Open,
                 boundary_conditions: Default::default(),
             },
-        };
+        }
+    }
+
+    /// Cubic splines with spacing `h` miss `sin ωx` by about `1.4(ωh/2π)⁴` of its
+    /// size: 1.4 % at 19 internal knots, 0.09 % at 39 and 0.006 % at 79. Every
+    /// larger size has a better evidence still, up to the limit.
+    #[test]
+    fn a_curve_without_noise_stops_at_a_thousandth_of_its_spread() {
+        let x = covariate(400);
+        let (response, weights) = (x.mapv(|x| (40.0 * x).sin()), Array1::ones(x.len()));
+        let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
+        let values = x.view().insert_axis(Axis(1));
+        let needed = needed_internal_knots(&uniform_basis(), values, 350, &data);
+        let needed = needed.expect("a valid basis");
+        assert!(needed.is_some_and(|needed| [39, 79].contains(&needed)), "{needed:?}");
+    }
+
+    /// 200 cycles over the range in noise of a third of their power: no size below
+    /// two knots per cycle shows a gain, and the line's evidence there has to stay
+    /// exact for the search to get past them. The second time one far row
+    /// stretches the range, and most functions of every size see nothing.
+    #[test]
+    fn a_tone_far_beyond_the_first_size_is_found() {
         let noise = |i: usize| (0.618_033_988_749_895 * (i * i) as f64).fract();
         for range in [1.0, 10.0] {
             let mut x = covariate(6000);
@@ -667,7 +705,8 @@ mod tests {
             let data =
                 WorkingData { response: response.view(), weights: weights.view(), scale: None };
             let values = x.view().insert_axis(Axis(1));
-            let needed = needed_internal_knots(&basis, values, 700, &data).expect("a valid basis");
+            let needed = needed_internal_knots(&uniform_basis(), values, 700, &data);
+            let needed = needed.expect("a valid basis");
             assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
         }
     }

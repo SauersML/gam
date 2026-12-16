@@ -16,7 +16,9 @@
   the next size would have the better criterion, with free, flat (`bc=clamped`) or fixed
   (`bc=anchored`) ends, and a `te(x, z)` splits a margin only when the
   residuals follow the columns this would add. Whether a larger basis is kept is decided by the
-  refit's criterion, as before. A `te(x, z)` can therefore end with a smaller basis than before, and
+  refit's criterion, as before. No smooth is refitted once it misses its own curve by less than a
+  thousandth of the curve's spread; data without noise used to be refitted up to the largest basis
+  that fits in memory. A `te(x, z)` can therefore end with a smaller basis than before, and
   its fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
   3,000 rows, with no larger error against the truth.
 
