@@ -3029,8 +3029,6 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
         return Ok(AnisoBasisPsiDerivatives {
             design_first: Vec::new(),
             design_second_diag: Vec::new(),
-            design_second_cross: Vec::new(),
-            design_second_cross_pairs: Vec::new(),
             penalties_first: vec![Vec::new(); dim],
             penalties_second_diag: vec![Vec::new(); dim],
             penalties_cross_pairs: Vec::new(),
@@ -3215,8 +3213,6 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
         return Ok(AnisoBasisPsiDerivatives {
             design_first: Vec::new(),
             design_second_diag: Vec::new(),
-            design_second_cross: Vec::new(),
-            design_second_cross_pairs: Vec::new(),
             penalties_first: vec![Vec::new(); dim],
             penalties_second_diag: vec![Vec::new(); dim],
             penalties_cross_pairs: Vec::new(),
@@ -3235,8 +3231,6 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
     Ok(AnisoBasisPsiDerivatives {
         design_first,
         design_second_diag,
-        design_second_cross: Vec::new(),
-        design_second_cross_pairs: Vec::new(),
         penalties_first: vec![Vec::new(); dim],
         penalties_second_diag: vec![Vec::new(); dim],
         penalties_cross_pairs: Vec::new(),

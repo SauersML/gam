@@ -4553,7 +4553,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             .design_first
             .iter_mut()
             .chain(aniso_result.design_second_diag.iter_mut())
-            .chain(aniso_result.design_second_cross.iter_mut())
         {
             if matrix.nrows() > 0 {
                 projector
@@ -4618,17 +4617,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                     continue;
                 }
                 cd.push((b, Array2::<f64>::zeros((0, 0))));
-            }
-            cd
-        } else if !aniso_result.design_second_cross.is_empty() {
-            let mut cd = Vec::new();
-            for (cross_idx, &(pa, pb)) in aniso_result.design_second_cross_pairs.iter().enumerate()
-            {
-                if pa == a {
-                    cd.push((pb, aniso_result.design_second_cross[cross_idx].clone()));
-                } else if pb == a {
-                    cd.push((pa, aniso_result.design_second_cross[cross_idx].clone()));
-                }
             }
             cd
         } else {

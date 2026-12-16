@@ -2525,18 +2525,15 @@ pub struct BasisPsiDerivativeBundle {
 /// d diagonal second derivatives, and d*(d-1)/2 cross second derivatives.
 ///
 /// The cross second derivative d2 phi/(d psi_a d psi_b) = t * s_a * s_b (a != b)
-/// is rank-1, so we store the t_values and s_components vectors rather
-/// than materializing d^2 matrices.
+/// is rank-1, so `implicit_operator` stores the t_values and s_components
+/// vectors rather than d^2 matrices. A bundle without that operator has no
+/// mixed design derivative: at most one of its axes moves the design.
 #[derive(Clone)]
 pub struct AnisoBasisPsiDerivatives {
     /// d matrices, each (n x p_smooth): dX/d psi_a.
     pub design_first: Vec<Array2<f64>>,
     /// d matrices, each (n x p_smooth): d2X/d psi_a^2 (diagonal second derivatives).
     pub design_second_diag: Vec<Array2<f64>>,
-    /// Cross second derivatives d2X/(d psi_a d psi_b) for a < b.
-    pub design_second_cross: Vec<Array2<f64>>,
-    /// Axis-pair indices corresponding to `design_second_cross`.
-    pub design_second_cross_pairs: Vec<(usize, usize)>,
     /// d x num_penalties: dS_m/d psi_a for each axis a and penalty m.
     pub penalties_first: Vec<Vec<Array2<f64>>>,
     /// d x num_penalties: d2S_m/d psi_a^2 for each axis a and penalty m.
@@ -2616,7 +2613,6 @@ impl AnisoBasisPsiDerivatives {
             .design_first
             .iter_mut()
             .chain(self.design_second_diag.iter_mut())
-            .chain(self.design_second_cross.iter_mut())
         {
             if matrix.ncols() != q.nrows() {
                 return Ok(None);
