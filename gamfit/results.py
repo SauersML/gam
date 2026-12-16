@@ -7,39 +7,21 @@ These are produced by :func:`gamfit.fit` and the methods of
 
 from __future__ import annotations
 
-from ._diagnostics import (
-    Diagnostics,
-)
+from ._diagnostics import Diagnostics
 from ._model import (
     AffineDesign,
     CompetingRisksCIF,
     CompetingRisksPrediction,
-    MultinomialPrediction,
     SurvivalPrediction,
     TermBlock,
 )
-from ._sampling import (
-    PosteriorPredictive,
-    PosteriorSamples,
-    SamplingConfig,
-)
-from ._partial_effect import (
-    AxisLevels,
-    PartialEffect,
-)
-from ._tables import (
-    PredictionResult,
-)
-from ._schema import (
-    SchemaCheck,
-    SchemaIssue,
-)
-from ._summary import (
-    Summary,
-)
-from ._validation import (
-    FormulaValidation,
-)
+from ._multinomial import MultinomialPrediction
+from ._partial_effect import AxisLevels, PartialEffect
+from ._sampling import PosteriorPredictive, PosteriorSamples, SamplingConfig
+from ._schema import SchemaCheck, SchemaIssue
+from ._summary import Summary
+from ._tables import PredictionResult
+from ._validation import FormulaValidation
 
 __all__ = [
     "AffineDesign",

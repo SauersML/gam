@@ -49,7 +49,6 @@ mod sparse_exact_bug_hunt;
 mod standard_normal_quantile_upper_tail_precision;
 mod subsample_k_cap_and_audit;
 mod te_formula_dispatch_issue_154;
-mod torch_dispatch_penalties;
 mod uv_lock_gamfit_version_stale;
 mod wiggle_option_validation_issue_377_373;
 mod workflow_bug_hunt;

@@ -103,9 +103,7 @@
 //! have finite support or use a certified tail when one is available. The
 //! numerical engine encloses unresolved candidates conservatively, including
 //! the full support if a tail cannot be certified. Gamma is continuous and
-//! is walked with certified refits and conservative bounds. The
-//! predict route and the Python `glm_full_conformal` instrument both call
-//! that one engine.
+//! is walked with certified refits and conservative bounds.
 //!
 //! # Layer 3: the honest map (see [`honest`])
 //!
