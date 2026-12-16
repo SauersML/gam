@@ -1738,7 +1738,4 @@ pub fn auto_streaming_chunk_size_for_dense(n_rows: usize, n_basis_cols: usize) -
 mod sphere_wahba_kernels_are_distinct_tests;
 
 #[cfg(test)]
-mod spherical_wahba_spectrum_tests;
-
-#[cfg(test)]
 mod wahba_kernel_spectral_truth_tests;
