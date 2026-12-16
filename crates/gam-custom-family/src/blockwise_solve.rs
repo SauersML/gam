@@ -482,12 +482,12 @@ pub(crate) fn assemble_joint_linear_constraints(
 /// hyperplane. The multipliers are the projection of `∇E` onto the cone the rows generate.
 ///
 /// `rows` are the tight face's rows over the joint coefficients, at any row scale, and
-/// `gradient` is `∇E(β̂)`. `None` where the projection cannot be certified, which is a refusal
-/// and not an empty face.
+/// `gradient` is `∇E(β̂)`. The result lists each row with its multiplier. `None` where the
+/// projection cannot be certified, which is a refusal and not an empty face.
 pub(crate) fn positive_multiplier_face(
     rows: &Array2<f64>,
     gradient: &Array1<f64>,
-) -> Option<Vec<usize>> {
+) -> Option<Vec<(usize, f64)>> {
     let (m, p) = (rows.nrows(), rows.ncols());
     if m == 0 || p != gradient.len() || rows.iter().chain(gradient.iter()).any(|v| !v.is_finite()) {
         return None;
@@ -495,7 +495,7 @@ pub(crate) fn positive_multiplier_face(
     let norms: Vec<f64> = (0..m)
         .map(|row| rows.row(row).dot(&rows.row(row)).sqrt())
         .collect();
-    let (multipliers, _) = gam_solve::active_set::nonnegative_cone_projection_by_rows(
+    let (mut face, _) = gam_solve::active_set::nonnegative_cone_projection_by_rows(
         &norms,
         gradient,
         |candidate| Some(rows.dot(candidate)),
@@ -510,9 +510,8 @@ pub(crate) fn positive_multiplier_face(
             Some(gathered)
         },
     )?;
-    let mut face: Vec<usize> = multipliers.into_iter().map(|(row, _)| row).collect();
-    face.sort_unstable();
-    face.dedup();
+    face.sort_unstable_by_key(|&(row, _)| row);
+    face.dedup_by_key(|&mut (row, _)| row);
     Some(face)
 }
 

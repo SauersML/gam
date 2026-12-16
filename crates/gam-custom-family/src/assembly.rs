@@ -846,6 +846,9 @@ pub struct BlockwiseInnerResult {
     /// constraint-aware kernel `K_T = K_S − K_S Aᵀ (A K_S Aᵀ)⁻¹ A K_S`
     /// for per-coordinate mode responses `v_k = ∂β/∂ρ_k`.
     pub active_constraints: Option<Arc<ActiveLinearConstraintBlock>>,
+    /// The way past a wall too low for a Laplace approximation at this mode, over the stacked
+    /// coefficients ([`crate::face_model::FaceModel::past_low_wall`]).
+    pub(crate) past_wall: Option<Array1<f64>>,
     /// The constrained Laplace normalizer's inputs at this mode (gam#2765); `None` when the family
     /// declares no linear constraint.
     pub(crate) cone_normalizer: Option<Arc<gam_solve::estimate::reml::reml_outer_engine::ConeNormalizerInput>>,

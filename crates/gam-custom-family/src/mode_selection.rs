@@ -12,7 +12,9 @@
 //! iterates the search accepted before. So `V(θ)` has one value unless an incumbent reaches a mode
 //! below all of them. One more start lies past the saddle of the mode they give, where that saddle
 //! is nearly at the mode ([`fold_crossing_seed`]): a search that follows a mode into its fold
-//! prices `½log σ` without bound, at a θ that no longer moves (gam#3209, gam#3005).
+//! prices `½log σ` without bound, at a θ that no longer moves (gam#3209, gam#3005). A mode pressed
+//! against a wall too low for a Laplace approximation has no price, so the start past that wall
+//! ([`crate::face_model::FaceModel::past_low_wall`]) comes before the price.
 //!
 //! On one measured fit the anchored start's branch had `f = 2356.81` and the caller's seed's
 //! `f = 2330.28` at the same ρ. A search that carried only the first ran into its fold and ended
@@ -133,7 +135,7 @@ pub(crate) struct PublishedMode {
 /// that cannot be priced refuses the evaluation, since a higher mode in its place would change the
 /// criterion.
 ///
-/// The crossing repeats until the start past the published mode's saddle leads nowhere lower. An
+/// The crossing repeats until no start past the published mode's wall or saddle leads lower. An
 /// evaluation that begins at the published mode therefore publishes it again, and the criterion
 /// does not change when a search returns to a θ it has seen.
 pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
@@ -184,7 +186,7 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
             }
         }
     }
-    let Some((mut start, inner)) = lowest else {
+    let Some((mut start, mut inner)) = lowest else {
         return Err(no_certified_mode(refusals));
     };
     let mut agreement = if objectives.len() == 1 {
@@ -195,28 +197,39 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
             .all(|other| other.is_some_and(|other| !inner.objective.resolvably_below(&other)))
             .then(|| StartAgreement::renewed(walk.and_then(|walk| walk.agreement)))
     };
-    let mut evaluation = price(inner)?;
-    while inner_objective_may_have_several_modes(family)
-        && let Some(seed) = fold_crossing_seed(rho, &evaluation)
-    {
+    let mut lower_from = |seed: Option<ConstrainedWarmStart>, held: PenalizedObjective| {
+        let seed = seed.filter(|_| inner_objective_may_have_several_modes(family))?;
         let inner = match certify(Some(&seed)) {
             Ok(inner) => inner,
             Err(refusal) => {
-                log::debug!("[mode selection] no mode past the saddle at rho={rho:.6e}: {refusal}");
-                break;
+                log::debug!("[mode selection] none past the barrier at rho={rho:.6e}: {refusal}");
+                return None;
             }
         };
-        let objective = inner.objective;
-        let lower = objective.resolvably_below(&evaluation.inner.objective);
-        objectives.push(Some(objective));
+        objectives.push(Some(inner.objective));
         refusals.push(None);
-        if !lower {
-            break;
+        if !inner.objective.resolvably_below(&held) {
+            return None;
         }
         start = objectives.len() - 1;
         agreement = None;
-        evaluation = price(inner)?;
-    }
+        Some(inner)
+    };
+    let mut evaluation = loop {
+        let past_wall = inner
+            .past_wall
+            .as_ref()
+            .and_then(|way| displaced_start(rho, &inner.block_states, way));
+        if let Some(lower) = lower_from(past_wall, inner.objective) {
+            inner = lower;
+            continue;
+        }
+        let priced = price(inner)?;
+        match lower_from(fold_crossing_seed(rho, &priced), priced.inner.objective) {
+            Some(lower) => inner = lower,
+            None => break priced,
+        }
+    };
     evaluation.warm_start.agreement = agreement;
     let published = evaluation.inner.objective;
     evaluation.incumbent_mode_excess = objectives[carried]
@@ -269,11 +282,6 @@ fn no_certified_mode(refusals: Vec<Option<CustomFamilyError>>) -> CustomFamilyEr
 /// the neighbouring basin where one exists and returns to `β̂` where it does not. At a saddle-node
 /// fold the vanishing minimum and the saddle coincide, and the mountain-pass inequality then puts
 /// the rival basin strictly below, which is why a probe is worth a solve there and nowhere else.
-///
-/// The displacement is in the stacked coefficient frame the mode-response operator acts on, so it
-/// is split across the blocks by their own widths, and a displacement of any other length names no
-/// start. The probe carries NO active set: it is aimed at another basin, and this mode's active
-/// constraints are this basin's.
 pub(crate) fn fold_crossing_seed(
     rho_current: &Array1<f64>,
     published: &OuterObjectiveEvalResult,
@@ -282,19 +290,25 @@ pub(crate) fn fold_crossing_seed(
     if !fold.barrier_is_below_its_own_correction() {
         return None;
     }
-    let displacement = fold.saddle_crossing_displacement()?;
-    let width: usize = published
-        .inner
-        .block_states
-        .iter()
-        .map(|state| state.beta.len())
-        .sum();
+    let way = fold.saddle_crossing_displacement()?;
+    displaced_start(rho_current, &published.inner.block_states, &way)
+}
+
+/// The start at `displacement` from a mode. The displacement is over the stacked coefficients, so
+/// it is split across the blocks by their widths, and one of any other length names no start. The
+/// start carries no active set: it is aimed at another basin.
+fn displaced_start(
+    rho: &Array1<f64>,
+    states: &[ParameterBlockState],
+    displacement: &Array1<f64>,
+) -> Option<ConstrainedWarmStart> {
+    let width: usize = states.iter().map(|state| state.beta.len()).sum();
     if displacement.len() != width || displacement.iter().any(|value| !value.is_finite()) {
         return None;
     }
     let mut offset = 0usize;
-    let mut block_beta = Vec::with_capacity(published.inner.block_states.len());
-    for state in &published.inner.block_states {
+    let mut block_beta = Vec::with_capacity(states.len());
+    for state in states {
         let end = offset + state.beta.len();
         let mut beta = state.beta.clone();
         beta += &displacement.slice(s![offset..end]);
@@ -302,7 +316,7 @@ pub(crate) fn fold_crossing_seed(
         block_beta.push(beta);
     }
     Some(ConstrainedWarmStart {
-        rho: rho_current.clone(),
+        rho: rho.clone(),
         block_beta,
         agreement: None,
     })

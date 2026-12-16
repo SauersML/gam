@@ -151,6 +151,7 @@ pub(crate) fn certified_mode(
         joint_workspace: None,
         kkt_residual: None,
         active_constraints: None,
+        past_wall: None,
         cone_normalizer: None,
     }
 }

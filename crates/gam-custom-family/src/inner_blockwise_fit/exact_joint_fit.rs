@@ -894,6 +894,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     // The residual target the certified mode met, and its curvature.
     let mut certified: Option<(f64, CertifiedCurvature)> = None;
     let mut certified_jeffreys: Option<JeffreysTerm> = None;
+    let mut past_wall = None;
     let mut cycles = 0usize;
 
     for cycle in 0..=inner_max_cycles {
@@ -1148,6 +1149,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 certified =
                     Some((residual_tol, CertifiedCurvature { likelihood, jeffreys: complete }));
                 certified_jeffreys = jeffreys;
+                if inner_objective_may_have_several_modes(family) {
+                    past_wall = model.past_low_wall()?;
+                }
                 break;
             }
         }
@@ -1514,6 +1518,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             .map(|(_, spec)| spec.name.clone());
     }
     Ok(BlockwiseInnerResult {
+        past_wall,
         cone_normalizer: None,
         solved_inner_tol: inner_tol,
         block_states: states,

@@ -26,6 +26,8 @@ pub(crate) struct FaceModel {
     rhs: Array1<f64>,
     metric: Array1<f64>,
     pinned: Vec<usize>,
+    /// The pinned rows in the coordinates `D^{1/2}δ`, each times its multiplier.
+    forces: Array2<f64>,
     /// The curvature before the projection, when rows are pinned.
     unprojected: Option<Array2<f64>>,
     pub(crate) spectrum: WhitenedHessianSpectrum,
@@ -65,7 +67,7 @@ impl FaceModel {
         }
         let metric = metric_diag.clone();
         let root = metric.mapv(f64::sqrt);
-        let (pinned, normals) = match constraints {
+        let (pinned, forces) = match constraints {
             Some(constraints) => pinned_rows(constraints, beta, &rhs, &root)?,
             None => (Vec::new(), Array2::zeros((0, p))),
         };
@@ -75,7 +77,7 @@ impl FaceModel {
             None
         } else {
             let full = hessian.clone();
-            project_onto_tangent(&mut hessian, &mut tangent_rhs, &root, &normals)?;
+            project_onto_tangent(&mut hessian, &mut tangent_rhs, &root, &forces)?;
             Some(full)
         };
         let spectrum =
@@ -85,6 +87,7 @@ impl FaceModel {
             rhs,
             metric,
             pinned,
+            forces,
             unprojected,
             spectrum,
         })
@@ -182,6 +185,42 @@ impl FaceModel {
         }
     }
 
+    /// At a mode pressed against its pinned rows, the way past a wall too low for a Laplace
+    /// approximation (gam#2765).
+    ///
+    /// Off the rows, along `v`, the model is `st − ½κt²`, with `s` the force of the rows and `−κ`
+    /// the curvature: it climbs `s²/2κ` until `t = s/κ` and falls beyond. The constrained Laplace
+    /// term exists where `H + Σμ²aaᵀ` is positive definite, over the pinned rows `a` and their
+    /// multipliers `μ`. Where it is not, a wall of one row is below half a unit of log-likelihood,
+    /// and a lower mode may lie behind it. The displacement is twice the way to the top, where the
+    /// model is back at the mode's level and falling.
+    pub(crate) fn past_low_wall(&self) -> Result<Option<Array1<f64>>, CustomFamilyError> {
+        let Some(full) = &self.unprojected else {
+            return Ok(None);
+        };
+        let root = self.metric.mapv(f64::sqrt);
+        let mut curvature = full.clone();
+        for ((i, j), value) in curvature.indexed_iter_mut() {
+            *value /= root[i] * root[j];
+        }
+        let priced = &curvature + &self.forces.t().dot(&self.forces);
+        let (values, vectors) = FaerEigh::eigh(&priced, Side::Lower).map_err(|error| {
+            CustomFamilyError::trial_point(format!("curvature across the walls: {error:?}"))
+        })?;
+        let largest = values.iter().fold(0.0_f64, |size, value| size.max(value.abs()));
+        let rounding = gam_linalg::roundoff::accumulation_growth(root.len()) * largest;
+        let Some(lowest) = (0..values.len())
+            .min_by(|&a, &b| values[a].total_cmp(&values[b]))
+            .filter(|&k| values[k] < -rounding)
+        else {
+            return Ok(None);
+        };
+        let direction = vectors.column(lowest);
+        let climb = -(&self.rhs / &root).dot(&direction);
+        let fall = -direction.dot(&curvature.dot(&direction));
+        Ok(Some(&direction * (2.0 * climb / fall) / &root))
+    }
+
     fn reduction(&self, delta: &Array1<f64>) -> f64 {
         joint_quadratic_predicted_reduction(&self.rhs, &self.curvature_along(delta), delta)
     }
@@ -233,7 +272,7 @@ fn feasible_fraction(
 }
 
 /// The rows tight at `beta` with a positive multiplier in the metric `root²`,
-/// and those rows in the coordinates `root·δ`.
+/// and those rows in the coordinates `root·δ`, each times its multiplier.
 fn pinned_rows(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
@@ -264,8 +303,13 @@ fn pinned_rows(
             ))
         },
     )?;
-    let pinned = face.iter().map(|&k| tight[k]).collect();
-    Ok((pinned, normals.select(ndarray::Axis(0), &face)))
+    let pinned = face.iter().map(|&(k, _)| tight[k]).collect();
+    let held: Vec<usize> = face.iter().map(|&(k, _)| k).collect();
+    let mut forces = normals.select(ndarray::Axis(0), &held);
+    for (mut row, &(_, multiplier)) in forces.rows_mut().into_iter().zip(&face) {
+        row *= multiplier;
+    }
+    Ok((pinned, forces))
 }
 
 /// `H ← D^{1/2}(P H̃ P + QQᵀ)D^{1/2}` and `rhs ← D^{1/2} P D^{-1/2} rhs`, with `Q`
@@ -375,6 +419,25 @@ mod tests {
             ],
             1e-13,
         );
+    }
+
+    /// The wall is `μ²/2κ` high. Below half a unit there is a way past it, on the open side; at
+    /// a multiplier with `μ² > κ` there is none, at any scale of the row or the metric.
+    #[test]
+    fn a_low_wall_has_a_way_past_it_and_a_high_one_has_none() {
+        let hessian = array![[-1.0, 0.0], [0.0, 2.0]];
+        for (scale, metric) in [(1.0, array![1.0, 1.0]), (-3.0, array![4.0, 0.5])] {
+            let set = walls(array![[scale, 0.0]], array![0.0]);
+            for (multiplier, way) in [(0.5, Some(1.0)), (1.5, None)] {
+                let rhs = array![-multiplier * f64::signum(scale), 0.0];
+                let (model, _) = solve(&hessian, &rhs, &metric, &Array1::zeros(2), &set, 0.1);
+                let past = model.past_low_wall().expect("wall");
+                assert_eq!(past.is_some(), way.is_some(), "multiplier {multiplier}: {past:?}");
+                if let (Some(past), Some(way)) = (past, way) {
+                    assert_close(&past, &[way * f64::signum(scale), 0.0], 1e-13);
+                }
+            }
+        }
     }
 
     /// Two copies of one wall pin one direction, and the unpinned copy does not

@@ -55,6 +55,7 @@ struct TiltedDoubleWellFamily {
     publishes_second_curvature_derivative: bool,
     /// Whether the family declares an outer Hessian.
     declares_outer_hessian: bool,
+    upper_bound: Option<f64>,
 }
 
 /// The convexifier a homotopy member blends the double well into, so the zero
@@ -73,6 +74,7 @@ impl TiltedDoubleWellFamily {
             homotopy_zero_builds: None,
             publishes_second_curvature_derivative: true,
             declares_outer_hessian: true,
+            upper_bound: None,
         }
     }
 
@@ -105,6 +107,19 @@ impl TiltedDoubleWellFamily {
 }
 
 impl CustomFamily for TiltedDoubleWellFamily {
+    fn block_linear_constraints(
+        &self,
+        states: &[ParameterBlockState],
+        block: usize,
+        spec: &ParameterBlockSpec,
+    ) -> Result<Option<ConstraintSet>, String> {
+        assert_eq!(states[block].beta.len(), 1, "`{}` has one coefficient", spec.name);
+        Ok(self.upper_bound.map(|bound| {
+            let (a, b) = (array![[-1.0]], array![-bound]);
+            ConstraintSet::Dense(LinearInequalityConstraints { a, b })
+        }))
+    }
+
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let beta = Self::beta(block_states)?;
         let well = beta * beta - 1.0;
@@ -1444,6 +1459,35 @@ fn the_start_past_the_saddle_is_spent_from_the_published_mode_3173() {
             < double_well_penalized_objective_3173(rho, shallow),
         "the closed form orders the deep minimum below the shallow one"
     );
+}
+
+/// gam#2765: a bound just past the saddle leaves a mode pressed against it, with a wall far below
+/// half a unit before the deep well. That mode has no constrained Laplace term, so without the
+/// start past the wall the evaluation refuses, although a lower mode exists.
+#[test]
+fn a_mode_behind_a_low_wall_yields_to_the_lower_one_past_it_2765() {
+    let rho = 0.5;
+    let points = double_well_stationary_points_2973(rho);
+    let bound = points[1] + 0.1;
+    let force = -(4.0 * bound.powi(3) - 4.0 * bound + TILT + rho.exp() * bound);
+    let curvature = 12.0 * bound * bound - 4.0 + rho.exp();
+    assert!(force > 0.0 && curvature < 0.0, "the bound holds a mode: {force}, {curvature}");
+    assert!(force * force < -curvature, "its wall is below half a unit");
+    let mut family = TiltedDoubleWellFamily::new(TILT);
+    family.upper_bound = Some(bound);
+    let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
+        &family,
+        &[double_well_spec(bound)],
+        &double_well_options(),
+        &array![rho],
+        Arc::new(test_design_hyper_layout(vec![Vec::new()])),
+        &[None],
+        EvalMode::ValueOnly,
+    )
+    .expect("the deep mode has a price");
+    let published = selection.result.warm_start.block_beta_view(0).expect("one coefficient")[0];
+    assert!((published - points[0]).abs() < 1e-6, "{published} against {}", points[0]);
+    assert_eq!(selection.selected_candidate, 1, "the start past the wall leads there");
 }
 
 /// The tilted double well beside a second, quadratic block that does not couple to it:
