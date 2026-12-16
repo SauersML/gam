@@ -518,7 +518,7 @@ mod tests {
     fn each_joint_arm_reads_its_law_of_the_scores_along_the_drive_2949() {
         let (candidates, _, x) = two_scores(6000, |g| g, false);
         assert_eq!(candidates.fitted_arm(), MovingLawArm::LocationScaleGaussian);
-        let slopes = [0.9, -0.4];
+        let slopes = [0.9_f64, -0.4];
         let sd = ((slopes[0] + 0.5 * slopes[1]).powi(2) + 0.75 * slopes[1] * slopes[1]).sqrt();
         let moments = |law: &MovingLawRowLaw| match law {
             MovingLawRowLaw::Gaussian { mean, sd } => (*mean, *sd),

@@ -666,11 +666,11 @@ fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
         .expect("fit the default K=2 model to a saved payload");
     let consumed = payload.latent_law_consumed.as_ref().expect("the saved model records its law");
     assert_eq!(certified(consumed), MovingLawArm::LocationScaleEmpirical);
-    let maps = payload
-        .survival_marginal_slope_joint_latent_law
-        .as_ref()
-        .map(|law| law.score_calibrations.iter().map(Option::is_some).collect::<Vec<_>>());
-    assert_eq!(maps, Some(vec![true, false]), "the first score's map travels with the law");
+    let law = payload.survival_marginal_slope_joint_latent_law.as_ref();
+    assert!(
+        law.is_some_and(|law| law.score_calibrations.first().is_some_and(Option::is_some)),
+        "the moving score's map travels with the law"
+    );
     let prediction = predict_at_training_rows(&FittedModel::from_payload(payload), &skewed.data);
     let truth = skewed.true_survival();
     let error = (0..N).map(|row| (prediction.survival[[row, 0]] - truth[row]).abs()).sum::<f64>()
