@@ -229,11 +229,6 @@ pub use solver_contract::{
 };
 pub use types::*;
 
-#[cold]
-fn reml_contract_panic(message: impl Into<String>) -> ! {
-    std::panic::panic_any(message.into())
-}
-
 /// Evaluation mode for the unified evaluator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalMode {
