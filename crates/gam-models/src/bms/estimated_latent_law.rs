@@ -1245,9 +1245,14 @@ mod tests {
     fn skipping_rows_changes_no_context_and_no_centre() {
         let rows = 3000;
         // Covariates, distinct values of each (none: continuous), and centres.
-        for (dim, levels, contexts) in
-            [(1, Some(5), 7), (2, Some(3), 6), (6, Some(4), 24), (1, None, 12), (5, None, 40)]
-        {
+        for (dim, levels, contexts) in [
+            (1, Some(9), 5),
+            (2, Some(3), 6),
+            (2, Some(5), 9),
+            (6, Some(4), 24),
+            (1, None, 12),
+            (5, None, 40),
+        ] {
             let mut state = 0x7135_u64;
             let mut unit =
                 || (gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 / (1u64 << 53) as f64;
