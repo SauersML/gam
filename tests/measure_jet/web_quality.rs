@@ -262,9 +262,6 @@ fn slopes(fit: &StandardFitResult, rows: &Array2<f64>) -> Array2<f64> {
     if let Some(chart) = &smooth.frozen_parametric_residualization {
         coefficients = chart.coefficient_transform.dot(&coefficients);
     }
-    if let Some(rotation) = &smooth.joint_null_rotation {
-        coefficients = rotation.rotation.dot(&coefficients);
-    }
     let MeasureJetIdentifiability::FrozenTransform { transform } = &spec.identifiability else {
         panic!("the transform is not frozen");
     };
