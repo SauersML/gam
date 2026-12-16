@@ -591,7 +591,8 @@
   rule applies to it unchanged. The converged fit now certifies its arm, for the whole score
   vector, against the closed form on the scores as given, the closed form on the calibrated
   scores and the finite joint law of the calibrated scores, and re-solves where another arm is
-  preferred. No arm follows a joint law whose shape moves with the covariates.
+  preferred. No arm follows a joint law whose shape moves with the covariates; the record's
+  `uncertified` names each score whose shape does, beside the certificate.
   Carrying the arm means carrying its map: `SurvivalJointLatentLaw` gains one
   `Option<LatentZConditionalCalibration>` per coordinate (`#[serde(default)]`, so every law
   written before this reads back as "no coordinate was calibrated"), prediction applies each

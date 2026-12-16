@@ -15,11 +15,11 @@ use super::covariance::{
     empirical_bayes_ridge,
 };
 use super::marginal::{
-    Evaluation, SubjectInputs, expected_intensities, forward_filter, pairwise_sum,
+    Coefficients, Evaluation, SubjectInputs, expected_intensities, forward_filter, pairwise_sum,
     subject_marginal,
 };
 use super::preserve::{ReferenceGrid, ReferenceStrata, stratum_normalisers};
-use super::scalar::{Jet, OneSeed, Rows, TwoSeed, add_real, recip};
+use super::scalar::{Jet, OneSeed, Rows, TANGENT_WIDTH, TwoSeed, add_real, recip};
 use gam_custom_family::fit_custom_family;
 use gam_problem::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex};
 
 #[path = "objective.rs"]
 mod objective;
+use objective::unit_tangents;
 
 /// A scalar that can be seeded with up to two directions and read back.
 pub(crate) trait Directional: Jet + Send + Sync {
@@ -249,6 +250,21 @@ impl ReferenceTables {
         }
         out
     }
+
+    /// The transpose of [`Self::carry_rows`] over the node rows from `first`:
+    /// a sum over nodes weighted by `values`, added to `held` as the weights the
+    /// same sum has on the reference grid.
+    pub(crate) fn gather_rows<S: JetField>(&self, values: &[S], marks: usize, first: usize, held: &mut [S]) {
+        for (n, values) in values.chunks_exact(marks).enumerate() {
+            let row = first + n;
+            let lower = (self.node_stratum[row] * self.grid.len() + self.node_lower[row]) * marks;
+            for (d, value) in values.iter().enumerate() {
+                let above = value.scale(self.node_weight[row]);
+                held[lower + d] = held[lower + d].add(&value.sub(&above));
+                held[lower + marks + d] = held[lower + marks + d].add(&above);
+            }
+        }
+    }
 }
 
 /// The reference population's own grid, its per-stratum design rows, and
@@ -438,13 +454,8 @@ impl EventHistoryFamily {
 
     /// Every atom's dimensionless rate `ν` at a latent block state: the
     /// chart of the coefficient for a free rate, the held value otherwise.
-    pub(crate) fn atom_rates(&self, latent_beta: &Array1<f64>) -> Vec<f64> {
-        atom_rates_of(
-            self.rate_band,
-            &self.held_rates,
-            self.marks() * self.atoms,
-            latent_beta,
-        )
+    pub(crate) fn atom_rates<S: JetField>(&self, latent: &[S]) -> Vec<S> {
+        atom_rates_of(self.rate_band, &self.held_rates, self.marks() * self.atoms, latent)
     }
 
     /// Whether each atom's rate is a coefficient of the latent block, as a
@@ -512,10 +523,12 @@ impl EventHistoryFamily {
         self.nodes.units.iter().map(|unit| unit.mark)
     }
 
-    /// Where the noise block starts: the log noise scales `ln σ_d` of the measured
-    /// marks, in the units of `CohortNodes::units`, after every other block.
-    pub(crate) fn noise_offset(&self) -> usize {
-        self.total_width() - self.nodes.units.len()
+    /// Every measured mark with its log noise scale `ln σ_d`, in the units of
+    /// `CohortNodes::units`. They end the coefficient vector, so `coefficients` may
+    /// be any tail of it that holds them.
+    fn log_noise<S: Clone>(&self, coefficients: &[S]) -> Vec<(usize, S)> {
+        let noise = &coefficients[coefficients.len() - self.nodes.units.len()..];
+        self.measured_marks().zip(noise.iter().cloned()).collect()
     }
 
     /// The width of every block: one per mark, then the latent block of a model with
@@ -593,253 +606,54 @@ impl EventHistoryFamily {
         key
     }
 
-    /// Value, gradient and Hessian (of the log-likelihood) in coefficient
-    /// space, generic in the scalar so a seeded scalar yields directional
-    /// derivatives.
+    /// Value and Louis Hessian (of the log-likelihood) in coefficient space,
+    /// generic in the scalar so a seeded scalar yields directional derivatives.
     fn evaluate_generic<S: Directional>(
         &self,
         states: &[ParameterBlockState],
         u: Option<&Array1<f64>>,
         v: Option<&Array1<f64>>,
-    ) -> Result<(S, Vec<S>, Vec<S>), String> {
+    ) -> Result<(S, Vec<S>), String> {
         self.validate_states(states)?;
         for direction in [u, v].into_iter().flatten() {
             if direction.len() != self.total_width() || direction.iter().any(|x| !x.is_finite()) {
                 return Err("invalid event-history derivative direction".to_string());
             }
         }
-        if self.differentiates_the_computed_path() {
-            return self.computed_joint(states, u, v);
-        }
-        let marks = self.marks();
-        let atoms = self.atoms;
-        let offsets = self.block_offsets();
-        let total = self.total_width();
-        let latent_offset = offsets[marks];
-        let empty = Array1::<f64>::zeros(0);
-        let latent_beta: &Array1<f64> = if self.has_latent_block() {
-            &states[marks].beta
-        } else {
-            &empty
-        };
-        let component =
-            |dir: Option<&Array1<f64>>, index: usize| -> f64 { dir.map_or(0.0, |d| d[index]) };
-        let loadings: Vec<S> = (0..marks * atoms)
-            .map(|q| {
-                S::seeded(
-                    latent_beta[q],
-                    component(u, latent_offset + q),
-                    component(v, latent_offset + q),
-                )
-            })
-            .collect();
-        let slots = self.free_rate_slots();
-        let band = self.rate_band;
-        let charts: Vec<Option<S>> = (0..atoms)
-            .map(|k| {
-                slots[k].map(|q| {
-                    S::seeded(
-                        latent_beta[q],
-                        component(u, latent_offset + q),
-                        component(v, latent_offset + q),
-                    )
-                })
-            })
-            .collect();
-        let rates: Vec<S> = (0..atoms)
-            .map(|k| match charts[k].as_ref() {
-                Some(chart) => rate_from_chart(band, chart),
-                None => S::seeded(
-                    self.held_rates[k].expect("a rate without a coefficient is held"),
-                    0.0,
-                    0.0,
-                ),
-            })
-            .collect();
-        let noise_offset = self.noise_offset();
-        let log_noise: Vec<(usize, S)> = self
-            .measured_marks()
+        let along = |direction: Option<&Array1<f64>>, q: usize| direction.map_or(0.0, |x| x[q]);
+        let beta: Vec<S> = states
+            .iter()
+            .flat_map(|state| state.beta.iter())
             .enumerate()
-            .map(|(i, mark)| {
-                let at = noise_offset + i;
-                (mark, S::seeded(states[states.len() - 1].beta[i], component(u, at), component(v, at)))
-            })
+            .map(|(q, value)| S::seeded(*value, along(u, q), along(v, q)))
             .collect();
-        // A subject's local derivatives are laid out with one rate slot per
-        // atom; a held rate has no coefficient, so its slot is dropped.
-        let global_index: Vec<Option<usize>> = (0..latent_offset + marks * atoms)
-            .map(Some)
-            .chain(slots.iter().map(|slot| slot.map(|slot| latent_offset + slot)))
-            .chain((noise_offset..total).map(Some))
-            .collect();
-        let local_total = global_index.len();
-        let designs = &self.designs;
-        let subjects = &self.nodes.subjects;
-        let gh = &self.gh;
-        let time_scale = self.time_scale;
-        let evaluation = Evaluation::Derivatives { tolerance: self.quadrature_tolerance };
-        let row_direction = |dir: Option<&Array1<f64>>, d: usize, row: usize| -> f64 {
-            dir.map_or(0.0, |dir| {
-                let design = &designs[d];
-                let mut acc = 0.0;
-                for (j, x) in design.row(row).iter().enumerate() {
-                    acc += x * dir[offsets[d] + j];
-                }
-                acc
-            })
-        };
-        let per_subject: Result<Vec<(S, Vec<S>, Vec<S>)>, String> = subjects
-            .par_iter()
-            .map(|subject| {
-                let n = subject.len();
-                let first = subject.first_row;
-                let mut eta0 = Vec::with_capacity(n * marks);
-                for node in 0..n {
-                    let row = first + node;
-                    for d in 0..marks {
-                        eta0.push(S::seeded(
-                            states[d].eta[row],
-                            row_direction(u, d, row),
-                            row_direction(v, d, row),
-                        ));
-                    }
-                }
-                let views: Vec<ArrayView2<'_, f64>> = designs
-                    .iter()
-                    .map(|design| design.slice(s![first..first + n, ..]))
-                    .collect();
-                let inputs = SubjectInputs {
-                    nodes: subject,
-                    eta0: &eta0,
-                    loadings: &loadings,
-                    rates: &rates,
-                    time_scale,
-                    gh,
-                    continuation_gap: 0.0,
-                    designs: Some(views.as_slice()),
-                    log_normaliser: None,
-                    log_noise: &log_noise,
-                };
-                let local = subject_marginal(&inputs, evaluation).map_err(|e| e.to_string())?;
-                if local.gradient.len() != local_total
-                    || local.hessian.len() != local_total * local_total
-                {
-                    return Err(format!(
-                        "subject {} produced {} gradient entries for {local_total} local coordinates",
-                        first,
-                        local.gradient.len()
-                    ));
-                }
-                Ok((local.loglik, local.gradient, local.hessian))
-            })
-            .collect();
-        let per_subject = per_subject?;
-        let zero = per_subject
-            .first()
-            .map(|(l, _, _)| l.constant_like(0.0))
-            .ok_or_else(|| "event-history family has no subjects".to_string())?;
-        let subject_logliks: Vec<S> = per_subject.iter().map(|(l, _, _)| l.clone()).collect();
-        let loglik = pairwise_sum(&subject_logliks, &zero);
-        let mut gradient = vec![zero.clone(); total];
-        let mut hessian = vec![zero; total * total];
-        for (_, g, hh) in &per_subject {
-            for (q, x) in g.iter().enumerate() {
-                if let Some(gq) = global_index[q] {
-                    gradient[gq] = gradient[gq].add(x);
-                }
-            }
-            for q in 0..local_total {
-                let Some(gq) = global_index[q] else { continue };
-                for r in 0..local_total {
-                    let Some(gr) = global_index[r] else { continue };
-                    let acc = &mut hessian[gq * total + gr];
-                    *acc = acc.add(&hh[q * local_total + r]);
-                }
-            }
-        }
-        // The rate slots, from the rate to its chart coordinate: with
-        // `ν = ν(u)`, `∂ℓ/∂u = ∂ℓ/∂ν · ν'`, `∂²ℓ/∂u² = ∂²ℓ/∂ν² · ν'² +
-        // ∂ℓ/∂ν · ν''`, `∂²ℓ/∂u∂x = ∂²ℓ/∂ν∂x · ν'`. The factors are
-        // jets of the seeded coordinate, so every directional channel of
-        // the conversion rides along.
-        let chart_slots: Vec<(usize, S, S)> = charts
-            .iter()
-            .zip(slots.iter())
-            .filter_map(|(chart, slot)| {
-                chart.as_ref().zip(*slot).map(|(chart, slot)| {
-                    let (first, second) = rate_chart_derivatives(band, chart);
-                    (latent_offset + slot, first, second)
-                })
-            })
-            .collect();
-        let rate_gradients: Vec<S> = chart_slots
-            .iter()
-            .map(|(slot, _, _)| gradient[*slot].clone())
-            .collect();
-        for (a, (slot_a, first_a, second_a)) in chart_slots.iter().enumerate() {
-            for (b, (slot_b, first_b, _)) in chart_slots.iter().enumerate() {
-                let raw = hessian[slot_a * total + slot_b].clone();
-                hessian[slot_a * total + slot_b] = if a == b {
-                    raw.mul(first_a)
-                        .mul(first_a)
-                        .add(&rate_gradients[a].mul(second_a))
-                } else {
-                    raw.mul(first_a).mul(first_b)
-                };
-            }
-            for q in 0..total {
-                if chart_slots.iter().any(|(slot, _, _)| *slot == q) {
-                    continue;
-                }
-                let value = hessian[slot_a * total + q].mul(first_a);
-                hessian[slot_a * total + q] = value.clone();
-                hessian[q * total + slot_a] = value;
-            }
-            gradient[*slot_a] = rate_gradients[a].mul(first_a);
-        }
-        Ok((loglik, gradient, hessian))
+        Ok(self.louis_joint(states, &beta)?)
     }
 
     /// Exact gradient of the computed log-likelihood in coefficient space.
     ///
     /// The forward filter is replayed on forward-mode duals seeded with the
-    /// design rows, so every tangent slot is the derivative of the very
-    /// arithmetic that produced the value. The Fisher-identity gradient of the
-    /// exact marginal differs from this by the quadrature error, and a
-    /// trust-region Newton with a value-based acceptance test cannot converge
-    /// on a gradient that is not the derivative of the value it tests.
+    /// design rows, `TANGENT_WIDTH` coefficients to a sweep, so every tangent
+    /// slot is the derivative of the very arithmetic that produced the value.
+    /// The Fisher-identity gradient of the exact marginal differs from this by
+    /// the quadrature error, and a trust-region Newton with a value-based
+    /// acceptance test cannot converge on a gradient that is not the derivative
+    /// of the value it tests.
     fn exact_gradient(&self, states: &[ParameterBlockState]) -> Result<Vec<f64>, String> {
         self.clear_reference_refusal();
-        let total = self.total_width();
-        let mut gradient = vec![0.0; total];
-        self.exact_gradient_chunks::<{ super::scalar::TANGENT_WIDTH }>(states, &mut gradient)?;
-        Ok(gradient)
-    }
-
-    /// One `W`-wide sweep of tangent slots at a time over the coefficient
-    /// vector, each sweep a full forward filter per subject.
-    fn exact_gradient_chunks<const W: usize>(
-        &self,
-        states: &[ParameterBlockState],
-        gradient: &mut [f64],
-    ) -> Result<(), String> {
         let values: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
         // Independent sweeps, run together so one sweep's serial reference
         // evolution overlaps the others' work.
-        let starts: Vec<usize> = (0..values.len()).step_by(W).collect();
-        let results: Vec<Result<Rows<f64, W>, EventHistoryError>> = starts.par_iter().map(|&start| {
-            let beta: Vec<Rows<f64, W>> = values.iter().enumerate()
-                .map(|(q, value)| Rows::seed(*value, std::array::from_fn(|k| f64::from(q == start + k))))
-                .collect();
-            self.path_value(states, &beta)
-        }).collect();
-        for (&start, result) in starts.iter().zip(results) {
-            let result = result?;
-            for (slot, value) in result.rows.iter().enumerate().take((values.len() - start).min(W)) {
-                gradient[start + slot] = *value;
-            }
-        }
-        Ok(())
+        let starts: Vec<usize> = (0..values.len()).step_by(TANGENT_WIDTH).collect();
+        let sweeps: Vec<Rows<f64, TANGENT_WIDTH>> = starts
+            .par_iter()
+            .map(|&start| {
+                let beta: Vec<_> =
+                    values.iter().enumerate().map(|(q, value)| Rows::seed(*value, unit_tangents(start, q))).collect();
+                self.path_value(states, &beta)
+            })
+            .collect::<Result<_, EventHistoryError>>()?;
+        Ok(sweeps.iter().flat_map(|sweep| sweep.rows).take(values.len()).collect())
     }
 
     /// The log-likelihood and its derivative along one direction of the
@@ -881,16 +695,10 @@ impl EventHistoryFamily {
         self.validate_states(states)?;
         let marks = self.marks();
         let atoms = self.atoms;
-        let empty = Array1::<f64>::zeros(0);
-        let latent: &Array1<f64> = if self.has_latent_block() {
-            &states[marks].beta
-        } else {
-            &empty
-        };
-        let loadings: Vec<f64> = latent.iter().take(marks * atoms).copied().collect();
-        let rates: Vec<f64> = self.atom_rates(latent);
-        let log_noise: Vec<(usize, f64)> =
-            self.measured_marks().zip(states[states.len() - 1].beta.iter().copied()).collect();
+        let latent: Vec<f64> = states[marks..].iter().flat_map(|state| state.beta.iter().copied()).collect();
+        let loadings = &latent[..marks * atoms];
+        let rates = self.atom_rates(&latent);
+        let log_noise = self.log_noise(&latent);
         let centring = if let Some(reference) = self.reference.as_ref() {
             let values = self.refresh_normaliser(states)?;
             Some(reference.carry_to_nodes(
@@ -918,12 +726,11 @@ impl EventHistoryFamily {
                 let inputs = SubjectInputs {
                     nodes: subject,
                     eta0: &eta0,
-                    loadings: &loadings,
+                    loadings,
                     rates: &rates,
                     time_scale,
                     gh,
                     continuation_gap: 0.0,
-                    designs: None,
                     log_normaliser: normaliser.as_deref(),
                     log_noise: &log_noise,
                 };
@@ -936,7 +743,7 @@ impl EventHistoryFamily {
                         &filtered.grid,
                         &filtered.log_predicted,
                         &eta0[node * marks..(node + 1) * marks],
-                        &loadings,
+                        loadings,
                         normaliser.as_ref().map(|m| &m[node * marks..(node + 1) * marks]),
                         marks,
                         atoms,
@@ -986,8 +793,8 @@ impl EventHistoryFamily {
         {
             return Ok(Arc::clone(value));
         }
-        let (loglik, computed_gradient, hessian) = self.evaluate_generic::<f64>(states, None, None)?;
-        let gradient = if self.reference.is_some() && self.atoms > 0 { computed_gradient } else { self.exact_gradient(states)? };
+        let (loglik, hessian) = self.evaluate_generic::<f64>(states, None, None)?;
+        let gradient = self.exact_gradient(states)?;
         let total = self.total_width();
         let mut negative_hessian = Array2::<f64>::zeros((total, total));
         for i in 0..total {
@@ -1022,7 +829,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, _, hessian) = self.evaluate_generic::<OneSeed>(states, Some(u), None)?;
+        let (_, hessian) = self.evaluate_generic::<OneSeed>(states, Some(u), None)?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -1041,8 +848,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, _, hessian) =
-            self.evaluate_generic::<TwoSeed>(states, Some(u), Some(v))?;
+        let (_, hessian) = self.evaluate_generic::<TwoSeed>(states, Some(u), Some(v))?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -1075,21 +881,17 @@ fn rate_band(nodes: &CohortNodes, time_scale: f64) -> Result<(f64, f64), EventHi
 /// The loadings come first in the latent block, then the free rates in atom
 /// order, so the coefficient of the `i`-th free rate sits at
 /// `loading_width + i`. A held rate has no coefficient and is its own value.
-pub(crate) fn atom_rates_of(
+pub(crate) fn atom_rates_of<S: JetField>(
     band: (f64, f64),
     held: &[Option<f64>],
     loading_width: usize,
-    latent_beta: &Array1<f64>,
-) -> Vec<f64> {
-    let mut next = loading_width;
+    latent: &[S],
+) -> Vec<S> {
+    let mut free = latent[loading_width..].iter();
     held.iter()
         .map(|held| match held {
-            Some(value) => *value,
-            None => {
-                let slot = next;
-                next += 1;
-                rate_from_chart(band, &latent_beta[slot])
-            }
+            Some(value) => latent[0].constant_like(*value),
+            None => rate_from_chart(band, free.next().expect("a rate that is not held has a coefficient")),
         })
         .collect()
 }
@@ -1194,7 +996,7 @@ pub(crate) fn rate_from_chart<S: JetField>(band: (f64, f64), u: &S) -> S {
 
 /// `ν'(u)` and `ν''(u)` of [`rate_from_chart`]:
 /// `ν' = 2Δ u / (1 + u²)²`, `ν'' = 2Δ (1 − 3u²) / (1 + u²)³`.
-fn rate_chart_derivatives<S: JetField>(band: (f64, f64), u: &S) -> (S, S) {
+fn rate_chart_derivatives<S: JetField>(band: (f64, f64), u: &S) -> [S; 2] {
     let delta = band.1 - band.0;
     let square = u.mul(u);
     let inverse = recip(&add_real(&square, 1.0));
@@ -1204,7 +1006,7 @@ fn rate_chart_derivatives<S: JetField>(band: (f64, f64), u: &S) -> (S, S) {
         .mul(&inverse2)
         .mul(&inverse)
         .scale(2.0 * delta);
-    (first, second)
+    [first, second]
 }
 
 /// The inverse chart: the coordinate `u ≥ 0` at which [`rate_from_chart`]
@@ -1253,30 +1055,6 @@ impl CustomFamily for EventHistoryFamily {
 
     fn has_explicit_joint_hessian(&self) -> bool {
         true
-    }
-
-    /// A family whose derivatives come from the computed path streams its
-    /// inner Newton curvature as Hessian-vector products, and hands the matrix
-    /// only to the consumers that factor or read it (#2965).
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        specs.len() == self.block_widths().len()
-            && self.differentiates_the_computed_path()
-    }
-
-    fn inner_joint_workspace_gradient_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        self.inner_coefficient_hessian_hvp_available(specs)
-    }
-
-    fn exact_newton_joint_hessian_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Arc<dyn gam_problem::custom_family::ExactNewtonJointHessianWorkspace>>, String> {
-        if !self.inner_coefficient_hessian_hvp_available(specs) {
-            return Ok(None);
-        }
-        self.validate_states(block_states)?;
-        Ok(Some(Arc::new(objective::ComputedHessianWorkspace::new(self.clone(), block_states.to_vec()))))
     }
 
     fn requires_joint_outer_hyper_path(&self) -> bool {
@@ -1849,16 +1627,18 @@ impl Built {
 ///
 /// Every path holds a node or two and one forward kernel: a few densities on the
 /// grid, one row's bases and inner points, and `3K + 1` numbers per target point.
-/// A computed path keeps nothing else, in up to `4 (1 + TANGENT_WIDTH)²` channels
-/// (the block jet under two outer directions). Louis' sweep has at most four
-/// channels, and keeps every node's densities and the carried conditional
-/// expectation of every coefficient.
+/// The gradient's sweeps keep nothing else, in `1 + TANGENT_WIDTH` channels, and
+/// neither does the reference law, whose second derivatives take
+/// `4 (1 + TANGENT_WIDTH)²` (the block jet under two outer directions). Louis'
+/// sweep has at most four channels, and keeps every node's densities and four
+/// functions on the grid per coefficient.
 fn transient_footprint_bytes(order: usize, size: EvaluationSize) -> Result<f64, EventHistoryError> {
     let s = product_grid_size(order, size.axes)? as f64;
     let marks = size.marks as f64;
     let step = s * (2.0 * (order as f64 + 1.0) + 3.0 * size.axes as f64 + 1.0 + 2.0 * (6.0 + marks));
-    let chain = s * (size.width as f64 + size.nodes as f64 * (4.0 + marks));
-    let block = 4.0 * (1.0 + crate::scalar::TANGENT_WIDTH as f64).powi(2);
+    let chain = s * (4.0 * size.width as f64 + size.nodes as f64 * (4.0 + marks));
+    let sweep = 1.0 + TANGENT_WIDTH as f64;
+    let block = if size.reference { 4.0 * sweep * sweep } else { sweep };
     Ok(8.0 * (block * step).max(4.0 * (step + chain)) * rayon::current_num_threads() as f64)
 }
 
@@ -2381,6 +2161,8 @@ pub(crate) struct EvaluationSize {
     pub marks: usize,
     /// The coefficients of every block together.
     pub width: usize,
+    /// Whether a reference population centres the factors.
+    pub reference: bool,
 }
 
 impl EvaluationSize {
@@ -2390,6 +2172,7 @@ impl EvaluationSize {
             nodes: family.nodes.max_subject_nodes(),
             marks: family.marks(),
             width: family.total_width(),
+            reference: family.reference.is_some(),
         }
     }
 
@@ -2724,7 +2507,7 @@ fn latent_report(
             loadings[[d, k]] = latent[d * atoms + k];
         }
     }
-    let log_rates: Vec<f64> = family.atom_rates(latent).iter().map(|nu| nu.ln()).collect();
+    let log_rates: Vec<f64> = family.atom_rates(&latent.to_vec()).iter().map(|nu| nu.ln()).collect();
     let rate_held = family.rate_held();
     // E[a_k a_kᵀ | data] = â_k â_kᵀ + Cov(a_k): the mode plus the posterior
     // spread of the loadings, which is what the posterior mean of a quadratic
@@ -2954,15 +2737,11 @@ fn added_atom_probe_on_mesh(
     added_atom_probe(fit, log_rate, nodes, dense, states, reference)
 }
 
-/// The curvature over the added atom's loadings, one per mark: the block of
-/// the computed Hessian those coordinates span, from block sweeps rather than
-/// one path evaluation per pair of marks (#2965).
+/// The log-likelihood's curvature over the added atom's loadings, one per mark.
 fn loading_curvature(probe: &EventHistoryFamily, states: &[ParameterBlockState]) -> Result<Array2<f64>, EventHistoryError> {
     let marks = probe.marks();
-    let values: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-    let offset = probe.block_offsets()[marks];
-    let coordinates: Vec<usize> = (0..marks).map(|d| offset + d * probe.atoms + probe.atoms - 1).collect();
-    let (_, _, hessian) = probe.coordinate_hessian(states, &values, &coordinates)?;
+    let beta: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
+    let (_, hessian) = probe.louis_joint(states, &beta)?;
     if hessian.iter().any(|x| !x.is_finite()) {
         return Err(EventHistoryError::NumericalFailure {
             reason: format!(
@@ -2971,7 +2750,8 @@ fn loading_curvature(probe: &EventHistoryFamily, states: &[ParameterBlockState])
             ),
         });
     }
-    Ok(Array2::from_shape_fn((marks, marks), |(d, e)| hessian[d * marks + e]))
+    let slot = |d: usize| probe.block_offsets()[marks] + d * probe.atoms + probe.atoms - 1;
+    Ok(Array2::from_shape_fn((marks, marks), |(d, e)| hessian[slot(d) * probe.total_width() + slot(e)]))
 }
 
 /// How far a rung's worth of added-factor curvature error moves the loadings
@@ -3059,7 +2839,7 @@ fn propose_atom(
         ));
     }
     let probe = ProfileSampler::new(fit, atom.log_rate, order)?;
-    // `coordinate_hessian` writes each mirrored pair from one channel.
+    // The Louis sweep writes each mirrored pair from one number.
     let mirrored = gam_linalg::roundoff::SymmetricAssembly::Mirrored;
     let (values, vectors) =
         super::covariance::eigenmodes(&loading_curvature(&probe.family, &probe.states)?, mirrored)?;
