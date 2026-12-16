@@ -53,7 +53,6 @@ pub mod riemannian_retraction;
 pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
-pub mod row_metric;
 pub mod saved_model;
 pub mod schedule;
 // JSON-representation contracts for numeric payloads: `serde_extended_real`
@@ -204,12 +203,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiSecondOrderTerms,
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
-};
-pub use row_metric::{
-    FisherFactorKind,
-    MetricProvenance,
-    RowMetric,
-    WeightField,
 };
 pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;
