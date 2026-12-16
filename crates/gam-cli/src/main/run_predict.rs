@@ -168,8 +168,7 @@ fn build_saved_cause_specific_survival_alo_input(
         .compose_offset(primary_offset.view(), "saved survival ALO covariate block")
         .map_err(|error| error.to_string())?;
 
-    let weibull_baseline_in_beta = likelihood_mode == SurvivalLikelihoodMode::Weibull
-        && !model.has_baseline_time_wiggle();
+    let weibull_baseline_in_beta = likelihood_mode == SurvivalLikelihoodMode::Weibull;
     let time_config = load_survival_time_basis_config_from_model(model)?;
     let mut time_build =
         build_survival_time_basis(&age_entry, &age_exit, time_config.clone(), None)?;
@@ -196,8 +195,7 @@ fn build_saved_cause_specific_survival_alo_input(
             &anchor_row,
         )?;
     }
-    if likelihood_mode != SurvivalLikelihoodMode::Weibull && !model.has_baseline_time_wiggle()
-    {
+    if likelihood_mode != SurvivalLikelihoodMode::Weibull {
         require_structural_survival_time_basis(
             &time_build.basisname,
             "saved transformation survival ALO",
@@ -223,113 +221,37 @@ fn build_saved_cause_specific_survival_alo_input(
             None,
         )?;
 
-    let p_time = time_build.x_exit_time.ncols();
     let p_covariate = covariate_design.design.ncols();
+    let width = time_build.x_exit_time.ncols() + p_covariate;
     let mut coefficient_ranges = Vec::with_capacity(cause_count);
-    let mut parameter_start = 0usize;
-    let mut p_timewiggle = None;
     for (cause, block) in fit.blocks.iter().enumerate() {
-        let fixed_width = p_time
-            .checked_add(p_covariate)
-            .ok_or_else(|| "saved survival ALO fixed design width overflows usize".to_string())?;
-        let width = block.beta.len();
-        let wiggle_width = width.checked_sub(fixed_width).ok_or_else(|| {
-            format!(
-                "saved survival ALO cause {} has {width} coefficients, fewer than time+covariate width {fixed_width}",
-                cause + 1
-            )
-        })?;
-        match p_timewiggle {
-            None => p_timewiggle = Some(wiggle_width),
-            Some(expected) if expected != wiggle_width => {
-                return Err(format!(
-                    "saved cause-specific ALO endpoint widths disagree: cause 1 timewiggle={expected}, cause {} timewiggle={wiggle_width}",
-                    cause + 1
-                ));
-            }
-            Some(_) => {}
+        if block.beta.len() != width {
+            return Err(format!(
+                "saved survival ALO cause {} has {} coefficients, expected time+covariate width {width}",
+                cause + 1,
+                block.beta.len()
+            ));
         }
-        let end = parameter_start
-            .checked_add(width)
-            .ok_or_else(|| "saved survival ALO coefficient range overflows usize".to_string())?;
-        coefficient_ranges.push(parameter_start..end);
-        parameter_start = end;
+        coefficient_ranges.push(cause * width..(cause + 1) * width);
     }
-    if parameter_start != fit.beta.len() {
+    if fit.blocks.len() * width != fit.beta.len() {
         return Err(format!(
-            "saved cause-specific ALO block widths sum to {parameter_start}, but fitted beta has {} entries",
+            "saved cause-specific ALO block widths sum to {}, but fitted beta has {} entries",
+            fit.blocks.len() * width,
             fit.beta.len()
         ));
     }
-    let p_timewiggle = p_timewiggle.unwrap_or(0);
-    let timewiggle_components = if p_timewiggle == 0 {
-        if model.has_baseline_time_wiggle() {
-            return Err(
-                "saved survival ALO carries baseline-timewiggle metadata but its fitted endpoint blocks contain no timewiggle coefficients"
-                    .to_string(),
-            );
-        }
-        None
-    } else {
-        let knots = Array1::from_vec(model.baseline_timewiggle_knots.clone().ok_or_else(|| {
-            "saved survival ALO timewiggle coefficients are missing their knots".to_string()
-        })?);
-        let degree = model.baseline_timewiggle_degree.ok_or_else(|| {
-            "saved survival ALO timewiggle coefficients are missing their degree".to_string()
-        })?;
-        // Value basis only: the penalty set this used to assemble was discarded
-        // on the same line, and since gam#2647 it also costs a function Gram
-        // plus a generalized eigendecomposition.
-        let entry = DesignMatrix::from(monotone_wiggle_basis_with_derivative_order(
-            eta_offset_entry.view(),
-            &knots,
-            degree,
-            0,
-        )?);
-        let exit = DesignMatrix::from(monotone_wiggle_basis_with_derivative_order(
-            eta_offset_exit.view(),
-            &knots,
-            degree,
-            0,
-        )?);
-        let derivative = DesignMatrix::from(build_survival_timewiggle_derivative_design(
-            &eta_offset_exit,
-            &derivative_offset_exit,
-            &knots,
-            degree,
-        )?);
-        if entry.ncols() != p_timewiggle
-            || exit.ncols() != p_timewiggle
-            || derivative.ncols() != p_timewiggle
-        {
-            return Err(format!(
-                "saved survival ALO timewiggle width mismatch: fitted={p_timewiggle}, entry={}, exit={}, derivative={}",
-                entry.ncols(),
-                exit.ncols(),
-                derivative.ncols()
-            ));
-        }
-        Some((entry, exit, derivative))
-    };
 
     let zero_covariate_derivative = DesignMatrix::from(Array2::<f64>::zeros((n, p_covariate)));
-    let mut entry_parts = vec![time_build.x_entry_time.clone()];
-    let mut exit_parts = vec![time_build.x_exit_time.clone()];
-    let mut derivative_parts = vec![time_build.x_derivative_time.clone()];
-    if let Some((entry, exit, derivative)) = timewiggle_components {
-        entry_parts.push(entry);
-        exit_parts.push(exit);
-        derivative_parts.push(derivative);
-    }
-    entry_parts.push(covariate_design.design.clone());
-    exit_parts.push(covariate_design.design.clone());
-    derivative_parts.push(zero_covariate_derivative);
-    let entry_design = DesignMatrix::hstack(entry_parts)
-        .map_err(|error| format!("saved survival ALO entry design: {error}"))?;
-    let exit_design = DesignMatrix::hstack(exit_parts)
-        .map_err(|error| format!("saved survival ALO exit design: {error}"))?;
-    let derivative_design = DesignMatrix::hstack(derivative_parts)
-        .map_err(|error| format!("saved survival ALO derivative design: {error}"))?;
+    let entry_design =
+        DesignMatrix::hstack(vec![time_build.x_entry_time, covariate_design.design.clone()])
+            .map_err(|error| format!("saved survival ALO entry design: {error}"))?;
+    let exit_design =
+        DesignMatrix::hstack(vec![time_build.x_exit_time, covariate_design.design.clone()])
+            .map_err(|error| format!("saved survival ALO exit design: {error}"))?;
+    let derivative_design =
+        DesignMatrix::hstack(vec![time_build.x_derivative_time, zero_covariate_derivative])
+            .map_err(|error| format!("saved survival ALO derivative design: {error}"))?;
 
     let eta_entry = &eta_offset_entry + &effective_primary_offset;
     let eta_exit = &eta_offset_exit + &effective_primary_offset;
@@ -1750,12 +1672,6 @@ fn build_saved_latent_window_alo_input(
     if noise_offset_supplied {
         return Err("saved latent-window ALO has no secondary offset coordinate".to_string());
     }
-    if model.has_baseline_time_wiggle() {
-        return Err(
-            "saved latent-window ALO model contains forbidden baseline timewiggle metadata"
-                .to_string(),
-        );
-    }
     let n = data.nrows();
     if n == 0 || primary_offset.len() != n {
         return Err(format!(
@@ -2478,6 +2394,13 @@ fn run_predict_saved_survival_marginal_slope(
         mean.len(),
         covariance_provenance_note(Some(covariance_mode), uncertainty_source)
     );
+    let provenance = model
+        .fit_result
+        .as_ref()
+        .and_then(gam_predict::PointCovarianceProvenance::of_fit);
+    if let Some(line) = point_covariance_provenance_line(provenance.as_ref()) {
+        cli_out!("{line}");
+    }
     Ok(())
 }
 
@@ -2545,8 +2468,8 @@ pub(crate) fn run_predict_survival(
         age_exit[i] = t1;
     }
     let saved_likelihood_mode = require_saved_survival_likelihood_mode(model)?;
-    // Single-cause Weibull without a learned baseline timewiggle carries its
-    // ENTIRE log-cumulative-hazard baseline in the fitted `[1, log t]` linear
+    // Single-cause Weibull carries its ENTIRE log-cumulative-hazard baseline
+    // in the fitted `[1, log t]` linear
     // time-basis coefficients, NOT in a parametric offset. The fit centers that
     // basis at the survival time anchor (which zeroes the constant column so
     // `beta[0]` is unidentified) and carries a Linear (zero) parametric offset,
@@ -2560,11 +2483,8 @@ pub(crate) fn run_predict_survival(
     // propagates through predict (issue #2129; same double-count the library
     // predict path already avoids for #897). Mirror the fit — and the library
     // predict path — by centering the basis at the anchor and forcing a zero
-    // baseline offset. Weibull-WITH-timewiggle is a different regime (the
-    // parametric offset IS the baseline and beta carries only the wiggle
-    // deviation), so it is excluded.
-    let weibull_baseline_in_beta = saved_likelihood_mode == SurvivalLikelihoodMode::Weibull
-        && !model.has_baseline_time_wiggle();
+    // baseline offset.
+    let weibull_baseline_in_beta = saved_likelihood_mode == SurvivalLikelihoodMode::Weibull;
     let time_cfg = load_survival_time_basis_config_from_model(model)?;
     let mut time_build = build_survival_time_basis(&age_entry, &age_exit, time_cfg.clone(), None)?;
     let resolved_time_cfg = resolved_survival_time_basis_config_from_build(
@@ -2612,12 +2532,6 @@ pub(crate) fn run_predict_survival(
         SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
     ) {
         let (_, loading) = fixed_hazard_multiplier_from_saved_family(&model.family_state)?;
-        if model.has_baseline_time_wiggle() {
-            return Err(
-                "saved latent survival/binary model contains baseline timewiggle metadata; refit without timewiggle(...)"
-                    .to_string(),
-            );
-        }
         let time_anchor = model
             .survival_time_anchor
             .ok_or_else(|| "saved survival model missing survival_time_anchor".to_string())?;
@@ -2896,18 +2810,8 @@ pub(crate) fn run_predict_survival(
         return Ok(());
     }
 
-    let saved_timewiggle = saved_baseline_timewiggle_components(
-        &eta_offset_entry,
-        &eta_offset_exit,
-        &derivative_offset_exit,
-        model,
-    )?;
     let p_time = time_build.x_exit_time.ncols();
-    let p_timewiggle = saved_timewiggle
-        .as_ref()
-        .map(|(_, exit, _)| exit.ncols())
-        .unwrap_or(0);
-    let p = p_time + p_timewiggle + p_cov;
+    let p = p_time + p_cov;
     let x_exit_time_dense = time_build
         .x_exit_time
         .try_to_dense_arc("survival prediction time-exit design")?;
@@ -2917,20 +2821,7 @@ pub(crate) fn run_predict_survival(
             .slice_mut(s![.., ..p_time])
             .assign(&x_exit_time_dense);
     }
-    // Standard Royston-Parmar survival prediction must replay the saved
-    // baseline-timewiggle on the log cumulative hazard scale before the
-    // covariate offset is added. The location-scale branch handles its own
-    // dynamic timewiggle geometry above; this branch uses the saved fixed
-    // basis reconstruction for `predict_gam`.
-    if let Some((_, exit_w, _)) = saved_timewiggle.as_ref()
-        && p_timewiggle > 0
-    {
-        x_exit
-            .slice_mut(s![.., p_time..(p_time + p_timewiggle)])
-            .assign(exit_w);
-    }
     if p_cov > 0 {
-        let cov_start = p_time + p_timewiggle;
         let chunk_rows = gam_runtime::resource::rows_for_target_bytes(
             gam::ResourcePolicy::default_library().row_chunk_target_bytes,
             p_cov,
@@ -2943,7 +2834,7 @@ pub(crate) fn run_predict_survival(
                 .try_row_chunk(start..end)
                 .map_err(|err| format!("survival prediction covariate design chunk: {err}"))?;
             x_exit
-                .slice_mut(s![start..end, cov_start..(cov_start + p_cov)])
+                .slice_mut(s![start..end, p_time..])
                 .assign(&chunk);
         }
     }
@@ -2953,7 +2844,6 @@ pub(crate) fn run_predict_survival(
                 .to_string(),
         );
     }
-    eta_offset_entry += &effective_primary_offset;
     eta_offset_exit += &effective_primary_offset;
     let fit_saved = fit_result_from_saved_model_for_prediction(model)?;
     let beta = fit_saved.beta.clone();

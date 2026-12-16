@@ -81,12 +81,12 @@ pub(crate) fn covariate_spec_from_formula(
     })?;
     let dataset = node_dataset(rows, cohort)?;
     let col_map = dataset.column_map();
-    build_termspec(&parsed.terms, &dataset, &col_map, notes).map_err(|error| {
-        EventHistoryError::InvalidInput {
-            reason: format!(
-                "event-history formula {right_hand_side:?}: {}",
-                String::from(error)
-            ),
-        }
-    })
+    let refused = |reason: String| EventHistoryError::InvalidInput {
+        reason: format!("event-history formula {right_hand_side:?}: {reason}"),
+    };
+    let spec = build_termspec(&parsed.terms, &dataset, &col_map, notes)
+        .map_err(|error| refused(String::from(error)))?;
+    TermCollectionSpec::refuse_constrained_terms("an event-history fit", [&spec])
+        .map_err(refused)?;
+    Ok(spec)
 }

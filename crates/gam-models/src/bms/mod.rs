@@ -10,7 +10,7 @@ use crate::custom_family::{
 };
 use crate::exact_mode_branch::ExactCoefficientModeBranch;
 use crate::fit_orchestration::drivers::{
-    ExactJointEfsEvaluation, ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
+    ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
     build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
 };
@@ -4664,6 +4664,5 @@ pub(crate) use gradient_paths::{
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
 };
 pub(crate) use install_flex::{
-    install_bms_flex_block_on_total_jacobian, install_compiled_flex_block_into_runtime,
-    project_monotone_feasible_beta,
+    install_bms_flex_block_on_total_jacobian, project_monotone_feasible_beta,
 };

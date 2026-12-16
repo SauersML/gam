@@ -63,6 +63,10 @@
 //! module does not construct, so it is [`FrozenTimeUndetermined::NoLimitBelowFit`],
 //! never "identified".
 //!
+//! The certificate judges the fitted mode, not the modes the smoothing search passes.
+//! A limit pays no time penalty, so under heavy smoothing it lies below modes that
+//! lead to an optimum well below it.
+//!
 //! The derivative guard literal truncates every path at `q̇ ≥ guard`. The limit
 //! is the model's own; the literal only stops a solver short of it.
 
@@ -161,8 +165,7 @@ impl FrozenTimeIdentification {
                 "the fitted objective {fit_objective:.9e} is not below the frozen-time limit \
                  {:.9e} reached along {}: the likelihood prefers the boundary on which the \
                  baseline time trend vanishes (qdot -> 0, where the time penalty is zero), so \
-                 these data do not identify the time trend at these smoothing parameters \
-                 (gam#3003)",
+                 these data do not identify the time trend (gam#3003)",
                 limit.objective, limit.path,
             )),
             Self::Undetermined(_) => None,
@@ -796,6 +799,7 @@ pub(crate) fn frozen_time_identification(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::skewed_latent_law;
     use super::*;
     use crate::custom_family::CustomFamily;
     use gam_problem::custom_family::CoefficientModeRefusal;
@@ -837,25 +841,6 @@ mod tests {
 
     fn covariate(row: usize) -> f64 {
         -0.8 + 1.6 * ((row * 11 + 5) % ROWS) as f64 / ROWS as f64
-    }
-
-    /// The skewed two-component law of `test_support`, which no Gaussian describes.
-    fn skewed_law() -> Arc<SurvivalLatentLaw> {
-        let grid = crate::test_support::skewed_grid();
-        let law = crate::bms::EmpiricalZGrid::new(
-            grid.nodes.clone(),
-            grid.weights.clone(),
-            "gam#3003 frozen-time law",
-        )
-        .expect("a valid law");
-        Arc::new(
-            SurvivalLatentLaw::from_kind(
-                &crate::bms::LatentMeasureKind::GlobalEmpirical { grid: law },
-                ROWS,
-            )
-            .expect("materialise the law")
-            .expect("an empirical law is a law"),
-        )
     }
 
     fn time_design(value: impl Fn(usize, usize) -> f64) -> DesignMatrix {
@@ -999,7 +984,7 @@ mod tests {
 
     #[test]
     fn marginal_level_limit_is_the_objectives_own_limit_3003() {
-        let family = family(Some(skewed_law()));
+        let family = family(Some(skewed_latent_law(ROWS)));
         let limit = limit_at_shape(&Array1::ones(ROWS));
         assert_path_converges(
             &family,
@@ -1020,7 +1005,7 @@ mod tests {
 
     #[test]
     fn marginal_level_with_slope_limit_on_a_finite_law_is_the_objectives_own_limit_3003() {
-        let law = skewed_law();
+        let law = skewed_latent_law(ROWS);
         let family = family(Some(Arc::clone(&law)));
         // The slope is positive, so the far node is the law's smallest.
         let far = law.row(0).nodes[0];
@@ -1039,7 +1024,7 @@ mod tests {
 
     #[test]
     fn the_proportional_slope_search_improves_on_the_marginal_level_3003() {
-        let law = skewed_law();
+        let law = skewed_latent_law(ROWS);
         let family = family(Some(Arc::clone(&law)));
         let geometry = FrozenTimeGeometry::new(&family).expect("geometry");
         let searched = geometry
@@ -1057,7 +1042,7 @@ mod tests {
 
     #[test]
     fn a_point_on_the_proportional_slope_path_is_refused_3003() {
-        let family = family(Some(skewed_law()));
+        let family = family(Some(skewed_latent_law(ROWS)));
         let geometry = FrozenTimeGeometry::new(&family).expect("geometry");
         let specs = blocks(&family);
         let at = states(&family, shape_over(1e3), ndarray::array![1e3, 0.0], KAPPA * 1e3);
@@ -1080,7 +1065,7 @@ mod tests {
 
     #[test]
     fn slope_hinge_limit_on_a_finite_law_is_the_objectives_own_limit_3003() {
-        let law = skewed_law();
+        let law = skewed_latent_law(ROWS);
         let family = family(Some(Arc::clone(&law)));
         let marginal = ndarray::array![0.3, -0.2];
         let index = family.marginal_design.matrixvectormultiply(&marginal);
@@ -1207,7 +1192,7 @@ mod tests {
 
     #[test]
     fn a_point_on_the_frozen_path_is_refused_by_name_3003() {
-        let family = family(Some(skewed_law()));
+        let family = family(Some(skewed_latent_law(ROWS)));
         let geometry = FrozenTimeGeometry::new(&family).expect("geometry");
         let specs = blocks(&family);
         let at = states(&family, shape_over(1e3), ndarray::array![0.3, -0.2], 1e3);
@@ -1234,21 +1219,21 @@ mod tests {
 
     #[test]
     fn the_solver_hook_refuses_a_mode_on_the_frozen_path_3003() {
-        let family = family(Some(skewed_law()));
+        let family = family(Some(skewed_latent_law(ROWS)));
         let specs = blocks(&family);
         let at = states(&family, shape_over(1e3), ndarray::array![0.3, -0.2], 1e3);
         let log_likelihood = family.log_likelihood_only(&at).expect("evaluate");
         let refusal = family
             .coefficient_mode_refusal(&specs, &at, log_likelihood, penalty(&at), &s_lambdas())
             .expect("the hook evaluates")
-            .expect("the joint criterion must refuse this trial point");
+            .expect("a mode on the frozen path must be refused");
         let CoefficientModeRefusal::NotIdentified { reason } = refusal;
         assert!(reason.contains("frozen-time limit"), "{reason}");
     }
 
     #[test]
     fn a_point_below_every_limit_is_not_refused_3003() {
-        let family = family(Some(skewed_law()));
+        let family = family(Some(skewed_latent_law(ROWS)));
         let geometry = FrozenTimeGeometry::new(&family).expect("geometry");
         let specs = blocks(&family);
         let at = states(&family, shape_over(1e3), ndarray::array![0.3, -0.2], 1e3);
@@ -1274,7 +1259,7 @@ mod tests {
 
     #[test]
     fn the_certificate_names_a_configuration_it_is_not_derived_for_3003() {
-        let mut family = family(Some(skewed_law()));
+        let mut family = family(Some(skewed_latent_law(ROWS)));
         family.jeffreys_armed = true;
         let geometry = FrozenTimeGeometry::new(&family).expect("geometry");
         let specs = blocks(&family);

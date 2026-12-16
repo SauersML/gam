@@ -57,7 +57,6 @@ use gam_problem::{
     Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor, LinkFunction,
     LogSmoothingParamsView, ResolvedLikelihoodScale, ResponseFamily,
 };
-use gam_terms::construction::ReparamResult;
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2, s};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

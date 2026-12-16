@@ -22,6 +22,7 @@ pub(crate) fn build_time_blockspec(
             &time_block.design_entry,
             design_exit,
             &time_block.design_derivative_exit,
+            None,
         ));
 
     ParameterBlockSpec {
@@ -143,8 +144,7 @@ pub(crate) fn time_derivative_guard_constraints(
     .map_err(map_guard_constraint_failure)
 }
 
-/// Render a shared guard-constraint failure into the marginal-slope error
-/// vocabulary, preserving the family's historical wording.
+/// Render a shared guard-constraint failure as a marginal-slope error.
 pub(crate) fn map_guard_constraint_failure(failure: GuardConstraintFailure) -> String {
     match failure {
         GuardConstraintFailure::RowOffsetMismatch { rows, offsets } => {
@@ -406,160 +406,22 @@ pub(crate) fn time_block_log_lambda_seeds(
         .collect()
 }
 
-pub(crate) fn joint_setup(
-    data: ArrayView2<'_, f64>,
-    time_penalties: usize,
-    marginalspec: &TermCollectionSpec,
-    marginal_penalties: usize,
-    slopespec: &TermCollectionSpec,
-    slope_penalties: usize,
-    core_rho0_seed: &[f64],
-    extra_rho0: &[f64],
-    rho_lower: Array1<f64>,
-    rho_upper: Array1<f64>,
-    baseline_initial_theta: &[f64],
-    baseline_lower_theta: &[f64],
-    baseline_upper_theta: &[f64],
-    learned_log_sigma_coordinate: Option<(f64, f64, f64)>,
-    kappa_options: &SpatialLengthScaleOptimizationOptions,
-) -> Result<ExactJointHyperSetup, gam_terms::basis::BasisError> {
-    let (marginal_terms, slope_terms) = if kappa_options.enabled {
-        (
-            spatial_length_scale_term_indices(marginalspec),
-            spatial_length_scale_term_indices(slopespec),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let core_len = time_penalties + marginal_penalties + slope_penalties;
-    let rho_dim = core_len + extra_rho0.len();
-    let mut rho0vec = Array1::<f64>::zeros(rho_dim);
-    assert_eq!(
-        core_rho0_seed.len(),
-        core_len,
-        "core_rho0_seed length must equal time+marginal+slope penalty count"
-    );
-    for (idx, value) in core_rho0_seed.iter().copied().enumerate().take(core_len) {
-        rho0vec[idx] = value;
-    }
-    if !extra_rho0.is_empty() {
-        let start = core_len;
-        for (idx, value) in extra_rho0.iter().copied().enumerate() {
-            rho0vec[start + idx] = value;
-        }
-    }
-    // Time block has no spatial length scales (pure B-spline on time)
-    let empty_kappa = SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), vec![]);
-    let marginal_kappa = SpatialLogKappaCoords::from_length_scales_aniso(marginalspec, &marginal_terms)
-        .reseed_from_data(data, marginalspec, &marginal_terms)?;
-    let slope_kappa = SpatialLogKappaCoords::from_length_scales_aniso(slopespec, &slope_terms)
-        .reseed_from_data(data, slopespec, &slope_terms)?;
-    let mut values = empty_kappa.as_array().to_vec();
-    values.extend(marginal_kappa.as_array().iter());
-    values.extend(slope_kappa.as_array().iter());
-    let marginal_dims = marginal_kappa.dims_per_term().to_vec();
-    let slope_dims = slope_kappa.dims_per_term().to_vec();
-    let mut dims = empty_kappa.dims_per_term().to_vec();
-    dims.extend(marginal_dims.iter().copied());
-    dims.extend(slope_dims.iter().copied());
-    let log_kappa0 =
-        SpatialLogKappaCoords::new_with_dims(Array1::from_vec(values.clone()), dims.clone());
-    // Bounds: concatenate [empty | marginal data-aware | slope data-aware]
-    let marginal_lower = SpatialLogKappaCoords::lower_bounds_aniso_from_data(
-        data,
-        marginalspec,
-        &marginal_terms,
-        &marginal_dims,
-    )?;
-    let slope_lower =
-        SpatialLogKappaCoords::lower_bounds_aniso_from_data(data, slopespec, &slope_terms, &slope_dims)?;
-    let mut lower_vals = Vec::with_capacity(dims.iter().sum());
-    lower_vals.extend(marginal_lower.as_array().iter());
-    lower_vals.extend(slope_lower.as_array().iter());
-    let log_kappa_lower =
-        SpatialLogKappaCoords::new_with_dims(Array1::from_vec(lower_vals), dims.clone());
-    let marginal_upper = SpatialLogKappaCoords::upper_bounds_aniso_from_data(
-        data,
-        marginalspec,
-        &marginal_terms,
-        &marginal_dims,
-    )?;
-    let slope_upper =
-        SpatialLogKappaCoords::upper_bounds_aniso_from_data(data, slopespec, &slope_terms, &slope_dims)?;
-    let mut upper_vals = Vec::with_capacity(dims.iter().sum());
-    upper_vals.extend(marginal_upper.as_array().iter());
-    upper_vals.extend(slope_upper.as_array().iter());
-    let log_kappa_upper = SpatialLogKappaCoords::new_with_dims(Array1::from_vec(upper_vals), dims);
-    // Project seed onto bounds; spec.length_scale is a hint, not a constraint.
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
-    // The ρ domain of the time block and of the prepared extra blocks lives in
-    // structures the joint driver never sees; the caller derived it (#2812).
-    let setup = ExactJointHyperSetup::new(
-        rho0vec,
-        rho_lower,
-        rho_upper,
-        log_kappa0,
-        log_kappa_lower,
-        log_kappa_upper,
-    );
-    assert_eq!(
-        baseline_initial_theta.len(),
-        baseline_lower_theta.len(),
-        "baseline lower bound length mismatch"
-    );
-    assert_eq!(
-        baseline_initial_theta.len(),
-        baseline_upper_theta.len(),
-        "baseline upper bound length mismatch"
-    );
-    let mut auxiliary0 = baseline_initial_theta.to_vec();
-    let mut lower = baseline_lower_theta.to_vec();
-    let mut upper = baseline_upper_theta.to_vec();
-    if let Some((log_sigma, log_sigma_lower, log_sigma_upper)) = learned_log_sigma_coordinate {
-        auxiliary0.push(log_sigma);
-        lower.push(log_sigma_lower);
-        upper.push(log_sigma_upper);
-    }
-    if !auxiliary0.is_empty() {
-        Ok(setup.with_auxiliary(
-            Array1::from_vec(auxiliary0),
-            Array1::from_vec(lower),
-            Array1::from_vec(upper),
-        ))
-    } else {
-        Ok(setup)
-    }
-}
-
-/// Enable the Marra & Wood double penalty — a null-space shrinkage ridge with
-/// its own REML-selected smoothing parameter — on every smooth in `spec` whose
-/// basis carries an unpenalized polynomial null space, so that "trend"
-/// direction is identified rather than left flat.
+/// Give every smooth of `spec` whose basis has an unpenalized polynomial null
+/// space a shrinkage ridge on it with its own smoothing parameter (the Marra &
+/// Wood double penalty).
 ///
-/// gam#979: the survival marginal-slope marginal/slope smooth surfaces are
-/// built with `double_penalty=false` (the default), so the general basis
-/// builder leaves their penalty null space (the polynomial trend the
-/// wiggliness penalty does not touch) unpenalized. At the REML optimum that
-/// trend direction is then a large-signal / tiny-curvature mode, and the inner
-/// joint-Newton deadlocks on it: the spectral trust-region step DROPS it as a
-/// near-null gauge direction (gam#1082) while the convergence certificate
-/// REQUIRES it be resolved (gam#1449) — so the solve can neither progress nor
-/// certify and grinds to the cycle cap on every outer ρ-evaluation (the
-/// measured n=3000 ~1976 s hang). This brings the marginal/slope surfaces to
-/// that footing through the ordinary basis builder (which keeps the layered
-/// penalty representation self-consistent across every probe/frozen/kappa
-/// rebuild).
+/// Without it that trend is a direction of large signal and tiny curvature: the
+/// trust-region step drops it as a near-null direction (gam#1082), the
+/// convergence certificate requires it resolved (gam#1449), and the inner solve
+/// runs to its cycle cap (gam#979).
 ///
-/// The survival TIME block is deliberately NOT treated this way (gam#3003). Its
-/// penalty null space is the baseline's level and its log-time slope, and the
-/// likelihood carries `O(n_events)` curvature there (gam#1076), so it is not a
-/// tiny-curvature mode. Shrinking it is also shrinking toward an improper
-/// model: zero log-time slope means a constant baseline, which the
-/// monotone survival likelihood reaches only as the level runs to infinity.
-/// That direction is intercept-like, and the intercept is not shrunk. Duchon bases are skipped because
-/// their function-norm penalty already spans the polynomial null space (and
-/// they carry no `double_penalty` field); factor/measure/tensor/PCA bases have
-/// no simple trend null space to shrink here and are left untouched.
+/// The survival time block is not treated this way (gam#3003). Its null space
+/// is the baseline's level and log-time slope, on which the likelihood has
+/// curvature of the order of the event count (gam#1076), and shrinking the
+/// log-time slope to zero leads to a constant baseline, which the monotone
+/// likelihood reaches only as the level runs to infinity. Duchon penalties
+/// already span the null space; factor, measure, tensor and PCA bases have no
+/// simple trend to shrink.
 pub(crate) fn enable_surface_identifiability_double_penalty(spec: &mut TermCollectionSpec) {
     for term in spec.smooth_terms.iter_mut() {
         enable_double_penalty_on_basis(&mut term.basis);
@@ -1104,11 +966,8 @@ pub(crate) fn tensorize_slope_design_over_time(
     tensored.affine_offset = Array1::<f64>::zeros(n);
     tensored.penalties = penalties;
     tensored.nullspace_dims = nullspace_dims;
-    // Column-indexed reporting metadata describes the covariate chart, and the
-    // tensor product is a different one. Clearing it is the honest state: the
-    // resolved spec is what prediction and reporting rebuild from, and it still
-    // names the covariate terms — the per-column ranges simply no longer address
-    // single coefficients once each term owns a whole time margin.
+    // Column-indexed reporting metadata addresses single coefficients of the
+    // covariate chart, which the tensor product does not have.
     tensored.penaltyinfo = Vec::new();
     tensored.dropped_penaltyinfo = Vec::new();
     tensored.linear_ranges = Vec::new();

@@ -2,7 +2,7 @@
 history, forecast, save and reload, all through the one Rust model the CLI also
 calls (``gam joint-events``). At rank zero every mark has a constant rate, and
 every forecast averages that rate's exact posterior rather than a fitted rate.
-See ``docs/latent-signatures.md``.
+See ``docs/event-history.md``.
 """
 
 from __future__ import annotations
