@@ -6,8 +6,12 @@
 //! at `r = 0` carries a fractional asymmetry; it exists by the intermediate
 //! value theorem and the fit must reach it.
 //!
+//! At τ = 0.95 such a row's residual has to come nearer to zero than a fresh
+//! smoothing search can place it, so each fit starts where the step sends the
+//! smoothing parameters.
+//!
 //! The data are the heteroscedastic-truth draws of the expectile band coverage
-//! quality test, `simulate(1001)`.
+//! quality test: `simulate(1001)` at τ = 0.9, its twenty replicates at τ = 0.95.
 
 use csv::StringRecord;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
@@ -40,42 +44,69 @@ fn encode(x: &[f64], y: &[f64]) -> gam::data::EncodedDataset {
     encode_recordswith_inferred_schema(headers, rows).expect("encode expectile data")
 }
 
-#[test]
-fn expectile_laws_reaches_generalized_fixed_point_through_sign_cycle_3039() {
-    let tau = 0.9;
-    let (x, y) = simulate(1001);
+/// The fitted `tau`-expectile of `(x, y)` at its rows.
+fn fitted_expectile(x: &[f64], y: &[f64], tau: f64) -> Result<Vec<f64>, String> {
     let cfg = FitConfig {
         family: Some(format!("expectile({tau})")),
         ..FitConfig::default()
     };
-    let fit = match fit_from_formula("y ~ s(x)", &encode(&x, &y), &cfg)
-        .expect("the τ = 0.9 expectile on seed 1001 must reach its certified fixed point")
+    let fit = match fit_from_formula("y ~ s(x)", &encode(x, y), &cfg)
+        .map_err(|error| error.to_string())?
     {
         FitResult::Standard(fit) => fit,
-        _ => panic!("an expectile fit is a standard fit"),
+        _ => return Err("an expectile fit is a standard fit".to_string()),
     };
     let mu = fit
         .design
         .apply(fit.fit.beta.view())
-        .expect("fitted expectile surface");
-    assert!(mu.iter().all(|v| v.is_finite()));
+        .map_err(|error| error.to_string())?;
+    Ok(mu.to_vec())
+}
 
-    // Independent consequence of stationarity: the intercept column is
-    // unpenalized and every smooth column is sum-to-zero centred, so the
-    // intercept component of ∇J is the scalar balance Σ w_τ(r_i)·r_i. The
-    // certificate bounds it by tol·sqrt(Σw · Σw r²) (Cauchy–Schwarz scale of
-    // the all-ones column); the inner WLS stationarity adds its own
-    // solver-precision residual, well below that scale.
+/// Independent consequence of stationarity: the intercept column is unpenalized
+/// and every smooth column is sum-to-zero centred, so the intercept component
+/// of ∇J is the scalar balance `Σ w_τ(r_i)·r_i`. The certificate bounds it by
+/// `tol·sqrt(Σw · Σw r²)`, the Cauchy–Schwarz scale of the all-ones column; the
+/// inner WLS stationarity adds its own solver-precision residual, well below
+/// that scale. NaN when the curve is not finite.
+fn relative_balance(y: &[f64], mu: &[f64], tau: f64) -> f64 {
     let (mut balance, mut weight_sum, mut energy) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for i in 0..N {
-        let r = y[i] - mu[i];
+    for (&yi, &mi) in y.iter().zip(mu) {
+        let r = yi - mi;
         let w = if r > 0.0 { tau } else { 1.0 - tau };
         balance += w * r;
         weight_sum += w;
         energy += w * r * r;
     }
-    let scale = (weight_sum * energy).sqrt();
-    let relative_balance = balance.abs() / scale;
+    balance.abs() / (weight_sum * energy).sqrt()
+}
+
+#[test]
+fn expectile_fits_at_the_95th_level_reach_their_certificate() {
+    let tau = 0.95;
+    let failures: Vec<String> = (1020..1040)
+        .filter_map(|seed| {
+            let (x, y) = simulate(seed);
+            match fitted_expectile(&x, &y, tau) {
+                Err(reason) => Some(format!("seed {seed}: {reason}")),
+                Ok(mu) => {
+                    let defect = relative_balance(&y, &mu, tau);
+                    eprintln!("seed {seed} tau {tau}: relative balance {defect:.3e}");
+                    (!(defect <= 1e-8)).then(|| format!("seed {seed}: balance {defect:.3e}"))
+                }
+            }
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn expectile_laws_reaches_generalized_fixed_point_through_sign_cycle_3039() {
+    let tau = 0.9;
+    let (x, y) = simulate(1001);
+    let mu = fitted_expectile(&x, &y, tau)
+        .expect("the τ = 0.9 expectile on seed 1001 must reach its certified fixed point");
+    let relative_balance = relative_balance(&y, &mu, tau);
     eprintln!("#3039 seed 1001 tau 0.9: |Σ w r| / sqrt(Σw Σw r²) = {relative_balance:.3e}");
     assert!(
         relative_balance <= 1e-8,
