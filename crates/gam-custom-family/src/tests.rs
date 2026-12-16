@@ -2616,14 +2616,14 @@ pub(crate) fn custom_outer_state_reset_preserves_seeded_cached_beta() {
 }
 
 #[test]
-pub(crate) fn custom_outer_state_reset_preserves_existing_persistent_warm_start() {
-    let persistent = ConstrainedWarmStart {
+pub(crate) fn custom_outer_state_reset_restores_the_given_warm_start() {
+    let given = ConstrainedWarmStart {
         rho: array![0.25],
         block_beta: vec![array![1.0, 2.0]],
         active_sets: vec![None],
         cached_inner: None,
     };
-    let mut state = CustomOuterState::new(Some(persistent.clone()));
+    let mut state = CustomOuterState::new(Some(given.clone()));
 
     state.warm_cache = None;
     state.reset();
@@ -2631,9 +2631,9 @@ pub(crate) fn custom_outer_state_reset_preserves_existing_persistent_warm_start(
     let warm = state
         .warm_cache
         .as_ref()
-        .expect("reset should restore persistent warm start");
-    assert_eq!(warm.rho, persistent.rho);
-    assert_eq!(warm.block_beta, persistent.block_beta);
+        .expect("reset should restore given warm start");
+    assert_eq!(warm.rho, given.rho);
+    assert_eq!(warm.block_beta, given.block_beta);
 }
 
 #[test]
