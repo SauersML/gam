@@ -2321,6 +2321,14 @@ impl WorkingModelSurvival {
         self.age_exit.len()
     }
 
+    /// This model with other event indicators, one per row: a competing-risks fit takes
+    /// one cause's events and treats the rest as censored.
+    pub(crate) fn with_events(&self, event_target: Array1<u8>) -> Self {
+        let mut model = self.clone();
+        model.event_target = event_target;
+        model
+    }
+
     /// Whether any weighted row enters after the time origin (left truncation).
     /// Such a row adds `−w·exp(η_entry)·x_entry x_entryᵀ` to the Hessian, so
     /// the inner penalized objective need not be convex and can have more than

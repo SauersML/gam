@@ -3150,35 +3150,6 @@ fn survival_unified_fit_result(
     .map_err(|err| err.to_string())
 }
 
-/// Replicate the single pooled-baseline coefficient seed (length `p`) across
-/// every competing-risks cause.
-///
-/// `build_working_model` fits one shared single-hazard Royston-Parmar baseline
-/// and returns a length-`p` coefficient seed (the Weibull scale/shape seed for
-/// the parametric path). The cause-specific assembly in
-/// `fit_cause_specific_survival_transformation_custom` stacks one coefficient
-/// block per cause and slices `cause * p..(cause + 1) * p` out of its
-/// `beta0_flat`, so it requires exactly `p * cause_count` initial coefficients.
-/// Passing the un-replicated length-`p` seed straight through (the original
-/// #378 fix did) aborts every `cause_count > 1` fit with a length-mismatch
-/// `SchemaMismatch`. Seeding every cause from the same pooled baseline is the
-/// correct start: each cause-specific block treats the competing causes as
-/// censored, so they share the pooled baseline hazard until PIRLS specializes.
-/// For `cause_count == 1` this is the identity.
-pub(crate) fn replicate_pooled_baseline_seed_per_cause(
-    pooled_seed: ArrayView1<'_, f64>,
-    cause_count: usize,
-) -> Array1<f64> {
-    let p = pooled_seed.len();
-    let mut beta0_flat = Array1::<f64>::zeros(p * cause_count);
-    for cause in 0..cause_count {
-        beta0_flat
-            .slice_mut(s![cause * p..(cause + 1) * p])
-            .assign(&pooled_seed);
-    }
-    beta0_flat
-}
-
 fn fit_cause_specific_survival_transformation_custom(
     spec: &SurvivalTransformationTermSpec,
     resolvedspec: TermCollectionSpec,
@@ -3186,7 +3157,8 @@ fn fit_cause_specific_survival_transformation_custom(
     prepared: PreparedSurvivalTimeStack,
     dense_cov_design: &Array2<f64>,
     penalty_blocks: Vec<PenaltyBlock>,
-    beta0_flat: Array1<f64>,
+    // One pair per cause: the log-strengths and the coefficients its block starts at.
+    cause_starts: Vec<(Array1<f64>, Array1<f64>)>,
     derivative_floor: f64,
     penalty_block_gamma_priors: &[(String, f64, f64)],
     persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
@@ -3203,16 +3175,6 @@ fn fit_cause_specific_survival_transformation_custom(
     let p_time_total = prepared.time_design_exit.ncols();
     let p_cov = dense_cov_design.ncols();
     let p = p_time_total + p_cov;
-    if beta0_flat.len() != p * cause_count {
-        return Err(WorkflowError::SchemaMismatch {
-            reason: format!(
-                "cause-specific survival initial beta length mismatch: got {}, expected {}",
-                beta0_flat.len(),
-                p * cause_count
-            ),
-        }
-        .into());
-    }
 
     // The joint designs are `[time | covariates]` at entry and exit, and `[time | 0]`
     // for the time derivative, where covariates do not enter. Each is written once,
@@ -3243,7 +3205,7 @@ fn fit_cause_specific_survival_transformation_custom(
 
     let mut family_blocks = Vec::with_capacity(cause_count);
     let mut block_specs = Vec::with_capacity(cause_count);
-    for cause in 0..cause_count {
+    for (cause, (initial_log_lambdas, beta_start)) in cause_starts.into_iter().enumerate() {
         let cause_code = (cause + 1) as u8;
         let event_target = spec
             .event_target
@@ -3274,7 +3236,6 @@ fn fit_cause_specific_survival_transformation_custom(
 
         let mut penalties = Vec::with_capacity(penalty_blocks.len());
         let mut nullspace_dims = Vec::with_capacity(penalty_blocks.len());
-        let mut initial_log_lambdas = Array1::<f64>::zeros(penalty_blocks.len());
         for (penalty_idx, block) in penalty_blocks.iter().enumerate() {
             if block.range.end > p || block.range.start > block.range.end {
                 return Err(WorkflowError::SchemaMismatch {
@@ -3305,14 +3266,7 @@ fn fit_cause_specific_survival_transformation_custom(
                 )),
             );
             nullspace_dims.push(block.nullspace_dim);
-            initial_log_lambdas[penalty_idx] = gam_problem::checked_log_strength(block.lambda)
-                .map_err(|error| {
-                    FitFailure::numerical(format!(
-                        "cause-specific survival penalty {penalty_idx} strength: {error}"
-                    ))
-                })?;
         }
-        let beta_start = beta0_flat.slice(s![cause * p..(cause + 1) * p]).to_owned();
         // Cause-specific blocks share the same time-basis design `x_exit`
         // (the same I-spline evaluated at the same observed event times), so
         // the joint design carries K block-pairs of (near-)identical
@@ -4168,8 +4122,28 @@ pub(crate) fn fit_survival_transformation_model(
 
     let (prepared, mut penalty_blocks, beta0, structural_lower_bounds, mut model) =
         build_working_model(&baseline_cfg)?;
+    let intercept_column = (!covariate_design.intercept_range.is_empty())
+        .then(|| prepared.time_design_exit.ncols() + covariate_design.intercept_range.start);
     if cause_count > 1 || !spec.penalty_block_gamma_priors.is_empty() {
-        let beta0_flat = replicate_pooled_baseline_seed_per_cause(beta0.view(), cause_count);
+        // The likelihood is a sum over the causes, each with the other causes censored,
+        // so each cause selects its start as a fit of that cause alone does.
+        let seed_rho = Array1::from_vec(survival_transformation_log_lambdas(&penalty_blocks)?);
+        let upper_rho = model.resolvability_rho_domain().1;
+        let cause_starts = (1..=cause_count)
+            .map(|cause| {
+                let events = spec
+                    .event_target
+                    .mapv(|observed| u8::from(usize::from(observed) == cause));
+                survival_first_inner_start(
+                    &model.with_events(events),
+                    &beta0,
+                    intercept_column,
+                    structural_lower_bounds.as_ref(),
+                    &seed_rho,
+                    &upper_rho,
+                )
+            })
+            .collect();
         return fit_cause_specific_survival_transformation_custom(
             &spec,
             resolvedspec,
@@ -4177,7 +4151,7 @@ pub(crate) fn fit_survival_transformation_model(
             prepared,
             &dense_cov_design,
             penalty_blocks,
-            beta0_flat,
+            cause_starts,
             exact_derivative_guard,
             &spec.penalty_block_gamma_priors,
             persistent_warm_start_store.clone(),
@@ -4200,8 +4174,7 @@ pub(crate) fn fit_survival_transformation_model(
         &model,
         &penalty_blocks,
         &beta0,
-        (!covariate_design.intercept_range.is_empty())
-            .then(|| prepared.time_design_exit.ncols() + covariate_design.intercept_range.start),
+        intercept_column,
         structural_lower_bounds.as_ref(),
     )? {
         model
