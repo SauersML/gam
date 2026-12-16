@@ -5736,7 +5736,7 @@ fn rail_slope_audit_ordered_eval(
     theta: &Array1<f64>,
     order: OuterEvalOrder,
 ) -> Result<OuterEval, EstimationError> {
-    let cost = -theta[0];
+    let cost = RAIL_SLOPE * theta[0];
     if order == OuterEvalOrder::Value {
         return Ok(OuterEval::value_only(cost, theta.len(), None));
     }
