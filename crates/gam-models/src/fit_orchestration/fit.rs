@@ -822,23 +822,19 @@ fn fit_location_scale_with_optional_wiggle<A: LocationScaleWorkflowAdapter>(
     // The selected link-wiggle basis is appended as the third blockwise term
     // (after the mean/threshold and log-σ blocks), so its coefficients live in
     // block 2 of the refit.
-    let fit = solved.fit.fit;
     require_location_scale_covariance_or_decline(
-        &fit,
+        &solved.fit.fit,
         "location-scale link-wiggle fit",
     )?;
-    let beta_link_wiggle = fit.block_states.get(2).map(|b| b.beta.to_vec());
-    let assembled_fit = BlockwiseTermFitResult::try_from_parts(BlockwiseTermFitResultParts {
-        fit,
-        meanspec_resolved: solved.fit.meanspec_resolved,
-        noisespec_resolved: solved.fit.noisespec_resolved,
-        mean_design: solved.fit.mean_design,
-        noise_design: solved.fit.noise_design,
-    })
-    .map_err(crate::gamlss::assembly_failure)?;
+    let beta_link_wiggle = solved
+        .fit
+        .fit
+        .block_states
+        .get(2)
+        .map(|b| b.beta.to_vec());
     Ok(A::assemble_with_wiggle(
         context,
-        assembled_fit,
+        solved.fit,
         solved.wiggle_knots,
         solved.wiggle_degree,
         beta_link_wiggle,

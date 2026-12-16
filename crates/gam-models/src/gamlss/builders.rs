@@ -973,14 +973,6 @@ pub struct BlockwiseTermFitResult {
     pub noise_design: TermCollectionDesign,
 }
 
-pub(crate) struct BlockwiseTermFitResultParts {
-    pub fit: UnifiedFitResult,
-    pub meanspec_resolved: TermCollectionSpec,
-    pub noisespec_resolved: TermCollectionSpec,
-    pub mean_design: TermCollectionDesign,
-    pub noise_design: TermCollectionDesign,
-}
-
 pub(crate) struct BlockwiseTermWiggleFitResult {
     pub fit: BlockwiseTermFitResult,
     pub wiggle_knots: Array1<f64>,
@@ -1000,13 +992,7 @@ pub(crate) struct BinomialMeanWiggleTermFitResult {
     pub saved_index_shift: Option<Vec<f64>>,
 }
 
-pub(crate) struct BlockwiseTermWiggleFitResultParts {
-    pub fit: BlockwiseTermFitResult,
-    pub wiggle_knots: Array1<f64>,
-    pub wiggle_degree: usize,
-}
-
-pub(crate) fn validate_term_collection_design(
+fn validate_term_collection_design(
     label: &str,
     design: &TermCollectionDesign,
 ) -> Result<(), String> {
@@ -1118,136 +1104,41 @@ pub(crate) fn validate_term_collection_design(
 }
 
 impl BlockwiseTermFitResult {
-    pub(crate) fn try_from_parts(parts: BlockwiseTermFitResultParts) -> Result<Self, String> {
-        let BlockwiseTermFitResultParts {
-            fit,
-            meanspec_resolved,
-            noisespec_resolved,
-            mean_design,
-            noise_design,
-        } = parts;
-
-        fit.validate_numeric_finiteness()
-            .map_err(|e| format!("{e}"))?;
-        if fit.block_states.len() < 2 {
+    /// Refuses a fit whose numbers are not finite or whose first two blocks do
+    /// not have the shape of their designs.
+    pub(crate) fn validated(self) -> Result<Self, String> {
+        self.fit
+            .validate_numeric_finiteness()
+            .map_err(|e| e.to_string())?;
+        let [mean, noise, ..] = self.fit.block_states.as_slice() else {
             return Err(GamlssError::DimensionMismatch {
                 reason: format!(
                     "BlockwiseTermFitResult requires at least 2 block states, got {}",
-                    fit.block_states.len()
+                    self.fit.block_states.len()
                 ),
             }
             .into());
-        }
-        validate_term_collection_design("blockwise_term.mean_design", &mean_design)?;
-        validate_term_collection_design("blockwise_term.noise_design", &noise_design)?;
-        if mean_design.design.nrows() != noise_design.design.nrows() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult row mismatch: mean_design={}, noise_design={}",
-                    mean_design.design.nrows(),
-                    noise_design.design.nrows()
-                ),
+        };
+        let n = self.mean_design.design.nrows();
+        for (label, state, design) in [
+            ("mean", mean, &self.mean_design),
+            ("noise", noise, &self.noise_design),
+        ] {
+            validate_term_collection_design(&format!("blockwise_term.{label}_design"), design)?;
+            let (rows, columns) = (design.design.nrows(), design.design.ncols());
+            if rows != n || state.eta.len() != n || state.beta.len() != columns {
+                return Err(GamlssError::DimensionMismatch {
+                    reason: format!(
+                        "BlockwiseTermFitResult {label} block has {} rows and {} coefficients for a \
+                         {rows}x{columns} design on {n} mean rows",
+                        state.eta.len(),
+                        state.beta.len()
+                    ),
+                }
+                .into());
             }
-            .into());
         }
-        if fit.block_states[0].beta.len() != mean_design.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult mean beta length mismatch: got {}, expected {}",
-                    fit.block_states[0].beta.len(),
-                    mean_design.design.ncols()
-                ),
-            }
-            .into());
-        }
-        if fit.block_states[1].beta.len() != noise_design.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult noise beta length mismatch: got {}, expected {}",
-                    fit.block_states[1].beta.len(),
-                    noise_design.design.ncols()
-                ),
-            }
-            .into());
-        }
-        if fit.block_states[0].eta.len() != mean_design.design.nrows() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult mean eta length mismatch: got {}, expected {}",
-                    fit.block_states[0].eta.len(),
-                    mean_design.design.nrows()
-                ),
-            }
-            .into());
-        }
-        if fit.block_states[1].eta.len() != noise_design.design.nrows() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermFitResult noise eta length mismatch: got {}, expected {}",
-                    fit.block_states[1].eta.len(),
-                    noise_design.design.nrows()
-                ),
-            }
-            .into());
-        }
-
-        Ok(Self {
-            fit,
-            meanspec_resolved,
-            noisespec_resolved,
-            mean_design,
-            noise_design,
-        })
-    }
-
-    pub(crate) fn validate_numeric_finiteness(&self) -> Result<(), String> {
-        Self::try_from_parts(BlockwiseTermFitResultParts {
-            fit: self.fit.clone(),
-            meanspec_resolved: self.meanspec_resolved.clone(),
-            noisespec_resolved: self.noisespec_resolved.clone(),
-            mean_design: self.mean_design.clone(),
-            noise_design: self.noise_design.clone(),
-        })?;
-        Ok(())
-    }
-}
-
-impl BlockwiseTermWiggleFitResult {
-    pub(crate) fn try_from_parts(parts: BlockwiseTermWiggleFitResultParts) -> Result<Self, String> {
-        let BlockwiseTermWiggleFitResultParts {
-            fit,
-            wiggle_knots,
-            wiggle_degree,
-        } = parts;
-
-        fit.validate_numeric_finiteness()
-            .map_err(|e| e.to_string())?;
-        if fit.fit.block_states.len() < 3 {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BlockwiseTermWiggleFitResult requires at least 3 block states, got {}",
-                    fit.fit.block_states.len()
-                ),
-            }
-            .into());
-        }
-        if wiggle_knots.is_empty() {
-            return Err(GamlssError::UnsupportedConfiguration {
-                reason: "BlockwiseTermWiggleFitResult requires non-empty wiggle_knots".to_string(),
-            }
-            .into());
-        }
-        validate_all_finite_estimation(
-            "blockwise_term_wiggle.wiggle_knots",
-            wiggle_knots.iter().copied(),
-        )
-        .map_err(|e| e.to_string())?;
-
-        Ok(Self {
-            fit,
-            wiggle_knots,
-            wiggle_degree,
-        })
+        Ok(self)
     }
 }
 
@@ -3356,13 +3247,14 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
     )
     .map_err(|failure| failure.context("exact two-block spatial optimization failed"))?;
 
-    BlockwiseTermFitResult::try_from_parts(BlockwiseTermFitResultParts {
+    BlockwiseTermFitResult {
         fit: solved.fit,
         meanspec_resolved: solved.resolved_specs.remove(0),
         noisespec_resolved: solved.resolved_specs.remove(0),
         mean_design: solved.designs.remove(0),
         noise_design: solved.designs.remove(0),
-    })
+    }
+    .validated()
     .map_err(assembly_failure)
 }
 
@@ -3868,12 +3760,11 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
         kappa_options,
     )?;
 
-    BlockwiseTermWiggleFitResult::try_from_parts(BlockwiseTermWiggleFitResultParts {
+    Ok(BlockwiseTermWiggleFitResult {
         fit: solved,
         wiggle_knots,
         wiggle_degree,
     })
-    .map_err(assembly_failure)
 }
 
 /// Pin the exact likelihood gauge of the binomial location-scale predictor in
@@ -4022,12 +3913,11 @@ pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
         kappa_options,
     )?;
 
-    BlockwiseTermWiggleFitResult::try_from_parts(BlockwiseTermWiggleFitResultParts {
+    Ok(BlockwiseTermWiggleFitResult {
         fit: solved,
         wiggle_knots,
         wiggle_degree,
     })
-    .map_err(assembly_failure)
 }
 
 pub(crate) fn select_binomial_mean_link_wiggle_basis_from_pilot(
