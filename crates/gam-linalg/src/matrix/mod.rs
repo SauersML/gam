@@ -2320,16 +2320,6 @@ impl DenseDesignOperator for ReparamOperator {
             .structured_row_energy(fast_ab(&self.qs, &factor).view())
     }
 
-    fn row_chunk_matmul_into(
-        &self,
-        rows: Range<usize>,
-        rhs: ArrayView2<'_, f64>,
-        out: ArrayViewMut2<'_, f64>,
-    ) -> Result<(), MatrixMaterializationError> {
-        self.x_original
-            .row_chunk_matmul_into(rows, fast_ab(&self.qs, &rhs).view(), out)
-    }
-
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         self.x_original.materialization_policy()
     }
