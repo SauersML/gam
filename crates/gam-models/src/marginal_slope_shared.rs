@@ -6,7 +6,7 @@ use crate::custom_family::{CustomFamilyBlockPsiDerivative, ParameterBlockSpec};
 use crate::outer_subsample::WeightedOuterRow;
 use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 use gam_math::nested_dual::JetField;
-use ndarray::{Array1, Array2, Axis};
+use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
 /// Canonical inner-cache `beta_seed` validator passed to the generic
@@ -314,58 +314,6 @@ pub(crate) fn observed_denested_cell_partials(
     Ok(ObservedDenestedCellPartials::on_spans(score_span_obs, link_span_obs, a, b, scale))
 }
 
-pub(crate) fn add_two_surface_psi_outer(
-    block_i: usize,
-    psi_row_i: &Array1<f64>,
-    block_j: usize,
-    psi_row_j: &Array1<f64>,
-    alpha: f64,
-    marginal_block: usize,
-    slope_block: usize,
-    h_mm: &mut Array2<f64>,
-    h_gg: &mut Array2<f64>,
-    h_mg: &mut Array2<f64>,
-) {
-    if alpha == 0.0 {
-        return;
-    }
-    let col_i = psi_row_i.view().insert_axis(Axis(1));
-    let row_j = psi_row_j.view().insert_axis(Axis(0));
-
-    if block_i == block_j {
-        let col_j = psi_row_j.view().insert_axis(Axis(1));
-        let row_i = psi_row_i.view().insert_axis(Axis(0));
-        let target = match block_i {
-            b if b == marginal_block => h_mm,
-            b if b == slope_block => h_gg,
-            _ => return,
-        };
-        ndarray::linalg::general_mat_mul(alpha, &col_i, &row_j, 1.0, target);
-        ndarray::linalg::general_mat_mul(alpha, &col_j, &row_i, 1.0, target);
-    } else {
-        let (marginal_row, slope_row) = if block_i == marginal_block {
-            (psi_row_i, psi_row_j)
-        } else {
-            (psi_row_j, psi_row_i)
-        };
-        let m_col = marginal_row.view().insert_axis(Axis(1));
-        let g_row = slope_row.view().insert_axis(Axis(0));
-        ndarray::linalg::general_mat_mul(alpha, &m_col, &g_row, 1.0, h_mg);
-    }
-}
-
-pub(crate) fn add_optional_vector(left: &mut Option<Array1<f64>>, right: &Option<Array1<f64>>) {
-    if let (Some(left), Some(right)) = (left.as_mut(), right.as_ref()) {
-        *left += right;
-    }
-}
-
-pub(crate) fn add_optional_matrix(left: &mut Option<Array2<f64>>, right: &Option<Array2<f64>>) {
-    if let (Some(left), Some(right)) = (left.as_mut(), right.as_ref()) {
-        *left += right;
-    }
-}
-
 pub(crate) fn psi_derivative_location(
     derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
     psi_index: usize,
@@ -394,47 +342,6 @@ pub(crate) fn parameter_block_specs_match_rows(
             .all(|spec| spec.design.nrows() == expected_n && spec.offset.len() == expected_n)
 }
 
-/// Row-index iteration choice for outer-only score/gradient passes.
-#[derive(Debug, Clone)]
-pub(crate) enum OuterRowIter {
-    /// Full data: iterate `0..n`.
-    All { n: usize },
-    /// Subsample: iterate `subsample.mask`.
-    Subset { mask: Arc<Vec<usize>> },
-}
-
-impl OuterRowIter {
-    /// Materialize the row indices as a `Vec<usize>`. Useful for callers
-    /// that want a `IntoParallelIterator<Item = usize>` source — `Vec<usize>`
-    /// satisfies that trait via rayon's blanket impl.
-    pub fn to_vec(&self) -> Vec<usize> {
-        match self {
-            OuterRowIter::All { n } => (0..*n).collect(),
-            OuterRowIter::Subset { mask } => mask.as_ref().clone(),
-        }
-    }
-}
-
-/// Choose the row-iteration strategy for an outer-only pass. When
-/// `opts.outer_score_subsample` is `Some`, returns the subsample mask;
-/// otherwise returns the full range `0..n`.
-///
-/// Callers using this helper iterate over row indices and must additionally
-/// consult [`outer_row_weights_by_index`] (or [`outer_weighted_rows`]) for
-/// per-row HT weights — a single global rescale is biased under stratified
-/// sampling and is no longer exposed.
-pub(crate) fn outer_row_indices(
-    opts: &crate::custom_family::BlockwiseFitOptions,
-    n: usize,
-) -> OuterRowIter {
-    match opts.outer_score_subsample.as_ref() {
-        Some(s) => OuterRowIter::Subset {
-            mask: Arc::clone(&s.mask),
-        },
-        None => OuterRowIter::All { n },
-    }
-}
-
 /// Per-row HT-weighted iteration: returns one `WeightedOuterRow` per
 /// retained row when a subsample is active; otherwise returns
 /// `(index, weight = 1.0, stratum = 0)` for every row in `0..n`.
@@ -451,28 +358,6 @@ pub(crate) fn outer_weighted_rows(
                 stratum: 0,
             })
             .collect(),
-    }
-}
-
-/// Dense-by-row HT weights of length `n`. Masked rows carry their HT
-/// weight; unmasked rows default to 1.0 so that callers who index by row
-/// regardless of subsampling still get a valid scalar (the consumer is
-/// expected to iterate only over `outer_row_indices`).
-pub(crate) fn outer_row_weights_by_index(
-    opts: &crate::custom_family::BlockwiseFitOptions,
-    n: usize,
-) -> Vec<f64> {
-    match opts.outer_score_subsample.as_ref() {
-        Some(s) => {
-            let mut weights = vec![1.0; n];
-            for r in s.rows.iter() {
-                if r.index < n {
-                    weights[r.index] = r.weight;
-                }
-            }
-            weights
-        }
-        None => vec![1.0; n],
     }
 }
 
@@ -1174,26 +1059,6 @@ mod outer_row_tests {
     use super::*;
     use crate::outer_subsample::OuterScoreSubsample;
 
-    #[test]
-    fn outer_row_indices_and_weights_round_trip_to_full_n_when_no_subsample() {
-        use crate::custom_family::BlockwiseFitOptions;
-        let opts = BlockwiseFitOptions::default();
-        let n = 100;
-        // Full-data path: per-row HT weights are all 1.0 (no subsample).
-        let weights = outer_row_weights_by_index(&opts, n);
-        assert_eq!(weights.len(), n);
-        for (i, w) in weights.iter().enumerate() {
-            assert!(
-                (w - 1.0).abs() < 1e-12,
-                "row {i} weight should be 1.0 in full-data path, got {w}"
-            );
-        }
-        let indices = outer_row_indices(&opts, n).to_vec();
-        assert_eq!(indices.len(), n);
-        let expected: Vec<usize> = (0..n).collect();
-        assert_eq!(indices, expected);
-    }
-
     // ---------------------------------------------------------------------------
     // Per-row Horvitz-Thompson semantics.
     //
@@ -1222,7 +1087,6 @@ mod outer_row_tests {
         // in stratum B) force the builder into the "max(1) for the rare
         // stratum, ceil for the bulk" regime, which is the exact case where
         // the legacy global-scale would give the wrong answer.
-        use std::sync::Arc;
         let n_full = 100usize;
         // Stratum A: a single rare row at index 0; per-row contribution c_A = 7.0.
         // Stratum B: rows 1..n_full; per-row contribution c_B = 1.0.
@@ -1272,19 +1136,6 @@ mod outer_row_tests {
             (legacy_global - true_sum).abs() > 50.0,
             "legacy global rescale must be biased here; got {legacy_global} vs true {true_sum}",
         );
-
-        // Routing through `outer_row_weights_by_index` gives the same row-
-        // indexed weights an outer-loop hot path would consume.
-        use crate::custom_family::BlockwiseFitOptions;
-        let mut opts = BlockwiseFitOptions::default();
-        opts.outer_score_subsample = Some(Arc::new(s));
-        let weights = outer_row_weights_by_index(&opts, n_full);
-        assert_eq!(weights.len(), n_full);
-        assert!((weights[0] - 1.0).abs() < 1e-12);
-        assert!((weights[1] - 49.5).abs() < 1e-12);
-        assert!((weights[2] - 49.5).abs() < 1e-12);
-        // Unmasked rows default to 1.0 (irrelevant for a subsample iter).
-        assert!((weights[50] - 1.0).abs() < 1e-12);
     }
 
     #[test]
@@ -1313,12 +1164,6 @@ mod outer_row_tests {
         assert!(
             (weighted[0].weight - 2.5).abs() < 1e-12 && (weighted[1].weight - 5.0).abs() < 1e-12,
             "outer_weighted_rows must preserve per-row Horvitz-Thompson weights exactly."
-        );
-
-        let dense = outer_row_weights_by_index(&opts, 5);
-        assert!(
-            (dense[1] - 2.5).abs() < 1e-12 && (dense[3] - 5.0).abs() < 1e-12,
-            "outer_row_weights_by_index must place retained-row weights at their original row indices."
         );
     }
 }
