@@ -4461,6 +4461,42 @@ fn one_sided_anchor_owns_level_without_sum_to_zero_constraint_1867() {
     ));
 }
 
+/// A three-way interaction drops a factor's reference level only when the
+/// two-way term without that factor is in the model. Beside main effects alone
+/// every cell keeps its own slope; judged by the main effects, all cells at a
+/// reference level shared one slope, so the fit depended on the level names.
+#[test]
+fn a_three_way_interaction_is_coded_by_its_two_way_parents() {
+    let rows = (0..48).map(|i| [i as f64 / 47.0, (i % 3) as f64, (i % 2) as f64, (i as f64).sin()]);
+    let column = |name: &str, levels: &[&str]| SchemaColumn {
+        name: name.into(),
+        kind: if levels.is_empty() { ColumnKindTag::Continuous } else { ColumnKindTag::Categorical },
+        levels: levels.iter().map(|level| level.to_string()).collect(),
+    };
+    let columns = vec![
+        column("x", &[]),
+        column("g", &["g0", "g1", "g2"]),
+        column("h", &["h0", "h1"]),
+        column("y", &[]),
+    ];
+    let ds = Dataset {
+        headers: columns.iter().map(|column| column.name.clone()).collect(),
+        values: Array2::from_shape_vec((48, 4), rows.flatten().collect()).expect("rectangular data"),
+        column_kinds: columns.iter().map(|column| column.kind).collect(),
+        schema: DataSchema { columns },
+    };
+    let slopes = |formula: &str| {
+        let parsed = parse_formula(formula).expect("parse");
+        let terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut Vec::new()).expect("build");
+        terms.linear_terms.iter().filter(|term| term.categorical_levels.len() == 2).count()
+    };
+    // 3 levels of g by 2 of h: all cells, then g coded, h coded, and both coded.
+    assert_eq!(slopes("y ~ x + g + h + x:g:h"), 6);
+    assert_eq!(slopes("y ~ x + g + h + x:h + x:g:h"), 4);
+    assert_eq!(slopes("y ~ x + g + h + x:g + x:g:h"), 3);
+    assert_eq!(slopes("y ~ x + g + h + x:g + x:h + x:g:h"), 2);
+}
+
 #[test]
 fn categorical_by_categorical_interaction_expands_full_cross_cells() {
     // `y ~ f:g` is an INTERACTION-ONLY factor-by-factor model: neither `f`

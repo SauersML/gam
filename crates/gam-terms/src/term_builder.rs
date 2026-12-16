@@ -946,9 +946,7 @@ pub fn build_termspec(
                 // A main effect for var V is a `Linear`/`BoundedLinear`/
                 // `RandomEffect` ParsedTerm whose referenced name is V (an
                 // auto-detected categorical `Linear` becomes a RandomEffect main
-                // effect; either spelling counts). We only treat such standalone
-                // main-effect terms as parents — not V appearing inside another
-                // interaction.
+                // effect; either spelling counts).
                 let main_effect_present = |target: &str| -> bool {
                     terms.iter().any(|other| match other {
                         ParsedTerm::Linear { name, .. }
@@ -957,15 +955,20 @@ pub fn build_termspec(
                         _ => false,
                     })
                 };
-                // The lower-order parent of dropping operand `drop_var` from this
-                // interaction is present iff EVERY other operand is a main effect.
-                // For the two cases we care about (`x:g`, `g:h`) the interaction
-                // has two operands, so this reduces to "is the single remaining
-                // operand a main effect"; the general form handles any arity.
+                // The parent of `x:g:h` without `g` is the term `x:h`, not the main
+                // effects `x` and `h`: only `x:h` carries the reference level of
+                // `g` in every level of `h`.
                 let parent_present = |drop_var: &str| -> bool {
-                    vars.iter()
-                        .filter(|v| v.as_str() != drop_var)
-                        .all(|v| main_effect_present(v))
+                    let parent: BTreeSet<&str> =
+                        vars.iter().map(String::as_str).filter(|v| *v != drop_var).collect();
+                    match parent.first() {
+                        None => true,
+                        Some(var) if parent.len() == 1 => main_effect_present(var),
+                        Some(_) => terms.iter().any(|other| {
+                            matches!(other, ParsedTerm::Interaction { vars, .. }
+                                if vars.iter().map(String::as_str).collect::<BTreeSet<_>>() == parent)
+                        }),
+                    }
                 };
 
                 let mut numeric_cols = Vec::<usize>::new();
