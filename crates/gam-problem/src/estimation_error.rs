@@ -1296,9 +1296,7 @@ impl EstimationError {
             | Self::HessianNotPositiveDefinite { .. }
             | Self::LinearSystemSolveFailed(_)
             | Self::EigendecompositionFailed(_) => Some(
-                "Look for predictors that are constant or carry the same information, and try a \
-                 smaller k."
-                    .to_string(),
+                "Look for constant or collinear predictors, and try a smaller k.".to_string(),
             ),
             _ => matches!(
                 self.failure_category(),
@@ -2163,7 +2161,7 @@ mod tests {
         let advice = wrapped
             .advice()
             .expect("conditioning advice survives the wrap");
-        assert!(advice.contains("conditioning"), "{advice}");
+        assert!(advice.contains("collinear"), "{advice}");
 
         let input = EstimationError::InvalidInput("frame mismatch".to_string())
             .wrap_preserving_trial_point("inner state");
@@ -2206,7 +2204,7 @@ mod tests {
             wrapped
                 .advice()
                 .expect("typed advice")
-                .contains("conditioning")
+                .contains("collinear")
         );
         assert!(std::error::Error::source(&wrapped).is_some());
         assert!(!wrapped.is_trial_point_infeasible());
