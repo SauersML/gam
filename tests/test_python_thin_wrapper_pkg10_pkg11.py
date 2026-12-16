@@ -21,7 +21,6 @@ door:
 from __future__ import annotations
 
 import importlib
-import inspect
 import typing
 
 np = typing.cast(typing.Any, importlib.import_module("numpy"))
@@ -167,6 +166,16 @@ def test_predict_proba_returns_the_posterior_mean_as_fitted() -> None:
     np.testing.assert_array_equal(proba[:, 0], 1.0 - posterior)
 
 
-@pytest.mark.parametrize("entry", [gamfit.fit, gamfit.fit_array, gamfit.validate_formula])
-def test_on_disk_warm_start_root_is_not_a_keyword(entry: typing.Any) -> None:
-    assert "persistent_warm_start_root" not in inspect.signature(entry).parameters
+@pytest.mark.parametrize(
+    ("entry", "arguments"),
+    [
+        (gamfit.fit, ({"x": [0.0], "y": [0.0]}, "y ~ x")),
+        (gamfit.fit_array, ([[0.0]], [0.0], "y ~ x0")),
+        (gamfit.validate_formula, ({"x": [0.0], "y": [0.0]}, "y ~ x")),
+    ],
+)
+def test_on_disk_warm_start_root_is_not_a_keyword(
+    entry: typing.Any, arguments: tuple[typing.Any, ...]
+) -> None:
+    with pytest.raises(TypeError, match="'persistent_warm_start_root'"):
+        entry(*arguments, persistent_warm_start_root="warm")
