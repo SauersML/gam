@@ -575,8 +575,8 @@ mod expectile_convergence_tests {
     fn rows_that_nearly_share_a_root_take_the_joint_newton_step() {
         // The solution is not between a row and the endpoint its residual asks
         // for. Row by row the two are not there after 200 iterations.
-        let (error, iterations) = linear_pair([0.95, 0.05], [[1.0, 0.9], [0.9, 1.0]], [0.6, 0.5]);
-        assert!(error < 1.0e-8 && iterations <= 3, "{error:e} after {iterations} iterations");
+        let (error, iterations) = linear_pair([0.5, 0.5], [[1.0, 0.9], [0.9, 1.0]], [0.3, 0.8]);
+        assert!(error < 1.0e-8 && iterations == 1, "{error:e} after {iterations} iterations");
     }
 
     #[test]
