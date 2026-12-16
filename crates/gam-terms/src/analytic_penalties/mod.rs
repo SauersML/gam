@@ -147,7 +147,6 @@ mod penalty_trait;
 
 mod ard;
 mod block_sparsity;
-pub mod equivariant_penalty;
 mod harmonic_roughness;
 mod isometry;
 mod nested_prefix;

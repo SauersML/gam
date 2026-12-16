@@ -1501,23 +1501,6 @@ impl SmoothThresholdPenalty {
     }
 }
 
-/// Smooth threshold activation `φ(z) = z · σ((z − τ)/ε)` and its exact
-/// derivatives:
-///
-///   g       = σ((z − τ)/ε)
-///   φ        = z · g
-///   ∂φ/∂z   = g + z · g (1 − g) / ε
-///   ∂φ/∂τ   = − z · g (1 − g) / ε
-#[must_use]
-pub fn smooth_threshold_gate_value_grad(z: f64, tau: f64, smoothing_eps: f64) -> (f64, f64, f64) {
-    let g = gam_math::special::logistic((z - tau) / smoothing_eps);
-    let value = z * g;
-    let slope = z * g * (1.0 - g) / smoothing_eps;
-    let dphi_dz = g + slope;
-    let dphi_dtau = -slope;
-    (value, dphi_dz, dphi_dtau)
-}
-
 impl AnalyticPenalty for SmoothThresholdPenalty {
     fn tier(&self) -> PenaltyTier {
         PenaltyTier::Psi
