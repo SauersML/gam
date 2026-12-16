@@ -9,7 +9,7 @@ use gam::estimate::{BlockRole, UnifiedFitResult};
 use gam::gamlss::GaussianLocationScaleFitResult;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::test_support::rng::{Distributions, TestRng};
+use gam::test_support::rng::TestRng;
 use gam::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use std::f64::consts::{FRAC_PI_3, TAU};
 use std::path::Path;
@@ -377,43 +377,30 @@ fn a_constant_times_every_weight_goes_into_the_dispersion() {
     }
 }
 
-/// A weight of three is three equal rows if the dispersion is known. The weighted fit was once
-/// smoother. A dispersion that is estimated counts the rows, so only the errors differ then
-/// (#1617, #1618).
+/// The dispersion counts the rows and not their weights, so equal rows in place of a weight give
+/// the same line with other errors (#1617, #1618). The dispersion of counts is known: there
+/// `poisson_integer_weights_fit_the_replicated_rows` asks for the same fit.
 #[test]
-fn a_weight_of_three_is_three_rows_except_for_an_estimated_dispersion() {
+fn equal_rows_in_place_of_a_weight_change_the_errors_only() {
     let mut rng = TestRng::new(80);
     let x: Vec<f64> = (0..300).map(|_| rng.unit()).collect();
-    let copies: Vec<usize> = (0..300).map(|i| 1 + i % 3).collect();
-    let weights: Vec<f64> = copies.iter().map(|&n| n as f64).collect();
+    let y: Vec<f64> = x.iter().map(|x| 2.0 + 1.5 * x + 0.7 * rng.normal()).collect();
+    let copies = |i: usize| 1 + i % 3;
+    let weights: Vec<f64> = (0..300).map(|i| copies(i) as f64).collect();
     let repeated = |values: &[f64]| -> Vec<f64> {
-        values.iter().zip(&copies).flat_map(|(&value, &n)| vec![value; n]).collect()
+        (0..300).flat_map(|i| vec![values[i]; copies(i)]).collect()
     };
-    let mut both = |family: &str, terms: &str, draw: &dyn Fn(&mut TestRng, f64) -> f64| {
-        let y: Vec<f64> = x.iter().map(|&x| draw(&mut rng, x)).collect();
-        let weighted = FitConfig { weight_column: Some("w".to_string()), ..config(family) };
-        let formula = format!("y ~ {terms}");
-        [
-            (dataset(&[("x", &x), ("y", &y), ("w", &weights)]), weighted),
-            (dataset(&[("x", &repeated(&x)), ("y", &repeated(&y))]), config(family)),
-        ]
-        .map(|(data, config)| {
-            let fit = fit_standard(&formula, &data, &config);
-            Curve { values: eta_at(&fit, data.values.ncols(), &[(0, &grid(40))]), fit: Some(fit) }
-        })
-    };
-    let [weighted, rows] = both("poisson", "s(x, k=20)", &|rng, x| {
-        rng.poisson((1.0 + (6.0 * x).sin()).exp()) as f64
-    });
-    assert_same("counts", &weighted, &rows, [2e-5, 1e-3]);
-
-    let line = "linear(x, double_penalty=false)";
-    let [weighted, rows] = both("gaussian", line, &|rng, x| 2.0 + 1.5 * x + 0.7 * rng.normal());
-    assert_same("a line", &weighted, &rows, [1e-9, 1e-9]);
-    let [one, other] = [&weighted, &rows]
-        .map(|curve| curve.fit().beta_standard_errors().expect("standard errors"));
-    let expected = ((weights.iter().sum::<f64>() - 2.0) / 298.0).sqrt();
-    for ratio in &one / &other {
+    let formula = "y ~ linear(x, double_penalty=false)";
+    let weighted = FitConfig { weight_column: Some("w".to_string()), ..config("gaussian") };
+    let data = dataset(&[("x", &x), ("y", &y), ("w", &weights)]);
+    let one = fit_standard(formula, &data, &weighted).fit;
+    let data = dataset(&[("x", &repeated(&x)), ("y", &repeated(&y))]);
+    let other = fit_standard(formula, &data, &config("gaussian")).fit;
+    let errors = |fit: &UnifiedFitResult| fit.beta_standard_errors().expect("standard errors");
+    // Two coefficients, 300 rows with the weights and 600 without.
+    let expected = (598.0_f64 / 298.0).sqrt();
+    for ((a, b), ratio) in one.beta.iter().zip(&other.beta).zip(errors(&one) / errors(&other)) {
+        assert!((a - b).abs() < 1e-9, "the coefficients {a} and {b}");
         assert!((ratio - expected).abs() < 1e-6, "the errors differ by {ratio}, not {expected}");
     }
 }
