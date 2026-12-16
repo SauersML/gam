@@ -15,6 +15,7 @@ on:
     branches: [main]
     # None of these is in the wheel.
     paths-ignore:
+      - '.github/**'
       - 'bench/**'
       - 'docs/**'
       - 'tests/**'
