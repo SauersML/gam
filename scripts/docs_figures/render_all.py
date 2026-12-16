@@ -2,16 +2,12 @@
 
 Outputs land in docs/images/:
 
-  surface_fit_hero.png       2D, 3 panels: data → fitted mean → predictive SE
   smooth_zoo.png             2D, 4 panels: thinplate / matern / duchon / te
-  surface_3d_shaded.png      3D shaded surface of the matern fit
   surface_3d_wireframe.png   3D wireframe over the noisy point cloud
-  surface_3d_compare.png     3D side-by-side: matern vs duchon
   marginal_slope_3d.png      Two-surface marginal-slope viz (baseline + score)
 """
 from __future__ import annotations
 
-import argparse
 import time
 from pathlib import Path
 from typing import Any
@@ -81,24 +77,14 @@ def make_regression(n: int = 800, seed: int = 7) -> dict[str, list[float]]:
 
 def grid_eval(
     model: Any,
-    side: int = 110,
-    with_se: bool = False,
-    lo: float = 0.0,
-    hi: float = 1.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-    g = np.linspace(lo, hi, side)
+    side: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    g = np.linspace(0.0, 1.0, side)
     gx, gy = np.meshgrid(g, g)
     payload = {"x1": gx.ravel().tolist(), "x2": gy.ravel().tolist()}
-    pred = model.predict(
-        payload, interval=0.95 if with_se else None, return_type="dict"
-    )
+    pred = model.predict(payload, return_type="dict")
     mean = np.asarray(pred["posterior_mean"], dtype=float).reshape(side, side)
-    se = (
-        np.asarray(pred["effective_se"], dtype=float).reshape(side, side)
-        if with_se and "effective_se" in pred
-        else None
-    )
-    return gx, gy, mean, se
+    return gx, gy, mean
 
 
 def style_colorbar(cbar: Any) -> None:
@@ -135,56 +121,9 @@ def style_3d_axes(
     ax.grid(False)
 
 
-def render_hero(
-    data: dict[str, list[float]], model: Any
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    log("[hero] grid eval")
-    x1 = np.asarray(data["x1"])
-    x2 = np.asarray(data["x2"])
-    y = np.asarray(data["y"])
-    gx, gy, mean, se = grid_eval(model, side=120, with_se=True)
-
-    vmin = float(min(y.min(), mean.min()))
-    vmax = float(max(y.max(), mean.max()))
-
-    fig, axes = plt.subplots(1, 3, figsize=(11.6, 4.0),
-                             gridspec_kw={"wspace": 0.18})
-
-    ax = axes[0]
-    sc = ax.scatter(x1, x2, c=y, cmap="magma", s=18,
-                    edgecolor="white", linewidth=0.35,
-                    vmin=vmin, vmax=vmax)
-    ax.set_title("Noisy observations", pad=10)
-    style_square_axes_2d(ax, xlabel="x1", ylabel="x2")
-    style_colorbar(fig.colorbar(sc, ax=ax, fraction=0.045, pad=0.04))
-
-    ax = axes[1]
-    cf = ax.contourf(gx, gy, mean, levels=24, cmap="magma",
-                     vmin=vmin, vmax=vmax)
-    ax.contour(gx, gy, mean, levels=8, colors="white",
-               linewidths=0.4, alpha=0.55)
-    ax.set_title("matern(x1, x2) — fitted mean", pad=10)
-    style_square_axes_2d(ax, xlabel="x1")
-    style_colorbar(fig.colorbar(cf, ax=ax, fraction=0.045, pad=0.04))
-
-    ax = axes[2]
-    se_plot = se if se is not None else np.zeros_like(mean)
-    cf = ax.contourf(gx, gy, se_plot, levels=24, cmap="viridis")
-    ax.scatter(x1, x2, s=2.5, color="white", alpha=0.5, linewidth=0)
-    ax.set_title("Posterior predictive SE", pad=10)
-    style_square_axes_2d(ax, xlabel="x1")
-    style_colorbar(fig.colorbar(cf, ax=ax, fraction=0.045, pad=0.04))
-
-    out = DOCS_IMAGES / "surface_fit_hero.png"
-    fig.savefig(out, dpi=220, bbox_inches="tight", pad_inches=0.14)
-    plt.close(fig)
-    log(f"wrote {out}")
-    return gx, gy, mean
-
-
 def render_zoo(
     data: dict[str, list[float]], matern_mean: np.ndarray
-) -> dict[str, np.ndarray]:
+) -> None:
     log("[zoo] fitting alternates...")
     x1 = np.asarray(data["x1"])
     x2 = np.asarray(data["x2"])
@@ -202,7 +141,7 @@ def render_zoo(
         log(f"[zoo] fit {name}")
         fit_start = time.perf_counter()
         m = gamfit.fit(data, formula)
-        _, _, mean, _ = grid_eval(m, side=side, with_se=False)
+        _, _, mean = grid_eval(m, side=side)
         surfaces.append((name, gx, gy, mean))
         log(f"[zoo] {name} done in {time.perf_counter() - fit_start:.2f}s")
 
@@ -250,33 +189,6 @@ def render_zoo(
     fig.savefig(out, dpi=260, bbox_inches="tight", pad_inches=0.14)
     plt.close(fig)
     log(f"wrote {out}")
-    return {name: surf for name, _, _, surf in surfaces}
-
-
-def render_3d_shaded(gx: np.ndarray, gy: np.ndarray, mean: np.ndarray) -> None:
-    fig = plt.figure(figsize=(8.4, 6.0))
-    ax = fig.add_subplot(111, projection="3d")
-
-    ls = LightSource(azdeg=315, altdeg=45)
-    rgb = ls.shade(mean, cmap=colormaps["magma"],
-                   vert_exag=0.6, blend_mode="soft")
-    ax.plot_surface(gx, gy, mean, facecolors=rgb,
-                    rstride=1, cstride=1, linewidth=0,
-                    antialiased=True, shade=False)
-    ax.contour(gx, gy, mean, zdir="z",
-               offset=float(np.nanmin(mean)) - 0.05,
-               levels=12, cmap="magma", linewidths=0.6, alpha=0.7)
-
-    ax.set_zlim(float(np.nanmin(mean)) - 0.05,
-                float(np.nanmax(mean)) + 0.1)
-    style_3d_axes(ax, xlabel="x1", ylabel="x2", zlabel="y")
-    ax.view_init(elev=28, azim=-52)
-    ax.set_box_aspect((1.0, 1.0, 0.55))
-
-    out = DOCS_IMAGES / "surface_3d_shaded.png"
-    fig.savefig(out, dpi=220, bbox_inches="tight", pad_inches=0.18)
-    plt.close(fig)
-    log(f"wrote {out}")
 
 
 def render_3d_wireframe(
@@ -304,43 +216,6 @@ def render_3d_wireframe(
     ax.set_box_aspect((1.0, 1.0, 0.65))
 
     out = DOCS_IMAGES / "surface_3d_wireframe.png"
-    fig.savefig(out, dpi=220, bbox_inches="tight", pad_inches=0.18)
-    plt.close(fig)
-    log(f"wrote {out}")
-
-
-def render_3d_compare(surfaces: dict[str, np.ndarray]) -> None:
-    side = surfaces["Matérn"].shape[0]
-    g = np.linspace(0.0, 1.0, side)
-    gx, gy = np.meshgrid(g, g)
-    mean_m = surfaces["Matérn"]
-    mean_d = surfaces["Duchon"]
-
-    vmin = float(min(np.nanmin(mean_m), np.nanmin(mean_d)))
-    vmax = float(max(np.nanmax(mean_m), np.nanmax(mean_d)))
-    norm = Normalize(vmin=vmin, vmax=vmax)
-    ls = LightSource(azdeg=315, altdeg=45)
-
-    fig = plt.figure(figsize=(12.4, 5.6))
-    for i, (title, mean) in enumerate([("Matérn", mean_m),
-                                       ("Duchon", mean_d)], start=1):
-        ax = fig.add_subplot(1, 2, i, projection="3d")
-        rgb = ls.shade(mean, cmap=colormaps["magma"], norm=norm,
-                       vert_exag=0.6, blend_mode="soft")
-        ax.plot_surface(gx, gy, mean, facecolors=rgb,
-                        rstride=1, cstride=1, linewidth=0,
-                        antialiased=True, shade=False)
-        ax.contour(gx, gy, mean, zdir="z",
-                   offset=vmin - 0.05, levels=10,
-                   cmap="magma", linewidths=0.45, alpha=0.7)
-        ax.set_title(title, pad=2, loc="left",
-                     fontsize=11, fontweight="semibold")
-        ax.set_zlim(vmin - 0.05, vmax + 0.10)
-        style_3d_axes(ax, xlabel="x1", ylabel="x2", zlabel="y")
-        ax.view_init(elev=26, azim=-55)
-        ax.set_box_aspect((1.0, 1.0, 0.55))
-
-    out = DOCS_IMAGES / "surface_3d_compare.png"
     fig.savefig(out, dpi=220, bbox_inches="tight", pad_inches=0.18)
     plt.close(fig)
     log(f"wrote {out}")
@@ -447,44 +322,15 @@ def render_marginal_slope_3d() -> None:
     log(f"wrote {out}")
 
 
-def render_smooth_zoo_only() -> None:
-    """Fit and render only the four-panel smooth zoo."""
-    log("=== smooth zoo start ===")
-    data = make_regression()
-    fit_start = time.perf_counter()
-    model = gamfit.fit(data, "y ~ matern(x1, x2)")
-    _, _, mean, _ = grid_eval(model, side=120, with_se=False)
-    log(f"[zoo] Matérn done in {time.perf_counter() - fit_start:.2f}s")
-    render_zoo(data, mean)
-    log("=== smooth zoo done ===")
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--only",
-        choices=("all", "smooth-zoo"),
-        default="all",
-        help="Render the full docs suite or only the fitted smooth zoo.",
-    )
-    args = parser.parse_args()
-    if args.only == "smooth-zoo":
-        render_smooth_zoo_only()
-        return
-
     log("=== render_all start ===")
     data = make_regression()
-    log("[main] fitting hero smooth (Matérn)")
     model = gamfit.fit(data, "y ~ matern(x1, x2)")
-    log("[main] hero Matérn fit done")
+    gx, gy, mean = grid_eval(model, side=120)
 
-    gx, gy, mean = render_hero(data, model)
-    surfaces = render_zoo(data, mean)
-    render_3d_shaded(gx, gy, mean)
+    render_zoo(data, mean)
     render_3d_wireframe(data, gx, gy, mean)
-    render_3d_compare(surfaces)
     render_marginal_slope_3d()
-
     log("=== render_all done ===")
 
 
