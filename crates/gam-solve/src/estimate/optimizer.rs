@@ -1685,8 +1685,8 @@ where
     // Where every term has lost its penalty. The criterion only rises below it, except along a
     // penalty whose energy still counts, so a second minimum is looked for here, not at the edge.
     let least_penalized = rho_resolvability.lower.clone();
-    if let Some(strengths) = reml_state.log_strengths_of_one_variance() {
-        rho_resolvability.lower_past_energies(&strengths);
+    if let Some((variance, energies)) = reml_state.least_squares_energies() {
+        rho_resolvability.lower_past_energies(variance, &energies);
     }
     // The domain is a numerical device, not the prior: the ρ-posterior
     // integrates over all of ℝ^K and continues the criterion past each

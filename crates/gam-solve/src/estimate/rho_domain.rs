@@ -21,8 +21,8 @@
 //! structural result, not a wall.
 //!
 //! That counts degrees of freedom only. A Gaussian criterion also carries the
-//! penalty's energy in its estimate of the variance, so there the lower edge
-//! moves further down ([`ResolvabilityDomain::lower_past_energies`]).
+//! penalty's energy in its estimate of the variance, and beside a very large
+//! coefficient that moves the lower edge further down ([`lower_past_energy`]).
 
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use faer::Side;
@@ -504,20 +504,32 @@ pub(crate) struct ResolvabilityDomain {
     pub(crate) lower_is_saturated: Vec<bool>,
 }
 
+/// `lower`, or an edge below it for a penalty that a Gaussian criterion still resolves there.
+///
+/// The criterion has `½ν·ln(RSS + Σλβ̂ᵀSβ̂)`. For a term without degrees of freedom left it is
+/// smallest where the energy `λβ̂ᵀSβ̂` is one residual variance for each penalized direction. That
+/// lies below `√ε γ_min` for a coefficient more than `ε^(−1/4)`, about 8,000, standard errors from
+/// zero. A search held above it adds the energy to the variance, and every other smooth is judged by
+/// that sum and flattened. The range then ends where the energy is `√ε` of one variance.
+///
+/// `variance` and `energy = β̂ᵀSβ̂` are those of a fit that hardly penalizes the term.
+pub fn lower_past_energy(lower: f64, variance: f64, energy: f64) -> f64 {
+    let one_variance = (variance / energy).ln();
+    if one_variance < lower {
+        (one_variance + log_gradient_resolution()).max(gam_problem::LOG_STRENGTH_MIN)
+    } else {
+        lower
+    }
+}
+
 impl ResolvabilityDomain {
-    /// Moves each saturated lower edge to where the penalty's energy is out of a Gaussian
-    /// criterion's gradient too.
-    ///
-    /// The criterion has `½ν·ln(RSS + Σλβ̂ᵀSβ̂)`, and at the strength `one_variance[k]` the energy of
-    /// penalty `k` is one residual variance. That is below `√ε γ_min` for a coefficient more
-    /// than `ε^(−1/4)`, about 8,000, standard errors from zero. A search held at `√ε γ_min` there
-    /// adds the energy to the variance, and every other smooth is judged by that sum and flattened.
-    pub(crate) fn lower_past_energies(&mut self, one_variance: &Array1<f64>) {
-        for (k, &strength) in one_variance.iter().enumerate() {
-            let edge = strength + log_gradient_resolution();
+    /// [`lower_past_energy`] for each saturated lower edge.
+    pub(crate) fn lower_past_energies(&mut self, variance: f64, energies: &[f64]) {
+        for (k, &energy) in energies.iter().enumerate() {
+            let edge = lower_past_energy(self.lower[k], variance, energy);
             if self.lower_is_saturated[k] && edge < self.lower[k] {
-                self.lower[k] = edge.max(gam_problem::LOG_STRENGTH_MIN);
-                self.lower_is_saturated[k] = self.lower[k] == edge;
+                self.lower[k] = edge;
+                self.lower_is_saturated[k] = edge > gam_problem::LOG_STRENGTH_MIN;
                 self.lower_is_limit[k] &= self.lower_is_saturated[k];
             }
         }
