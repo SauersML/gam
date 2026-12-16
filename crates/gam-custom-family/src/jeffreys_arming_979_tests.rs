@@ -11,8 +11,7 @@
 //! the caller unchanged.
 
 use super::*;
-use crate::test_support::outerobjectivegradienthessian_labeled;
-use gam_linalg::matrix::SymmetricMatrix;
+use crate::test_support::{exact_newton_block, outerobjectivegradienthessian_labeled};
 use gam_solve::model_types::UnifiedFitResult;
 use ndarray::array;
 
@@ -55,10 +54,10 @@ impl CustomFamily for ArmableQuarticFamily {
             log_likelihood: self.linear * beta
                 - 0.5 * beta * beta
                 - self.curvature * beta.powi(4) / 12.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![self.linear - beta - self.curvature * beta.powi(3) / 3.0],
-                hessian: SymmetricMatrix::Dense(array![[1.0 + self.curvature * beta * beta]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                array![self.linear - beta - self.curvature * beta.powi(3) / 3.0],
+                array![[1.0 + self.curvature * beta * beta]],
+            )],
         })
     }
 
@@ -320,13 +319,13 @@ impl CustomFamily for CoupledQuarticPairFamily {
         let quartic = |j: usize| {
             self.linear[j] * beta[j] - 0.5 * beta[j] * beta[j] - self.curvature * beta[j].powi(4) / 12.0
         };
-        let working_set = |j: usize| BlockWorkingSet::ExactNewton {
-            gradient: array![
+        let working_set = |j: usize| exact_newton_block(
+            array![
                 self.linear[j] - beta[j] - self.curvature * beta[j].powi(3) / 3.0
                     + self.coupling * beta[1 - j]
             ],
-            hessian: SymmetricMatrix::Dense(array![[1.0 + self.curvature * beta[j] * beta[j]]]),
-        };
+            array![[1.0 + self.curvature * beta[j] * beta[j]]],
+        );
         Ok(FamilyEvaluation {
             log_likelihood: quartic(0) + quartic(1) + self.coupling * beta[0] * beta[1],
             blockworking_sets: vec![working_set(0), working_set(1)],

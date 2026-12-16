@@ -100,6 +100,14 @@ pub(crate) fn outerobjectivegradienthessian_labeled<
     pullback_labeled_outer_eval(base, rho, layout, rho_prior, eval_mode)
 }
 
+/// One block's exact score and observed information.
+pub(crate) fn exact_newton_block(gradient: Array1<f64>, hessian: Array2<f64>) -> BlockWorkingSet {
+    BlockWorkingSet::ExactNewton {
+        gradient,
+        hessian: gam_linalg::matrix::SymmetricMatrix::Dense(hessian),
+    }
+}
+
 /// A certified mode at `block_states` under the penalties `s_lambdas`, with `gradient = ∇F`.
 pub(crate) fn certified_mode(
     block_states: Vec<ParameterBlockState>,

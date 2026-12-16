@@ -913,7 +913,7 @@ mod required_covariance_tests {
     //! mode-only artifact. The fixture is genuinely singular (not a marginal
     //! knife-edge), so the assertion is deterministic and load-independent.
     use super::*;
-    use gam_linalg::matrix::SymmetricMatrix;
+    use crate::test_support::exact_newton_block;
     use gam_problem::test_support::spec_from_dense;
     use ndarray::array;
 
@@ -1150,10 +1150,10 @@ mod required_covariance_tests {
             }
             Ok(FamilyEvaluation {
                 log_likelihood: -0.5 * states[0].beta[0].powi(2),
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![-states[0].beta[0]],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                }],
+                blockworking_sets: vec![exact_newton_block(
+                    array![-states[0].beta[0]],
+                    array![[1.0]],
+                )],
             })
         }
 
@@ -1234,10 +1234,7 @@ mod required_covariance_tests {
             let beta = states[0].beta[0];
             Ok(FamilyEvaluation {
                 log_likelihood: -0.5 * (beta + 1.0).powi(2),
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![-1.0 - beta],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                }],
+                blockworking_sets: vec![exact_newton_block(array![-1.0 - beta], array![[1.0]])],
             })
         }
 
@@ -1371,10 +1368,10 @@ mod required_covariance_tests {
             let beta = states[0].beta.clone();
             Ok(FamilyEvaluation {
                 log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![-beta[0] - 3.0 * beta[1], -3.0 * beta[0] - beta[1]],
-                    hessian: SymmetricMatrix::Dense(array![[1.0, 3.0], [3.0, 1.0]]),
-                }],
+                blockworking_sets: vec![exact_newton_block(
+                    array![-beta[0] - 3.0 * beta[1], -3.0 * beta[0] - beta[1]],
+                    array![[1.0, 3.0], [3.0, 1.0]],
+                )],
             })
         }
 
@@ -1657,10 +1654,10 @@ mod required_covariance_tests {
             let beta = states[0].beta.clone();
             Ok(FamilyEvaluation {
                 log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![-beta[0], 2.0 * beta[1]],
-                    hessian: SymmetricMatrix::Dense(array![[1.0, 0.0], [0.0, -2.0]]),
-                }],
+                blockworking_sets: vec![exact_newton_block(
+                    array![-beta[0], 2.0 * beta[1]],
+                    array![[1.0, 0.0], [0.0, -2.0]],
+                )],
             })
         }
 

@@ -269,14 +269,8 @@ impl CustomFamily for TwoBlockNonFiniteCurvatureFamily {
         Ok(FamilyEvaluation {
             log_likelihood: beta0 + beta1,
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![1.0],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![1.0],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
+                exact_newton_block(array![1.0], array![[1.0]]),
+                exact_newton_block(array![1.0], array![[1.0]]),
             ],
         })
     }
@@ -322,29 +316,7 @@ pub(crate) struct TwoBlockJointSurrogateFamily;
 
 impl CustomFamily for TwoBlockJointSurrogateFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n0 = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        let n1 = block_states
-            .get(1)
-            .ok_or_else(|| "missing block 1".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![
-                BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n0),
-                    working_weights: Array1::ones(n0),
-                },
-                BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n1),
-                    working_weights: Array1::ones(n1),
-                },
-            ],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn exact_newton_joint_hessian_with_specs(
@@ -413,10 +385,7 @@ impl CustomFamily for OneBlockQuadraticFamily {
         let resid = beta - self.target;
         Ok(FamilyEvaluation {
             log_likelihood: -resid * resid,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![-2.0 * resid],
-                hessian: SymmetricMatrix::Dense(array![[2.0]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![-2.0 * resid], array![[2.0]])],
         })
     }
 
@@ -479,10 +448,7 @@ impl CustomFamily for OneBlockExactPsiHookFamily {
         require_layout(block_states, 1, 1, "OneBlockExactPsiHookFamily::evaluate")?;
         Ok(FamilyEvaluation {
             log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![0.0],
-                hessian: SymmetricMatrix::Dense(array![[1.0]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![0.0], array![[1.0]])],
         })
     }
 
@@ -585,10 +551,7 @@ impl CustomFamily for OneBlockIndefiniteFamily {
         )?;
         Ok(FamilyEvaluation {
             log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![0.0],
-                hessian: SymmetricMatrix::Dense(array![[-1.0]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![0.0], array![[-1.0]])],
         })
     }
 
@@ -620,10 +583,7 @@ impl CustomFamily for OneBlockAsymmetricHessianFamily {
         let gradient = -h.dot(&beta);
         Ok(FamilyEvaluation {
             log_likelihood: -0.5 * beta.dot(&h.dot(&beta)),
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient,
-                hessian: SymmetricMatrix::Dense(h),
-            }],
+            blockworking_sets: vec![exact_newton_block(gradient, h)],
         })
     }
 
@@ -662,14 +622,7 @@ pub(crate) struct OneBlockCovarianceErrorFamily;
 
 impl CustomFamily for OneBlockCovarianceErrorFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states[0].eta.len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn exact_newton_joint_hessian_with_specs(
@@ -1239,10 +1192,10 @@ pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
             assert_eq!(block_states.len(), 1);
             Ok(FamilyEvaluation {
                 log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![0.0, 0.0],
-                    hessian: SymmetricMatrix::Dense(array![[1.0, 0.0], [0.0, 1.0]]),
-                }],
+                blockworking_sets: vec![exact_newton_block(
+                    array![0.0, 0.0],
+                    array![[1.0, 0.0], [0.0, 1.0]],
+                )],
             })
         }
         fn max_feasible_step_size(
@@ -2154,10 +2107,7 @@ impl CustomFamily for TwoBlockNaNHessianFamily {
                     working_response: Array1::zeros(n0),
                     working_weights: Array1::ones(n0),
                 },
-                BlockWorkingSet::ExactNewton {
-                    gradient: Array1::zeros(p1),
-                    hessian: SymmetricMatrix::Dense(hessian),
-                },
+                exact_newton_block(Array1::zeros(p1), hessian),
             ],
         })
     }
@@ -2187,10 +2137,7 @@ impl CustomFamily for TwoBlockFiniteHessianFamily {
                     working_response: Array1::zeros(n0),
                     working_weights: Array1::ones(n0),
                 },
-                BlockWorkingSet::ExactNewton {
-                    gradient: -beta1.clone(),
-                    hessian: SymmetricMatrix::Dense(Array2::eye(p1)),
-                },
+                exact_newton_block(-beta1.clone(), Array2::eye(p1)),
             ],
         })
     }
@@ -2294,10 +2241,7 @@ pub(crate) fn a_non_finite_hessian_drift_is_refused() {
                 .clone();
             Ok(FamilyEvaluation {
                 log_likelihood: -0.5 * beta.dot(&beta),
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: beta.mapv(|v| -v),
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                }],
+                blockworking_sets: vec![exact_newton_block(beta.mapv(|v| -v), array![[1.0]])],
             })
         }
 
@@ -2438,14 +2382,8 @@ impl CustomFamily for HeterogeneousEtaLengthFamily {
         Ok(FamilyEvaluation {
             log_likelihood: ll,
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: grad0,
-                    hessian: SymmetricMatrix::Dense(Array2::eye(p0)),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: grad1,
-                    hessian: SymmetricMatrix::Dense(Array2::eye(p1)),
-                },
+                exact_newton_block(grad0, Array2::eye(p0)),
+                exact_newton_block(grad1, Array2::eye(p1)),
             ],
         })
     }
@@ -2514,14 +2452,14 @@ pub(crate) fn uniform_eta_lengths_do_not_panic() {
             Ok(FamilyEvaluation {
                 log_likelihood: ll,
                 blockworking_sets: vec![
-                    BlockWorkingSet::ExactNewton {
-                        gradient: &(-&block_states[0].beta) + &Array1::from_elem(p0, 0.1),
-                        hessian: SymmetricMatrix::Dense(Array2::eye(p0)),
-                    },
-                    BlockWorkingSet::ExactNewton {
-                        gradient: &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1),
-                        hessian: SymmetricMatrix::Dense(Array2::eye(p1)),
-                    },
+                    exact_newton_block(
+                        &(-&block_states[0].beta) + &Array1::from_elem(p0, 0.1),
+                        Array2::eye(p0),
+                    ),
+                    exact_newton_block(
+                        &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1),
+                        Array2::eye(p1),
+                    ),
                 ],
             })
         }
@@ -2621,14 +2559,8 @@ pub(crate) fn heterogeneous_eta_no_panic_when_all_blocks_converged() {
             Ok(FamilyEvaluation {
                 log_likelihood: ll,
                 blockworking_sets: vec![
-                    BlockWorkingSet::ExactNewton {
-                        gradient: Array1::zeros(p0),
-                        hessian: SymmetricMatrix::Dense(Array2::eye(p0)),
-                    },
-                    BlockWorkingSet::ExactNewton {
-                        gradient: Array1::zeros(p1),
-                        hessian: SymmetricMatrix::Dense(Array2::eye(p1)),
-                    },
+                    exact_newton_block(Array1::zeros(p0), Array2::eye(p0)),
+                    exact_newton_block(Array1::zeros(p1), Array2::eye(p1)),
                 ],
             })
         }
@@ -2682,16 +2614,13 @@ pub(crate) fn heterogeneous_eta_completes_when_only_small_block_steps() {
             Ok(FamilyEvaluation {
                 log_likelihood: ll,
                 blockworking_sets: vec![
-                    BlockWorkingSet::ExactNewton {
-                        // Block 0: converged, step=0
-                        gradient: Array1::zeros(p0),
-                        hessian: SymmetricMatrix::Dense(Array2::eye(p0)),
-                    },
-                    BlockWorkingSet::ExactNewton {
-                        // Block 1: nontrivial step
-                        gradient: &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1),
-                        hessian: SymmetricMatrix::Dense(Array2::eye(p1)),
-                    },
+                    // Block 0: converged, step=0
+                    exact_newton_block(Array1::zeros(p0), Array2::eye(p0)),
+                    // Block 1: nontrivial step
+                    exact_newton_block(
+                        &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1),
+                        Array2::eye(p1),
+                    ),
                 ],
             })
         }
@@ -3874,10 +3803,10 @@ impl CustomFamily for FadingInformationFamily {
         let slope = Self::WEIGHT * Self::SCALE;
         Ok(FamilyEvaluation {
             log_likelihood: Self::TILT * Self::SCALE * t - slope * Self::SCALE * (u.sqrt() - 1.0),
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![Self::TILT - slope * t / u.sqrt()],
-                hessian: SymmetricMatrix::Dense(array![[Self::WEIGHT * u.powf(-1.5)]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                array![Self::TILT - slope * t / u.sqrt()],
+                array![[Self::WEIGHT * u.powf(-1.5)]],
+            )],
         })
     }
 

@@ -109,16 +109,14 @@ impl CustomFamily for TiltedDoubleWellFamily {
         if let Some((quartic, convex)) = self.homotopy_weights() {
             return Ok(FamilyEvaluation {
                 log_likelihood: -(quartic * well * well + self.tilt * beta + convex * beta * beta),
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![
+                blockworking_sets: vec![exact_newton_block(
+                    array![
                         -(quartic * (4.0 * beta * beta * beta - 4.0 * beta)
                             + self.tilt
                             + 2.0 * convex * beta)
                     ],
-                    hessian: SymmetricMatrix::Dense(array![[
-                        quartic * (12.0 * beta * beta - 4.0) + 2.0 * convex
-                    ]]),
-                }],
+                    array![[quartic * (12.0 * beta * beta - 4.0) + 2.0 * convex]],
+                )],
             });
         }
         Ok(FamilyEvaluation {
@@ -787,10 +785,10 @@ impl CustomFamily for RoundedQuadraticFamily {
         let residual = &self.center - beta;
         Ok(FamilyEvaluation {
             log_likelihood: -0.5 * self.curvature * residual.dot(&residual),
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: &residual * self.curvature,
-                hessian: SymmetricMatrix::Dense(Array2::eye(2) * self.curvature),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                &residual * self.curvature,
+                Array2::eye(2) * self.curvature,
+            )],
         })
     }
 
@@ -1280,14 +1278,11 @@ impl CustomFamily for DecoupledTwoBlockDoubleWellFamily {
         Ok(FamilyEvaluation {
             log_likelihood: -(well * well + TILT * beta + 0.5 * (gamma - 1.0) * (gamma - 1.0)),
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![-(4.0 * beta * beta * beta - 4.0 * beta + TILT)],
-                    hessian: SymmetricMatrix::Dense(array![[12.0 * beta * beta - 4.0]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![-(gamma - 1.0)],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
+                exact_newton_block(
+                    array![-(4.0 * beta * beta * beta - 4.0 * beta + TILT)],
+                    array![[12.0 * beta * beta - 4.0]],
+                ),
+                exact_newton_block(array![-(gamma - 1.0)], array![[1.0]]),
             ],
         })
     }
@@ -1437,10 +1432,10 @@ impl CustomFamily for ThreeWellFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         Ok(FamilyEvaluation {
             log_likelihood: -Self::derivative(block_states, 0),
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![-Self::derivative(block_states, 1)],
-                hessian: SymmetricMatrix::Dense(array![[Self::derivative(block_states, 2)]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                array![-Self::derivative(block_states, 1)],
+                array![[Self::derivative(block_states, 2)]],
+            )],
         })
     }
 

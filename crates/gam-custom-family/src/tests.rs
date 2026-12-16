@@ -3,7 +3,9 @@
 //! as `#[cfg(test)] mod tests;`; reaches the FD helper via `super::test_support`.
 
 use super::*;
-use crate::test_support::{certified_mode, outerobjectivegradienthessian_labeled};
+use crate::test_support::{
+    certified_mode, exact_newton_block, outerobjectivegradienthessian_labeled,
+};
 use gam_linalg::matrix::{FiniteSignedWeightsView, SymmetricMatrix};
 use gam_problem::test_support::spec_from_dense;
 
@@ -104,6 +106,30 @@ pub(crate) fn assert_states_finite(block_states: &[ParameterBlockState], context
     }
 }
 
+/// Both of the above, for a hook that receives states and specs.
+pub(crate) fn assert_hook_inputs(
+    block_states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    context: &str,
+) {
+    assert_states_finite(block_states, context);
+    assert_specs_consistent(specs, context);
+}
+
+/// The evaluation of a constant likelihood, for a fixture that pins another hook.
+pub(crate) fn flat_evaluation(block_states: &[ParameterBlockState]) -> FamilyEvaluation {
+    FamilyEvaluation {
+        log_likelihood: 0.0,
+        blockworking_sets: block_states
+            .iter()
+            .map(|state| BlockWorkingSet::Diagonal {
+                working_response: Array1::zeros(state.eta.len()),
+                working_weights: Array1::ones(state.eta.len()),
+            })
+            .collect(),
+    }
+}
+
 /// A directional-derivative probe must be a finite direction; a NaN direction
 /// would make any curvature answer built from it vacuously "correct".
 pub(crate) fn assert_direction_finite(direction: &Array1<f64>, context: &str) {
@@ -165,17 +191,17 @@ pub(crate) fn assert_options_well_formed(options: &BlockwiseFitOptions, context:
     );
 }
 
-/// The inequality face a family returns for `block_idx` lives in that block's
-/// coefficient coordinates: it must be as wide as the block's design, as tall
+/// The inequality face `aβ ≥ b` a family returns for `block_idx`. It lives in that
+/// block's coefficient coordinates: it must be as wide as the block's design, as tall
 /// as its own right-hand side, and it describes the face at the current mode,
 /// which must therefore be finite.
-pub(crate) fn assert_block_face(
+pub(crate) fn block_face(
     block_states: &[ParameterBlockState],
     block_idx: usize,
     block_spec: &ParameterBlockSpec,
-    a: &Array2<f64>,
-    b: &Array1<f64>,
-) {
+    a: Array2<f64>,
+    b: Array1<f64>,
+) -> Result<Option<ConstraintSet>, String> {
     assert!(
         !block_spec.name.is_empty(),
         "block {block_idx} constraint face: the block must be named"
@@ -191,6 +217,7 @@ pub(crate) fn assert_block_face(
         block_spec.design.ncols(),
         "block {block_idx} constraint face must live in that block's coefficient coordinates"
     );
+    Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints { a, b })))
 }
 
 #[test]
@@ -1569,10 +1596,7 @@ impl CustomFamily for InnerPreludeWorkspaceFamily {
         self.evaluations.fetch_add(1, Ordering::Relaxed);
         Ok(FamilyEvaluation {
             log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![1.0],
-                hessian: SymmetricMatrix::Dense(array![[1.0]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![1.0], array![[1.0]])],
         })
     }
 
@@ -2166,8 +2190,7 @@ pub(crate) fn workspace_first_order_terms_are_single_authority_without_direct_re
             hyper_layout: &CustomFamilyHyperLayout,
             psi_index: usize,
         ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-            assert_states_finite(block_states, "workspace-authority direct psi terms");
-            assert_specs_consistent(specs, "workspace-authority direct psi terms");
+            assert_hook_inputs(block_states, specs, "workspace-authority direct psi terms");
             assert_psi_axis_in_layout(
                 hyper_layout,
                 psi_index,
@@ -2277,8 +2300,7 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
             block_states: &[ParameterBlockState],
             specs: &[ParameterBlockSpec],
         ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "workspace-Jeffreys information");
-            assert_specs_consistent(specs, "workspace-Jeffreys information");
+            assert_hook_inputs(block_states, specs, "workspace-Jeffreys information");
             // Inside the absolute conditioning-gate band, so both the mixed
             // value derivative and the explicit H_phi derivative are active.
             Ok(Some(array![[0.5]]))
@@ -2290,8 +2312,7 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
             specs: &[ParameterBlockSpec],
             direction: &Array1<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "workspace-Jeffreys information drift");
-            assert_specs_consistent(specs, "workspace-Jeffreys information drift");
+            assert_hook_inputs(block_states, specs, "workspace-Jeffreys information drift");
             assert_eq!(direction.len(), 1);
             Ok(Some(array![[0.0]]))
         }
@@ -2303,8 +2324,7 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
             specs: &[ParameterBlockSpec],
             weight: &Array2<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "workspace-Jeffreys trace Hessian");
-            assert_specs_consistent(specs, "workspace-Jeffreys trace Hessian");
+            assert_hook_inputs(block_states, specs, "workspace-Jeffreys trace Hessian");
             Ok(Some(Array2::zeros(weight.dim())))
         }
 
@@ -2467,8 +2487,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             block_states: &[ParameterBlockState],
             specs: &[ParameterBlockSpec],
         ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "contraction-Jeffreys information");
-            assert_specs_consistent(specs, "contraction-Jeffreys information");
+            assert_hook_inputs(block_states, specs, "contraction-Jeffreys information");
             // The smallest eigenvalue sits inside the absolute conditioning-gate
             // band, so both explicit-psi Jeffreys terms are active.
             Ok(Some(array![
@@ -2484,8 +2503,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             specs: &[ParameterBlockSpec],
             direction: &Array1<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "contraction-Jeffreys information drift");
-            assert_specs_consistent(specs, "contraction-Jeffreys information drift");
+            assert_hook_inputs(block_states, specs, "contraction-Jeffreys information drift");
             assert_eq!(direction.len(), P);
             let mut derivative = Array2::<f64>::zeros((P, P));
             for (axis, &weight) in direction.iter().enumerate() {
@@ -2501,8 +2519,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             specs: &[ParameterBlockSpec],
             weight: &Array2<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "contraction-Jeffreys trace Hessian");
-            assert_specs_consistent(specs, "contraction-Jeffreys trace Hessian");
+            assert_hook_inputs(block_states, specs, "contraction-Jeffreys trace Hessian");
             Ok(Some(Array2::zeros(weight.dim())))
         }
     }
@@ -2833,8 +2850,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             block_states: &[ParameterBlockState],
             specs: &[ParameterBlockSpec],
         ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "full-data Jeffreys information");
-            assert_specs_consistent(specs, "full-data Jeffreys information");
+            assert_hook_inputs(block_states, specs, "full-data Jeffreys information");
             Ok(Some(information()))
         }
 
@@ -2844,8 +2860,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             specs: &[ParameterBlockSpec],
             direction: &Array1<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "full-data Jeffreys information drift");
-            assert_specs_consistent(specs, "full-data Jeffreys information drift");
+            assert_hook_inputs(block_states, specs, "full-data Jeffreys information drift");
             let mut derivative = Array2::<f64>::zeros((P, P));
             for (axis, &weight) in direction.iter().enumerate() {
                 derivative.scaled_add(weight, &symmetric(1.0 + axis as f64));
@@ -2860,8 +2875,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             specs: &[ParameterBlockSpec],
             weight: &Array2<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "full-data Jeffreys trace Hessian");
-            assert_specs_consistent(specs, "full-data Jeffreys trace Hessian");
+            assert_hook_inputs(block_states, specs, "full-data Jeffreys trace Hessian");
             Ok(Some(Array2::zeros(weight.dim())))
         }
 
@@ -2871,8 +2885,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             specs: &[ParameterBlockSpec],
             hyper_layout: &CustomFamilyHyperLayout,
         ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-            assert_states_finite(block_states, "full-data Jeffreys psi workspace");
-            assert_specs_consistent(specs, "full-data Jeffreys psi workspace");
+            assert_hook_inputs(block_states, specs, "full-data Jeffreys psi workspace");
             assert_eq!(hyper_layout.len(), PSI);
             Ok(Some(Arc::new(RowPsi { subsampled: false })))
         }
@@ -3296,14 +3309,7 @@ pub(crate) fn custom_family_outer_derivatives_respects_missing_second_order_capa
             &self,
             block_states: &[ParameterBlockState],
         ) -> Result<FamilyEvaluation, String> {
-            let n = block_states[0].eta.len();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n),
-                    working_weights: Array1::ones(n),
-                }],
-            })
+            Ok(flat_evaluation(block_states))
         }
 
         fn exact_outer_derivative_order(
@@ -3660,10 +3666,7 @@ impl CustomFamily for OneBlockQuarticExactFamily {
         let hessian = 1.0 + self.curvature * beta * beta;
         Ok(FamilyEvaluation {
             log_likelihood,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![gradient],
-                hessian: SymmetricMatrix::Dense(array![[hessian]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![gradient], array![[hessian]])],
         })
     }
 
@@ -3832,18 +3835,7 @@ struct OuterJeffreysModeCountingFamily {
 
 impl CustomFamily for OuterJeffreysModeCountingFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_term_required(&self) -> bool {
@@ -3855,8 +3847,7 @@ impl CustomFamily for OuterJeffreysModeCountingFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "outer-Jeffreys information");
-        assert_specs_consistent(specs, "outer-Jeffreys information");
+        assert_hook_inputs(block_states, specs, "outer-Jeffreys information");
         self.information_calls.fetch_add(1, Ordering::Relaxed);
         // Below the absolute conditioning threshold, so the exact gate is active.
         Ok(Some(array![[0.5]]))
@@ -3867,8 +3858,7 @@ impl CustomFamily for OuterJeffreysModeCountingFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        assert_states_finite(block_states, "outer-Jeffreys all-axes drift");
-        assert_specs_consistent(specs, "outer-Jeffreys all-axes drift");
+        assert_hook_inputs(block_states, specs, "outer-Jeffreys all-axes drift");
         self.axis_batch_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(vec![array![[0.0]]]))
     }
@@ -3879,8 +3869,7 @@ impl CustomFamily for OuterJeffreysModeCountingFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "outer-Jeffreys contracted trace Hessian");
-        assert_specs_consistent(specs, "outer-Jeffreys contracted trace Hessian");
+        assert_hook_inputs(block_states, specs, "outer-Jeffreys contracted trace Hessian");
         assert!(
             weight.iter().all(|value| value.is_finite()),
             "outer-Jeffreys contracted trace Hessian: trace weight must be finite"
@@ -3927,18 +3916,7 @@ pub(crate) struct ObservedJeffreysSeamFamily;
 
 impl CustomFamily for ObservedJeffreysSeamFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn exact_newton_joint_hessian_with_specs(
@@ -4077,18 +4055,7 @@ pub(crate) struct ContractedJeffreysSeamFamily {
 
 impl CustomFamily for ContractedJeffreysSeamFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -4170,33 +4137,13 @@ impl CustomFamily for PairwiseJeffreysSeamFamily {
         false
     }
 
-    // Without this the family never opts into the Jeffreys term, so
-    // `joint_jeffreys_term_strength()` returns 0.0 (its default is
-    // `if joint_jeffreys_term_required() { 1.0 } else { 0.0 }`) and
-    // `jeffreys_completion_on_plan` multiplies the
-    // assembled completion by zero on the way out. The test then compared
-    // `0 x pairwise` = -0.0 against the UNSCALED direct pairwise route
-    // (-10001.5 on the diagonal) and additionally demanded the completion be
-    // nonzero -- two assertions that no family with strength 0 can satisfy.
-    // Every other Jeffreys fixture in this file overrides this; this one was
-    // the omission.
+    // The completion is scaled by the term's strength, which is zero without this.
     fn joint_jeffreys_term_required(&self) -> bool {
         true
     }
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -4303,18 +4250,7 @@ impl CustomFamily for ObservedHessianJeffreysSeamFamily {
     }
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -4491,10 +4427,10 @@ impl CustomFamily for OneBlockBarrierDomainFamily {
         }
         Ok(FamilyEvaluation {
             log_likelihood: 2.0 * x.ln() - x,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![2.0 / x - 1.0],
-                hessian: SymmetricMatrix::Dense(array![[2.0 / (x * x)]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                array![2.0 / x - 1.0],
+                array![[2.0 / (x * x)]],
+            )],
         })
     }
 
@@ -4507,13 +4443,7 @@ impl CustomFamily for OneBlockBarrierDomainFamily {
         if block_idx != 0 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![self.lower];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![self.lower])
     }
 }
 
@@ -4629,10 +4559,7 @@ impl CustomFamily for OneBlockConstrainedExactFamily {
         let ll = -0.5 * (beta - self.target) * (beta - self.target);
         Ok(FamilyEvaluation {
             log_likelihood: ll,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![g],
-                hessian: SymmetricMatrix::Dense(array![[1.0]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![g], array![[1.0]])],
         })
     }
 
@@ -4645,13 +4572,7 @@ impl CustomFamily for OneBlockConstrainedExactFamily {
         if block_idx != 0 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![self.lower];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![self.lower])
     }
 }
 
@@ -4802,10 +4723,7 @@ impl CustomFamily for TwoCoefConstrainedExactFamily {
         let ll = -0.5 * resid.dot(&resid);
         Ok(FamilyEvaluation {
             log_likelihood: ll,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: resid.clone(),
-                hessian: SymmetricMatrix::Dense(Array2::eye(2)),
-            }],
+            blockworking_sets: vec![exact_newton_block(resid.clone(), Array2::eye(2))],
         })
     }
 
@@ -4818,13 +4736,7 @@ impl CustomFamily for TwoCoefConstrainedExactFamily {
         if block_idx != 0 {
             return Ok(None);
         }
-        let a = Array2::eye(2);
-        let b = Array1::zeros(2);
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, Array2::eye(2), Array1::zeros(2))
     }
 }
 
@@ -4839,10 +4751,7 @@ impl CustomFamily for OneBlockConstrainedNaNHessianFamily {
         assert_states_finite(block_states, "NaN-Hessian family evaluate");
         Ok(FamilyEvaluation {
             log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![0.0],
-                hessian: SymmetricMatrix::Dense(array![[f64::NAN]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![0.0], array![[f64::NAN]])],
         })
     }
 
@@ -4855,13 +4764,7 @@ impl CustomFamily for OneBlockConstrainedNaNHessianFamily {
         if block_idx != 0 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![0.0];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![0.0])
     }
 }
 
@@ -4873,10 +4776,7 @@ impl CustomFamily for PreferJointExactFamily {
         assert_states_finite(block_states, "prefer-joint family evaluate");
         Ok(FamilyEvaluation {
             log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![0.0],
-                hessian: SymmetricMatrix::Dense(array![[2.0]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![0.0], array![[2.0]])],
         })
     }
 
@@ -4930,14 +4830,8 @@ impl CustomFamily for TwoBlockJointConstrainedFamily {
                 + beta0
                 + beta1,
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![g0],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![g1],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
+                exact_newton_block(array![g0], array![[1.0]]),
+                exact_newton_block(array![g1], array![[1.0]]),
             ],
         })
     }
@@ -4969,13 +4863,7 @@ impl CustomFamily for TwoBlockJointConstrainedFamily {
         if block_idx >= 2 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![0.0];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![0.0])
     }
 }
 
@@ -4995,14 +4883,8 @@ impl CustomFamily for TwoBlockJointActiveFaceFamily {
         Ok(FamilyEvaluation {
             log_likelihood: -0.5 * resid.dot(&h_resid),
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![h_resid[0]],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![h_resid[1]],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
+                exact_newton_block(array![h_resid[0]], array![[1.0]]),
+                exact_newton_block(array![h_resid[1]], array![[1.0]]),
             ],
         })
     }
@@ -5038,13 +4920,7 @@ impl CustomFamily for TwoBlockJointActiveFaceFamily {
         if block_idx >= 2 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![0.0];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![0.0])
     }
 }
 
@@ -5058,14 +4934,8 @@ impl CustomFamily for TwoBlockPersistentGradientFamily {
         Ok(FamilyEvaluation {
             log_likelihood: beta0 + beta1,
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![1.0],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![1.0],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
+                exact_newton_block(array![1.0], array![[1.0]]),
+                exact_newton_block(array![1.0], array![[1.0]]),
             ],
         })
     }
@@ -5153,14 +5023,14 @@ impl CustomFamily for TwoBlockInexactNewtonModelFamily {
         Ok(FamilyEvaluation {
             log_likelihood: -0.5 * (e[0] * ce[0] + e[1] * ce[1]),
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![-self.score_sign * ce[0]],
-                    hessian: SymmetricMatrix::Dense(array![[self.model_scale * c[0][0]]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![-self.score_sign * ce[1]],
-                    hessian: SymmetricMatrix::Dense(array![[self.model_scale * c[1][1]]]),
-                },
+                exact_newton_block(
+                    array![-self.score_sign * ce[0]],
+                    array![[self.model_scale * c[0][0]]],
+                ),
+                exact_newton_block(
+                    array![-self.score_sign * ce[1]],
+                    array![[self.model_scale * c[1][1]]],
+                ),
             ],
         })
     }
@@ -5203,13 +5073,7 @@ impl CustomFamily for TwoBlockInexactNewtonModelFamily {
         if block_idx != 1 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![bound];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![bound])
     }
 }
 
@@ -5644,14 +5508,8 @@ impl CustomFamily for OneStepReturnedSaddleFamily {
         Ok(FamilyEvaluation {
             log_likelihood: -negative_log_likelihood,
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![score_x],
-                    hessian: SymmetricMatrix::Dense(array![[hessian[(0, 0)]]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![score_y],
-                    hessian: SymmetricMatrix::Dense(array![[hessian[(1, 1)]]]),
-                },
+                exact_newton_block(array![score_x], array![[hessian[(0, 0)]]]),
+                exact_newton_block(array![score_y], array![[hessian[(1, 1)]]]),
             ],
         })
     }
@@ -5726,13 +5584,7 @@ impl CustomFamily for OneStepReturnedSaddleFamily {
         if block_idx != 1 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![bound];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![bound])
     }
 }
 
@@ -5825,10 +5677,10 @@ pub(crate) fn a_radius_left_by_refusals_does_not_certify_a_saddle() {
             }
             Ok(FamilyEvaluation {
                 log_likelihood: -0.25 * (x * x - 1.0).powi(2),
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![x - x.powi(3)],
-                    hessian: SymmetricMatrix::Dense(array![[3.0 * x * x - 1.0]]),
-                }],
+                blockworking_sets: vec![exact_newton_block(
+                    array![x - x.powi(3)],
+                    array![[3.0 * x * x - 1.0]],
+                )],
             })
         }
     }
@@ -5888,10 +5740,7 @@ pub(crate) fn constrained_mode_certificate_reuses_the_returned_modes_workspace()
             let score = Array1::from(TARGET.to_vec()) - &block_states[0].beta;
             Ok(FamilyEvaluation {
                 log_likelihood: -0.5 * score.dot(&score),
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: score,
-                    hessian: SymmetricMatrix::Dense(Array2::eye(2)),
-                }],
+                blockworking_sets: vec![exact_newton_block(score, Array2::eye(2))],
             })
         }
 
@@ -5919,13 +5768,7 @@ pub(crate) fn constrained_mode_certificate_reuses_the_returned_modes_workspace()
             block_idx: usize,
             block_spec: &ParameterBlockSpec,
         ) -> Result<Option<ConstraintSet>, String> {
-            let a = array![[1.0, 0.0]];
-            let b = array![-10.0];
-            assert_block_face(block_states, block_idx, block_spec, &a, &b);
-            Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-                a,
-                b,
-            })))
+            block_face(block_states, block_idx, block_spec, array![[1.0, 0.0]], array![-10.0])
         }
     }
 
@@ -6400,10 +6243,7 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
             let beta = &block_states[0].beta;
             Ok(FamilyEvaluation {
                 log_likelihood: -0.5 * beta.dot(beta),
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: -beta,
-                    hessian: SymmetricMatrix::Dense(Array2::eye(2)),
-                }],
+                blockworking_sets: vec![exact_newton_block(-beta, Array2::eye(2))],
             })
         }
 
@@ -6519,10 +6359,7 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
             let beta = block_states[0].beta[0];
             Ok(FamilyEvaluation {
                 log_likelihood: -0.25 * beta * beta,
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![-0.5 * beta],
-                    hessian: SymmetricMatrix::Dense(array![[0.5]]),
-                }],
+                blockworking_sets: vec![exact_newton_block(array![-0.5 * beta], array![[0.5]])],
             })
         }
 
@@ -6941,8 +6778,7 @@ impl JeffreysThirdInformationDerivative for BetaDependentJeffreysInformationFami
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        assert_states_finite(block_states, "beta-dependent Jeffreys third drift");
-        assert_specs_consistent(specs, "beta-dependent Jeffreys third drift");
+        assert_hook_inputs(block_states, specs, "beta-dependent Jeffreys third drift");
         assert!(
             d_beta_u_flat
                 .iter()
@@ -6957,14 +6793,7 @@ impl JeffreysThirdInformationDerivative for BetaDependentJeffreysInformationFami
 
 impl CustomFamily for BetaDependentJeffreysInformationFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states[0].eta.len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_term_required(&self) -> bool {
@@ -7009,8 +6838,7 @@ impl CustomFamily for BetaDependentJeffreysInformationFamily {
         specs: &[ParameterBlockSpec],
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        assert_states_finite(block_states, "beta-dependent Jeffreys second drift");
-        assert_specs_consistent(specs, "beta-dependent Jeffreys second drift");
+        assert_hook_inputs(block_states, specs, "beta-dependent Jeffreys second drift");
         // `H` is quadratic in beta, so its SECOND directional derivative is
         // constant in beta -- which is a statement about this fixture, not a
         // licence to ignore the state: the assertion above is what says the
@@ -7025,8 +6853,7 @@ impl CustomFamily for BetaDependentJeffreysInformationFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "beta-dependent Jeffreys mixed drift");
-        assert_specs_consistent(specs, "beta-dependent Jeffreys mixed drift");
+        assert_hook_inputs(block_states, specs, "beta-dependent Jeffreys mixed drift");
         let [axis0, axis1] = Self::information_second_axes(d_beta_u_flat);
         Ok(Some(&axis0 * d_beta_v_flat[0] + &axis1 * d_beta_v_flat[1]))
     }
@@ -7303,8 +7130,7 @@ impl JeffreysThirdInformationDerivative for GateBandCompletionFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        assert_states_finite(block_states, "gate-band completion third drift");
-        assert_specs_consistent(specs, "gate-band completion third drift");
+        assert_hook_inputs(block_states, specs, "gate-band completion third drift");
         assert!(
             d_beta_u_flat.iter().chain(d_beta_v_flat.iter()).all(|value| value.is_finite()),
             "gate-band completion third drift: directions must be finite"
@@ -7322,8 +7148,7 @@ impl JeffreysCompletionOuterDerivatives for GateBandCompletionFamily {
         weight: &Array2<f64>,
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "gate-band completion directional contracted trace");
-        assert_specs_consistent(specs, "gate-band completion directional contracted trace");
+        assert_hook_inputs(block_states, specs, "gate-band completion directional contracted trace");
         assert!(
             weight.iter().chain(d_beta_u_flat.iter()).all(|value| value.is_finite()),
             "gate-band completion directional contracted trace: inputs must be finite"
@@ -7339,8 +7164,7 @@ impl JeffreysCompletionOuterDerivatives for GateBandCompletionFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_w_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "gate-band completion second contracted trace");
-        assert_specs_consistent(specs, "gate-band completion second contracted trace");
+        assert_hook_inputs(block_states, specs, "gate-band completion second contracted trace");
         assert!(
             weight
                 .iter()
@@ -7395,8 +7219,7 @@ impl CustomFamily for GateBandCompletionFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "gate-band completion contracted trace");
-        assert_specs_consistent(specs, "gate-band completion contracted trace");
+        assert_hook_inputs(block_states, specs, "gate-band completion contracted trace");
         // `⟨W, H''[e_a, e_b]⟩ = Σ_r 2·x_ra·x_rb·(x_rᵀ W x_r)`.
         let design = Self::design();
         let mut out = Array2::<f64>::zeros((2, 2));

@@ -124,10 +124,10 @@ impl CustomFamily for CancellingRowSumFamily {
         let sum = self.row_sum(block_states[0].beta[0]);
         Ok(FamilyEvaluation {
             log_likelihood: sum.log_likelihood,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![sum.gradient],
-                hessian: SymmetricMatrix::Dense(array![[self.model_curvature()]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                array![sum.gradient],
+                array![[self.model_curvature()]],
+            )],
         })
     }
 
