@@ -57,127 +57,58 @@ pub fn fit_term_collection_forspec(
     )
 }
 
-pub fn fit_term_collection_with_coefficient_groups(
+/// Fit `spec` at its given geometry under coefficient groups, keyed Gamma
+/// precision priors on its penalty blocks, or both.
+///
+/// Keyed priors address the λ coordinates the design itself emits, one per
+/// penalty block; a group appends its own block and coordinate after them.
+/// `priors` replace `options.rho_prior` when there are any.
+pub fn fit_term_collection_with_priors(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
     weights: ArrayView1<'_, f64>,
     offset: ArrayView1<'_, f64>,
     spec: &TermCollectionSpec,
     groups: &[CoefficientGroupSpec],
+    priors: &[(String, f64, f64)],
     family: LikelihoodSpec,
     options: &FitOptions,
 ) -> Result<FittedTermCollection, EstimationError> {
-    if groups.is_empty() {
-        return fit_term_collection_forspec(data, y, weights, offset, spec, family, options);
+    // The bounded solver has its own latent coordinates and reads neither.
+    if spec.has_bounded_linear_terms() && !(groups.is_empty() && priors.is_empty()) {
+        crate::bail_invalid_estim!(
+            "bounded() terms cannot be combined with coefficient_groups or \
+             precision_hyperpriors: the bounded fit does not read them"
+        );
     }
     let design = build_term_collection_design_with_policy(data, spec, &options.resource_policy)?;
-    let base_fit_opts = adaptive_fit_options_base(options, &design);
+    let mut options = adaptive_fit_options_base(options, &design);
+    if !priors.is_empty() {
+        options.rho_prior = realize_keyed_penalty_block_gamma_priors(&design, priors)
+            .map_err(EstimationError::BasisError)?;
+    }
+    if groups.is_empty() {
+        return fit_term_collection_on_realized_design(
+            y, weights, offset, spec, &design, None, family, &options,
+        );
+    }
     let realized = design
-        .realize_coefficient_groups(groups, &base_fit_opts.rho_prior)
+        .realize_coefficient_groups(groups, &options.rho_prior)
         .map_err(EstimationError::BasisError)?;
-    let effective_offset = design
+    options.rho_prior = realized.rho_prior;
+    let offset = design
         .compose_offset(offset, "coefficient-group fit")
         .map_err(EstimationError::BasisError)?;
-    let mut grouped_options = base_fit_opts.clone();
-    grouped_options.rho_prior = realized.rho_prior;
     let fitted = FittedTermCollection {
         fit: gam_solve::estimate::fit_gam_with_penalty_specs(
             design.design.clone(),
             y,
             weights,
-            effective_offset.view(),
+            offset.view(),
             realized.penalty_specs,
             realized.nullspace_dims,
-            family.clone(),
-            &grouped_options,
-        )?,
-        design,
-    };
-    enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
-    Ok(fitted)
-}
-
-pub fn fit_term_collection_with_penalty_block_gamma_priors(
-    data: ArrayView2<'_, f64>,
-    y: ArrayView1<'_, f64>,
-    weights: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
-    spec: &TermCollectionSpec,
-    priors: &[(String, f64, f64)],
-    family: LikelihoodSpec,
-    options: &FitOptions,
-) -> Result<FittedTermCollection, EstimationError> {
-    let design = build_term_collection_design_with_policy(data, spec, &options.resource_policy)?;
-    let effective_offset = design
-        .compose_offset(offset, "penalty-prior fit")
-        .map_err(EstimationError::BasisError)?;
-    let mut fit_opts = adaptive_fit_options_base(options, &design);
-    fit_opts.rho_prior = realize_keyed_penalty_block_gamma_priors(&design, priors)
-        .map_err(EstimationError::BasisError)?;
-    let fitted = FittedTermCollection {
-        fit: fit_gamwith_heuristic_log_lambdas(
-            design.design.clone(),
-            y,
-            weights,
-            effective_offset.view(),
-            &design.penalties,
-            None,
-            family.clone(),
-            &fit_opts,
-        )?,
-        design,
-    };
-    enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
-    Ok(fitted)
-}
-
-pub fn fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
-    data: ArrayView2<'_, f64>,
-    y: ArrayView1<'_, f64>,
-    weights: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
-    spec: &TermCollectionSpec,
-    groups: &[CoefficientGroupSpec],
-    priors: &[(String, f64, f64)],
-    family: LikelihoodSpec,
-    options: &FitOptions,
-) -> Result<FittedTermCollection, EstimationError> {
-    if groups.is_empty() {
-        return fit_term_collection_with_penalty_block_gamma_priors(
-            data, y, weights, offset, spec, priors, family, options,
-        );
-    }
-    if priors.is_empty() {
-        return fit_term_collection_with_coefficient_groups(
-            data, y, weights, offset, spec, groups, family, options,
-        );
-    }
-
-    // The base design already emits one term-named function-space ridge per
-    // recoverable linear effect, so keyed priors and coefficient groups address
-    // the same authoritative λ coordinates as every other fit path.
-    let design = build_term_collection_design_with_policy(data, spec, &options.resource_policy)?;
-    let base_fit_opts = adaptive_fit_options_base(options, &design);
-    let base_rho_prior = realize_keyed_penalty_block_gamma_priors(&design, priors)
-        .map_err(EstimationError::BasisError)?;
-    let realized = design
-        .realize_coefficient_groups(groups, &base_rho_prior)
-        .map_err(EstimationError::BasisError)?;
-    let effective_offset = design
-        .compose_offset(offset, "coefficient-group and penalty-prior fit")
-        .map_err(EstimationError::BasisError)?;
-    let mut grouped_options = base_fit_opts.clone();
-    grouped_options.rho_prior = realized.rho_prior;
-    let fitted = FittedTermCollection {
-        fit: gam_solve::estimate::fit_gam_with_penalty_specs(
-            design.design.clone(),
-            y,
-            weights,
-            effective_offset.view(),
-            realized.penalty_specs,
-            realized.nullspace_dims,
-            family.clone(),
-            &grouped_options,
+            family,
+            &options,
         )?,
         design,
     };

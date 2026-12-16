@@ -158,7 +158,7 @@ fn fit_standard_base(
     } else if !request.coefficient_groups.is_empty()
         || !request.penalty_block_gamma_priors.is_empty()
     {
-        let fitted = fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
+        let fitted = fit_term_collection_with_priors(
             request.data.view(),
             request.y.view(),
             request.weights.view(),

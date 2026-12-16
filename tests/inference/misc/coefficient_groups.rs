@@ -1,7 +1,7 @@
 use gam::estimate::{FitOptions, PenaltySpec, fit_gam_with_penalty_specs};
 use gam::smooth::{
     CoefficientGroupSpec, CoefficientSelector, LinearTermSpec, TermCollectionSpec,
-    build_term_collection_design, fit_term_collection_with_coefficient_groups,
+    build_term_collection_design, fit_term_collection_with_priors,
 };
 use gam::types::{
     CoefficientGroupPrior, InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink,
@@ -243,13 +243,14 @@ fn coefficient_group_spanning_two_terms_matches_manual_merged_penalty() {
         prior: Some(prior),
     }];
 
-    let grouped = fit_term_collection_with_coefficient_groups(
+    let grouped = fit_term_collection_with_priors(
         x.view(),
         y.view(),
         weights.view(),
         offset.view(),
         &spec,
         &groups,
+        &[],
         gaussian_identity_spec(),
         &fit_options(RhoPrior::Flat),
     )
@@ -333,13 +334,14 @@ fn nested_groups_with_gamma_priors_apply_per_level_shrinkage() {
         },
     ];
 
-    let fit = fit_term_collection_with_coefficient_groups(
+    let fit = fit_term_collection_with_priors(
         x.view(),
         y.view(),
         weights.view(),
         offset.view(),
         &spec,
         &groups,
+        &[],
         gaussian_identity_spec(),
         &fit_options(RhoPrior::Flat),
     )

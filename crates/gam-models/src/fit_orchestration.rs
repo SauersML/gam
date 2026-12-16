@@ -65,7 +65,7 @@ use gam_terms::smooth::{
 
 use crate::fit_orchestration::drivers::{
     SpatialLengthScaleOptimizationTiming,
-    fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
+    fit_term_collection_with_priors,
     fit_term_collectionwith_latent_coord_optimization,
     fit_term_collectionwith_spatial_length_scale_optimization_on_design,
     freeze_term_collection_from_design,

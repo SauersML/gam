@@ -3,7 +3,7 @@ use gam::smooth::{
     CoefficientGroupSpec, CoefficientSelector, LinearCoefficientGeometry, LinearTermSpec,
     TermCollectionSpec, build_term_collection_designs_and_freeze_joint,
     build_term_collection_designs_joint,
-    fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
+    fit_term_collection_with_priors,
 };
 use gam::types::{
     CoefficientGroupPrior, InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink,
@@ -92,7 +92,7 @@ fn coefficient_groups_with_gamma_priors_add_distinct_penalty_coordinates() {
         },
     ];
 
-    let fit = fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
+    let fit = fit_term_collection_with_priors(
         data.view(), y.view(), Array1::ones(n).view(), Array1::zeros(n).view(), &spec, &groups,
         &[("x0".into(), 2.0, 1.0), ("x1".into(), 2.0, 1.0)],
         LikelihoodSpec::new(ResponseFamily::Gaussian, InverseLink::Standard(StandardLink::Identity)),
