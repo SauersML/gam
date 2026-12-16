@@ -15,7 +15,6 @@ pub mod calibration;
 pub mod device;
 pub mod device_cache;
 pub mod device_runtime;
-mod dictionary_score;
 pub mod driver;
 pub mod engagement;
 pub mod linalg_dispatch;
@@ -32,10 +31,6 @@ pub mod solver;
 pub use device::GpuDeviceInfo;
 pub use linalg_dispatch::CholeskyVerdict;
 pub use device_runtime::{GpuAbsence, GpuAvailability, GpuAvailabilityRef, GpuRuntime};
-pub use dictionary_score::{
-    DEFAULT_DICTIONARY_SCORE_MIN_ELEMS, DEFAULT_DICTIONARY_SCORE_TILE_ELEMS,
-    DictionaryScoreRoutePlan,
-};
 pub use gpu_error::GpuError;
 pub use policy::GpuDispatchPolicy;
 pub use pool::{balanced_partition, scatter_batched};

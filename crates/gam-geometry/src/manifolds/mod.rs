@@ -8,7 +8,6 @@
 //! Primary manifold types are re-exported at the crate root so callers use one
 //! canonical import surface.
 
-pub mod aitchison_ilr;
 pub mod circle;
 /// Axioms every [`RiemannianManifold`](crate::manifold::RiemannianManifold)
 /// implementation must satisfy, checked against one shared inventory keyed off
@@ -27,7 +26,6 @@ mod constant_curvature_antipodal_resolution_tests;
 mod constant_curvature_conformance_tests;
 pub mod euclidean;
 pub mod grassmann;
-pub mod lie_so;
 pub mod poincare;
 pub mod product;
 pub mod simplex;
