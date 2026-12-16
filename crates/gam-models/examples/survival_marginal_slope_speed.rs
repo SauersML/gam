@@ -154,45 +154,39 @@ fn weibull(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
 }
 
 /// gam#2928: an intercept-only index and slope, so the row kernel is the cost.
-/// The anchored arm declares the skewed 41-node law the scores are drawn from.
+/// Both arms fit the same standard-normal scores; the anchored arm declares the
+/// 41-node discretization of that law, so the two fits agree to quadrature
+/// error and their times differ by the anchor's cost alone.
 fn intercept(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
     let raw: Vec<(f64, f64)> = (0..41)
         .map(|k| {
-            let u = -2.5 + 0.15 * k as f64;
-            let bump = |center: f64| (-0.5 * ((u - center) / 0.5).powi(2)).exp();
-            (u, bump(-0.9) + 0.20 * bump(2.8))
+            let u = -5.0 + 0.25 * k as f64;
+            (u, (-0.5 * u * u).exp())
         })
         .collect();
     let total: f64 = raw.iter().map(|(_, w)| w).sum();
-    let mean = raw.iter().map(|(u, w)| u * w).sum::<f64>() / total;
-    let sd = (raw.iter().map(|(u, w)| (u - mean).powi(2) * w).sum::<f64>() / total).sqrt();
-    let nodes: Vec<f64> = raw.iter().map(|(u, _)| (u - mean) / sd).collect();
+    let sd = (raw.iter().map(|(u, w)| u * u * w).sum::<f64>() / total).sqrt();
+    let nodes: Vec<f64> = raw.iter().map(|(u, _)| u / sd).collect();
     let weights: Vec<f64> = raw.iter().map(|(_, w)| w / total).collect();
     let mut state = 0x2928_0000_0001_u64;
     let mut rows = Vec::with_capacity(n);
     for _ in 0..n {
-        let mut left = unit(&mut state);
-        let node = weights
-            .iter()
-            .position(|w| {
-                left -= w;
-                left < 0.0
-            })
-            .unwrap_or(weights.len() - 1);
-        let z = nodes[node];
+        let z = gauss(&mut state)?;
         let time = event_time(-1.15, 0.95, 1.6, z, 0.0, unit(&mut state))?;
         let censor = 0.35 + 5.0 * unit(&mut state);
         rows.push(vec![time.min(censor).clamp(1e-3, 1e3), f64::from(time <= censor), z]);
     }
+    let anchored = frame == Frame::Anchored;
+    let mut config = FitConfig { time_num_internal_knots: 3, ..base_config(frame) };
+    if anchored {
+        // The declared law fixes the latent measure by itself.
+        config.latent_measure = None;
+        config.declared_latent_law = Some(DeclaredLatentLaw { nodes, weights });
+    }
     Ok(Shape {
         formula: "Surv(time, event) ~ 1".to_string(),
         data: encode(&names(&["time", "event", "z"]), rows)?,
-        config: FitConfig {
-            time_num_internal_knots: 3,
-            declared_latent_law: (frame == Frame::Anchored)
-                .then_some(DeclaredLatentLaw { nodes, weights }),
-            ..base_config(if frame == Frame::Auto { frame } else { Frame::Closed })
-        },
+        config,
     })
 }
 

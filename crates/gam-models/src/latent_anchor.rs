@@ -1498,6 +1498,11 @@ impl AnchorDensity {
             - 0.5 * (q - self.heaviest_eta) * (q + self.heaviest_eta)
     }
 
+    /// `ū = Σ_k ω_k u_k`, the law's mean under the density weights.
+    #[inline]
+    pub(crate) fn mean_node(&self, grid: AnchorGrid<'_>) -> f64 {
+        self.weights.iter().zip(grid.nodes).map(|(weight, node)| weight * node).sum()
+    }
 }
 
 /// The anchor's first partials `(α_q, α_b)` at a solved root, by implicit
@@ -1511,56 +1516,17 @@ impl AnchorDensity {
 ///
 /// Both sides of the marginal give these same two expressions. They are the
 /// order-one entries of the anchor's Taylor table
-/// ([`AnchorTaylor::derivatives`]) without the table: a prediction node
-/// reads `α` and these two partials alone, and the table's order-five lift
-/// per law node was the whole cost of a posterior rule's node. Formed against
-/// the heaviest law node as [`AnchorDensity::at`] forms its weights, so a tail
-/// where every `φ(η_k)` underflows keeps finite ratios; `φ(q)/D` is then
-/// `exp(−½q² − log D)` with `log D` read off the same shifted sum.
+/// ([`AnchorTaylor::derivatives`]) without the higher orders: a prediction node
+/// reads `α` and these two partials alone.
 pub(crate) fn anchor_first_derivatives(
     alpha: f64,
     q: f64,
     observed_slope: f64,
     grid: AnchorGrid<'_>,
 ) -> Result<(f64, f64), String> {
-    let m = grid.len();
-    let mut heaviest = None;
-    let mut heaviest_log_density = f64::NEG_INFINITY;
-    for k in 0..m {
-        let eta = alpha + observed_slope * grid.nodes[k];
-        let log_density = grid.log_weights[k] - 0.5 * eta * eta;
-        if log_density > heaviest_log_density {
-            heaviest_log_density = log_density;
-            heaviest = Some(k);
-        }
-    }
-    let Some(heaviest) = heaviest else {
-        return Err(format!(
-            "survival marginal-slope anchor density has no finite node at α={alpha}, b={observed_slope}"
-        ));
-    };
-    let heaviest_node = grid.nodes[heaviest];
-    let heaviest_log_weight = grid.log_weights[heaviest];
-    let heaviest_eta = alpha + observed_slope * heaviest_node;
-    let mut sum = 0.0;
-    let mut node_sum = 0.0;
-    for k in 0..m {
-        let node = grid.nodes[k];
-        let eta = alpha + observed_slope * node;
-        let exponent = (grid.log_weights[k] - heaviest_log_weight)
-            - 0.5 * (observed_slope * (node - heaviest_node)) * (eta + heaviest_eta);
-        let relative = exponent.exp();
-        sum += relative;
-        node_sum += relative * node;
-    }
-    if !(sum.is_finite() && sum > 0.0 && node_sum.is_finite()) {
-        return Err(format!(
-            "survival marginal-slope anchor density weights are not normalizable: Σ={sum:e} at α={alpha}, b={observed_slope}"
-        ));
-    }
-    // `log D = log w_* − ½η_*² + log Σ`, and `φ(q)/D` cancels the `√(2π)`.
-    let a_q = (-0.5 * q * q - heaviest_log_weight + 0.5 * heaviest_eta * heaviest_eta - sum.ln()).exp();
-    let a_b = -node_sum / sum;
+    let density = AnchorDensity::at(alpha, observed_slope, grid)?;
+    let a_q = density.log_density_ratio(q).exp();
+    let a_b = -density.mean_node(grid);
     if !(a_q.is_finite() && a_b.is_finite()) {
         return Err(format!(
             "survival marginal-slope anchor partials are not finite at α={alpha}, q={q}, b={observed_slope}: α_q={a_q}, α_b={a_b}"
@@ -1627,257 +1593,324 @@ fn anchor_side_log_derivatives(x: f64, complement: bool) -> [f64; ANCHOR_SIXTH_S
 }
 
 /// The anchor's Taylor table at a solved root (gam#2928): `c[i][j] =
-/// ∂_q^i ∂_b^j α / (i!·j!)` through total order five.
-///
-/// Implicit differentiation of `Ψ(α, b) = log Σ_k w_k F(α + b u_k) = log F(q)`,
-/// `F(x) = Φ(−x)`, degree by degree: the logarithm of the anchoring equation,
-/// whose partials stay `O(1)` in either tail where `F`'s own grow like `η^{n−1}`
-/// (gam#3639; [`anchor_taylor_coefficients`] derives `Ψ`'s Taylor polynomial from
-/// the nodes' centred exponents). With `A_d` the degree-`d` part of `δα` and
-/// `T_n` the Taylor coefficients of `log F` at `q`, the degree-`d` part of the
-/// expanded equation is
-///
-/// ```text
-///     Ψ_{10}·A_d = T_d·δq^d − Σ_{(r,s) ∉ {(0,0),(1,0)}} Ψ_{rs}·[δα^r]_{d−s}·δb^s / (r!·s!),
-/// ```
-///
-/// whose right side reads only `A_1, …, A_{d−1}`: `[δα^r]_e` for `r ≥ 2` is
-/// built from parts below degree `e`, and `r = 1` enters only with `s ≥ 1`.
-/// Five steps on homogeneous polynomials of at most six terms solve the table
-/// through order five. Its orders through three are the implicit derivatives
-/// the direct order-two lowering reads ([`AnchorTaylor::derivatives`]);
-/// `anchor_tests` pins them against the closed-form implicit derivatives, and
-/// the table's lift against Newton's iteration in the jet algebra.
+/// ∂_q^i ∂_b^j α / (i!·j!)` through total order five. Its orders through three
+/// are the implicit derivatives the direct order-two lowering reads
+/// ([`AnchorTaylor::derivatives`]); [`anchor_taylor_coefficients`] derives it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AnchorTaylor {
     coefficients: [[f64; TAYLOR_SLOTS]; TAYLOR_SLOTS],
 }
 
-/// The implicit-differentiation solve of [`AnchorTaylor`] through total order
-/// `SLOTS − 1`, with `SLICES` the number of power slices that order reads.
-///
-/// The order-six solve (gam#2945) runs the order-five one's arithmetic
-/// unchanged and adds degree six after it, so its orders through five are the
-/// order-five table's bits.
-/// The bits of the anchor's own scale, `1 + |α|`, that every coefficient of
-/// the linear-space table must be accurate to for the table to be published
-/// from it. The degree-by-degree solve forms each coefficient as a sum whose
-/// terms are Hermite moments, `F^{(n)}(η) = (−1)^n He_{n−1}(η) φ(η)`, growing
-/// like `η^{n−1}` while the coefficient is `O(1)` or smaller: the sum cancels,
-/// and the rounding it carries is `ε` times the sum of the terms' magnitudes,
-/// propagated here through every product and quotient of the solve. The bound
-/// is absolute on the anchor's scale because that is how the table is read:
-/// a row derivative is a Faà di Bruno sum of the coefficients with `O(1)`
-/// weights, and the certificates that read it judge that sum against its own
-/// rounding, so an absolute error at this level below `1 + |α|` is below
-/// every band the table feeds. Where the linear solve does not reach it the
-/// table is solved in logarithms instead ([`anchor_taylor_coefficients_log`],
-/// gam#3639), whose coefficients are `O(1)` at every order: at a tail index
-/// the linear sum cancels `He_4(39)/5! ≈ 2e4` down to `5e-10` — thirteen
-/// orders, no bits — and the log table is the only one with digits; inside
-/// the law's bulk the linear solve reaches this at a twentieth of the log
-/// table's arithmetic, which is most of a marginal-slope fit's time (gnomon
-/// biobank, 16k rows: 5451 against 1328 CPU-seconds).
-const LINEAR_TABLE_MIN_BITS: i32 = 32;
+/// `out += scale·left·right` for homogeneous parts of a polynomial in
+/// `(δq, δb)`: entry `i` of a degree-`d` part multiplies `δq^i·δb^(d−i)`.
+#[inline(always)]
+fn add_graded_product<const SLOTS: usize>(
+    out: &mut [f64; SLOTS],
+    scale: f64,
+    (left, left_degree): (&[f64; SLOTS], usize),
+    (right, right_degree): (&[f64; SLOTS], usize),
+) {
+    for i in 0..=left_degree {
+        for k in 0..=right_degree {
+            out[i + k] += scale * left[i] * right[k];
+        }
+    }
+}
 
-/// The anchor's Taylor table in `(q, b)`: the linear-space solve where it keeps
-/// [`LINEAR_TABLE_MIN_BITS`] bits of every coefficient, the log-space solve
-/// where it does not.
+/// Bits of the anchor's own scale, `1 + |α|`, that every coefficient of a
+/// published table keeps. A row derivative is a Faà di Bruno sum of the
+/// coefficients with `O(1)` weights, and the certificates that read it judge
+/// that sum against its own rounding, so the requirement is absolute on the
+/// anchor's scale.
+const ANCHOR_TABLE_BITS: i32 = 36;
+
+/// The anchor's Taylor table in `(q, b)` through total order `SLOTS − 1`: the
+/// density expansion where it keeps [`ANCHOR_TABLE_BITS`], the log-space solve
+/// where it does not. The choice is made once, for the order-five table a root
+/// slot publishes, so a table of a higher order extends that one bit for bit
+/// (gam#2945).
 fn anchor_taylor_coefficients<const SLOTS: usize, const SLICES: usize>(
     alpha: f64,
     q: f64,
     observed_slope: f64,
     grid: AnchorGrid<'_>,
 ) -> Result<[[f64; SLOTS]; SLOTS], String> {
-    const { assert!(SLICES == (SLOTS - 1) * (SLOTS - 2) / 2) };
-    // The linear solve of a degree is the same arithmetic at every order, so
-    // the published order-five table decides on its five degrees and an
-    // order-six table extends it by construction (gam#2945): where only its
-    // sixth degree lacks bits, that degree alone is read from the log table.
-    let (linear, failed) =
-        anchor_taylor_coefficients_linear::<SLOTS, SLICES>(alpha, q, observed_slope, grid)?;
-    match failed {
-        None => Ok(linear),
-        Some(degree) if degree >= TAYLOR_SLOTS => {
-            let log = anchor_taylor_coefficients_log::<SLOTS, SLICES>(alpha, q, observed_slope, grid)?;
-            let mut table = linear;
-            for (i, row) in table.iter_mut().enumerate() {
-                for (j, slot) in row.iter_mut().enumerate() {
-                    if i + j >= degree {
-                        *slot = log[i][j];
-                    }
-                }
-            }
-            Ok(table)
+    let expansion = DensityExpansion::at(alpha, q, observed_slope, grid)?;
+    let required = 2.0_f64.powi(-ANCHOR_TABLE_BITS) * (1.0 + alpha.abs());
+    if 2.0 * expansion.tail_error() <= required {
+        let coefficients = expansion.coefficients::<SLOTS>();
+        if coefficients.iter().flatten().all(|c| c.is_finite()) {
+            return Ok(coefficients);
         }
-        Some(_) => anchor_taylor_coefficients_log::<SLOTS, SLICES>(alpha, q, observed_slope, grid),
     }
+    anchor_taylor_coefficients_log::<SLOTS, SLICES>(alpha, q, observed_slope, grid)
 }
 
-/// The Hermite-moment (linear-space) table: `moments[n][s] = Σ_k ω_k u_k^s
-/// F^{(n)}(η_k)` under the law's density weights `ω_k` and the target
-/// `F^{(n)}(q)·φ(q)/D`, both homogeneous of degree zero in the density so they
-/// stay finite where every node's density underflows (gam#2941). Beside the
-/// table, the lowest total degree whose coefficients the solve does not reach
-/// [`LINEAR_TABLE_MIN_BITS`] at, or `None` when every degree does; degree one
-/// where the marginal tail is below the linear residual floor or the target
-/// ratio is not a finite positive number. The table's entries at and above a
-/// failing degree are not to be read.
-fn anchor_taylor_coefficients_linear<const SLOTS: usize, const SLICES: usize>(
+/// Central moments of orders `0..DENSITY_MOMENTS` serve every table order:
+/// `∂_s K` through degree five reads `v·(v²)⁵`.
+const DENSITY_MOMENTS: usize = 2 * (ANCHOR_SIXTH_SLOTS - 1);
+
+/// What the anchor's density expansion reads of the law at a solved root.
+///
+/// Differentiating the anchoring equation once turns it into a first-order
+/// system that reads the law through its density alone. With `η_k = α + b·u_k`,
+/// `D = Σ_k w_k φ(η_k)` and `ω_k = w_k φ(η_k)/D`,
+///
+/// ```text
+///     α_q = φ(q)/D,        α_b = −Σ_k ω_k u_k.
+/// ```
+///
+/// Let `ū = Σ ω_k u_k`, `v_k = u_k − ū`, `η̄ = α + b·ū`, and carry
+/// `y = δα + ū·δb`, the motion of the index at the mean node. The exponent of
+/// node `k` moves by `−η̄·y − ½y² − s·v_k − t·v_k²` with
+///
+/// ```text
+///     s = b·y + η̄·δb + y·δb,        t = b·δb + ½δb²,
+/// ```
+///
+/// so with `K(s, t) = log Σ_k ω_k exp(−s·v_k − t·v_k²)`, whose coefficients are
+/// joint cumulants of `(v, v²)` and come from the central moments of the law
+/// under `ω`,
+///
+/// ```text
+///     y_q = (φ(q)/D)·exp(−q·δq − ½δq² + η̄·y + ½y² − K(s, t)),        y_b = ∂_s K(s, t).
+/// ```
+///
+/// The right sides at degree `d` read `y` through degree `d`, and give its
+/// degree `d + 1`. One pass over the nodes, of one exponential each, serves
+/// every order; the implicit derivatives of the undifferentiated equation need
+/// a Hermite or `log Φ` stack at every node instead.
+struct DensityExpansion {
     alpha: f64,
     q: f64,
     observed_slope: f64,
-    grid: AnchorGrid<'_>,
-) -> Result<([[f64; SLOTS]; SLOTS], Option<usize>), String> {
-    const { assert!(SLICES == (SLOTS - 1) * (SLOTS - 2) / 2) };
-    let refused = [[0.0_f64; SLOTS]; SLOTS];
-    if smaller_tail_log_target(q) < LINEAR_RESIDUAL_FLOOR.ln() {
-        return Ok((refused, Some(1)));
-    }
-    let density = AnchorDensity::at(alpha, observed_slope, grid)?;
-    // Every sum carries its magnitude beside it: the rounding of a floating
-    // sum is `ε` times the sum of its terms' magnitudes, and the bound below
-    // propagates that through every product and quotient of the solve, so the
-    // bits each coefficient keeps are the bits of the arithmetic that formed
-    // it, not of its last sum alone.
-    let mut moments = [[0.0_f64; SLOTS]; SLOTS];
-    let mut moments_magnitude = [[0.0_f64; SLOTS]; SLOTS];
-    for (&u, &omega) in grid.nodes.iter().zip(density.weights().iter()) {
-        let stack = survival_cdf_derivative_stack::<SLOTS>(alpha + observed_slope * u, omega);
-        let mut power = 1.0;
-        for s in 0..SLOTS {
-            for n in s.max(1)..SLOTS {
-                let term = stack[n] * power;
-                moments[n][s] += term;
-                moments_magnitude[n][s] += term.abs();
-            }
-            power *= u;
-        }
-    }
-    let h_alpha = moments[1][0];
-    if !(h_alpha.is_finite() && h_alpha < 0.0) {
-        return Ok((refused, Some(1)));
-    }
-    let h_alpha_relative_error = f64::EPSILON * moments_magnitude[1][0] / h_alpha.abs();
-    // `φ(q)/D`, the density ratio the target is normalized by, from the pass
-    // that formed the weights.
-    let ratio = density.log_density_ratio(q).exp();
-    if !(ratio.is_finite() && ratio > 0.0) {
-        return Ok((refused, Some(1)));
-    }
-    let target = survival_cdf_derivative_stack::<SLOTS>(q, ratio);
-    let mut parts = [[0.0_f64; SLOTS]; SLOTS];
-    let mut parts_error = [[0.0_f64; SLOTS]; SLOTS];
-    let mut powers = [[0.0_f64; SLOTS]; SLICES];
-    let mut powers_error = [[0.0_f64; SLOTS]; SLICES];
-    let error_floor = 2.0_f64.powi(-LINEAR_TABLE_MIN_BITS) * (1.0 + alpha.abs());
-    for degree in 1..SLOTS {
-        for r in 2..=degree {
-            let mut power = [0.0_f64; SLOTS];
-            let mut power_error = [0.0_f64; SLOTS];
-            for j in 1..=degree + 1 - r {
-                let lower = degree - j;
-                let (right, right_error) = if r == 2 {
-                    (&parts[lower], &parts_error[lower])
-                } else {
-                    let slice = power_slice(r - 1, lower);
-                    (&powers[slice], &powers_error[slice])
-                };
-                for i1 in 0..=j {
-                    for i2 in 0..=lower {
-                        let product = parts[j][i1] * right[i2];
-                        power[i1 + i2] += product;
-                        power_error[i1 + i2] += parts_error[j][i1] * right[i2].abs()
-                            + parts[j][i1].abs() * right_error[i2]
-                            + f64::EPSILON * product.abs();
-                    }
-                }
-            }
-            powers[power_slice(r, degree)] = power;
-            powers_error[power_slice(r, degree)] = power_error;
-        }
-        let mut rest = [0.0_f64; SLOTS];
-        let mut rest_error = [0.0_f64; SLOTS];
-        rest[0] = moments[degree][degree] / FACTORIAL[degree];
-        rest_error[0] = f64::EPSILON * moments_magnitude[degree][degree] / FACTORIAL[degree];
-        let target_term = target[degree] / FACTORIAL[degree];
-        rest[degree] -= target_term;
-        rest_error[degree] += f64::EPSILON * target_term.abs();
-        for s in 0..degree {
-            let lower = degree - s;
-            for r in 1..=lower {
-                if (r, s) == (1, 0) {
-                    continue;
-                }
-                let scale = moments[r + s][s] / (FACTORIAL[r] * FACTORIAL[s]);
-                let scale_error =
-                    f64::EPSILON * moments_magnitude[r + s][s] / (FACTORIAL[r] * FACTORIAL[s]);
-                let (source, source_error) = if r == 1 {
-                    (&parts[lower], &parts_error[lower])
-                } else {
-                    let slice = power_slice(r, lower);
-                    (&powers[slice], &powers_error[slice])
-                };
-                for i in 0..=lower {
-                    let term = scale * source[i];
-                    rest[i] += term;
-                    rest_error[i] += scale_error * source[i].abs()
-                        + scale.abs() * source_error[i]
-                        + f64::EPSILON * term.abs();
-                }
-            }
-        }
-        for i in 0..=degree {
-            let part = -rest[i] / h_alpha;
-            let error = rest_error[i] / h_alpha.abs() + part.abs() * h_alpha_relative_error;
-            if !(error <= error_floor) {
-                let mut coefficients = [[0.0_f64; SLOTS]; SLOTS];
-                for (lower, part) in parts.iter().enumerate().take(degree).skip(1) {
-                    for i in 0..=lower {
-                        coefficients[i][lower - i] = part[i];
-                    }
-                }
-                coefficients[0][0] = alpha;
-                return Ok((coefficients, Some(degree)));
-            }
-            parts[degree][i] = part;
-            parts_error[degree][i] = error;
-        }
-    }
-    let mut coefficients = [[0.0_f64; SLOTS]; SLOTS];
-    for (degree, part) in parts.iter().enumerate().skip(1) {
-        for i in 0..=degree {
-            coefficients[i][degree - i] = part[i];
-        }
-    }
-    coefficients[0][0] = alpha;
-    if !coefficients.iter().flatten().all(|c| c.is_finite()) {
-        return Ok((refused, Some(1)));
-    }
-    Ok((coefficients, None))
+    mean_node: f64,
+    /// `η̄ = α + b·ū`.
+    mean_index: f64,
+    /// `α_q = φ(q)/D`.
+    rate: f64,
+    /// `Σ_k ω_k v_k^n`.
+    moments: [f64; DENSITY_MOMENTS],
 }
 
-/// `F^{(n)}(x)·density` for `F(x) = Φ(−x)`, `n < SLOTS`: the Hermite moments
-/// `F^{(n)} = (−1)^n He_{n−1}(x) φ(x)` with `φ(x)` replaced by the caller's
-/// normalized density.
-#[inline]
-fn survival_cdf_derivative_stack<const SLOTS: usize>(x: f64, density: f64) -> [f64; SLOTS] {
-    const { assert!(SLOTS <= ANCHOR_SIXTH_SLOTS) };
-    let x2 = x * x;
-    let hermite = [
-        0.0,
-        -1.0,
-        x,
-        1.0 - x2,
-        x2 * x - 3.0 * x,
-        -(x2 * x2 - 6.0 * x2 + 3.0),
-        (x2 * x2 - 10.0 * x2 + 15.0) * x,
-    ];
-    std::array::from_fn(|n| hermite[n] * density)
+impl DensityExpansion {
+    fn at(alpha: f64, q: f64, observed_slope: f64, grid: AnchorGrid<'_>) -> Result<Self, String> {
+        const LANES: usize = 4;
+        let density = AnchorDensity::at(alpha, observed_slope, grid)?;
+        let mean_node = density.mean_node(grid);
+        let mut lanes = [[0.0_f64; LANES]; DENSITY_MOMENTS];
+        for (nodes, weights) in grid.nodes.chunks(LANES).zip(density.weights().chunks(LANES)) {
+            let mut offset = [0.0_f64; LANES];
+            let mut term = [0.0_f64; LANES];
+            for (lane, (&node, &weight)) in nodes.iter().zip(weights).enumerate() {
+                offset[lane] = node - mean_node;
+                term[lane] = weight;
+            }
+            for moment in &mut lanes {
+                for lane in 0..LANES {
+                    moment[lane] += term[lane];
+                    term[lane] *= offset[lane];
+                }
+            }
+        }
+        let mut moments = lanes.map(|lane| lane.iter().sum::<f64>());
+        // Exact by the definitions of `ω` and `ū`.
+        moments[0] = 1.0;
+        moments[1] = 0.0;
+        Ok(Self {
+            alpha,
+            q,
+            observed_slope,
+            mean_node,
+            mean_index: alpha + observed_slope * mean_node,
+            rate: density.log_density_ratio(q).exp(),
+            moments,
+        })
+    }
+
+    /// The order-five coefficients' error in a tail, to within a factor of two.
+    ///
+    /// The system is unstable there: `∂y_q/∂y = α_q·η̄`, so an error in the
+    /// root grows by `α_q·|η̄|/d` at degree `d`. The root's log-residual is at
+    /// most [`ANCHOR_LOG_RESIDUAL_TOL`], an error `tol/μ` in `α` with `μ` the
+    /// log-tail's slope, and `|η̄| ≤ μ` up to the law's spread, which gives the
+    /// first term. The second is the rounding of the cumulants, whose factors
+    /// `(η̄·v)^n/n!` cancel to the coefficient they form.
+    fn tail_error(&self) -> f64 {
+        const TOP: i32 = ANCHOR_TAYLOR_ORDER as i32;
+        let growth = self.rate * self.mean_index.abs();
+        let spread = self.moments[2].sqrt();
+        let root = ANCHOR_LOG_RESIDUAL_TOL * self.rate * growth.powi(TOP - 1)
+            / FACTORIAL[ANCHOR_TAYLOR_ORDER];
+        let rounding = DENSITY_MOMENTS as f64
+            * f64::EPSILON
+            * (1.0 + self.mean_index.abs() * spread + growth).powi(TOP - 1)
+            * (1.0 + spread)
+            / FACTORIAL[ANCHOR_TAYLOR_ORDER - 1];
+        root + rounding
+    }
+
+    fn coefficients<const SLOTS: usize>(&self) -> [[f64; SLOTS]; SLOTS] {
+        const { assert!(SLOTS >= 2 && SLOTS <= ANCHOR_SIXTH_SLOTS) };
+        let Self {
+            alpha,
+            q,
+            observed_slope,
+            mean_node,
+            mean_index,
+            rate: density_ratio,
+            moments,
+        } = *self;
+        let top = SLOTS - 1;
+        // `E_ω[exp(−s·v − t·v²)]` and its logarithm: `[r][j]` multiplies `s^r·t^j`.
+        // The one coefficient of degree `top` without a factor `s` is read by
+        // neither equation.
+        let expectation: [[f64; SLOTS]; SLOTS] = std::array::from_fn(|r| {
+            std::array::from_fn(|j| {
+                if r + j > top || (r == 0 && j == top) {
+                    return 0.0;
+                }
+                let sign = if (r + j) % 2 == 0 { 1.0 } else { -1.0 };
+                sign * moments[r + 2 * j] / (FACTORIAL[r] * FACTORIAL[j])
+            })
+        });
+        let mut cumulant = [[0.0_f64; SLOTS]; SLOTS];
+        for degree in 1..=top {
+            for r in 0..=degree {
+                let j = degree - r;
+                let mut value = degree as f64 * expectation[r][j];
+                for lower_r in 0..=r {
+                    for lower_j in 0..=j {
+                        let lower = lower_r + lower_j;
+                        if lower != 0 && lower != degree {
+                            value -= lower as f64
+                                * cumulant[lower_r][lower_j]
+                                * expectation[r - lower_r][j - lower_j];
+                        }
+                    }
+                }
+                cumulant[r][j] = value / degree as f64;
+            }
+        }
+
+        // `K = Σ_r s^r·p_r(δb)`: the powers of `t` are polynomials in `δb` alone.
+        let mut tilt = [[0.0_f64; SLOTS]; SLOTS];
+        tilt[0][0] = 1.0;
+        for j in 1..=top {
+            for m in j..=top {
+                tilt[j][m] = observed_slope * tilt[j - 1][m - 1];
+                if m >= 2 {
+                    tilt[j][m] += 0.5 * tilt[j - 1][m - 2];
+                }
+            }
+        }
+        let slope_part: [[f64; SLOTS]; SLOTS] = std::array::from_fn(|r| {
+            std::array::from_fn(|m| (0..SLOTS - r).map(|j| cumulant[r][j] * tilt[j][m]).sum())
+        });
+
+        // Homogeneous parts by degree: the shift `y`, the powers of `s`, the
+        // exponent of `y_q` and its exponential.
+        let mut shift = [[0.0_f64; SLOTS]; SLOTS];
+        let mut powers = [[[0.0_f64; SLOTS]; SLOTS]; SLOTS];
+        let mut exponent = [[0.0_f64; SLOTS]; SLOTS];
+        let mut rate = [[0.0_f64; SLOTS]; SLOTS];
+        powers[0][0][0] = 1.0;
+        rate[0][0] = density_ratio;
+        for degree in 0..top {
+            if degree >= 1 {
+                for i in 0..=degree {
+                    powers[1][degree][i] = observed_slope * shift[degree][i] + shift[degree - 1][i];
+                }
+                if degree == 1 {
+                    powers[1][1][0] += mean_index;
+                }
+                for r in 2..=degree {
+                    let mut part = [0.0_f64; SLOTS];
+                    for lower in 1..=degree + 1 - r {
+                        add_graded_product(
+                            &mut part,
+                            1.0,
+                            (&powers[1][lower], lower),
+                            (&powers[r - 1][degree - lower], degree - lower),
+                        );
+                    }
+                    powers[r][degree] = part;
+                }
+                let mut part = [0.0_f64; SLOTS];
+                for lower in 1..degree {
+                    add_graded_product(
+                        &mut part,
+                        0.5,
+                        (&shift[lower], lower),
+                        (&shift[degree - lower], degree - lower),
+                    );
+                }
+                for i in 0..=degree {
+                    part[i] += mean_index * shift[degree][i];
+                }
+                match degree {
+                    1 => part[1] -= q,
+                    2 => part[2] -= 0.5,
+                    _ => {}
+                }
+                for r in 0..=degree {
+                    for m in 0..=degree - r {
+                        for i in 0..=degree - m {
+                            part[i] -= slope_part[r][m] * powers[r][degree - m][i];
+                        }
+                    }
+                }
+                exponent[degree] = part;
+                let mut part = [0.0_f64; SLOTS];
+                for lower in 1..=degree {
+                    add_graded_product(
+                        &mut part,
+                        lower as f64 / degree as f64,
+                        (&exponent[lower], lower),
+                        (&rate[degree - lower], degree - lower),
+                    );
+                }
+                rate[degree] = part;
+            }
+            let next = degree + 1;
+            for i in 1..=next {
+                shift[next][i] = rate[degree][i - 1] / i as f64;
+            }
+            let mut along_slope = 0.0;
+            for r in 1..=next {
+                for m in 0..=next - r {
+                    along_slope += r as f64 * slope_part[r][m] * powers[r - 1][degree - m][0];
+                }
+            }
+            shift[next][0] = along_slope / next as f64;
+        }
+
+        let mut coefficients = [[0.0_f64; SLOTS]; SLOTS];
+        for degree in 1..=top {
+            for i in 0..=degree {
+                coefficients[i][degree - i] = shift[degree][i];
+            }
+        }
+        coefficients[0][0] = alpha;
+        coefficients[0][1] -= mean_node;
+        coefficients
+    }
 }
 
-/// The log-space table (gam#3639), for a tail index the linear table has no
-/// bits at.
+/// The anchor's Taylor table by implicit differentiation of the logarithm of the
+/// anchoring equation, for an index too deep in a tail for the density expansion
+/// ([`DensityExpansion::tail_error`]).
+///
+/// `Ψ(α, b) = log Σ_k w_k F(α + b u_k) = log F(q)`, `F(x) = Φ(−x)`, solved degree by
+/// degree. With `A_d` the degree-`d` part of `δα` and `T_n` the Taylor coefficients of
+/// `log F` at `q`, the degree-`d` part of the expanded equation is
+///
+/// ```text
+///     Ψ_{10}·A_d = T_d·δq^d − Σ_{(r,s) ∉ {(0,0),(1,0)}} Ψ_{rs}·[δα^r]_{d−s}·δb^s / (r!·s!),
+/// ```
+///
+/// whose right side reads only `A_1, …, A_{d−1}`. It costs a `log Φ` stack through order
+/// six at every node, which is why the density expansion serves every other index.
 fn anchor_taylor_coefficients_log<const SLOTS: usize, const SLICES: usize>(
     alpha: f64,
     q: f64,
@@ -2207,82 +2240,67 @@ mod anchor_tests {
     use gam_math::jet_tower::Tower4;
     use gam_math::probability::{normal_cdf, normal_pdf};
 
-    /// The linear-space table is published where it keeps its bits and agrees
-    /// with the log-space table there to those bits; at a tail index it has
-    /// none and steps aside for the log table (gam#3639).
+    /// The table against 70-digit coefficients of a three-node law, degree by
+    /// degree from `α` (`c[0][d], …, c[d][0]`), on the density expansion in the
+    /// bulk and on the log-space solve the far tails fall back to (gam#3639).
     #[test]
-    fn linear_table_keeps_its_bits_in_the_bulk_and_steps_aside_in_the_tail() {
-        let grid = skewed_grid();
-        let mut published_linear = 0;
-        for q in [-3.0_f64, -1.2, -0.3, 0.0, 0.4, 1.5, 3.0] {
-            for observed_slope in [0.05_f64, 0.4, 1.3] {
-                let alpha = solve_anchor(q, observed_slope, grid.view()).unwrap();
-                let log_table = anchor_taylor_coefficients_log::<TAYLOR_SLOTS, POWER_SLICES>(
-                    alpha,
-                    q,
-                    observed_slope,
-                    grid.view(),
-                )
-                .unwrap();
-                let (linear, failed) = anchor_taylor_coefficients_linear::<TAYLOR_SLOTS, POWER_SLICES>(
-                    alpha,
-                    q,
-                    observed_slope,
-                    grid.view(),
-                )
-                .unwrap();
-                if failed.is_some() {
-                    continue;
-                }
-                published_linear += 1;
-                let bar = 2.0_f64.powi(-LINEAR_TABLE_MIN_BITS) * (1.0 + alpha.abs());
-                for i in 0..TAYLOR_SLOTS {
-                    for j in 0..TAYLOR_SLOTS - i {
-                        let (a, b) = (linear[i][j], log_table[i][j]);
-                        assert!(
-                            (a - b).abs() <= bar,
-                            "q={q} b={observed_slope} coefficient ({i}, {j}): linear {a:e} vs log {b:e}"
-                        );
-                    }
-                }
-                let published = anchor_taylor_coefficients::<TAYLOR_SLOTS, POWER_SLICES>(
-                    alpha,
-                    q,
-                    observed_slope,
-                    grid.view(),
-                )
-                .unwrap();
-                for i in 0..TAYLOR_SLOTS {
-                    for j in 0..TAYLOR_SLOTS - i {
-                        assert_eq!(
-                            published[i][j].to_bits(),
-                            linear[i][j].to_bits(),
-                            "the published table is the linear one where it has its bits ({i}, {j})"
-                        );
-                    }
-                }
-            }
-        }
-        assert!(published_linear >= 15, "the bulk publishes the linear table ({published_linear} of 21)");
-        let q = 39.0;
-        let observed_slope = 0.3;
-        let alpha = solve_anchor(q, observed_slope, grid.view()).unwrap();
-        assert!(
-            anchor_taylor_coefficients_linear::<TAYLOR_SLOTS, POWER_SLICES>(alpha, q, observed_slope, grid.view())
-                .unwrap()
-                .1
-                .is_some(),
-            "a tail index has no linear-space bits"
-        );
-        // An order-six table extends the published order-five table bitwise on
-        // the bulk point whichever path its sixth degree takes.
-        let (q, observed_slope) = (0.4, 0.4);
-        let alpha = solve_anchor(q, observed_slope, grid.view()).unwrap();
-        let fifth = AnchorTaylor::at(alpha, q, observed_slope, grid.view()).unwrap();
-        let sixth = anchor_taylor_through_sixth(alpha, q, observed_slope, grid.view()).unwrap();
-        for i in 0..TAYLOR_SLOTS {
-            for j in 0..TAYLOR_SLOTS - i {
-                assert_eq!(fifth.coefficients()[i][j].to_bits(), sixth[i][j].to_bits(), "({i}, {j})");
+    fn taylor_table_matches_high_precision_coefficients() {
+        let grid = owned(vec![-1.0, 0.25, 2.0], vec![0.5, 0.3, 0.2]);
+        let references: [(f64, f64, [f64; 21]); 5] = [
+            (-1.5, 0.8, [
+                -2.1488279659195815,
+                -1.561333210968769, 1.4530908537321054,
+                -0.6575343497959228, 0.7948919120417581, 0.13990717890609372,
+                0.48317108783861695, -0.3948596476405392, 0.6675922182084694, -0.006599939777813656,
+                -0.07438927942828476, -0.6044561320111231, 0.6209660878367594, 0.23225958579569506, -0.04132820885071785,
+                -0.2977246920748671, 0.9065330532375641, -1.000720880570791, 1.0626837102221953, -0.1412007130457949, -0.024788223895289466,
+            ]),
+            (0.4, -1.1, [
+                0.4854108075408396,
+                -0.047850377487121294, 1.916339552084989,
+                -0.0521978543128043, -1.5030844903019227, 0.4113850206098667,
+                -0.10215635576062257, 0.011870334309306726, -1.1568161967350934, 0.01415102042631773,
+                0.10581758240860924, 0.9050210381520095, 0.3039605432335651, -0.7100823516555124, -0.23412514408130725,
+                0.09395856093343562, 0.16632864638626144, 2.480273194465365, 2.59256591065528, 0.19581849054883083, -0.32510592700899527,
+            ]),
+            (6.0, 0.5, [
+                6.388287572311732,
+                0.984577307962205, 1.0168647072968702,
+                0.062327669822648216, 0.009730768205740897, -0.0023219015964972612,
+                -0.1635292920557034, -0.029407539192550826, -0.0030759701017158882, 0.00028936452793769157,
+                0.31430585880947093, 0.05016605991604578, 0.00616892176665511, 0.0006507630846684614, -3.304680026250337e-05,
+                -0.4817641540118387, -0.04524524710918435, -0.0036518683059582617, -0.0006606351074658898, -0.00010433456428649182, 3.554546959950216e-06,
+            ]),
+            (-39.0, 0.5, [
+                -39.95873764043241,
+                -1.9999999999999971, 1.0010577394688933,
+                -9.783987322453662e-14, 2.4588042227944724e-15, 2.7111199805722913e-05,
+                2.272008453624481e-12, -8.324163781113316e-14, 1.0769312769616092e-15, 6.948081046545497e-07,
+                -3.95449434393608e-11, 1.8758429349204178e-12, -3.538212724009078e-14, 3.144777892661116e-16, 1.7804428233536072e-08,
+                5.502843118837413e-10, -3.16532599442589e-11, 7.72991170369504e-13, -1.0017600907806818e-14, 6.88787189520978e-17, 4.5618319638146735e-10,
+            ]),
+            (39.0, -0.7, [
+                40.35873764043241,
+                -2.0, 1.0010577394688935,
+                8.182090098499656e-20, -2.85365253177714e-21, -2.711119980573926e-05,
+                1.9167361786911134e-18, -9.829829833516874e-20, 1.7497882427203577e-21, 6.948081046594685e-07,
+                3.365519763052695e-17, -2.254926705881926e-18, 5.90242604262124e-20, -7.153177801462857e-22, -1.7804428234647e-08,
+                4.724565704556149e-16, -3.875284796832213e-17, 1.3252632400509061e-18, -2.3618370966164026e-20, 2.193287136966233e-22, 4.561831965823901e-10,
+            ]),
+        ];
+        for (q, observed_slope, expected) in references {
+            let alpha = solve_anchor(q, observed_slope, grid.view()).unwrap();
+            let expansion = DensityExpansion::at(alpha, q, observed_slope, grid.view()).unwrap();
+            let required = 2.0_f64.powi(-ANCHOR_TABLE_BITS) * (1.0 + alpha.abs());
+            assert_eq!(2.0 * expansion.tail_error() <= required, q.abs() < 10.0, "q={q}: route");
+            let table = AnchorTaylor::at(alpha, q, observed_slope, grid.view()).unwrap();
+            let entries = (0..TAYLOR_SLOTS).flat_map(|d| (0..=d).map(move |i| (i, d - i)));
+            for ((i, j), want) in entries.zip(expected) {
+                let got = table.coefficients[i][j];
+                assert!(
+                    (got - want).abs() <= 1e-11,
+                    "q={q} b={observed_slope} ({i}, {j}): {got:e}, expected {want:e}"
+                );
             }
         }
     }
