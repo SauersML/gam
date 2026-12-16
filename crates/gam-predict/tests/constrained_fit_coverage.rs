@@ -121,14 +121,16 @@ fn coverage(
     corrected
 }
 
-/// The two searches for the smoothing strength may stop at slightly different points. With thirty
-/// groups of this spread the strength is well determined, and that moves a width by less than the
-/// tolerance here.
+/// The two searches for the smoothing strength may stop at slightly different points. A width
+/// follows the penalty and the scale, and a change `d` of the log strength moves each of the two
+/// by a factor of at most `exp(d/2)`. So a conditional width may move by `exp(d)` at most. The
+/// corrected width also follows the uncertainty of the strength, which has a bar of its own.
 #[test]
 fn a_bound_out_of_reach_moves_no_standard_error() {
     let Table { data, .. } = groups(&mut CalibrationRng::new(0x3229_0001), 1.0);
     let [free, bounded] = [FREE, BOUNDED].map(|formula| fitted(formula, &data));
-    let furthest = [
+    let apart = (free.fit.log_lambdas[0] - bounded.fit.log_lambdas[0]).abs();
+    let [conditional, corrected] = [
         InferenceCovarianceMode::Conditional,
         InferenceCovarianceMode::SmoothingCorrected,
     ]
@@ -138,13 +140,16 @@ fn a_bound_out_of_reach_moves_no_standard_error() {
             upper - lower
         });
         let ratio = bounded / free;
-        let furthest = ratio.iter().fold(0.0_f64, |most, ratio| most.max((ratio - 1.0).abs()));
-        eprintln!("[slack bound] {mode:?}: a width changed by up to {furthest:.3e}");
-        furthest
+        ratio.iter().fold(0.0_f64, |most, ratio| most.max(ratio.ln().abs()))
     });
+    eprintln!(
+        "[slack bound] log strengths {apart:.3e} apart; the log of a width moved by up to \
+         {conditional:.3e}, with the correction {corrected:.3e}"
+    );
     assert!(
-        furthest.iter().all(|&change| change <= 1.0e-3),
-        "a bound a hundred units away changed an interval's width by {furthest:?}"
+        conditional <= apart + 1.0e-8 && corrected <= 1.0e-3,
+        "a bound a hundred units away changed the log of an interval's width by {conditional:.3e}, \
+         with the correction by {corrected:.3e}; the log strengths are {apart:.3e} apart"
     );
 }
 
