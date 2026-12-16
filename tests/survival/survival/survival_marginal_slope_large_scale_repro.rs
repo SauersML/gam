@@ -28,7 +28,7 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 
-use crate::survival::fixtures::Splitmix64;
+use gam::test_support::rng::TestRng;
 use gam::test_support::capture_logs;
 use log::LevelFilter;
 use std::time::Instant;
@@ -55,20 +55,20 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
         "sex".to_string(),
     ];
 
-    let mut rng = Splitmix64::new(0xB10B_A11C_5EED_2026_u64);
+    let mut rng = TestRng::new(0xB10B_A11C_5EED_2026_u64);
     let mut rows: Vec<StringRecord> = Vec::with_capacity(N);
 
     for _ in 0..N {
-        let pc1 = rng.next_gauss() * 0.5;
-        let pc2 = rng.next_gauss() * 0.5;
-        let pc3 = rng.next_gauss() * 0.5;
-        let prs = rng.next_gauss();
-        let sex = if rng.next_unit() < 0.5 { 1.0 } else { 0.0 };
-        let entry = 40.0 + 5.0 * rng.next_unit();
-        let followup = 0.5 + 8.0 * rng.next_unit();
+        let pc1 = rng.normal() * 0.5;
+        let pc2 = rng.normal() * 0.5;
+        let pc3 = rng.normal() * 0.5;
+        let prs = rng.normal();
+        let sex = if rng.unit() < 0.5 { 1.0 } else { 0.0 };
+        let entry = 40.0 + 5.0 * rng.unit();
+        let followup = 0.5 + 8.0 * rng.unit();
         let exit = entry + followup;
         let score =
-            0.3 * prs + 0.4 * pc1 - 0.3 * pc2 + 0.2 * pc3 + 0.15 * sex + 0.2 * rng.next_gauss();
+            0.3 * prs + 0.4 * pc1 - 0.3 * pc2 + 0.2 * pc3 + 0.15 * sex + 0.2 * rng.normal();
         let event = if score > 0.0 { 1 } else { 0 };
         rows.push(StringRecord::from(vec![
             entry.to_string(),

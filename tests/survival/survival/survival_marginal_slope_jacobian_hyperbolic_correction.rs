@@ -59,7 +59,7 @@ use ndarray::{Array1, Array2, Array3};
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::survival::fixtures::Splitmix64;
+use gam::test_support::rng::TestRng;
 
 /// Numerically differentiate `eta_fn: R^p → R^m` at `beta` using central
 /// differences with step size `eps`. Returns the `(m, p)` Jacobian matrix
@@ -114,12 +114,12 @@ struct SyntheticData {
 }
 
 fn make_synthetic_data(seed: u64) -> SyntheticData {
-    let mut rng = Splitmix64::new(seed);
+    let mut rng = TestRng::new(seed);
 
     // z ~ N(0,1), standardised.
     let mut z = Array1::<f64>::zeros(N);
     for i in 0..N {
-        z[i] = rng.next_gauss();
+        z[i] = rng.normal();
     }
     // Standardise to mean=0, var=1.
     let mean_z = z.sum() / (N as f64);
@@ -131,7 +131,7 @@ fn make_synthetic_data(seed: u64) -> SyntheticData {
     let mut pcs = Array2::<f64>::zeros((N, D_PC));
     for i in 0..N {
         for j in 0..D_PC {
-            pcs[[i, j]] = rng.next_gauss();
+            pcs[[i, j]] = rng.normal();
         }
     }
 
@@ -140,7 +140,7 @@ fn make_synthetic_data(seed: u64) -> SyntheticData {
     let mut centers = Array2::<f64>::zeros((N_DUCHON_CENTERS, D_PC));
     for k in 0..N_DUCHON_CENTERS {
         for j in 0..D_PC {
-            centers[[k, j]] = rng.next_gauss() * 0.5;
+            centers[[k, j]] = rng.normal() * 0.5;
         }
     }
 
@@ -597,7 +597,7 @@ fn check_effective_jacobian_matches_fd(
 fn effective_jacobian_at_matches_fd_at_three_linearization_points() {
     let data = make_synthetic_data(314);
     assert_eq!(data.phi.nrows(), N, "synthetic data must have N rows");
-    let mut rng = Splitmix64::new(0x1337_u64);
+    let mut rng = TestRng::new(0x1337_u64);
 
     for s_f in [1.0_f64, 0.8] {
         let spec = make_slope_spec(
@@ -628,7 +628,7 @@ fn effective_jacobian_at_matches_fd_at_three_linearization_points() {
 
         // β = small.
         {
-            let beta: Vec<f64> = (0..P_BLOCK).map(|_| rng.next_gauss() * 0.05).collect();
+            let beta: Vec<f64> = (0..P_BLOCK).map(|_| rng.normal() * 0.05).collect();
             check_effective_jacobian_matches_fd(
                 &spec,
                 &beta,
@@ -646,7 +646,7 @@ fn effective_jacobian_at_matches_fd_at_three_linearization_points() {
         // β = moderate.
         {
             let scale = 1.0 / (s_f * (P_BLOCK as f64).sqrt());
-            let beta: Vec<f64> = (0..P_BLOCK).map(|_| rng.next_gauss() * scale).collect();
+            let beta: Vec<f64> = (0..P_BLOCK).map(|_| rng.normal() * scale).collect();
             check_effective_jacobian_matches_fd(
                 &spec,
                 &beta,
@@ -669,7 +669,7 @@ fn effective_jacobian_at_matches_fd_at_three_linearization_points() {
 fn effective_jacobian_uses_family_scalars_when_provided() {
     let data = make_synthetic_data(999);
     assert_eq!(data.phi.nrows(), N, "synthetic data must have N rows");
-    let mut rng = Splitmix64::new(0xABCD_u64);
+    let mut rng = TestRng::new(0xABCD_u64);
     let s_f = 0.8_f64;
 
     // Build spec with STALE q0/q1/qd1 (all zeros).
@@ -684,7 +684,7 @@ fn effective_jacobian_uses_family_scalars_when_provided() {
     );
 
     let scale = 1.0 / (s_f * (P_BLOCK as f64).sqrt());
-    let beta: Vec<f64> = (0..P_BLOCK).map(|_| rng.next_gauss() * scale).collect();
+    let beta: Vec<f64> = (0..P_BLOCK).map(|_| rng.normal() * scale).collect();
 
     // Provide correct scalars via family_scalars.
     let fs: Arc<dyn Any + Send + Sync> = Arc::new(SlopeFamilyScalars {
@@ -719,10 +719,10 @@ fn effective_jacobian_uses_family_scalars_when_provided() {
 fn channel_aware_audit_overlap_below_one_at_moderate_beta() {
     let data = make_synthetic_data(2024);
     let s_f = 0.8_f64;
-    let mut rng = Splitmix64::new(0xFACE_u64);
+    let mut rng = TestRng::new(0xFACE_u64);
 
     let scale = 1.0 / (s_f * (P_BLOCK as f64).sqrt());
-    let beta_slope: Vec<f64> = (0..P_BLOCK).map(|_| rng.next_gauss() * scale).collect();
+    let beta_slope: Vec<f64> = (0..P_BLOCK).map(|_| rng.normal() * scale).collect();
 
     // Marginal block: its c_i is from the marginal block's own g_marg = phi_marg · β_marg.
     // At β_marg = 0 (no marginal predictor shift), g_marg = 0, c_i = 1 for all i.

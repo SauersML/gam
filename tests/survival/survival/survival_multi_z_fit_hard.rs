@@ -32,13 +32,13 @@ use gam::families::bms::{
 use gam::families::survival::marginal_slope::{RigidVectorValueWorkspace, survival_marginal_slope_vector_neglog};
 use ndarray::{Array1, Array2};
 
-use crate::survival::fixtures::Splitmix64;
+use gam::test_support::rng::TestRng;
 
-/// Draw two independent standard normals. Each call to `Splitmix64::next_gauss`
+/// Draw two independent standard normals. Each call to `TestRng::next_gauss`
 /// performs one Box-Muller step and discards the second sample; the pair form
 /// here just lets callers destructure two samples at once.
-fn next_gauss_pair(rng: &mut Splitmix64) -> (f64, f64) {
-    (rng.next_gauss(), rng.next_gauss())
+fn next_gauss_pair(rng: &mut TestRng) -> (f64, f64) {
+    (rng.normal(), rng.normal())
 }
 
 // ── Data generation ───────────────────────────────────────────────────────
@@ -59,7 +59,7 @@ struct SimData {
 /// Gaussian. `corr` is the off-diagonal correlation in standard-normal
 /// space; pass 0.0 for independent z.
 fn simulate(seed: u64, corr: f64) -> SimData {
-    let mut rng = Splitmix64::new(seed ^ 0xD1B5_4A32_D192_ED03);
+    let mut rng = TestRng::new(seed ^ 0xD1B5_4A32_D192_ED03);
     let mut z = Array2::<f64>::zeros((N, K));
     let mut q0 = Array1::<f64>::zeros(N);
     let mut q1 = Array1::<f64>::zeros(N);
@@ -79,10 +79,10 @@ fn simulate(seed: u64, corr: f64) -> SimData {
         let base = 0.25 * gq; // small dispersion of underlying frailty
         q0[i] = base - 0.6;
         q1[i] = base + 0.6;
-        qd1[i] = 0.7 + 0.1 * rng.next_unit();
+        qd1[i] = 0.7 + 0.1 * rng.unit();
 
         // event: probability of exit-event in [0,1].
-        event[i] = if rng.next_unit() < 0.5 { 1.0 } else { 0.0 };
+        event[i] = if rng.unit() < 0.5 { 1.0 } else { 0.0 };
     }
 
     SimData {
@@ -205,7 +205,7 @@ fn survival_multi_z_fit_column_permutation_symmetric_neglog() {
 #[test]
 fn survival_multi_z_fit_independent_columns_autoderive_to_diagonal() {
     for seed_idx in 0..30 {
-        let mut rng = Splitmix64::new(0x511_0500 + seed_idx);
+        let mut rng = TestRng::new(0x511_0500 + seed_idx);
         let mut scores = Array2::<f64>::zeros((N, K));
         for i in (0..N).step_by(4) {
             let (a, b) = next_gauss_pair(&mut rng);
