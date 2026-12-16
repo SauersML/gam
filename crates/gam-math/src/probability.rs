@@ -1226,7 +1226,7 @@ fn temme_incomplete_gamma_pair(a: f64, x: f64) -> Option<(f64, f64)> {
 /// Inverse of the regularized lower incomplete gamma function: the `x ≥ 0` with
 /// `P(a, x) = p`, where `P(a, x) = γ(a, x) / Γ(a)` is the CDF of a unit-scale
 /// `Gamma(shape = a)` variate, `a > 0`, `p ∈ (0, 1)`. `NaN` where the search meets a
-/// tail below the normal floating range, which takes `p ≲ 1e-299`.
+/// tail below the normal floating range, which takes `p` below about `1e-295`.
 ///
 /// Newton's method on `ln T(x) − ln t` in `ln x`, where `T` is the smaller tail (`P`
 /// for `p ≤ ½`, else `Q`) and `t` its target. `1 − p` is exact for `p ≥ ½`, so `t`
@@ -1241,8 +1241,10 @@ fn temme_incomplete_gamma_pair(a: f64, x: f64) -> Option<(f64, f64)> {
 /// residual outside that interval is rounding.
 ///
 /// The start is the larger of `exp((ln p + ln Γ(a + 1))/a)`, a lower bound because
-/// `P(a, x) ≤ x^a/Γ(a + 1)`, and an estimate: Wilson–Hilferty for `a > 1`, the
-/// Numerical Recipes logarithmic one above its split for `a ≤ 1`.
+/// `P(a, x) ≤ x^a/Γ(a + 1)`, and an estimate. For `a ≤ 1` that is the Numerical
+/// Recipes logarithmic one above its split. For `a > 1` it is the larger of
+/// Wilson–Hilferty and the bound `x₀` moved to `x₀ e^{x₀/a}`, which restores the
+/// factor `e^{−x}` the bound drops; without it `P(a, x₀)` can underflow.
 pub fn inverse_regularized_lower_gamma(p: f64, a: f64) -> f64 {
     if !(a.is_finite() && a > 0.0) {
         return f64::NAN;
@@ -1259,10 +1261,15 @@ pub fn inverse_regularized_lower_gamma(p: f64, a: f64) -> f64 {
     }
     let estimate = if a > 1.0 {
         let z = standard_normal_quantile(p).unwrap_or(f64::NAN);
-        a * (1.0 - 1.0 / (9.0 * a) + z / (3.0 * a.sqrt())).powi(3)
+        let wilson_hilferty = a * (1.0 - 1.0 / (9.0 * a) + z / (3.0 * a.sqrt())).powi(3);
+        wilson_hilferty.max(lower_bound * (lower_bound / a).exp())
     } else {
         let split = 1.0 - a * (0.253 + a * 0.12);
-        1.0 - (1.0 - (p - split) / (1.0 - split)).ln()
+        if p > split {
+            1.0 - (1.0 - (p - split) / (1.0 - split)).ln()
+        } else {
+            0.0
+        }
     };
     let mut x = lower_bound.max(estimate);
 
@@ -1283,7 +1290,7 @@ pub fn inverse_regularized_lower_gamma(p: f64, a: f64) -> f64 {
             return x;
         }
         let step = if lower { -residual } else { residual } / slope;
-        let next = x + x * step.exp_m1();
+        let next = x * step.exp();
         if next == x {
             return x;
         }
@@ -2419,7 +2426,7 @@ mod tests {
     /// below `p`, and the quantile must still be the point whose tail is `p`.
     #[test]
     fn gamma_quantile_inverts_extreme_lower_tails() {
-        for a in [0.1, 0.9, 5.0, 100.0, 200.0, 500.0, 1000.0, 3000.0] {
+        for a in [0.1, 0.9, 0.995, 1.0, 5.0, 100.0, 200.0, 500.0, 1000.0, 3000.0] {
             for exponent in (1..=29).map(|k| -10 * k) {
                 let p = 10.0_f64.powi(exponent);
                 let x = inverse_regularized_lower_gamma(p, a);
@@ -2428,6 +2435,10 @@ mod tests {
                 }
                 let error = (regularized_incomplete_gamma_pair(a, x).0 / p).ln().abs();
                 assert!(error <= 1e-12, "a={a} p={p:e}: x={x:e}, |ln P(x) - ln p| = {error:e}");
+                if a == 1.0 {
+                    let exact = -(-p).ln_1p();
+                    assert!((x / exact - 1.0).abs() <= 1e-12, "p={p:e}: {x:e} against {exact:e}");
+                }
             }
         }
     }
