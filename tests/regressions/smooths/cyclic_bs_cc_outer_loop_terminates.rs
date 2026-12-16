@@ -13,7 +13,7 @@
 //!
 //! The existing cyclic coverage (`quality_vs_mgcv_cyclic_cubic.rs`,
 //! `periodic_formula_integration.rs`) always fits cyclic smooths with an
-//! EXPLICIT period (`period_start=…, period_end=…`) and the production default
+//! EXPLICIT period (`origin=…, period=…`) and the production default
 //! outer-iteration budget. This repro exercises the previously-untested
 //! regime that hangs: `s(x, bs='cyclic')` with **no** period option, so the period
 //! defaults to the data range `[min(x), max(x)]` (mgcv `bs="cc"` semantics). The

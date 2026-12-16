@@ -15,7 +15,7 @@ fn formula_parser_accepts_cylinder_periodic_options() {
         .expect("parse periodic radial smooth");
     assert_eq!(s.terms.len(), 1);
 
-    let te = parse_formula("y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None])")
+    let te = parse_formula("y ~ te(theta, h, period=[2*pi, None])")
         .expect("parse periodic tensor smooth");
     assert_eq!(te.terms.len(), 1);
 }

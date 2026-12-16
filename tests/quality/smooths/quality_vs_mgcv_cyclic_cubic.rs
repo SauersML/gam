@@ -8,7 +8,7 @@
 //! of a smoother is how close its fitted curve lands to that hidden truth.
 //!
 //! mgcv's `bs="cc"` is the canonical cyclic cubic regression spline; gam exposes
-//! the same construction through `cyclic(t, k=12, period_start=0, period_end=2*pi)`.
+//! the same construction through `cyclic(t, k=12, origin=0, period=2*pi)`.
 //! Both fit by REML against a Gaussian likelihood.
 //!
 //! #2395 K-averaging: the former single seed / single hold-out put the gam-vs-mgcv
@@ -82,7 +82,7 @@ fn gam_cyclic_cubic_matches_mgcv_on_sine() {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let formula = format!("h ~ cyclic(t, k=12, period_start=0, period_end={period:.17})");
+    let formula = format!("h ~ cyclic(t, k=12, origin=0, period={period:.17})");
 
     let mut gam_rmses = Vec::with_capacity(K_SPLITS);
     let mut h_cols: Vec<Vec<f64>> = Vec::with_capacity(K_SPLITS);
@@ -237,7 +237,7 @@ fn gam_cyclic_cubic_matches_mgcv_on_sine_on_real_data() {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let formula = "temp ~ cyclic(month, k=12, period_start=1, period_end=13)";
+    let formula = "temp ~ cyclic(month, k=12, origin=1, period=12)";
 
     let mut gam_rmses = Vec::with_capacity(K_SPLITS);
     let mut gam_r2s = Vec::with_capacity(K_SPLITS);

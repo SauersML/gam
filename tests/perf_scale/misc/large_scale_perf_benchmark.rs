@@ -136,7 +136,7 @@ fn large_scale_perf_periodic_1d_n1m() {
     };
     let data = periodic_1d_data(1_000_000);
     let (ms, p, _) = time_fit(
-        "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, origin=0, period=6.283185307179586)",
         &data,
         &cfg,
     );
@@ -293,7 +293,7 @@ fn large_scale_perf_mixed_three_smooths_n100k() {
     let data = encode_recordswith_inferred_schema(headers, rows)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "mixed", e));
     let (ms, p, _) = time_fit(
-        "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586) + s(x, bc=anchored) + sphere(lat, lon, method=harmonic, max_degree=3)",
+        "y ~ cyclic(theta, origin=0, period=6.283185307179586) + s(x, bc=anchored) + sphere(lat, lon, method=harmonic, max_degree=3)",
         &data,
         &cfg,
     );

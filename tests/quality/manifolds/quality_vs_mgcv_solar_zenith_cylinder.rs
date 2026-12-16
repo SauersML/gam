@@ -26,8 +26,7 @@
 //!     cylinder, not a torus.
 //!
 //! gam builds this with
-//! `te(month_angle, tst_hours, boundary=['periodic','clamped'],
-//!     period=[2*pi, None])`: a cyclic θ margin tensor-producted with a clamped,
+//! `te(month_angle, tst_hours, period=[2*pi, None])`: a cyclic θ margin tensor-producted with a clamped,
 //! non-periodic time margin. mgcv builds the identical construction with
 //! `te(month_angle, tst_hours, bs = c("cc", "ps"))` and serves PURELY as a
 //! match-or-beat BASELINE on held-out accuracy — never as the definition of
@@ -166,14 +165,14 @@ fn gam_solar_zenith_cylinder_predicts_heldout_and_closes_seam() {
     let time_idx = col["tst_hours"];
 
     // ---- fit gam on TRAIN: mixed-boundary cylinder tensor smooth, REML ----
-    // `boundary=['periodic','clamped']` + `period=[2*pi, None]` is gam's exact
+    // `period=[2*pi, None]` is gam's
     // analog of mgcv's te(bs=c('cc','ps')): a cyclic month margin (period 2π)
     // tensor-producted with a clamped, non-periodic solar-time margin.
     let cfg = FitConfig {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let formula = "sza ~ te(month_angle, tst_hours, boundary=['periodic','clamped'], period=[2*pi, None], k=8)";
+    let formula = "sza ~ te(month_angle, tst_hours, period=[2*pi, None], k=8)";
     let result = fit_from_formula(formula, &ds, &cfg).expect("gam cylinder fit");
     let FitResult::Standard(fit) = result else {
         panic!("expected a standard GAM fit for the solar-zenith cylinder smooth");

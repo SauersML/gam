@@ -672,7 +672,7 @@ def _large_scale_pc_smooth_term(spatial_basis: str, pc_count: int, centers: int)
     if spatial_basis == "duchon":
         return _large_scale_duchon_pc_term(pc_count, centers)
     if spatial_basis == "thinplate":
-        return f"thinplate({pc_cols}, knots={centers})"
+        return f"thinplate({pc_cols}, centers={centers})"
     if spatial_basis == "matern":
         return f"matern({pc_cols}, centers={centers})"
     raise RuntimeError(

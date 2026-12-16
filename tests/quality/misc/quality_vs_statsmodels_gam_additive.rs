@@ -123,7 +123,7 @@ fn gam_additive_matches_statsmodels_gam() {
         ..FitConfig::default()
     };
     let result = fit_from_formula(
-        "y ~ s(x1, bs='ps', k=10) + cyclic(x2, k=8, period_start=0, period_end=1) + matern(x3, nu=1.5, k=12)",
+        "y ~ s(x1, bs='ps', k=10) + cyclic(x2, k=8, origin=0, period=1) + matern(x3, nu=1.5, k=12)",
         &ds,
         &cfg,
     )

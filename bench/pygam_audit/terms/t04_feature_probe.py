@@ -58,7 +58,7 @@ probes = [
     # periodic
     "y ~ cyclic(t, period=24)",
     "y ~ s(t, period=24)",
-    "y ~ cyclic(t, period_start=0, period_end=24)",
+    "y ~ cyclic(t, origin=0, period=24)",
     # by
     "y ~ s(x, by=z)",
     "y ~ s(x, by=g) + g",
@@ -78,7 +78,7 @@ probes = [
     "y ~ te(x, z, degree=[1, 3], k=6)",
     "y ~ te(x, z, penalty_order=[1, 2])",
     "y ~ te(x, z, bs=[ps, cr])",
-    "y ~ te(x, t, periods=[None, 24])",
+    "y ~ te(x, t, period=[None, 24])",
     "y ~ te(x, z, shape=monotone_increasing)",
     "y ~ te(x, z, shape=[monotone_increasing, none])",
     "y ~ ti(x, z) + s(x) + s(z)",

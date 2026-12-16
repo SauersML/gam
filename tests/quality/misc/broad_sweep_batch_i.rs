@@ -90,7 +90,7 @@ fn te_single_period_broadcasts_to_periodic_axis() {
         ..FitConfig::default()
     };
     let r = fit_from_formula(
-        "y ~ te(th, h, bc=['periodic', 'natural'], period=[2*pi], k=5)",
+        "y ~ te(th, h, period=[2*pi, None], k=5)",
         &data,
         &cfg,
     );
@@ -111,7 +111,7 @@ fn te_periodic_data_outside_period_works() {
         7,
     );
     let pred = fit_predict_2col(
-        "y ~ te(th, h, bc=['periodic', 'natural'], period=[2*pi, None], k=6)",
+        "y ~ te(th, h, period=[2*pi, None], k=6)",
         data,
         &[(PI, 0.0), (3.0 * PI, 0.0)],
     );
@@ -132,7 +132,7 @@ fn cylinder_clean_seam_with_negative_h() {
         7,
     );
     let pred = fit_predict_2col(
-        "y ~ te(th, h, bc=['periodic', 'natural'], period=[2*pi, None], k=5)",
+        "y ~ te(th, h, period=[2*pi, None], k=5)",
         data,
         &[(0.0, -1.5), (TAU, -1.5)],
     );

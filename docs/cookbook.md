@@ -153,7 +153,7 @@ df["y"] = np.sin(2 * np.pi * df["dow"] / 7) + np.cos(2 * np.pi * df["hour"] / 24
 gamfit.fit(df, "y ~ s(dow, periodic=true, period=7)")
 
 # Hour-of-day with explicit half-open domain.
-gamfit.fit(df, "y ~ cyclic(hour, period_start=0, period_end=24)")
+gamfit.fit(df, "y ~ cyclic(hour, origin=0, period=24)")
 
 # Angles in radians; the DSL accepts `pi` / `tau` (case-insensitive),
 # optionally multiplied by a single literal (e.g. `2*pi`, `.5*pi`).

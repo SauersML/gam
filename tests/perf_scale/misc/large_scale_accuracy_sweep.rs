@@ -201,7 +201,7 @@ fn recovery_periodic_1d_cyclic_cos_noise_01() {
     let test = predict_matrix(2, &[&theta_g, &vec![0.0; n_grid]]);
 
     let pred = fit_and_predict_eta(
-        "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, origin=0, period=6.283185307179586)",
         &data,
         &gaussian_cfg(),
         &test,
@@ -400,13 +400,13 @@ fn boundary_cyclic_seam_continuity_zero_vs_tau() {
     let test_zero = predict_matrix(2, &[&theta_zero, &[0.0; 4]]);
     let test_tau = predict_matrix(2, &[&theta_tau, &[0.0; 4]]);
     let pred_zero = fit_and_predict_eta(
-        "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, origin=0, period=6.283185307179586)",
         &data,
         &gaussian_cfg(),
         &test_zero,
     );
     let pred_tau = fit_and_predict_eta(
-        "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, origin=0, period=6.283185307179586)",
         &data,
         &gaussian_cfg(),
         &test_tau,
@@ -524,7 +524,7 @@ fn compound_cyclic_plus_anchored_plus_sphere_fits_jointly() {
     let test = predict_matrix(5, &[&theta, &x, &lat, &lon, &vec![0.0; n]]);
     let truth_arr: Array1<f64> = Array1::from(truth);
     let pred = fit_and_predict_eta(
-        "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586) + s(x, bc_left=anchored, anchor_left=0) + sphere(lat, lon, method=harmonic, max_degree=3)",
+        "y ~ cyclic(theta, origin=0, period=6.283185307179586) + s(x, bc_left=anchored, anchor_left=0) + sphere(lat, lon, method=harmonic, max_degree=3)",
         &data,
         &gaussian_cfg(),
         &test,
@@ -732,7 +732,7 @@ fn edge_all_same_y_yields_constant_prediction() {
     let data = encode_columns(&["theta", "y"], &[&theta, &y]);
     let cfg = gaussian_cfg();
     let result = fit_from_formula(
-        "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, origin=0, period=6.283185307179586)",
         &data,
         &cfg,
     )
@@ -778,7 +778,7 @@ fn edge_n_eq_ten_p_overdetermined_fit_within_envelope() {
     let test = predict_matrix(2, &[&theta, &vec![0.0; n]]);
     let truth_arr: Array1<f64> = Array1::from(truth);
     let pred = fit_and_predict_eta(
-        &format!("y ~ cyclic(theta, k={k}, period_start=0, period_end=6.283185307179586)"),
+        &format!("y ~ cyclic(theta, k={k}, origin=0, period=6.283185307179586)"),
         &data,
         &gaussian_cfg(),
         &test,
@@ -816,13 +816,13 @@ fn edge_single_category_unused_covariate_does_not_affect_fit() {
     let test_without = predict_matrix(2, &[&theta_grid, &vec![0.0; 50]]);
 
     let pred_with = fit_and_predict_eta(
-        "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, origin=0, period=6.283185307179586)",
         &data_with,
         &gaussian_cfg(),
         &test_with,
     );
     let pred_without = fit_and_predict_eta(
-        "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, origin=0, period=6.283185307179586)",
         &data_without,
         &gaussian_cfg(),
         &test_without,

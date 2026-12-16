@@ -1,23 +1,11 @@
-//! Regression coverage for the `cyclic()` period-declaration
-//! bugs #815 and #816.
-//!
-//! Both are "documented option silently ignored" failures in the cyclic
-//! dispatch arm of `build_single_smooth_basis`:
-//!
-//!   * #816 — the arm read only `period_start`/`period_end`, so a `period=`
-//!     declaration (even a plain numeric one) was silently dropped and the
-//!     smooth wrapped at the observed data range instead of the declared
-//!     period. It also never validated its option set, so typos / unsupported
-//!     options were accepted and discarded.
-//!   * #815 — the endpoint aliases were read with the lenient `option_f64`,
-//!     which cannot parse the `2*pi` expression spelling the sibling `period=`
-//!     option accepts; an unparseable endpoint was silently replaced by the
-//!     data range rather than honoured or rejected.
+//! The period a `cyclic()` smooth declares is the one it wraps at (#815, #816).
+//! It was once dropped for the observed range, and a value that did not parse was
+//! dropped in silence.
 //!
 //! The discriminating setup: train `y ≈ sin(theta)` on `theta ∈ [0, 5]` — LESS
 //! than one full period (2π ≈ 6.283) — so the declared period genuinely changes
 //! the model. The θ grid starts exactly at 0 so that the `period=` form (whose
-//! domain origin defaults to the data minimum) and the `period_start=0` form
+//! domain origin defaults to the data minimum) and the `origin=0` form
 //! describe the *same* domain `[0, 2π)` and must produce bitwise-identical fits.
 
 use csv::StringRecord;
@@ -85,28 +73,26 @@ fn probe_grid() -> Vec<f64> {
     g
 }
 
-/// #816: a plain numeric `period=` must set the cyclic period, yielding the same
-/// model as the equivalent `period_start`/`period_end` declaration — and a model
-/// distinctly different from the (buggy) data-range fallback.
+/// #816: `period=` sets the period, starting at the data minimum (0 here) unless
+/// `origin=` says otherwise, and not the observed range.
 #[test]
-fn cyclic_numeric_period_option_matches_endpoint_form() {
+fn cyclic_period_starts_at_the_data_minimum() {
     let grid = probe_grid();
     let period_form = fit_predict("y ~ cyclic(theta, k=10, period=6.283185307179586)", &grid);
     let endpoint_form = fit_predict(
-        "y ~ cyclic(theta, k=10, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, k=10, origin=0, period=6.283185307179586)",
         &grid,
     );
-    // Same domain [0, 2π) declared two ways → bitwise-identical fits.
+    // The same interval [0, 2π).
     let same = max_abs_diff(&period_form, &endpoint_form);
     assert!(
         same < 1e-9,
-        "period= and period_start/period_end disagree (max abs diff {same:.3e}); \
-         period= is being dropped"
+        "period= alone and with origin=0 disagree (max abs diff {same:.3e})"
     );
 
     // And NOT the old data-range fallback (period = maxv - minv = 5).
     let data_range_form = fit_predict(
-        "y ~ cyclic(theta, k=10, period_start=0, period_end=5.0)",
+        "y ~ cyclic(theta, k=10, origin=0, period=5.0)",
         &grid,
     );
     let differs = max_abs_diff(&period_form, &data_range_form);
@@ -131,29 +117,6 @@ fn cyclic_period_expression_matches_numeric() {
     );
 }
 
-/// #815: the `period_end=2*pi` (and `period_start`) expression spelling must
-/// parse via the same numeric-expression grammar `period=` uses, matching the
-/// numeric-literal endpoint form rather than silently collapsing to the data
-/// range.
-#[test]
-fn cyclic_period_end_expression_matches_numeric() {
-    let grid = probe_grid();
-    let expr_form = fit_predict(
-        "y ~ cyclic(theta, k=10, period_start=0, period_end=2*pi)",
-        &grid,
-    );
-    let numeric_form = fit_predict(
-        "y ~ cyclic(theta, k=10, period_start=0, period_end=6.283185307179586)",
-        &grid,
-    );
-    let diff = max_abs_diff(&expr_form, &numeric_form);
-    assert!(
-        diff < 1e-12,
-        "cyclic period_end=2*pi differs from the numeric literal (max abs diff {diff:.3e}) — \
-         the expression was dropped to the data range"
-    );
-}
-
 /// The fitted cyclic smooth must genuinely wrap at the *declared* 2π period:
 /// f(x) == f(x + 2π) at the seam, for every spelling. (Distinguishes a true
 /// period-2π model from the data-range fallback, where the seam pair would
@@ -163,8 +126,8 @@ fn cyclic_declared_period_wraps_at_seam() {
     for formula in [
         "y ~ cyclic(theta, k=10, period=2*pi)",
         "y ~ cyclic(theta, k=10, period=6.283185307179586)",
-        "y ~ cyclic(theta, k=10, period_start=0, period_end=2*pi)",
-        "y ~ cyclic(theta, k=10, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, k=10, origin=0, period=2*pi)",
+        "y ~ cyclic(theta, k=10, origin=0, period=6.283185307179586)",
     ] {
         let pred = fit_predict(formula, &[0.3, 0.3 + TAU]);
         let gap = (pred[0] - pred[1]).abs();
@@ -177,10 +140,10 @@ fn cyclic_declared_period_wraps_at_seam() {
     }
 }
 
-/// #815: an unparseable endpoint must be a hard error, never a silent fallback
+/// #815: an unparseable period must be a hard error, never a silent fallback
 /// to the data range.
 #[test]
-fn cyclic_unparseable_endpoint_is_hard_error() {
+fn cyclic_unparseable_period_is_hard_error() {
     init_parallelism();
     let data = partial_period_dataset(60);
     let cfg = FitConfig {
@@ -188,17 +151,17 @@ fn cyclic_unparseable_endpoint_is_hard_error() {
         ..FitConfig::default()
     };
     let err = match fit_from_formula(
-        "y ~ cyclic(theta, period_start=0, period_end=banana)",
+        "y ~ cyclic(theta, origin=0, period=banana)",
         &data,
         &cfg,
     ) {
-        Ok(_) => panic!("an unparseable period_end must be rejected, not silently dropped"),
+        Ok(_) => panic!("an unparseable period must be rejected, not silently dropped"),
         Err(e) => e,
     };
     let msg = err.to_string().to_lowercase();
     assert!(
-        msg.contains("period_end") || msg.contains("numeric"),
-        "error should name the offending endpoint/value; got: {err}"
+        msg.contains("period=banana"),
+        "error should name the offending value; got: {err}"
     );
 }
 

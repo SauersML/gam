@@ -29,7 +29,7 @@
 //! `te(theta, phi, bs = c("cc", "cc"))` — the row-wise Kronecker product of two
 //! `bs="cc"` cyclic-cubic marginal bases, each wrapping continuously across its
 //! period. gam exposes the same construction through
-//! `te(theta, phi, boundary=['periodic','periodic'], period=[2*pi, 2*pi])`,
+//! `te(theta, phi, period=[2*pi, 2*pi])`,
 //! which builds two periodic B-spline marginals and forms their tensor product.
 //!
 //! Data: deterministic 20×20 grid (n=400), (θ,φ) uniform on [0,2π)² (last grid
@@ -100,7 +100,7 @@ fn gam_torus_tensor_cc_cc_recovers_truth_and_wraps_at_both_seams() {
     }
 
     // ---- fit with gam: doubly-periodic tensor smooth, REML -----------------
-    // `boundary=['periodic','periodic']` + `period=[2*pi, 2*pi]` is gam's exact
+    // `period=[2*pi, 2*pi]` is gam's
     // analog of mgcv's te(bs=c('cc','cc')): two cyclic B-spline marginals tensor
     // -producted on the torus.
     let headers = ["theta", "phi", "y"]
@@ -141,7 +141,7 @@ fn gam_torus_tensor_cc_cc_recovers_truth_and_wraps_at_both_seams() {
     // implementations converge from 19.1% disagreement to 2.0% once the basis
     // can express the signal — which is the evidence that 0.06743 was the basis
     // talking and not the fit. The seam gaps stay exactly 0.
-    let formula = "y ~ te(theta, phi, boundary=['periodic','periodic'], period=[2*pi, 2*pi], k=12)";
+    let formula = "y ~ te(theta, phi, period=[2*pi, 2*pi], k=12)";
     let result = fit_from_formula(formula, &ds, &cfg).expect("gam torus tensor fit");
     let FitResult::Standard(fit) = result else {
         panic!("expected a standard GAM fit for the torus tensor smooth");
@@ -334,7 +334,7 @@ fn gam_torus_tensor_cc_cc_recovers_truth_and_wraps_at_both_seams() {
 /// -sharing demand surface is a genuine torus: rental volume varies smoothly
 /// and PERIODICALLY across both the day-of-year (`season`, wraps at 365) and
 /// the hour-of-day (`hour`, wraps at 24). We fit gam's
-/// `te(season, hour, boundary=['periodic','periodic'], period=[365, 24])` on a
+/// `te(season, hour, period=[365, 24])` on a
 /// deterministic train split and assert OBJECTIVE held-out metrics on gam's own
 /// predictions:
 ///
@@ -394,7 +394,7 @@ fn gam_torus_tensor_cc_cc_recovers_truth_and_wraps_at_both_seams_on_real_data() 
     train_ds.values = train_values;
 
     // ---- fit gam on TRAIN: doubly-periodic tensor, REML --------------------
-    // boundary=['periodic','periodic'] + period=[365, 24] is gam's analog of
+    // `period=[365, 24]` is gam's analog of
     // mgcv's te(bs=c('cc','cc')): cyclic margins on the day-of-year and
     // hour-of-day circles, tensor-producted on the torus.
     let cfg = FitConfig {
@@ -402,7 +402,7 @@ fn gam_torus_tensor_cc_cc_recovers_truth_and_wraps_at_both_seams_on_real_data() 
         ..FitConfig::default()
     };
     let formula =
-        "log_count ~ te(season, hour, boundary=['periodic','periodic'], period=[365, 24], k=8)";
+        "log_count ~ te(season, hour, period=[365, 24], k=8)";
     let result = fit_from_formula(formula, &train_ds, &cfg).expect("gam torus tensor fit");
     let FitResult::Standard(fit) = result else {
         panic!("expected a standard GAM fit for the bike-torus tensor smooth");

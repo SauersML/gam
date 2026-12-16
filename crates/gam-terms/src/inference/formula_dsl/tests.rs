@@ -112,7 +112,8 @@ fn removed_formula_spellings_error_and_name_the_canonical_one() {
         ("sphere(lat, lon, kernel=sobolev)", "unknown option `kernel` in sphere(); use `method`"),
         ("sphere(lat, lon, method=wahba)", "unknown sphere method `wahba` in sphere(); use `sobolev`"),
         ("sphere(lat, lon, method='wahba-sobolev')", "unknown sphere method `wahba-sobolev` in sphere(); use `sobolev`"),
-        ("s(x, bc=cyclic)", "unknown boundary token `cyclic` in s(bc=...); use `periodic`"),
+        ("s(x, boundary=clamped)", "unknown option `boundary` in s(); use `bc`"),
+        ("s(x, period_start=0, period_end=1)", "unknown option `period_end` in s(); give the length of the period and where it starts, e.g. period=24, origin=0"),
         ("constrain(x, min=0)", "unknown term function `constrain`; use `linear()`"),
         ("constraint(x, min=0)", "unknown term function `constraint`; use `linear()`"),
         ("box(x, min=0, max=1)", "unknown term function `box`; use `linear()`"),
@@ -222,13 +223,13 @@ fn function_form_sets_its_basis_and_refuses_a_different_one() {
 
 #[test]
 fn parses_cyclic_formula_function() {
-    let parsed = parse_formula("y ~ cyclic(theta, period_start=0, period_end=6.283)")
+    let parsed = parse_formula("y ~ cyclic(theta, period=6.283, origin=0)")
         .expect("parse cyclic formula");
     match &parsed.terms[0] {
         ParsedTerm::Smooth { vars, options, .. } => {
             assert_eq!(vars, &vec!["theta".to_string()]);
             assert_eq!(options.get("bs").map(String::as_str), Some("cyclic"));
-            assert_eq!(options.get("period_start").map(String::as_str), Some("0"));
+            assert_eq!(options.get("origin").map(String::as_str), Some("0"));
         }
         other => panic!("expected cyclic smooth term, got {other:?}"),
     }
@@ -266,14 +267,14 @@ fn sphere_aliases_all_dispatch_to_intrinsic_s2_basis() {
 #[test]
 fn a_function_call_keeps_list_and_tuple_values_whole() {
     let call = parse_function_call(
-        "te(day, hour, boundary=['periodic', 'periodic'], K=(20, 24), bs=\"tps\")",
+        "te(day, hour, period=[none, 24], K=(20, 24), bs=\"tps\")",
     )
     .expect("one value per option")
     .expect("a call");
     assert_eq!(call.name, "te");
     assert_eq!(call.args, ["day", "hour"]);
     let option = |key: &str| call.options.get(key).map(String::as_str);
-    assert_eq!(option("boundary"), Some("['periodic', 'periodic']"));
+    assert_eq!(option("period"), Some("[none, 24]"));
     assert_eq!(option("k"), Some("(20, 24)"));
     assert_eq!(option("bs"), Some("tps"));
     assert_eq!(parse_function_call("a:b").expect("no repeated option"), None);

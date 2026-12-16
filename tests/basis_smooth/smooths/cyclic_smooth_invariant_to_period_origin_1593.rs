@@ -1,11 +1,11 @@
 //! #1593 gauge-invariance guard — a cyclic (periodic) smooth is invariant to the
-//! arbitrary PHASE ORIGIN of its period window (`period_start`, i.e. where the
+//! arbitrary PHASE ORIGIN of its period window (`origin`, i.e. where the
 //! wrap seam / knot grid is anchored on the loop).
 //!
 //! For a periodic covariate (angle, time-of-day, day-of-year) the likelihood is
 //! blind to WHERE on the ring we declare the period to "start": the data are the
-//! same physical points on the same circle, and `cyclic(theta, period_start=s,
-//! period_end=s+2π)` for any `s` describes the identical wrap-around topology.
+//! same physical points on the same circle, and `cyclic(theta, origin=s,
+//! period=2π)` for any `s` describes the identical wrap-around topology.
 //! The cyclic penalty `S = D'D` is built on the coefficient RING with
 //! wrap-around difference stencils, so it is circulant — no coefficient (hence no
 //! seam location) is privileged — and the uniform cyclic knot grid shifted by a
@@ -23,14 +23,14 @@
 //! construction, so this test LOCKS THAT IN as a green guard.
 //!
 //! A SUB-knot shift is deliberately not in the set. `cyclic_knot_anchor` anchors
-//! the knots at the declared `period_start`: translation equivariance (data and
+//! the knots at the declared `origin`: translation equivariance (data and
 //! domain shifted together reproduce the design) and sub-knot seam invariance
 //! (origin re-declared for fixed data) are provably incompatible for any anchor
 //! that is a function of `(start, period)`, and production chose translation
 //! equivariance. For fixed data a sub-knot origin shift therefore spans a
 //! different function space by design.
 //!
-//! It fits the SAME physical periodic data under several `period_start` anchors
+//! It fits the SAME physical periodic data under several `origin` anchors
 //! (whole multiples of the knot spacing of a pinned `k=8` basis), predicts every
 //! fit on a shared PHYSICAL angle grid through the public design + `predict_gam`
 //! path (exactly what a user sees), and asserts the curves agree to a tight
@@ -96,7 +96,7 @@ fn build(seed: u64) -> (gam::data::EncodedDataset, Vec<f64>) {
     )
 }
 
-/// Fit a cyclic smooth with the seam anchored at `period_start = s` (period 2π)
+/// Fit a cyclic smooth with the seam anchored at `origin = s` (period 2π)
 /// and return the fitted mean at every physical angle in `grid`, produced through
 /// the public design + `predict_gam` path so it is exactly the curve a user sees.
 ///
@@ -112,8 +112,7 @@ fn fit_and_predict(
     // `k=8` is pinned so the knot spacing the anchors are multiples of is the
     // spacing the fit actually uses, independent of the data-driven default.
     let formula = format!(
-        "y ~ cyclic(theta, k=8, period_start={seam_start}, period_end={})",
-        seam_start + TWO_PI
+        "y ~ cyclic(theta, k=8, origin={seam_start}, period={TWO_PI})"
     );
     let cfg = FitConfig::default();
     let FitResult::Standard(fit) =

@@ -157,7 +157,7 @@ fn hifreq_cyclic_probe(k: usize) -> Result<(), String> {
     let data = make_dataset_named_1d("theta", &theta, &y_noisy);
     let kb = (2 * k + 6).max(12);
     let formula =
-        format!("y ~ cyclic(theta, k={kb}, period_start=0, period_end=6.283185307179586)");
+        format!("y ~ cyclic(theta, k={kb}, origin=0, period=6.283185307179586)");
 
     let mgrid: usize = 400;
     let theta_grid: Vec<f64> = (0..mgrid)
@@ -383,7 +383,7 @@ fn hifreq_tensor_dataset(k: usize) -> (gam::data::EncodedDataset, Vec<f64>, Stri
     let data = make_dataset_2d_named("theta", &theta, "h", &h, &y_noisy);
     let kb = kb_for(k);
     let formula =
-        format!("y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k={kb})");
+        format!("y ~ te(theta, h, period=[2*pi, None], k={kb})");
     (data, y_truth, formula, n_theta * n_h, sigma)
 }
 
@@ -1012,7 +1012,7 @@ fn cyclic_two_laps_of_declared_period() -> Result<(), String> {
     let y_truth: Vec<f64> = theta.iter().map(|t| (2.0 * t).sin()).collect();
     let y_noisy: Vec<f64> = y_truth.iter().map(|&v| v + sigma * rng.normal()).collect();
     let data = make_dataset_named_1d("theta", &theta, &y_noisy);
-    let formula = "y ~ cyclic(theta, k=10, period_start=0, period_end=3.141592653589793)";
+    let formula = "y ~ cyclic(theta, k=10, origin=0, period=3.141592653589793)";
 
     let mgrid = 400;
     let theta_grid: Vec<f64> = (0..mgrid)

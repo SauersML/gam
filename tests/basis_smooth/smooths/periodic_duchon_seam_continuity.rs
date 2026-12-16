@@ -65,7 +65,6 @@ fn periodic_duchon_formula_fits_and_wraps_at_seam() {
     let probes = [0.0, 1.0e-6, TAU - 1.0e-6, TAU];
     for formula in &[
         "y ~ duchon(t, periodic=true, k=18)",
-        "y ~ duchon(t, cyclic=true, k=18)",
     ] {
         let pred = fit_predict(formula, &probes);
         assert!(

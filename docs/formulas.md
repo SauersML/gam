@@ -309,16 +309,16 @@ difference-penalized P-spline of the same dimension.
 | `penalty_order` | 2 | Derivative order penalised (1 = slope, 2 = curvature). |
 | `bs` | `ps` (1-D), `tps` (2+D) | `ps`, `tps`, `matern`, `duchon`, `sphere`. |
 | `double_penalty` | `true` | Add a null-space ridge penalty alongside the roughness penalty. |
-| `bc` | `none` | Boundary condition for both endpoints: `none`, `clamped` (zero first derivative), or `anchored` (fixed value and zero first derivative). Combine with `side=left`/`right` for half-open smooths. |
-| `bc_left`, `bc_right` | inherit from `bc` | Per-endpoint overrides, with aliases `start_bc`/`end_bc`. |
+| `bc` | `free` | Condition at both endpoints: `free`, `clamped` (zero first derivative), or `anchored` (fixed value and zero first derivative). |
+| `bc_left`, `bc_right` | inherit from `bc` | The condition at one endpoint. |
 | `anchor`, `anchor_left`, `anchor_right` | `0` for anchored endpoints | Fixed endpoint value(s) when an endpoint uses `anchored`. |
 | `domain` | data range | `[lower, upper]` interval the spline is built on. See [Fixing the spline's interval](#spline-domain). |
 | `shape` | `none` | Shape constraint: `monotone_increasing`, `monotone_decreasing`, `convex`, `concave`, or a list of them that must all hold (`[monotone_increasing, concave]`). See [Shape-constrained smooths](#shape-constrained-smooths). |
 
 Boundary conditions are available for 1-D P-spline smooths. They are useful for trajectories with a known start or end: `bc_left=anchored, anchor_left=0` fixes the left endpoint value and slope while leaving the right endpoint open; `bc_right=clamped` forces a flat terminal slope.
 
-The 1-D B-spline path accepts these options plus `periodic`, `period`,
-`periods`, `period_start`, `period_end`, `origin`, `identifiability`.
+A 1-D B-spline also takes `period`, `origin` and `periodic` (see
+[Declaring a period](#declaring-a-period)) and `identifiability`.
 
 `bs=cr` is a natural cubic regression spline: its basis is the values at
 its knots, it is cubic, and its penalty is `∫ (f''(x))² dx`. `knots=[a, b, ...]`
@@ -351,10 +351,8 @@ Fitted data must lie inside the domain: a row outside it is an error that
 names the column and its observed span, rather than a silent widening.
 At **prediction** time a point outside the domain is evaluated by linear
 extrapolation from the boundary, as for any clamped B-spline. `domain=` is
-for open splines only; a periodic axis takes its interval from
-`period=`/`period_start=`/`period_end=` (or `origins=` on a tensor margin),
-and combining the two is an error. (`boundary=` is unrelated: it sets the
-endpoint condition, e.g. `boundary=periodic` or `bc=clamped`.)
+for open splines only; an axis that wraps takes its interval from `period=`
+and `origin=`, and combining the two is an error.
 
 `identifiability=` selects the smooth's own gauge. On the 1-D B-spline path —
 `s()` and `cyclic()` — and on `matern()`, the vocabulary is:
@@ -380,14 +378,10 @@ token it does not know. `te()`/`ti()` take `none`, `sum_tozero` and
 `orthogonal_to_parametric`.
 
 `cyclic(x, ...)` is shorthand for a periodic 1-D
-B-spline. It accepts the same period declaration two equivalent ways: a
-period length via `period=` (with an optional `origin=` for the domain
-start), or an explicit domain via `period_start=`/`period_end=`. All of
-these accept symbolic numeric expressions — e.g. `period=2*pi`,
-`period_end=tau`, `period=0.5*tau` — exactly as `s(..., periodic=true)`
-does, so `cyclic(x, period=2*pi)` and `cyclic(x, period_start=0,
-period_end=2*pi)` describe the same `[0, 2π)` smooth. An unparseable
-endpoint or an unknown option is rejected rather than silently dropped.
+B-spline. `period=` gives the length of its period and `origin=` where the
+period starts; without them it wraps at the observed range and starts at the
+smallest observed value. Give the period when you know it: the data rarely
+reach both ends of it.
 
 Default basis of a 1-D `s(x)`: the data size it. The fit starts from a
 pilot whose penalized span holds the `⌈n^{1/3}⌉` directions an optimally
@@ -553,26 +547,20 @@ monotone curve to real data.
 ### Boundary-conditioned 1-D smooths {#boundary-conditioned-1d-smooths}
 
 Boundary-condition values: `free`/`none`/`open`,
-`clamped`/`zero_derivative`, `anchored`/`zero`/`zero_value`. `clamped`
-forces zero first derivative at the endpoint; `anchored` is a Hermite pin that
-fixes both the endpoint value and its first derivative (anchor defaults to 0,
-currently the only supported anchor value).
+`free` (the default), `clamped` and `anchored`. `clamped` forces zero first
+derivative at the endpoint; `anchored` is a Hermite pin that fixes both the
+endpoint value and its first derivative.
 
 ```
 y ~ s(x, bc=clamped)                       # zero slope at both endpoints
 y ~ s(x, bc_left=clamped)                  # zero slope at the start, free at end
 y ~ s(x, bc_left=anchored, anchor_left=0)  # endpoint value 0 and slope 0
-y ~ s(x, start_bc=clamped, end_bc=anchored, anchor_right=0)
+y ~ s(x, bc=clamped, bc_right=anchored, anchor_right=0)
 ```
 
-Use `s(x, bc=clamped)` for the boundary-conditioned form (`boundary=` and
-`boundary_conditions=` are accepted spellings of the same option). Per-side
-overrides are read directly by the smooth builder.
-
-`side=` says *which* endpoint the global `bc=` applies to, and `anchor=` (with
-its per-side spellings) says *what* an anchored endpoint is pinned to. Neither
-means anything alone, so each is rejected without the condition it qualifies
-rather than silently ignored.
+`anchor=` is the value both anchored ends are pinned to, and `anchor_left=` /
+`anchor_right=` the value at one end; it is 0 unless given. Each is refused when
+the end it names is not anchored.
 
 ## Multivariate smooths
 
@@ -641,20 +629,18 @@ zero (recover the null by default; opt into overfitting). Scale-free unless
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `order` (alias `nullspace_order`) | `1` (Linear, affine null space) | Polynomial nullspace order `p`. Polynomial block has `C(d + p, d)` columns (`p=0` → constant only, `p=1` (Linear) → `d+1` columns, `p=2` → `(d+1)(d+2)/2`). Honoured whether or not `power` is also given. |
-| `power` (alias `p`) | cubic default `s = (d−1)/2` | Riesz fractional smoothness `s`. The default gives `φ(r)=r³` in every dimension; an explicit value (e.g. `power=0` → `r²·log r` thin-plate in even `d`) is honored verbatim. |
+| `order` | `1` (Linear, affine null space) | Polynomial nullspace order `p`. Polynomial block has `C(d + p, d)` columns (`p=0` → constant only, `p=1` (Linear) → `d+1` columns, `p=2` → `(d+1)(d+2)/2`). Honoured whether or not `power` is also given. |
+| `power` | cubic default `s = (d−1)/2` | Riesz fractional smoothness `s`. The default gives `φ(r)=r³` in every dimension; an explicit value (e.g. `power=0` → `r²·log r` thin-plate in even `d`) is honored verbatim. |
 | `centers` (`k`) | auto | Number of centres. |
 | `length_scale` | none (scale-free) | Omitted: the pure polyharmonic kernel (no scale). `length_scale=auto`: the hybrid Duchon-Matérn kernel (κ = 1/length_scale) with κ derived from the data and learned by REML. `length_scale=<number>`: the hybrid kernel with κ pinned exactly as given, in every family (standard, survival, location-scale/GAMLSS, marginal-slope); a pinned number cannot be combined with `scale_dims=true`. |
 | `scale_dims` | `false` | Per-axis **relevance** (ARD by shrinkage): one gradient penalty `Σ(∂f/∂x_a)²` per input axis, each its own REML `λ_a`. REML flattens the surface along axes that don't earn their keep — automatic variable relevance via plain penalties. The kernel metric is held fixed at its knot-geometry init (not separately optimized). |
-| `periodic`, `period`, `period_start`, `period_end` | — | 1-D cyclic Duchon (see below). |
+| `periodic`, `period` | — | Axes that wrap (see below). |
 
 Radial smooths follow the same period rule as the rest of the DSL: declaring a
 period makes that axis periodic, so `matern(x, y, period=[2*pi, None])` needs no
-separate `periodic=`. In **one** dimension the wrap can also be left implicit —
-`duchon(x, periodic=true)` takes its period from the closed centre lattice,
-which tiles a full period exactly. In two or more dimensions there is no such
-derivation, so a periodic axis must name its period (`period=[…, None]`), and
-`period_start=` / `period_end=`, which name a single axis's domain, are rejected.
+separate `periodic=`. In **one** dimension the period may be left out:
+`duchon(x, periodic=true)` wraps at the observed range. In two or more dimensions
+an axis that wraps must give its period.
 
 `duchon()` rejects `double_penalty` — the Hilbert-scale penalty (curvature +
 trend + mass + tension) is built in, each block with its own REML smoothing
@@ -675,10 +661,10 @@ the poles.
 | --- | --- | --- |
 | `method` | `sobolev` | `sobolev` or `harmonic`. |
 | `centers` / `k` | auto | Number of Wahba radial centers. For `method=harmonic`, `k` is instead resolved to the smallest `L` with `L(L+2) >= k`. |
-| `degree` / `max_degree` | auto | Harmonic-only maximum spherical harmonic degree `L`; basis width is `L(L+2)`. |
+| `max_degree` | auto | Maximum degree `L` of the spherical harmonics; basis width is `L(L+2)`. Selects `method=harmonic`. |
+| `lmax` | none | Truncates the Sobolev kernel at this degree; `penalty_order=1` needs it. |
 | `penalty_order` | `2` | Wahba penalty order. |
 | `radians` | `false` | Treat latitude/longitude as radians instead of degrees. |
-| `units` | `degrees` | Set `units=radians` as an alias for `radians=true`. |
 | `double_penalty` | `true` | Add a ridge penalty alongside the curvature penalty. |
 
 ### Specialized smooths (`mjs`, `curv`, `pca`)
@@ -754,21 +740,18 @@ takes the same options as `te(...)`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `k` | auto, per margin | Basis dim per margin. Scalar `k=20` applies to every margin; list/tuple forms `k=[k1, k2]`, `k=(k1, k2)`, and `k=c(k1, k2)` set per-margin sizes. Per-margin aliases such as `k_x=12, k_time=8` are also accepted. |
-| `knots` | auto, per margin | Interior knots per margin. List form accepted. |
+| `k` | auto, per margin | Basis dim per margin. Scalar `k=20` applies to every margin; list/tuple forms `k=[k1, k2]`, `k=(k1, k2)`, and `k=c(k1, k2)` set per-margin sizes. |
 | `degree` | 3 | Polynomial degree. Scalar applies to every margin; list form `degree=[1, 3]` sets them per margin. |
 | `penalty_order` | 2 | Difference-penalty order, same scalar/list forms. |
 | `knot_placement` | cr quantile value-knots | `uniform` or `quantile` knot placement for the margins. |
 | `double_penalty` | `true` | Ridge alongside per-margin penalties. |
-| `bc` | none | Per-margin margin kind. A `periodic` token makes that margin wrap; `clamped` / `open` / `natural` / `free` / `none` all mark an ordinary non-periodic margin (`clamped` here is the *clamped knot vector* of an open spline, not a zero-derivative endpoint pin — for that, use a 1-D `s(x, bc=clamped)` term). `anchored` is rejected. A single token applies to every margin; any other length is an error. |
-| `periodic`, `period`, `periods`, `origin`, `origins` | — | Per-margin periodicity (see below). |
+| `period`, `origin`, `periodic` | — | The margins that wrap (see [Declaring a period](#declaring-a-period)). |
 | `bs` | `cr` per margin | Margin basis: `tps`, `ps`, `bs`, `cr`, `cyclic`. A scalar `bs=ps` applies to every margin; `bs=c('cyclic', 'ps')` sets them per margin. `te()` is always a tensor product — `bs=` never turns it into a different smooth. |
 | `domain` | data range, per margin | One `[lower, upper]` interval (or `none`) per margin: `domain=[[0, 1], none]`. See [Fixing the spline's interval](#spline-domain). |
 | `by` | — | See [univariate smooths](#univariate-smooths). |
 | `identifiability` | `sum_tozero` (`te`), `marginal_sum_tozero` (`ti`) | `none`, `sum_tozero`, or `marginal_sum_tozero`. |
 
-`k` and `knots` cannot both be set. Margins requested as a single
-value are broadcast across all margins.
+A tensor smooth has no endpoint conditions: `bc=` is refused.
 
 ### What the default margin is, and when it changes {#tensor-default-margin}
 
@@ -805,27 +788,32 @@ df = {"space": space, "time": time, "x": x, "z": z, "h": h, "theta": theta, "u":
 
 gamfit.fit(df, "y ~ te(space, time, k=[12, 8])")
 gamfit.fit(df, "y ~ te(space, time, k=(12, 8))")
-gamfit.fit(df, "y ~ te(space, time, k_space=12, k_time=8)")
-gamfit.fit(df, "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=5)")
-gamfit.fit(df, "y ~ te(u, v, bc=['periodic', 'periodic'], period=[2*pi, 2*pi], k=5)")
-gamfit.fit(df, "y ~ te(theta, h, periods=[2*pi, None], k=5)")   # the period IS the declaration
+gamfit.fit(df, "y ~ te(theta, h, period=[2*pi, None], k=5)")   # theta wraps, h does not
+gamfit.fit(df, "y ~ te(u, v, period=[2*pi, 2*pi], k=5)")
 gamfit.fit(df, "y ~ te(x, z, degree=[1, 3], k=5)")              # linear x margin, cubic z margin
 ```
 
 ### Declaring a period {#declaring-a-period}
 
-A period is not a property an aperiodic basis has, so declaring one *is* the
-periodicity declaration: `s(t, period=24)` and
-`te(theta, h, periods=[2*pi, None])` wrap on their own, and `periodic=` /
-`bc='periodic'` is a second, redundant spelling of the same fact for the axes it
-names. What is refused rather than honoured, because it names no axis:
+An axis wraps when the formula gives its period: `s(t, period=24)`, or
+`te(theta, h, period=[2*pi, None])` with one entry per variable and `None` for an
+axis that does not wrap. `origin=` says where the period starts, in the same form,
+and defaults to the smallest observed value. Both take numeric expressions such as
+`2*pi`.
 
-* a bare scalar `period=` on a multi-margin tensor (write `periods=[v, None]`,
-  or name the axis with `periodic=<axis>`);
-* `origin=` with no period to be the origin of;
-* `period_start=` / `period_end=` on a tensor, which have no per-margin form
-  (use `periods=` with `origins=`);
-* `periodic=false` alongside a period declaration, which is a contradiction.
+`periodic=` names axes that wrap without giving a length: `periodic=true`, one
+`true`/`false` per variable, or a list of axis numbers from 0 (`periodic=[0]`). Only
+a cyclic basis (`cyclic()`, or `bs='cyclic'` on a tensor margin) and a radial smooth
+of one variable can take the length from the data; every other axis needs
+`period=`.
+
+These are refused, because they contradict themselves or do not say which axis they
+mean:
+
+* a single `period=` for several variables, unless `periodic=` or a cyclic basis
+  names the one it belongs to;
+* `origin=` on an axis that does not wrap;
+* `periodic=false` on an axis with a period.
 
 ### Picking the right smooth
 

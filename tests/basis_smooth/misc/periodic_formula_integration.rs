@@ -48,7 +48,7 @@ fn assert_standard_fit_has_finite_coefficients(
 #[test]
 fn fit_from_formula_accepts_cyclic_1d_bspline_smooth() {
     let ncoef = assert_standard_fit_has_finite_coefficients(
-        "y ~ cyclic(theta, k=8, period_start=0, period_end=6.283185307179586)",
+        "y ~ cyclic(theta, k=8, origin=0, period=6.283185307179586)",
         1,
     );
     assert!(ncoef > 0);
@@ -66,7 +66,7 @@ fn fit_from_formula_accepts_tensor_cylinder_periodic_margin() {
 #[test]
 fn fit_from_formula_accepts_tensor_period_origin_aliases() {
     let ncoef = assert_standard_fit_has_finite_coefficients(
-        "y ~ te(theta, h, bc=['periodic', 'natural'], periods=[2*pi, None], origins=[0, None], k=5)",
+        "y ~ te(theta, h, period=[2*pi, None], origin=[0, None], k=5)",
         1,
     );
     assert!(ncoef > 0);

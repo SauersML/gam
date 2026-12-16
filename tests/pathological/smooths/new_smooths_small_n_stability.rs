@@ -201,7 +201,7 @@ fn cylinder_te_small_n_stable() {
     let alpha = FAMILY_WISE_ALPHA / grids.len() as f64;
     for (nth, nh) in grids {
         let (data, train_truth) = make_cylinder(nth, nh);
-        let formula = "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=4)";
+        let formula = "y ~ te(theta, h, period=[2*pi, None], k=4)";
         if let Err(e) = fit_and_score(
             formula,
             &data,

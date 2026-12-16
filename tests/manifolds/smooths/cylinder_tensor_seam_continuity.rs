@@ -1,5 +1,5 @@
 //! Tensor smooth with one periodic margin must wrap continuously at the
-//! seam. For `te(theta, h, bc=['periodic', 'natural'], period=[2π, None])`
+//! seam. For `te(theta, h, period=[2π, None])`
 //! the prediction at θ = 0 (for any h) must equal the prediction at θ = 2π,
 //! within a tight numerical tolerance.
 
@@ -107,16 +107,16 @@ fn assert_seam_continuity(formula: &str, tol: f64) {
 #[test]
 fn cylinder_te_periodic_natural_wraps_at_seam() {
     assert_seam_continuity(
-        "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=5)",
+        "y ~ te(theta, h, period=[2*pi, None], k=5)",
         1e-6,
     );
 }
 
 #[test]
 fn cylinder_te_periods_alias_wraps_at_seam() {
-    // Same property using the `periods=` / `origins=` aliases added recently.
+    // Same property with the start of the period declared.
     assert_seam_continuity(
-        "y ~ te(theta, h, bc=['periodic', 'natural'], periods=[2*pi, None], origins=[0, None], k=5)",
+        "y ~ te(theta, h, period=[2*pi, None], origin=[0, None], k=5)",
         1e-6,
     );
 }

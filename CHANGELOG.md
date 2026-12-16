@@ -31,6 +31,19 @@
   rows, which had no p-value there, get one. A smooth's p-value in the tails is still too small:
   `docs/pvalues.md` gives the sizes.
 
+- **Smooths wrap where the formula says.** `duchon(x, periodic=true, period=2*pi)` wrapped at the
+  observed range and ignored the period. `matern(x, periodic=true)` and `thinplate(x, periodic=true)`
+  built a smooth that did not wrap. `te(x, z, bs='cyclic')` left both margins open; only the vector
+  form `bs=c('cyclic', 'cyclic')` wrapped them. All of them now wrap.
+
+- **Breaking: one spelling for each smooth option.** A period is `period=`, `origin=` and, for an axis
+  whose length comes from the data, `periodic=`; the condition at an end of a spline is `bc=`,
+  `bc_left=`, `bc_right=` with `anchor=`, `anchor_left=`, `anchor_right=`. The other spellings
+  (`periods`, `origins`, `cyclic`, `boundary`, `start_bc`, `nullspace_order`, `p`, `l`, ...) are
+  refused with the name to use. `period_start=a, period_end=b` is now `period=b-a, origin=a`; `side=`
+  is `bc_left=` or `bc_right=`; `units=radians` is `radians=true`; `k_x=5, k_z=8` is `k=[5, 8]`.
+  `bc=` is refused on `te()`, where it only ever marked a margin as periodic or did nothing.
+
 - **A three-way interaction no longer depends on the names of the factor levels.** In
   `x + g + h + x:g:h` each factor dropped its first level because the main effects were present, so
   every cell at a first level shared one slope. A factor now drops a level only when the two-way

@@ -39,7 +39,7 @@ fn fit_from_formula_accepts_intrinsic_sphere_smooth() {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ sphere(lat, lon, degree=2)", &data, &config)
+    let result = fit_from_formula("y ~ sphere(lat, lon, max_degree=2)", &data, &config)
         .expect("sphere formula fit should succeed");
     let FitResult::Standard(fit) = result else {
         panic!("expected standard Gaussian fit");

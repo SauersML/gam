@@ -274,7 +274,7 @@ fn periodic_bspline_terms_build_with_cyclic_penalty_and_formula_alias() {
     }
 
     let cyclic = gam::inference::formula_dsl::parse_formula(
-        "y ~ cyclic(u, k=9, period_start=0, period_end=1)",
+        "y ~ cyclic(u, k=9, origin=0, period=1)",
     )
     .unwrap();
     let cyclic_terms = build_termspec(
@@ -335,8 +335,8 @@ fn cyclic_alias_default_basis_size_matches_periodic_s_smooth() {
     let cmap = ds.column_map();
     let mut notes = Vec::new();
     let formulas = [
-        "y ~ s(u, periodic=true, period_start=0, period_end=1)",
-        "y ~ cyclic(u, period_start=0, period_end=1)",
+        "y ~ s(u, periodic=true, origin=0, period=1)",
+        "y ~ cyclic(u, origin=0, period=1)",
     ];
     let mut basis_sizes = Vec::new();
     for formula in formulas {

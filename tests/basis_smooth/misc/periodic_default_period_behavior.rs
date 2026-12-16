@@ -1,6 +1,6 @@
 //! Period-resolution contract, split by WHICH mechanism declares periodicity.
 //!
-//! A `periodic=true` FLAG (or a `bc=['periodic', ...]` selector) on an
+//! A `periodic=true` FLAG on an
 //! otherwise-open B-spline / radial margin must require an explicit period.
 //! There the true period is a modeling assumption distinct from the sample:
 //! uniform draws on [0, 2π] usually have range [ε, 2π-ε], so inferring the
@@ -138,7 +138,6 @@ fn tensor_periodic_margin_without_explicit_period_rejected() {
     init_parallelism();
     let data = make_tensor_data(80, 19);
     assert_rejects_missing_period("y ~ te(theta, h, periodic=[0])", &data);
-    assert_rejects_missing_period("y ~ te(theta, h, bc=['periodic', 'natural'])", &data);
 }
 
 #[test]

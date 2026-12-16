@@ -35,10 +35,6 @@ def test_tensor_accepts_python_tuple_k_syntax() -> None:
     _assert_supported("resp ~ te(x, y, k=(5, 4))")
 
 
-def test_tensor_accepts_per_axis_k_aliases() -> None:
-    _assert_supported("resp ~ te(x, y, k_x=5, k_y=4)")
-
-
 def test_tensor_accepts_list_periodic_period_and_k_together() -> None:
     _assert_supported(
         "resp ~ te(theta, y, periodic=[0], period=[6.283185307179586, None], k=[5, 4])"

@@ -127,8 +127,7 @@ fn gam_torus_predicts_bike_sharing_diurnal_seasonal_cycle_vs_mgcv() {
     train_ds.values = train_values;
 
     // ---- fit gam on TRAIN: doubly-periodic tensor smooth, REML -------------
-    // `boundary=['periodic','periodic']` + `period=[365, 24]` + `origin=[0, 0]`
-    // is gam's exact analog of mgcv's te(bs=c('cc','cc')) with the matching
+    // `period=[365, 24]` + `origin=[0, 0]` is gam's analog of mgcv's te(bs=c('cc','cc')) with the matching
     // cyclic knot ranges: two cyclic B-spline marginals tensor-producted on the
     // torus. The explicit origins pin each domain to [0, period) so the seam sits
     // at the physical Dec→Jan / midnight wrap (not at the data minimum 2.5/0).
@@ -137,7 +136,7 @@ fn gam_torus_predicts_bike_sharing_diurnal_seasonal_cycle_vs_mgcv() {
         ..FitConfig::default()
     };
     let formula = format!(
-        "log_count ~ te(season, hour, boundary=['periodic','periodic'], \
+        "log_count ~ te(season, hour, \
          period=[{SEASON_PERIOD}, {HOUR_PERIOD}], origin=[0, 0], k=[{K_SEASON}, {K_HOUR}])"
     );
     let result = fit_from_formula(&formula, &train_ds, &cfg).expect("gam torus tensor fit");

@@ -247,7 +247,7 @@ fn sphere_harmonic_finite_at_pole() {
 fn cylinder_recovers_h_only() {
     let d = mk_2d(300, |_, h| 0.5 + 0.4 * h, (0.0, TAU), (-1.0, 1.0), 0.05, 7);
     let p = fit2d(
-        "y~te(a,b,bc=['periodic','natural'],period=[2*pi,None],k=5)",
+        "y~te(a,b,period=[2*pi,None],k=5)",
         d,
         &[(0.0, -0.5), (0.0, 0.5)],
     );
@@ -257,7 +257,7 @@ fn cylinder_recovers_h_only() {
 fn cylinder_recovers_theta_only() {
     let d = mk_2d(300, |th, _| th.cos(), (0.0, TAU), (-1.0, 1.0), 0.05, 7);
     let p = fit2d(
-        "y~te(a,b,bc=['periodic','natural'],period=[2*pi,None],k=5)",
+        "y~te(a,b,period=[2*pi,None],k=5)",
         d,
         &[(0.0, 0.0), (PI, 0.0)],
     );
@@ -274,7 +274,7 @@ fn cylinder_seam_continuity_finite() {
         7,
     );
     let p = fit2d(
-        "y~te(a,b,bc=['periodic','natural'],period=[2*pi,None],k=5)",
+        "y~te(a,b,period=[2*pi,None],k=5)",
         d,
         &[(0.0, 0.5), (TAU, 0.5)],
     );
@@ -291,7 +291,7 @@ fn torus_recovers_double_periodic() {
         7,
     );
     let p = fit2d(
-        "y~te(a,b,bc=['periodic','periodic'],period=[2*pi,2*pi],k=5)",
+        "y~te(a,b,period=[2*pi,2*pi],k=5)",
         d,
         &[(0.0, 0.0)],
     );
@@ -308,7 +308,7 @@ fn torus_seam_u_continuous() {
         7,
     );
     let p = fit2d(
-        "y~te(a,b,bc=['periodic','periodic'],period=[2*pi,2*pi],k=5)",
+        "y~te(a,b,period=[2*pi,2*pi],k=5)",
         d,
         &[(0.0, 1.0), (TAU, 1.0)],
     );
@@ -325,7 +325,7 @@ fn torus_seam_v_continuous() {
         7,
     );
     let p = fit2d(
-        "y~te(a,b,bc=['periodic','periodic'],period=[2*pi,2*pi],k=5)",
+        "y~te(a,b,period=[2*pi,2*pi],k=5)",
         d,
         &[(1.0, 0.0), (1.0, TAU)],
     );

@@ -9275,13 +9275,9 @@ pub(crate) fn build_single_local_smooth_term_for(
                 // and frozen replay alike — so the compensation stays
                 // idempotent with no fit-vs-replay branch. Leaving the
                 // builder-resolved (standardized-frame) period here would
-                // double-divide on replay. Invariant this relies on: every
-                // producer that sets a Cyclic `boundary` also sets
-                // `spec.periodic` from the same original-units source (the
-                // formula DSL does; see `parse_periodic_axes_option` /
-                // `parse_cyclic_boundary` in term_builder.rs), so the pristine
-                // `spec.periodic` is a valid original-units record for the
-                // boundary spelling too.
+                // double-divide on replay. The formula declares
+                // periodicity in `spec.periodic` alone; a spec built by hand may
+                // still use `boundary`.
                 if spec.periodic.is_some() || spec.boundary.period().is_some() {
                     *periodic = spec
                         .periodic

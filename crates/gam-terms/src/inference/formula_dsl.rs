@@ -916,16 +916,6 @@ pub(crate) fn option_usize(
         .transpose()
 }
 
-/// [`option_usize`] over several alias spellings: the first one present.
-pub(crate) fn option_usize_any(
-    map: &BTreeMap<String, String>,
-    keys: &[&str],
-) -> Result<Option<usize>, String> {
-    keys.iter()
-        .find(|key| map.contains_key(**key))
-        .map_or(Ok(None), |key| option_usize(map, key))
-}
-
 /// A finite number.
 pub(crate) fn option_f64(map: &BTreeMap<String, String>, key: &str) -> Result<Option<f64>, String> {
     map.get(key)
@@ -951,6 +941,31 @@ pub(crate) fn option_bool(
             )),
         })
         .transpose()
+}
+
+/// The entries of a list value, without their quotes, or `None` for a single value.
+/// `[a, b]`, `c(a, b)` and `(a, b)` are the same list, and a list may hold lists.
+pub(crate) fn option_list(raw: &str) -> Option<Vec<&str>> {
+    let raw = raw.trim();
+    let body = raw
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .or_else(|| raw.strip_prefix('c').unwrap_or(raw).strip_prefix('(')?.strip_suffix(')'))?;
+    let mut depth = 0usize;
+    let entries = body.split(|c: char| {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c == ',' && depth == 0
+    });
+    Some(entries.map(|entry| strip_quotes(entry.trim())).filter(|entry| !entry.is_empty()).collect())
+}
+
+/// [`option_list`], reading a single value as a list of one.
+pub(crate) fn option_entries(raw: &str) -> Vec<&str> {
+    option_list(raw).unwrap_or_else(|| vec![strip_quotes(raw.trim())])
 }
 
 pub(crate) fn strip_quotes(v: &str) -> &str {

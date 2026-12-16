@@ -58,7 +58,7 @@ fn cycle_63_cylinder_theta_only_truth_recovered() {
     let data = cylinder_dataset(20, 6, |theta, _| theta.cos());
     let pts: Vec<(f64, f64)> = (0..12).map(|i| (TAU * (i as f64) / 11.0, 0.0)).collect();
     let pred = predict(
-        "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=6)",
+        "y ~ te(theta, h, period=[2*pi, None], k=6)",
         &data,
         &pts,
     );
@@ -83,7 +83,7 @@ fn cycle_64_cylinder_h_only_truth_recovered() {
         .map(|i| (PI, -0.9 + 1.8 * (i as f64) / 14.0))
         .collect();
     let pred = predict(
-        "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=6)",
+        "y ~ te(theta, h, period=[2*pi, None], k=6)",
         &data,
         &pts,
     );
@@ -112,7 +112,7 @@ fn cycle_65_cylinder_interaction_truth() {
     .into_iter()
     .collect();
     let pred = predict(
-        "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=6)",
+        "y ~ te(theta, h, period=[2*pi, None], k=6)",
         &data,
         &pts,
     );
@@ -150,7 +150,7 @@ fn cycle_66_torus_double_periodic_interaction() {
         .into_iter()
         .collect();
     let pred = predict(
-        "y ~ te(u, v, bc=['periodic', 'periodic'], period=[2*pi, 2*pi], k=6)",
+        "y ~ te(u, v, period=[2*pi, 2*pi], k=6)",
         &data,
         &pts,
     );

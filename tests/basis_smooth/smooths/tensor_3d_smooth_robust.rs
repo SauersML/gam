@@ -90,7 +90,7 @@ fn tensor_3d_all_free_margins_recovers_truth() {
 fn tensor_3d_one_periodic_margin_recovers_truth() {
     init_parallelism();
     score(
-        "y ~ te(u, v, w, bc=['periodic', 'natural', 'natural'], period=[2*pi, None, None], k=4)",
+        "y ~ te(u, v, w, period=[2*pi, None, None], k=4)",
         12,
         8,
         5,
@@ -101,7 +101,7 @@ fn tensor_3d_one_periodic_margin_recovers_truth() {
 fn tensor_3d_two_periodic_margins_recovers_truth() {
     init_parallelism();
     score(
-        "y ~ te(u, v, w, bc=['periodic', 'periodic', 'natural'], period=[2*pi, 2*pi, None], k=4)",
+        "y ~ te(u, v, w, period=[2*pi, 2*pi, None], k=4)",
         12,
         12,
         5,
@@ -118,7 +118,7 @@ fn tensor_3d_seam_continuity_one_periodic_margin() {
         ..FitConfig::default()
     };
     let formula =
-        "y ~ te(u, v, w, bc=['periodic', 'natural', 'natural'], period=[2*pi, None, None], k=4)";
+        "y ~ te(u, v, w, period=[2*pi, None, None], k=4)";
     let result = fit_from_formula(formula, &data, &cfg)
         .unwrap_or_else(|error| panic!("[te3d-seam] prerequisite fit failed: {error}"));
     let FitResult::Standard(fit) = result else {

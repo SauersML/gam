@@ -57,7 +57,7 @@ const NOTTEM_CSV: &str = concat!(
 
 /// Month-of-year cyclic period: months 1..=12, with the seam (knots) at 1 and
 /// 13, so December (12) wraps continuously back to January (1). Both gam's
-/// `cyclic(..., period_start, period_end)` and mgcv's `knots=c(1,13)` use these.
+/// `cyclic(..., origin, period)` and mgcv's `knots=c(1,13)` use these.
 const PERIOD_START: f64 = 1.0;
 const PERIOD_END: f64 = 13.0;
 /// Cyclic-basis dimension. With only 12 distinct months, k=8 is comfortably
@@ -92,7 +92,7 @@ fn gam_cyclic_predicts_nottem_seasonal_cycle_vs_mgcv() {
         ..FitConfig::default()
     };
     let formula =
-        format!("temp ~ cyclic(month, k={K}, period_start={PERIOD_START}, period_end={PERIOD_END})");
+        format!("temp ~ cyclic(month, k={K}, origin={PERIOD_START}, period={})", PERIOD_END - PERIOD_START);
 
     let mut gam_rmses = Vec::with_capacity(K_SPLITS);
     let mut gam_r2s = Vec::with_capacity(K_SPLITS);

@@ -695,7 +695,7 @@ fn concurvity_two_smooths_corr_090_recovers_truth_and_matches_mgcv() {
 }
 
 // ===========================================================================
-// Arm 4 — cyclic tensor te(t,x, boundary=['periodic','clamped']).
+// Arm 4 — cyclic tensor te(t, x, period=[2*pi, None]).
 // ===========================================================================
 
 /// A mixed cyclic/clamped tensor smooth `te(t, x)` with a PERIODIC margin in `t`
@@ -739,7 +739,7 @@ fn cyclic_tensor_periodic_clamped_wraps_and_matches_mgcv() {
         ..FitConfig::default()
     };
     // gam analog of mgcv te(bs=c("cc","cr")): periodic t margin, clamped x margin.
-    let formula = "y ~ te(t, x, boundary=['periodic','clamped'], period=[2*pi, None], k=8)";
+    let formula = "y ~ te(t, x, period=[2*pi, None], k=8)";
     let result = fit_from_formula(formula, &ds, &cfg).expect("gam cyclic tensor fit");
     let FitResult::Standard(fit) = result else {
         panic!("expected a standard GAM fit for the cyclic tensor smooth");

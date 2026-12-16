@@ -5,7 +5,7 @@
 //! A cylinder is the product of a circle and an interval: **periodic** in the
 //! azimuthal angle θ (wrapping at 0 ≡ 2π) and **non-periodic / clamped** in the
 //! height z (free at the two ends, no wrap). gam builds this with
-//! `te(theta, z, boundary=['periodic','clamped'], period=[2*pi, None])`: one
+//! `te(theta, z, period=[2*pi, None])`: one
 //! periodic B-spline margin (θ) tensor-producted with a clamped, non-periodic
 //! B-spline margin (z). mgcv builds the identical construction with
 //! `te(theta, z, bs = c("cc", "ps"))` and serves here purely as a
@@ -82,7 +82,7 @@ fn gam_cylinder_tensor_cc_ps_recovers_truth_and_mixes_boundaries() {
     }
 
     // ---- fit with gam: mixed-boundary tensor smooth, REML -----------------
-    // `boundary=['periodic','clamped']` + `period=[2*pi, None]` is gam's exact
+    // `period=[2*pi, None]` is gam's
     // analog of mgcv's te(bs=c('cc','ps')): a cyclic θ margin tensor-producted
     // with a clamped, non-periodic z margin on the cylinder.
     let headers = ["theta", "z", "y"].into_iter().map(String::from).collect();
@@ -104,7 +104,7 @@ fn gam_cylinder_tensor_cc_ps_recovers_truth_and_mixes_boundaries() {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let formula = "y ~ te(theta, z, boundary=['periodic','clamped'], period=[2*pi, None], k=8)";
+    let formula = "y ~ te(theta, z, period=[2*pi, None], k=8)";
     let result = fit_from_formula(formula, &ds, &cfg).expect("gam cylinder tensor fit");
     let FitResult::Standard(fit) = result else {
         panic!("expected a standard GAM fit for the cylinder tensor smooth");
@@ -455,7 +455,7 @@ fn gam_cylinder_tensor_cc_ps_recovers_truth_and_mixes_boundaries_on_real_data() 
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let formula = "sza ~ te(doy, tst, boundary=['periodic','clamped'], period=[365.0, None], k=8)";
+    let formula = "sza ~ te(doy, tst, period=[365.0, None], k=8)";
     let result = fit_from_formula(formula, &train_ds, &cfg).expect("gam sza cylinder fit");
     let FitResult::Standard(fit) = result else {
         panic!("expected a standard GAM fit for the sza cylinder tensor smooth");

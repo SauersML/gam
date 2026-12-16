@@ -845,131 +845,6 @@ fn matern_length_scale_provenance_drives_prebuild_kappa_locking() {
     }
 }
 
-/// gam#1778: `matern(..., periodic=true)` and `thinplate(..., periodic=true)`
-/// must be ACCEPTED. The squash-merge that wired periodic support into the
-/// matern/thinplate basis specs forgot to add the periodic option keys to
-/// those two builders' `validate_known_options` whitelists (only `duchon`
-/// got both), so `periodic=`/`period=`/`cyclic=`/`period_start=`/`period_end=`
-/// were rejected as unknown options even though the spec/builder consume them.
-/// Before the whitelist fix this returned an "unknown option" error.
-#[test]
-fn matern_and_thinplate_accept_periodic_option() {
-    let n = 200usize;
-    let rows: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let x = -3.0 + 6.0 * (i as f64) / ((n - 1) as f64);
-            vec![x.sin(), x]
-        })
-        .collect();
-    let ds = continuous_dataset(&["y", "x"], rows);
-
-    // matern() with periodic=true must build without an unknown-option error.
-    let mut matern_opts = BTreeMap::new();
-    matern_opts.insert("bs".to_string(), "matern".to_string());
-    matern_opts.insert("periodic".to_string(), "true".to_string());
-    let mut notes = Vec::new();
-    let matern_basis = build_smooth_basis(
-        SmoothKind::S,
-        &["x".to_string()],
-        &[1],
-        &matern_opts,
-        &ds,
-        &mut notes,
-    )
-    .expect("matern(x, periodic=true) must be accepted");
-    match &matern_basis {
-        SmoothBasisSpec::Matern { spec, .. } => assert!(
-            spec.periodic.is_some(),
-            "periodic=true must thread a Some(periodic) into the matern spec",
-        ),
-        other => panic!("expected Matern basis, got {other:?}"),
-    }
-
-    // thinplate()/tps() with periodic=true must likewise be accepted.
-    let mut tps_opts = BTreeMap::new();
-    tps_opts.insert("bs".to_string(), "tps".to_string());
-    tps_opts.insert("periodic".to_string(), "true".to_string());
-    let mut notes = Vec::new();
-    let tps_basis = build_smooth_basis(
-        SmoothKind::S,
-        &["x".to_string()],
-        &[1],
-        &tps_opts,
-        &ds,
-        &mut notes,
-    )
-    .expect("thinplate(x, periodic=true) must be accepted");
-    match &tps_basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => assert!(
-            spec.periodic.is_some(),
-            "periodic=true must thread a Some(periodic) into the thinplate spec",
-        ),
-        other => panic!("expected ThinPlate basis, got {other:?}"),
-    }
-}
-
-/// Regression: an explicit scalar `periodic=false` on a radial spatial smooth
-/// must build a NON-periodic basis. The scalar-boolean shortcut used to emit
-/// `Some(vec![None; dim])`, which the 1-D radial builders route on via
-/// `spec.periodic.is_some()` (and the Duchon arm even back-fills the data
-/// range into a lone `None`), so `periodic=false` silently produced a
-/// *periodic* smooth — the opposite of what was asked. The spec's `periodic`
-/// field must be `None` for every radial base (matern / thinplate / duchon),
-/// matching the bracketed `[false]` form.
-#[test]
-fn scalar_periodic_false_builds_non_periodic_radial_smooth() {
-    let n = 200usize;
-    let rows: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let x = -3.0 + 6.0 * (i as f64) / ((n - 1) as f64);
-            vec![x.sin(), x]
-        })
-        .collect();
-    let ds = continuous_dataset(&["y", "x"], rows);
-
-    let build = |bs: &str| -> SmoothBasisSpec {
-        let mut opts = BTreeMap::new();
-        opts.insert("bs".to_string(), bs.to_string());
-        opts.insert("periodic".to_string(), "false".to_string());
-        let mut notes = Vec::new();
-        build_smooth_basis(
-            SmoothKind::S,
-            &["x".to_string()],
-            &[1],
-            &opts,
-            &ds,
-            &mut notes,
-        )
-        .unwrap_or_else(|e| panic!("s(x, bs={bs}, periodic=false) must be accepted: {e}"))
-    };
-
-    match &build("matern") {
-        SmoothBasisSpec::Matern { spec, .. } => assert!(
-            spec.periodic.is_none(),
-            "periodic=false must leave the matern spec non-periodic, got {:?}",
-            spec.periodic
-        ),
-        other => panic!("expected Matern basis, got {other:?}"),
-    }
-    match &build("tps") {
-        SmoothBasisSpec::ThinPlate { spec, .. } => assert!(
-            spec.periodic.is_none(),
-            "periodic=false must leave the thinplate spec non-periodic, got {:?}",
-            spec.periodic
-        ),
-        other => panic!("expected ThinPlate basis, got {other:?}"),
-    }
-    match &build("duchon") {
-        SmoothBasisSpec::Duchon { spec, .. } => assert!(
-            spec.periodic.is_none(),
-            "periodic=false must leave the duchon spec non-periodic (no data-range \
-                 back-fill), got {:?}",
-            spec.periodic
-        ),
-        other => panic!("expected Duchon basis, got {other:?}"),
-    }
-}
-
 fn inferred_tensor_basis_product(ds: &Dataset) -> usize {
     let parsed = parse_formula("y ~ te(theta, h)").expect("parse tensor formula");
     let col_map = ds.column_map();
@@ -1255,104 +1130,7 @@ fn bare_doubly_cyclic_tensor_derives_period_from_data_range_1776() {
 }
 
 #[test]
-fn parse_cylinder_periodic_options_match_requested_forms() {
-    let mut opts = BTreeMap::new();
-    opts.insert("periodic".to_string(), "[0]".to_string());
-    opts.insert("period".to_string(), "[2*pi, None]".to_string());
-    let axes = parse_periodic_axes(&opts, 2).expect("axes");
-    let periods = parse_periods(&opts, &axes).expect("periods");
-    assert_eq!(axes, vec![true, false]);
-    assert!((periods[0].unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
-    assert_eq!(periods[1], None);
-
-    let mut boundary_opts = BTreeMap::new();
-    boundary_opts.insert(
-        "boundary".to_string(),
-        "['periodic', 'natural']".to_string(),
-    );
-    boundary_opts.insert("period".to_string(), "[2*pi, None]".to_string());
-    let boundary_axes = parse_periodic_axes(&boundary_opts, 2).expect("boundary axes");
-    let boundary_periods = parse_periods(&boundary_opts, &boundary_axes).expect("boundary periods");
-    assert_eq!(boundary_axes, vec![true, false]);
-    assert!((boundary_periods[0].unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
-    assert_eq!(boundary_periods[1], None);
-
-    let mut unicode_opts = BTreeMap::new();
-    unicode_opts.insert("periodic".to_string(), "[0,1]".to_string());
-    unicode_opts.insert("period".to_string(), "[2π, τ]".to_string());
-    let unicode_axes = parse_periodic_axes(&unicode_opts, 2).expect("unicode axes");
-    let unicode_periods = parse_periods(&unicode_opts, &unicode_axes).expect("unicode periods");
-    assert_eq!(unicode_axes, vec![true, true]);
-    assert!((unicode_periods[0].unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
-    assert!((unicode_periods[1].unwrap() - std::f64::consts::TAU).abs() < 1e-12);
-}
-
-/// The tensor boundary-token guard must ACCEPT `clamped`/`open` (the
-/// B-spline-clamped, non-periodic margin spelling) alongside the periodic
-/// selectors and the other inert non-periodic markers, and still REJECT a
-/// genuine endpoint constraint like `anchored`. This locks the #415 /
-/// cylinder fix (`te(theta, z, boundary=['periodic','clamped'])`, mgcv
-/// `te(bs=c("cyclic","ps"))`) in the fast unit lane — the end-to-end cylinder
-/// recovery test is R-gated (`run_r` + mgcv), so without this the guard
-/// regressing back to rejecting `clamped` would slip through CPU CI.
-#[test]
-fn tensor_boundary_tokens_accept_clamped_open_reject_anchored() {
-    fn boundary(raw: &str, dim: usize) -> Result<(), String> {
-        let mut opts = BTreeMap::new();
-        opts.insert("boundary".to_string(), raw.to_string());
-        validate_tensor_boundary_tokens(&opts, dim)
-    }
-
-    // Mixed periodic + clamped (the cylinder) and its bare/case/quote
-    // variants are all accepted.
-    for raw in [
-        "['periodic', 'clamped']",
-        "['periodic', 'open']",
-        "['clamped', 'natural']",
-        "[Periodic, CLAMPED]",
-        "c('periodic', 'clamped')", // c(...) vector form round-trips
-    ] {
-        assert!(
-            boundary(raw, 2).is_ok(),
-            "boundary={raw:?} must be accepted (clamped/open/inert non-periodic markers)"
-        );
-    }
-
-    // `bc=` is an accepted alias for `boundary=`.
-    let mut bc_opts = BTreeMap::new();
-    bc_opts.insert("bc".to_string(), "['periodic', 'clamped']".to_string());
-    assert!(validate_tensor_boundary_tokens(&bc_opts, 2).is_ok());
-
-    // A genuine endpoint constraint has no ordinary-margin meaning on a
-    // tensor and must still be surfaced as a clean unsupported-feature error
-    // rather than silently dropped.
-    let err = boundary("['periodic', 'anchored']", 2)
-        .expect_err("anchored endpoint constraint must be rejected on a tensor margin");
-    assert!(
-        err.contains("anchored") && err.contains("not supported"),
-        "rejection must name the offending token and be an unsupported-feature error: {err}"
-    );
-
-    // Absent boundary/bc is a no-op success.
-    assert!(validate_tensor_boundary_tokens(&BTreeMap::new(), 2).is_ok());
-}
-
-#[test]
-fn parse_single_axis_periodic_zero_as_axis_not_false() {
-    let mut opts = BTreeMap::new();
-    opts.insert("periodic".to_string(), "[0]".to_string());
-    opts.insert("period".to_string(), "2*pi".to_string());
-    opts.insert("origin".to_string(), "0".to_string());
-    let axes = parse_periodic_axes(&opts, 1).expect("axes");
-    let periods = parse_periods(&opts, &axes).expect("periods");
-    let origins = parse_period_origins(&opts, &axes).expect("origins");
-    assert_eq!(axes, vec![true]);
-    assert!((periods[0].unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
-    assert_eq!(origins[0], Some(0.0));
-}
-
-#[test]
-fn one_dimensional_bspline_accepts_boundary_periodic() {
+fn a_period_makes_a_one_dimensional_bspline_wrap() {
     let ds = continuous_dataset(
         &["y", "theta"],
         (0..16)
@@ -1362,7 +1140,7 @@ fn one_dimensional_bspline_accepts_boundary_periodic() {
             })
             .collect(),
     );
-    let parsed = parse_formula("y ~ s(theta, boundary=periodic, period=2*pi, origin=0, k=8)")
+    let parsed = parse_formula("y ~ s(theta, period=2*pi, origin=0, k=8)")
         .expect("parse");
     let col_map = ds.column_map();
     let mut notes = Vec::new();
@@ -1372,7 +1150,7 @@ fn one_dimensional_bspline_accepts_boundary_periodic() {
         &col_map,
         &mut notes,
     )
-    .expect("periodic boundary should build");
+    .expect("a declared period should build");
     let SmoothBasisSpec::BSpline1D { spec, .. } = &terms.smooth_terms[0].basis else {
         panic!("expected 1D B-spline");
     };
@@ -2587,133 +2365,25 @@ fn one_dimensional_identifiability_option_reaches_the_built_spec() {
     }
 }
 
-/// #2781: a declared period makes its axis periodic on both resolvers, and
-/// a declaration that names no axis is refused instead of dropped.
+/// #2782: a per-margin option takes one value for every margin or one per margin,
+/// and an explicit `knot_placement` is distinguishable from an unset one.
 #[test]
-fn a_declared_period_makes_its_axis_periodic() {
-    let opts = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
+fn per_margin_options_take_one_value_or_one_per_margin() {
+    let read = |raw: &str, dim: usize| {
+        let options = BTreeMap::from([("degree".to_string(), raw.to_string())]);
+        parse_per_margin(&options, "degree", dim, |entry| {
+            entry.parse::<usize>().map_err(|_| format!("'{entry}' is not a number"))
+        })
     };
-
-    // 1-D: the scalar period, and the half-open endpoint form, each declare
-    // periodicity on their own.
-    assert_eq!(
-        parse_periodic_axes(&opts(&[("period", "24")]), 1).expect("period=24"),
-        vec![true]
-    );
-    assert_eq!(
-        parse_periodic_axes(&opts(&[("periods", "24")]), 1).expect("periods=24"),
-        vec![true]
-    );
-    assert_eq!(
-        parse_periodic_axes(&opts(&[("period_start", "0"), ("period_end", "24")]), 1)
-            .expect("endpoint form"),
-        vec![true]
-    );
-    // ...and no declaration still means aperiodic.
-    assert_eq!(
-        parse_periodic_axes(&opts(&[("k", "8")]), 1).expect("no declaration"),
-        vec![false]
-    );
-
-    // Tensor: a per-margin list names exactly the margins that wrap.
-    assert_eq!(
-        parse_tensor_periodic_axes(&opts(&[("periods", "[2*pi, None]")]), 2)
-            .expect("per-margin periods"),
-        vec![true, false]
-    );
-    assert_eq!(
-        parse_tensor_periodic_axes(&opts(&[("period", "[None, 24]")]), 2)
-            .expect("per-margin period"),
-        vec![false, true]
-    );
-    // A bare scalar on a multi-margin tensor names no margin, so it does not
-    // flip one on; the arm-level guard below is what refuses it.
-    assert_eq!(
-        parse_tensor_periodic_axes(&opts(&[("period", "24")]), 2).expect("scalar on 2-D"),
-        vec![false, false]
-    );
-    // A scalar boundary token broadcasts to every margin.
-    assert_eq!(
-        parse_tensor_periodic_axes(&opts(&[("bc", "periodic")]), 2).expect("scalar bc"),
-        vec![true, true]
-    );
-
-    // `periodic=false` contradicts a period declaration rather than
-    // outranking it silently.
-    let err = parse_periodic_axes(&opts(&[("periodic", "false"), ("period", "24")]), 1)
-        .expect_err("periodic=false + period= is a contradiction");
-    assert!(err.contains("denies the periodicity"), "got: {err}");
-
-    // Declarations that name no axis are refused, each by name.
-    let err = reject_unconsumable_period_declaration(
-        "tensor",
-        &opts(&[("period", "24")]),
-        &[false, false],
-    )
-    .expect_err("a scalar period on a 2-margin tensor names no margin");
-    assert!(err.contains("does not say which"), "got: {err}");
-    let err =
-        reject_unconsumable_period_declaration("bspline", &opts(&[("origin", "0")]), &[false])
-            .expect_err("an origin with no period is unconsumable");
-    assert!(err.contains("declares no period"), "got: {err}");
-    // ...and a genuine periodic axis consumes them.
-    reject_unconsumable_period_declaration(
-        "bspline",
-        &opts(&[("period", "24"), ("origin", "0")]),
-        &[true],
-    )
-    .expect("a periodic axis consumes its own declaration");
-}
-
-/// #2782: per-margin `degree=`/`penalty_order=` parse in both the scalar and
-/// the list form, and an explicit `knot_placement` is distinguishable from
-/// an unset one.
-#[test]
-fn tensor_per_axis_integer_options_parse_scalar_and_list_forms() {
-    let mut options = BTreeMap::new();
-    assert_eq!(
-        parse_tensor_per_axis_usize(&options, "degree", 2).expect("absent"),
-        vec![None, None]
-    );
-
-    options.insert("degree".to_string(), "2".to_string());
-    assert_eq!(
-        parse_tensor_per_axis_usize(&options, "degree", 3).expect("scalar broadcasts"),
-        vec![Some(2), Some(2), Some(2)]
-    );
-
-    for spelling in ["[1, 3]", "c(1, 3)", "(1,3)"] {
-        options.insert("degree".to_string(), spelling.to_string());
-        assert_eq!(
-            parse_tensor_per_axis_usize(&options, "degree", 2)
-                .unwrap_or_else(|e| panic!("{spelling}: {e}")),
-            vec![Some(1), Some(3)],
-            "spelling {spelling} should parse per margin"
-        );
+    assert_eq!(read("2", 3), Ok(vec![Some(2); 3]));
+    for list in ["[1, 3]", "c(1, 3)", "(1,3)"] {
+        assert_eq!(read(list, 2), Ok(vec![Some(1), Some(3)]), "{list}");
     }
-
-    options.insert("degree".to_string(), "[1, none]".to_string());
-    assert_eq!(
-        parse_tensor_per_axis_usize(&options, "degree", 2).expect("none keeps the default"),
-        vec![Some(1), None]
-    );
-
-    options.insert("degree".to_string(), "[1, 2, 3]".to_string());
-    let err = parse_tensor_per_axis_usize(&options, "degree", 2)
-        .expect_err("a length mismatch must be refused");
-    assert!(
-        err.contains("3 entries") && err.contains("2 margins"),
-        "got: {err}"
-    );
-
-    options.insert("degree".to_string(), "[1, banana]".to_string());
-    let err = parse_tensor_per_axis_usize(&options, "degree", 2)
-        .expect_err("a non-integer entry must be refused");
-    assert!(err.contains("banana"), "got: {err}");
+    assert_eq!(read("[1, none]", 2), Ok(vec![Some(1), None]));
+    for (raw, expected) in [("[1, 2, 3]", "3 entries for 2 margins"), ("[1, banana]", "'banana'")] {
+        let error = read(raw, 2).expect_err(raw);
+        assert!(error.contains(expected) && error.contains(raw), "{error}");
+    }
 
     let mut placement = BTreeMap::new();
     assert!(
@@ -2796,7 +2466,7 @@ fn tensor_margin_leaves_cr_only_when_the_request_needs_a_bspline() {
     assert!(is_cr(&per_margin[1]), "the degree=3 margin must stay cr");
 
     // #2781 on the same arm: a declared period makes the margin cyclic.
-    let periodic = margins("y ~ te(x, z, k=5, periods=[1, None])");
+    let periodic = margins("y ~ te(x, z, k=5, period=[1, None])");
     assert!(matches!(
         periodic[0],
         BSplineKnotSpec::PeriodicUniform { .. }
@@ -2934,44 +2604,28 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
         match (kind, key) {
             // Periodicity: the tensor arm takes per-margin lists; the 1-D
             // arms take a scalar.
-            ("tensor", "period" | "periods") => &["[1.0, None]"],
-            (
-                "tensor",
-                "origin" | "origins" | "period_origin" | "period-origin" | "domain_origin",
-            ) => &["[0.0, None]"],
-            ("tensor", "periodic" | "cyclic") => &["[0]"],
-            ("tensor", "boundary" | "bc") => &["['periodic', 'natural']"],
+            ("tensor", "period") => &["[1.0, None]"],
+            ("tensor", "origin") => &["[0.0, None]"],
+            ("tensor", "periodic") => &["[0]"],
             // Open-spline interval: wider than the fixture's [0, 1] columns.
             ("tensor", "domain") => &["[[-0.5, 1.5], none]"],
             (_, "domain") => &["[-0.5, 1.5]"],
-            (_, "periodic" | "cyclic") => &["true"],
-            (_, "period" | "periods") => &["0.7"],
-            (_, "period_start" | "start") => &["0.05"],
-            (_, "period_end" | "end") => &["0.7"],
-            (_, "origin" | "origins" | "period_origin" | "period-origin" | "domain_origin") => {
-                &["0.1"]
-            }
-            (_, "boundary" | "bc" | "boundary_conditions") => &["clamped"],
-            (_, "bc_left" | "left_bc" | "start_bc" | "bc_right" | "right_bc" | "end_bc") => {
-                &["clamped"]
-            }
-            (_, "side") => &["left"],
-            (
-                _,
-                "anchor" | "anchor_value" | "value" | "anchor_left" | "left_anchor"
-                | "anchor_right" | "right_anchor",
-            ) => &["0.0"],
+            (_, "periodic") => &["true"],
+            (_, "period") => &["0.7"],
+            (_, "origin") => &["0.1"],
+            (_, "bc" | "bc_left" | "bc_right") => &["clamped"],
+            (_, "anchor" | "anchor_left" | "anchor_right") => &["0.0"],
             // Sizes and orders.
             (_, "k") => &["6", "9"],
             (_, "centers") => &["6", "9"],
             (_, "knots") => &["13", "5"],
-            (_, "knot_placement" | "knot-placement" | "knotplacement") => &["quantile"],
+            (_, "knot_placement") => &["quantile"],
             (_, "degree") => &["2", "1"],
             (_, "penalty_order") => &["1", "3"],
-            (_, "l" | "l_max" | "l-max" | "lmax" | "max_degree" | "max-degree") => &["2", "1"],
+            (_, "lmax" | "max_degree") => &["2", "1"],
             (_, "rank") => &["5"],
-            (_, "order" | "nullspace_order") => &["3", "0"],
-            (_, "p" | "power") => &["1.5"],
+            (_, "order") => &["3", "0"],
+            (_, "power") => &["1.5"],
             (_, "nu") => &["1.5"],
             (_, "kappa") => &["0.5"],
             (_, "alpha") => &["0.5"],
@@ -2996,7 +2650,6 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
             (_, "centered") => &["false"],
             (_, "lazy_path") => &["true"],
             (_, "radians") => &["true"],
-            (_, "units") => &["radians"],
             (_, "method") => &["harmonic"],
             (_, "path" | "pca_basis_path") => &["'/nonexistent/pca.npy'"],
             other => panic!(
@@ -3171,7 +2824,7 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
     // must reach the builder and CHANGE the spec.
     let probed = honoured + refused + inert.len();
     assert!(
-        probed >= 150,
+        probed >= 100,
         "the sweep should cover the whole option surface, only reached {probed} probes"
     );
     assert!(
@@ -3714,7 +3367,6 @@ fn random_effect_flavour_refuses_the_basis_options_it_cannot_honour_2791() {
         ("k", "9"),
         ("knots", "5"),
         ("knot_placement", "quantile"),
-        ("knotplacement", "quantile"),
         ("degree", "2"),
         ("penalty_order", "1"),
         ("double_penalty", "false"),
@@ -3728,15 +3380,8 @@ fn random_effect_flavour_refuses_the_basis_options_it_cannot_honour_2791() {
         );
     }
 
-    // The hyphenated `knot-placement` is in the
-    // whitelist but are not reachable through the formula grammar (a bare
-    // `-` inside an option name does not lex), so they are not probed here.
-    //
     // The paired positive: `bs='fs'` is a real penalized smooth, so the same
-    // keys build there. `knot_placement` is spelled three ways and the basis
-    // size two (`k`, `knots`);
-    // one representative of each family is enough to prove the refusal above
-    // is about the flavour, not the spelling.
+    // keys build there.
     for formula in [
         "y ~ s(x, g, bs='fs', k=9)",
         "y ~ s(x, g, bs='fs', knots=5)",
@@ -3867,23 +3512,6 @@ fn factor_by_penalties_carry_full_expanded_null_geometry_2293() {
 }
 
 #[test]
-fn parse_tensor_periods_and_origins_aliases() {
-    let mut opts = BTreeMap::new();
-    opts.insert(
-        "boundary".to_string(),
-        "['periodic', 'periodic']".to_string(),
-    );
-    opts.insert("periods".to_string(), "[7, 24]".to_string());
-    opts.insert("origins".to_string(), "[0, -12]".to_string());
-    let axes = parse_periodic_axes(&opts, 2).expect("axes");
-    let periods = parse_periods(&opts, &axes).expect("periods");
-    let origins = parse_period_origins(&opts, &axes).expect("origins");
-    assert_eq!(axes, vec![true, true]);
-    assert_eq!(periods, vec![Some(7.0), Some(24.0)]);
-    assert_eq!(origins, vec![Some(0.0), Some(-12.0)]);
-}
-
-#[test]
 fn tensor_smooth_honors_per_margin_k_list() {
     let ds = continuous_dataset(
         &["y", "theta", "h"],
@@ -3926,24 +3554,6 @@ fn tensor_smooth_honors_per_margin_k_list() {
         })
         .collect::<Vec<_>>();
     assert_eq!(dims, vec![9, 5]);
-}
-
-#[test]
-fn tensor_smooth_honors_per_margin_k_axis_aliases() {
-    let ds = continuous_dataset(
-        &["resp", "x", "y"],
-        (0..12)
-            .map(|i| {
-                let t = i as f64 / 11.0;
-                vec![t, t, 1.0 - t]
-            })
-            .collect(),
-    );
-    assert_eq!(
-        tensor_margin_basis_sizes(&ds, "resp ~ te(x, y, k_x=9, k_y=5)"),
-        vec![9, 5],
-        "k_<margin> aliases should materialize requested per-margin values"
-    );
 }
 
 #[test]
@@ -4351,59 +3961,6 @@ fn inferred_three_dim_tensor_basis_stays_bounded_for_reml_selection() {
         "3-D te at large n must not blow ∏k toward the data size, got {}",
         make(2000)
     );
-}
-
-#[test]
-fn parse_bspline_boundary_conditions_and_side_selector() {
-    // The `side=left` filter routes the global `anchor=` value to the left
-    // endpoint (not the right), preserving the non-zero value for the
-    // affine boundary lift.
-    let mut opts = BTreeMap::new();
-    opts.insert("boundary_conditions".to_string(), "anchored".to_string());
-    opts.insert("side".to_string(), "left".to_string());
-    opts.insert("anchor".to_string(), "2.5".to_string());
-    let parsed = parse_bspline_boundary_conditions(&opts).expect("left anchor parses");
-    assert!(matches!(
-        parsed.left,
-        BSplineEndpointBoundaryCondition::Anchored { value } if value == 2.5
-    ));
-    assert!(matches!(
-        parsed.right,
-        BSplineEndpointBoundaryCondition::Free
-    ));
-
-    // Side-specific aliases (`start_bc`/`end_bc`) plus the side-specific
-    // anchor key (`right_anchor`) must funnel the value onto the right
-    // endpoint.
-    let mut opts = BTreeMap::new();
-    opts.insert("start_bc".to_string(), "clamped".to_string());
-    opts.insert("end_bc".to_string(), "zero".to_string());
-    opts.insert("right_anchor".to_string(), "-1.0".to_string());
-    let parsed = parse_bspline_boundary_conditions(&opts).expect("right anchor parses");
-    assert!(matches!(
-        parsed.left,
-        BSplineEndpointBoundaryCondition::Clamped
-    ));
-    assert!(matches!(
-        parsed.right,
-        BSplineEndpointBoundaryCondition::Anchored { value } if value == -1.0
-    ));
-
-    // With anchors at zero the basis builder accepts the configuration,
-    // so the same alias plumbing yields a clean `Anchored { value: 0.0 }`
-    // on the right and `Clamped` on the left.
-    let mut opts = BTreeMap::new();
-    opts.insert("start_bc".to_string(), "clamped".to_string());
-    opts.insert("end_bc".to_string(), "zero".to_string());
-    let parsed = parse_bspline_boundary_conditions(&opts).expect("boundary conditions");
-    assert!(matches!(
-        parsed.left,
-        BSplineEndpointBoundaryCondition::Clamped
-    ));
-    assert!(matches!(
-        parsed.right,
-        BSplineEndpointBoundaryCondition::Anchored { value } if value.abs() < 1e-12
-    ));
 }
 
 #[test]
@@ -6892,4 +6449,92 @@ fn factor_smooth_default_marginal_is_the_rank_bounded_group_pilot_3264() {
         );
         assert_eq!(factor_smooth_spec_for(formula, &ds).marginal.degree, degree);
     }
+}
+
+/// The smooth of `formula` on the columns `x` (from -3 to 3) and `z` (from 0 to 1).
+fn build_wrapping(formula: &str) -> Result<SmoothBasisSpec, String> {
+    let rows = (0..60).map(|i| {
+        let x = -3.0 + 6.0 * i as f64 / 59.0;
+        vec![x.sin(), x, ((i * 7) % 60) as f64 / 59.0]
+    });
+    let ds = continuous_dataset(&["y", "x", "z"], rows.collect());
+    let parsed = parse_formula(formula)?;
+    let mut terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut Vec::new())
+        .map_err(|error| error.to_string())?;
+    Ok(terms.smooth_terms.remove(0).basis)
+}
+
+/// `duchon(x, periodic=true, period=8)` wrapped at the observed range, and a Matern
+/// or thin-plate smooth with `periodic=true` alone did not wrap at all.
+#[test]
+fn a_radial_smooth_wraps_at_its_period_or_the_observed_range() {
+    for kind in ["duchon", "matern", "thinplate"] {
+        for (options, expected) in [
+            ("periodic=true, period=8", Some(8.0)),
+            ("period=8", Some(8.0)),
+            ("periodic=true", Some(6.0)),
+            ("periodic=false", None),
+        ] {
+            let formula = format!("y ~ {kind}(x, {options})");
+            let basis = build_wrapping(&formula).unwrap_or_else(|error| panic!("{formula}: {error}"));
+            let (periodic, open) = match basis {
+                SmoothBasisSpec::Duchon { spec, .. } => (spec.periodic, spec.boundary.period().is_none()),
+                SmoothBasisSpec::Matern { spec, .. } => (spec.periodic, true),
+                SmoothBasisSpec::ThinPlate { spec, .. } => (spec.periodic, true),
+                other => panic!("{formula} built {other:?}"),
+            };
+            // A Duchon boundary would override the period.
+            assert!(open, "{formula}");
+            assert_eq!(periodic, expected.map(|period: f64| vec![Some(period)]), "{formula}");
+        }
+        let error = build_wrapping(&format!("y ~ {kind}(x, z, periodic=[0])")).expect_err(kind);
+        assert!(error.contains("`x` wraps") && error.contains("period="), "{error}");
+    }
+}
+
+/// `te(x, z, bs=cyclic)` names the basis of every margin, but only the vector form
+/// used to make them wrap.
+#[test]
+fn a_scalar_cyclic_basis_wraps_every_tensor_margin() {
+    for bs in ["cyclic", "c('cyclic', 'cyclic')"] {
+        let SmoothBasisSpec::TensorBSpline { spec, .. } =
+            build_wrapping(&format!("y ~ te(x, z, bs={bs}, k=5)")).expect(bs)
+        else {
+            panic!("te() builds a tensor product");
+        };
+        assert_eq!(spec.periods, vec![Some(6.0), Some(1.0)], "{bs}");
+    }
+}
+
+#[test]
+fn endpoint_conditions_are_read_per_end() {
+    use BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
+    let read = |pairs: &[(&str, &str)]| {
+        let options = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        parse_endpoint_conditions(&options).map(|conditions| (conditions.left, conditions.right))
+    };
+    let both = |value| Ok((Anchored { value }, Anchored { value }));
+    assert_eq!(read(&[]), Ok((Free, Free)));
+    assert_eq!(read(&[("bc", "clamped")]), Ok((Clamped, Clamped)));
+    assert_eq!(read(&[("bc", "anchored")]), both(0.0));
+    assert_eq!(read(&[("bc", "anchored"), ("anchor", "2.5")]), both(2.5));
+    assert_eq!(
+        read(&[("bc", "clamped"), ("bc_right", "anchored"), ("anchor_right", "-1")]),
+        Ok((Clamped, Anchored { value: -1.0 }))
+    );
+    assert_eq!(
+        read(&[("bc_left", "anchored"), ("anchor", "2"), ("anchor_left", "3")]),
+        Ok((Anchored { value: 3.0 }, Free))
+    );
+    for (pairs, expected) in [
+        (&[("anchor", "2.5")][..], "add bc=anchored"),
+        (&[("bc_left", "anchored"), ("anchor_right", "1")], "add bc_right=anchored"),
+        (&[("bc", "periodic")], "write period=<length>"),
+        (&[("bc_left", "zero")], "use free, clamped or anchored"),
+    ] {
+        let error = read(pairs).expect_err(expected);
+        assert!(error.contains(expected), "{error}");
+    }
+    let error = build_wrapping("y ~ te(x, z, bc=clamped)").expect_err("a tensor has no ends");
+    assert!(error.contains("no end conditions"), "{error}");
 }

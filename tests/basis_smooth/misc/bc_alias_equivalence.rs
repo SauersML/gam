@@ -1,6 +1,5 @@
-//! BC option aliases: `bc_left` / `left_bc` / `start_bc` (and the
-//! corresponding right variants) should map to the same internal
-//! enum value and produce identical fits.
+//! `bc=` sets the condition at both ends, so it is the same fit as the same
+//! condition in `bc_left=` and `bc_right=`.
 
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
@@ -70,37 +69,10 @@ fn assert_equiv(reference: &str, alternatives: &[&str]) {
 }
 
 #[test]
-fn bc_left_aliases_equivalent() {
-    init_parallelism();
-    assert_equiv(
-        "y ~ s(x, bc_left=clamped, k=10)",
-        &[
-            "y ~ s(x, left_bc=clamped, k=10)",
-            "y ~ s(x, start_bc=clamped, k=10)",
-        ],
-    );
-}
-
-#[test]
-fn bc_right_aliases_equivalent() {
-    init_parallelism();
-    assert_equiv(
-        "y ~ s(x, bc_right=clamped, k=10)",
-        &[
-            "y ~ s(x, right_bc=clamped, k=10)",
-            "y ~ s(x, end_bc=clamped, k=10)",
-        ],
-    );
-}
-
-#[test]
 fn bc_global_vs_explicit_both_sides_equivalent() {
     init_parallelism();
     assert_equiv(
         "y ~ s(x, bc=anchored, k=10)",
-        &[
-            "y ~ s(x, bc_left=anchored, bc_right=anchored, k=10)",
-            "y ~ s(x, start_bc=anchored, end_bc=anchored, k=10)",
-        ],
+        &["y ~ s(x, bc_left=anchored, bc_right=anchored, k=10)"],
     );
 }

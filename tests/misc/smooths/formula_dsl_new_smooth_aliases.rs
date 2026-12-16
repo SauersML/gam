@@ -37,13 +37,13 @@ fn sphere_alias_names_all_parse_to_sphere_type() {
 
 #[test]
 fn cyclic_is_the_only_periodic_smooth_function_name() {
-    let f = "y ~ cyclic(t, k=10, period_start=0, period_end=6.283185307179586)";
+    let f = "y ~ cyclic(t, k=10, origin=0, period=6.283185307179586)";
     let parsed = parse_formula(f).unwrap_or_else(|e| panic!("`{f}` parse failed: {e}"));
     let opts = smooth_options(&parsed);
     let bs = opts.get("bs").map(String::as_str).unwrap_or("");
     assert_eq!(bs, "cyclic", "`cyclic()` parsed to bs=`{bs}`");
     for removed in ["periodic", "cc", "cp"] {
-        let f = format!("y ~ {removed}(t, k=10, period_start=0, period_end=6.283185307179586)");
+        let f = format!("y ~ {removed}(t, k=10, origin=0, period=6.283185307179586)");
         let err = match parse_formula(&f) {
             Ok(_) => panic!("removed spelling `{removed}()` parsed"),
             Err(e) => e.to_string(),
@@ -84,7 +84,7 @@ fn sphere_methods_parse_and_removed_method_spellings_name_the_canonical_one() {
 
 #[test]
 fn bc_option_with_list_value_parses() {
-    let f = "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=5)";
+    let f = "y ~ te(theta, h, period=[2*pi, None], k=5)";
     let parsed = parse_formula(f).unwrap_or_else(|e| panic!("`{f}` parse failed: {e}"));
     let opts = smooth_options(&parsed);
     let bc = opts.get("bc").expect("bc option present");

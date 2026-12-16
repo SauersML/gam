@@ -74,8 +74,8 @@ fn bc_variants_fit_and_predict_end_to_end() {
         "y ~ s(x, bc_left=anchored)",
         "y ~ s(x, bc_right=anchored)",
         "y ~ s(x, bc=anchored, anchor_left=0, anchor_right=0)",
-        "y ~ s(x, start_bc=clamped)",
-        "y ~ s(x, end_bc=clamped)",
+        "y ~ s(x, bc_left=clamped)",
+        "y ~ s(x, bc_right=clamped)",
     ];
     let mut failures = Vec::<String>::new();
     for f in variants {

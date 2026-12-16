@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::inference::formula_dsl::option_entries;
+
 /// `(refused spelling, canonical spelling)`.
 pub(crate) type RemovedSpelling = (&'static str, &'static str);
 
@@ -37,6 +39,37 @@ pub(crate) const SMOOTH_OPTION_KEYS: &[RemovedSpelling] = &[
     ("basisdim", "k"),
     ("m", "penalty_order"),
     ("kernel", "method"),
+    ("cyclic", "periodic"),
+    ("periods", "period"),
+    ("origins", "origin"),
+    ("period_origin", "origin"),
+    ("domain_origin", "origin"),
+    ("boundary", "bc"),
+    ("boundary_conditions", "bc"),
+    ("left_bc", "bc_left"),
+    ("start_bc", "bc_left"),
+    ("bc_start", "bc_left"),
+    ("right_bc", "bc_right"),
+    ("end_bc", "bc_right"),
+    ("bc_end", "bc_right"),
+    ("anchor_value", "anchor"),
+    ("left_anchor", "anchor_left"),
+    ("right_anchor", "anchor_right"),
+    ("knotplacement", "knot_placement"),
+    ("l", "max_degree"),
+    ("l_max", "lmax"),
+    ("p", "power"),
+    ("nullspace_order", "order"),
+];
+
+/// Smooth options that said in two keys, or for one end, what other options say.
+const REPLACED_SMOOTH_OPTIONS: &[(&[&str], &str)] = &[
+    (
+        &["period_start", "period_end", "start", "end"],
+        "give the length of the period and where it starts, e.g. period=24, origin=0",
+    ),
+    (&["side"], "use `bc_left` or `bc_right`"),
+    (&["units"], "angles are in degrees unless radians=true"),
 ];
 
 /// `method=` values of the sphere smooth.
@@ -47,9 +80,6 @@ pub(crate) const SPHERE_METHODS: &[RemovedSpelling] = &[
     ("spherical_harmonic", "harmonic"),
     ("spherical-harmonic", "harmonic"),
 ];
-
-/// `bc=`/`boundary=` tokens.
-pub(crate) const BOUNDARY_TOKENS: &[RemovedSpelling] = &[("cyclic", "periodic"), ("cc", "periodic")];
 
 /// Formula term functions.
 pub(crate) const TERM_FUNCTIONS: &[RemovedSpelling] = &[
@@ -116,33 +146,9 @@ fn bare_value(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// The entries of a scalar or vector option value (`cr`, `c('cr','ps')`,
-/// `[cr, ps]`, `(cr, ps)`), lowercased and unquoted.
-fn value_entries(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    let inner = if let Some(rest) = trimmed
-        .strip_prefix("c(")
-        .or_else(|| trimmed.strip_prefix("C("))
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) {
-        rest
-    } else {
-        trimmed
-    };
-    inner
-        .split(',')
-        .map(bare_value)
-        .filter(|entry| !entry.is_empty())
-        .collect()
-}
-
 /// Refuse every removed spelling in a smooth term's option map: removed option
-/// keys, removed `bs=` smooth types (scalar or per-margin vector), removed
-/// sphere `method=` values and removed `bc=`/`boundary=` tokens.
+/// keys, removed `bs=` smooth types (scalar or per-margin vector) and removed
+/// sphere `method=` values.
 ///
 /// `term` is the function the user wrote (`s`, `te`, `sphere`, ...), used only
 /// in the message.
@@ -154,9 +160,15 @@ pub(crate) fn reject_removed_smooth_spellings(
         if let Some(canonical) = canonical_for(SMOOTH_OPTION_KEYS, key) {
             return Err(format!("unknown option `{key}` in {term}(); use `{canonical}`"));
         }
+        if let Some((_, advice)) =
+            REPLACED_SMOOTH_OPTIONS.iter().find(|(keys, _)| keys.contains(&key.as_str()))
+        {
+            return Err(format!("unknown option `{key}` in {term}(); {advice}"));
+        }
     }
     if let Some(raw) = options.get("bs") {
-        for entry in value_entries(raw) {
+        for entry in option_entries(raw) {
+            let entry = entry.to_ascii_lowercase();
             if let Some(canonical) = canonical_for(SMOOTH_TYPES, &entry) {
                 return Err(smooth_type_error(&entry, canonical));
             }
@@ -168,17 +180,6 @@ pub(crate) fn reject_removed_smooth_spellings(
             return Err(format!(
                 "unknown sphere method `{value}` in {term}(); use `{canonical}`"
             ));
-        }
-    }
-    for key in ["bc", "boundary"] {
-        if let Some(raw) = options.get(key) {
-            for entry in value_entries(raw) {
-                if let Some(canonical) = canonical_for(BOUNDARY_TOKENS, &entry) {
-                    return Err(format!(
-                        "unknown boundary token `{entry}` in {term}({key}=...); use `{canonical}`"
-                    ));
-                }
-            }
         }
     }
     Ok(())
@@ -201,7 +202,6 @@ mod tests {
             SMOOTH_TYPES,
             SMOOTH_OPTION_KEYS,
             SPHERE_METHODS,
-            BOUNDARY_TOKENS,
             TERM_FUNCTIONS,
             DESCRIPTOR_KINDS,
             TERM_OPTION_KEYS,
@@ -229,10 +229,14 @@ mod tests {
             (&[("m", "2")], "unknown option `m` in s(); use `penalty_order`"),
             (&[("kernel", "sobolev")], "unknown option `kernel` in s(); use `method`"),
             (&[("method", "wahba")], "unknown sphere method `wahba` in s(); use `sobolev`"),
+            (&[("periods", "[7, none]")], "unknown option `periods` in s(); use `period`"),
+            (&[("start_bc", "clamped")], "unknown option `start_bc` in s(); use `bc_left`"),
             (
-                &[("bc", "[cyclic, open]")],
-                "unknown boundary token `cyclic` in s(bc=...); use `periodic`",
+                &[("period_end", "24")],
+                "unknown option `period_end` in s(); give the length of the period and where it \
+                 starts, e.g. period=24, origin=0",
             ),
+            (&[("side", "left")], "unknown option `side` in s(); use `bc_left` or `bc_right`"),
         ];
         for (pairs, expected) in cases {
             let err = reject_removed_smooth_spellings("s", &opts(pairs)).unwrap_err();
@@ -245,7 +249,7 @@ mod tests {
         for pairs in [
             &[("bs", "tps"), ("k", "10")][..],
             &[("bs", "c('cyclic','ps')"), ("penalty_order", "2")][..],
-            &[("method", "sobolev"), ("bc", "[periodic, open]")][..],
+            &[("method", "sobolev"), ("bc", "clamped"), ("origin", "0")][..],
         ] {
             assert_eq!(reject_removed_smooth_spellings("s", &opts(pairs)), Ok(()));
         }

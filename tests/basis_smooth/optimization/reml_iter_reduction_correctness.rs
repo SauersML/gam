@@ -192,7 +192,7 @@ fn reml_outer_iter_reduction_cylinder_te_deterministic_betas_match_tightly() {
 fn reml_outer_iter_reduction_cyclic_1d_deterministic_betas_match_tightly() {
     init_parallelism();
     let data = data_cyclic(N);
-    let formula = "y ~ cyclic(theta, period_start=0, period_end=6.283185307179586)";
+    let formula = "y ~ cyclic(theta, origin=0, period=6.283185307179586)";
     let beta_a = fit_beta(formula, &data);
     let beta_b = fit_beta(formula, &data);
     let diff = beta_max_abs_diff(&beta_a, &beta_b);

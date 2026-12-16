@@ -99,7 +99,7 @@ fn cylinder_multi_wrap_invariance() {
         }
     }
     let pred = predict(
-        "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=5)",
+        "y ~ te(theta, h, period=[2*pi, None], k=5)",
         &data,
         &pts,
     );
@@ -126,7 +126,7 @@ fn cylinder_seam_derivative_continuous() {
     let h = 0.25_f64;
     let probes: Vec<(f64, f64)> = vec![(TAU - 1e-3, h), (1e-3, h), (TAU - 1e-5, h), (1e-5, h)];
     let pred = predict(
-        "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=5)",
+        "y ~ te(theta, h, period=[2*pi, None], k=5)",
         &data,
         &probes,
     );
@@ -156,7 +156,7 @@ fn torus_two_axis_wrap_invariance() {
         }
     }
     let pred = predict(
-        "y ~ te(u, v, bc=['periodic', 'periodic'], period=[2*pi, 2*pi], k=5)",
+        "y ~ te(u, v, period=[2*pi, 2*pi], k=5)",
         &data,
         &pts,
     );
@@ -192,7 +192,7 @@ fn torus_seam_continuity_both_axes() {
         (TAU, 2.7),
     ];
     let pred = predict(
-        "y ~ te(u, v, bc=['periodic', 'periodic'], period=[2*pi, 2*pi], k=5)",
+        "y ~ te(u, v, period=[2*pi, 2*pi], k=5)",
         &data,
         &probes,
     );

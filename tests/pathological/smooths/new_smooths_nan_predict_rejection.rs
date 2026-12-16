@@ -164,7 +164,7 @@ fn cylinder_te_predict_nan_rejected() {
     init_parallelism();
     let data = make_cylinder_dataset();
     let r = predict_with_nan(
-        "y ~ te(theta, h, bc=['periodic', 'natural'], period=[2*pi, None], k=5)",
+        "y ~ te(theta, h, period=[2*pi, None], k=5)",
         &data,
         vec![(f64::NAN, 0.0), (1.5, f64::NAN), (1.5, 0.0)],
     );

@@ -70,9 +70,7 @@ struct TopologyTerm {
 }
 
 const SIZE_OPTION_KEYS: &[&str] = &["k", "centers", "knots"];
-const STRUCTURAL_OPTION_KEYS: &[&str] = &[
-    "periodic", "cyclic", "bc", "period", "periods", "origin", "origins",
-];
+const STRUCTURAL_OPTION_KEYS: &[&str] = &["periodic", "period", "origin"];
 
 /// Replace the unique `s(..., type=AUTO)` smooth in `base_formula` with the
 /// candidate-specific term, returning the rewritten formula.

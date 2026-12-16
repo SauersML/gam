@@ -20,7 +20,7 @@ The machine load average was about 37 on 4 CPUs throughout, so absolute timings 
 | `s(i)` | `s(x)` (B-spline, exact ∫f''² penalty + null-space double penalty, REML) | better |
 | `l(i)` | `x` / `linear(x)` | ok |
 | `f(i)` | `factor(g)` / bare string column (fixed effect); `s(g, bs=re)` / `group(g)` (random) | better |
-| `te(i,j)` | `te(x,z)` with per-margin `k`, `degree`, `penalty_order`, `bs=[ps,cr]`, `periods=[None,24]`; plus `ti()` and 3-D te | better |
+| `te(i,j)` | `te(x,z)` with per-margin `k`, `degree`, `penalty_order`, `bs=[ps,cr]`, `period=[None,24]`; plus `ti()` and 3-D te | better |
 | `intercept`, `fit_intercept=False` | intercept always on; `-1` / `0+` rejected (`formula_dsl.rs:2663` "not supported yet") | **gap** |
 | term addition `+` | `+` | ok |
 | `n_splines` | `k=` / `knots=` (default clamp(unique/4,4,8) interior knots, documented in notes) | ok |

@@ -4,6 +4,8 @@
 //! dataset, resolves column references, infers knot counts and center strategies,
 //! and produces a `TermCollectionSpec` ready for `build_term_collection_design`.
 
+mod periodicity;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -24,7 +26,7 @@ use crate::basis::{
 };
 use crate::fit_notes::FitNoteSink;
 use crate::inference::formula_dsl::{
-    ParsedTerm, SmoothKind, option_bool, option_f64, option_usize, option_usize_any,
+    ParsedTerm, SmoothKind, option_bool, option_entries, option_f64, option_list, option_usize,
     parsed_term_column_names, strip_quotes,
 };
 use crate::smooth::{
@@ -36,6 +38,7 @@ use crate::smooth::{
 use gam_data::{ColumnKindTag, DataError, EncodedDataset as Dataset};
 use gam_problem::ErrorCategory;
 use gam_problem::types::ColIdx;
+use periodicity::{declares_a_wrap, parse_wraps};
 
 /// Default B-spline degree when a smooth's `degree=` option is absent. Cubic
 /// (degree 3) is the standard GAM convention: C² continuity with a low knot
@@ -1224,31 +1227,6 @@ fn push_factor_level_slope_terms(
     Ok(())
 }
 
-fn split_list_option(raw: &str) -> Vec<String> {
-    let t = raw.trim();
-    // Accept the Python/JSON list form `[a, b]` AND mgcv's R-vector forms
-    // `c(a, b)` / `(a, b)` as bracketed wrappers around a comma-separated body.
-    // mgcv-style formulas pass per-margin numeric options as `k=c(5,5)` /
-    // `period=c(2*pi, pi)`; without R-vector peeling here those entries were
-    // split into `["c(5", "5)"]` and the downstream numeric parser then
-    // misreported the leading garbage as the invalid digit.
-    let inner = t
-        .strip_prefix('[')
-        .and_then(|u| u.strip_suffix(']'))
-        .or_else(|| {
-            t.strip_prefix("c(")
-                .or_else(|| t.strip_prefix("C("))
-                .or_else(|| t.strip_prefix('('))
-                .and_then(|u| u.strip_suffix(')'))
-        })
-        .unwrap_or(t);
-    inner
-        .split(',')
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .collect()
-}
-
 fn parse_numeric_expr(raw: &str) -> Result<f64, String> {
     let mut acc = 1.0f64;
     let normalized = raw.replace(' ', "");
@@ -1297,27 +1275,6 @@ fn parse_numeric_expr(raw: &str) -> Result<f64, String> {
     Ok(acc)
 }
 
-/// Read an endpoint/period option as a numeric *expression* (`2*pi`, `tau`,
-/// `0.5*tau`, `6.283185307179586`, ...) — the same grammar that `period=` and
-/// `origin=` already accept via [`parse_numeric_expr`].
-///
-/// Returns `Ok(None)` when the key is absent, `Ok(Some(v))` when it parses, and
-/// a hard `Err` when the key is *present but unparseable*, so an unparseable
-/// endpoint can never collapse to "absent" and let the caller silently
-/// substitute the data range — wrapping a cyclic smooth at the wrong period
-/// with no diagnostic (the #815 failure mode).
-fn option_numeric_expr(
-    options: &BTreeMap<String, String>,
-    key: &str,
-) -> Result<Option<f64>, String> {
-    match options.get(key) {
-        None => Ok(None),
-        Some(raw) => parse_numeric_expr(raw)
-            .map(Some)
-            .map_err(|err| format!("option `{key}={raw}` is not a valid numeric value: {err}")),
-    }
-}
-
 /// An explicit `length_scale=` on a kernel smooth. A typed value must be a
 /// finite positive range, refused here at the formula rather than at basis
 /// construction. For the kernels whose spec stores the auto request as the
@@ -1338,313 +1295,9 @@ fn explicit_positive_length_scale(
     }
 }
 
-fn parse_periods_option(
-    options: &BTreeMap<String, String>,
-    dim: usize,
-) -> Result<Option<Vec<Option<f64>>>, String> {
-    let Some(raw) = options.get("period") else {
-        return Ok(None);
-    };
-    let values = split_list_option(raw);
-    let mut periods = vec![None; dim];
-    if values.len() == 1 && dim == 1 {
-        periods[0] = Some(parse_numeric_expr(&values[0])?);
-    } else {
-        if values.len() != dim {
-            return Err(format!(
-                "period list length {} must match smooth dimension {}",
-                values.len(),
-                dim
-            ));
-        }
-        for (i, v) in values.iter().enumerate() {
-            if v.eq_ignore_ascii_case("none") {
-                continue;
-            }
-            periods[i] = Some(parse_numeric_expr(v)?);
-        }
-    }
-    Ok(Some(periods))
-}
-
-fn parse_periodic_axes_option(
-    options: &BTreeMap<String, String>,
-    dim: usize,
-) -> Result<Option<Vec<Option<f64>>>, String> {
-    // `cyclic=` is whitelisted as the alias of `periodic=` on every radial arm,
-    // so read it here too; it was previously accepted and dropped (#2781).
-    let Some(raw_axes) = options.get("periodic").or_else(|| options.get("cyclic")) else {
-        // No periodicity FLAG — but a declared period is itself the declaration.
-        // A period is not a property an aperiodic basis has, so an axis that
-        // carries one is periodic, exactly as on the 1-D B-spline and tensor
-        // paths (`axes_with_declared_period`). Before #2781 this early return
-        // dropped `matern(x, z, period=[2*pi, None])` on the floor: the option
-        // was validated by the arm's whitelist and then never read.
-        let declared = parse_periods_option(options, dim)?;
-        return Ok(match declared {
-            Some(periods) if periods.iter().any(Option::is_some) => Some(periods),
-            _ => None,
-        });
-    };
-    let mut periods = parse_periods_option(options, dim)?.unwrap_or_else(|| vec![None; dim]);
-    // Scalar boolean form (`periodic=true` / `false`, `yes` / `no`) applies to
-    // every axis — the documented per-axis-flag broadcast (see the doc on
-    // `parse_periodic_axes`, the tensor sibling that already accepts it). A
-    // 1-D `duchon(x, periodic=true)` lands here: the cyclic *domain* is then
-    // resolved from the data range by `parse_cyclic_boundary` (the 1-D builder
-    // consults `boundary` first), so a finite explicit period is NOT required —
-    // we only need to NOT mis-read "true" as an axis index (#1074). `false`
-    // means no axis is periodic.
-    let lowered = raw_axes.trim().to_ascii_lowercase();
-    if matches!(lowered.as_str(), "true" | "yes" | "y") {
-        return Ok(Some(periods));
-    }
-    // `false` means NO axis is periodic. Return `None` — NOT
-    // `Some(vec![None; dim])` — because the radial 1-D consumer treats a
-    // `Some([None])` as "periodicity requested, derive the wrap period from
-    // the data range" (see the Duchon builder arm below, which back-fills
-    // `axes[0] = data_span` for a lone `None`) and the 1-D builder routes on
-    // `spec.periodic.is_some()`. Emitting `Some([None])` here therefore
-    // silently produced a *periodic* smooth for an explicit `periodic=false`
-    // — the exact regression this branch now avoids, matching the bracketed
-    // `[false]` form handled by the per-axis boolean block below.
-    if matches!(lowered.as_str(), "false" | "no" | "n") {
-        return Ok(None);
-    }
-    let axes = split_list_option(raw_axes);
-    if axes.is_empty() {
-        return Ok(Some(periods));
-    }
-
-    // Boolean forms `periodic=true` / `periodic=[true, false, ...]`, mirroring
-    // `parse_tensor_periodic_axes`. The radial 1-D builders (`duchon`/`tps`/
-    // `matern`) intentionally DERIVE the wrap period from the closed center
-    // lattice when none is supplied (`prepare_periodic_duchon_centers_1d_with_period`,
-    // gam#580: `None => span`), so a boolean-selected periodic axis legitimately
-    // omits `period`. Without this branch, `duchon(x, periodic=true)`-style
-    // radial formulas failed with the misleading "invalid periodic axis 'true'".
-    let is_bool = |t: &str| {
-        matches!(
-            t.to_ascii_lowercase().as_str(),
-            "true" | "yes" | "y" | "false" | "no" | "n"
-        )
-    };
-    let is_truthy = |t: &str| matches!(t.to_ascii_lowercase().as_str(), "true" | "yes" | "y");
-
-    // Scalar boolean: `periodic=true` / `periodic=false`.
-    if axes.len() == 1 && is_bool(&axes[0]) {
-        if !is_truthy(&axes[0]) {
-            // Non-periodic: return None so the 1-D builder (which routes on
-            // `spec.periodic.is_some()`) does NOT take the periodic path.
-            return Ok(None);
-        }
-        // Every axis periodic; honor any explicit per-axis period, else leave
-        // `None` for the caller (formula arm) / builder to derive the span.
-        return Ok(Some(periods));
-    }
-
-    // Per-axis boolean list: `periodic=[true, false, ...]` (length must match dim).
-    if axes.iter().all(|a| is_bool(a)) {
-        if axes.len() != dim {
-            return Err(format!(
-                "periodic flag list length {} must match smooth dimension {dim}",
-                axes.len()
-            ));
-        }
-        if !axes.iter().any(|a| is_truthy(a)) {
-            return Ok(None);
-        }
-        for (i, a) in axes.iter().enumerate() {
-            if !is_truthy(a) {
-                periods[i] = None;
-            }
-        }
-        return Ok(Some(periods));
-    }
-
-    // Index-list form: `periodic=[0, 2]`. Each listed axis must carry an
-    // explicit finite period — an index gives no per-axis span-derive hint.
-    for a in &axes {
-        let axis = a
-            .parse::<usize>()
-            .map_err(|err| format!("invalid periodic axis '{a}': {err}"))?;
-        if axis >= dim {
-            return Err(format!(
-                "periodic axis {axis} out of range for {dim}D smooth"
-            ));
-        }
-        if periods[axis].is_none() {
-            return Err(format!(
-                "periodic axis {axis} requires period[{axis}] to be finite"
-            ));
-        }
-    }
-    // Axes not listed are non-periodic even if period list has a finite placeholder.
-    let listed: std::collections::BTreeSet<usize> = axes
-        .iter()
-        .filter_map(|a| a.parse::<usize>().ok())
-        .collect();
-    for i in 0..dim {
-        if !listed.contains(&i) {
-            periods[i] = None;
-        }
-    }
-    Ok(Some(periods))
-}
-
 // ---------------------------------------------------------------------------
 // Smooth basis spec construction
 // ---------------------------------------------------------------------------
-
-fn parse_option_list(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    // Accept both the Python/JSON list form `[a, b]` and mgcv's R vector form
-    // `c(a, b)` (and a bare `(a, b)`) as the bracketed wrapper around a
-    // comma-separated option list. mgcv writes per-margin options as
-    // `bs=c('tps','tps')` / `m=c(2,2)`, so the `c(...)` form must round-trip
-    // through the same splitter the `[...]` form uses.
-    let inner = trimmed
-        .strip_prefix('[')
-        .and_then(|v| v.strip_suffix(']'))
-        .or_else(|| {
-            trimmed
-                .strip_prefix("c(")
-                .or_else(|| trimmed.strip_prefix("C("))
-                .or_else(|| trimmed.strip_prefix('('))
-                .and_then(|v| v.strip_suffix(')'))
-        })
-        .unwrap_or(trimmed);
-    inner
-        .split(',')
-        .map(|v| {
-            v.trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .to_ascii_lowercase()
-        })
-        .filter(|v| !v.is_empty())
-        .collect()
-}
-
-/// Axes for which the caller has explicitly declared a period.
-///
-/// A period is not a property an aperiodic basis has: declaring one *is* the
-/// periodicity declaration, and `periodic=` / `bc='periodic'` is a second,
-/// redundant spelling of the same fact for the axes it names. Before #2781 the
-/// axis resolvers read only that second spelling, so `s(t, period=24)`,
-/// `s(t, period_start=0, period_end=24)` and
-/// `te(th, h, periods=[2*pi, None])` were each validated as a legal option and
-/// then dropped on the floor — the caller asked for a cyclic smooth, got an
-/// aperiodic one with a discontinuity at the seam, and was never told.
-///
-/// Only *unambiguous* declarations are read here: a per-axis list (which
-/// includes the scalar form on a 1-D smooth, where the list has length one).
-/// A bare scalar on a multi-margin tensor does not say which margin it belongs
-/// to, so it is left to [`parse_periods`], which either broadcasts it onto a
-/// lone axis already flagged periodic or refuses the length mismatch.
-fn axes_with_declared_period(
-    options: &BTreeMap<String, String>,
-    dim: usize,
-) -> Result<Vec<bool>, String> {
-    let mut axes = vec![false; dim];
-    if let Some(raw) = options.get("period").or_else(|| options.get("periods")) {
-        let values = split_list_option(raw);
-        if values.len() == dim {
-            for (axis, value) in values.iter().enumerate() {
-                if !value.trim().eq_ignore_ascii_case("none") {
-                    axes[axis] = true;
-                }
-            }
-        }
-    }
-    // The half-open endpoint spelling (`period_start=`/`period_end=`, aliases
-    // `start=`/`end=`) declares the periodic DOMAIN of one axis, so it only has
-    // a referent on a 1-D smooth. `parse_periodic_domain_1d` is what reads it.
-    if dim == 1
-        && PERIOD_ENDPOINT_OPTION_KEYS
-            .iter()
-            .any(|key| options.contains_key(*key))
-    {
-        axes[0] = true;
-    }
-    Ok(axes)
-}
-
-/// Option keys that declare a periodic domain by its endpoints.
-const PERIOD_ENDPOINT_OPTION_KEYS: [&str; 4] = ["period_start", "period_end", "start", "end"];
-
-/// Option keys that declare a period length.
-const PERIOD_LENGTH_OPTION_KEYS: [&str; 2] = ["period", "periods"];
-
-/// Option keys that place the start of a periodic domain.
-const PERIOD_ORIGIN_OPTION_KEYS: [&str; 5] = [
-    "origin",
-    "origins",
-    "period_origin",
-    "period-origin",
-    "domain_origin",
-];
-
-/// Refuse a period declaration that no axis of the smooth can consume.
-///
-/// After [`axes_with_declared_period`] has folded every unambiguous declaration
-/// into the periodic-axis set, the only ways to still hold a period option that
-/// nothing reads are (a) a bare scalar `period=` on a multi-margin tensor, which
-/// does not name its margin, (b) an `origin=` with no period to be the origin
-/// of, and (c) an explicit `periodic=false` that contradicts the declaration.
-/// Each of those is refused here rather than discarded, which is the contract
-/// `docs/formulas.md` already states for this family of options: "an unparseable
-/// endpoint or an unknown option is rejected rather than silently dropped"
-/// (#2781).
-fn reject_unconsumable_period_declaration(
-    term_name: &str,
-    options: &BTreeMap<String, String>,
-    periodic_axes: &[bool],
-) -> Result<(), String> {
-    if periodic_axes.iter().any(|periodic| *periodic) {
-        return Ok(());
-    }
-    let dim = periodic_axes.len();
-    if let Some(key) = PERIOD_LENGTH_OPTION_KEYS
-        .iter()
-        .find(|key| options.contains_key(**key))
-    {
-        let hint = if dim > 1 {
-            format!(
-                "a scalar `{key}=` does not say which of the {dim} margins wraps; write one entry \
-                 per margin (e.g. {key}=[<value>, None]) or name the axis with periodic=<axis>"
-            )
-        } else {
-            "declare it on a periodic axis or drop it".to_string()
-        };
-        return Err(TermBuilderError::invalid_option(format!(
-            "{term_name}(): `{key}=` declares a period, but no axis of this smooth is periodic — {hint}"
-        ))
-        .to_string());
-    }
-    if let Some(key) = PERIOD_ORIGIN_OPTION_KEYS
-        .iter()
-        .find(|key| options.contains_key(**key))
-    {
-        return Err(TermBuilderError::invalid_option(format!(
-            "{term_name}(): `{key}=` places the start of a periodic domain, but this smooth \
-             declares no period; add period=<value> or drop it"
-        ))
-        .to_string());
-    }
-    if let Some(key) = PERIOD_ENDPOINT_OPTION_KEYS
-        .iter()
-        .find(|key| options.contains_key(**key))
-    {
-        return Err(TermBuilderError::invalid_option(format!(
-            "{term_name}(): `{key}=` declares a periodic domain endpoint, but no axis of this \
-             smooth is periodic; on a tensor smooth use periods=[...] with origins=[...], which \
-             name their margin"
-        ))
-        .to_string());
-    }
-    Ok(())
-}
 
 /// Parse a Duchon smooth's `length_scale=` option into its provenance
 /// (gam#3020): absent → `None` (scale-free pure Duchon, no κ); `auto` →
@@ -1691,575 +1344,6 @@ fn reject_pinned_length_scale_with_scale_dims(
         .to_string());
     }
     Ok(())
-}
-
-/// The radial (`thinplate` / `matern` / `duchon`) counterpart of
-/// [`reject_unconsumable_period_declaration`] (#2781).
-///
-/// [`parse_periodic_axes_option`] returns the per-axis period vector these arms
-/// actually consume, and an axis wraps only when that vector carries a finite
-/// period for it — with the one exception that a ONE-dimensional radial smooth
-/// derives its period from the closed center lattice, which tiles a full period
-/// exactly (gam#580), unlike the sample-dependent data-range derive the B-spline
-/// path refuses (#1771). Every other spelling used to be validated by the arm's
-/// whitelist and then dropped: `matern(x, z, period=0.7)` and
-/// `matern(x, z, periodic=true)` were each bit-identical to the plain aperiodic
-/// fit, with no error and no warning.
-///
-/// Two refusals:
-///
-/// * a periodicity or period declaration that leaves no axis periodic — which
-///   on a multi-dimensional radial smooth is exactly what `periodic=true` alone
-///   does, since there is no per-axis span to derive from;
-/// * `period_start=` / `period_end=` on a multi-dimensional radial smooth.
-///   Those name ONE axis's domain and are read by `parse_cyclic_boundary`,
-///   which these arms consult only when `d == 1`.
-fn reject_unconsumable_radial_period_declaration(
-    term_name: &str,
-    options: &BTreeMap<String, String>,
-    dim: usize,
-    periodic: Option<&[Option<f64>]>,
-    boundary_is_cyclic: bool,
-) -> Result<(), String> {
-    if dim > 1
-        && let Some(key) = PERIOD_ENDPOINT_OPTION_KEYS
-            .iter()
-            .find(|key| options.contains_key(**key))
-    {
-        return Err(TermBuilderError::invalid_option(format!(
-            "{term_name}(): `{key}=` names one axis's periodic domain and is only read on a \
-             one-dimensional radial smooth; this one has {dim} covariates, so give the wrap as \
-             period=[…] with one entry per axis"
-        ))
-        .to_string());
-    }
-    let any_axis_wraps = boundary_is_cyclic
-        || periodic
-            .is_some_and(|axes| (dim == 1 && !axes.is_empty()) || axes.iter().any(Option::is_some));
-    if any_axis_wraps {
-        return Ok(());
-    }
-    let declared = ["periodic", "cyclic"]
-        .iter()
-        .chain(PERIOD_LENGTH_OPTION_KEYS.iter())
-        .chain(PERIOD_ENDPOINT_OPTION_KEYS.iter())
-        .find(|key| options.contains_key(**key));
-    let Some(key) = declared else {
-        return Ok(());
-    };
-    // `periodic=false` is a denial, not a declaration: it legitimately leaves
-    // every axis open.
-    if matches!(*key, "periodic" | "cyclic")
-        && options
-            .get(*key)
-            .map(|raw| raw.trim().to_ascii_lowercase())
-            .is_some_and(|raw| matches!(raw.as_str(), "false" | "no" | "n"))
-    {
-        return Ok(());
-    }
-    Err(TermBuilderError::invalid_option(format!(
-        "{term_name}(): `{key}=` declares periodicity, but no axis of this smooth ends up \
-         periodic. A radial smooth derives its wrap from the center lattice only in one \
-         dimension (this one has {dim}), so name the period per axis: \
-         period=[<value>, None, …]"
-    ))
-    .to_string())
-}
-
-fn parse_periodic_axes(
-    options: &BTreeMap<String, String>,
-    dim: usize,
-) -> Result<Vec<bool>, String> {
-    let mut axes = vec![false; dim];
-    // `periodic=false` is an explicit denial, not merely the absence of a
-    // declaration: it suppresses the `boundary=` spelling below, and it
-    // CONTRADICTS a period declaration rather than silently outranking it.
-    let mut explicitly_aperiodic = false;
-    if let Some(raw) = options.get("periodic").or_else(|| options.get("cyclic")) {
-        let lowered = raw.trim().to_ascii_lowercase();
-        if matches!(lowered.as_str(), "true" | "yes" | "y") {
-            axes.fill(true);
-        } else if matches!(lowered.as_str(), "false" | "no" | "n") {
-            explicitly_aperiodic = true;
-        } else {
-            for axis_raw in parse_option_list(raw) {
-                let axis = axis_raw
-                    .parse::<usize>()
-                    .map_err(|err| format!("invalid periodic axis '{axis_raw}': {err}"))?;
-                if axis >= dim {
-                    return Err(format!(
-                        "periodic axis {axis} out of range for {dim}D smooth"
-                    ));
-                }
-                axes[axis] = true;
-            }
-        }
-    }
-    if !explicitly_aperiodic
-        && let Some(raw) = options.get("boundary").or_else(|| options.get("bc"))
-    {
-        let boundary = parse_option_list(raw);
-        if boundary.len() == dim {
-            for (axis, value) in boundary.iter().enumerate() {
-                if value == "periodic" {
-                    axes[axis] = true;
-                }
-            }
-        } else if dim == 1
-            && matches!(
-                boundary.first().map(String::as_str),
-                Some("periodic")
-            )
-        {
-            axes[0] = true;
-        }
-    }
-    fold_in_declared_periods(options, dim, &mut axes, explicitly_aperiodic)?;
-    Ok(axes)
-}
-
-/// Fold every unambiguous period declaration into `axes` (#2781), refusing a
-/// declaration that an explicit `periodic=false` contradicts.
-///
-/// Shared by the 1-D and tensor axis resolvers so one rule — "a declared period
-/// makes its axis periodic" — holds on both paths.
-fn fold_in_declared_periods(
-    options: &BTreeMap<String, String>,
-    dim: usize,
-    axes: &mut [bool],
-    explicitly_aperiodic: bool,
-) -> Result<(), String> {
-    let declared = axes_with_declared_period(options, dim)?;
-    if explicitly_aperiodic && declared.iter().any(|d| *d) {
-        return Err(TermBuilderError::incompatible_config(
-            "periodic=false denies the periodicity that the smooth's own period declaration \
-             asserts; drop one of the two",
-        )
-        .to_string());
-    }
-    for (axis, declared_axis) in declared.into_iter().enumerate() {
-        axes[axis] |= declared_axis;
-    }
-    Ok(())
-}
-
-fn parse_optional_numeric_list(
-    options: &BTreeMap<String, String>,
-    keys: &[&str],
-    dim: usize,
-) -> Result<Vec<Option<f64>>, String> {
-    let Some(raw) = keys.iter().find_map(|key| options.get(*key)) else {
-        return Ok(vec![None; dim]);
-    };
-    let values = split_list_option(raw);
-    let mut out = vec![None; dim];
-    if values.len() == 1 && dim == 1 {
-        if !values[0].eq_ignore_ascii_case("none") {
-            out[0] = Some(parse_numeric_expr(&values[0])?);
-        }
-        return Ok(out);
-    }
-    if values.len() != dim {
-        return Err(format!(
-            "numeric option list length {} must match smooth dimension {}",
-            values.len(),
-            dim
-        ));
-    }
-    for (i, value) in values.iter().enumerate() {
-        if !value.eq_ignore_ascii_case("none") {
-            out[i] = Some(parse_numeric_expr(value)?);
-        }
-    }
-    Ok(out)
-}
-
-fn parse_periods(
-    options: &BTreeMap<String, String>,
-    periodic_axes: &[bool],
-) -> Result<Vec<Option<f64>>, String> {
-    let dim = periodic_axes.len();
-    // Broadcast a single-element `period=[v]` onto the lone periodic axis
-    // of a multi-axis smooth (e.g. `te(th, h, bc=['periodic','natural'],
-    // period=[2*pi])`): with only one periodic margin, the value can only
-    // belong there.
-    let lone_periodic_broadcast = options
-        .get("period")
-        .or_else(|| options.get("periods"))
-        .and_then(|raw| {
-            let values = split_list_option(raw);
-            if values.len() != 1 || dim <= 1 {
-                return None;
-            }
-            let mut iter = periodic_axes.iter().enumerate().filter(|(_, p)| **p);
-            let first = iter.next()?;
-            if iter.next().is_some() {
-                return None;
-            }
-            Some((first.0, values.into_iter().next()?))
-        });
-    let periods = if let Some((axis, value)) = lone_periodic_broadcast {
-        let mut out = vec![None; dim];
-        if !value.eq_ignore_ascii_case("none") {
-            out[axis] = Some(parse_numeric_expr(&value)?);
-        }
-        out
-    } else {
-        parse_optional_numeric_list(options, &["period", "periods"], dim)?
-    };
-    for (axis, (periodic, period)) in periodic_axes.iter().zip(periods.iter()).enumerate() {
-        if *periodic
-            && let Some(value) = period
-            && (!value.is_finite() || *value <= 0.0)
-        {
-            return Err(format!(
-                "period for periodic axis {axis} must be finite and positive, got {value}"
-            ));
-        }
-    }
-    Ok(periods)
-}
-
-fn parse_period_origins(
-    options: &BTreeMap<String, String>,
-    periodic_axes: &[bool],
-) -> Result<Vec<Option<f64>>, String> {
-    parse_optional_numeric_list(
-        options,
-        &[
-            "origin",
-            "origins",
-            "period_origin",
-            "period-origin",
-            "domain_origin",
-        ],
-        periodic_axes.len(),
-    )
-}
-
-/// Parse a per-axis periodic flag list for tensor smooths. Accepts three forms:
-/// - `periodic=true` / `periodic=false` (scalar applied to every axis),
-/// - `periodic=[true, false, ...]` (one flag per axis, length `dim`),
-/// - `periodic=c(1, 1)` / `c(0, 0)` (a length-`dim` 0/1 mask, mgcv's
-///   per-margin spelling — distinguished from an axis-index list by the
-///   repeated 0/1 value), and
-/// - `periodic=[0, 2, ...]` (axis indices that are periodic; others are not).
-///
-/// `boundary=[..., "periodic", ...]` may also flip individual
-/// axes on; non-matching tokens leave the existing flag unchanged.
-fn parse_tensor_periodic_axes(
-    options: &BTreeMap<String, String>,
-    dim: usize,
-) -> Result<Vec<bool>, String> {
-    let mut axes = vec![false; dim];
-    if let Some(raw) = options.get("periodic").or_else(|| options.get("cyclic")) {
-        let lowered = raw.trim().to_ascii_lowercase();
-        match lowered.as_str() {
-            "true" | "yes" | "y" => {
-                axes.fill(true);
-            }
-            "false" | "no" | "n" => {
-                // Already false; allow `boundary=` below to flip axes if set.
-            }
-            _ => {
-                let entries = parse_option_list(raw);
-                let all_bool = !entries.is_empty()
-                    && entries.iter().all(|v| {
-                        matches!(
-                            v.as_str(),
-                            "true" | "yes" | "y" | "false" | "no" | "n" | "none"
-                        )
-                    });
-                // mgcv writes per-margin flag vectors as `periodic=c(1,1)` /
-                // `periodic=c(0,0)` — a length-`dim` mask where each entry is a
-                // 0/1 flag for THAT margin, not an axis index. A bare axis-index
-                // list (`periodic=[0,1]`, `periodic=[0]`) lists DISTINCT margin
-                // indices to turn on. The two collide only when the list is all
-                // 0/1 of length `dim`; disambiguate by the repeated-value
-                // signature `c(1,1)`/`c(0,0)` (a valid axis-index set never
-                // repeats an index), which is the canonical mask spelling. This
-                // is what makes the leading tensor margin honor its periodic flag
-                // (#1751: `periodic=c(1,1)` previously parsed `1,1` as axis
-                // indices, marking only axis 1 and dropping axis 0).
-                let all_zero_one =
-                    !entries.is_empty() && entries.iter().all(|v| v == "0" || v == "1");
-                let has_repeat = {
-                    let mut seen = std::collections::BTreeSet::new();
-                    !entries.iter().all(|v| seen.insert(v.clone()))
-                };
-                let numeric_mask = all_zero_one && entries.len() == dim && has_repeat;
-                if all_bool || numeric_mask {
-                    if entries.len() != dim {
-                        return Err(format!(
-                            "periodic list length {} must match smooth dimension {}",
-                            entries.len(),
-                            dim
-                        ));
-                    }
-                    for (i, v) in entries.iter().enumerate() {
-                        axes[i] = matches!(v.as_str(), "true" | "yes" | "y" | "1");
-                    }
-                } else {
-                    for axis_raw in entries {
-                        let axis = axis_raw
-                            .parse::<usize>()
-                            .map_err(|err| format!("invalid periodic axis '{axis_raw}': {err}"))?;
-                        if axis >= dim {
-                            return Err(format!(
-                                "periodic axis {axis} out of range for {dim}D smooth"
-                            ));
-                        }
-                        axes[axis] = true;
-                    }
-                }
-            }
-        }
-    }
-    if let Some(raw) = options.get("boundary").or_else(|| options.get("bc")) {
-        let boundary = parse_option_list(raw);
-        // A scalar token applies to every margin; `validate_tensor_boundary_tokens`
-        // has already refused any other length (#2782).
-        if boundary.len() == 1 {
-            if boundary[0] == "periodic" {
-                axes.fill(true);
-            }
-        } else if boundary.len() == dim {
-            for (axis, value) in boundary.iter().enumerate() {
-                if value == "periodic" {
-                    axes[axis] = true;
-                }
-            }
-        }
-    }
-    // A per-margin basis vector (`bs=c('cyclic','ps')`) declares each margin's
-    // basis family, and a `cyclic` margin is periodic — exactly as the 1-D
-    // `s(x, bs='cyclic')` smooth wraps its lone axis. Without this, the
-    // per-margin `cyclic` token was validated but discarded: every `bs=c(...)`
-    // spelling collapsed to the same open B-spline tensor (#1752). Only honor
-    // the vector form here; a scalar `bs='cyclic'` on a tensor is ambiguous
-    // about which margins wrap, so it does not flip any axis on.
-    if let Some(raw) = options.get("bs")
-        && bs_selector_is_vector(raw)
-    {
-        let per_margin = parse_option_list(raw);
-        if per_margin.len() == dim {
-            for (axis, margin_bs) in per_margin.iter().enumerate() {
-                if margin_bs == "cyclic" {
-                    axes[axis] = true;
-                }
-            }
-        }
-    }
-    // A per-margin period list names its own margins, so it declares
-    // periodicity just as `periodic=`/`bc=` do (#2781). Without this,
-    // `te(th, h, periods=[2*pi, None])` was bit-identical to `te(th, h)`.
-    let explicitly_aperiodic = options
-        .get("periodic")
-        .or_else(|| options.get("cyclic"))
-        .is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "false" | "no" | "n"
-            )
-        });
-    fold_in_declared_periods(options, dim, &mut axes, explicitly_aperiodic)?;
-    Ok(axes)
-}
-
-/// Validate the per-margin `boundary=`/`bc=` tokens on a tensor-product smooth.
-///
-/// The tensor `boundary`/`bc` list selects, per margin, whether the margin
-/// *wraps* (a `periodic`/`cyclic`/`cc` token, consumed by
-/// [`parse_tensor_periodic_axes`]) or is an ordinary non-periodic margin. In the
-/// tensor DSL a *non-periodic* margin is spelled `clamped` — in the B-spline
-/// sense of a **clamped knot vector**, i.e. the standard open spline that is
-/// free at its two ends and does not wrap (exactly how the callers document it:
-/// "non-periodic / clamped … free at the two ends, no wrap"). It is therefore an
-/// inert marker here, not a zero-derivative endpoint reparameterization: a
-/// cylinder `te(theta, z, boundary=['periodic','clamped'], …)` is a cyclic θ
-/// margin tensor-producted with an ordinary open z margin, the same tensor as
-/// `te(theta, z, bs=c("cyclic","ps"))`.
-///
-/// The periodic selectors and the inert non-periodic markers
-/// (`clamped`/`open`/`natural`/`free`/`none`/empty) are accepted; anything else
-/// (e.g. a genuine `anchored` zero-value endpoint constraint, which has no
-/// ordinary-margin meaning in a tensor) is surfaced as a clean
-/// unsupported-feature error rather than silently dropped. Previously `clamped`
-/// itself was rejected, so the cylinder/torus mixed-boundary tensors — the exact
-/// construction the manifold quality suite builds — could not be fit at all.
-fn validate_tensor_boundary_tokens(
-    options: &BTreeMap<String, String>,
-    dim: usize,
-) -> Result<(), String> {
-    let Some(raw) = options.get("boundary").or_else(|| options.get("bc")) else {
-        return Ok(());
-    };
-    let entries = parse_option_list(raw);
-    // A scalar token applies to every margin (the same broadcast `k=`, `bs=` and
-    // `degree=` use); any other length names margins that do not exist. Both were
-    // previously accepted and then dropped by the `len() == dim` guard in
-    // `parse_tensor_periodic_axes`, so `te(x, z, bc='periodic')` silently built
-    // an aperiodic tensor (#2782).
-    if entries.len() != 1 && entries.len() != dim {
-        return Err(TermBuilderError::invalid_option(format!(
-            "tensor smooth bc/boundary={raw:?} has {} entries but the smooth has {dim} margins; \
-             pass one token per margin or a single token for all of them",
-            entries.len()
-        ))
-        .to_string());
-    }
-    for (axis, value) in entries.iter().enumerate() {
-        let inert = matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "clamped" | "open" | "natural" | "free" | "none" | "" | "periodic"
-        );
-        if !inert {
-            return Err(TermBuilderError::unsupported_feature(format!(
-                "tensor smooth margin {axis} boundary token '{value}' is not supported \
-                 (got bc/boundary={raw:?} on a {dim}-D tensor); tensor margins accept the periodic \
-                 selector (periodic) or the non-periodic markers (clamped/open/natural/free). \
-                 Apply anchored/zero-value endpoint constraints with a 1-D s(x, bc=...) term instead."
-            ))
-            .to_string());
-        }
-    }
-    Ok(())
-}
-
-fn tensor_k_axis_option_axis(
-    key: &str,
-    cols: &[usize],
-    ds: &Dataset,
-) -> Result<Option<usize>, String> {
-    let Some(suffix) = key.strip_prefix("k_") else {
-        return Ok(None);
-    };
-    if suffix.is_empty() {
-        return Err("tensor k axis option must be named k_<axis> or k_<variable>".to_string());
-    }
-    if let Ok(axis) = suffix.parse::<usize>() {
-        return if axis < cols.len() {
-            Ok(Some(axis))
-        } else {
-            Err(format!(
-                "tensor k axis option `{key}` references axis {axis}, but the smooth has {} margins",
-                cols.len()
-            ))
-        };
-    }
-
-    let mut matches = cols
-        .iter()
-        .enumerate()
-        .filter(|(_, col)| ds.headers.get(**col).is_some_and(|name| name == suffix))
-        .map(|(axis, _)| axis);
-    let first = matches.next();
-    if matches.next().is_some() {
-        return Err(format!(
-            "tensor k axis option `{key}` matches more than one margin named `{suffix}`"
-        ));
-    }
-    first.map(Some).ok_or_else(|| {
-        let margin_names = cols
-            .iter()
-            .enumerate()
-            .map(|(axis, col)| {
-                let name = ds
-                    .headers
-                    .get(*col)
-                    .map(String::as_str)
-                    .unwrap_or("<unnamed>");
-                format!("{axis}:{name}")
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "tensor k axis option `{key}` does not match a margin index or name; tensor margins are [{margin_names}]"
-        )
-    })
-}
-
-fn is_tensor_k_axis_option_key(key: &str) -> bool {
-    key.strip_prefix("k_")
-        .is_some_and(|suffix| !suffix.is_empty())
-}
-
-/// Parse a per-margin basis dimension list (`k=<scalar>`, `k=[k0, k1, ...]`,
-/// or axis aliases like `k_x=...` / `k_0=...`). A scalar is broadcast across
-/// all axes; `None` returns the default sizes for `sizing_rows` rows.
-fn parse_tensor_k_list(
-    options: &BTreeMap<String, String>,
-    cols: &[usize],
-    ds: &Dataset,
-    sizing_rows: usize,
-) -> Result<(Vec<usize>, bool), String> {
-    let mut axis_values = vec![None; cols.len()];
-    let mut saw_axis_alias = false;
-    for (key, value) in options {
-        let Some(axis) = tensor_k_axis_option_axis(key, cols, ds)? else {
-            continue;
-        };
-        saw_axis_alias = true;
-        if axis_values[axis].is_some() {
-            return Err(format!("tensor k axis {axis} is specified more than once"));
-        }
-        let k: usize = value
-            .parse()
-            .map_err(|err| format!("invalid tensor k option `{key}={value}`: {err}"))?;
-        axis_values[axis] = Some(k);
-    }
-
-    let raw = options.get("k");
-    if saw_axis_alias {
-        if raw.is_some() {
-            return Err(
-                "tensor k axis aliases cannot be combined with k=".to_string(),
-            );
-        }
-        if let Some(missing_axis) = axis_values.iter().position(Option::is_none) {
-            let margin_name = cols
-                .get(missing_axis)
-                .and_then(|col| ds.headers.get(*col))
-                .map(String::as_str)
-                .unwrap_or("<unnamed>");
-            return Err(format!(
-                "tensor k axis aliases must specify every margin; missing axis {missing_axis} ({margin_name})"
-            ));
-        }
-        return Ok((
-            axis_values
-                .into_iter()
-                .map(|k| k.expect("missing axis values rejected above"))
-                .collect(),
-            false,
-        ));
-    }
-    let Some(raw) = raw else {
-        let inferred = heuristic_tensor_margin_knots(cols, ds, sizing_rows);
-        return Ok((inferred, true));
-    };
-    let entries = split_list_option(raw);
-    if entries.len() == 1 {
-        let k: usize = entries[0]
-            .parse()
-            .map_err(|err| format!("invalid tensor k '{}': {err}", entries[0]))?;
-        return Ok((vec![k; cols.len()], false));
-    }
-    if entries.len() != cols.len() {
-        return Err(format!(
-            "tensor k list length {} must match smooth dimension {}",
-            entries.len(),
-            cols.len()
-        ));
-    }
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let k: usize = entry
-            .parse()
-            .map_err(|err| format!("invalid tensor k '{entry}': {err}"))?;
-        out.push(k);
-    }
-    Ok((out, false))
 }
 
 /// Parse the `identifiability=` option for tensor-product smooths. Mirrors the
@@ -2431,16 +1515,135 @@ fn resolve_bspline_identifiability(
     Ok(explicit)
 }
 
-fn bspline_boundary_declares_periodic_axis(options: &BTreeMap<String, String>) -> bool {
-    options
-        .get("boundary")
-        .or_else(|| options.get("bc"))
-        .map(|raw| {
-            parse_option_list(raw)
-                .into_iter()
-                .any(|value| value == "periodic")
-        })
-        .unwrap_or(false)
+/// `domain=` on an axis that wraps: the period already is its interval.
+const DOMAIN_ON_A_WRAP: &str = "domain= fixes the interval of an open spline; an axis that wraps \
+     takes its interval from period= and origin= instead";
+
+/// The per-axis periods of a radial smooth, or `None` when no axis wraps. A smooth
+/// of one variable wraps at the observed range when the formula gives no period;
+/// several variables have no such default.
+fn parse_radial_periods(
+    options: &BTreeMap<String, String>,
+    vars: &[String],
+    cols: &[usize],
+    ds: &Dataset,
+) -> Result<Option<Vec<Option<f64>>>, String> {
+    let wraps = parse_wraps(options, vars, &vec![false; vars.len()])?;
+    if wraps.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let mut periods = Vec::with_capacity(wraps.len());
+    for (axis, wrap) in wraps.into_iter().enumerate() {
+        periods.push(match wrap {
+            None => None,
+            Some(wrap) => {
+                let range = col_minmax(ds.values.column(cols[axis]))?;
+                let (_, period) = if vars.len() == 1 {
+                    wrap.or_observed(range)?
+                } else {
+                    wrap.declared(range.0, &vars[axis])?
+                };
+                Some(period)
+            }
+        });
+    }
+    Ok(Some(periods))
+}
+
+/// A tensor option with one value for every margin, or one per margin, where
+/// `none` leaves a margin at its default.
+fn parse_per_margin<T: Clone>(
+    options: &BTreeMap<String, String>,
+    key: &str,
+    dim: usize,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<Vec<Option<T>>, String> {
+    let Some(raw) = options.get(key) else {
+        return Ok(vec![None; dim]);
+    };
+    let refuse = |reason: String| {
+        TermBuilderError::invalid_option(format!("tensor smooth `{key}={raw}`: {reason}"))
+            .to_string()
+    };
+    let mut values = Vec::with_capacity(dim);
+    for entry in option_entries(raw) {
+        values.push(if entry.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(parse(entry).map_err(&refuse)?)
+        });
+    }
+    match values.len() {
+        1 => Ok(vec![values.remove(0); dim]),
+        n if n == dim => Ok(values),
+        n => Err(refuse(format!(
+            "{n} entries for {dim} margins; pass one value per margin or a single value for all \
+             of them"
+        ))),
+    }
+}
+
+/// The conditions at the two ends of an open B-spline: `bc=` sets both, `bc_left=`
+/// and `bc_right=` one, and `anchor=`, `anchor_left=` and `anchor_right=` give the
+/// value an anchored end is pinned to, 0 unless given.
+fn parse_endpoint_conditions(
+    options: &BTreeMap<String, String>,
+) -> Result<BSplineBoundaryConditions, String> {
+    let end = |bc_key: &str, anchor_key: &str| {
+        let (key, raw) = match options.get(bc_key) {
+            Some(raw) => (bc_key, raw.as_str()),
+            None => ("bc", options.get("bc").map_or("free", String::as_str)),
+        };
+        let anchor = option_f64(options, anchor_key)?;
+        let condition = match raw.to_ascii_lowercase().as_str() {
+            "free" => BSplineEndpointBoundaryCondition::Free,
+            "clamped" => BSplineEndpointBoundaryCondition::Clamped,
+            "anchored" => BSplineEndpointBoundaryCondition::Anchored {
+                value: anchor.or(option_f64(options, "anchor")?).unwrap_or(0.0),
+            },
+            "periodic" => {
+                return Err(TermBuilderError::invalid_option(format!(
+                    "`{key}=` sets the condition at an end, and a smooth that wraps has none; \
+                     write period=<length> instead"
+                ))
+                .to_string());
+            }
+            _ => {
+                return Err(TermBuilderError::invalid_option(format!(
+                    "option `{key}={raw}` is not an endpoint condition; use free, clamped or \
+                     anchored"
+                ))
+                .to_string());
+            }
+        };
+        if anchor.is_some() && !matches!(condition, BSplineEndpointBoundaryCondition::Anchored { .. })
+        {
+            return Err(anchor_without_an_anchored_end(anchor_key, bc_key));
+        }
+        Ok(condition)
+    };
+    let conditions = BSplineBoundaryConditions {
+        left: end("bc_left", "anchor_left")?,
+        right: end("bc_right", "anchor_right")?,
+    };
+    if options.contains_key("anchor") && !conditions.has_anchor() {
+        return Err(anchor_without_an_anchored_end("anchor", "bc"));
+    }
+    Ok(conditions)
+}
+
+fn anchor_without_an_anchored_end(anchor_key: &str, bc_key: &str) -> String {
+    TermBuilderError::invalid_option(format!(
+        "`{anchor_key}=` is the value an anchored end is pinned to, but that end is not anchored; \
+         add {bc_key}=anchored or drop it"
+    ))
+    .to_string()
+}
+
+/// The interior positions of `knots=[...]`, or `None` when `knots=` is absent or a
+/// count.
+fn explicit_knots(options: &BTreeMap<String, String>) -> Option<Vec<&str>> {
+    option_list(options.get("knots")?)
 }
 
 /// Is `margin_bs` a per-margin basis name that the tensor builder realizes as a
@@ -2458,24 +1661,6 @@ pub(crate) fn tensor_margin_bs_is_supported(margin_bs: &str) -> bool {
         margin_bs,
         "tps" | "ps" | "bs" | "bspline" | "cr" | "cyclic"
     )
-}
-
-/// Does the smooth request a periodic/cyclic axis via its options?
-///
-/// Mirrors the boundary-condition reading used by the periodic-aware dispatch
-/// branches. Factored out so the type resolver and `build_smooth_basis` agree
-/// on a single notion of "periodic requested".
-pub(crate) fn smooth_options_declare_periodic(options: &BTreeMap<String, String>) -> bool {
-    options.contains_key("periodic")
-        || options.contains_key("cyclic")
-        || options
-            .get("boundary")
-            .or_else(|| options.get("bc"))
-            .map(|boundary| {
-                boundary.to_ascii_lowercase().contains("periodic")
-                    || boundary.to_ascii_lowercase().contains("cyclic")
-            })
-            .unwrap_or(false)
 }
 
 /// Margin bases for a shaped `te()`/`ti()` whose `bs=` the user left unset.
@@ -2507,21 +1692,6 @@ fn default_shaped_tensor_margins(
         return;
     }
     options.insert("bs".to_string(), format!("[{}]", vec!["ps"; dim].join(", ")));
-}
-
-/// Is the raw `bs=` selector a vector literal (`c('tps','tps')`,
-/// `['tps','tps']`, `(tps, tps)`) rather than a scalar smooth-type name?
-///
-/// Tensor smooths take a *per-margin* basis vector
-/// (`te(x1, x2, bs=c('tps','tps'))`). Such a value is not a scalar smooth
-/// type — it has to be recognized as a tensor request and split into
-/// per-margin types. A scalar selector (`bs="tps"`) is left untouched.
-pub(crate) fn bs_selector_is_vector(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let bracketed = (trimmed.starts_with('[') && trimmed.ends_with(']'))
-        || (trimmed.starts_with("c(") || trimmed.starts_with("C(")) && trimmed.ends_with(')')
-        || (trimmed.starts_with('(') && trimmed.ends_with(')'));
-    bracketed && !parse_option_list(trimmed).is_empty()
 }
 
 /// The `(continuous, factor)` operand indices of a two-variable `fs`/`sz`/`re`
@@ -2643,7 +1813,7 @@ pub fn resolve_smooth_type_name(
             // Mixed periodic Euclidean radial kernels are not separable on the
             // cylinder. Use a tensor product with a cyclic margin so s(theta,h)
             // honors seam continuity while preserving the formula-level s(...).
-            SmoothKind::S if smooth_options_declare_periodic(options) => "tensor".to_string(),
+            SmoothKind::S if declares_a_wrap(options) => "tensor".to_string(),
             SmoothKind::S => "tps".to_string(),
         })
 }
@@ -3024,7 +2194,7 @@ pub(crate) fn build_smooth_basis(
         // `SmoothBasisSpec::BSpline1D { PeriodicUniform }`.
         "cyclic" => {
             if options.contains_key("domain") {
-                return Err(periodic_domain_error());
+                return Err(DOMAIN_ON_A_WRAP.to_string());
             }
             validate_known_options("cyclic", options, CYCLIC_SMOOTH_OPTION_KEYS)?;
             if cols.len() != 1 {
@@ -3056,50 +2226,10 @@ pub(crate) fn build_smooth_basis(
                     degree + 1
                 ));
             }
-            // The cyclic arm is periodic on its single axis by construction, so
-            // resolve the period exactly the way the `s()`/`ps` arm does: honour
-            // `period=`/`periods=` first (with `origin=` setting the domain
-            // start), and fall back to the `period_start`/`period_end` endpoint
-            // form only when `period=` is absent. Previously this arm jumped
-            // straight to `parse_periodic_domain_1d`, so a `period=<v>`
-            // declaration was silently dropped and the smooth wrapped at the
-            // data range (#816). All three helpers route through
-            // `parse_numeric_expr`, so `period=2*pi` and `period_end=2*pi` parse
-            // identically (#815).
-            let periodic_axes = [true];
-            let periods = parse_periods(options, &periodic_axes)?;
-            let origins = parse_period_origins(options, &periodic_axes)?;
-            // Distinguish a *cyclic basis selector* (`bs='cyclic'`,
-            // this whole arm) from a generic B-spline forced periodic by a
-            // `periodic=`/`boundary=` flag (the `ps`/`bspline` arm). Only the
-            // latter carries the sample-dependent off-by-ε seam that #1771's
-            // guard in `parse_periodic_domain_1d` requires an explicit period
-            // to avoid. A bare `s(x, bs='cyclic')` opts INTO cyclic
-            // semantics — the wrap IS the observed data range — exactly like
-            // the tensor cyclic-margin fallback (`te(x, z, bs=c('cyclic','cyclic'))`). The
-            // cyclic arm was left routing through the now-strict helper when
-            // #1771 tightened it, so a bare cyclic smooth hard-errored with
-            // "periodic B-spline smooth requires an explicit period" even
-            // though its period is well-defined. Honor `period=`/`periods=`
-            // first, then the half-open `period_start`/`period_end` endpoint
-            // form, and only otherwise wrap at the observed `[min, max]` span.
-            let has_endpoint_decl = ["period_start", "start", "period_end", "end"]
-                .iter()
-                .any(|key| options.contains_key(*key));
-            let (domain_start, period) = if let Some(p) = periods[0] {
-                (origins[0].unwrap_or(minv), p)
-            } else if has_endpoint_decl {
-                parse_periodic_domain_1d(options, minv, maxv)?
-            } else {
-                let span = maxv - minv;
-                if !(span.is_finite() && span > 0.0) {
-                    return Err(format!(
-                        "cyclic smooth requires a positive observed data range to derive \
-                         its period, got [{minv}, {maxv}]"
-                    ));
-                }
-                (origins[0].unwrap_or(minv), span)
-            };
+            let (domain_start, period) = parse_wraps(options, vars, &[true])?
+                .remove(0)
+                .unwrap_or_default()
+                .or_observed((minv, maxv))?;
             // This arm is periodic by construction, so its structural default is
             // the ordinary sum-to-zero centering (the cyclic penalty leaves the
             // constant direction unpenalized). An explicit `identifiability=`
@@ -3159,15 +2289,11 @@ pub(crate) fn build_smooth_basis(
             let default_internal = provisioned_internal_knots_for_column(ds.values.column(c));
             let (mut n_knots, inferred, mut effective_degree) =
                 parse_ps_internal_knots(options, degree, default_internal)?;
-            let periodic_axes = parse_periodic_axes(options, 1).map_err(|e| e.to_string())?;
-            // Every period/origin declaration this arm accepts is read only
-            // inside the `periodic_axes[0]` branch below, so one that leaves the
-            // axis aperiodic would be silently discarded (#2781).
-            reject_unconsumable_period_declaration(validation_name, options, &periodic_axes)?;
+            let wrap = parse_wraps(options, vars, &[false])?.remove(0);
             let domain = parse_smooth_domain(options, 1)?[0];
             if let Some(domain) = domain {
-                if periodic_axes[0] {
-                    return Err(periodic_domain_error());
+                if wrap.is_some() {
+                    return Err(DOMAIN_ON_A_WRAP.to_string());
                 }
                 check_data_inside_domain(domain, (minv, maxv), &vars[0])?;
             }
@@ -3175,7 +2301,7 @@ pub(crate) fn build_smooth_basis(
             // surface the per-axis degree reduction as a config error when the
             // user explicitly asked for a periodic-but-too-small basis. The
             // non-periodic path silently degrades degree to match mgcv.
-            if periodic_axes[0] && effective_degree != degree {
+            if wrap.is_some() && effective_degree != degree {
                 return Err(TermBuilderError::invalid_option(format!(
                     "periodic smooth: k={} too small for degree {}; expected k >= {}",
                     effective_degree + 1,
@@ -3186,18 +2312,13 @@ pub(crate) fn build_smooth_basis(
             }
             let unique = unique_count_column(ds.values.column(c));
             let degree_before_support_cap = effective_degree;
-            if inferred && !periodic_axes[0] && unique >= 2 {
+            if inferred && wrap.is_none() && unique >= 2 {
                 let (capped_knots, capped_degree) =
                     support_capped_bspline_dimension(n_knots, effective_degree, unique);
                 n_knots = capped_knots;
                 effective_degree = capped_degree;
             }
-            let boundary_conditions =
-                if periodic_axes[0] && bspline_boundary_declares_periodic_axis(options) {
-                    BSplineBoundaryConditions::default()
-                } else {
-                    parse_bspline_boundary_conditions(options).map_err(|e| e.to_string())?
-                };
+            let boundary_conditions = parse_endpoint_conditions(options)?;
             // An anchored endpoint (one *or* both sides) is already the model's
             // level-setting gauge: term-design construction suppresses the
             // global intercept so the fitted function itself, rather than only a
@@ -3222,30 +2343,18 @@ pub(crate) fn build_smooth_basis(
                 structural_identifiability,
                 BSplineIdentifiabilityContext {
                     has_anchor: boundary_conditions.has_anchor(),
-                    periodic: periodic_axes[0],
-                    natural_cubic_regression: !periodic_axes[0] && type_opt == "cr",
+                    periodic: wrap.is_some(),
+                    natural_cubic_regression: wrap.is_none() && type_opt == "cr",
                 },
             )?;
-            let periods = parse_periods(options, &periodic_axes).map_err(|e| e.to_string())?;
-            let origins =
-                parse_period_origins(options, &periodic_axes).map_err(|e| e.to_string())?;
-            let (knotspec, boundary) = if periodic_axes[0] {
+            let (knotspec, boundary) = if let Some(wrap) = wrap {
                 if !boundary_conditions.is_free() {
                     return Err(TermBuilderError::incompatible_config(
                         "periodic B-splines cannot also declare endpoint boundary conditions",
                     )
                     .to_string());
                 }
-                // `parse_ps_internal_knots` reads a `knots=[...]` list as "no
-                // count", leaving the list for `resolve_nonperiodic_bspline_knotspec`.
-                // This branch never reaches that resolver: a periodic basis is a
-                // uniform cyclic grid (`cyclic_uniform_knot_vector`) and cannot
-                // take arbitrary interior positions. Without this refusal the
-                // list was dropped and the default adaptive basis was fitted.
-                // `knot_placement=` is refused for the same reason: the grid
-                // is uniform by construction, so the option was accepted and
-                // never read.
-                if knots_option_is_list(options) {
+                if explicit_knots(options).is_some() {
                     return Err(TermBuilderError::incompatible_config(
                         "periodic B-spline smooth: explicit knots=[...] positions are not \
                          supported on a periodic axis, whose knots are a uniform cyclic grid; \
@@ -3260,25 +2369,16 @@ pub(crate) fn build_smooth_basis(
                     )
                     .to_string());
                 }
-                {
-                    let (domain_start, p_value) = if let Some(period) = periods[0] {
-                        (origins[0].unwrap_or(minv), period)
-                    } else {
-                        parse_periodic_domain_1d(options, minv, maxv).map_err(|e| e.to_string())?
-                    };
-                    let domain_end = domain_start + p_value;
-                    (
-                        BSplineKnotSpec::PeriodicUniform {
-                            data_range: (domain_start, domain_end),
-                            num_basis: n_knots + effective_degree + 1,
-                            adaptive: inferred,
-                        },
-                        OneDimensionalBoundary::Cyclic {
-                            start: domain_start,
-                            end: domain_end,
-                        },
-                    )
-                }
+                let (start, period) = wrap.declared(minv, &vars[0])?;
+                let end = start + period;
+                (
+                    BSplineKnotSpec::PeriodicUniform {
+                        data_range: (start, end),
+                        num_basis: n_knots + effective_degree + 1,
+                        adaptive: inferred,
+                    },
+                    OneDimensionalBoundary::Cyclic { start, end },
+                )
             } else if type_opt == "cr" {
                 // `bs="cr"`: a natural cubic regression spline whose
                 // basis is indexed by `k` values at quantile-placed knots (#1074),
@@ -3343,7 +2443,7 @@ pub(crate) fn build_smooth_basis(
                 }
                 let explicit_value_knots = match parse_explicit_internal_knots(options)? {
                     Some(positions) => {
-                        if option_usize_any(options, &["k"])?.is_some() {
+                        if option_usize(options, "k")?.is_some() {
                             return Err(TermBuilderError::incompatible_config(
                                 "cr smooth: specify either explicit knots=[...] positions or \
                                  k=<basis_dim> (not both); the basis size is fixed by the knots",
@@ -3389,7 +2489,7 @@ pub(crate) fn build_smooth_basis(
                         )?,
                     }
                 };
-                (knotspec, parse_cyclic_boundary(options, minv, maxv)?)
+                (knotspec, OneDimensionalBoundary::Open)
             } else {
                 (
                     resolve_nonperiodic_bspline_knotspec(
@@ -3401,7 +2501,7 @@ pub(crate) fn build_smooth_basis(
                         n_knots,
                         inferred,
                     )?,
-                    parse_cyclic_boundary(options, minv, maxv)?,
+                    OneDimensionalBoundary::Open,
                 )
             };
             // Both cubic-regression spellings recover unsupported null-space
@@ -3477,14 +2577,7 @@ pub(crate) fn build_smooth_basis(
                 )
                 .to_string());
             }
-            let periodic = parse_periodic_axes_option(options, cols.len())?;
-            reject_unconsumable_radial_period_declaration(
-                "thinplate",
-                options,
-                cols.len(),
-                periodic.as_deref(),
-                false,
-            )?;
+            let periodic = parse_radial_periods(options, vars, cols, ds)?;
             Ok(SmoothBasisSpec::ThinPlate {
                 feature_cols: cols.to_vec(),
                 spec: ThinPlateBasisSpec {
@@ -3515,21 +2608,10 @@ pub(crate) fn build_smooth_basis(
                     cols.len()
                 ));
             }
-            let radians = option_bool(options, "radians")?.unwrap_or_else(|| {
-                options
-                    .get("units")
-                    .map(|u| u.eq_ignore_ascii_case("radian") || u.eq_ignore_ascii_case("radians"))
-                    .unwrap_or(false)
-            });
-            // An explicit `degree`/`l`/`max_degree` names a spherical-harmonic
-            // truncation, so with no explicit kernel/method it selects the
-            // Harmonic construction (the Wahba kernel ignores `degree` and would
-            // silently emit a 1-column kernel design). An explicit kernel/method
-            // still wins.
-            let degree_requested = options.contains_key("degree")
-                || options.contains_key("l")
-                || options.contains_key("max_degree")
-                || options.contains_key("max-degree");
+            let radians = option_bool(options, "radians")?.unwrap_or(false);
+            // `max_degree=` is the truncation of the spherical harmonics, so it
+            // selects them unless `method=` says otherwise.
+            let degree_requested = options.contains_key("max_degree");
             let kernel = options
                 .get("method")
                 .map(|raw| strip_quotes(raw).trim().to_ascii_lowercase())
@@ -3565,13 +2647,13 @@ pub(crate) fn build_smooth_basis(
             // `m = 1` kernel is log-singular at coincidence, so it has no Gram
             // diagonal and the basis builder refuses it (#2475). Before this
             // option the refusal named a remedy no formula could reach.
-            let wahba_kernel = match option_usize_any(options, &["lmax", "l_max", "l-max"])? {
+            let wahba_kernel = match option_usize(options, "lmax")? {
                 None => wahba_kernel,
                 Some(_) if matches!(method, SphereMethod::Harmonic) => {
                     return Err(
                         "sphere smooth: lmax= states the truncation of a Wahba reproducing kernel \
-                         and does not apply to method=harmonic; use degree=/max_degree= to set the \
-                         harmonic degree"
+                         and does not apply to method=harmonic; use max_degree= to set the harmonic \
+                         degree"
                             .to_string(),
                     );
                 }
@@ -3595,13 +2677,13 @@ pub(crate) fn build_smooth_basis(
             let mut adaptive_degree = false;
             let max_degree = if matches!(method, SphereMethod::Harmonic) {
                 let explicit_degree =
-                    match option_usize_any(options, &["degree", "l", "max_degree", "max-degree"])? {
+                    match option_usize(options, "max_degree")? {
                         Some(degree) => Some(degree),
                         None => option_usize(options, "centers")?,
                     };
                 let degree = match explicit_degree {
                     Some(degree) => degree,
-                    None => match option_usize_any(options, &["k"])? {
+                    None => match option_usize(options, "k")? {
                         // The least degree whose harmonic span `L(L + 2)` holds
                         // the requested dimension.
                         Some(k) => (1usize..)
@@ -3614,7 +2696,7 @@ pub(crate) fn build_smooth_basis(
                     },
                 };
                 if degree == 0 {
-                    return Err("sphere smooth requires degree/max_degree >= 1".to_string());
+                    return Err("sphere smooth requires max_degree >= 1".to_string());
                 }
                 if degree > SPHERICAL_HARMONIC_MAX_DEGREE {
                     return Err(format!(
@@ -3875,14 +2957,7 @@ pub(crate) fn build_smooth_basis(
             } else {
                 None
             };
-            let periodic = parse_periodic_axes_option(options, cols.len())?;
-            reject_unconsumable_radial_period_declaration(
-                "matern",
-                options,
-                cols.len(),
-                periodic.as_deref(),
-                false,
-            )?;
+            let periodic = parse_radial_periods(options, vars, cols, ds)?;
             Ok(SmoothBasisSpec::Matern {
                 feature_cols: cols.to_vec(),
                 spec: MaternBasisSpec {
@@ -4096,42 +3171,8 @@ pub(crate) fn build_smooth_basis(
             // accuracy gain (gam#1718). Lower-order Hilbert-scale penalties remain
             // available to callers that construct an explicit DuchonBasisSpec.
             let operator_penalties = DuchonOperatorPenaltySpec::all_disabled();
-            // For a 1-D periodic Duchon with no EXPLICIT period, anchor the wrap
-            // to the covariate DATA range rather than letting the basis builder
-            // derive it from the (k-subsampled) center span. The center span is a
-            // strict subset of the data and undershoots the true period, seaming
-            // the curve (f(0) ≠ f(2π)); the data range is the caller's actual
-            // domain. Honors any explicit `period=` (parse_periodic_axes_option
-            // already threaded it) and leaves multi-D / non-periodic untouched.
-            let mut periodic = parse_periodic_axes_option(options, cols.len())?;
-            if cols.len() == 1
-                && let Some(axes) = periodic.as_mut()
-                && axes.len() == 1
-                && axes[0].is_none()
-            {
-                let (minv, maxv) = col_minmax(ds.values.column(cols[0]))?;
-                if maxv > minv {
-                    axes[0] = Some(maxv - minv);
-                }
-            }
-            let boundary = if cols.len() == 1 {
-                let c = cols[0];
-                let (minv, maxv) = col_minmax(ds.values.column(c))?;
-                parse_cyclic_boundary(options, minv, maxv)?
-            } else {
-                OneDimensionalBoundary::Open
-            };
-            let is_periodic = periodic
-                .as_ref()
-                .is_some_and(|axes| axes.iter().any(Option::is_some))
-                || matches!(boundary, OneDimensionalBoundary::Cyclic { .. });
-            reject_unconsumable_radial_period_declaration(
-                "duchon",
-                options,
-                cols.len(),
-                periodic.as_deref(),
-                matches!(boundary, OneDimensionalBoundary::Cyclic { .. }),
-            )?;
+            let periodic = parse_radial_periods(options, vars, cols, ds)?;
+            let is_periodic = periodic.is_some();
             if spectral_rank.is_some() && is_periodic {
                 return Err(TermBuilderError::incompatible_config(
                     "Duchon spectral rank is defined for the scale-free open-domain kernel, \
@@ -4174,108 +3215,64 @@ pub(crate) fn build_smooth_basis(
                         .map_err(|e| e.to_string())?,
                     aniso_log_scales,
                     operator_penalties,
-                    boundary,
+                    boundary: OneDimensionalBoundary::Open,
                     radial_reparam: None,
                 },
                 input_scale: None,
             })
         }
-        "tensor" | "te" | "ti" | "t2" => {
+        "tensor" => {
+            if options.contains_key("bc") {
+                return Err(TermBuilderError::invalid_option(
+                    "a tensor smooth has no end conditions; a margin that wraps takes a period, \
+                     e.g. period=[2*pi, none]",
+                )
+                .to_string());
+            }
             validate_known_options("tensor", options, TENSOR_SMOOTH_OPTION_KEYS)?;
-            if cols.len() < 2 {
-                return Err(TermBuilderError::incompatible_config(format!(
-                    "tensor smooth expects at least 2 variables, got {}",
-                    cols.len()
-                ))
-                .to_string());
-            }
             let dim = cols.len();
-
-            // Tensor-product contract (#1082). `te(x1, x2, ...)` ALWAYS builds a
-            // genuine anisotropic tensor product of per-margin bases (the arm
-            // below), exactly as mgcv's `te()` does — one smoothing parameter per
-            // margin, a marginal-Kronecker-sum penalty, and a separate default
-            // function-space ridge on the joint polynomial null space. A margin
-            // vector `bs=c('tps','tps')` requests a thin-plate FUNCTION SPACE per
-            // axis; the tensor realizes each axis as a 1-D penalized B-spline
-            // margin spanning that same per-axis space (tp/ps/cr/bs/cc all share
-            // it). We deliberately do NOT silently swap the requested tensor for a
-            // single multi-D ISOTROPIC thin-plate radial smooth (`s(x,y,bs='tps')`):
-            // that is a different model — one isotropic smoothing parameter, no
-            // per-margin anisotropy — and substituting it while the user wrote a
-            // tensor formula is dishonest. A user who genuinely wants the isotropic
-            // radial smooth asks for it directly with `s(x1, x2, bs='tps')`.
-            // Per-margin basis vector (`bs=c('tps','tps')` / `bs=['ps','cr']`):
-            // validate each requested margin is a penalized-spline basis that
-            // the tensor product realizes as a 1-D B-spline margin. mgcv's
-            // `tp`/`ps`/`cr`/`bs`/`cc` margins are all penalized splines over
-            // the same per-axis function space, so a B-spline margin recovers
-            // the same tensor smoothing space; genuinely different margin kinds
-            // (e.g. adaptive `ad`, random `re`) are rejected loudly rather than
-            // silently substituted.
-            // A scalar `bs=cr` is the same request broadcast to every margin, so
-            // it is validated the same way.
-            if let Some(raw) = options.get("bs") {
-                let per_margin = if bs_selector_is_vector(raw) {
-                    parse_option_list(raw)
-                } else {
-                    let scalar = raw.trim().trim_matches('"').trim_matches('\'');
-                    vec![scalar.to_ascii_lowercase(); dim]
-                };
-                if per_margin.len() != dim {
-                    return Err(TermBuilderError::invalid_option(format!(
-                        "tensor smooth per-margin bs vector has {} entries but the smooth has {} margins",
-                        per_margin.len(),
-                        dim
-                    ))
-                    .to_string());
-                }
-                for (axis, margin_bs) in per_margin.iter().enumerate() {
-                    if !tensor_margin_bs_is_supported(margin_bs) {
-                        return Err(TermBuilderError::unsupported_feature(format!(
-                            "tensor smooth margin {axis} basis '{margin_bs}' is not a supported penalized-spline margin; \
-                             tensor margins accept tps/ps/bs/bspline/cr/cyclic"
-                        ))
-                        .to_string());
-                    }
-                }
-            }
-            // Validate the boundary tokens BEFORE the axis resolver reads them,
-            // so a malformed list is refused by name rather than silently
-            // failing the resolver's length guard.
-            validate_tensor_boundary_tokens(options, dim)?;
-            let periodic_axes = parse_tensor_periodic_axes(options, dim)?;
-            reject_unconsumable_period_declaration("tensor", options, &periodic_axes)?;
-            // The half-open endpoint spelling names a single axis's domain and
-            // has no per-margin form, so the tensor arm never reads it — it went
-            // in through `validate_known_options` and straight out again (#2781).
-            if let Some(key) = PERIOD_ENDPOINT_OPTION_KEYS
-                .iter()
-                .find(|key| options.contains_key(**key))
-            {
-                return Err(TermBuilderError::invalid_option(format!(
-                    "te(): `{key}=` declares one axis's periodic domain and has no per-margin \
-                     form; on a tensor smooth give periods=[...] (with origins=[...] for the \
-                     domain start), which name their margin"
+            if dim < 2 {
+                return Err(TermBuilderError::incompatible_config(format!(
+                    "tensor smooth expects at least 2 variables, got {dim}"
                 ))
                 .to_string());
             }
-            let periods_opt = parse_periods(options, &periodic_axes)?;
-            let origins_opt = parse_period_origins(options, &periodic_axes)?;
-            // Per-margin `degree=` / `penalty_order=`. Both keep the caller's
-            // request as `Option` rather than collapsing it onto the default
-            // immediately: the cr-margin routing below has to know whether the
-            // default was ASKED FOR or merely not overridden (#2782).
-            let requested_degrees = parse_tensor_per_axis_usize(options, "degree", dim)?;
-            let requested_penalty_orders =
-                parse_tensor_per_axis_usize(options, "penalty_order", dim)?;
-            let axis_degree = |axis: usize| -> usize {
-                requested_degrees[axis].unwrap_or(DEFAULT_BSPLINE_DEGREE)
+            // A tensor product has one smoothing parameter per margin. `bs=` only
+            // names the margin bases: `te(x1, x2, bs=tps)` is never swapped for the
+            // isotropic thin-plate smooth of `(x1, x2)`, which is another model and
+            // is written `s(x1, x2, bs=tps)` (#1082).
+            let margin_bs = parse_per_margin(options, "bs", dim, |name| {
+                let name = name.to_ascii_lowercase();
+                if tensor_margin_bs_is_supported(&name) {
+                    Ok(name)
+                } else {
+                    Err(format!(
+                        "'{name}' is not a penalized-spline margin; use tps, ps, bs, bspline, cr \
+                         or cyclic"
+                    ))
+                }
+            })?;
+            let cyclic: Vec<bool> =
+                margin_bs.iter().map(|bs| bs.as_deref() == Some("cyclic")).collect();
+            let wraps = parse_wraps(options, vars, &cyclic)?;
+            // Both stay `None` where the formula says nothing: only then may a
+            // margin be a cubic regression spline, which is cubic with a
+            // second-derivative penalty by definition (#2782).
+            let whole_number = |entry: &str| {
+                entry
+                    .parse::<usize>()
+                    .map_err(|err| format!("'{entry}' is not a non-negative integer ({err})"))
             };
-            for axis in 0..dim {
-                validate_spline_degree(&format!("degree[{axis}]"), axis_degree(axis))?;
-            }
-            let (k_list, k_inferred) = parse_tensor_k_list(options, cols, ds, sizing_rows)?;
+            let requested_degrees = parse_per_margin(options, "degree", dim, whole_number)?;
+            let requested_penalty_orders =
+                parse_per_margin(options, "penalty_order", dim, whole_number)?;
+            let requested_k = parse_per_margin(options, "k", dim, whole_number)?;
+            let k_inferred = requested_k.iter().all(Option::is_none);
+            let k_list: Vec<usize> = heuristic_tensor_margin_knots(cols, ds, sizing_rows)
+                .into_iter()
+                .zip(&requested_k)
+                .map(|(default, requested)| requested.unwrap_or(default))
+                .collect();
             if k_inferred {
                 inference_notes.inform(format!(
                     "Automatically set per-margin basis sizes {:?} for tensor smooth '{}' \
@@ -4287,106 +3284,41 @@ pub(crate) fn build_smooth_basis(
                     vars.join(",")
                 ));
             }
-            // Per-axis requested marginal basis family. mgcv's `te()`/`ti()`
-            // default marginal basis is the cubic regression spline (`cr`), and
-            // the te_3d quality gap (#1074) is precisely the marginal-basis
-            // resolution at small `k`: a `cr` margin places k value-knots at
-            // data quantiles (finer interior resolution under natural boundary
-            // constraints) where the cubic B-spline margin has only
-            // `k-degree-1` interior knots. Resolve each axis to either an
-            // explicit per-margin `bs` (vector `bs=c('cr','ps')`), a single
-            // scalar `bs`, or the unset default — and route
-            // `cr`/`cs`/unset/`tp`/`tps` margins through the natural cubic
-            // regression builder (`NaturalCubicRegression` knotspec), keeping
-            // explicit `ps`/`bs`/`bspline` on the B-spline margin.
-            let per_axis_bs: Vec<Option<String>> =
-                match options.get("bs") {
-                    Some(raw) if bs_selector_is_vector(raw) => {
-                        let list = parse_option_list(raw);
-                        (0..dim).map(|a| list.get(a).cloned()).collect()
-                    }
-                    Some(raw) => {
-                        let scalar = raw
-                            .trim()
-                            .trim_matches('"')
-                            .trim_matches('\'')
-                            .to_ascii_lowercase();
-                        vec![Some(scalar); dim]
-                    }
-                    None => vec![None; dim],
-                };
-            // A margin is realized as a natural cubic regression spline when it
-            // is unset (the default margin), an explicit `cr`, or `tps` (same
-            // per-axis penalized-spline space). Explicit
-            // B-spline-family margins (`ps`/`bs`/`bspline`/`p-spline`) keep the
-            // open B-spline margin.
-            let margin_wants_cr = |bs: &Option<String>| -> bool {
-                matches!(
-                    bs.as_deref(),
-                    None | Some("cr") | Some("tps")
-                )
-            };
             let requested_knot_placement = explicit_knot_placement(options)?;
             let domains = parse_smooth_domain(options, dim)?;
             let mut margins: Vec<BSplineBasisSpec> = Vec::with_capacity(dim);
             let mut emitted_periods: Vec<Option<f64>> = Vec::with_capacity(dim);
             for axis in 0..dim {
+                let in_margin = |e: String| format!("tensor margin {axis}: {e}");
                 let c = cols[axis];
-                let (data_min, data_max) = col_minmax(ds.values.column(c))?;
+                let data_range = col_minmax(ds.values.column(c))?;
                 let domain = domains[axis];
                 if let Some(domain) = domain {
-                    if periodic_axes[axis] {
-                        return Err(format!("tensor margin {axis}: {}", periodic_domain_error()));
+                    if wraps[axis].is_some() {
+                        return Err(in_margin(DOMAIN_ON_A_WRAP.to_string()));
                     }
-                    check_data_inside_domain(domain, (data_min, data_max), &vars[axis])
-                        .map_err(|e| format!("tensor margin {axis}: {e}"))?;
+                    check_data_inside_domain(domain, data_range, &vars[axis]).map_err(in_margin)?;
                 }
-                // mgcv reduces a tensor margin's basis dimension to what its data
-                // can support: a cr or B-spline margin cannot place more value
-                // knots / basis functions than there are DISTINCT covariate
-                // values on that axis. Without this cap an explicit `k` on a
-                // low-cardinality margin — e.g. the binary `badh ∈ {0,1}` in
-                // `te(age, badh, k=5)` — hard-failed in `select_cr_knots` ("cubic
-                // regression spline with k=5 requires at least 5 distinct values,
-                // got 2") instead of degrading to the 2-function (linear) margin
-                // mgcv builds there. The auto-`k` path already caps per margin by the
-                // column's distinct values; mirror that for explicit `k`.
-                // The cap propagates correctly: every per-axis quantity below
-                // (effective degree, knot set, penalty order) is derived from
-                // `k_axis`, and the marginal basis size is read from the resulting
-                // knot spec — never from `k_list`. Floor at 2 so a margin still
-                // carries at least a linear basis (tensor margins require k >= 2).
+                // A margin cannot carry more functions than its column has distinct
+                // values, so a binary margin of `te(age, flag, k=5)` is linear.
                 let k_requested = k_list[axis];
-                let n_distinct_axis = unique_count_column(ds.values.column(c));
-                let k_axis = k_requested.min(n_distinct_axis).max(2);
-                if k_axis < k_requested {
-                    log::debug!(
-                        "tensor smooth: margin axis {axis} requested k={k_requested}, but the \
-                         covariate has only {n_distinct_axis} distinct value(s); reducing this \
-                         margin to k={k_axis} (data-support cap on the per-axis basis)."
-                    );
-                }
-                // Per-axis effective spline degree. The B-spline basis with `k`
-                // functions is well-defined for any `degree <= k - 1`; mgcv's
-                // `te(...)` exploits this so a binary tensor margin
-                // (`k=2` → linear basis) or a ternary margin (`k=3` → quadratic)
-                // can coexist with a smoother continuous margin under one
-                // shared `degree=` request. We mirror that: if the caller
-                // explicitly asks for `k < degree + 1`, drop the degree on
-                // THAT axis only to the largest feasible spline, and track the
-                // penalty order so the marginal derivative penalty `∫(f^(m))²`
-                // stays well-defined (`m ≤ degree`). Apply the same
-                // per-margin degree shrinkage to periodic tensor margins too:
-                // a cyclic marginal basis with k=3 cannot be cubic, but it is
-                // still a valid lower-degree cyclic margin with dimension k,
-                // matching mgcv's small-k tensor-margin behavior.
-                if k_axis < 2 {
+                if k_requested < 2 {
                     return Err(TermBuilderError::invalid_option(format!(
-                        "tensor smooth: k[{axis}]={k_axis} too small; tensor margins require k >= 2"
+                        "tensor smooth: k[{axis}]={k_requested} too small; tensor margins require k >= 2"
                     ))
                     .to_string());
                 }
-                let degree = axis_degree(axis);
+                let k_axis = k_requested.min(unique_count_column(ds.values.column(c))).max(2);
+                if k_axis < k_requested {
+                    log::debug!(
+                        "tensor margin {axis}: k={k_requested} reduced to the column's {k_axis} \
+                         distinct values"
+                    );
+                }
+                // `k` functions hold a spline of degree at most `k - 1`, so a small
+                // margin drops its own degree and leaves the others alone.
+                let degree = requested_degrees[axis].unwrap_or(DEFAULT_BSPLINE_DEGREE);
+                validate_spline_degree(&format!("degree[{axis}]"), degree)?;
                 let effective_degree = degree.min(k_axis - 1);
                 let effective_penalty_order = resolve_spline_penalty_order(
                     requested_penalty_orders[axis],
@@ -4396,104 +3328,44 @@ pub(crate) fn build_smooth_basis(
                         k: k_axis,
                     }),
                 )
-                .map_err(|e| format!("tensor margin {axis}: {e}"))?;
-                // A `cyclic` per-margin basis declares periodicity without
-                // necessarily supplying a `period=`; it wraps at the
-                // covariate's observed data range. Mirror the 1-D cyclic
-                // fallback (`parse_periodic_domain_1d`) here so a bare
-                // `te(x, z, bs=c('cyclic','cyclic'))` wraps each margin on its
-                // own [min, max] span instead of hard-erroring (#1752).
-                let margin_is_cc = per_axis_bs[axis].as_deref() == Some("cyclic");
-                let (knotspec, boundary, axis_period) = if periodic_axes[axis] {
-                    // A `cyclic` per-margin basis declares periodicity
-                    // without necessarily supplying a `period=`; in that case wrap
-                    // at the covariate's observed [min, max] span, mirroring the
-                    // 1-D cyclic fallback (`parse_periodic_domain_1d`) so a bare
-                    // `te(x, z, bs=c('cyclic','cyclic'))` wraps each margin on its own
-                    // range instead of hard-erroring (#1752). An axis made
-                    // periodic by an explicit `periodic=`/`boundary=` selector
-                    // (not a cyclic margin basis) still requires an explicit
-                    // `period=`: a data-derived period there is a sample-dependent
-                    // off-by-ε seam and is not inferred.
-                    let (domain_start, period_value) = match periods_opt[axis] {
-                        Some(period_value) => {
-                            if !period_value.is_finite() || period_value <= 0.0 {
-                                return Err(format!(
-                                    "tensor smooth axis {axis}: period must be a positive finite value, got {period_value}"
-                                ));
-                            }
-                            (origins_opt[axis].unwrap_or(data_min), period_value)
-                        }
-                        None if margin_is_cc => {
-                            let span = data_max - data_min;
-                            if !span.is_finite() || span <= 0.0 {
-                                return Err(format!(
-                                    "tensor smooth axis {axis}: cyclic margin requires a positive \
-                                     observed data range to derive its period, got [{data_min}, {data_max}]"
-                                ));
-                            }
-                            (origins_opt[axis].unwrap_or(data_min), span)
-                        }
-                        None => {
-                            return Err(format!(
-                                "tensor smooth axis {axis} is periodic but requires an explicit \
-                                 period: pass period=<value> (scalar) or period=[..., <value>, ...]. \
-                                 Deriving the period from the observed data range is sample-dependent \
-                                 (off-by-ε seam), so it is not inferred."
-                            ));
-                        }
-                    };
-                    let domain_end = domain_start + period_value;
+                .map_err(in_margin)?;
+                let cubic_regression =
+                    matches!(margin_bs[axis].as_deref(), None | Some("cr") | Some("tps"))
+                        && requested_knot_placement.is_none()
+                        && requested_degrees[axis].is_none_or(|d| d == CR_MARGIN_DEGREE)
+                        && requested_penalty_orders[axis]
+                            .is_none_or(|m| m == CR_MARGIN_PENALTY_ORDER)
+                        && k_axis >= CR_MIN_KNOTS;
+                let (knotspec, boundary, axis_period) = if let Some(wrap) = wraps[axis] {
+                    let (start, period) = if cyclic[axis] {
+                        wrap.or_observed(data_range)
+                    } else {
+                        wrap.declared(data_range.0, &vars[axis])
+                    }
+                    .map_err(in_margin)?;
+                    let end = start + period;
                     (
                         BSplineKnotSpec::PeriodicUniform {
-                            data_range: (domain_start, domain_end),
+                            data_range: (start, end),
                             num_basis: k_axis,
                             // A tensor margin is never refined on its own.
                             adaptive: false,
                         },
-                        OneDimensionalBoundary::Cyclic {
-                            start: domain_start,
-                            end: domain_end,
-                        },
-                        Some(period_value),
+                        OneDimensionalBoundary::Cyclic { start, end },
+                        Some(period),
                     )
-                } else if margin_wants_cr(&per_axis_bs[axis])
-                    && requested_knot_placement.is_none()
-                    && requested_degrees[axis].is_none_or(|d| d == CR_MARGIN_DEGREE)
-                    && requested_penalty_orders[axis].is_none_or(|m| m == CR_MARGIN_PENALTY_ORDER)
-                    && k_axis >= 3
-                {
-                    // mgcv `te()`/`ti()` default cr margin: place exactly
-                    // `k_axis` Lancaster–Salkauskas value-knots at data
-                    // quantiles. The cr basis dimension equals the knot count,
-                    // so this reproduces the requested per-margin `k` directly.
-                    // A natural cubic regression spline needs at least 3 knots
-                    // (one interior); a `k_axis < 3` margin (e.g. a binary
-                    // tensor axis requesting a linear margin) falls through to
-                    // the B-spline branch below, exactly as before #1074 — mgcv
-                    // likewise does not build a `cr` margin below k=3. An
-                    // explicit `knot_placement=quantile` also falls through:
-                    // that option selects the generated B-spline knot strategy
-                    // represented by `Automatic { Quantile }`, whereas the cr
-                    // margin has already materialized its quantile value-knots.
-                    let cr_knots = crate::basis::select_cr_knots(ds.values.column(c), k_axis)
+                } else if cubic_regression {
+                    // The basis dimension of a cubic regression spline is its number
+                    // of value-knots, placed at the column's quantiles (#1074).
+                    let knots = crate::basis::select_cr_knots(ds.values.column(c), k_axis)
                         .map_err(|e| e.to_string())?;
-                    let mut knotspec = BSplineKnotSpec::NaturalCubicRegression { knots: cr_knots };
+                    let mut knotspec = BSplineKnotSpec::NaturalCubicRegression { knots };
                     widen_cr_knots_to_domain(&mut knotspec, domain);
                     (knotspec, OneDimensionalBoundary::Open, None)
                 } else {
-                    // `num_internal_knots = k - effective_degree - 1` is the
-                    // only count that realises the requested per-margin basis
-                    // size: a clamped degree-`d` B-spline with `m` internal
-                    // knots has exactly `m + d + 1` functions, and zero
-                    // internal knots (`k = degree + 1`, one polynomial piece)
-                    // is a valid margin. A legacy `.max(1)` floor on the
-                    // un-reduced path used to turn `k=4` into a five-function
-                    // cubic margin, so `k=4` and `k=5` built the same tensor.
-                    // `k_axis >= 2` and `effective_degree <= k_axis - 1`, so
-                    // this cannot underflow.
+                    // A degree-`d` B-spline on `m` internal knots has `m + d + 1`
+                    // functions, so this count gives exactly `k_axis` of them.
                     let num_internal_knots = k_axis - effective_degree - 1;
-                    // `knot_placement=` parses to uniform or quantile only.
                     let knotspec = if requested_knot_placement
                         == Some(crate::basis::BSplineKnotPlacement::Quantile)
                     {
@@ -4505,16 +3377,14 @@ pub(crate) fn build_smooth_basis(
                         )?
                     } else {
                         BSplineKnotSpec::Generate {
-                            data_range: domain.unwrap_or((data_min, data_max)),
+                            data_range: domain.unwrap_or(data_range),
                             num_internal_knots,
                         }
                     };
                     (knotspec, OneDimensionalBoundary::Open, None)
                 };
-                // Margins contribute only their roughness operators. The tensor
-                // builder constructs exactly one joint function-space null
-                // penalty, avoiding unused per-margin ridge candidates and
-                // duplicate λ coordinates.
+                // Margins contribute only their roughness operators: the tensor
+                // builder makes the one ridge on the joint null space.
                 margins.push(BSplineBasisSpec {
                     degree: effective_degree,
                     penalty_order: effective_penalty_order,
@@ -4572,18 +3442,7 @@ pub(crate) fn build_smooth_basis(
                     periods: periods_vec,
                     double_penalty: tensor_double_penalty,
                     identifiability: parse_tensor_identifiability(options, kind)?,
-                    // `t2` selects mgcv's separable (Wood, Scheipl & Faraway
-                    // 2013) decomposition. It can arrive either as the `t2(...)`
-                    // function form (`SmoothKind::T2`) or as a `type="t2"` /
-                    // `bs="t2"` option on an `s(...)`/`te(...)` term, in which
-                    // case `kind` is *not* `T2` but the resolved type string is
-                    // "t2". Keying only off `kind` silently aliased the option
-                    // form to `te`'s Kronecker-sum penalty (gam#1185); key off
-                    // the resolved type string as well so both routes build the
-                    // separable penalty.
-                    penalty_decomposition: if matches!(kind, SmoothKind::T2)
-                        || type_opt.as_str() == "t2"
-                    {
+                    penalty_decomposition: if matches!(kind, SmoothKind::T2) {
                         TensorBSplinePenaltyDecomposition::Separable
                     } else {
                         TensorBSplinePenaltyDecomposition::MarginalKroneckerSum
@@ -4610,7 +3469,7 @@ pub(crate) fn build_smooth_basis(
                 )
                 .to_string());
             };
-            let k = option_usize_any(options, &["k"])?
+            let k = option_usize(options, "k")?
                 .unwrap_or(0);
             let chunk_size = option_usize(options, "chunk_size")?.unwrap_or(DEFAULT_PCA_CHUNK_SIZE);
             Ok(SmoothBasisSpec::Pca {
@@ -5226,164 +4085,6 @@ pub(crate) fn pilot_cyclic_basis_dim(n: usize, degree: usize) -> usize {
 // Smooth option parsers
 // ---------------------------------------------------------------------------
 
-fn parse_endpoint_side(
-    value: &str,
-    context: &str,
-) -> Result<BSplineEndpointBoundaryCondition, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "none" | "open" | "unconstrained" | "free" => {
-            Ok(BSplineEndpointBoundaryCondition::Free)
-        }
-        "clamped" | "clamp" | "zero_derivative" | "zero-derivative" => {
-            Ok(BSplineEndpointBoundaryCondition::Clamped)
-        }
-        "anchored" | "anchor" | "zero" | "zero_value" | "zero-value" => {
-            Ok(BSplineEndpointBoundaryCondition::Anchored { value: 0.0 })
-        }
-        other => Err(format!(
-            "unsupported {context} boundary condition '{other}'; expected free, clamped, or anchored"
-        )),
-    }
-}
-
-fn boundary_anchor_value(
-    options: &BTreeMap<String, String>,
-    side: &str,
-    fallback: Option<f64>,
-) -> Result<Option<f64>, String> {
-    for key in [
-        format!("anchor_{side}"),
-        format!("{side}_anchor"),
-        format!("anchor-value-{side}"),
-    ] {
-        if let Some(value) = option_f64(options, &key)? {
-            return Ok(Some(value));
-        }
-    }
-    Ok(fallback)
-}
-
-fn apply_anchor_value(
-    cond: BSplineEndpointBoundaryCondition,
-    value: Option<f64>,
-) -> BSplineEndpointBoundaryCondition {
-    match cond {
-        BSplineEndpointBoundaryCondition::Anchored { .. } => {
-            BSplineEndpointBoundaryCondition::Anchored {
-                value: value.unwrap_or(0.0),
-            }
-        }
-        other => other,
-    }
-}
-
-fn parse_bspline_boundary_conditions(
-    options: &BTreeMap<String, String>,
-) -> Result<BSplineBoundaryConditions, String> {
-    let mut fallback_anchor = None;
-    for key in ["anchor", "anchor_value", "value"] {
-        if let Some(value) = option_f64(options, key)? {
-            fallback_anchor = Some(value);
-            break;
-        }
-    }
-    // `boundary` is whitelisted on this arm as the third spelling of `bc` /
-    // `boundary_conditions` and was read by NEITHER of the two functions that
-    // consume the option (`parse_periodic_axes` reads it, but only for the
-    // periodic tokens), so `s(x, boundary=clamped)` was accepted and inert
-    // (#2781's family). A periodic token never reaches here: the arm skips this
-    // function entirely once `bspline_boundary_declares_periodic_axis` fires.
-    let global_boundary_conditions = options
-        .get("boundary_conditions")
-        .or_else(|| options.get("bc"))
-        .or_else(|| options.get("boundary"));
-    let mut boundary_conditions = BSplineBoundaryConditions::default();
-
-    if let Some(raw_boundary_conditions) = global_boundary_conditions {
-        let cond = parse_endpoint_side(raw_boundary_conditions, "boundary_conditions")?;
-        let side = options
-            .get("side")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_else(|| "both".to_string());
-        match side.as_str() {
-            "both" | "all" | "endpoints" => {
-                boundary_conditions.left = cond;
-                boundary_conditions.right = cond;
-            }
-            "left" | "start" | "lower" => boundary_conditions.left = cond,
-            "right" | "end" | "upper" => boundary_conditions.right = cond,
-            other => {
-                return Err(format!(
-                    "unsupported B-spline boundary side '{other}'; expected left, right, or both"
-                ));
-            }
-        }
-    }
-
-    if let Some(raw) = options
-        .get("bc_left")
-        .or_else(|| options.get("left_bc"))
-        .or_else(|| options.get("bc_start"))
-        .or_else(|| options.get("start_bc"))
-    {
-        boundary_conditions.left = parse_endpoint_side(raw, "left endpoint")?;
-    }
-    if let Some(raw) = options
-        .get("bc_right")
-        .or_else(|| options.get("right_bc"))
-        .or_else(|| options.get("bc_end"))
-        .or_else(|| options.get("end_bc"))
-    {
-        boundary_conditions.right = parse_endpoint_side(raw, "right endpoint")?;
-    }
-
-    boundary_conditions.left = apply_anchor_value(
-        boundary_conditions.left,
-        boundary_anchor_value(options, "left", fallback_anchor)?,
-    );
-    boundary_conditions.right = apply_anchor_value(
-        boundary_conditions.right,
-        boundary_anchor_value(options, "right", fallback_anchor)?,
-    );
-
-    // `side=` says WHICH endpoint the global condition applies to, and an
-    // anchor value says WHAT an anchored endpoint is pinned to. Neither means
-    // anything on its own, and both were previously accepted and discarded, so
-    // `s(x, bc_left=anchored, anchor=2.5)` pinned the endpoint at 2.5 while
-    // `s(x, anchor=2.5)` silently pinned nothing at all (#2781's family).
-    if options.contains_key("side") && global_boundary_conditions.is_none() {
-        return Err(TermBuilderError::invalid_option(
-            "`side=` selects which endpoint a boundary condition applies to, but this smooth              declares none; add bc=<condition> or drop it",
-        )
-        .to_string());
-    }
-    if !boundary_conditions.has_anchor()
-        && let Some(key) = ANCHOR_VALUE_OPTION_KEYS
-            .iter()
-            .find(|key| options.contains_key(**key))
-    {
-        return Err(TermBuilderError::invalid_option(format!(
-            "`{key}=` sets the value an ANCHORED endpoint is pinned to, but no endpoint of this              smooth is anchored; add bc=anchored (or bc_left=/bc_right=anchored) or drop it"
-        ))
-        .to_string());
-    }
-
-    Ok(boundary_conditions)
-}
-
-/// Option keys that carry the value an anchored endpoint is pinned to. Each is
-/// meaningless without an `anchored` endpoint to attach it to.
-const ANCHOR_VALUE_OPTION_KEYS: [&str; 8] = [
-    "anchor",
-    "anchor_value",
-    "value",
-    "anchor_left",
-    "left_anchor",
-    "anchor_right",
-    "right_anchor",
-    "anchor-value-left",
-];
-
 /// Resolve the requested internal-knot count and effective spline degree for
 /// a 1-D penalized B-spline smooth. This mirrors the tensor-margin per-axis
 /// degree-reduction policy: a 1-D B-spline basis with `k` functions
@@ -5418,13 +4119,13 @@ fn parse_ps_internal_knots(
     // The list is still the user's choice of basis, so it is never reported
     // as inferred: an inferred count is resized to the covariate's support
     // and grown by the formula pilot, and neither may rewrite explicit knots.
-    let explicit_knot_list = knots_option_is_list(options);
+    let explicit_knot_list = explicit_knots(options).is_some();
     let knots_internal = if explicit_knot_list {
         None
     } else {
         option_usize(options, "knots")?
     };
-    let basis_dim = option_usize_any(options, &["k"])?;
+    let basis_dim = option_usize(options, "k")?;
     if knots_internal.is_some() && basis_dim.is_some() {
         return Err(TermBuilderError::incompatible_config(
             "ps/bspline smooth: specify either knots=<internal_knots> or k=<basis_dim> (not both)",
@@ -5462,21 +4163,6 @@ fn parse_ps_internal_knots(
     }
 }
 
-/// True when the `knots` option value is a *list* literal (`[...]`, `c(...)`,
-/// or `(...)`) rather than a scalar count. mgcv's `knots=` accepts both: a
-/// single integer is an internal-knot count, while a vector is explicit
-/// internal knot positions. We disambiguate purely on the wrapper syntax so a
-/// bare `knots=5` keeps its historical count meaning.
-fn knots_option_is_list(options: &BTreeMap<String, String>) -> bool {
-    options
-        .get("knots")
-        .map(|raw| {
-            let t = raw.trim();
-            t.starts_with('[') || t.starts_with("c(") || t.starts_with("C(") || t.starts_with('(')
-        })
-        .unwrap_or(false)
-}
-
 /// Parse `knots=[k0, k1, ...]` (or `c(...)` / `(...)`) into explicit internal
 /// knot positions. Returns `Ok(None)` when `knots` is absent or a scalar count
 /// (handled by [`parse_ps_internal_knots`]); `Ok(Some(positions))` when it is a
@@ -5484,13 +4170,10 @@ fn knots_option_is_list(options: &BTreeMap<String, String>) -> bool {
 fn parse_explicit_internal_knots(
     options: &BTreeMap<String, String>,
 ) -> Result<Option<Vec<f64>>, String> {
-    if !knots_option_is_list(options) {
+    let Some(tokens) = explicit_knots(options) else {
         return Ok(None);
-    }
-    let raw = options
-        .get("knots")
-        .expect("knots_option_is_list implies the key is present");
-    let tokens = split_list_option(raw);
+    };
+    let raw = &options["knots"];
     if tokens.is_empty() {
         return Err(TermBuilderError::invalid_option(format!(
             "knots={raw} is an empty list; supply at least one internal knot position \
@@ -5509,61 +4192,6 @@ fn parse_explicit_internal_knots(
         positions.push(value);
     }
     Ok(Some(positions))
-}
-
-/// Resolve the `knot_placement=` option for an automatically generated knot
-/// vector. Accepts `"uniform"` (the default, equal spacing on the data range)
-/// and `"quantile"` (interior knots at empirical data quantiles, better for
-/// skewed covariates). Unknown values are rejected so typos do not silently
-/// fall back to uniform.
-/// Parse a per-margin unsigned-integer tensor option (`degree=`,
-/// `penalty_order=`).
-///
-/// Accepts the scalar form (`degree=2`), which broadcasts to every margin as
-/// `docs/formulas.md` promises ("Margins requested as a single value are
-/// broadcast across all margins"), and the per-margin list form
-/// (`degree=[1, 3]`, `degree=c(1, 3)`), with `none` selecting the default on
-/// that margin. Returns `None` per axis when the caller said nothing, so the
-/// margin loop can tell "asked for the default" apart from "asked for a value
-/// that happens to equal the default" — a distinction the cr-margin routing
-/// below depends on.
-///
-/// Before #2782 both options were read as a bare integer only: a list form silently fell back to the default, so
-/// `te(x, z, degree=[1,3])` was bit-identical to `te(x, z)`.
-fn parse_tensor_per_axis_usize(
-    options: &BTreeMap<String, String>,
-    key: &str,
-    dim: usize,
-) -> Result<Vec<Option<usize>>, String> {
-    let Some(raw) = options.get(key) else {
-        return Ok(vec![None; dim]);
-    };
-    let values = split_list_option(raw);
-    let parse_one = |value: &str| -> Result<Option<usize>, String> {
-        let trimmed = value.trim().trim_matches('"').trim_matches('\'').trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-            return Ok(None);
-        }
-        trimmed.parse::<usize>().map(Some).map_err(|err| {
-            TermBuilderError::invalid_option(format!(
-                "tensor smooth `{key}={raw}`: '{trimmed}' is not a non-negative integer ({err})"
-            ))
-            .to_string()
-        })
-    };
-    if values.len() == 1 {
-        let shared = parse_one(&values[0])?;
-        return Ok(vec![shared; dim]);
-    }
-    if values.len() != dim {
-        return Err(TermBuilderError::invalid_option(format!(
-            "tensor smooth `{key}={raw}` has {} entries but the smooth has {dim} margins; pass one \
-             value per margin or a single value for all of them",
-            values.len()
-        ))
-        .to_string());
-    }
-    values.iter().map(|value| parse_one(value)).collect()
 }
 
 /// The polynomial degree of the natural cubic regression margin. It is not a
@@ -5592,8 +4220,6 @@ fn explicit_knot_placement(
     use crate::basis::BSplineKnotPlacement;
     match options
         .get("knot_placement")
-        .or_else(|| options.get("knot-placement"))
-        .or_else(|| options.get("knotplacement"))
     {
         None => Ok(None),
         Some(raw) => match raw
@@ -5644,7 +4270,7 @@ fn resolve_nonperiodic_bspline_knotspec(
     use crate::basis::{BSplineKnotPlacement, clamped_knot_vector_from_internal_positions};
     let knot_range = domain.unwrap_or(data_range);
     if let Some(positions) = parse_explicit_internal_knots(options)? {
-        if option_usize_any(options, &["k"])?.is_some()
+        if option_usize(options, "k")?.is_some()
         {
             return Err(TermBuilderError::incompatible_config(
                 "ps/bspline smooth: specify either explicit knots=[...] positions or \
@@ -5720,8 +4346,6 @@ pub(crate) const FACTOR_SMOOTH_OPTION_KEYS: &[&str] = &[
     "k",
     "knots",
     "knot_placement",
-    "knot-placement",
-    "knotplacement",
     "degree",
     "penalty_order",
     "double_penalty",
@@ -5745,8 +4369,6 @@ const RANDOM_EFFECT_UNSHAPEABLE_OPTION_KEYS: &[&str] = &[
     "k",
     "knots",
     "knot_placement",
-    "knot-placement",
-    "knotplacement",
     "degree",
     "penalty_order",
     "double_penalty",
@@ -5779,16 +4401,7 @@ pub(crate) const CYCLIC_SMOOTH_OPTION_KEYS: &[&str] = &[
     "degree",
     "penalty_order",
     "period",
-    "periods",
-    "period_start",
-    "period_end",
-    "start",
-    "end",
     "origin",
-    "origins",
-    "period_origin",
-    "period-origin",
-    "domain_origin",
     "double_penalty",
     "id",
     "identifiability",
@@ -5800,32 +4413,16 @@ pub(crate) const BSPLINE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "k",
     "knots",
     "knot_placement",
-    "knot-placement",
-    "knotplacement",
     "degree",
     "penalty_order",
-    "boundary",
     "bc",
-    "boundary_conditions",
     "bc_left",
     "bc_right",
-    "left_bc",
-    "right_bc",
-    "start_bc",
-    "end_bc",
-    "side",
     "anchor",
-    "anchor_value",
-    "value",
     "anchor_left",
-    "left_anchor",
     "anchor_right",
-    "right_anchor",
     "periodic",
     "period",
-    "periods",
-    "period_start",
-    "period_end",
     "origin",
     "domain",
     "double_penalty",
@@ -5839,16 +4436,12 @@ pub(crate) const THINPLATE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "length_scale",
     "centers",
     "k",
-    "knots",
     "include_intercept",
     "double_penalty",
     "id",
     "identifiability",
     "periodic",
-    "cyclic",
     "period",
-    "period_start",
-    "period_end",
 ];
 
 pub(crate) const SPHERE_SMOOTH_OPTION_KEYS: &[&str] = &[
@@ -5856,20 +4449,13 @@ pub(crate) const SPHERE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "by",
     "centers",
     "k",
-    "knots",
     "penalty_order",
     "double_penalty",
     "id",
     "method",
     "radians",
-    "units",
-    "degree",
-    "l",
     "max_degree",
-    "max-degree",
     "lmax",
-    "l_max",
-    "l-max",
 ];
 
 pub(crate) const CURVATURE_SMOOTH_OPTION_KEYS: &[&str] = &[
@@ -5877,7 +4463,6 @@ pub(crate) const CURVATURE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "by",
     "centers",
     "k",
-    "knots",
     "kappa",
     "length_scale",
     "double_penalty",
@@ -5889,7 +4474,6 @@ pub(crate) const MEASURE_JET_SMOOTH_OPTION_KEYS: &[&str] = &[
     "by",
     "centers",
     "k",
-    "knots",
     "s",
     "alpha",
     "scales",
@@ -5907,16 +4491,12 @@ pub(crate) const MATERN_SMOOTH_OPTION_KEYS: &[&str] = &[
     "length_scale",
     "centers",
     "k",
-    "knots",
     "include_intercept",
     "double_penalty",
     "id",
     "identifiability",
     "periodic",
-    "cyclic",
     "period",
-    "period_start",
-    "period_end",
     "scale_dims",
 ];
 
@@ -5926,18 +4506,12 @@ pub(crate) const DUCHON_SMOOTH_OPTION_KEYS: &[&str] = &[
     "length_scale",
     "centers",
     "k",
-    "knots",
     "rank",
     "power",
-    "p",
-    "nullspace_order",
     "order",
     "identifiability",
     "periodic",
-    "cyclic",
     "period",
-    "period_start",
-    "period_end",
     "scale_dims",
     "double_penalty",
     "id",
@@ -5948,25 +4522,13 @@ pub(crate) const TENSOR_SMOOTH_OPTION_KEYS: &[&str] = &[
     "by",
     "k",
     "knot_placement",
-    "knot-placement",
-    "knotplacement",
     "degree",
     "penalty_order",
     "double_penalty",
     "periodic",
-    "cyclic",
     "period",
-    "periods",
-    "period_start",
-    "period_end",
     "origin",
-    "origins",
-    "period_origin",
-    "period-origin",
-    "domain_origin",
     "domain",
-    "boundary",
-    "bc",
     "identifiability",
     "id",
 ];
@@ -6012,9 +4574,6 @@ pub(crate) fn validate_known_options(
             continue;
         }
         if !known_set.contains(&key.as_str()) {
-            if term_name == "tensor" && is_tensor_k_axis_option_key(key) {
-                continue;
-            }
             // Suggest near-matches (substring or shared prefix ≥ 3).
             let key_l = key.to_ascii_lowercase();
             let mut suggestions: Vec<&str> = known
@@ -6163,7 +4722,7 @@ pub(crate) fn parse_countwith_basis_alias(
     // to the default. Without this the user gets the auto-inferred count
     // silently and never realizes their explicit option was ignored.
     let primary = option_usize(options, primarykey)?;
-    let basis_dim = option_usize_any(options, &["k", "knots"])?;
+    let basis_dim = option_usize(options, "k")?;
     if primary.is_some() && basis_dim.is_some() {
         return Err(TermBuilderError::incompatible_config(format!(
             "specify either {}=<count> or k=<basis_dim> (not both)",
@@ -6272,69 +4831,7 @@ pub fn has_explicit_countwith_basis_alias(
     options: &BTreeMap<String, String>,
     primarykey: &str,
 ) -> bool {
-    options.contains_key(primarykey)
-        || ["k", "knots"].iter().any(|alias| options.contains_key(*alias))
-}
-
-pub(crate) fn parse_cyclic_boundary(
-    options: &BTreeMap<String, String>,
-    minv: f64,
-    maxv: f64,
-) -> Result<OneDimensionalBoundary, String> {
-    let cyclic = match option_bool(options, "cyclic")? {
-        Some(cyclic) => cyclic,
-        None => option_bool(options, "periodic")?.unwrap_or(false),
-    };
-    if !cyclic {
-        return Ok(OneDimensionalBoundary::Open);
-    }
-    let start = match option_numeric_expr(options, "period_start")? {
-        Some(v) => v,
-        None => option_numeric_expr(options, "start")?.unwrap_or(minv),
-    };
-    let end = match option_numeric_expr(options, "period_end")? {
-        Some(v) => v,
-        None => option_numeric_expr(options, "end")?.unwrap_or(maxv),
-    };
-    if end <= start {
-        return Err(format!(
-            "cyclic smooth requires period_end/end ({end}) > period_start/start ({start})"
-        ));
-    }
-    Ok(OneDimensionalBoundary::Cyclic { start, end })
-}
-
-/// Strip one list wrapper (`[..]`, `c(..)`, `(..)`) from an option value.
-fn strip_list_wrapper(raw: &str) -> Option<&str> {
-    let t = raw.trim();
-    t.strip_prefix('[')
-        .and_then(|u| u.strip_suffix(']'))
-        .or_else(|| {
-            t.strip_prefix("c(")
-                .or_else(|| t.strip_prefix('('))
-                .and_then(|u| u.strip_suffix(')'))
-        })
-}
-
-/// Split on the commas of `raw` that are not nested inside brackets or
-/// parentheses, so `[0, 1], none` splits into `[0, 1]` and `none`.
-fn split_top_level_commas(raw: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0;
-    for (i, ch) in raw.char_indices() {
-        if ch == '[' || ch == '(' {
-            depth += 1;
-        } else if ch == ']' || ch == ')' {
-            depth = depth.saturating_sub(1);
-        } else if ch == ',' && depth == 0 {
-            parts.push(raw[start..i].trim());
-            start = i + 1;
-        }
-    }
-    parts.push(raw[start..].trim());
-    parts.retain(|p| !p.is_empty());
-    parts
+    options.contains_key(primarykey) || options.contains_key("k")
 }
 
 /// Parse one `[lower, upper]` domain interval. `key` is the option spelling
@@ -6346,8 +4843,7 @@ fn parse_domain_interval(raw: &str, key: &str) -> Result<(f64, f64), String> {
         ))
         .to_string()
     };
-    let inner = strip_list_wrapper(raw).ok_or_else(shape_error)?;
-    let parts = split_top_level_commas(inner);
+    let parts = option_list(raw).ok_or_else(shape_error)?;
     let [lower, upper] = parts.as_slice() else {
         return Err(shape_error());
     };
@@ -6379,7 +4875,7 @@ fn parse_domain_interval(raw: &str, key: &str) -> Result<(f64, f64), String> {
 /// `domain=[lower, upper]`; a tensor smooth takes one interval per margin, with
 /// `none` for a margin that keeps its data range (`domain=[[0, 1], none]`).
 ///
-/// It is not `boundary=`, which declares periodic or endpoint conditions.
+/// It is not `bc=`, which sets the conditions at the two ends.
 fn parse_smooth_domain(
     options: &BTreeMap<String, String>,
     dim: usize,
@@ -6397,9 +4893,8 @@ fn parse_smooth_domain(
         ))
         .to_string()
     };
-    let inner = strip_list_wrapper(raw).ok_or_else(|| per_margin_error(1))?;
-    let entries = split_top_level_commas(inner);
-    if entries.len() != dim || entries.iter().all(|e| strip_list_wrapper(e).is_none()) {
+    let entries = option_list(raw).ok_or_else(|| per_margin_error(1))?;
+    if entries.len() != dim || entries.iter().all(|entry| option_list(entry).is_none()) {
         return Err(per_margin_error(entries.len()));
     }
     entries
@@ -6437,16 +4932,6 @@ fn check_data_inside_domain(
         .to_string());
     }
     Ok(())
-}
-
-/// `domain=` on a periodic axis: the period endpoints already are its domain.
-fn periodic_domain_error() -> String {
-    TermBuilderError::incompatible_config(
-        "domain= fixes the interval of an open (non-periodic) spline; a periodic axis \
-         takes its interval from period=/period_start=/period_end= (or origins= on a \
-         tensor margin) instead",
-    )
-    .to_string()
 }
 
 /// Move the end value-knots of a cubic regression spline to a declared domain.
@@ -6496,59 +4981,6 @@ fn quantile_bspline_knotspec(
     clamped_knot_vector_from_internal_positions(domain, &interior, degree)
         .map(BSplineKnotSpec::Provided)
         .map_err(|e| e.to_string())
-}
-
-/// Parse the periodic-uniform domain for a one-dimensional cyclic smooth.
-///
-/// Returns the `(domain_start, period)` pair derived from
-/// `period_start` / `start`, `period_end` / `end`, falling back to the
-/// data range `[minv, maxv)` when neither bound is provided. The period
-/// must be strictly positive.
-pub(crate) fn parse_periodic_domain_1d(
-    options: &BTreeMap<String, String>,
-    minv: f64,
-    maxv: f64,
-) -> Result<(f64, f64), String> {
-    let start_opt = match option_numeric_expr(options, "period_start")? {
-        Some(v) => Some(v),
-        None => option_numeric_expr(options, "start")?,
-    };
-    let end_opt = match option_numeric_expr(options, "period_end")? {
-        Some(v) => Some(v),
-        None => option_numeric_expr(options, "end")?,
-    };
-    // Reject the pure data-range fallback. A B-spline periodic smooth that takes
-    // its wrap from the observed [min, max] is sample-dependent and silently
-    // wrong: uniform draws on a true period of 2π land on [ε, 2π−ε], so using
-    // (max−min) as the period seams the curve with an off-by-ε discontinuity and
-    // the fit drifts with the sample. (Unlike the radial closed-lattice Duchon
-    // path, whose centers DO tile a full period, so its span-derive is exact —
-    // see `parse_periodic_axes_option`.) Require the caller to name the period
-    // explicitly via `period=`/`period_end`. The end is only defaulted to `maxv`
-    // when a `period_start`/`start` was given (a half-open declaration); a bare
-    // periodic smooth with neither bound is an error.
-    if end_opt.is_none() && start_opt.is_none() {
-        return Err(
-            "periodic B-spline smooth requires an explicit period: pass period=<value> \
-             (e.g. period=2*pi) or period_start=/period_end=. Deriving the period from the \
-             observed data range is sample-dependent and produces an off-by-ε seam, so it is \
-             not inferred."
-                .to_string(),
-        );
-    }
-    let start = start_opt.unwrap_or(minv);
-    let end = end_opt.unwrap_or(maxv);
-    if !(start.is_finite() && end.is_finite()) {
-        return Err(format!(
-            "periodic smooth domain requires finite endpoints, got ({start}, {end})"
-        ));
-    }
-    if end <= start {
-        return Err(format!(
-            "periodic smooth requires period_end/end ({end}) > period_start/start ({start})"
-        ));
-    }
-    Ok((start, end - start))
 }
 
 fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
@@ -6634,7 +5066,7 @@ pub(crate) fn parse_duchon_power_policy(
     // `p` is the Duchon whitelist's alias of `power` and was read nowhere, so
     // `duchon(x, z, p=2)` was accepted and silently used the structural default
     // (#2781's family).
-    match options.get("power").or_else(|| options.get("p")) {
+    match options.get("power") {
         Some(raw) => {
             let value = raw.parse::<f64>().map_err(|err| {
                 TermBuilderError::invalid_option(format!(
@@ -6667,7 +5099,7 @@ pub(crate) fn parse_duchon_power_policy(
 pub(crate) fn parse_duchon_order_opt(
     options: &BTreeMap<String, String>,
 ) -> Result<Option<DuchonNullspaceOrder>, String> {
-    if !options.contains_key("order") && !options.contains_key("nullspace_order") {
+    if !options.contains_key("order") {
         return Ok(None);
     }
     parse_duchon_order(options).map(Some)
@@ -6678,7 +5110,7 @@ pub(crate) fn parse_duchon_order(
 ) -> Result<DuchonNullspaceOrder, String> {
     // `nullspace_order` is the whitelist's alias of `order` and was read
     // nowhere (#2781's family).
-    match options.get("order").or_else(|| options.get("nullspace_order")) {
+    match options.get("order") {
         // Structural cubic Duchon is affine-by-default: an unspecified order is
         // the `Linear` (constant + linear) null space, matching the magic
         // default. An explicit `order=0` still selects the constant-only space.
