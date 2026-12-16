@@ -38,9 +38,8 @@ impl SmoothLrCorrection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmoothLrReferenceSource {
     /// The statistic's own null spectrum `w`, in full, scored by inverting its
-    /// moment generating function along a saddle-point contour. This is the
-    /// exact lane: the reference IS the null law, not a distribution fitted to
-    /// some of its moments.
+    /// moment generating function along a saddle-point contour. The
+    /// reference is that law itself, not a distribution fitted to its moments.
     ///
     /// The spectrum is assembled from `[H⁻¹]_jj` and the term's own λ-weighted
     /// penalty block through the symmetric similarity
@@ -2934,115 +2933,39 @@ fn stratified_chi_square(degrees_of_freedom: usize, coordinate: usize, draws: us
 }
 
 /// The reference distribution [`SmoothTermLrInference`] scores its statistic
-/// against, reported as the two spectral moments it is built from (#2672).
+/// against (#2672).
 ///
-/// # What the statistic's null law actually is
-///
-/// Expand the log-likelihood quadratically about the unpenalized MLE `β̃` and
-/// write `I = X'WX`, `S` for the penalty, `H = I + S`, `j` for the tested block
-/// and `n` for the retained one. The penalized fit is `β̂ = Fβ̃` with
-/// `F = H⁻¹I`, and the null fit is the retained block's own projection, so
+/// Write `I = X'WX`, `S` for the penalty, `H = I + S`, `F = H⁻¹I`, `j` for the
+/// tested block and `n` for the retained one. Expanding the log-likelihood about
+/// the unpenalized MLE `β̃`, with the null fit the unpenalized projection onto the
+/// retained block,
 ///
 /// ```text
-/// W = β̃_j' (Ĩ_jj − N) β̃_j ,   β̃_j ~ N(0, Ĩ_jj⁻¹)
-/// ```
-///
-/// with `Ĩ_jj = I_jj − I_jn I_nn⁻¹ I_nj` the Schur complement and
-/// `N = [S H⁻¹ I H⁻¹ S]_jj`. Setting `H̃ = Ĩ_jj + S_jj` and `P = H̃⁻¹S_jj`, that
-/// collapses to `(Ĩ_jj − N)Ĩ_jj⁻¹ = H̃(I − P²)H̃⁻¹`, and — because the block of
-/// the GLOBAL influence matrix equals the Schur-complement influence,
-/// `F_jj = H̃⁻¹Ĩ_jj = I − P` — the eigenvalues are exactly `2F_jj − F_jj²`.
-/// So
-///
-/// ```text
+/// W = β̃_j' (Ĩ_jj − N) β̃_j ,   β̃_j ~ N(0, Ĩ_jj⁻¹),
+/// Ĩ_jj = I_jj − I_jn I_nn⁻¹ I_nj ,   N = [S H⁻¹ I H⁻¹ S]_jj ,
 /// W = Σ_j w_j χ²_1 ,   w = eig(2·F_jj − F_jj²) ∈ (0, 1]^q.
 /// ```
 ///
-/// # Consequences, and what this replaced
+/// `Σ w_j = 2 tr(F_jj) − tr(F_jj²)` is Wood's `edf1`. The tail is inverted from the
+/// weights with a returned error bound; a chi-square matched to their first two
+/// moments is up to 61% anti-conservative at `α = 1e-4` and serves only the lanes
+/// that have no spectrum.
 ///
-/// `Σ w_j = 2 tr(F_jj) − tr(F_jj²)` is Wood's `edf1`. So `edf1` is not a
-/// citation here, it is the statistic's first-order null MEAN, derived. What it
-/// is not is a chi-square degrees of freedom: `Var(W) = 2 Σ w_j²` against the
-/// mean-matched `χ²_{Σw}`'s `2 Σ w_j`, and `w_j ≤ 1`, so a mean-matched chi-square
-/// is over-dispersed for every penalized term and the test is conservative by
-/// construction.
+/// # Beside another penalized term the test is conservative
 ///
-/// # Why the reference is the spectrum and not two of its moments
+/// The null refit keeps the retained terms' penalties, so its projection uses
+/// `(I_nn + S_nn)⁻¹`, not the `I_nn⁻¹` above. The law is the one stated only when
+/// `S_nn = 0` or the tested columns are orthogonal to the penalized ones. The more
+/// the tested smooth is correlated with a penalized neighbour, the larger these
+/// weights are than the statistic's own: p-values come out too large and power is
+/// lost. [`Self::moment_residual`] does not see it, because both of its sides read
+/// the same `F_jj`.
 ///
-/// Matching the second moment as well — `W ≈ g·χ²_ν` with `ν = (Σw)²/Σw²`,
-/// `g = Σw²/Σw` — fixes the *shape* with no free constant, and is EXACT whenever
-/// the weights are equal (which includes the classical unpenalized case
-/// `w ≡ 1 ⇒ ν = q, g = 1 ⇒ χ²_q`). It is not exact otherwise, and the error is
-/// one-signed and grows with the depth of the tail, which is the half of the
-/// p-value range that decides anything. Measured against the exact law on the
-/// shrinkage spectrum `f_j = 1/(1 + λγ_j)` of a second-difference penalty, over
-/// six decades of `λ` and `k ∈ {6, 12, 20}`, the size a two-moment reference
-/// actually delivers at a nominal `α` is
+/// # Estimated scale
 ///
-/// ```text
-/// α = 0.05   0.99 – 1.02 ×      α = 1e-3   1.01 – 1.31 ×
-/// α = 0.01   1.00 – 1.11 ×      α = 1e-4   1.14 – 1.61 ×
-/// ```
-///
-/// i.e. it is fine where the test is least discriminating and up to 61%
-/// anti-conservative where it is most.
-///
-/// Where the gap lives matters as much as its size, and it is not where the
-/// intuition puts it. The surrogate is exact at BOTH ends of the shrinkage
-/// range — `w ≡ 1` unpenalized, and a single distinct weight once REML has
-/// shrunk a term to its null space (measured on a null-true `k = 12` fit:
-/// `w = (0.322, 5.9e-7, 7.1e-8, …)`, where the two references agree to eight
-/// figures). It opens in the middle, at moderate shrinkage, which is exactly
-/// where a smooth term carrying real signal sits. Nothing about the statistic requires that
-/// trade: the weights are the parameters of an exactly invertible
-/// characteristic function, and
-/// `gam_math::probability::signed_weighted_chi_square_sf`
-/// inverts it with a *returned* error bound, relative to the tail itself, so
-/// the smallest tail any of the numbers above resolves is resolved to near
-/// full precision. So the
-/// reference is `P(Σ_j w_j χ²_1 > W)` itself, and the `(ν, g)` pair survives only
-/// as a two-number summary of the spectrum's shape, published for continuity and
-/// no longer consulted when the spectrum is known.
-///
-/// The one-moment reference this replaced sits at the far end of the same axis,
-/// with the same sign: on a spectrum shaped like a shrunk smooth
-/// (`0.08, 0.02, 0.005, 0.001, 2e-4`), at `x = 8·Σw` the exact tail is `1.4e-3`
-/// and the mean-matched chi-square reports `3.6e-2` — 26× conservative.
-///
-/// # What went away with the mean-only reference
-///
-/// Three things, and none of them needed a replacement:
-///
-/// * `+ tr(X'WX · J Var(ρ̂) Jᵀ)/φ`, the Wood–Pya–Säfken smoothing-parameter
-///   inflation added under #1872. That is a *coefficient-covariance* correction
-///   for AIC; it is not a term in this statistic's null law, and it is largest
-///   exactly where the outer criterion is flattest — i.e. where the term has the
-///   LEAST effective d.f. Measured on the #2672 fixture: a replicate with
-///   `edf = 0.070` was handed `rho_uncertainty = 1.79`, twenty-five times the
-///   term's own effective d.f. It was holding the size up by an unrelated
-///   mechanism. λ̂'s sampling variation enters the reference through its
-///   selection replay, which integrates the law over the λ̂ the fit could have
-///   chosen.
-/// * `.max(edf)` and `.max(null_dim)`. Both are automatic: `w_j = 1` exactly on
-///   an unpenalized direction, so `Σ w_j ≥ null_dim` by construction, and `Σ w_j`
-///   dominates `tr(F_jj) = edf` because `w_j = 2f_j − f_j² ≥ f_j` for `f_j ∈ [0,1]`.
-/// * `.max(1.0)`, the #1766 degeneracy floor. It existed because `χ²_d` with
-///   `d → 0` reports any positive `W` as maximally significant. The scaled
-///   reference cannot degenerate that way: as REML shrinks a term the weights and
-///   the statistic collapse *together*, `W/g` stays `O(1)`, and `ν → q`. The floor
-///   was a patch on the wrong shape, not on a missing quantity.
-///
-/// # And what all of it is the reference FOR
-///
-/// Everything above describes the law of `Q`, the statistic a KNOWN-scale
-/// likelihood ratio is. A profiled Gaussian's `W` is not `Q` — it is
-/// `n·ln(1 + Q/V) + B`, with `V` the residual sum of squares the same fit
-/// estimated its `σ̂` from. Scoring `W` against `Q`'s law is anti-conservative
-/// at `O(1/ν)`: measured `size@.05 = 0.0792` pooled over 480 replicates at
-/// `n ∈ {30, 50}` against a nominal `0.05`, with the Lawley factor inert
-/// throughout, so the whole miss belonged here. [`Self::profiled_scale`] is
-/// that channel and [`SmoothLrProfiledScale`] is the derivation; it is `None`
-/// on every family whose dispersion is already inside the IRLS weight.
+/// The law above is that of `Q`, the known-scale statistic. A profiled Gaussian's
+/// `W` is `n·ln(1 + Q/V) + B`, with `V` its own residual sum of squares; that is
+/// [`Self::profiled_scale`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmoothLrReferenceDf {
     /// The null spectrum itself, `w_j ∈ [0, 1]`, sorted descending — the whole
@@ -3050,9 +2973,8 @@ pub struct SmoothLrReferenceDf {
     /// the two lanes that could not reach it, which is exactly the condition
     /// under which `Self::tail_probability_with_bound` falls back to the `(ν, g)` pair.
     pub weights: Vec<f64>,
-    /// First spectral moment `Σ_j w_j = 2·tr(F_jj) − tr(F_jj²)` — Wood's `edf1`,
-    /// and exactly the statistic's first-order null mean `E[W|λ]`. This is the
-    /// `d` the Lawley Bartlett factor `c = 1 + Δε/d` is denominated in.
+    /// First spectral moment `Σ_j w_j = 2·tr(F_jj) − tr(F_jj²)`, Wood's `edf1`.
+    /// This is the `d` the Lawley Bartlett factor `c = 1 + Δε/d` is denominated in.
     pub mean: f64,
     /// Second spectral moment `Σ_j w_j² = tr((2F_jj − F_jj²)²)`, i.e. `Var(W)/2`.
     pub second_moment: f64,
