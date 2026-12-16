@@ -3,7 +3,9 @@
 //! data (mark kinds, categorical levels, follow-up) lives in the Rust cohort
 //! validation; this layer only moves arrays.
 
-use crate::ffi::ffi_errors::{detach_py_result, py_value_error};
+use crate::ffi::ffi_errors::{
+    detach_py_result, detach_typed_py_result, py_value_error, saved_document_error_to_pyerr,
+};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
     CovariateCells, CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryFit,
@@ -397,13 +399,16 @@ pub(crate) struct PyEventHistoryPredictor {
 
 #[pymethods]
 impl PyEventHistoryPredictor {
-    /// Load a saved predictor, refusing another kind of model or another
-    /// payload version with a typed error.
+    /// The predictor in a saved document's bytes, as `gamfit.loads` reads a
+    /// document whose header names the kind `event-history`.
     #[staticmethod]
-    fn load(py: Python<'_>, path: String) -> PyResult<Self> {
-        let predictor = detach_py_result(py, "event-history load", move || {
-            EventHistoryPredictor::load(std::path::Path::new(&path)).map_err(|e| e.to_string())
-        })?;
+    fn loads(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<Self> {
+        let predictor = detach_typed_py_result(
+            py,
+            "event-history load",
+            move || EventHistoryPredictor::from_saved_bytes(&model_bytes),
+            |_, error| saved_document_error_to_pyerr(error),
+        )?;
         Ok(Self {
             predictor: Arc::new(predictor),
         })
@@ -412,9 +417,12 @@ impl PyEventHistoryPredictor {
     /// Write the predictor to `path`.
     fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
         let predictor = Arc::clone(&self.predictor);
-        detach_py_result(py, "event-history save", move || {
-            predictor.save(std::path::Path::new(&path)).map_err(|e| e.to_string())
-        })
+        detach_typed_py_result(
+            py,
+            "event-history save",
+            move || predictor.save(std::path::Path::new(&path)),
+            |_, error| saved_document_error_to_pyerr(error),
+        )
     }
 
     fn mark_names(&self) -> Vec<String> {

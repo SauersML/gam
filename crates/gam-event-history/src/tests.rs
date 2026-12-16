@@ -2145,7 +2145,9 @@ fn louis_hessian_converges_to_the_computed_curvature_as_the_quadrature_resolves(
 
 /// The forward basis keeps value, slope and curvature where it leaves the hull and
 /// where the end quadratic has taken over, one node gap further out, and it carries
-/// every quadratic exactly on the whole way.
+/// every quadratic exactly on the whole way. Coefficient `k` of a twice
+/// differentiable basis moves across a join by no more than `k + 1` times the next
+/// coefficient on either side times the distance to it, plus its rounding.
 #[test]
 fn the_forward_basis_joins_its_end_quadratic_smoothly_4594() {
     for order in [3, 5, 9, 21] {
@@ -2153,15 +2155,21 @@ fn the_forward_basis_joins_its_end_quadratic_smoothly_4594() {
         let (edge, inner) = (gh.nodes[order - 1], gh.nodes[order - 2]);
         for side in [-1.0, 1.0] {
             for join in [edge, 2.0 * edge - inner] {
-                let near = 1e-9;
+                let near = 1e-7;
                 let (below, above) = (
-                    gh.forward_basis(&[side * (join - near)], 2),
-                    gh.forward_basis(&[side * (join + near)], 2),
+                    gh.forward_basis(&[side * (join - near)], 3),
+                    gh.forward_basis(&[side * (join + near)], 3),
                 );
-                for (at, (a, b)) in below.iter().zip(&above).enumerate() {
+                for at in 0..3 * order {
+                    let (k, i, next) = (at / order, at % order, at + order);
+                    let size = (0..4).map(|k| below[k * order + i].abs()).fold(1.0, f64::max);
+                    let allowed = 1.01 * near * (k + 1) as f64 * (below[next].abs() + above[next].abs())
+                        + 8.0 * f64::EPSILON * size;
                     assert!(
-                        (a - b).abs() < 1e-5 * (1.0 + a.abs()),
-                        "order {order}, side {side}, join {join}, entry {at}: {a} before and {b} after"
+                        (below[at] - above[at]).abs() <= allowed,
+                        "order {order}, side {side}, join {join}, coefficient {k} of node {i}: {} before and {} after",
+                        below[at],
+                        above[at]
                     );
                 }
             }
@@ -2178,22 +2186,22 @@ fn the_forward_basis_joins_its_end_quadratic_smoothly_4594() {
 
 /// A subject's log marginal has a continuous slope in the loading where an inner
 /// point crosses the hull's edge (the first history) and where the interpolant meets
-/// a bound (the second). Switched at once, those left steps of 5.5e-4 and 5.9e-4 in
-/// these slopes, a hundred times what a fit's inner solve must reach. The values are
+/// a bound (the second). Switched at once, those left steps of 1.2e-4 and 1.7e-4 in
+/// these slopes, more than a fit's inner solve must reach. The values are
 /// an independent implementation's of the same filter.
 #[test]
 fn a_subjects_marginal_has_no_step_in_its_slope_4594() {
     let times: Vec<f64> = (0..9).map(f64::from).collect();
-    for (order, counts, exposures, expected) in [
-        (5, [1, 1, 0, 0, 0, 0, 1, 1, 1], [0.3, 1.5, 4.0, 1.5, 0.3, 0.3, 4.0, 4.0, 0.3], -12.54031485260915),
-        (7, [1, 1, 1, 0, 0, 0, 0, 0, 1], [0.3, 4.0, 4.0, 0.3, 1.5, 4.0, 1.5, 1.5, 1.5], -12.002922846081987),
+    for (order, start, counts, exposures, expected) in [
+        (5, 1.3, [1, 1, 1, 0, 0, 0, 0, 0, 1], [0.3, 4.0, 4.0, 0.3, 1.5, 4.0, 1.5, 1.5, 1.5], -12.005397658889366),
+        (7, 2.0, [0, 1, 1, 0, 0, 0, 0, 0, 0], [0.3, 0.3, 0.3, 1.5, 4.0, 0.3, 0.3, 1.5, 1.5], -6.359451906365159),
     ] {
         let nodes = subject(&times, &exposures, &counts.map(|count| vec![f64::from(count)]));
         let gh = GaussHermite::new(order).expect("rule");
-        let step = 1e-3;
-        let values: Vec<f64> = (0..16)
+        let step = 2.5e-4;
+        let values: Vec<f64> = (0..61)
             .map(|k| {
-                let loading = 1.3 + step * f64::from(k);
+                let loading = start + step * f64::from(k);
                 subject_marginal(
                     &SubjectInputs {
                         nodes: &nodes,
@@ -2221,7 +2229,7 @@ fn a_subjects_marginal_has_no_step_in_its_slope_4594() {
                 fourth.abs() / (2.0 * step) < 1e-6,
                 "order {order}: a step of {:.1e} in the slope near loading {}",
                 fourth.abs() / (2.0 * step),
-                1.3 + step * (k + 2) as f64
+                start + step * (k + 2) as f64
             );
         }
     }
@@ -3523,6 +3531,48 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
     assert!(sd > 0.5 * count && sd < 3.0 * count, "the unseen mark's count is {count} ± {sd}");
 }
 
+/// A covariate level at which nobody had an event, under a term no penalty reaches.
+///
+/// The two levels share no coefficient but the intercept, so the likelihood sends the
+/// effect to minus infinity. Jeffreys' prior counts half an event at the empty level:
+/// the fitted rate there is `1/(2E₁)`, and the other level keeps its own events over
+/// its exposure to within that half event.
+#[test]
+fn a_level_without_events_is_fitted_at_half_an_event() {
+    install_diagnostic_logger();
+    let mut cohort = competing_risks_cohort(66);
+    let (mut events, mut exposure) = ([0.0; 2], [0.0; 2]);
+    for (at, subject) in cohort.subjects.iter_mut().enumerate() {
+        let level = at % 2;
+        for segment in &subject.segments {
+            cohort.covariates[[segment.row, 0]] = level as f64;
+        }
+        subject.events.retain(|event| level == 0 || event.mark != 2);
+        events[level] += subject.events.iter().filter(|event| event.mark == 2).count() as f64;
+        exposure[level] += subject.exit - subject.entry;
+    }
+    let formula = "linear(x, double_penalty=false)";
+    let fit = fit_event_history_formulas(&mut cohort, &[formula], BlockwiseFitOptions::default(), None).expect("fit");
+    let predictor = predictor_of(&fit, &cohort);
+    let beta = fit.mark_coefficients(2).to_vec();
+    let fitted = predictor.baseline_rates(array![[0.0, 1.0], [1.0, 1.0]].view(), 0).expect("baseline rates");
+    let counted = [fitted[[0, 2]] * exposure[0], fitted[[1, 2]] * exposure[1]];
+    emit(&format!("[empty level] rank {}, {events:?} events: coefficients {beta:?}, mean rates {counted:?} over the exposures", fit.rank()));
+    assert!(beta.iter().all(|b| b.abs() < 20.0), "a coefficient ran away: {beta:?}");
+    assert!((counted[0] - events[0]).abs() < events[0].sqrt(), "the full level: {} for {} events", counted[0], events[0]);
+    assert!(counted[1] > 0.2 && counted[1] < 1.5, "the empty level: {} events", counted[1]);
+    let f = predictor
+        .population_forecast(&PopulationForecastRequest {
+            start: 0.0,
+            horizons: &[1.0],
+            future: &[FutureSegment { start: 0.0, covariates: vec![1.0] }],
+            stratum: 0,
+        })
+        .expect("forecast");
+    let (count, sd) = (f.expected_counts[[0, 2]], f.expected_count_sds[[0, 2]]);
+    assert!(count > 0.0 && sd > 0.5 * count && sd < 3.0 * count, "the empty level's count is {count} ± {sd}");
+}
+
 /// A rare mark's forecast has the mean of the rate's own posterior, which is
 /// not Gaussian on the log scale.
 ///
@@ -3606,7 +3656,7 @@ fn a_saved_predictor_forecasts_what_its_fit_forecasts_2966() {
             "the saved document names the training subject {:?}",
             censored.id
         );
-        let reloaded = EventHistoryPredictor::from_saved_text(&text).expect("a reloaded predictor");
+        let reloaded = EventHistoryPredictor::from_saved_bytes(text.as_bytes()).expect("a reloaded predictor");
         // The population tier too, which opens at the reference law rather
         // than at a history.
         let population = PopulationForecastRequest {
@@ -3650,7 +3700,7 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
         .saved_text()
         .expect("a saved document");
     assert!(
-        EventHistoryPredictor::from_saved_text(&text).is_ok(),
+        EventHistoryPredictor::from_saved_bytes(text.as_bytes()).is_ok(),
         "the document this fit wrote must load"
     );
     // The envelope names the kind and the version first, so both are one
@@ -3660,7 +3710,7 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
         ("another kind", text.replace("\"kind\":\"event-history\"", "\"kind\":\"joint\"")),
     ] {
         assert_ne!(damaged, text, "the fixture must actually rewrite {what}");
-        let refusal = EventHistoryPredictor::from_saved_text(&damaged)
+        let refusal = EventHistoryPredictor::from_saved_bytes(damaged.as_bytes())
             .err()
             .unwrap_or_else(|| panic!("a document of {what} must be refused"));
         emit(&format!("[2966 refusal] {what}: {refusal}"));
@@ -3670,7 +3720,7 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
     // centred model and the block arithmetic catches on any.
     let widened = text.replace("\"block_widths\":[1,1,1]", "\"block_widths\":[2,1,1]");
     assert_ne!(widened, text, "the fixture must actually widen a block");
-    let refusal = EventHistoryPredictor::from_saved_text(&widened)
+    let refusal = EventHistoryPredictor::from_saved_bytes(widened.as_bytes())
         .err()
         .expect("a document whose blocks and coefficients disagree must be refused");
     emit(&format!("[2966 refusal] widened block: {refusal}"));

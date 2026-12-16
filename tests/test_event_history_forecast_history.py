@@ -47,7 +47,8 @@ def test_a_reloaded_predictor_forecasts_what_its_fit_forecasts(tmp_path) -> None
     model = gamfit.fit_event_history(subjects, events, covariates, "g", marks=MARKS)
     path = tmp_path / "predictor.json"
     model.save(path)
-    loaded = gamfit.EventHistoryPredictor.load(path)
+    loaded = gamfit.load(path)
+    assert isinstance(loaded, gamfit.EventHistoryPredictor)
     assert (loaded.mark_kinds, loaded.covariate_names, loaded.rank) == (MARKS, ["g"], model.rank)
     history = (0.0, 2.0, [(1.0, "disease")], {"g": 0.3}, [3.0, 5.0])
     for here, there in [

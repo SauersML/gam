@@ -29,7 +29,7 @@
   of the log-rates, whose mean rate is a factor `exp(1/(2y))` too high after `y` events. The draws
   now follow the posterior's skewness: at five events the excess falls from a tenth to a hundredth.
 - **A saved event-history predictor can be loaded from Python** (gam#2966):
-  `gamfit.EventHistoryPredictor.load(path)` reads what `model.save(path)` wrote. In Rust the
+  `gamfit.load(path)` reads what `model.save(path)` wrote. In Rust the
   forecast functions are methods of `EventHistoryPredictor`. Files saved by earlier versions are
   refused.
 - **An event-history rank step reads the finer order once.** Whether to add a latent factor used to
@@ -37,6 +37,12 @@
   computed at the fit's order and checked against the next one at the loading where the decision
   turns. Each entry of `rank_path` carries one outcome, and `growth_unresolved` says which integral
   the step could not resolve.
+- **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
+  `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
+  let that index move with the mean coefficients, and so did posterior draws. The standard
+  errors of the linear predictor came out far too large, which pulled the default
+  prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
+  not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
@@ -47,6 +53,12 @@
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
   Saved multinomial models have to be fitted again.
+
+- **`gam report` draws each smooth's own curve.** With data given, the partial-effect plots and the
+  terminal's preview read a smooth's columns from the start of the design instead of from the start
+  of its smooth block. The curve therefore held the intercept and missed the last basis functions.
+  A smooth anchored at a nonzero value is drawn with its fixed part; beside other smooths, whose
+  fixed parts the model does not hold apart, the report says that it draws no curves.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits

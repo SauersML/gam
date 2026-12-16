@@ -24,6 +24,7 @@ from ._validation import FormulaValidation
 from ._warnings import emit_inference_warnings
 
 if TYPE_CHECKING:
+    from ._event_history import EventHistoryPredictor
     from ._joint_events import JointEventModel
     from ._model import MultinomialModel
 
@@ -41,7 +42,7 @@ MultinomialFamily: TypeAlias = Literal[
 # Every class ``load``/``loads`` can return; the payload header selects one.
 LoadedModel: TypeAlias = (
     "Model | MultinomialModel | ResponseGeometryModel"
-    " | JointEventModel"
+    " | EventHistoryPredictor | JointEventModel"
 )
 
 
@@ -1354,7 +1355,7 @@ def load(path: str | Path) -> LoadedModel:
 
     Returns
     -------
-    Model, MultinomialModel, ResponseGeometryModel or JointEventModel
+    Model, MultinomialModel, ResponseGeometryModel, EventHistoryPredictor or JointEventModel
         Fitted model ready for prediction.
 
     Examples
@@ -1369,9 +1370,10 @@ def loads(model_bytes: bytes) -> LoadedModel:
     """Load a fitted model from an in-memory bytes payload.
 
     The Rust ``saved_model_kind`` reads the saved model's header and selects
-    the loader: response geometry, multinomial, a joint event model (kind ``"joint"``, #3053), or a
-    saved GAM (kind ``"gam"``) for :class:`Model`. A saved model of any other
-    kind is refused by name.
+    the loader: response geometry, multinomial, an event-history predictor (kind
+    ``"event-history"``), a joint event model (kind ``"joint"``, #3053), or a saved
+    GAM (kind ``"gam"``) for :class:`Model`. A saved model of any other kind is
+    refused by name.
 
     Parameters
     ----------
@@ -1381,7 +1383,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
 
     Returns
     -------
-    Model, MultinomialModel, ResponseGeometryModel or JointEventModel
+    Model, MultinomialModel, ResponseGeometryModel, EventHistoryPredictor or JointEventModel
         Fitted model ready for prediction.
 
     Raises
@@ -1408,6 +1410,14 @@ def loads(model_bytes: bytes) -> LoadedModel:
             _model_bytes=model_bytes,
             _training_table_kind=str(metadata["training_table_kind"]),
         )
+    if kind == "event-history":
+        from ._event_history import EventHistoryPredictor  # local import avoids cycle
+
+        try:
+            predictor = rust_module()._EventHistoryPredictor.loads(model_bytes)
+        except Exception as exc:
+            raise map_exception(exc) from exc
+        return EventHistoryPredictor(predictor)
     if kind == "joint":
         from ._joint_events import JointEventModel  # local import avoids cycle
 
@@ -1421,7 +1431,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
 
         raise SchemaMismatchError(
             f"this is a saved model of kind {kind!r}; gamfit.loads reads saved "
-            "GAM, multinomial, response-geometry and joint event models"
+            "GAM, multinomial, response-geometry, event-history and joint event models"
         )
     return Model(_model_bytes=model_bytes)
 

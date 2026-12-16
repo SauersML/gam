@@ -246,7 +246,7 @@ describe the training data under the fitted coefficients.
 `model.save(path)` writes what the model predicts with: the schema, the fitted
 functions, the reference law and the coefficients' posterior. None of the
 training participants' records are in the file.
-`gamfit.EventHistoryPredictor.load(path)` reads it back. It serves
+`gamfit.load(path)` reads it back. It serves
 `forecast_history`, `population_forecast` and `baseline_rates`, bit for bit as
 the model in memory does on the same build. It cannot serve `forecast`, which
 names a training subject. Another kind of file, or another version, is refused.
