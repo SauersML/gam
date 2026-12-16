@@ -9,7 +9,7 @@
 
 use super::loop_driver::max_symmetric_asymmetry;
 use super::{
-    PirlsPenalty, PirlsWorkspace, StablePLSResult, WorkingReparamTransform,
+    PirlsPenalty, StablePLSResult, WorkingReparamTransform,
     calculate_edf_from_factor, calculate_edf_from_sparse_factor,
     certify_sparse_penalized_hessian, solve_sparse_spd, sparse_penalized_hessian,
 };
@@ -192,7 +192,6 @@ pub(super) fn solve_penalized_least_squares_implicit(
     weights: ArrayView1<f64>,
     offset: ArrayView1<f64>,
     penalty: &PirlsPenalty,
-    workspace: &mut PirlsWorkspace,
     gaussian_fixed_cache: Option<&GaussianFixedCache>,
 ) -> Result<StablePLSResult, EstimationError> {
     let p_dim = penalty.dim();
@@ -266,11 +265,7 @@ pub(super) fn solve_penalized_least_squares_implicit(
         }
         cache.xtwx_orig.clone()
     } else {
-        super::gam_working_model::GamWorkingModel::compute_xtwx_blas(
-            workspace,
-            x_original,
-            &weights.to_owned(),
-        )?
+        super::gam_working_model::GamWorkingModel::compute_xtwx_blas(x_original, &weights.to_owned())?
     };
     let mut penalized_hessian = match transform {
         Some(transform) => transform.conjugate_matrix(&xtwx_orig),

@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **P-IRLS runs on the CPU only; the CUDA version is deleted.** It worked on a design held as one
+  dense matrix, and formula fits keep theirs as an operator or a sparse matrix, so they never
+  reached it: in 13 fits with Duchon, tensor, P-spline, group and linear terms at 20,000 and 100,000
+  rows, none of the 441 inner solves had a dense design. Single dense products and factorizations
+  still go to the device when that is faster. `gam_solve::gpu`, `gpu_kernels::pirls_row` and
+  `gam_gpu::cuda_selected` are gone from the Rust crates.
+
+- **`gpu="required"` without a CUDA device is refused at once, with one message.** The refusal used
+  to depend on which solver a fit reached, and an exact spline fit ran on the CPU.
+
 - **A Gaussian fit of one smooth, such as `s(x, double_penalty=False)`, takes milliseconds instead of
   seconds to minutes** (gam#2627). The exact spline scan enclosed its criterion in interval
   arithmetic and split the λ range until the enclosures met, which took hundreds of passes over the

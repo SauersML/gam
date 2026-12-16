@@ -268,7 +268,6 @@ impl<'a> GamWorkingModel<'a> {
         y: ArrayView1<'a, f64>,
         priorweights: ArrayView1<'a, f64>,
         penalty: PirlsPenalty,
-        workspace: PirlsWorkspace,
         likelihood: GlmLikelihoodSpec,
         link_kind: InverseLink,
         firth_bias_reduction: bool,
@@ -298,7 +297,7 @@ impl<'a> GamWorkingModel<'a> {
             y,
             priorweights,
             penalty,
-            workspace,
+            workspace: PirlsWorkspace::default(),
             likelihood,
             link_kind,
             firth_bias_reduction,
@@ -602,10 +601,10 @@ impl<'a> GamWorkingModel<'a> {
         }
     }
 
-    /// Compute X^T W X via the shared dense assembly path.
+    /// Compute X^T W X via the shared dense assembly path, which keeps the sign of
+    /// observed-information weights.
     /// Falls back to the scalar loop for sparse matrices.
     pub(crate) fn compute_xtwx_blas(
-        workspace: &mut PirlsWorkspace,
         design: &DesignMatrix,
         weights: &Array1<f64>,
     ) -> Result<Array2<f64>, EstimationError> {
@@ -613,71 +612,9 @@ impl<'a> GamWorkingModel<'a> {
             // Only the materialized arm can use the shared dense assembly path.
             // Lazy operator-backed dense designs (TPS/Matern at large scale)
             // cannot be densified; fall through to the operator XᵀWX path.
-            DesignMatrix::Dense(x) if x.is_materialized_dense() => {
-                let p = x.ncols();
-                let x_dense = x.to_dense_arc();
-                if gam_gpu::cuda_selected()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-                {
-                    // #1412: keep the n×p design `X` device-resident across the
-                    // inner P-IRLS iterates. The Gram is rebuilt once per
-                    // Newton/LM iterate with the SAME `X` (only `w` moves), so
-                    // re-uploading the full `X` on every iterate starves the
-                    // device on H2D staging. Cache the resident `X` keyed on its
-                    // host data pointer + shape: the first iterate uploads `X`,
-                    // every later iterate crosses only `w` (n doubles) H2D and
-                    // the p×p Gram D2H. The resident `gram` is bit-identical to
-                    // the per-call `weighted_crossprod_gpu` on the same device
-                    // (same column-major `X`, same `cublasDdgmm` row-scale, same
-                    // `gemm` reduction order). If residency declines (CUDA
-                    // unavailable / below the GPU Gram threshold / upload
-                    // failure) keep the per-call path.
-                    //
-                    // The key is a VALUE identity of `X` (gam#2515): the host
-                    // pointer alone would let a same-shaped design that reuses
-                    // a freed allocation read the previous design's resident
-                    // Gram. The fingerprint pass is `O(n·p)` against the
-                    // `O(n·p²)` product it gates.
-                    let key = (
-                        gam_linalg::matrix::array2_bits_fingerprint(&x_dense) as usize,
-                        x_dense.nrows(),
-                        p,
-                    );
-                    let cache_hit = matches!(
-                        &workspace.resident_design_gram,
-                        Some((k0, k1, k2, _)) if (*k0, *k1, *k2) == key
-                    );
-                    if !cache_hit {
-                        workspace.resident_design_gram =
-                            gam_gpu::linalg_dispatch::ResidentDesignGram::try_new(x_dense.view())
-                                .map(|g| (key.0, key.1, key.2, g));
-                    }
-                    if let Some((_, _, _, gram)) = workspace.resident_design_gram.as_ref() {
-                        if let Some(h) = gram.gram(weights.view()) {
-                            return Ok(h);
-                        }
-                    }
-                    return crate::gpu::pirls_gpu::weighted_crossprod_gpu(
-                        x_dense.view(),
-                        weights.view(),
-                    )
-                    .map_err(EstimationError::InvalidInput);
-                }
-                gam_gpu::log_backend_inventory_once();
-                // DenseXtWX has no compiled vendor backend on this path; the
-                // workload-size predicate is computed only for diagnostic
-                // logging via the `decide` reason channel.
-                let gpu_decision = gam_gpu::decide(
-                    gam_gpu::GpuKernel::DenseXtWX,
-                    gam_gpu::GpuEligibility::BackendNotCompiled,
-                )
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                gpu_decision
-                    .require_supported()
-                    .map_err(EstimationError::InvalidInput)?;
-                gpu_decision.log();
-                Ok(crate::estimate::reml::assembly::xt_diag_x_dense(&x_dense, weights))
-            }
+            DesignMatrix::Dense(x) if x.is_materialized_dense() => Ok(
+                crate::estimate::reml::assembly::xt_diag_x_dense(&x.to_dense_arc(), weights),
+            ),
             // Observed-Hessian assembly: working weights may be signed
             // (binomial + cloglog, Gamma + identity, etc.). Route through the
             // signed-Gram API so the CSC / sparse-accumulator paths preserve
@@ -741,7 +678,7 @@ impl<'a> GamWorkingModel<'a> {
             });
         let xtwx = match frozen {
             Some(xtwx) => xtwx,
-            None => Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?,
+            None => Self::compute_xtwx_blas(&self.x_original, weights)?,
         };
         let norms = self.keeps_state_root().then(|| gram_column_norms(&xtwx));
         let (mut h, norms) = match &self.coordinate_design {

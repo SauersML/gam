@@ -7,8 +7,6 @@
 //! - Helper functions exclusive to the fixed-ρ fitting path: constraint
 //!   transformation, sparse-native decision, reparam materialisation, prior
 //!   shift assembly, initial-β guess, Gaussian short-circuit assembly, etc.
-//! - The two GPU dispatch blocks (Stage 3.3) that call into
-//!   `crate::gpu::pirls_dispatch_wire`.
 
 use super::{
     // state re-exports
@@ -24,7 +22,6 @@ use super::{
     PirlsPenalty,
     PirlsResult,
     PirlsStatus,
-    PirlsWorkspace,
     SparsePirlsDecision,
     WorkingModelIterationInfo,
     WorkingModelPirlsOptions,
@@ -55,7 +52,6 @@ use super::{
 };
 use crate::active_set;
 use crate::estimate::EstimationError;
-use crate::gpu::pirls_host_dispatch::{try_gaussian_pls_gpu, try_pirls_loop_gpu};
 use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::faer_ndarray::compensated_dot;
 use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
@@ -878,7 +874,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             .and_then(|dense| sparse_from_denseview(dense.view()));
         auto_sparse.unwrap_or(x_original)
     };
-    let mut workspace = PirlsWorkspace::default();
     // A value-only Gaussian probe on a sparse design whose cache carries the
     // sparse `XᵀWX` takes the same solve path as the full evaluations of that
     // fit: the sparse solve reads only coefficient-space statistics, and the
@@ -1024,33 +1019,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         }
     };
 
-    // Stage 3.3-GI: GPU exact PLS dispatch — see pirls_host_dispatch::try_gaussian_pls_gpu.
-    if let Some(result) = try_gaussian_pls_gpu(
-        link_function,
-        config,
-        penalty.coefficient_lower_bounds,
-        penalty.linear_constraints_original,
-        gaussian_fixed_cache,
-        &penalty_active,
-        &qs_arc,
-        &x_original,
-        use_sparse_native,
-        penalty.p,
-        || materialize_final_reparam_result(),
-        y,
-        priorweights,
-        offset,
-        coordinate_frame,
-        &linear_constraints,
-        // gh#2544: this dispatch pre-empts the Gaussian-Identity zero-iteration
-        // branch below on the same admission predicate, so the #1868 frozen-row
-        // bundle has to reach it too — otherwise the optimisation is live on the
-        // branch that never runs and dead on the one that does.
-        cost_only_gaussian_rows,
-    ) {
-        return result;
-    }
-
     if matches!(link_function, LinkFunction::Identity)
         && likelihood.spec.is_gaussian_identity()
         && linear_constraints.is_none()
@@ -1072,8 +1040,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         // aborting the whole fit. Gating on `linear_constraints.is_none()`
         // routes every constrained Identity fit to the iterative loop below,
         // which builds a feasible initial point and solves the exact QP via
-        // the active-set solver — mirroring the gate already enforced on the
-        // GPU Gaussian-PLS path in `try_gaussian_pls_gpu`.
+        // the active-set solver.
         //
         // Apply the Gaussian-Identity fixed-data cache only when every
         // precondition for the short-circuit's exact reuse holds: the family
@@ -1098,7 +1065,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             priorweights,
             offset,
             &penalty_active,
-            &mut workspace,
             cache_for_solve,
         )?;
 
@@ -1480,7 +1446,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         y,
         priorweights,
         penalty_active.clone(),
-        workspace,
         config.likelihood.clone(),
         config.link_kind.clone(),
         // Inner Firth/Jeffreys activation must agree with the caller-requested
@@ -1637,27 +1602,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             info.step_halving
         );
     };
-
-    // Stage 3.3 GPU PIRLS-loop dispatch — see pirls_host_dispatch::try_pirls_loop_gpu.
-    if let Some(result) = try_pirls_loop_gpu(
-        config,
-        &penalty_active,
-        use_sparse_native,
-        &linear_constraints,
-        &x_original,
-        &qs_arc,
-        penalty.p,
-        &x_original_for_result,
-        || materialize_final_reparam_result(),
-        y,
-        priorweights,
-        offset,
-        &initial_beta,
-        link_function,
-        coordinate_frame,
-    ) {
-        return result;
-    }
 
     let mut working_summary = runworking_model_pirls(
         &mut working_model,

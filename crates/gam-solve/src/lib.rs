@@ -12,7 +12,6 @@ pub mod gaussian_marginal;
 pub mod gaussian_reml;
 pub mod gaussian_reml_multi_penalty;
 pub mod glm_sufficient_lane;
-pub mod gpu;
 pub mod gpu_kernels;
 pub mod inference;
 pub mod inner_status;
