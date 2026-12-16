@@ -14,10 +14,6 @@ use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::inference::predict_input::build_predict_input_for_model;
-use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
-    predict_survival,
-};
 use gam_predict::FittedModelPredictExt;
 use gam_test_support::calibration::standard_normal_quantile;
 use gam_test_support::rng::TestRng;
@@ -75,20 +71,7 @@ fn predicted_probability(model: &FittedModel, data: &EncodedDataset) -> Array1<f
 
 /// The survival of each row at its own time.
 fn predicted_survival(model: &FittedModel, data: &EncodedDataset) -> Array1<f64> {
-    let zeros = Array1::zeros(N);
-    let request = SurvivalPredictRequest {
-        model,
-        data: data.values.view(),
-        col_map: &data.column_map(),
-        training_headers: Some(&data.headers),
-        primary_offset: &zeros,
-        noise_offset: &zeros,
-        time_grid: None,
-        with_uncertainty: false,
-        estimand: SurvivalPredictEstimand::Plugin,
-    };
-    let predicted = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional);
-    predicted.expect("the prediction").survival.column(0).to_owned()
+    super::predict_at_training_rows(model, data).survival.column(0).to_owned()
 }
 
 fn assert_close(what: &str, one: &Array1<f64>, other: &Array1<f64>, band: f64) {

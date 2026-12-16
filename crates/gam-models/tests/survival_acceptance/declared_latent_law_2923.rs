@@ -3,7 +3,7 @@
 //! `Σ w Φ(−(a + b u)) = Φ(−q)`, and the survival `Φ(−(a + b z))` (#2923). For a Gaussian score this is
 //! the closed form `a = q √(1 + b²)`. On the skewed law below it is wrong by about 0.3.
 
-use super::joint_latent_law_2929::{install, predict_at_training_rows};
+use super::{install, predict_at_training_rows};
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_math::probability::normal_cdf;

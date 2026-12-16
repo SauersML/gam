@@ -21,20 +21,16 @@
 //!    context — recomputed here by bisection from the payload alone — and a JSON
 //!    round trip of the payload predicts bit for bit what the payload did.
 
+use super::{install, predict_at_training_rows};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
-use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
-    predict_survival,
-};
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
 use gam_test_support::rng::TestRng;
-use ndarray::{Array1, Array2};
-use std::collections::HashMap;
+use ndarray::Array2;
 
 const N: usize = 3_000;
 /// Planted per-score slopes on the probit survival index.
@@ -195,41 +191,6 @@ fn fit(data: &gam_data::EncodedDataset, formula: &str, config: &FitConfig) -> Fi
         joint_law_present: fit.joint_latent_law.is_some(),
         latent_law_consumed: fit.latent_law_consumed.clone(),
     }
-}
-
-pub(super) fn install() {
-    super::initialize_cpu_fitting();
-    gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
-}
-
-pub(super) fn predict_at_training_rows(
-    model: &FittedModel,
-    data: &gam_data::EncodedDataset,
-) -> gam_models::survival::SurvivalPredictResult {
-    let col_map: HashMap<String, usize> = data
-        .headers
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), index))
-        .collect();
-    let zeros = Array1::<f64>::zeros(data.values.nrows());
-    predict_survival(
-        SurvivalPredictRequest {
-            model,
-            data: data.values.view(),
-            col_map: &col_map,
-            training_headers: Some(&data.headers),
-            primary_offset: &zeros,
-            noise_offset: &zeros,
-            time_grid: None,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        },
-        SurvivalPredictionCovarianceMode::Conditional,
-    )
-    .expect("saved survival marginal-slope prediction at the training rows")
 }
 
 #[test]

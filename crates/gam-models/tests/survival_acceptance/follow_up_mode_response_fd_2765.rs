@@ -58,7 +58,7 @@ fn responses(probe: &mut dyn OuterSeedProbe) -> Result<Vec<[Array1<f64>; 2]>, Es
 #[test]
 fn survival_marginal_slope_follow_up_mode_response_matches_fd_2765() {
     super::initialize_cpu_fitting();
-    let (data, _, _) = super::follow_up_varying_slope_2765::build_dataset(400);
+    let data = super::follow_up_varying_slope_2765::cohort(400);
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         z_column: Some("z".to_string()),

@@ -5,19 +5,15 @@
 //!
 //! The hazards are proportional, so none of the models holds the truth exactly.
 
+use super::{install, predict_at};
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
-use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
-    predict_survival,
-};
 use gam_test_support::rng::TestRng;
-use ndarray::{Array1, Array2, Axis};
-use std::collections::HashMap;
+use ndarray::{Array1, Axis};
 
 const N: usize = 4_000;
 const FORMULA: &str = "Surv(entry, exit, event) ~ age0 + sex";
@@ -71,30 +67,6 @@ impl Cohort {
         }
         (share / N as f64, events)
     }
-
-    /// The cumulative hazard of each row at the times.
-    fn hazards(&self, model: &FittedModel, times: &[f64]) -> Array2<f64> {
-        let names = self.data.headers.iter().cloned();
-        let columns: HashMap<String, usize> = names.zip(0..).collect();
-        let zeros = Array1::zeros(N);
-        let request = SurvivalPredictRequest {
-            model,
-            data: self.data.values.view(),
-            col_map: &columns,
-            training_headers: Some(&self.data.headers),
-            primary_offset: &zeros,
-            noise_offset: &zeros,
-            time_grid: Some(times),
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        };
-        let predicted = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional);
-        predicted.map_err(|error| error.to_string()).expect("a prediction").cumulative_hazard
-    }
-}
-
-fn install() {
-    super::joint_latent_law_2929::install();
 }
 
 fn marginal_slope() -> FitConfig {
@@ -123,7 +95,8 @@ fn checked_risks(name: &str, cohort: &Cohort, config: &FitConfig) -> [f64; 3] {
     let payload = fit_formula_to_payload(FORMULA.to_string(), &cohort.data, config)
         .unwrap_or_else(|error| panic!("{name}: {error}"));
     let probit = config.survival_likelihood.as_deref() == Some("marginal-slope");
-    let hazards = cohort.hazards(&FittedModel::from_payload(payload), &TIMES);
+    let model = FittedModel::from_payload(payload);
+    let hazards = predict_at(&model, &cohort.data, Some(&TIMES)).cumulative_hazard;
     let mean = |f: &dyn Fn(f64) -> f64| hazards.mapv(f).sum_axis(Axis(0)) / N as f64;
     let survival = mean(&|hazard| (-hazard).exp());
     let index = mean(&|hazard| {
@@ -196,6 +169,7 @@ fn landmark_delayed_entry_boundary_mode_is_saved_with_its_decline_2336() {
     assert!(mass != certificate.tolerance && range.contains(&mass), "{mass} in {range:?}");
     assert!(refusal.reason.contains("not certified"), "{refusal}");
     assert!(fit.require_posterior_mean("survival posterior mean").is_err());
-    let hazards = cohort.hazards(&FittedModel::from_payload(payload), &TIMES[6..]);
+    let model = FittedModel::from_payload(payload);
+    let hazards = predict_at(&model, &cohort.data, Some(&TIMES[6..])).cumulative_hazard;
     assert!(hazards.iter().all(|hazard| hazard.is_finite() && *hazard >= 0.0));
 }
