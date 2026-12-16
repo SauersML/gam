@@ -8,7 +8,7 @@ use arrow::datatypes::{Field, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use csv::StringRecord;
-use gam_spec::ErrorCategory;
+use gam_problem::ErrorCategory;
 use ndarray::Array2;
 use std::collections::HashSet;
 use std::path::Path;

@@ -1,6 +1,6 @@
 //! The typed error every table reader and encoder returns.
 
-use gam_spec::ErrorCategory;
+use gam_problem::ErrorCategory;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
