@@ -1,4 +1,5 @@
 use gam_math::probability::{beta_quantile, is_binomial_trial_count};
+use gam_math::special::stirling_gap;
 use beta_binomial::SuccessLaw;
 use statrs::function::beta::beta_reg;
 
@@ -875,49 +876,55 @@ fn walked_count_band(m: f64, law: SuccessLaw, p_lo: f64, p_hi: f64) -> Option<(f
 /// Gamma jump shape `α = (2−p)/(p−1)` and scale `γ = φ(p−1)μ^{p−1}`, which
 /// reproduce `E[Y] = μ` and `Var(Y) = φμ^p`.
 ///
-/// The zero atom `e^{−λ}` is returned directly at `y = 0`. For `y > 0` the
-/// Poisson weights are accumulated in log-space and the series is truncated once
-/// the remaining Poisson mass beyond the current term is negligible — the Gamma
-/// CDF factor is ≤ 1, so the unsummed tail is bounded by the Poisson survival.
-#[inline]
+/// The sum starts at the most likely number of jumps and runs outwards. Both ways
+/// the Poisson weights fall by a ratio that keeps falling, so what is left is under
+/// a geometric series, and a side ends once that is under a rounding of the sum:
+/// after about `√λ` terms, not `λ`.
 fn tweedie_cdf_at(y: f64, mu: f64, phi: f64, power: f64) -> f64 {
     if !(y.is_finite() && y >= 0.0) {
         return f64::NAN;
     }
     let lambda = mu.powf(2.0 - power) / (phi * (2.0 - power));
+    if !lambda.is_finite() {
+        // Without dispersion the law is the point mass at its mean.
+        return if y >= mu { 1.0 } else { 0.0 };
+    }
     let alpha = (2.0 - power) / (power - 1.0);
     let scale = phi * (power - 1.0) * mu.powf(power - 1.0);
     let zero_mass = (-lambda).exp();
     if y <= 0.0 {
         return zero_mass;
     }
-    let x = y / scale; // unit-scale Gamma argument
-    // Poisson(k; λ) weights via a log-space recurrence: w_k = w_{k-1}·λ/k.
-    // Sum k ≥ 1 only; the k = 0 term contributes the zero atom (GammaCDF = 1 at
-    // any y > 0 for shape 0 is the degenerate point mass already in `zero_mass`).
-    let mut acc = zero_mass; // P(Y ≤ y) includes the no-jump mass (Y = 0 ≤ y)
-    let mut ln_w = -lambda; // ln Poisson(0; λ)
-    let mut remaining = 1.0 - zero_mass; // Poisson mass still unaccounted for (k ≥ 1)
-    // Magnitude sum of the running subtraction `(1 − e^{−λ}) − Σ w_k`.
-    let mut remaining_magnitude = remaining;
-    for k in 1_usize.. {
-        ln_w += lambda.ln() - (k as f64).ln();
-        let w = ln_w.exp();
-        remaining -= w;
-        remaining_magnitude += w;
-        // GammaCDF(y; kα, γ) = P(kα, y/γ) on the unit scale.
-        acc += w * regularized_lower_gamma(alpha * k as f64, x);
-        // Past the Poisson mode the weights decrease and the unsummed tail is at
-        // most the unaccounted mass; once that sits inside the rounding band of
-        // the subtraction producing it, the tail is indistinguishable from zero.
-        if k as f64 > lambda
-            && remaining
-                <= gam_linalg::roundoff::accumulation_growth(k + 1) * remaining_magnitude
-        {
+    let jumps_below = |k: f64| regularized_lower_gamma(alpha * k, y / scale);
+    let unit = gam_linalg::roundoff::UNIT_ROUNDOFF;
+    let mode = lambda.floor().max(1.0);
+    let at_mode =
+        (mode * (lambda / mode).ln() + (mode - lambda) + stirling_gap(mode) - mode.ln()).exp();
+    let mut mass = zero_mass;
+    let (mut k, mut weight) = (mode, at_mode);
+    loop {
+        // More jumps make a sum below `y` less likely, so the terms fall at least
+        // as fast as the weights.
+        let term = weight * jumps_below(k);
+        mass += term;
+        k += 1.0;
+        let ratio = lambda / k;
+        if term * ratio <= unit * mass * (1.0 - ratio) {
+            break;
+        }
+        weight *= ratio;
+    }
+    let (mut k, mut weight) = (mode, at_mode);
+    while k > 1.0 {
+        weight *= k / lambda;
+        k -= 1.0;
+        mass += weight * jumps_below(k);
+        let ratio = k / lambda;
+        if weight * ratio <= unit * mass * (1.0 - ratio) {
             break;
         }
     }
-    acc.clamp(0.0, 1.0)
+    mass.min(1.0)
 }
 
 /// Quantile (inverse CDF) of a Tweedie compound Poisson–Gamma response
@@ -2208,6 +2215,32 @@ mod tests {
         assert!(poisson_moment_matched_interval(2.0, 1.0, 0.025, 0.975).is_none()); // total_var < μ
         assert!(poisson_moment_matched_interval(f64::NAN, 5.0, 0.025, 0.975).is_none());
         assert!(poisson_moment_matched_interval(2.0, 5.0, 0.025, 0.975).is_some());
+    }
+
+    /// The sum over every number of jumps, from the bottom of the distribution to its
+    /// top. The reference's running logarithm reaches `λ ≈ 1200` and rounds at every one
+    /// of as many steps, which leaves it about `10⁻¹¹`.
+    #[test]
+    fn tweedie_cdf_is_the_sum_over_all_jump_counts() {
+        for (mu, phi, power) in [(0.3_f64, 2.0, 1.5), (4.0, 0.7, 1.2), (30.0, 0.02, 1.6), (9.0, 0.01, 1.9)] {
+            let lambda = mu.powf(2.0 - power) / (phi * (2.0 - power));
+            let alpha = (2.0 - power) / (power - 1.0);
+            let scale = phi * (power - 1.0) * mu.powf(power - 1.0);
+            let sd = (phi * mu.powf(power)).sqrt();
+            for y in [0.01 * mu, (mu - 3.0 * sd).max(0.1 * mu), mu, mu + 2.0 * sd, mu + 9.0 * sd] {
+                let mut log_weight = -lambda;
+                let mut want = (-lambda).exp();
+                for k in 1..3000 {
+                    log_weight += (lambda / f64::from(k)).ln();
+                    want += log_weight.exp() * regularized_lower_gamma(alpha * f64::from(k), y / scale);
+                }
+                let got = tweedie_cdf_at(y, mu, phi, power);
+                assert!(
+                    (got - want).abs() <= 1.0e-10 * want,
+                    "μ = {mu}, φ = {phi}, p = {power}, λ = {lambda}, y = {y}: {got} against {want}"
+                );
+            }
+        }
     }
 
     #[test]
