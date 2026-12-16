@@ -1,11 +1,10 @@
-use gam::inference::data::EncodedDataset;
-use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
+use crate::common::{dataset, grid, term_spec};
 use gam::terms::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, OneDimensionalBoundary, PeriodicBSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_first_derivative_nd};
 use gam::terms::smooth::{
     SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec, build_term_collection_design,
 };
-use gam::terms::term_builder::build_termspec;
 use ndarray::{Array2, Axis, array};
+use std::f64::consts::TAU;
 
 fn periodic_derivative_dense(
     u: ndarray::ArrayView1<'_, f64>,
@@ -70,7 +69,7 @@ fn cyclic_derivative_penalty_wraps_and_has_constant_nullspace() {
 }
 
 #[test]
-fn periodic_bspline_terms_build_with_cyclic_penalty_and_formula_alias() {
+fn periodic_bspline_terms_build_with_cyclic_penalty() {
     let x = array![0.0, 0.125, 0.25, 0.5, 0.75, 1.0];
     let data = Array2::from_shape_vec((x.len(), 1), x.to_vec()).unwrap();
     let term = SmoothTermSpec {
@@ -215,219 +214,51 @@ fn periodic_bspline_terms_build_with_cyclic_penalty_and_formula_alias() {
         }
         other => panic!("unexpected metadata {other:?}"),
     }
-
-    let ds = EncodedDataset {
-        headers: vec!["y".to_string(), "u".to_string()],
-        values: Array2::from_shape_vec(
-            (x.len(), 2),
-            x.iter().flat_map(|&v| [v.sin(), v]).collect(),
-        )
-        .unwrap(),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "u".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![ColumnKindTag::Continuous, ColumnKindTag::Continuous],
-    };
-    // periodic smooths require explicit `period=` (cycle 27): silent
-    // inference from data range is sample-dependent and rarely matches
-    // user intent (e.g. uniform draws on [0, 1] give period < 1).
-    // One canonical spelling per behaviour (311c4b3d9d): the retired `type=`
-    // alias is refused and points at `bs`, and the canonical spelling builds.
-    let refused = gam::inference::formula_dsl::parse_formula(
-        "y ~ s(u, type=periodic, k=9, period=1)",
-    )
-    .err()
-    .expect("the retired `type=` alias must be refused");
-    assert!(
-        format!("{refused:?}").contains("use `bs`"),
-        "the refusal must name the canonical option: {refused:?}"
-    );
-    let parsed =
-        gam::inference::formula_dsl::parse_formula("y ~ s(u, bs=cyclic, k=9, period=1)")
-            .unwrap();
-    let cmap = ds.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &ds,
-        &cmap,
-        &mut notes,
-    )
-    .unwrap();
-    match &terms.smooth_terms[0].basis {
-        SmoothBasisSpec::BSpline1D { spec, .. } => match spec.knotspec {
-            BSplineKnotSpec::PeriodicUniform { num_basis, .. } => assert_eq!(num_basis, 9),
-            _ => panic!("formula alias did not create periodic knotspec"),
-        },
-        _ => panic!("formula alias did not create 1D periodic smooth"),
-    }
-
-    let cyclic = gam::inference::formula_dsl::parse_formula(
-        "y ~ cyclic(u, k=9, period_start=0, period_end=1)",
-    )
-    .unwrap();
-    let cyclic_terms = build_termspec(
-        &cyclic.terms,
-        &ds,
-        &cmap,
-        &mut notes,
-    )
-    .unwrap();
-    match &cyclic_terms.smooth_terms[0].basis {
-        SmoothBasisSpec::BSpline1D { spec, .. } => match spec.knotspec {
-            BSplineKnotSpec::PeriodicUniform {
-                data_range,
-                num_basis,
-                ..
-            } => {
-                assert_eq!(num_basis, 9);
-                assert_eq!(data_range, (0.0, 1.0));
-            }
-            _ => panic!("cyclic() did not create periodic knotspec"),
-        },
-        _ => panic!("cyclic() did not create 1D periodic smooth"),
-    }
 }
 
 #[test]
-fn cyclic_alias_default_basis_size_matches_periodic_s_smooth() {
-    let n = 40usize;
-    let values = Array2::from_shape_vec(
-        (n, 2),
-        (0..n)
-            .flat_map(|i| {
-                let u = i as f64 / n as f64;
-                [(std::f64::consts::TAU * u).sin(), u]
-            })
-            .collect(),
-    )
-    .unwrap();
-    let ds = EncodedDataset {
-        headers: vec!["y".to_string(), "u".to_string()],
-        values,
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "u".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![ColumnKindTag::Continuous, ColumnKindTag::Continuous],
-    };
-    let cmap = ds.column_map();
-    let mut notes = Vec::new();
-    let formulas = [
-        "y ~ s(u, periodic=true, period_start=0, period_end=1)",
-        "y ~ cyclic(u, period_start=0, period_end=1)",
-    ];
-    let mut basis_sizes = Vec::new();
-    for formula in formulas {
-        let parsed = gam::inference::formula_dsl::parse_formula(formula).unwrap();
-        let terms = build_termspec(
-            &parsed.terms,
-            &ds,
-            &cmap,
-            &mut notes,
-        )
-        .unwrap();
-        match &terms.smooth_terms[0].basis {
-            SmoothBasisSpec::BSpline1D { spec, .. } => match spec.knotspec {
-                BSplineKnotSpec::PeriodicUniform { num_basis, .. } => {
-                    basis_sizes.push(num_basis);
-                }
-                _ => panic!("{formula} did not create periodic knotspec"),
-            },
-            _ => panic!("{formula} did not create 1D periodic smooth"),
+fn every_cyclic_spelling_builds_one_periodic_basis() {
+    let u = grid(40);
+    let y: Vec<f64> = u.iter().map(|u| (TAU * u).sin()).collect();
+    let data = dataset(&[("y", &y), ("u", &u)]);
+    let size = |term: &str| {
+        let spec = term_spec(&format!("y ~ {term}"), &data).expect(term);
+        let SmoothBasisSpec::BSpline1D { spec, .. } = &spec.smooth_terms[0].basis else {
+            panic!("`{term}` is not a B-spline");
+        };
+        match spec.knotspec {
+            BSplineKnotSpec::PeriodicUniform { data_range, num_basis, .. } => {
+                assert_eq!(data_range, (0.0, 1.0), "`{term}`");
+                num_basis
+            }
+            ref other => panic!("`{term}` is not periodic: {other:?}"),
         }
-    }
-    assert_eq!(basis_sizes[0], basis_sizes[1]);
+    };
+    assert_eq!(size("s(u, bs=cyclic, k=9, period=1)"), 9);
+    assert_eq!(size("cyclic(u, k=9, period_start=0, period_end=1)"), 9);
+    assert_eq!(
+        size("s(u, periodic=true, period_start=0, period_end=1)"),
+        size("cyclic(u, period_start=0, period_end=1)")
+    );
+    let refused = term_spec("y ~ s(u, type=periodic, k=9, period=1)", &data).expect_err("type=");
+    assert!(refused.contains("use `bs`"), "{refused}");
 }
 
 #[test]
 fn cylinder_formula_builds_tensor_with_periodic_margin() {
-    let two_pi = std::f64::consts::TAU;
-    let data = EncodedDataset {
-        headers: vec!["y".to_string(), "theta".to_string(), "h".to_string()],
-        values: array![
-            [0.0, 0.0, 0.25],
-            [0.0, two_pi, 0.25],
-            [0.0, two_pi / 2.0, 0.75],
-        ],
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "y".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "theta".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "h".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-        ],
+    let theta = [0.0, TAU, TAU / 2.0];
+    let data = dataset(&[("y", &[0.0; 3]), ("theta", &theta), ("h", &[0.25, 0.25, 0.75])]);
+    let terms = term_spec("y ~ s(theta, h, periodic=[0], period=[2*pi, None], k=8)", &data)
+        .expect("cylinder");
+    let SmoothBasisSpec::TensorBSpline { spec, .. } = &terms.smooth_terms[0].basis else {
+        panic!("not a tensor product");
     };
-    let parsed = gam::inference::formula_dsl::parse_formula(
-        "y ~ s(theta, h, periodic=[0], period=[2*pi, None], k=8)",
-    )
-    .unwrap();
-    let cmap = data.column_map();
-    let mut notes = Vec::new();
-    let terms = build_termspec(
-        &parsed.terms,
-        &data,
-        &cmap,
-        &mut notes,
-    )
-    .unwrap();
-    match &terms.smooth_terms[0].basis {
-        SmoothBasisSpec::TensorBSpline { spec, .. } => {
-            assert!(matches!(
-                spec.marginalspecs[0].knotspec,
-                BSplineKnotSpec::PeriodicUniform { .. }
-            ));
-            assert!(matches!(
-                spec.marginalspecs[1].knotspec,
-                BSplineKnotSpec::Generate { .. }
-            ));
-        }
-        _ => panic!("mixed periodic s(theta,h) should build a tensor smooth"),
-    }
-    let design = build_term_collection_design(data.values.view(), &terms).unwrap();
-    let dense = design.smooth.term_designs[0].to_dense();
-    for col in 0..dense.ncols() {
-        assert!(
-            (dense[[0, col]] - dense[[1, col]]).abs() < 1e-12,
-            "periodic tensor margin differs across seam at column {col}"
-        );
+    let [around, along] = [0, 1].map(|margin| &spec.marginalspecs[margin].knotspec);
+    assert!(matches!(around, BSplineKnotSpec::PeriodicUniform { .. }), "{around:?}");
+    assert!(matches!(along, BSplineKnotSpec::Generate { .. }), "{along:?}");
+    let design = build_term_collection_design(data.values.view(), &terms).expect("design");
+    let columns = design.smooth.term_designs[0].to_dense();
+    for (start, end) in columns.row(0).iter().zip(columns.row(1)) {
+        assert!((start - end).abs() < 1e-12, "{start} at 0 and {end} at 2π");
     }
 }

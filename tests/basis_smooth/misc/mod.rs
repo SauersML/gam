@@ -7,7 +7,6 @@ mod bc_anchored_large_k_robust;
 mod bc_fit_quality_sanity;
 mod bc_minimum_k_stability;
 mod bc_periodic_combination_rejected;
-mod constant_curvature_recovers_curvature_sign_1404;
 mod open_knot_derivative_sparse_scalar_consistency;
 pub(crate) mod penalized_complexity_prior;
 mod periodic_1d_degree_sweep;

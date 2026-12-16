@@ -7,8 +7,10 @@ pub(crate) mod smooth_truth_scoring;
 
 use csv::StringRecord;
 use gam::data::EncodedDataset;
+use gam::inference::formula_dsl::parse_formula;
 use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
+use gam::smooth::{TermCollectionSpec, build_term_collection_design};
+use gam::terms::term_builder::build_termspec;
 use gam::test_support::cli_harness::run_or_panic;
 use gam::test_support::rng::TestRng;
 use gam::{
@@ -59,6 +61,13 @@ pub(crate) fn dataset(columns: &[(&str, &[f64])]) -> EncodedDataset {
         .map(|i| columns.iter().map(|(_, values)| values[i].to_string()).collect::<StringRecord>())
         .collect();
     encode_recordswith_inferred_schema(headers, rows).expect("encode dataset")
+}
+
+/// The terms that `formula` builds on `data`.
+pub(crate) fn term_spec(formula: &str, data: &EncodedDataset) -> Result<TermCollectionSpec, String> {
+    let parsed = parse_formula(formula).map_err(|error| error.to_string())?;
+    build_termspec(&parsed.terms, data, &data.column_map(), &mut Vec::new())
+        .map_err(|error| error.to_string())
 }
 
 /// Fit `formula` and require the standard fit.

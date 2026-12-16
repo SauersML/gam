@@ -1,7 +1,7 @@
 """#944 user-facing curvature-as-an-estimand surface.
 
 The κ̂ + profile-CI + κ=0 flatness machinery (`curvature_inference_forspec`)
-is proven exact by the Rust e2e (`constant_curvature_kappa_inference_e2e.rs`).
+is proven exact by the Rust e2e (`constant_curvature_inference.rs`).
 This test asserts the same payoff is reachable from the Python user path:
 
   * `model.summary().curvature_estimands` surfaces the fitted κ̂ for every
