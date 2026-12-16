@@ -226,7 +226,7 @@ pub(crate) fn fixed_glm_dispersion(
 /// (Tweedie / fixed-φ Gaussian) — i.e. the Newton/LM step is computed for the
 /// penalized objective `k·D(β) + βᵀSβ`, whose argmin is the true penalized MLE
 /// (`max ℓ − ½βᵀSβ`, since the Gamma/Tweedie log-likelihood is `−½·k·D`). But
-/// `loglik_deviance` returns the *reported* deviance `D` (φ ≡ 1), so the LM
+/// `calculate_deviance_from_eta` returns the *reported* deviance `D` (φ ≡ 1), so the LM
 /// gain-ratio would compare the *actual* reduction in `D + βᵀSβ` against a
 /// *predicted* reduction built for `k·D + βᵀSβ`. When `k ≠ 1` those two
 /// objectives have different minima; at a heavily-penalized ρ every step that

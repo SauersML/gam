@@ -69,7 +69,7 @@ fn certified_link_means(
 }
 
 #[inline]
-fn certified_prior_weight(row: usize, eta: f64, weight: f64) -> Result<f64, EstimationError> {
+pub(crate) fn certified_prior_weight(row: usize, eta: f64, weight: f64) -> Result<f64, EstimationError> {
     if weight.is_finite() && weight >= 0.0 {
         Ok(weight)
     } else {
@@ -828,7 +828,7 @@ fn negbin_theta_score_and_info_from_means(
             return Ok((0.0, 0.0, 0.0));
         }
         let yi = y[i];
-        if !valid_count_response(yi) {
+        if !gam_spec::is_count_value(yi) {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 i,
                 "negative-binomial response",
@@ -909,7 +909,7 @@ pub(crate) fn negbin_theta_score_eta_gradient(
             return Ok(0.0);
         }
         let yi = y[i];
-        if !valid_count_response(yi) {
+        if !gam_spec::is_count_value(yi) {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 i,
                 "negative-binomial response",
@@ -957,7 +957,7 @@ pub(crate) fn estimate_negbin_theta_from_eta(
         if wi == 0.0 {
             return Ok((0.0, 0.0));
         }
-        if !valid_count_response(y[i]) {
+        if !gam_spec::is_count_value(y[i]) {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 i,
                 "negative-binomial response",

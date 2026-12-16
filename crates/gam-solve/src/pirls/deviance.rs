@@ -1119,7 +1119,7 @@ pub fn deviance_eta_row_on_measure(
                     *theta,
                 ));
             }
-            if !valid_count_response(y) {
+            if !gam_spec::is_count_value(y) {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(
                     row,
                     "negative-binomial response",
@@ -2251,7 +2251,7 @@ pub(crate) fn pirls_data_log_kernel_from_eta(
 /// reductions; each sum runs over the same summands in the same order as the
 /// two-pass path, so both values are bit-identical to it. Returns `None` for a
 /// profiled Gaussian, for Tweedie (whose response validation lives in
-/// `loglik_deviance`) and for a non-zero scale; the caller keeps the two-pass
+/// `calculate_deviance_from_eta`) and for a non-zero scale; the caller keeps the two-pass
 /// path there.
 pub(crate) fn unit_measure_deviance_and_log_kernel_from_eta(
     y: ArrayView1<f64>,

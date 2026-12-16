@@ -92,7 +92,7 @@ pub(crate) use super::*;
 mod tests {
     use super::loop_driver::{default_beta_guess_external, exact_lambdas_from_rho};
     use super::reweight::madsen_lm_accept_factor;
-    use super::{DENSE_OUTER_MAX_P, DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig, PirlsLinearSolvePath, PirlsProblem, PirlsWorkspace, SparseXtWxCache, WeightFamily, WeightLink, WorkingDerivativeBuffersMut, bernoulli_geometry_from_jet, calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics, compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale, deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho, observed_weight_dispatch, observed_weight_noncanonical, pirls_data_log_kernel_from_eta, select_active_set_release, should_log_pirls_decision_summary, should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds, stable_finite_signed_sum, unit_measure_deviance_and_log_kernel_from_eta, update_glmvectors, variance_jet_for_weight_family, write_gamma_log_working_state, write_negative_binomial_log_working_state, write_poisson_log_working_state, write_tweedie_log_working_state};
+    use super::{DENSE_OUTER_MAX_P, DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig, PirlsLinearSolvePath, PirlsProblem, PirlsWorkspace, SparseXtWxCache, WeightFamily, WeightLink, WorkingDerivativeBuffersMut, WorkingRowRule, LogLinkRule, bernoulli_row_from_jet, calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics, compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale, deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho, observed_weight_dispatch, observed_weight_noncanonical, pirls_data_log_kernel_from_eta, select_active_set_release, should_log_pirls_decision_summary, should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds, stable_finite_signed_sum, unit_measure_deviance_and_log_kernel_from_eta, variance_jet_for_weight_family};
     use crate::estimate::EstimationError;
     use crate::mixture_link::{InverseLinkJet as MixtureInverseLinkJet, state_fromspec};
     use approx::assert_relative_eq;
@@ -484,7 +484,7 @@ mod tests {
         let mut d1 = Array1::zeros(n);
         let mut d2 = Array1::zeros(n);
         let mut d3 = Array1::zeros(n);
-        write_poisson_log_working_state(
+        WorkingRowRule::LogLink(LogLinkRule::Poisson).fill(
             y.view(),
             &eta,
             prior.view(),
@@ -544,11 +544,10 @@ mod tests {
             let mut d1 = Array1::zeros(n);
             let mut d2 = Array1::zeros(n);
             let mut d3 = Array1::zeros(n);
-            write_gamma_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::Gamma { shape }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                shape,
                 &mut mu,
                 &mut w,
                 &mut z,
@@ -564,11 +563,10 @@ mod tests {
             let mut mu_plain = Array1::zeros(n);
             let mut w_plain = Array1::zeros(n);
             let mut z_plain = Array1::zeros(n);
-            write_gamma_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::Gamma { shape }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                shape,
                 &mut mu_plain,
                 &mut w_plain,
                 &mut z_plain,
@@ -595,12 +593,10 @@ mod tests {
             let mut d1 = Array1::zeros(n);
             let mut d2 = Array1::zeros(n);
             let mut d3 = Array1::zeros(n);
-            write_tweedie_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::Tweedie { p, phi }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                p,
-                phi,
                 &mut mu,
                 &mut w,
                 &mut z,
@@ -616,12 +612,10 @@ mod tests {
             let mut mu_plain = Array1::zeros(n);
             let mut w_plain = Array1::zeros(n);
             let mut z_plain = Array1::zeros(n);
-            write_tweedie_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::Tweedie { p, phi }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                p,
-                phi,
                 &mut mu_plain,
                 &mut w_plain,
                 &mut z_plain,
@@ -647,11 +641,10 @@ mod tests {
             let mut d1 = Array1::zeros(n);
             let mut d2 = Array1::zeros(n);
             let mut d3 = Array1::zeros(n);
-            write_negative_binomial_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::NegativeBinomial { theta }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                theta,
                 &mut mu,
                 &mut w,
                 &mut z,
@@ -667,11 +660,10 @@ mod tests {
             let mut mu_plain = Array1::zeros(n);
             let mut w_plain = Array1::zeros(n);
             let mut z_plain = Array1::zeros(n);
-            write_negative_binomial_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::NegativeBinomial { theta }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                theta,
                 &mut mu_plain,
                 &mut w_plain,
                 &mut z_plain,
@@ -705,7 +697,7 @@ mod tests {
         let y = array![1.0];
 
         let (mut mu, mut w, mut z) = sentinels();
-        let err = write_poisson_log_working_state(
+        let err = WorkingRowRule::LogLink(LogLinkRule::Poisson).fill(
             y.view(),
             &eta,
             array![1e10].view(),
@@ -722,11 +714,10 @@ mod tests {
         assert_atomic(&mu, &w, &z);
 
         let (mut mu, mut w, mut z) = sentinels();
-        write_gamma_log_working_state(
+        WorkingRowRule::LogLink(LogLinkRule::Gamma { shape: 1e308 }).fill(
             y.view(),
             &array![0.0],
             array![2.0].view(),
-            1e308,
             &mut mu,
             &mut w,
             &mut z,
@@ -736,12 +727,10 @@ mod tests {
         assert_atomic(&mu, &w, &z);
 
         let (mut mu, mut w, mut z) = sentinels();
-        write_tweedie_log_working_state(
+        WorkingRowRule::LogLink(LogLinkRule::Tweedie { p: 1.000_001, phi: 1e308 }).fill(
             y.view(),
             &array![-700.0],
             array![1.0].view(),
-            1.000_001,
-            1e308,
             &mut mu,
             &mut w,
             &mut z,
@@ -751,11 +740,10 @@ mod tests {
         assert_atomic(&mu, &w, &z);
 
         let (mut mu, mut w, mut z) = sentinels();
-        write_negative_binomial_log_working_state(
+        WorkingRowRule::LogLink(LogLinkRule::NegativeBinomial { theta: 3.0 }).fill(
             y.view(),
             &eta,
             array![1e308].view(),
-            3.0,
             &mut mu,
             &mut w,
             &mut z,
@@ -792,7 +780,7 @@ mod tests {
         let mut mu = Array1::from_elem(3, 17.0);
         let mut weights = Array1::from_elem(3, 19.0);
         let mut z = Array1::from_elem(3, 23.0);
-        let err = write_poisson_log_working_state(
+        let err = WorkingRowRule::LogLink(LogLinkRule::Poisson).fill(
             y.view(),
             &eta,
             prior.view(),
@@ -819,10 +807,9 @@ mod tests {
         let mut mu = Array1::zeros(4);
         let mut weights = Array1::zeros(4);
         let mut z = Array1::zeros(4);
-        update_glmvectors(
+        WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
             y.view(),
             &eta,
-            &InverseLink::Standard(StandardLink::Logit),
             prior.view(),
             &mut mu,
             &mut weights,
@@ -851,10 +838,9 @@ mod tests {
         let mut mu = Array1::zeros(4);
         let mut weights = Array1::zeros(4);
         let mut z = Array1::zeros(4);
-        update_glmvectors(
+        WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
             y.view(),
             &eta,
-            &InverseLink::Standard(StandardLink::Logit),
             prior.view(),
             &mut mu,
             &mut weights,
@@ -875,10 +861,9 @@ mod tests {
             let mut mu = Array1::zeros(1);
             let mut weights = Array1::zeros(1);
             let mut z = Array1::zeros(1);
-            let refused = update_glmvectors(
+            let refused = WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
                 array![y_value].view(),
                 &array![eta_value],
-                &InverseLink::Standard(StandardLink::Logit),
                 array![1.0].view(),
                 &mut mu,
                 &mut weights,
@@ -900,10 +885,9 @@ mod tests {
             let mut mu = Array1::zeros(1);
             let mut weight = Array1::zeros(1);
             let mut z = Array1::zeros(1);
-            update_glmvectors(
+            WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
                 y.view(),
                 &eta,
-                &InverseLink::Standard(StandardLink::Logit),
                 prior.view(),
                 &mut mu,
                 &mut weight,
@@ -1509,10 +1493,9 @@ mod tests {
         let mut weights = Array1::zeros(1);
         let mut z = Array1::zeros(1);
 
-        update_glmvectors(
+        WorkingRowRule::Bernoulli(&inverse_link).fill(
             y.view(),
             &eta,
-            &inverse_link,
             priorweights.view(),
             &mut mu,
             &mut weights,
@@ -1600,10 +1583,9 @@ mod tests {
             let mut weights = Array1::zeros(1);
             let mut z = Array1::zeros(1);
 
-            update_glmvectors(
+            WorkingRowRule::Bernoulli(&inverse_link).fill(
                 y.view(),
                 &eta,
-                &inverse_link,
                 priorweights.view(),
                 &mut mu,
                 &mut weights,
@@ -1652,10 +1634,9 @@ mod tests {
             let mut weights = Array1::zeros(1);
             let mut z = Array1::zeros(1);
 
-            update_glmvectors(
+            WorkingRowRule::Bernoulli(&inverse_link).fill(
                 y.view(),
                 &eta,
-                &inverse_link,
                 priorweights.view(),
                 &mut mu,
                 &mut weights,
@@ -1692,10 +1673,9 @@ mod tests {
             let mut weights = Array1::zeros(1);
             let mut z = Array1::zeros(1);
 
-            let result = update_glmvectors(
+            let result = WorkingRowRule::Bernoulli(&inverse_link).fill(
                 y.view(),
                 &eta,
-                &inverse_link,
                 priorweights.view(),
                 &mut mu,
                 &mut weights,
@@ -1731,7 +1711,7 @@ mod tests {
                 eta,
                 jet.mu,
             );
-            let geometry = bernoulli_geometry_from_jet(0, eta, 1.0, 1.0, jet, omm)
+            let geometry = bernoulli_row_from_jet(0, eta, 1.0, 1.0, jet, omm)
                 .expect("saturating-band row must be representable");
             (geometry.weight, geometry.c, geometry.d)
         };
@@ -6275,7 +6255,7 @@ mod beta_logit_fisher_row_tail_tests {
             (30.0, 9.9999999999981285e-1, 28.999999999998961, 1.871524593762105e-13, -1.8715245937561751e-13),
         ];
         for (eta, weight, z, c, d) in references {
-            let row = exact_beta_logit_row(0, eta, Some(y), 1.0, phi)
+            let row = exact_beta_logit_row(0, eta, y, 1.0, phi)
                 .unwrap_or_else(|error| panic!("beta-logit row at eta={eta} refused: {error:?}"));
             for (label, value, reference) in
                 [("W", row.weight, weight), ("z", row.z, z), ("c", row.c, c), ("d", row.d, d)]
@@ -6301,9 +6281,9 @@ mod beta_logit_fisher_row_tail_tests {
         let phi = 4.0;
         let tail_response = 2.0_f64.powi(-40);
         for eta in [20.0, 30.0, 40.0, 60.0] {
-            let upper = exact_beta_logit_row(0, eta, Some(1.0 - tail_response), 1.0, phi)
+            let upper = exact_beta_logit_row(0, eta, 1.0 - tail_response, 1.0, phi)
                 .unwrap_or_else(|error| panic!("upper-tail row at eta={eta} refused: {error:?}"));
-            let lower = exact_beta_logit_row(0, -eta, Some(tail_response), 1.0, phi)
+            let lower = exact_beta_logit_row(0, -eta, tail_response, 1.0, phi)
                 .unwrap_or_else(|error| panic!("lower-tail row at eta={} refused: {error:?}", -eta));
             for (label, up, mirrored) in [
                 ("W", upper.weight, lower.weight),
@@ -6320,7 +6300,7 @@ mod beta_logit_fisher_row_tail_tests {
         }
         // At η = 40 the 60-digit reference is W = 1 − 8.5e-18, z = 39 + 4.4e-16,
         // c = 8.4967085105831768e-18 and d = −8.4967085105831755e-18.
-        let upper = exact_beta_logit_row(0, 40.0, Some(1.0 - tail_response), 1.0, phi)
+        let upper = exact_beta_logit_row(0, 40.0, 1.0 - tail_response, 1.0, phi)
             .expect("upper-tail row at eta=40");
         assert!(relative_error(upper.c, 8.4967085105831768e-18) <= 1e-12, "c = {:e}", upper.c);
         assert!(relative_error(upper.d, -8.4967085105831755e-18) <= 1e-12, "d = {:e}", upper.d);

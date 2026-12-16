@@ -153,141 +153,36 @@ pub(crate) fn generic_edm_row(
     })
 }
 
-#[inline]
-fn certify_prior_weight(row: usize, eta: f64, prior_weight: f64) -> Result<(), EstimationError> {
-    if prior_weight.is_finite() && prior_weight >= 0.0 {
-        Ok(())
-    } else {
-        Err(EstimationError::pirls_row_geometry_unrepresentable(row, "prior weight", eta, prior_weight))
-    }
-}
-
-#[inline]
-fn certify_generic_dispersion(phi: f64) -> Result<(), EstimationError> {
-    if phi.is_finite() && phi > 0.0 {
-        Ok(())
-    } else {
-        crate::bail_invalid_estim!("dispersion phi must be finite and > 0; got {phi}")
-    }
-}
-
-#[inline]
-fn finite_generic_value(row: usize, quantity: &'static str, eta: f64, value: f64) -> Result<f64, EstimationError> {
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(EstimationError::pirls_row_geometry_unrepresentable(row, quantity, eta, value))
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct GenericFisherRow {
-    mu: f64,
-    weight: f64,
-    z: f64,
-    c: f64,
-    d: f64,
-    h1: f64,
-    h2: f64,
-    h3: f64,
-}
-
-fn generic_fisher_row(
+/// Fisher row of a generic cell: `W = w h′²/(φ V(μ))`, `z = η + (y − μ)/h′`.
+pub(crate) fn generic_fisher_row(
     cell: GenericEdmCell,
     phi: f64,
     row: usize,
-    y: Option<f64>,
+    y: f64,
     eta: f64,
     prior_weight: f64,
-) -> Result<GenericFisherRow, EstimationError> {
-    certify_prior_weight(row, eta, prior_weight)?;
-    let (link, one_minus_mu) = generic_edm_link_jet(cell, row, eta)?;
-    let [mu, h1, h2, h3, ..] = link;
+) -> Result<WorkingRow, EstimationError> {
+    let edm = generic_edm_row(cell, row, y, eta, prior_weight / phi)?;
+    let [mu, h1, h2, h3, ..] = edm.link;
+    let link = [h1, h2, h3];
     if prior_weight == 0.0 {
-        return Ok(GenericFisherRow { mu, weight: 0.0, z: eta, c: 0.0, d: 0.0, h1, h2, h3 });
+        return Ok(WorkingRow::weightless(eta, mu, link));
     }
+    certify_generic_edm_response(cell, row, eta, y)?;
     if h1 == 0.0 {
         return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "dmu/deta", eta, h1));
     }
-    let edm = EdmRow {
-        variance: generic_edm_variance(cell),
-        y: y.unwrap_or(mu),
-        scale: prior_weight / phi,
-        eta,
-        link,
-        one_minus_mu,
-    };
     let fisher = edm.fisher_tower().map_err(|message| {
         EstimationError::InvalidInput(format!("{} Fisher tower at row {row}: {message}", cell.name()))
     })?;
-    let weight = finite_generic_value(row, "Fisher weight", eta, fisher.w)?;
-    let c = finite_generic_value(row, "dW/deta", eta, fisher.c)?;
-    let d = finite_generic_value(row, "d2W/deta2", eta, fisher.d)?;
-    let z = match y {
-        Some(y) => {
-            certify_generic_edm_response(cell, row, eta, y)?;
-            finite_generic_value(row, "working response", eta, eta + edm.residual() / h1)?
-        }
-        None => eta,
-    };
-    Ok(GenericFisherRow { mu, weight, z, c, d, h1, h2, h3 })
-}
-
-/// Fisher working state of a generic cell: exact `μ`, Fisher weight
-/// `W = w h′²/(φ V(μ))`, working response `z = η + (y − μ)/h′`, and the
-/// optional curvature/link-jet carriers. Every row is certified before any
-/// output buffer is written.
-pub(crate) fn write_generic_edm_working_state(
-    cell: GenericEdmCell,
-    phi: f64,
-    y: ArrayView1<f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-    mu: &mut Array1<f64>,
-    weights: &mut Array1<f64>,
-    z: &mut Array1<f64>,
-    derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
-) -> Result<(), EstimationError> {
-    certify_generic_dispersion(phi)?;
-    let rows: Vec<GenericFisherRow> = super::par_certified_rows(eta.len(), |i| {
-        generic_fisher_row(cell, phi, i, Some(y[i]), eta[i], priorweights[i])
-    })?;
-    for (i, row) in rows.iter().enumerate() {
-        mu[i] = row.mu;
-        weights[i] = row.weight;
-        z[i] = row.z;
-    }
-    if let Some(derivs) = derivatives {
-        scatter_generic_curvature(&rows, derivs);
-    }
-    Ok(())
-}
-
-/// The curvature carriers of [`write_generic_edm_working_state`] alone, for
-/// outer-derivative reconstruction.
-pub(crate) fn write_generic_edm_eta_curvature(
-    cell: GenericEdmCell,
-    phi: f64,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-    buffers: WorkingDerivativeBuffersMut<'_>,
-) -> Result<(), EstimationError> {
-    certify_generic_dispersion(phi)?;
-    let rows: Vec<GenericFisherRow> = super::par_certified_rows(eta.len(), |i| {
-        generic_fisher_row(cell, phi, i, None, eta[i], priorweights[i])
-    })?;
-    scatter_generic_curvature(&rows, buffers);
-    Ok(())
-}
-
-fn scatter_generic_curvature(rows: &[GenericFisherRow], buffers: WorkingDerivativeBuffersMut<'_>) {
-    for (i, row) in rows.iter().enumerate() {
-        buffers.c[i] = row.c;
-        buffers.d[i] = row.d;
-        buffers.dmu_deta[i] = row.h1;
-        buffers.d2mu_deta2[i] = row.h2;
-        buffers.d3mu_deta3[i] = row.h3;
-    }
+    Ok(WorkingRow {
+        mu,
+        weight: finite_row_value(row, "Fisher weight", eta, fisher.w)?,
+        z: finite_row_value(row, "working response", eta, eta + edm.residual() / h1)?,
+        c: finite_row_value(row, "dW/deta", eta, fisher.c)?,
+        d: finite_row_value(row, "d2W/deta2", eta, fisher.d)?,
+        link,
+    })
 }
 
 /// The observed information `W_obs = −ℓ″` of one generic row and its first
@@ -300,7 +195,7 @@ pub(crate) fn generic_edm_observed_weight_jet(
     eta: f64,
     prior_weight: f64,
 ) -> Result<(f64, f64, f64), EstimationError> {
-    certify_prior_weight(row, eta, prior_weight)?;
+    let prior_weight = certified_prior_weight(row, eta, prior_weight)?;
     if prior_weight == 0.0 {
         return Ok((0.0, 0.0, 0.0));
     }
@@ -310,9 +205,9 @@ pub(crate) fn generic_edm_observed_weight_jet(
         EstimationError::InvalidInput(format!("{} observed tower at row {row}: {message}", cell.name()))
     })?;
     Ok((
-        finite_generic_value(row, "observed Hessian weight", eta, tower.w)?,
-        finite_generic_value(row, "observed Hessian dW/deta", eta, tower.c)?,
-        finite_generic_value(row, "observed Hessian d2W/deta2", eta, tower.d)?,
+        finite_row_value(row, "observed Hessian weight", eta, tower.w)?,
+        finite_row_value(row, "observed Hessian dW/deta", eta, tower.c)?,
+        finite_row_value(row, "observed Hessian d2W/deta2", eta, tower.d)?,
     ))
 }
 
@@ -329,8 +224,8 @@ pub(crate) fn generic_edm_deviance_row(
     let edm = generic_edm_row(cell, row, y, eta, weight)?;
     let [mu, h1, ..] = edm.link;
     let variance = generic_edm_variance(cell).jet(mu, edm.one_minus_mu)[0];
-    let half = finite_generic_value(row, "generic-link half-deviance", eta, 0.5 * weight * edm.unit_deviance())?;
-    let score = finite_generic_value(row, "generic-link eta score", eta, -weight * edm.residual() * (h1 / variance))?;
+    let half = finite_row_value(row, "generic-link half-deviance", eta, 0.5 * weight * edm.unit_deviance())?;
+    let score = finite_row_value(row, "generic-link eta score", eta, -weight * edm.residual() * (h1 / variance))?;
     Ok((half, score))
 }
 

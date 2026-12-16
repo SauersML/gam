@@ -47,11 +47,9 @@ use super::{
     runworking_model_pirls,
     should_use_sparse_native_pirls,
     solve_penalized_least_squares_implicit,
-    standard_inverse_link_jet,
-    update_glmvectors,
 };
 use super::{
-    GamModelFinalState, WorkingLikelihood, WorkingModel, project_coefficients_to_lower_bounds,
+    GamModelFinalState, WorkingModel, WorkingRowRule, project_coefficients_to_lower_bounds,
 };
 use crate::active_set;
 use crate::estimate::EstimationError;
@@ -659,27 +657,8 @@ pub(crate) fn start_working_weights(
     let mut mu = Array1::<f64>::zeros(n);
     let mut weights = Array1::<f64>::zeros(n);
     let mut z = Array1::<f64>::zeros(n);
-    match &config.link_kind {
-        InverseLink::Standard(_) => config.likelihood.irls_update(
-            y,
-            &eta,
-            priorweights,
-            &mut mu,
-            &mut weights,
-            &mut z,
-            None,
-        )?,
-        link => update_glmvectors(
-            y,
-            &eta,
-            link,
-            priorweights,
-            &mut mu,
-            &mut weights,
-            &mut z,
-            None,
-        )?,
-    }
+    WorkingRowRule::new(&config.likelihood, &config.link_kind)?
+        .fill(y, &eta, priorweights, &mut mu, &mut weights, &mut z, None)?;
     Ok(weights)
 }
 
@@ -713,7 +692,7 @@ pub(super) fn solve_intercept_for_prevalence(
                 "state-bearing link reached state-less arm in solve_intercept_for_prevalence",
             ))
         };
-        standard_inverse_link_jet(&inverse_link, eta)
+        crate::mixture_link::inverse_link_jet_for_inverse_link(&inverse_link, eta)
             .map(|jet| jet.mu - prevalence)
             .unwrap_or(f64::NAN)
     }

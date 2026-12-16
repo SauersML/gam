@@ -63,17 +63,14 @@ pub use curvature::*;
 pub use deviance::*;
 pub(crate) use dispersion::*;
 pub(crate) use family_state::*;
-// The count-response contract is needed by `gam-inference`'s HMC entry
-// points, which the `pub(crate)` glob above cannot reach; naming the two
-// items explicitly is what keeps that crate from carrying its own copy. The
-// reciprocal-link domain contract is shared the same way with the bounded
-// coefficient path in `gam-models`, so both solvers step-halve on one rule.
+// Shared with `gam-inference`'s HMC entry points (count responses) and with the
+// bounded coefficient path in `gam-models` (reciprocal links).
 pub use family_state::{
-    certify_count_responses, require_reciprocal_link_domain, reciprocal_power_link,
-    valid_count_response,
+    certify_count_responses, reciprocal_power_link, require_reciprocal_link_domain,
 };
 pub(crate) use gam_working_model::*;
 pub(crate) use generic_edm::*;
+pub(crate) use log_link_working_state::LogLinkRule;
 pub(crate) use row_pass::*;
 pub use glm_update::*;
 pub use low_rank::*;

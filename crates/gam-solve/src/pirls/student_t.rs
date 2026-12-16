@@ -169,6 +169,31 @@ impl StudentTScale {
         )
     }
 
+    /// The EM row: weight `prior·(ν+1)/D` and working response `z = y`, so that
+    /// `W·(z − η)` is the exact score.
+    pub(crate) fn working_row(
+        &self,
+        row: usize,
+        y: f64,
+        eta: f64,
+        prior_weight: f64,
+    ) -> Result<WorkingRow, EstimationError> {
+        require_finite_eta("standard identity inverse link", eta)?;
+        let link = [1.0, 0.0, 0.0];
+        if prior_weight == 0.0 {
+            return Ok(WorkingRow::weightless(eta, eta, link));
+        }
+        let (weight, c, d) = self.em_weight_jet(&self.row(row, y, eta)?);
+        Ok(WorkingRow {
+            mu: eta,
+            weight: prior_weight * weight,
+            z: y,
+            c: prior_weight * c,
+            d: prior_weight * d,
+            link,
+        })
+    }
+
     /// `(W_obs, ∂W_obs/∂η, ∂²W_obs/∂η²)` with `W_obs = −∂²ℓ/∂η²`.
     pub(crate) fn observed_weight_jet(
         &self,
@@ -496,72 +521,6 @@ pub(crate) fn student_t_reference_scale(
     Ok(scale)
 }
 
-/// Working state for the Student-t identity model: the EM weight
-/// `prior·(ν+1)/D` with working response `z = y`, so that
-/// `W·(z − η) = prior·u` is the exact score, and its η-derivatives in the
-/// curvature buffers.
-pub(crate) fn write_student_t_working_state(
-    y: ArrayView1<f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-    scale: &StudentTScale,
-    mu: &mut Array1<f64>,
-    weights: &mut Array1<f64>,
-    z: &mut Array1<f64>,
-    derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
-) -> Result<(), EstimationError> {
-    let n = eta.len();
-    let mut rows = Vec::with_capacity(n);
-    for i in 0..n {
-        let prior = priorweights[i];
-        if !(prior.is_finite() && prior >= 0.0) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "prior weight",
-                eta[i],
-                prior,
-            ));
-        }
-        if !eta[i].is_finite() {
-            return Err(EstimationError::InverseLinkDomainViolation {
-                link: "standard identity inverse link",
-                eta: eta[i],
-                lower: -f64::MAX,
-                upper: f64::MAX,
-            });
-        }
-        rows.push(if prior == 0.0 {
-            None
-        } else {
-            let geometry = scale.row(i, y[i], eta[i])?;
-            Some(scale.em_weight_jet(&geometry))
-        });
-    }
-    let mut derivatives = derivatives;
-    for (i, jet) in rows.into_iter().enumerate() {
-        mu[i] = eta[i];
-        let (w, c, d, z_i) = match jet {
-            None => (0.0, 0.0, 0.0, eta[i]),
-            Some((w, c, d)) => {
-                let prior = priorweights[i];
-                (prior * w, prior * c, prior * d, y[i])
-            }
-        };
-        weights[i] = w;
-        z[i] = z_i;
-        if let Some(derivs) = derivatives.as_mut() {
-            derivs.c[i] = c;
-            derivs.d[i] = d;
-        }
-    }
-    if let Some(derivs) = derivatives {
-        derivs.dmu_deta.fill(1.0);
-        derivs.d2mu_deta2.fill(0.0);
-        derivs.d3mu_deta3.fill(0.0);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,47 +674,19 @@ mod tests {
         let scale = StudentTScale::new(0.4, 2.5).unwrap();
         let y = ndarray::array![0.2, 3.0, -1.5];
         let prior = ndarray::array![1.0, 0.5, 2.0];
-        let weights_at = |eta: &Array1<f64>| {
-            let n = eta.len();
-            let (mut mu, mut w, mut z) = (Array1::zeros(n), Array1::zeros(n), Array1::zeros(n));
-            let (mut c, mut d) = (Array1::zeros(n), Array1::zeros(n));
-            let (mut d1, mut d2, mut d3) = (Array1::zeros(n), Array1::zeros(n), Array1::zeros(n));
-            write_student_t_working_state(
-                y.view(),
-                eta,
-                prior.view(),
-                &scale,
-                &mut mu,
-                &mut w,
-                &mut z,
-                Some(WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut d1,
-                    d2mu_deta2: &mut d2,
-                    d3mu_deta3: &mut d3,
-                }),
-            )
-            .unwrap();
-            (w, z, c, d)
-        };
         let eta = ndarray::array![0.0, 0.1, -0.2];
-        let (w, z, c, d) = weights_at(&eta);
         let h = 1e-5;
         for i in 0..eta.len() {
+            let row_at = |eta: f64| scale.working_row(i, y[i], eta, prior[i]).unwrap();
+            let row = row_at(eta[i]);
             assert_close(
                 "EM score",
-                w[i] * (z[i] - eta[i]),
+                row.weight * (row.z - eta[i]),
                 prior[i] * scale.score(i, y[i], eta[i]).unwrap(),
             );
-            let mut plus = eta.clone();
-            plus[i] += h;
-            let mut minus = eta.clone();
-            minus[i] -= h;
-            let (wp, _, cp, _) = weights_at(&plus);
-            let (wm, _, cm, _) = weights_at(&minus);
-            assert_close("EM c", c[i], (wp[i] - wm[i]) / (2.0 * h));
-            assert_close("EM d", d[i], (cp[i] - cm[i]) / (2.0 * h));
+            let (plus, minus) = (row_at(eta[i] + h), row_at(eta[i] - h));
+            assert_close("EM c", row.c, (plus.weight - minus.weight) / (2.0 * h));
+            assert_close("EM d", row.d, (plus.c - minus.c) / (2.0 * h));
         }
     }
 

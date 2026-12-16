@@ -195,9 +195,10 @@ impl<'a> GamWorkingModel<'a> {
         )? {
             return Ok(objective);
         }
-        let deviance = self.likelihood.loglik_deviance(
+        let deviance = calculate_deviance_from_eta(
             self.y,
             &self.workspace.eta_buf,
+            &self.likelihood,
             &self.link_kind,
             self.priorweights,
         )?;
@@ -213,9 +214,10 @@ impl<'a> GamWorkingModel<'a> {
     }
 
     fn current_deviance(&self) -> Result<f64, EstimationError> {
-        self.likelihood.loglik_deviance(
+        calculate_deviance_from_eta(
             self.y,
             &self.workspace.eta_buf,
+            &self.likelihood,
             &self.link_kind,
             self.priorweights,
         )
@@ -959,34 +961,15 @@ impl<'a> GamWorkingModel<'a> {
         // is updated once per *accepted* iterate in `update_with_curvature`
         // (block-coordinate β | shape), exactly as mgcv holds the scale fixed
         // through the inner P-IRLS solve. See issue #511 (regression of #359).
-        match &self.link_kind {
-            InverseLink::Mixture(_)
-            | InverseLink::LatentCLogLog(_)
-            | InverseLink::Sas(_)
-            | InverseLink::BetaLogistic(_) => {
-                update_glmvectors(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    &self.link_kind,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    None,
-                )?;
-            }
-            InverseLink::Standard(_) => {
-                self.likelihood.irls_update(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    None,
-                )?;
-            }
-        }
+        WorkingRowRule::new(&self.likelihood, &self.link_kind)?.fill(
+            self.y,
+            &self.workspace.eta_buf,
+            self.priorweights,
+            &mut self.lastmu,
+            &mut self.lastweights,
+            &mut self.lastz,
+            None,
+        )?;
 
         let deviance = self.current_deviance()?;
         let penalty_term = self.penalty.quadratic(beta.as_ref());
@@ -1179,34 +1162,15 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             d2mu_deta2: &mut self.last_d2mu_deta2,
             d3mu_deta3: &mut self.last_d3mu_deta3,
         };
-        match &self.link_kind {
-            InverseLink::Mixture(_)
-            | InverseLink::LatentCLogLog(_)
-            | InverseLink::Sas(_)
-            | InverseLink::BetaLogistic(_) => {
-                update_glmvectors(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    &self.link_kind,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    Some(derivatives),
-                )?;
-            }
-            InverseLink::Standard(_) => {
-                self.likelihood.irls_update(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    Some(derivatives),
-                )?;
-            }
-        }
+        WorkingRowRule::new(&self.likelihood, &self.link_kind)?.fill(
+            self.y,
+            &self.workspace.eta_buf,
+            self.priorweights,
+            &mut self.lastmu,
+            &mut self.lastweights,
+            &mut self.lastz,
+            Some(derivatives),
+        )?;
         let mut firth = FirthDiagnostics::Inactive;
         if self.firth_bias_reduction {
             if !self.link_kind.has_fisher_weight_jet() {
