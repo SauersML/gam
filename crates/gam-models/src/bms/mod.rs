@@ -4559,7 +4559,6 @@ mod stacked_first_stage_sandwich_2484_tests {
 mod anchor_law_2926_tests;
 pub(crate) mod axis_direction_search;
 pub(crate) mod cell_moment_assembly;
-mod calibration_cells;
 #[cfg(test)]
 mod closed_form_certificate_2926_tests;
 #[cfg(test)]
