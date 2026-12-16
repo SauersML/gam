@@ -615,12 +615,13 @@ fn timewiggle_joint_third_information_matches_differenced_second_directional_289
 }
 
 /// The frames the row composition serves, one row each: the rigid program beside a time wiggle,
-/// with a time-constant slope, a follow-up-varying slope and a declared latent law, and the
-/// flexible program with a score warp, and with a score warp, a link deviation and an influence
-/// absorber, beside a time wiggle and without one.
+/// with a time-constant slope, a follow-up-varying slope and a declared latent law, and without a
+/// wiggle; and the flexible program with a score warp, and with a score warp, a link deviation and
+/// an influence absorber, beside a time wiggle and without one.
 #[derive(Clone, Copy, Debug)]
 enum CompositionFrame {
     Rigid,
+    RigidWithoutWiggle,
     RigidFollowUpSlope,
     RigidAnchored,
     ScoreWarp,
@@ -629,8 +630,9 @@ enum CompositionFrame {
 }
 
 impl CompositionFrame {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Rigid,
+        Self::RigidWithoutWiggle,
         Self::RigidFollowUpSlope,
         Self::RigidAnchored,
         Self::ScoreWarp,
@@ -641,12 +643,15 @@ impl CompositionFrame {
     /// The frame's family.
     fn family(self) -> SurvivalMarginalSlopeFamily {
         let warp = match self {
-            Self::Rigid | Self::RigidFollowUpSlope | Self::RigidAnchored => None,
+            Self::Rigid
+            | Self::RigidWithoutWiggle
+            | Self::RigidFollowUpSlope
+            | Self::RigidAnchored => None,
             _ => Some(test_deviation_runtime()),
         };
         let mut family = timewiggle_marginal_slope_family(warp);
         match self {
-            Self::Rigid | Self::ScoreWarp => {}
+            Self::Rigid | Self::RigidWithoutWiggle | Self::ScoreWarp => {}
             Self::RigidFollowUpSlope => family = timewiggle_follow_up_slope_family(),
             Self::RigidAnchored => family.latent_law = Some(skewed_latent_law(family.n)),
             Self::EveryFlexBlock | Self::EveryFlexBlockWithoutWiggle => {
@@ -654,7 +659,7 @@ impl CompositionFrame {
                 family.influence_absorber = Some(array![[0.6, -0.3]]);
             }
         }
-        if matches!(self, Self::EveryFlexBlockWithoutWiggle) {
+        if matches!(self, Self::RigidWithoutWiggle | Self::EveryFlexBlockWithoutWiggle) {
             family.time_wiggle_knots = None;
             family.time_wiggle_degree = None;
             family.time_wiggle_ncols = 0;
@@ -936,8 +941,8 @@ fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
 /// beside `∂_θ H`, served through the row composition, match Ridders differences along the chart:
 /// the drift `D_β ∂_θ H[v]` against the displaced `D_β H[v]`, the chart pair terms
 /// `∂²_θθ' {ℓ̄, ∇_β ℓ̄, H}` against the displaced `∂_θ` terms, and the chart-by-design pair
-/// terms `∂²_θψ {ℓ̄, ∇_β ℓ̄, H}` against the displaced design ψ terms, for every coordinate of a
-/// Gompertz–Makeham chart and every design ψ the frame serves.
+/// terms `∂²_θψ {ℓ̄, ∇_β ℓ̄, H}` and `{D_β_a ∂²_θψ H}` against the displaced design ψ terms and
+/// sweep, for every coordinate of a Gompertz–Makeham chart and every design ψ the frame serves.
 #[test]
 fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
     let options = BlockwiseFitOptions::default();
@@ -1032,6 +1037,22 @@ fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
                 assert_matches_ridders_2893(&format!("{mixed_label} Hessian"), &mixed_hessian, &|t| {
                     let first = design_at(t);
                     first.hessian_psi
+                });
+                let mixed_third = base
+                    .psi_workspace_at(&states, &blocks, &options)
+                    .second_order_hessian_directional_derivative_all_beta_axes(
+                        blocks.iter().map(Vec::len).sum::<usize>() + axis,
+                        psi,
+                    )
+                    .expect("baseline-by-design third information derivative")
+                    .expect("a baseline-by-design pair publishes its third information derivative");
+                assert_all_match_ridders_2893(&format!("{mixed_label} third"), &mixed_third, &|t| {
+                    let family = timewiggle_baseline_family_at(frame, axis, t);
+                    family
+                        .psi_workspace_at(&composition_states(&family, &beta), &blocks, &options)
+                        .hessian_drifts(psi)
+                        .expect("displaced design ψ Hessian sweep")
+                        .expect("a composed frame publishes the ψ Hessian sweep")
                 });
             }
         }

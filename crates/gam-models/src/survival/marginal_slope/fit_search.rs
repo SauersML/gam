@@ -193,13 +193,11 @@ impl<'a> SurvivalFitSearch<'a> {
             });
         }
         let (gradient, hessian) = custom_family_outer_derivatives(family, blocks, self.options);
-        let completion_moves_with_psi = family.jeffreys_completion_outer_derivatives().is_some()
-            && family.joint_jeffreys_information_depends_on_psi();
         // The armed completion's explicit σ derivative needs the σ-mixed third
         // information derivative, which has no closed form here. Whether the member
         // arms is known only after the unarmed search, so either member refuses the
         // configuration before its search (gam#2945).
-        if completion_moves_with_psi && self.problem.sigma_is_learned {
+        if self.problem.sigma_is_learned && family.jeffreys_completion_outer_derivatives().is_some() {
             return Err(SurvivalMarginalSlopeError::UnsupportedConfiguration {
                 reason: "a learned Gaussian frailty σ with the armed Jeffreys completion is refused: the \
                          fit refits armed on typed evidence (#979), and the armed completion's explicit \
@@ -210,21 +208,11 @@ impl<'a> SurvivalFitSearch<'a> {
             }
             .into());
         }
-        // Exact curvature over ψ reads every ψ pair's second-order terms and, armed,
-        // the ψ-mixed third information derivatives. Those are served on the rigid frame
-        // and by the row composition; where ψ also moves the priced
-        // completion, only on the time-constant rigid frame (gam#2765, gam#2893, gam#2930,
-        // gam#3061). Declaring curvature elsewhere would refuse every trial point that
-        // asks for it.
-        let rigid_third = family.rigid_psi_jeffreys_third_served();
-        let armed_curvature_served = if completion_moves_with_psi {
-            rigid_third && !family.slope_is_follow_up_varying()
-        } else {
-            rigid_third || family.timewiggle_psi_jeffreys_third_served()
-        };
         let psi_curvature_served = setup.theta0().len() == setup.rho_dim()
-            || (family.psi_second_order_pairs_served(setup.log_kappa_dim())
-                && (!family.joint_jeffreys_term_required() || armed_curvature_served));
+            || family.psi_curvature_served(
+                setup.log_kappa_dim(),
+                family.joint_jeffreys_term_required(),
+            );
         Ok(OuterDerivatives {
             gradient: matches!(gradient, gam_problem::Derivative::Analytic),
             hessian: hessian.is_analytic() && psi_curvature_served,
