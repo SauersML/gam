@@ -3,7 +3,7 @@ use crate::basis::analyze_penalty_block;
 use crate::smooth::PenaltyStructureHint;
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatRef, Par, Side};
-use gam_linalg::faer_ndarray::{FaerLinalgError, FaerQr, FaerSvd};
+use gam_linalg::faer_ndarray::{FaerLinalgError, FaerSvd, householder_r};
 use gam_linalg::matrix::symmetrize_in_place;
 use gam_math::sparse_grid::CompensatedSum;
 use ndarray::{ArcArray2, Array1, Array2, ArrayView2, ArrayViewMut2, s};
@@ -2796,8 +2796,8 @@ fn penalized_block_spectrum(
                 // identically — so the failure is not a scaling artefact —
                 // while this route and `svd(Eᵀ)` both converge and agree on
                 // `σ₀ = 1.653863e0`.
-                if let Ok((_, r_factor)) = e_stacked.qr()
-                    && let Ok((_, singular_values, Some(vt))) = r_factor.svd(false, true)
+                if let Ok((_, singular_values, Some(vt))) =
+                    householder_r(e_stacked.clone()).svd(false, true)
                 {
                     absorb_right_singular_factorization(
                         &singular_values,
