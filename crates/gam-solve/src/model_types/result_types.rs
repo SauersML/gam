@@ -2051,10 +2051,8 @@ impl Default for FitOptions {
 /// MAP in ρ, with an underived `sd = 3.0` — for as long as nobody re-read the
 /// `Default` impl. The damage was not only statistical: a prior whose gradient
 /// survives into the λ→∞ tail makes `ĉ = −e^ρ ∂V/∂ρ` divergent, and the
-/// measured rail-reasoning paths (`try_certify_asymptote_rail`,
-/// `detect_wrong_rail_pullback`) decide by testing that `ĉ` is CONSTANT. One
-/// `Default` disabled the face certificate and the repair path for a
-/// coordinate stuck on the wrong bound.
+/// measured rail certificate (`try_certify_asymptote_rail`) decides by testing
+/// that `ĉ` is CONSTANT. One `Default` disabled it.
 #[cfg(test)]
 mod tests_certification_refusal_2550 {
     use super::{

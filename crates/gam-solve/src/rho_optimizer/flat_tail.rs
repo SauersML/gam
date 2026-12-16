@@ -1,0 +1,123 @@
+//! Whether a point the search stopped at sits on a tail the criterion falls from.
+//!
+//! Towards `λ_k → ∞` and towards `λ_k → 0` the criterion levels off:
+//! `V = V_∞ + c·e^{−ρ_k}` at the heavy end ([`rail_face`](super::rail_face)), and the
+//! mirror image at the light one. Far enough out, one e-fold of `λ_k` changes `V` by less
+//! than the criterion resolves, whatever the sign of `c`, and every local test passes. With
+//! `c > 0` that is right: the end of the tail is the optimum. With `c < 0` the criterion
+//! falls all the way back from the tail. A first step can jump there from a good start (one
+//! smooth on 100,000 rows: from `ρ = 11` to the bound at 28), or a start can lie there, and
+//! the search then stops where it would be certified, although the criterion falls by tens or
+//! hundreds further on.
+//!
+//! The local model cannot tell the two apart, so the criterion has to: walk every
+//! coordinate that shows no minimum, all together, until each shows its slope. A refused
+//! point is asked the same question about its railed coordinates (#2392).
+
+use super::run::{
+    OuterConfig, outer_dominance_band, outer_model_domain_bounds_template,
+    outer_value_agreement_bound,
+};
+use super::{OuterEvalOrder, OuterObjective, OuterResult};
+use crate::estimate::EstimationError;
+use ndarray::Array1;
+
+/// What [`walk_tails`] found.
+pub(super) enum FlatTail {
+    /// The point's own model shows a minimum in every coordinate, so nothing was evaluated.
+    Settled,
+    /// The criterion does not fall along the coordinates that walked.
+    Minimum,
+    /// The lowest state on the way; its value is lower than the point's own by more than the
+    /// dominance band.
+    Falls { rho: Array1<f64>, value: f64 },
+}
+
+/// Walk the smoothing parameters of `result` that show no minimum there, all of them or
+/// those in `among`: first each the way its slope falls, then each the other way.
+///
+/// A coordinate walks when neither its slope that way nor its curvature raises the criterion
+/// by more than the dominance band `b` ([`outer_dominance_band`]) over one e-fold of `λ_k`,
+/// and its interval has that e-fold left. A curvature above that shows a minimum, which the
+/// search reaches by itself however steep the slope is (#2454). All of them move together
+/// and each is judged by its own slope, so the number of evaluations does not grow with
+/// their number. One leaves once the criterion rises by more than `b` per e-fold, or at the
+/// end of its interval; the next trial has it back where it was. Once the criterion has
+/// fallen, the walk goes on for as long as it keeps falling, so a search can start near the
+/// lower basin.
+///
+/// Every term of the criterion is a transition in `ρ_k` whose slope grows at most like `e^s`
+/// over `s` e-folds. The largest slope `g` among the walking coordinates is therefore below
+/// `√b` until `ln(√b/g)` further on: that is the stride, and it cannot step over the place
+/// where a slope first shows. A slope below the rounding of the criterion counts as that.
+///
+/// A trial the criterion refuses ends that way. It says nothing about the point.
+pub(super) fn walk_tails(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    result: &OuterResult,
+    among: Option<&[usize]>,
+) -> Result<FlatTail, EstimationError> {
+    let (rho, value) = (&result.rho, result.final_value);
+    let Some(gradient) = result.final_gradient() else {
+        return Ok(FlatTail::Settled);
+    };
+    let (lower, upper) = outer_model_domain_bounds_template(config, rho.len());
+    let level = outer_dominance_band(config, value, value);
+    let rounding = outer_value_agreement_bound(value, value);
+    let mut outcome = FlatTail::Settled;
+    for downhill in [-1.0, 1.0] {
+        let mut walking: Vec<(usize, f64)> = (0..obj.capability().theta_layout().rho_dim())
+            .filter(|k| among.is_none_or(|among| among.contains(k)))
+            .filter(|&k| lower[k].is_finite() && upper[k].is_finite())
+            .map(|k| (k, if gradient[k] > 0.0 { downhill } else { -downhill }))
+            .filter(|&(k, way)| {
+                let room = if way < 0.0 { rho[k] - lower[k] } else { upper[k] - rho[k] };
+                let curvature = result.final_hessian.as_ref().map_or(0.0, |h| h[[k, k]]);
+                room >= 1.0 && (way * gradient[k]).max(0.0) + 0.5 * curvature <= level
+            })
+            .collect();
+        let mut slopes = gradient.clone();
+        let mut reach = 0.0;
+        let mut lowest: Option<(Array1<f64>, f64)> = None;
+        while !walking.is_empty() {
+            outcome = FlatTail::Minimum;
+            let steepest = walking.iter().map(|&(k, _)| slopes[k].abs()).fold(rounding, f64::max);
+            reach += (0.5 * level.ln() - steepest.min(level).ln()).max(1.0);
+            let mut trial = rho.clone();
+            for &(k, way) in &walking {
+                trial[k] = (rho[k] + way * reach).clamp(lower[k], upper[k]);
+            }
+            let eval = match obj.eval_with_order(&trial, OuterEvalOrder::ValueAndGradient) {
+                Ok(eval) if eval.cost.is_finite() => eval,
+                Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
+                _ => {
+                    log::info!(
+                        "[CERTIFICATE] {context}: the walk along the smoothing parameters \
+                         {walking:?} stopped {reach:.1} e-folds out, where the criterion refused"
+                    );
+                    break;
+                }
+            };
+            slopes = eval.gradient;
+            walking.retain(|&(k, way)| {
+                trial[k] > lower[k] && trial[k] < upper[k] && way * slopes[k] <= level
+            });
+            let floor = lowest.as_ref().map_or(value, |(_, lowest)| *lowest);
+            if floor - eval.cost > outer_dominance_band(config, floor, eval.cost) {
+                lowest = Some((trial, eval.cost));
+            } else if lowest.is_some() {
+                break;
+            }
+        }
+        if let Some((rho, value)) = lowest {
+            return Ok(FlatTail::Falls { rho, value });
+        }
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+#[path = "flat_tail_tests.rs"]
+mod flat_tail_tests;

@@ -1,11 +1,12 @@
 use super::decrement_bands::{decrement_stationarity_bound, outer_decrement_verdict};
 use super::newton_polish::resolvable_decrease_evidence;
+use super::flat_tail::FlatTail;
 use super::*;
 use gam_problem::{DominanceRefusalKind, StationarityRung, StationarityStandard};
 
 use super::asymptote_certificate::{
     AsymptoteSample, AsymptoteSide, AsymptoteVerdict, AsymptoteWindow, MIN_TAIL_SAMPLES,
-    assess_coordinate, settle_tail_constant,
+    assess_coordinate,
 };
 use super::rail_face::{
     RailFaceLimitOutcome, RailFaceProof, RailFaceVerdict, certify_rail_face,
@@ -1582,19 +1583,10 @@ pub struct OuterResult {
     /// which lets the optimizer descend to the true PSD minimum exactly as an
     /// identical warm-started resume does by hand.
     pub saddle_escape_reseed: Option<Array1<f64>>,
-    /// Wrong-rail pull-back reseed point minted by a refused certification whose
-    /// coordinate sits AT the ρ box bound but whose clean-band probes prove the
-    /// objective DECREASES as the coordinate moves INWARD (#2392). The outer
-    /// search drove the coordinate to the wrong bound — its terminal gradient is
-    /// deep-λ instrument noise, so the trust region never proposed the large
-    /// inward move — while a drift-band-clean, above-noise-floor run of probes a
-    /// few e-folds inside carries a pencil constant of the sign OPPOSITE the rail
-    /// (descent points away from the bound, `∂V/∂ρ > 0` at an upper rail). This
-    /// point moves that coordinate to its clean-band interior scale, where the
-    /// gradient is informative again; the plan runner reseeds ONCE (gate closed)
-    /// and the optimizer descends to the true interior optimum. Gated strictly on
-    /// the opposite-sign clean-tail proof, so a GENUINE rail (descent toward the
-    /// bound) never mints it and no real λ→∞ optimum is pulled off its rail.
+    /// Where to start again when the criterion falls along a tail from the point
+    /// (`flat_tail::walk_tails`): the lowest state of that walk. Set by a refused
+    /// certificate whose railed coordinates went to the wrong bound (#2392), and for a
+    /// point that passed every local test on a level tail (`refuse_a_falling_tail`).
     pub wrong_rail_reseed: Option<Array1<f64>>,
     /// Active-set reduction reseed minted by a refused certification whose
     /// INTERIOR is not stationary while a coordinate is railed at the ρ box with
@@ -3235,11 +3227,83 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
     }
     let outcome = certify_outer_optimality_at_terminal_fidelity(
         obj, config, context, result, true, fidelity, None,
-    );
+    )
+    .and_then(|certificate| {
+        if matches!(fidelity, CertificationFidelity::Mint) {
+            refuse_a_falling_tail(obj, config, context, result)?;
+        }
+        Ok(certificate)
+    });
     if outcome.is_err() {
         result.termination.refuse_certificate();
     }
     outcome
+}
+
+/// Refuse a certified point the criterion falls from along coordinates that show no minimum
+/// ([`flat_tail`](super::flat_tail)), and publish the lower state as the reseed.
+fn refuse_a_falling_tail(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    result: &mut OuterResult,
+) -> Result<(), EstimationError> {
+    match super::flat_tail::walk_tails(obj, config, context, result, None)? {
+        FlatTail::Settled => Ok(()),
+        FlatTail::Minimum => {
+            // The probes left the objective elsewhere, and a certificate is measured from
+            // the terminal state's own baseline.
+            if terminal_state_is_reset(obj, config) {
+                obj.reset();
+            }
+            own_certified_point_again(obj, config, context, result)
+        }
+        FlatTail::Falls { rho, value } => {
+            let reason = format!(
+                "the point sits on a level tail, and the criterion is {:.6e} lower further \
+                 along, at rho {:?}",
+                result.final_value - value,
+                rho.to_vec(),
+            );
+            result.wrong_rail_reseed = Some(rho);
+            Err(outer_nonconvergence_error(
+                context,
+                &reason,
+                result,
+                result.final_grad_norm,
+                StationarityStandard::NoComparison,
+            ))
+        }
+    }
+}
+
+/// Evaluate the certified point again after probes elsewhere, and record that evaluation as
+/// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
+/// and fit assembly compares it with the certified point bit by bit (#2155).
+fn own_certified_point_again(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    result: &mut OuterResult,
+) -> Result<(), EstimationError> {
+    let restored = obj
+        .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
+        .map_err(|err| {
+            EstimationError::RemlOptimizationFailed(format!(
+                "{context}: failed to evaluate the certified point again after probing \
+                 elsewhere: {err}"
+            ))
+        })?;
+    let bounds = outer_model_domain_bounds_template(config, result.rho.len());
+    let projected = project_gradient_vector(
+        &result.rho,
+        &restored.gradient,
+        Some(&rail_relaxed_bounds(&bounds)),
+    );
+    result.final_value = restored.cost;
+    result.final_grad_norm = Some(projected.dot(&projected).sqrt());
+    result.record_measurement_at_rho(restored.cost, restored.gradient);
+    Ok(())
 }
 
 pub(super) fn certify_outer_optimality_at_terminal_fidelity(
@@ -4113,28 +4177,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 // certificate and the owned mode are bitwise-identical by
                 // construction. The certified stationarity facts (interior
                 // norms, rails) remain the judged ones.
-                let restored = obj
-                    .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
-                    .map_err(|err| {
-                        EstimationError::RemlOptimizationFailed(format!(
-                            "{context}: failed to re-own the certified point after \
-                             asymptote-rail probing: {err}"
-                        ))
-                    })?;
-                result.final_value = restored.cost;
-                let restored_projected = project_gradient_vector(
-                    &result.rho,
-                    &restored.gradient,
-                    Some(&rail_projection_bounds),
-                );
-                result.final_grad_norm = Some(
-                    restored_projected
-                        .iter()
-                        .map(|v| v * v)
-                        .sum::<f64>()
-                        .sqrt(),
-                );
-                result.record_measurement_at_rho(restored.cost, restored.gradient);
+                own_certified_point_again(obj, config, context, result)?;
                 let certificate = OuterCriterionCertificate {
                     stationarity: OuterStationarityCertificate::AsymptoteRail {
                         interior_projected_grad_norm,
@@ -4665,12 +4708,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         // outer search unable to move it: the trust region's local model is flat
         // there. Two evidence-gated one-shot reseeds recover the fit (both gated
         // by `allow_certify_reseed` so the retry pass cannot recurse):
-        //   (1) WRONG-RAIL PULL-BACK: the coordinate's clean-band probes (a few
-        //       e-folds inside, above the noise floor) prove the objective
-        //       DECREASES inward — it was driven to the wrong bound. Reseed it at
-        //       its clean-band interior scale so the optimizer descends to the
-        //       true interior optimum. Fires ONLY on the opposite-sign clean-tail
-        //       proof, so a genuine λ→∞/λ→0 rail is never pulled off its bound.
+        //   (1) WRONG-RAIL PULL-BACK: the criterion falls along the tails of the
+        //       railed coordinates (`flat_tail`), so they were driven to the wrong
+        //       bound. Reseed at the lowest state of that walk. A genuine λ→∞/λ→0
+        //       rail rises inward and is never pulled off its bound.
         //   (2) ACTIVE-SET REDUCTION: no wrong rail, but the INTERIOR is not
         //       stationary while a rail is present — the railed coordinate's
         //       ill-conditioned Hessian row poisons the joint step. Freeze the
@@ -4686,37 +4727,14 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         //       after the reduced solve is not available — the retry is one-shot
         //       (`allow_certify_reseed` is cleared on it, so no second reseed can be
         //       published) and the only path back off a frozen bound is the
-        //       wrong-rail pull-back, which demands a clean opposite-sign
-        //       exponential tail and declines on any coordinate that has none.
+        //       wrong-rail pull-back, which needs the criterion to fall inward.
         // (1) takes precedence: a wrong rail must be pulled back, never frozen.
         if allow_certify_reseed && !certificate_railed.is_empty() {
             let (lower, upper) = &bounds;
-            let mut wrong_rail_point: Option<Array1<f64>> = None;
-            for &k in certificate_railed.iter() {
-                if k >= result.rho.len() || k >= lower.len() || k >= upper.len() {
-                    continue;
-                }
-                let side = if (upper[k] - result.rho[k]).abs() <= (result.rho[k] - lower[k]).abs() {
-                    AsymptoteSide::Upper
-                } else {
-                    AsymptoteSide::Lower
-                };
-                if let Some(target) = detect_wrong_rail_pullback(
-                    obj,
-                    &result.rho,
-                    k,
-                    side,
-                    config,
-                    (lower[k], upper[k]),
-                )? {
-                    let mut reseed = result.rho.clone();
-                    reseed[k] = target;
-                    wrong_rail_point = Some(reseed);
-                    break;
-                }
-            }
-            if let Some(reseed) = wrong_rail_point {
-                result.wrong_rail_reseed = Some(reseed);
+            let walk =
+                super::flat_tail::walk_tails(obj, config, context, result, Some(&certificate_railed))?;
+            if let FlatTail::Falls { rho, .. } = walk {
+                result.wrong_rail_reseed = Some(rho);
             } else if let Some(hessian) = result.final_hessian.as_ref() {
                 // Active-set reduction needs curvature to prove that the free
                 // subspace is genuinely unpolished. Wrong-rail pull-back above
@@ -4959,27 +4977,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // themselves before their early returns, and the judged stationarity facts
     // above remain the measured pre-probe ones.
     if probes_ran {
-        let restored = obj
-            .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
-            .map_err(|err| {
-                EstimationError::RemlOptimizationFailed(format!(
-                    "{context}: failed to re-own the certified point after                      rail/tail probing: {err}"
-                ))
-            })?;
-        result.final_value = restored.cost;
-        let restored_projected = project_gradient_vector(
-            &result.rho,
-            &restored.gradient,
-            Some(&rail_projection_bounds),
-        );
-        result.final_grad_norm = Some(
-            restored_projected
-                .iter()
-                .map(|v| v * v)
-                .sum::<f64>()
-                .sqrt(),
-        );
-        result.record_measurement_at_rho(restored.cost, restored.gradient);
+        own_certified_point_again(obj, config, context, result)?;
     }
     // #2235/#2241 — record WHICH certificate concluded this run. A
     // Fellner–Schall model-state fixed point was pre-stamped by the runner and
@@ -5792,77 +5790,6 @@ fn build_and_assess_rail_coordinate(
     )))
 }
 
-/// Detect a WRONG-RAIL coordinate (#2392): one sitting AT its ρ box bound whose
-/// probes prove the objective strictly DECREASES as the coordinate moves
-/// INWARD — the outer search drove it to the wrong bound. Returns the interior
-/// ρ to reseed the coordinate at (the deepest probe of the deciding run, where
-/// `|g|` is largest and the descent is most informative) when the proof holds,
-/// else `None`.
-///
-/// # Proof condition (evidence-gated; cannot launder a genuine λ→∞ / λ→0 optimum)
-///
-/// Probe the same unit-e-fold ladder as the tail certificate
-/// ([`rail_probe_ladder`]) and let the FIRST run of `MIN_TAIL_SAMPLES`
-/// consecutive probes that settles decide the local rail:
-/// 1. every probe's gradient is resolved above its own rounding bound,
-///    `|g| > ε` (a probe inside its band carries no sign and breaks the run);
-/// 2. the pencil constants `ĉ = side.tail_constant(ρ, g)`, on the coordinate's
-///    ACTUAL rail side, share one sign (a sign change starts a new run);
-/// 3. their magnitudes settle to a single tail ([`settle_tail_constant`]) whose
-///    whole interval `|ĉ| ± R` excludes zero.
-///
-/// A first settled run with `ĉ < 0` proves descent AWAY from the bound and
-/// returns its deepest point. A first settled run with `ĉ > 0` proves descent
-/// TOWARD the bound and refuses the pull-back immediately. Deciding on the
-/// first settled run is load-bearing: the question is the LOCAL orientation of
-/// the objective at this rail. Probing further could discover a remote sign
-/// reversal in the interior, but must not use it to relabel a locally genuine
-/// bound as a wrong rail.
-fn detect_wrong_rail_pullback(
-    obj: &mut dyn OuterObjective,
-    rho: &Array1<f64>,
-    coord: usize,
-    side: AsymptoteSide,
-    config: &OuterConfig,
-    domain: (f64, f64),
-) -> Result<Option<f64>, EstimationError> {
-    let Some(ladder) = rail_probe_ladder(rho[coord], side, domain) else {
-        return Ok(None);
-    };
-    // (ĉ, band of ĉ) for the current run, in ladder order (rail-most first).
-    let mut run: Vec<(f64, f64)> = Vec::with_capacity(MIN_TAIL_SAMPLES);
-    for stepped in ladder {
-        let Some(probe) = probe_rail_gradient(obj, rho, coord, stepped, config) else {
-            break;
-        };
-        if !(probe.grad.abs() > probe.grad_band) {
-            run.clear();
-            continue;
-        }
-        let constant = side.tail_constant(probe.rho, probe.grad);
-        let band = side.tail_constant(probe.rho, probe.grad_band).abs();
-        if run.last().is_some_and(|&(previous, _)| (previous < 0.0) != (constant < 0.0)) {
-            run.clear();
-        }
-        run.push((constant, band));
-        if run.len() > MIN_TAIL_SAMPLES {
-            run.remove(0);
-        }
-        if run.len() < MIN_TAIL_SAMPLES {
-            continue;
-        }
-        // Interior → rail, the order the settlement reads.
-        let magnitudes: Vec<f64> = run.iter().rev().map(|&(c, _)| c.abs()).collect();
-        let bands: Vec<f64> = run.iter().rev().map(|&(_, b)| b).collect();
-        if let Ok(settled) = settle_tail_constant(&magnitudes, &bands)
-            && settled.limit - settled.radius > 0.0
-        {
-            return Ok((constant < 0.0).then_some(stepped));
-        }
-    }
-    Ok(None)
-}
-
 /// Why the operator trust-region outer loop stopped.
 ///
 /// The inhabitants of this enum are exactly the image of
@@ -6293,7 +6220,7 @@ pub(crate) fn run_outer(
                             "off the negative-curvature saddle ridge"
                         }
                         CertifyReseedKind::WrongRail => {
-                            "at the wrong-rail coordinate's clean-band interior scale"
+                            "further along the tail that the criterion falls from"
                         }
                         CertifyReseedKind::ActiveSet => {
                             "with the poisoned rail frozen so the interior polishes in the reduced box"
