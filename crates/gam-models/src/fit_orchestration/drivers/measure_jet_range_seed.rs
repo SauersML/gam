@@ -804,8 +804,6 @@ mod range_screen_tests {
         let data = chart();
         let y = response(&data);
         let spec = spec();
-        let rows = data.nrows();
-        let columns = SCREEN_CENTERS;
         let (lower, upper) =
             gam_terms::basis::measure_jet_ln_range_window(data.view(), &spec).expect("window");
         let jet = |ln_ell: f64| {
