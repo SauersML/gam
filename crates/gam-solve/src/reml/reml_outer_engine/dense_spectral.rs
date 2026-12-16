@@ -54,6 +54,10 @@ pub struct DenseSpectralOperator {
     /// were taken at. `None` for a penalty the root carries no rows for; empty for
     /// an operator from an eigendecomposition (#2959 D2).
     pub(crate) root_penalty_leverage: Vec<Option<(Array2<f64>, f64)>>,
+    /// For an operator priced from a root: what its softest eigenvalue had to exceed to be
+    /// resolved from zero, the square of that singular value's own band. `None` for an
+    /// eigendecomposition, which resolves an eigenvalue above `p·ε·‖H‖₂`.
+    pub(crate) root_rounding_band: Option<f64>,
     /// `log|H|` and its componentwise forward-error bound from an LLT of the
     /// same matrix, installed by [`Self::with_cholesky_logdet`] only when that
     /// bound is tighter than the eigensolver's Weyl bound (#1561). `None` for
@@ -384,6 +388,7 @@ impl DenseSpectralOperator {
             raw_eigenvalues: eigenvalues.to_vec(),
             epsilon,
             root_penalty_leverage: Vec::new(),
+            root_rounding_band: None,
             factored_logdet: None,
         })
     }
@@ -456,13 +461,16 @@ impl DenseSpectralOperator {
         self
     }
 
-    /// This operator with each penalty's left-singular rows attached; see
-    /// [`Self::root_penalty_mode_terms`] (#2959 D2).
-    pub(crate) fn with_root_penalty_leverage(
+    /// This operator with what its root knows beyond the eigenpairs: each penalty's
+    /// left-singular rows ([`Self::root_penalty_mode_terms`], #2959 D2) and the band of the
+    /// softest mode.
+    pub(crate) fn with_root(
         mut self,
         leverage: Vec<Option<(Array2<f64>, f64)>>,
+        rounding_band: f64,
     ) -> Self {
         self.root_penalty_leverage = leverage;
+        self.root_rounding_band = Some(rounding_band);
         self
     }
 
