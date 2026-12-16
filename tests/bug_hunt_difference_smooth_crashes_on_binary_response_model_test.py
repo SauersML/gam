@@ -47,7 +47,7 @@ def test_difference_smooth_on_binary_response_model() -> None:
     out = model.difference_smooth(
         view="x", group="g", pairs=[("A", "B")], n=10
     )
-    assert len(out) == 10
+    assert len(out["x"]) == 10
     assert np.all(np.isfinite(out["diff"]))
     assert np.all(out["se"] >= 0)
     assert np.all(out["upper"] >= out["lower"])

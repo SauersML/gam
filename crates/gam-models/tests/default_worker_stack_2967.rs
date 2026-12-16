@@ -110,9 +110,6 @@ fn anchored_survival_marginal_slope_fit_runs_on_default_worker_stacks_2967() {
             gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
         )),
     );
-    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
-        Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
-    ));
     #[cfg(target_os = "macos")]
     gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 

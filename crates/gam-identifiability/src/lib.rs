@@ -1,8 +1,6 @@
 //! Identifiability: one coherent home for every identifiability concern in the
 //! crate.
 //!
-//! - [`kernel`] — the low-level rank / null-space kernels.
-//! - [`precondition`] — cheap pre-fit precondition checks.
 //! - [`audit`] — the joint cross-block identifiability audit.
 //! - [`canonical`] — canonicalization of specs for identifiability.
 //! - [`families`] — the family-agnostic block compiler, its GPU paths, and the
@@ -23,5 +21,3 @@ macro_rules! bail_dim_custom {
 pub mod audit;
 pub mod canonical;
 pub mod families;
-pub mod kernel;
-pub mod precondition;

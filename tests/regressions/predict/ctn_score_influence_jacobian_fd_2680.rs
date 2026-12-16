@@ -114,7 +114,7 @@ fn ctn_score_influence_jacobian_matches_its_own_finite_difference_2680() {
         encode_recordswith_inferred_schema(headers, records).expect("encode fixture dataset");
 
     let config = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let materialized =

@@ -575,7 +575,7 @@ fn legality_probe(link: LinkFunction) -> InverseLink {
     }
 }
 
-/// Fixed prior family for smoothing parameters in joint HMC refinement.
+/// Prior family for the smoothing parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RhoPrior {
     Flat,
@@ -777,22 +777,12 @@ impl RhoPrior {
 /// proper prior on `ρ` makes the shipped deterministic criterion
 /// `REML + Σ_k ρ_k²/(2 sd²)` — MAP in `ρ` — which is a different estimator,
 /// not a stabilised version of the same one. `gam-custom-family` has always
-/// passed `Flat` explicitly at its entry point for exactly this reason; the
-/// `gam-models` / CLI / Python path reached the same solver through
-/// `FitOptions::default()` and inherited a prior the enum's own doc comment
-/// scopes to *joint HMC refinement* (#2450).
+/// passed `Flat` explicitly at its entry point for exactly this reason (#2450).
 ///
-/// **The sampler does not lose its prior by this.** A flat prior on `ρ` gives
-/// an IMPROPER joint posterior — as `ρ → ∞` the REML criterion tends to the
-/// finite λ=∞ face value, so `exp(−V)` does not decay and `∫dρ` diverges — and
-/// that is precisely why joint HMC needs a proper one. The runtime already
-/// separates the two: `rho_prior_distribution_correction` adds the
-/// weakly-informative penalized-complexity default at the boundary for consumers
-/// that need a *distribution* (such as joint-HMC refinement), while
-/// the REML/LAML objective evaluates those same configured coordinates directly
-/// as exact zero. One default cannot serve both questions; `Flat` is the answer
-/// to "what criterion am I minimizing", and the sampler's answer is derived at
-/// the sampling boundary rather than shared with fitting.
+/// A flat prior on `ρ` gives an IMPROPER joint posterior: as `ρ → ∞` the REML
+/// criterion tends to the finite λ=∞ face value, so `exp(−V)` does not decay and
+/// `∫dρ` diverges. A caller that needs a *distribution* over `ρ` must configure a
+/// proper prior.
 impl Default for RhoPrior {
     fn default() -> Self {
         Self::Flat
@@ -2001,7 +1991,6 @@ impl LikelihoodSpec {
         )
     }
 
-
     #[inline]
     pub fn binomial_mixture(state: MixtureLinkState) -> Self {
         Self::new(ResponseFamily::Binomial, InverseLink::Mixture(state))
@@ -3201,7 +3190,6 @@ impl GlmLikelihoodSpec {
     pub fn resolved_beta_precision(&self) -> Result<f64, InvalidLikelihoodScale> {
         self.resolved_scale()?.beta_precision()
     }
-
 
     #[inline]
     pub fn link_function(&self) -> LinkFunction {

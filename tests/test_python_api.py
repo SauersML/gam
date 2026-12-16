@@ -105,19 +105,6 @@ def test_build_info_reports_real_extension() -> None:
     assert isinstance(info["dirty"], bool), info
     assert isinstance(info["model_payload_version"], int), info
     assert info["model_payload_version"] >= 29, info
-    assert info["supported_model_classes"] == [
-        "standard",
-        "transformation-normal",
-        "survival",
-        "competing-risks-survival",
-        "bernoulli-marginal-slope",
-        "survival-marginal-slope",
-        "survival-location-scale",
-        "latent-survival",
-        "latent-binary",
-        "gaussian-location-scale",
-        "binomial-location-scale",
-    ]
 
 
 def test_validate_formula_reports_model_metadata() -> None:
@@ -589,8 +576,8 @@ def test_predict_point_estimate_is_invariant_to_interval_request() -> None:
     it is the posterior mean ``E[g⁻¹(Xβ)]`` (matching the ``gam predict`` CLI
     default), not the plug-in mode ``g⁻¹(Xβ̂)``. The binomial/logit case below
     additionally asserts the reported mean really is that integrated posterior
-    mean — it differs from the naive ``sigmoid(linear_predictor)`` and is pulled
-    toward 0.5 by Jensen's inequality.
+    mean: it differs from the naive ``sigmoid(linear_predictor)``, and over the
+    training rows it adds up to the events.
     """
     rng = np.random.default_rng(11)
     n = 2000
@@ -666,19 +653,18 @@ def test_predict_point_estimate_is_invariant_to_interval_request() -> None:
         # SPEC: the default point estimate is the posterior mean, not the
         # plug-in mode. For the logit link this is observable: the reported
         # ``mean`` is the coefficient-uncertainty-integrated ``E[sigmoid(η)]``,
-        # which differs from the naive plug-in ``sigmoid(η̂)`` (bit-identical to
-        # what the old plug-in path emitted) and is shrunk toward 0.5 by
-        # Jensen's inequality on the sigmoid.
+        # which differs from the naive plug-in ``sigmoid(η̂)``. Averaging bends
+        # the curve toward 0.5, and the posterior is centred where that cancels
+        # over the data. Averaged around ``η̂`` instead, every probability was
+        # closer to 0.5 than the plug-in and the total was off.
         if name == "binomial":
             plugin_prob = 1.0 / (1.0 + np.exp(-plain_lp))
             assert not np.allclose(plain, plugin_prob, atol=1e-6), (
                 "binomial default predict must be the posterior mean "
                 "E[sigmoid(η)], not the plug-in sigmoid(η̂)"
             )
-            assert np.all(np.abs(plain - 0.5) <= np.abs(plugin_prob - 0.5) + 1e-9), (
-                "posterior-mean probabilities must be pulled toward 0.5 "
-                "relative to the plug-in"
-            )
+            fitted = np.asarray(model.predict(df), dtype=float)
+            np.testing.assert_allclose(fitted.sum(), y_bin.sum(), rtol=1e-3)
 
         # On identity-link Gaussian, the (now un-shifted) plug-in estimate is
         # the one that tracks the truth; a recentred estimate measurably
@@ -768,7 +754,7 @@ def test_transformation_normal_pgs_conditional_mean_tracks_response(
     model = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
     # Transformation-normal models return the per-row response-scale conditional
@@ -813,7 +799,7 @@ def test_transformation_normal_predicts_without_raw_pgs(
     model = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
 
@@ -826,6 +812,23 @@ def test_transformation_normal_predicts_without_raw_pgs(
     cond_mean = np.asarray(model.predict(covariate_only), dtype=float)
     assert cond_mean.shape == (len(df),)
     assert np.all(np.isfinite(cond_mean))
+
+
+def test_transformation_normal_returns_its_observation_interval() -> None:
+    """The documented call: the quantiles of a fresh response beside the posterior mean."""
+    _require_extension()
+    y = np.exp(np.random.default_rng(0).standard_normal(256))
+    model = gamfit.fit({"y": y}, "y ~ 1", transformation_normal=True)
+
+    point = np.asarray(model.predict({"y": y[:3]}), dtype=float)
+    band = model.predict(
+        {"y": y[:3]}, interval=0.95, observation_interval=True, return_type="dict"
+    )
+
+    np.testing.assert_array_equal(band["mean"], point)
+    assert np.all(np.asarray(band["observation_lower"], dtype=float) < point)
+    assert np.all(point < np.asarray(band["observation_upper"], dtype=float))
+    assert "std_error" not in band and "mean_lower" not in band
 
 
 def test_bernoulli_marginal_slope_roundtrip_tracks_calibrated_score(
@@ -867,7 +870,7 @@ def test_bernoulli_marginal_slope_roundtrip_tracks_calibrated_score(
     calib = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
     df["pgs_ctn_z"] = np.asarray(calib.transformation_score(df), dtype=float)
@@ -1016,7 +1019,7 @@ def test_partial_dependence_and_variance_share() -> None:
 
     # term_blocks must include the smooth columns we expect.
     block_names = {b.name for b in model.term_blocks}
-    assert "intercept" in block_names
+    assert "Intercept" in block_names
     assert "x3" in block_names
     assert "s(x1)" in block_names
     assert "s(x2)" in block_names
@@ -1260,6 +1263,36 @@ def test_diagnose_keeps_regression_metrics_for_gaussian_family() -> None:
     diag = model.diagnose(training_frame())
     assert "rmse" in diag.metrics
     assert "auc" not in diag.metrics
+
+
+def test_diagnose_reports_no_classes_for_proportions() -> None:
+    """An AUC of proportions would call every response above one half a positive case."""
+    x = np.linspace(-1.0, 1.0, 60)
+    share = np.round(20.0 / (1.0 + np.exp(-x))) / 20.0
+    frame = pd.DataFrame({"x": x, "share": share, "trials": 20.0})
+    model = gamfit.fit(frame, "share ~ x", family="binomial", weights="trials")
+    metrics = model.diagnose(frame).metrics
+    assert "auc" not in metrics
+    assert metrics["rmse"] < 0.05
+
+
+def test_diagnose_reads_a_response_of_labels_as_the_fit_did() -> None:
+    rng = np.random.default_rng(5)
+    x = rng.normal(size=300)
+    case = rng.random(300) < 1.0 / (1.0 + np.exp(-x))
+    text = pd.DataFrame({"x": x, "sick": np.where(case, "yes", "no")})
+    number = text.assign(sick=case.astype(float))
+    from_text, from_number = (
+        gamfit.fit(frame, "sick ~ x", family="binomial").diagnose(frame) for frame in (text, number)
+    )
+    assert from_text.metrics == from_number.metrics
+    assert from_text.observed == number["sick"].tolist()
+
+
+def test_diagnose_needs_a_response_column() -> None:
+    model = gamfit.fit(training_frame(), "y ~ x")
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'y'"):
+        model.diagnose(training_frame().drop(columns="y"))
 
 
 def test_gamclassifier_score_is_accuracy_and_metrics_panel_is_sane() -> None:

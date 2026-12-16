@@ -113,7 +113,8 @@ pub(crate) enum Command {
     Residuals(ResidualsArgs),
     /// Rank models by corrected AIC, as JSON.
     Compare(CompareArgs),
-    /// Draw from the posterior, with NUTS where available and a Laplace approximation otherwise.
+    /// Draw from the posterior, with HMC on the exact posterior where available and a Laplace
+    /// approximation otherwise.
     Sample(SampleArgs),
     /// Simulate responses for given covariates.
     Generate(GenerateArgs),
@@ -218,7 +219,6 @@ pub(crate) struct FitArgs {
             "frailty_kind",
             "frailty_sd",
             "hazard_loading",
-            "transformation_normal",
             "firth",
             "family",
             "negative_binomial_theta",
@@ -293,11 +293,6 @@ pub(crate) struct FitArgs {
     /// Hazard loading for `hazard-multiplier` frailty.
     #[arg(long = "hazard-loading", value_enum)]
     pub(crate) hazard_loading: Option<HazardLoadingArg>,
-    /// Fit a conditional transformation-normal model: h(Y|x) ~ N(0,1).
-    /// Uses the main formula for the covariate-side smooth terms and
-    /// automatically builds the response-direction monotone basis.
-    #[arg(long = "transformation-normal", default_value_t = false)]
-    pub(crate) transformation_normal: bool,
     /// Firth's bias-reduced fit for binomial models. Coefficients stay finite when the
     /// covariates separate the two classes; the fit takes longer. It has no effect on
     /// other families.
@@ -557,7 +552,7 @@ pub(crate) struct SampleArgs {
     #[arg(
         long = "samples",
         value_parser = parse_positive_usize_cli,
-        help = "Post-warmup draws per chain (default: family-dependent)"
+        help = "Post-warmup draws per chain (default: 1000)"
     )]
     pub(crate) samples: Option<usize>,
     #[arg(

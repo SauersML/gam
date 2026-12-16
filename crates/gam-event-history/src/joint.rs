@@ -17,7 +17,10 @@
 
 // model.rs (jls-serve): production entry, conditioning, forecasts, saved artifact
 mod model;
-pub use model::{ConditionedJointModel, JointEventModel, JointForecast, fit_joint_event_model};
+pub use model::{
+    ConditionedJointModel, JOINT_EVENT_MODEL_KIND, JointEventModel, JointForecast,
+    fit_joint_event_model,
+};
 
 // law.rs (jls-law after slice 0): specification, history, complete-path density
 mod law;
