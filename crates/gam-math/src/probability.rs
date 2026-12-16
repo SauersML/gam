@@ -59,8 +59,8 @@ struct LogBeta {
 /// of separately rounded log-gammas. Normalizing S to H=a*S also removes
 /// the subsequent cancellation against ln(a) in a small-shape residual.
 fn lower_tail_log_beta(a: f64, b: f64) -> LogBeta {
-    let (first, first_error) = crate::jet_tower::ln_gamma_shift_gap_with_error(1.0, a);
-    let (second, second_error) = crate::jet_tower::ln_gamma_shift_gap_with_error(b, a);
+    let (first, first_error) = crate::polygamma::ln_gamma_shift_gap_with_error(1.0, a);
+    let (second, second_error) = crate::polygamma::ln_gamma_shift_gap_with_error(b, a);
     LogBeta {
         value: first - second,
         error: first_error + second_error + accumulation_growth(1) * (first.abs() + second.abs()),
