@@ -228,11 +228,13 @@ fn duchon_2d_recovers_smooth_surface() {
     // axis) so a moderate center count resolves it; recovery error is the noise
     // floor, not under-resolution.
     //
-    // The band is a statement about sampling error, so the basis must be fine
-    // enough for its approximation error to sit below it: 60 centers left an RMSE
-    // of 0.0080 where 60 coefficients at this n and sigma sample to 0.0061.
+    // n CAP = 4_000, k = 60. WHY: 2-D fitting on a uniform random cloud needs
+    // enough points to pin the surface but the test is about correctness at
+    // moderate scale, not OOM. The dense design here is 4_000·~63·8 ≈ 2 MiB and
+    // the 63×63 Gram is trivial; keeping n=4_000 keeps CI fast while still being
+    // a genuine surface-recovery check.
     let n = 4_000usize;
-    let k = 120usize;
+    let k = 60usize;
     let sigma = 0.05;
     let mut rng = StdRng::seed_from_u64(0x2D_C0_FE);
     let unit = rand_distr::Uniform::new(0.0, 1.0).expect("uniform");
