@@ -996,7 +996,7 @@ impl<'a> RemlState<'a> {
         };
 
         let delta_b = pieces.iter().map(|piece| piece.quadrature.value).sum::<f64>()
-            + mixed.as_ref().map_or(0.0, |term| term.value);
+            + mixed.as_ref().map_or(0.0, |term| term.posterior.value);
         let axis_quadrature_errors: Vec<f64> = pieces
             .iter()
             .flat_map(|piece| piece.quadrature.axis_quadrature_errors.iter().copied())
@@ -1007,7 +1007,7 @@ impl<'a> RemlState<'a> {
             .map(|piece| piece.quadrature.quadrature_error)
             .sum();
         let node_count: usize = pieces.iter().map(|piece| piece.quadrature.node_count).sum::<usize>()
-            + mixed.as_ref().map_or(0, |term| term.node_count);
+            + mixed.as_ref().map_or(0, |term| term.rule.node_count());
         let abs_value = delta_b.abs();
         let relative_error = if abs_value > 0.0 {
             quadrature_error / abs_value
@@ -1109,7 +1109,7 @@ impl<'a> RemlState<'a> {
             verdict.max_abs_skewness,
             verdict.threshold,
             delta_b,
-            mixed.as_ref().map_or(0.0, |term| term.value),
+            mixed.as_ref().map_or(0.0, |term| term.posterior.value),
             axis_orders,
             quadrature_error,
             relative_error,
@@ -1294,6 +1294,7 @@ impl<'a> RemlState<'a> {
                     &super::block_correction_hessian::BlockCorrectionHessianInputs {
                         axis_split,
                         piece_rules: &piece_rules,
+                        mixed: mixed.as_ref().map(|term| (&term.rule, &term.posterior)),
                         evals: &evals,
                         evecs: &evecs,
                         block_cols: &block_cols,
@@ -1965,10 +1966,10 @@ pub(super) fn mixed_axis_posterior<T: BlockExcessTarget + ?Sized>(
     Ok((excesses, posterior))
 }
 
-/// `Ψ` with its node count and cost-side gradient channels.
+/// `Ψ` with its rule, node measure and cost-side gradient channels.
 struct MixedAxisTerm {
-    value: f64,
-    node_count: usize,
+    rule: MixedAxisRule,
+    posterior: MixedAxisPosterior,
     channels: BlockTargetChannels,
 }
 
@@ -2036,11 +2037,7 @@ fn mixed_axis_term(
         e_t_neg_score,
     };
     let channels = block_target_channel_moments(target, &moments, c_weights, posterior.mass)?;
-    Ok(MixedAxisTerm {
-        value: posterior.value,
-        node_count: rule.node_count(),
-        channels,
-    })
+    Ok(MixedAxisTerm { rule, posterior, channels })
 }
 
 #[cfg(test)]
