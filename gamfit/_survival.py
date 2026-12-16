@@ -233,7 +233,9 @@ class SurvivalPrediction:
 
     def write_survival_at_csv(self, path: str | Path, times: Any) -> None:
         """Write one ``row[, id], time, survival`` line per row and time."""
-        ids = None if self.id_column is None else (self.id_column, self.row_ids)
+        ids = None
+        if self.id_column is not None and self.row_ids is not None:
+            ids = (self.id_column, self.row_ids)
         rust_module().write_survival_csv(
             path, self.times, self.survival, _query_times(times), ids
         )

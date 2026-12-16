@@ -499,7 +499,10 @@ mod tests {
             let second = basis
                 .hessian(points.view())
                 .expect("the second derivatives");
-            let bend = second.slice(s![.., .., 0, 0]).dot(&beta);
+            let bend = second
+                .index_axis(Axis(3), 0)
+                .index_axis_move(Axis(2), 0)
+                .dot(&beta);
             let integral = bend
                 .iter()
                 .enumerate()

@@ -365,14 +365,14 @@ def fit(
     warm_start_from: Model | None = None,
     precision_hyperpriors: Any | None = None,
     response_geometry: str | None = None,
-    response_columns: list[str] | tuple[str, ...] | None = None,
+    response_columns: Sequence[str] | None = None,
     response_coordinates: str | None = None,
     response_reference: int | None = None,
     fisher_rao_w: Any | None = None,
     latents: Mapping[str, Any] | None = None,
     penalties: Sequence[Any] | None = None,
     smooths: Mapping[Any, Any] | None = None,
-    config: dict[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> Model | MultinomialModel | ResponseGeometryModel:
     """Fit a GAM model from a formula and tabular data.
 

@@ -158,7 +158,7 @@ class Model:
         fitted = self._prediction_model.training_headers
         return normalize_table(
             data,
-            columns=None if fitted is None else {*fitted, id_column},
+            columns=None if fitted is None else {*fitted, *([id_column] if id_column else [])},
             positional_headers=positional_headers,
         )
 
@@ -473,7 +473,7 @@ class Model:
     ) -> Any:
         """``columns`` as a table of the requested kind, led by the row identifiers."""
         return restore_output_table(
-            {**({} if id_column is None else {id_column: row_ids}), **columns},
+            {**({} if id_column is None or row_ids is None else {id_column: row_ids}), **columns},
             requested=return_type,
             input_kind=table_kind,
             training_kind=self._training_table_kind,
