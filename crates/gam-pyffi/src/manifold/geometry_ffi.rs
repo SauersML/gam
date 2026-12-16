@@ -35,7 +35,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encoded_table_from_columns, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
     crate::saved_model::register(module)?;
-    module.add_function(wrap_pyfunction!(is_multinomial_family_name, module)?)?;
     module.add_function(wrap_pyfunction!(validate_formula, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(transformation_score_table, module)?)?;

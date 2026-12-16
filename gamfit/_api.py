@@ -23,17 +23,6 @@ if TYPE_CHECKING:
 
     from ._fit_request import FitOptions, ScalarFitOptions
 
-# ``family`` spellings that route ``fit`` to the multinomial-logit solver; the
-# runtime check also folds case and ``_``/``-``, which a Literal cannot express.
-MultinomialFamily: TypeAlias = Literal[
-    "multinomial",
-    "multinomial-logit",
-    "multinomial_logit",
-    "categorical",
-    "categorical-logit",
-    "categorical_logit",
-    "softmax",
-]
 # Every class ``load``/``loads`` can return; the payload header selects one.
 LoadedModel: TypeAlias = (
     "Model | MultinomialModel | ResponseGeometryModel"
@@ -93,23 +82,12 @@ def _public(native: Any) -> LoadedModel:
     return _PUBLIC_CLASSES[type(native).__name__](native)
 
 
-def is_multinomial_family(family: str | None) -> bool:
-    """Whether ``family`` names the softmax (multinomial-logit) likelihood.
-
-    The spelling list lives in the engine (the predicate ``fit`` and the CLI
-    route on); this only forwards to it.
-    """
-    if family is None:
-        return False
-    return bool(rust_module().is_multinomial_family_name(str(family)))
-
-
 @overload
 def fit(
     data: Any,
     formula: str,
     *,
-    family: MultinomialFamily,
+    family: Literal["multinomial"],
     warm_start_from: None = ...,
     response_geometry: None = ...,
     **options: Unpack[ScalarFitOptions],

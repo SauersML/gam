@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 else:
     from .errors import NotFittedError
 from ._api import fit as fit_model
-from ._api import is_multinomial_family
 from ._model import Model
 from ._multinomial import MultinomialModel
 from ._tables import (
@@ -412,9 +411,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         tags = super().__sklearn_tags__()  # type: ignore[misc]
         # Any family other than "auto" and the multinomial names a binary
         # likelihood, which refuses a third class.
-        tags.classifier_tags.multi_class = self.family == "auto" or is_multinomial_family(
-            self.family
-        )
+        tags.classifier_tags.multi_class = self.family in ("auto", "multinomial")
         return tags
 
     def fit(self, X: Any, y: Any = None, sample_weight: Any = None) -> "GAMClassifier":
@@ -449,7 +446,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         return self
 
     def _is_multinomial(self, n_classes: int) -> bool:
-        return n_classes > 2 or is_multinomial_family(self.family)
+        return n_classes > 2 or self.family == "multinomial"
 
     def _prepare_target(self, y: Any, weights: np.ndarray | None) -> tuple[np.ndarray, str]:
         check_classification_targets(y)
@@ -467,7 +464,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
             # Positive class is the second sorted label, matching the
             # convention used by sklearn's LabelEncoder and LogisticRegression.
             return (class_index == 1).astype(np.float64), self.family
-        if self.family != "auto" and not is_multinomial_family(self.family):
+        if self.family not in ("auto", "multinomial"):
             raise ValueError(
                 "Only binary classification is supported by "
                 f"GAMClassifier(family={self.family!r}); y has {classes.size} classes. "

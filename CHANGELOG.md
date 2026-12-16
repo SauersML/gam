@@ -29,6 +29,8 @@
     `Product(...)` for products and cylinders. All of them have `distance`, and torch and JAX can
     differentiate `exp` on `Poincare` too. `Poincare.project` is gone. `Poincare.distance` and
     `log` lost digits for near points, half of them at a distance of 1e-8; they keep all now.
+  - **Families.** The model of a categorical response has the one name `"multinomial"`. The
+    spellings `"softmax"`, `"categorical"`, `"categorical-logit"` and `"multinomial-logit"` are gone.
   - **Latent coordinates.** `LatentCoord` has no `manifold=` and no `retraction=`. A coordinate is
     a number on the line, which a periodic smooth repeats and which may walk over a pole of a
     sphere. Before, the search ended half a period from its start and at the poles, the prior

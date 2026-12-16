@@ -364,15 +364,6 @@ fn default_survival_time_grid_from_model(
     )
 }
 
-/// Whether `family` names the multinomial-logit family, by the one engine
-/// predicate `fit_table` and the CLI route on. Python front ends that must
-/// choose before fitting (the sklearn classifier's binary/multi-class split)
-/// ask here instead of keeping their own spelling list.
-#[pyfunction]
-fn is_multinomial_family_name(family: &str) -> bool {
-    gam::families::fit_orchestration::is_multinomial_family_name(family)
-}
-
 /// See `gamfit.validate_formula`.
 #[pyfunction]
 fn validate_formula(

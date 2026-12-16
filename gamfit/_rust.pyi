@@ -66,7 +66,6 @@ __all__ = [
     "gaussian_weighted_ridge",
     "gaussian_weighted_ridge_batch",
     "generative_replicates",
-    "is_multinomial_family_name",
     "latent_conditional_residual_table",
     "load_joint_event_model",
     "log_loss_from_predictions",
@@ -369,8 +368,6 @@ def gaussian_weighted_ridge(x: ArrayLike, y: ArrayLike, penalty: ArrayLike, weig
 def gaussian_weighted_ridge_batch(x: ArrayLike, y: ArrayLike, penalty: ArrayLike, weights: ArrayLike, ridge_lambda: float, row_counts: ArrayLike | None = ...) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
 def generative_replicates(model: _FittedModel, rows: _EncodedTable, first_draw: int, n_draws: int, seed: int) -> NDArray[np.float64]: ...
-
-def is_multinomial_family_name(family: str) -> bool: ...
 
 def latent_conditional_residual_table(model: _FittedModel, rows: _EncodedTable) -> NDArray[np.float64] | None: ...
 
