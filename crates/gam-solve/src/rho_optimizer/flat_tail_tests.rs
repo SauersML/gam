@@ -23,11 +23,13 @@ fn contrast(rho: f64, estimate_sq: f64, variance: f64) -> (f64, f64, f64) {
 }
 
 /// Hand `run` the sum of `contrasts` (`θ̂²` and `s²` of each) on `rows` observations, started
-/// from `start`, and return its answer with the number of derivative evaluations.
+/// from `start`, and return its answer with the number of derivative evaluations. The
+/// criterion refuses the points where `refuses` holds.
 fn on_contrasts<R>(
     contrasts: Vec<(f64, f64)>,
     rows: usize,
     start: Array1<f64>,
+    refuses: fn(&Array1<f64>) -> bool,
     run: impl FnOnce(&OuterProblem, &mut dyn OuterObjective) -> R,
 ) -> (R, usize) {
     let dim = contrasts.len();
@@ -51,6 +53,9 @@ fn on_contrasts<R>(
         },
         move |evaluations: &mut usize, rho: &Array1<f64>| {
             *evaluations += 1;
+            if refuses(rho) {
+                return Ok(OuterEval::infeasible(rho.len()));
+            }
             let terms = terms(rho);
             Ok(OuterEval {
                 cost: terms.iter().map(|term| term.0).sum::<f64>(),
@@ -74,9 +79,33 @@ fn search(
     rows: usize,
     start: Array1<f64>,
 ) -> (Result<CertifiedOuterResult, EstimationError>, usize) {
-    on_contrasts(contrasts, rows, start, |problem, obj| {
+    on_contrasts(contrasts, rows, start, |_| false, |problem, obj| {
         problem.run_certified(obj, "penalized contrast")
     })
+}
+
+/// One look at the tails of `start`, on 100,000 rows: the lowest state of the walk and how far
+/// it lies below `start`.
+fn one_look(
+    contrasts: Vec<(f64, f64)>,
+    start: Array1<f64>,
+    refuses: fn(&Array1<f64>) -> bool,
+) -> (Array1<f64>, f64) {
+    on_contrasts(contrasts, 100_000, start.clone(), refuses, |problem, obj| {
+        let at_start = obj
+            .eval_with_order(&start, OuterEvalOrder::ValueGradientHessian)
+            .expect("the start evaluates");
+        let plan = plan(&obj.capability());
+        let mut point = OuterResult::new(start.clone(), at_start.cost, 0, true, plan);
+        point.final_hessian = at_start.hessian.materialize_dense().expect("a dense Hessian");
+        point.record_measurement_at_rho(at_start.cost, at_start.gradient);
+        match walk_tails(obj, &problem.config(), "tails", &point, None) {
+            Ok(FlatTail::Falls { rho, value }) => (rho, at_start.cost - value),
+            Ok(_) => panic!("the criterion falls from this point"),
+            Err(error) => panic!("no evaluation fails: {error}"),
+        }
+    })
+    .0
 }
 
 /// The data contradict the penalty (`θ̂²/s² = 4000`), and the search starts where the penalty
@@ -150,31 +179,20 @@ fn a_level_tail_the_criterion_rises_from_stays_an_optimum() {
 /// e-folds. One look has to find the large fall: the small gain must not end it.
 #[test]
 fn a_small_gain_on_one_tail_does_not_hide_a_large_one_on_another() {
-    let start = array![15.3, 28.0];
-    let (found, _) = on_contrasts(
-        vec![(5.0e-4, 1.0e-3), (4.0e5, 100.0)],
-        100_000,
-        start.clone(),
-        |problem, obj| {
-            let at_start = obj
-                .eval_with_order(&start, OuterEvalOrder::ValueGradientHessian)
-                .expect("the start evaluates");
-            let plan = plan(&obj.capability());
-            let mut point = OuterResult::new(start.clone(), at_start.cost, 0, true, plan);
-            point.final_hessian = at_start.hessian.materialize_dense().expect("a dense Hessian");
-            point.record_measurement_at_rho(at_start.cost, at_start.gradient);
-            let walk = walk_tails(obj, &problem.config(), "two tails", &point, None)
-                .expect("no evaluation fails");
-            (walk, at_start.cost)
-        },
-    );
-    let (FlatTail::Falls { rho, value }, at_start) = found else {
-        panic!("the criterion falls from this point");
-    };
+    let contrasts = vec![(5.0e-4, 1.0e-3), (4.0e5, 100.0)];
+    let (rho, fall) = one_look(contrasts, array![15.3, 28.0], |_| false);
     let minimum = -(4.0e5_f64 - 100.0).ln();
     assert!(
-        at_start - value > 1900.0 && (rho[1] - minimum).abs() < 6.0,
-        "lowest state rho={rho:?}, {} below the start; the second minimum is at {minimum}",
-        at_start - value,
+        fall > 1900.0 && (rho[1] - minimum).abs() < 6.0,
+        "lowest state rho={rho:?}, {fall} below the start; the second minimum is at {minimum}"
     );
+}
+
+/// The criterion refuses every point where the first coordinate has left its place, so it
+/// refuses every trial that moves both. The second one's fall of 2000 still has to be found.
+#[test]
+fn a_refused_trial_does_not_hide_the_fall_along_another_coordinate() {
+    let contrasts = vec![(5.0e-4, 1.0e-3), (4.0, 1.0e-3)];
+    let (rho, fall) = one_look(contrasts, array![28.0, 28.0], |rho| rho[0] != 28.0);
+    assert!(fall > 1900.0 && rho[0] == 28.0, "lowest state rho={rho:?}, {fall} below the start");
 }
