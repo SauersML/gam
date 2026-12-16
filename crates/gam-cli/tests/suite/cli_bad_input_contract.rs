@@ -14,7 +14,7 @@ fn stderr(output: &Output) -> String {
 /// The exit code of each `ErrorCategory`, so a code in an assertion is the
 /// category's own number rather than a copy of it.
 fn exit_code(category: gam::ErrorCategory) -> Option<i32> {
-    Some(category.exit_code())
+    Some(category.exit_code().into())
 }
 
 #[test]
@@ -90,6 +90,29 @@ fn cli_fit_bad_inputs_exit_with_their_category_and_name_the_offending_input() {
         "{}",
         stderr(&wrong)
     );
+}
+
+/// Each mistake is refused before the fit, with what to do about it.
+#[test]
+fn a_fit_refuses_common_mistakes_with_the_way_out() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let path = |name: &str| scratch.path().join(name).to_str().expect("UTF-8 path").to_string();
+    let (good, semicolons, hole) = (path("good.csv"), path("semicolons.csv"), path("hole.csv"));
+    std::fs::write(&good, "y,x\n1,1\n2,2\n3,4\n").expect("write fixture");
+    std::fs::write(&semicolons, "y;x\n1;1\n2;2\n3;4\n").expect("write fixture");
+    std::fs::write(&hole, "y,x\n1,1\n2,\n3,4\n").expect("write fixture");
+    let (model, no_folder) = (path("model.gam"), path("missing/model.gam"));
+    for (data, formula, out, expected) in [
+        ("y ~ x", good.as_str(), &model, "the data file comes first"),
+        (good.as_str(), "y ~ x", &no_folder, "does not exist"),
+        (semicolons.as_str(), "y ~ x", &model, "tabs or semicolons"),
+        (hole.as_str(), "y ~ x", &model, "no value at row 2, column 'x'"),
+    ] {
+        let output = gam(&["fit", data, formula, "--out", out]);
+        let error = stderr(&output);
+        assert!(!output.status.success(), "{data} {formula}: {error}");
+        assert!(error.contains(expected), "{data} {formula}: {error}");
+    }
 }
 
 /// A saved model the engine cannot read is a data refusal

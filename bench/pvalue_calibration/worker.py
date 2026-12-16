@@ -9,7 +9,7 @@ Usage: worker.py FAMILY N NULL SEED_START SEED_STOP LIBS
 Prints one ``RESULT {json}`` line per seed in ``range(SEED_START, SEED_STOP)``,
 flushed as soon as that rep is done, so a chunk the driver's safety net kills
 still keeps the reps it finished. The driver (``run.py``) launches this script
-through ``bench/pygam_compare``'s policed runner: a pinned one-thread
+through the policed runner in ``bench/isolated.py``: a pinned one-thread
 environment and a scratch working directory.
 
 Each rep draws two datasets from its seed, one under the cell's null and one

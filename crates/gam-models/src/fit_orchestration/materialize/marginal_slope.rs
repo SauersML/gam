@@ -175,10 +175,10 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
     let slope_formula = config
         .slope_formula
         .as_deref()
-        .ok_or_else(|| "Bernoulli marginal-slope requires slope_formula".to_string())?;
+        .ok_or_else(|| "a marginal-slope model needs slope_formula, the terms of the score's slope; use '1' for one constant slope".to_string())?;
     // Native CTN composition supplies its generated score before materialization.
     let z_column = config.z_column.as_deref().ok_or_else(|| WorkflowError::InvalidConfig {
-            reason: "Bernoulli marginal-slope materialization requires z_column"
+            reason: "a marginal-slope model needs z_column, the name of the score column"
                 .to_string(),
         })?;
 
@@ -268,11 +268,10 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
     )?;
 
     // CTN composition is completed by the shared fitted-model service before
-    // ordinary outcome materialization. No influence Jacobian is installed.
+    // ordinary outcome materialization.
     let z_idx = resolve_role_col(col_map, z_column, "z")?;
     let z = data.values.column(z_idx).to_owned();
     validate_bernoulli_marginal_slope_z_column_variance(z_column, z.view(), weights.view())?;
-    let score_influence_jacobian = None;
     // gam#2924: the residual repair block, read by column name. The columns
     // must be absent from both formulas — a residual feature that also enters
     // a surface would be read twice, once as a covariate and once as drive.
@@ -311,7 +310,6 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
         score_warp: routing.score_warp,
         link_dev: routing.link_dev,
         latent_z_policy: config.marginal_slope_latent_policy(),
-        score_influence_jacobian,
         residual,
         declared_latent_law: config.declared_latent_law_grid()?,
         outer_start_levels: config.outer_start_levels.clone(),

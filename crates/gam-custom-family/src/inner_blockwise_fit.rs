@@ -604,7 +604,7 @@ fn clip_infeasible_candidate_to_certified_feasible_chord(
     // only to start that search closer to the answer, and fall back to the
     // whole chord when it declines to answer.
     let (raw_boundary_step, ratio_test_row) = constraints
-        .max_feasible_step(reference.view(), direction.view(), &[])
+        .max_feasible_step(reference.view(), direction.view())
         .map_err(|error| {
             CustomFamilyError::trial_point(format!(
                 "feasible-chord boundary ratio test failed: {error}"
@@ -2587,13 +2587,7 @@ pub(crate) fn exact_joint_mode_curvature_certificate<
         Some(likelihood_gradient) if likelihood_gradient.len() == total_p => {
             let beta = flatten_state_betas(states, specs);
             let mut rhs = &likelihood_gradient
-                - &crate::covariance::apply_joint_block_penalty(
-                    ranges,
-                    s_lambdas,
-                    &beta,
-                    0.0,
-                    joint_bundle,
-                );
+                - &crate::covariance::joint_penalty_gradient(ranges, s_lambdas, &beta, joint_bundle);
             if let Some(score) = folded_jeffreys_score.map(|(score, _)| score) {
                 rhs += score;
             }
@@ -5310,5 +5304,4 @@ pub(crate) struct BorrowedJointDerivProvider<'a> {
     /// to the per-pair `compute_d2h` dispatch and preserves the historical
     /// dispatch cost.
     pub(crate) compute_d2h_many: Option<&'a DriftSecondDerivManyFn<'a>>,
-    pub(crate) family_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
 }

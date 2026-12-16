@@ -96,8 +96,14 @@ impl RandomEffectTermSpec {
         }
     }
 
-    fn cell(&self, row: ArrayView1<'_, f64>) -> Vec<u64> {
+    /// The levels of the factors in a row of the data.
+    pub fn cell(&self, row: ArrayView1<'_, f64>) -> Vec<u64> {
         self.factor_cols.iter().map(|&col| gam_data::canonical_level_bits(row[col])).collect()
+    }
+
+    /// The product of the numeric columns in a row of the data, and one without any.
+    pub fn numeric_product(&self, row: ArrayView1<'_, f64>) -> f64 {
+        self.numeric_cols.iter().map(|&col| row[col]).product()
     }
 
     /// What the slopes of the cells are measured from, for the product of the numeric columns in
@@ -110,10 +116,7 @@ impl RandomEffectTermSpec {
     /// columns is always at the center has none. Nor has one where it is constant, if the cell
     /// also has an effect of its own, unless the effects are draws: then both have a share in it.
     pub(crate) fn observed_cells(&self, data: ArrayView2<'_, f64>) -> BTreeSet<Vec<u64>> {
-        let product = |row: ArrayView1<'_, f64>| -> f64 {
-            self.numeric_cols.iter().map(|&col| row[col]).product()
-        };
-        let products: Array1<f64> = data.outer_iter().map(product).collect();
+        let products: Array1<f64> = data.outer_iter().map(|row| self.numeric_product(row)).collect();
         let center = self.center_of(&products);
         let mut first_product = BTreeMap::new();
         let mut observed = BTreeSet::new();

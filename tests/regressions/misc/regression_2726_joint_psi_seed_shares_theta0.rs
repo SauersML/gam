@@ -166,10 +166,7 @@ fn run_fit(max_outer_iter: usize) -> Result<(), String> {
     }));
     match outcome {
         Ok(FitResult::Standard(_)) => Ok(()),
-        // `FitResult` does not implement `Debug`, so name the variant rather than
-        // formatting it -- `{other:?}` did not compile and turned every target in
-        // the workspace red (the root `build.rs` aborts, so no crate-scoped build
-        // could see it).
+        // `FitResult` does not implement `Debug`, so name the variant.
         Ok(_) => Err("unexpected fit result variant (expected FitResult::Standard)".to_string()),
         Err(e) => Err(format!("{e}")),
     }

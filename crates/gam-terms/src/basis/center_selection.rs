@@ -40,7 +40,6 @@ pub struct CollocationOperatorMatrices {
     /// (Matérn with ν ≥ 5/2 under either metric, [`MaternNu::admits_third_order_operator`]).
     /// `None` for Duchon.
     pub third_order_gram: Option<Array2<f64>>,
-    pub collocation_points: Array2<f64>,
     /// Kernel-constraint nullspace transform `Z` applied internally to the
     /// raw kernel-basis K×K operator matrices (Some for Duchon, None for
     /// Matérn which uses a different basis).

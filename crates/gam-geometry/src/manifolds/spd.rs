@@ -2,8 +2,8 @@ use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{
     GeometryError, GeometryResult, RiemannianManifold, check_len, cholesky_spd, flatten, from_flat,
-    inverse, symmetric_eigen, spectral_map_spd, spectral_map_symmetric, sym,
-    tangent_basis_metric_orthonormal,
+    inverse, spectral_map_spd, spectral_map_symmetric, spectral_pullback, spectral_reconstruct, sym,
+    symmetric_eigen, tangent_basis_metric_orthonormal,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,11 +231,11 @@ impl RiemannianManifold for SpdManifold {
                 ));
             }
         }
-        let sqrt_p = spectral_reconstruct(&p_vecs, &p_evals, f64::sqrt);
-        let inv_sqrt_p = spectral_reconstruct(&p_vecs, &p_evals, |x| 1.0 / x.sqrt());
+        let sqrt_p = spectral_reconstruct(&p_vecs, &p_evals.mapv(f64::sqrt));
+        let inv_sqrt_p = spectral_reconstruct(&p_vecs, &p_evals.mapv(|x| 1.0 / x.sqrt()));
         let middle = sym(&fast_ab(&fast_ab(&inv_sqrt_p, &u), &inv_sqrt_p));
         let (m_evals, m_vecs) = symmetric_eigen(&middle)?;
-        let exp_middle = spectral_reconstruct(&m_vecs, &m_evals, f64::exp);
+        let exp_middle = spectral_reconstruct(&m_vecs, &m_evals.mapv(f64::exp));
 
         // Adjoint of the trailing `flatten(sym(·))`.
         let g_y = sym(&from_flat(grad_output, self.n, self.n)?);
@@ -247,7 +247,7 @@ impl RiemannianManifold for SpdManifold {
 
         // E = exp(M): the Daleckii–Krein map is self-adjoint, so
         // Ḡ_M = Q (Φ_exp ∘ (Qᵀ Ḡ_E Q)) Qᵀ.
-        let g_m = daleckii_krein_pullback(&m_vecs, &m_evals, exp_divided_difference, &sym(&g_e));
+        let g_m = spectral_pullback(&m_vecs, &m_evals, exp_divided_difference, &sym(&g_e));
 
         // M = S⁻ U S⁻: Ḡ_U = S⁻ Ḡ_M S⁻, Ḡ_{S⁻} = Ḡ_M S⁻ U + U S⁻ Ḡ_M.
         let g_u = fast_ab(&fast_ab(&inv_sqrt_p, &g_m), &inv_sqrt_p);
@@ -256,8 +256,8 @@ impl RiemannianManifold for SpdManifold {
 
         // S = P^{1/2} and S⁻ = P^{-1/2} pull back through their own
         // divided-difference conjugations on P's eigendecomposition.
-        let g_p = &daleckii_krein_pullback(&p_vecs, &p_evals, sqrt_divided_difference, &sym(&g_s))
-            + &daleckii_krein_pullback(
+        let g_p = &spectral_pullback(&p_vecs, &p_evals, sqrt_divided_difference, &sym(&g_s))
+            + &spectral_pullback(
                 &p_vecs,
                 &p_evals,
                 inv_sqrt_divided_difference,
@@ -267,44 +267,6 @@ impl RiemannianManifold for SpdManifold {
         // Adjoints of the leading `sym` projections of point and tangent.
         Ok((flatten(&sym(&g_p)), flatten(&sym(&g_u))))
     }
-}
-
-/// `V · diag(f(λ)) · Vᵀ` from an eigendecomposition already in hand (the VJP
-/// needs the factors themselves, so it cannot use `spectral_map_spd`, which
-/// re-decomposes internally and discards them).
-fn spectral_reconstruct(
-    vecs: &Array2<f64>,
-    evals: &Array1<f64>,
-    f: impl Fn(f64) -> f64,
-) -> Array2<f64> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
-    let n = evals.len();
-    let mut diag = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        diag[[i, i]] = f(evals[i]);
-    }
-    fast_abt(&fast_ab(vecs, &diag), vecs)
-}
-
-/// Pull a symmetric cotangent `c` back through the Fréchet derivative of a
-/// primary matrix function at `A = Q Λ Qᵀ`: the Daleckii–Krein map
-/// `H ↦ Q (Φ ∘ (Qᵀ H Q)) Qᵀ` is self-adjoint under the Frobenius pairing
-/// (`Φ` is symmetric), so the pullback applies the same conjugation to `c`.
-fn daleckii_krein_pullback(
-    vecs: &Array2<f64>,
-    evals: &Array1<f64>,
-    divided_difference: impl Fn(f64, f64) -> f64,
-    c: &Array2<f64>,
-) -> Array2<f64> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb};
-    let n = evals.len();
-    let mut inner = fast_ab(&fast_atb(vecs, c), vecs);
-    for i in 0..n {
-        for j in 0..n {
-            inner[[i, j]] *= divided_difference(evals[i], evals[j]);
-        }
-    }
-    fast_abt(&fast_ab(vecs, &inner), vecs)
 }
 
 /// First divided difference of `exp`: `(e^a − e^b)/(a − b)`. Factoring

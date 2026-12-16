@@ -1,7 +1,7 @@
 name: Compile gate (native Linux + non-Linux cross)
 
 # The push gate on main: does this commit compile, with the repository's own
-# bans enforced (the root build.rs, which `cargo check -p <member>` never runs)?
+# lints enforced?
 #
 # Native Linux checks every target of every crate, gam-pyffi included. The
 # windows-gnu check compiles the other side of every `cfg(target_os = "linux")`,
@@ -36,6 +36,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
+      - name: Check the rules no compiler checks
+        run: pipx run pytest --noconftest tests/test_repository_rules.py
       - uses: ./.github/actions/warm-target
         with:
           kinds: check
@@ -45,6 +49,8 @@ jobs:
       # publish time.
       - name: Check workspace natively (deny warnings)
         run: cargo check --locked --workspace --all-targets
+      - name: Lint (`[workspace.lints]` and clippy.toml)
+        run: cargo clippy --locked --workspace --all-targets
       # What gha-run.yml and focused-rust-proof.yml start `cargo check` from.
       - uses: ./.github/actions/save-warm-target
         if: github.ref == 'refs/heads/main'

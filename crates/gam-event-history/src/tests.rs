@@ -2907,17 +2907,6 @@ impl gam_problem::custom_family::CustomFamily for Traced {
         ));
         Ok(out)
     }
-    fn exact_newton_joint_loglik_gradient(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array1<f64>>, String> {
-        let out = self.0.exact_newton_joint_loglik_gradient(block_states)?;
-        emit(&format!(
-            "[trace] joint gradient {:?}",
-            out.as_ref().map(|g| g.to_vec())
-        ));
-        Ok(out)
-    }
     fn exact_newton_joint_gradient_evaluation(
         &self,
         block_states: &[ParameterBlockState],

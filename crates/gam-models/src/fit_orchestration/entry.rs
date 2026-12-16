@@ -38,15 +38,6 @@ pub fn canonical_standard_fit_options(
         // Posterior covariance is always computed so `predict --uncertainty`
         // works for every family (the `COV_MAX_P` diagonal fallback caps cost).
         compute_inference: true,
-        // Formula/CLI fits are the interactive/default path: keep coefficient
-        // covariance and the analytic first-order smoothing correction, which
-        // the returned fit needs. The rho-posterior adequacy diagnostic (Tier-0
-        // PSIS over dozens of refits, and its Tier-1/Tier-2 escalations) has no
-        // reader on this path, so the fit publishes
-        // `NotComputed(InferenceNotRequested)` and spends no criterion
-        // evaluation on it (#3010); lower-level callers that read it request it
-        // (`skip_rho_posterior_inference: false`).
-        skip_rho_posterior_inference: true,
         // The count for the loops that still take one: the negative-binomial
         // alternation, the expectile LAWS iterations and the bounded-effect
         // custom-family search. Each refuses with a typed error when it runs out
@@ -62,9 +53,6 @@ pub fn canonical_standard_fit_options(
         linear_constraints: inputs.linear_constraints,
         firth_bias_reduction: inputs.firth_bias_reduction,
         rho_prior: Default::default(),
-        // Explicit opt-in only. Clones share the same lazy/opened store handle;
-        // no formula fit consults ambient process state.
-        persistent_warm_start_store: config.persistent_warm_start_store.clone(),
         evidence_only: false,
         start_log_strengths: config.start_log_strengths.clone(),
     }
@@ -293,6 +281,11 @@ pub(super) fn materialize_resolved<'a>(
     config: &FitConfig,
     structural_only: bool,
 ) -> Result<MaterializedModel<'a>, WorkflowError> {
+    if config.gpu_policy == gam_gpu::GpuPolicy::Required {
+        gam_gpu::device_runtime::GpuRuntime::require().map_err(|error| {
+            WorkflowError::InvalidConfig { reason: error.to_string() }
+        })?;
+    }
     gam_gpu::configure_global_policy(config.gpu_policy);
     let parsed = parse_formula(formula)?;
     check_smooths(&parsed, config)?;
@@ -610,5 +603,30 @@ mod unread_firth_and_family_refusal_tests {
         )
         .expect("the standard binomial route reads firth");
         assert!(matches!(firth.request, FitRequest::Standard(_)));
+    }
+}
+
+#[cfg(test)]
+mod required_device_tests {
+    use super::*;
+    use csv::StringRecord;
+    use gam_data::encode_recordswith_inferred_schema;
+
+    /// `gpu="required"` on a host without a device is refused before anything is
+    /// fitted, on every route.
+    #[test]
+    fn a_required_device_that_is_absent_refuses_the_fit() {
+        use gam_gpu::{GpuPolicy, device_runtime::GpuRuntime};
+        let headers = ["x", "y"].map(String::from).to_vec();
+        let rows = (0..60)
+            .map(|i| StringRecord::from(vec![i.to_string(), (i * 37 % 11).to_string()]))
+            .collect();
+        let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+        if GpuRuntime::resolve(GpuPolicy::Auto).expect("device probe").is_none() {
+            let config = FitConfig { gpu_policy: GpuPolicy::Required, ..FitConfig::default() };
+            let refusal = materialize("y ~ s(x)", &data, &config).err().expect("no device");
+            assert!(matches!(refusal, WorkflowError::InvalidConfig { .. }), "{refusal}");
+            assert_eq!(gam_gpu::global_policy(), GpuPolicy::Auto);
+        }
     }
 }

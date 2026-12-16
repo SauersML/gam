@@ -4,22 +4,6 @@ use gam_problem::{CustomFamilyError, ErrorCategory, EstimationError, FailureCate
 
 use crate::survival::marginal_slope::SurvivalMarginalSlopeError;
 
-pub(crate) trait WorkflowCauseCountResult {
-    fn into_workflow_result(self) -> Result<usize, String>;
-}
-
-impl WorkflowCauseCountResult for usize {
-    fn into_workflow_result(self) -> Result<usize, String> {
-        Ok(self)
-    }
-}
-
-impl<E: ToString> WorkflowCauseCountResult for Result<usize, E> {
-    fn into_workflow_result(self) -> Result<usize, String> {
-        self.map_err(|err| err.to_string())
-    }
-}
-
 /// Why a marginal-slope fit refuses the link its main formula or its `link` argument names.
 /// The calibrated de-nested kernel is probit-only, so every other request is refused with
 /// the rule it breaks rather than fitted as probit.
@@ -170,8 +154,8 @@ impl std::fmt::Display for WorkflowError {
                 ..
             } => write!(
                 f,
-                "smooth term '{term}' remains under-resolved at {current_resolution}; its \
-                 refinement to {attempted_resolution} was not certified ({reason})"
+                "smooth term '{term}' needs a larger basis than {current_resolution}, and the fit with \
+                 {attempted_resolution} was not accepted: {reason}"
             ),
             WorkflowError::FormulaDsl(error) => std::fmt::Display::fmt(error, f),
             WorkflowError::TermBuilder { source } => std::fmt::Display::fmt(source, f),
@@ -185,32 +169,13 @@ impl std::fmt::Display for WorkflowError {
                 available,
                 similar,
                 tsv_hint,
-            } => {
-                let label = match role {
-                    Some(r) => format!("{r} column '{name}'"),
-                    None => format!("column '{name}'"),
-                };
-                let tsv_suffix = if *tsv_hint {
-                    " — your file appears to be tab-separated; gam expects comma-separated CSV. \
-         Replace tabs with commas, or pre-convert with `tr '\\t' ',' < file.tsv > file.csv`."
-                } else {
-                    ""
-                };
-                if similar.is_empty() {
-                    write!(
-                        f,
-                        "{label} not found in data. Available columns: [{}]{tsv_suffix}",
-                        available.join(", ")
-                    )
-                } else {
-                    write!(
-                        f,
-                        "{label} not found in data. Did you mean one of [{}]? Full list: [{}]{tsv_suffix}",
-                        similar.join(", "),
-                        available.join(", ")
-                    )
-                }
-            }
+            } => f.write_str(&gam_data::column_not_found_message(
+                name,
+                role.as_deref(),
+                available,
+                similar,
+                *tsv_hint,
+            )),
             WorkflowError::MarginalSlopeLink { context, refusal } => match refusal {
                 MarginalSlopeLinkRefusal::NonProbit => write!(
                     f,
@@ -1103,8 +1068,8 @@ mod fit_failure_tests {
             refit_failure: Some(Box::new(boundary)),
         };
         assert_eq!(refused.advice().as_deref(), Some(expected.as_str()));
-        // A failure whose estimation error has no remediation stays silent.
-        assert!(WorkflowError::from(FitFailure::from(seeds_refused())).advice().is_none());
+        // A fit that found no optimum says what to try.
+        assert!(WorkflowError::from(FitFailure::from(seeds_refused())).advice().is_some());
     }
 
     #[test]

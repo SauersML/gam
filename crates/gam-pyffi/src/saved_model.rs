@@ -149,7 +149,7 @@ impl PyFittedModel {
 
     #[getter]
     fn used_device(&self) -> bool {
-        self.model.payload().used_device
+        self.model.payload().used_device()
     }
 
     /// The columns a prediction reads.

@@ -19,14 +19,12 @@ fn opts(nullspace_dims: Vec<usize>) -> ExternalOptimOptions {
             InverseLink::Standard(StandardLink::Identity),
         ),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 500,
         tol: 1e-12,
         nullspace_dims,
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

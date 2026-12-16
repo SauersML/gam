@@ -235,16 +235,7 @@ pub enum SmoothBasisSpec {
 }
 
 impl SmoothBasisSpec {
-    /// Stable structural discriminant for warm-start cache keying (#869).
-    ///
-    /// Two smooths that produce different bases / penalty structures must map
-    /// to different strings here so they cannot collide on the persistent
-    /// warm-start `cache_key` (which is otherwise blind to topology: it hashes
-    /// only the raw input column count, so e.g. `sphere` vs `torus` vs
-    /// `euclidean` candidates fit on the *same* data would otherwise share one
-    /// key and cross-contaminate each other's β/ρ seed). The string is the
-    /// topology identity, not the fitted coefficients, so same-topology refits
-    /// (the screen→full-refit cascade) still hit the same key and reuse work.
+    /// The kind of the basis, as error messages name it.
     pub fn structural_kind(&self) -> &'static str {
         match self {
             Self::ByVariable { .. } => "by_variable",
@@ -6040,8 +6031,6 @@ pub(crate) fn build_single_local_smooth_term_for(
     })
 }
 
-// The unit-test modules of this file live in a sibling part-file so the
-// production module stays under the `build.rs` line-count gate (#780). They
-// are inlined here, in this module's own scope, so every `use super::…`
+// The unit-test modules of this file live in a sibling part-file. They are inlined here, in this module's own scope, so every `use super::…`
 // inside them resolves exactly as it did before the move.
 include!("term_specs_tests.rs");

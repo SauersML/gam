@@ -10,7 +10,7 @@ use super::*;
 use crate::inference::model::FittedModelPayload;
 use crate::inference::model_payload_builders::{
     StandardPayloadInputs, apply_request_metadata, assemble_residual_cascade_payload,
-    assemble_spline_scan_payload, assemble_standard_payload, payload_for_bernoulli_marginal_slope,
+    assemble_standard_payload, payload_for_bernoulli_marginal_slope,
     payload_for_binomial_location_scale, payload_for_dispersion_location_scale,
     payload_for_gaussian_location_scale, payload_for_joint_expectile, payload_for_latent_binary,
     payload_for_latent_survival, payload_for_survival_location_scale,
@@ -42,7 +42,7 @@ struct RequestFacts {
     /// The time basis the fit was materialized on, so the saved model names that
     /// basis and anchor instead of deriving them a second time (#2470).
     survival_time_basis: Option<SavedSurvivalTimeBasis>,
-    /// The columns of the first smooth: the whole model of an exact fast path.
+    /// The columns of the first smooth: the whole model of a residual cascade.
     smooth_columns: Vec<usize>,
 }
 
@@ -113,7 +113,7 @@ pub fn fit_formula_to_payload(
 /// saved model predicts through.
 ///
 /// For a caller that fits its own coefficients on a scalar model's design. No resolution
-/// loop grows a basis from this fit's response, and no scan or cascade route replaces the
+/// loop grows a basis from this fit's response, and no cascade replaces the
 /// finite design. The rows of `dataset` are fitted as given
 /// ([`drop_zero_weight_rows`] is the caller's).
 pub fn fit_provisioned_standard_formula(
@@ -262,6 +262,7 @@ pub(super) fn fit_once(
         FitRequest::Standard(request) => fit_standard(request, &mut inference_notes)?,
         request => fit_model(request)?,
     };
+    inference_notes.advisories.extend(result.advisories());
     Ok(FormulaFitResult {
         formula: formula.to_string(),
         result,
@@ -332,38 +333,27 @@ fn fit_standard(
             GaussianStandardRoute::Iterative(design) => realized_design = design,
         }
     }
-    if exact.is_none() {
-        // The scan is the dense model's own posterior at O(n) per λ-trial
-        // (#1030). A refusal of either selected route is the fit's error: the
-        // dense estimator never stands in for it silently.
-        if let Some(inputs) = spline_scan_fast_path(&request) {
-            return gam_solve::spline_scan::fit_spline_scan(
-                &inputs.x,
-                &inputs.y,
-                &inputs.w,
-                inputs.order,
-            )
-            .map(FitResult::SplineScan)
-            .map_err(spline_scan_failure);
-        }
-        if let Some(inputs) = cascade {
-            notes.advise(format!(
-                "fitted by the multiresolution residual cascade, a different basis from the \
-                 radial smooth in the formula: the dense design of {} rows does not fit the \
-                 memory budget. Set centers= to fit the radial smooth",
-                inputs.y.len()
-            ));
-            let coords: Vec<&[f64]> = inputs.coords.iter().map(Vec::as_slice).collect();
-            return gam_solve::residual_cascade::fit_residual_cascade(
-                &coords,
-                &inputs.y,
-                &inputs.w,
-                &inputs.metric,
-                inputs.sobolev_s,
-            )
-            .map(FitResult::ResidualCascade)
-            .map_err(residual_cascade_failure);
-        }
+    // A refusal by the cascade is the fit's error: the dense estimator never stands in for it
+    // silently.
+    if exact.is_none()
+        && let Some(inputs) = cascade
+    {
+        notes.advise(format!(
+            "fitted by the multiresolution residual cascade, a different basis from the \
+             radial smooth in the formula: the dense design of {} rows does not fit the \
+             memory budget. Set centers= to fit the radial smooth",
+            inputs.y.len()
+        ));
+        let coords: Vec<&[f64]> = inputs.coords.iter().map(Vec::as_slice).collect();
+        return gam_solve::residual_cascade::fit_residual_cascade(
+            &coords,
+            &inputs.y,
+            &inputs.w,
+            &inputs.metric,
+            inputs.sobolev_s,
+        )
+        .map(FitResult::ResidualCascade)
+        .map_err(residual_cascade_failure);
     }
 
     // The basis measurement reads the covariates, response and weights the fit
@@ -423,19 +413,6 @@ impl FormulaFitResult {
                 fit_config: config,
                 result,
             })?,
-            FitResult::SplineScan(scan) => {
-                let mut columns = smooth_column_names(&saved, data)?;
-                let mut payload = assemble_spline_scan_payload(
-                    formula,
-                    columns.swap_remove(0),
-                    &scan,
-                    data.schema.clone(),
-                    data.headers.clone(),
-                    data.feature_ranges(),
-                );
-                payload.weight_column = config.weight_column.clone();
-                payload
-            }
             FitResult::ResidualCascade(cascade) => assemble_residual_cascade_payload(
                 formula,
                 smooth_column_names(&saved, data)?,
@@ -443,8 +420,7 @@ impl FormulaFitResult {
                 data.schema.clone(),
                 data.headers.clone(),
                 data.feature_ranges(),
-            )
-            .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))?,
+            ),
             FitResult::ExpectileLocationScale(result) => {
                 payload_for_joint_expectile(formula, data, config, result)?
             }
@@ -528,7 +504,7 @@ fn recorded<T>(fact: Option<T>, name: &str) -> Result<T, WorkflowError> {
     })
 }
 
-/// The header names of an exact fast path's one smooth.
+/// The header names of a residual cascade's one smooth.
 fn smooth_column_names(
     saved: &RequestFacts,
     data: &Dataset,

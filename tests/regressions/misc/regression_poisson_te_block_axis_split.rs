@@ -85,14 +85,12 @@ fn poisson_tensor_fit_integrates_a_multi_axis_block_axis_by_axis() {
         sas_link: None,
         optimize_sas: false,
         compute_inference: false,
-        skip_rho_posterior_inference: true,
         max_iter: 300,
         tol: 1.0e-8,
         nullspace_dims: design.nullspace_dims.clone(),
         linear_constraints: design.linear_constraints.clone(),
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let offset = &*request.offset + &design.affine_offset;
 

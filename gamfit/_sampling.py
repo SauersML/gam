@@ -1,4 +1,4 @@
-"""Posterior draws from gamfit's NUTS / Laplace sampler.
+"""Posterior draws from gamfit's HMC and Laplace samplers.
 
 Numpy-first surface: the raw ``(n_draws, n_coeffs)`` matrix is exposed as a
 numpy array; every derived statistic dispatches to the Rust engine. Python
@@ -64,7 +64,7 @@ class PosteriorSamples:
     # Metropolis acceptance rate of the draws; ``None`` for a sampler with no
     # accept/reject step.
     acceptance_rate: float | None
-    # Whether the draws are from the posterior itself (NUTS, Polya-Gamma) and not from a Gaussian
+    # Whether the draws are from the posterior itself (``"hmc"``) and not from a Gaussian
     # approximation of it (every Laplace form).
     exact: bool
     covariance_source: str

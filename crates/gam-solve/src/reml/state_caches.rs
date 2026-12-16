@@ -236,104 +236,6 @@ pub(crate) fn compute_gradient_for_tk(mode: super::reml_outer_engine::EvalMode) 
     mode != super::reml_outer_engine::EvalMode::ValueOnly
 }
 
-pub(crate) fn hash_array_view(hasher: &mut Fingerprinter, values: ndarray::ArrayView1<'_, f64>) {
-    hasher.write_usize(values.len());
-    for &value in values {
-        hasher.write_f64(value);
-    }
-}
-
-pub(crate) fn hash_array2<S: ndarray::Data<Elem = f64>>(
-    hasher: &mut Fingerprinter,
-    values: &ndarray::ArrayBase<S, ndarray::Ix2>,
-) {
-    hasher.write_usize(values.nrows());
-    hasher.write_usize(values.ncols());
-    for &value in values {
-        hasher.write_f64(value);
-    }
-}
-
-pub(crate) fn hash_design_matrix(
-    hasher: &mut Fingerprinter,
-    design: &DesignMatrix,
-) -> Result<(), String> {
-    // Stream the design through fixed-byte row blocks so a large-scale design
-    // is never fully materialized just to fingerprint it. Target ~8 MiB of
-    // working set per chunk, with a row-count floor of 1 (always make progress)
-    // and a ceiling so a very narrow design does not request an unbounded chunk.
-    // Imported, not transcribed (#2704). The BYTE TARGET is the shared
-    // quantity; the `[1, 4096]` band below is NOT shared and must not be
-    // unified with the BLAS-3 tiling bands — a fingerprint pass wants a
-    // progress guarantee under `step_by` and a bounded buffer, not L2/L3
-    // residency.
-    const HASH_CHUNK_TARGET_BYTES: usize = gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES;
-    const HASH_CHUNK_MIN_ROWS: usize = 1;
-    const HASH_CHUNK_MAX_ROWS: usize = 4096;
-    let n = design.nrows();
-    let p = design.ncols();
-    hasher.write_usize(n);
-    hasher.write_usize(p);
-    let bytes_per_row = p.saturating_mul(std::mem::size_of::<f64>()).max(1);
-    let chunk_rows =
-        (HASH_CHUNK_TARGET_BYTES / bytes_per_row).clamp(HASH_CHUNK_MIN_ROWS, HASH_CHUNK_MAX_ROWS);
-    for start in (0..n).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(n);
-        let chunk = design
-            .try_row_chunk(start..end)
-            .map_err(|e| format!("persistent warm-start design hash failed: {e}"))?;
-        hash_array2(hasher, &chunk);
-    }
-    Ok(())
-}
-
-pub(crate) fn hash_canonical_penalties(
-    hasher: &mut Fingerprinter,
-    penalties: &[gam_terms::construction::CanonicalPenalty],
-) {
-    hasher.write_usize(penalties.len());
-    for penalty in penalties {
-        hasher.write_usize(penalty.col_range.start);
-        hasher.write_usize(penalty.col_range.end);
-        hasher.write_usize(penalty.total_dim);
-        hasher.write_usize(penalty.nullity);
-        hash_array2(hasher, &penalty.root);
-        hash_array2(hasher, &penalty.local);
-        hasher.write_usize(penalty.positive_eigenvalues.len());
-        for &value in &penalty.positive_eigenvalues {
-            hasher.write_f64(value);
-        }
-    }
-}
-
-pub(crate) fn finite_positive_from_bits(bits: u64) -> Option<f64> {
-    if bits == 0 {
-        return None;
-    }
-    let value = f64::from_bits(bits);
-    if value.is_finite() && value > 0.0 {
-        Some(value)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn finite_nonnegative_from_bits(bits: u64) -> Option<f64> {
-    let value = f64::from_bits(bits);
-    if value.is_finite() && value >= 0.0 {
-        Some(value)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn finite_nonnegative_bits_or_no_signal(value: Option<f64>) -> u64 {
-    value
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(f64::to_bits)
-        .unwrap_or(IFT_RESIDUAL_NO_SIGNAL_BITS)
-}
-
 #[derive(Clone)]
 pub(crate) struct TkCorrectionTerms {
     pub(crate) value: f64,
@@ -487,15 +389,6 @@ pub(crate) fn reml_robust_jeffreys_link(config: &RemlConfig) -> Option<InverseLi
     }
     reml_jeffreys_supported_link(&config.likelihood)
 }
-
-/// `upper`/`tail_prob` calibrating the proper distribution prior derived for an
-/// unset smoothing coordinate. The tail statement `P(d > upper) = tail_prob` on the
-/// marginal-SD distance scale `d = exp(−ρ/2)` calibrates the exponential rate
-/// `θ = −ln(tail_prob)/upper`. We use `upper = 10`, `tail_prob = 0.01`
-/// ⇒ `θ = −ln(0.01)/10 ≈ 0.4605`.
-pub(crate) const RHO_DISTRIBUTION_PC_UPPER: f64 = 10.0;
-
-pub(crate) const RHO_DISTRIBUTION_PC_TAIL_PROB: f64 = 0.01;
 
 #[inline]
 pub(crate) fn reml_fixed_glm_dispersion(

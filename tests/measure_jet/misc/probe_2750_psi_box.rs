@@ -150,7 +150,7 @@ fn report(label: &str, body: &str, data: &gam::data::EncodedDataset) {
     let ceiling = bounding_box_diagonal(centers);
     let geometry_width = ceiling.ln() - floor.ln();
     let shipped_width = SHIPPED_LN_ELL_BOX.1 - SHIPPED_LN_ELL_BOX.0;
-    println!(
+    eprintln!(
         "[2750-box] {label:<12} m={:<4} ell={:.6} ln_ell={:+.4}  \
          geometry_box=[{:+.4}, {:+.4}] width={:.4}  shipped_box=[{:+.4}, {:+.4}] width={:.4}  \
          shipped/geometry={:.2}x  band_top={:.6}",

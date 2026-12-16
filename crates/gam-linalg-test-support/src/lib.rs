@@ -818,11 +818,8 @@ mod tests {
     /// clauses of the shared rule.
     #[test]
     fn paired_match_or_beat_passes_a_panel_gam_actually_wins() {
-        assert!(
-            RESOLUTION_TAIL < 1.0 / 140.0,
-            "the per-panel tail must budget under one false red across the suite's \
-             ~140 QUALITY_PAIR panels, got {RESOLUTION_TAIL}"
-        );
+        // Under one false red across the suite's ~140 QUALITY_PAIR panels.
+        const { assert!(RESOLUTION_TAIL < 1.0 / 140.0) };
 
         let reference = ceiling_fixture_reference();
         let better: Vec<f64> = reference.iter().map(|r| r * 0.95).collect();

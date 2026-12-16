@@ -10,12 +10,13 @@ integral changes accuracy by sub-percent amounts of either sign, and the full
 integral is worse wherever its effect is measurable. So the shipped estimand
 stays the conditional posterior mean at ``rho_hat``:
 
-    posterior_mean = E[g^{-1}(eta)],  eta ~ N(x' beta_hat, x' V_beta x)
+    posterior_mean = E[g^{-1}(eta)],  eta ~ N(x' m, x' V_beta x)
 
-with ``V_beta`` the conditional covariance, not the smoothing-corrected ``V_p``
-(#398). The evidence compared against this exact reconstruction, so the tests
-pin it through the public affine design: the log link in closed form
-``exp(eta + s^2 / 2)`` and the logit link by trapezoid quadrature.
+with ``m`` the centre of the coefficients' posterior and ``V_beta`` the
+conditional covariance, not the smoothing-corrected ``V_p`` (#398). The evidence
+compared against this exact reconstruction, so the tests pin it through the
+public affine design: the log link in closed form ``exp(eta + s^2 / 2)`` and the
+logit link by trapezoid quadrature.
 
 The second half of each test checks that the pin can tell the two estimands
 apart. The first-order rho-marginal mean replaces ``V_beta`` by ``V_p`` in the
@@ -44,7 +45,7 @@ def _logistic_expectation(eta: np.ndarray, var: np.ndarray) -> np.ndarray:
 
 def _eta_and_variances(model: gamfit.Model, new: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     affine = model.design_matrix(new)
-    eta = np.asarray(affine.offset) + np.asarray(affine.matrix) @ np.asarray(affine.coefficients)
+    eta = np.asarray(affine.offset) + np.asarray(affine.matrix) @ np.asarray(affine.posterior_center)
     grad = np.asarray(affine.matrix)
     conditional = affine.covariance_conditional
     corrected = affine.covariance_smoothing_corrected

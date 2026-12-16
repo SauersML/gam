@@ -29,14 +29,12 @@ fn logit_options() -> ExternalOptimOptions {
             InverseLink::Standard(StandardLink::Logit),
         ),
         compute_inference: false,
-        skip_rho_posterior_inference: true,
         max_iter: 200,
         tol: 1e-12,
         nullspace_dims: vec![0, 0],
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

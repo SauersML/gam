@@ -61,10 +61,7 @@
 //! as owed: every n across the reported failure/pass boundary must now
 //! return a MODEL (mint), not a hard error, through the production
 //! `fit_from_formula` entry point (the same one `gam fit ... --out m.json`
-//! resolves to) — the top-level `gam` crate itself cannot build in this
-//! environment (a `build.rs` author tripwire, see the #1762 sibling test
-//! file), so this exercises the identical formula-fit path one layer down,
-//! in `gam-models`, which builds standalone.
+//! resolves to).
 //!
 //! The single declaration of this module in `fit_orchestration.rs` is
 //! `#[cfg(test)] mod ...;`, so this file is test-only. Declaring that

@@ -1051,10 +1051,9 @@ struct ObjectiveEval {
     hess: f64,
     edf: f64,
     /// Forward-error bound on `cost`: the accumulated floating-point roundoff of
-    /// the very additions and cancellations that produced it (#2729). Carried
-    /// alongside the cost for the same reason `pairwise_mean_with_roundoff`
-    /// carries one — a score compared against another score is only a decision
-    /// above this magnitude; below it the comparison has no digits left.
+    /// the very additions and cancellations that produced it (#2729). A score
+    /// compared against another score is only a decision above this magnitude;
+    /// below it the comparison has no digits left.
     cost_roundoff: f64,
     /// Forward-error bound on `hess`, accumulated in lock-step with it from the
     /// same term bounds. A ρ-curvature at or below this magnitude was not
@@ -1490,144 +1489,6 @@ pub fn gaussian_reml_multi_closed_form(
     init_rho: Option<f64>,
 ) -> Result<GaussianRemlMultiResult, EstimationError> {
     gaussian_reml_multi_closed_form_with_nullspace_dim(x, y, penalty, None, weights, init_rho)
-}
-
-/// Closed-form multi-response Gaussian REML with one SHARED dispersion across
-/// all response columns.
-///
-/// This is the appropriate likelihood when the columns are coordinates of one
-/// vector-valued observation rather than unrelated responses with independently
-/// estimable noise scales.  The coefficient matrix and smoothing parameter are
-/// still shared exactly as in [`gaussian_reml_multi_closed_form`], but the
-/// profiled deviance is pooled before taking its logarithm:
-///
-/// `dp = sum_j dp_j`, `nu = d * (n_eff - nullity)`.
-///
-/// Pooling is essential for coordinate-chart races.  A chart made from a linear
-/// projection of the response reconstructs those projection axes tautologically;
-/// independently profiling each output dispersion lets one exact axis drive its
-/// variance to zero and dominate evidence even when another ambient direction is
-/// badly missed.  A shared ambient dispersion scores the reconstruction of the
-/// vector as one object and cannot be gamed by that coordinate leakage.
-pub fn gaussian_reml_multi_shared_dispersion_closed_form(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_rho: Option<f64>,
-) -> Result<GaussianRemlMultiResult, EstimationError> {
-    if y.ncols() == 0 {
-        crate::bail_invalid_estim!(
-            "shared-dispersion Gaussian REML requires at least one response column"
-        );
-    }
-    let prepared = prepare_gaussian_reml(x, y, penalty, None, weights, None)?;
-    let init_rho = init_rho
-        .map(f64::exp)
-        .map(validate_initial_lambda)
-        .transpose()?
-        .map(f64::ln);
-    let d = prepared.n_outputs;
-    let mut pooled_ywy = Array1::<f64>::zeros(1);
-    pooled_ywy[0] = prepared.ywy.iter().copied().sum();
-    let mut pooled_unpenalized_residual = Array1::<f64>::zeros(1);
-    pooled_unpenalized_residual[0] = prepared.unpenalized_residual.iter().copied().sum();
-    let mut pooled_projected_rhs_squared =
-        Array2::<f64>::zeros((prepared.cache.penalty_eigenvalues.len(), 1));
-    for eig in 0..prepared.cache.penalty_eigenvalues.len() {
-        pooled_projected_rhs_squared[[eig, 0]] = prepared
-            .projected_rhs_squared
-            .row(eig)
-            .iter()
-            .copied()
-            .sum();
-    }
-    let per_output_nu = prepared.n_effective as f64 - prepared.cache.nullity as f64;
-    let shared_nu = (d as f64) * per_output_nu;
-    let (rho_lower, rho_upper) = prepared.cache.resolvability_rho_domain();
-    validate_reml_profile_residuals(
-        &prepared.cache,
-        pooled_ywy.view(),
-        pooled_unpenalized_residual.view(),
-        pooled_projected_rhs_squared.view(),
-        prepared.n_effective,
-        rho_lower,
-    )?;
-    let eval = |rho: f64| {
-        let mut value = evaluate_reml_profile(
-            &prepared.cache,
-            pooled_ywy.view(),
-            pooled_unpenalized_residual.view(),
-            pooled_projected_rhs_squared.view(),
-            d,
-            shared_nu,
-            rho,
-        );
-        value += prepared.observation_measure;
-        value
-    };
-    let rho = if prepared.cache.penalty_rank == 0 {
-        init_rho.unwrap_or(0.0).clamp(rho_lower, rho_upper)
-    } else {
-        let enclose = |a: f64, b: f64| {
-            reml_deriv_enclosure_profile(
-                &prepared.cache,
-                pooled_unpenalized_residual.view(),
-                pooled_projected_rhs_squared.view(),
-                d,
-                shared_nu,
-                a,
-                b,
-            )
-        };
-        enumerate_and_select_rho(
-            eval,
-            enclose,
-            init_rho,
-            prepared.cache.resolvability_rho_domain(),
-            None,
-        )?
-        .rho
-    };
-    let objective = eval(rho);
-    let lambda = gam_problem::checked_exp_log_strength(rho)
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    let coefficients = prepared.coefficients(lambda);
-    let fitted = dense_ab(x, coefficients.view());
-    // `σ̂²·ν` is `dp(ρ̂)` through the decomposition the objective reads, so the two share
-    // one range/null classification of the spectrum (#2740) and neither subtracts `Σc²`
-    // from `ywy`.
-    let DispersionResidualParts {
-        unpenalized_residual,
-        penalized_residual,
-        ..
-    } = dispersion_residual_parts(
-        &prepared.cache,
-        pooled_unpenalized_residual.view(),
-        pooled_projected_rhs_squared.view(),
-        0,
-        rho,
-    );
-    let shared_sigma2 = (unpenalized_residual + penalized_residual) / shared_nu;
-    let (reml_grad_lambda, reml_hess_lambda) =
-        rho_derivatives_to_lambda(lambda, objective.grad, objective.hess);
-    Ok(GaussianRemlMultiResult {
-        rho_domain: prepared.cache.resolvability_rho_domain(),
-        lambda,
-        rho,
-        coefficients,
-        fitted,
-        reml_score: objective.cost,
-        reml_score_roundoff: Some(objective.cost_roundoff),
-        reml_grad_lambda,
-        reml_hess_lambda,
-        reml_grad_rho: objective.grad,
-        reml_hess_rho: objective.hess,
-        reml_hess_rho_roundoff: Some(objective.hess_roundoff),
-        edf: objective.edf,
-        sigma2: Array1::from_elem(d, shared_sigma2),
-        cache: prepared.cache,
-    })
 }
 
 pub(crate) fn gaussian_reml_multi_closed_form_with_nullspace_dim(
@@ -2238,150 +2099,6 @@ pub fn gaussian_reml_blocks_orthogonal_shared_scale(
             + gaussian_reml_observation_measure(weight.view(), d).value,
         edf,
     })
-}
-
-/// Exact envelope derivative of shared-dispersion Gaussian REML with respect
-/// to its symmetric penalty matrix at a converged inner fit.
-///
-/// The coefficient matrix and log smoothing strength are stationary in
-/// [`gaussian_reml_multi_shared_dispersion_closed_form`], so their implicit
-/// derivatives vanish from the outer derivative. What remains is the explicit
-/// penalty derivative of the restricted determinant and the single pooled
-/// deviance. This is the authority for continuously optimized reference-metric
-/// parameters: a metric supplies `dS/dtheta`, and the outer derivative is the
-/// Frobenius contraction `<dV/dS, dS/dtheta>`.
-pub fn gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    fit: &GaussianRemlMultiResult,
-) -> Result<Array2<f64>, EstimationError> {
-    validate_gaussian_reml_forward_fit(x, y, penalty, weights, fit)?;
-    let n = x.nrows();
-    let p = x.ncols();
-    let d = y.ncols();
-    if d == 0 {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient requires at least one response column"
-        );
-    }
-    let weight = gaussian_reml_weights(n, weights)?;
-    let n_effective = effective_observation_count(weight.view());
-    let per_output_nu = n_effective.checked_sub(fit.cache.nullity).ok_or_else(|| {
-        EstimationError::InvalidInput(
-            "shared-dispersion REML penalty gradient has non-positive residual degrees of freedom"
-                .to_string(),
-        )
-    })?;
-    if per_output_nu == 0 {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient requires positive residual degrees of freedom"
-        );
-    }
-    let shared_nu = (d as f64) * (per_output_nu as f64);
-    // Use the deviance represented by the forward fit itself.  Reconstructing
-    // the mathematically equivalent quantity as RSS + lambda * beta' S beta
-    // follows a different floating-point path from the modal decomposition used
-    // by `gaussian_reml_multi_shared_dispersion_closed_form`.  On a nearly
-    // interpolating chart the two paths lose different low bits, making this
-    // gradient disagree with value probes even though both formulas are exact
-    // over the reals.  A nested metric optimizer then follows the mismatched
-    // derivative until every Armijo step is rejected.  The shared forward fit
-    // stores its single profiled dispersion in every output slot, so recover
-    // the authoritative pooled deviance from that state instead.
-    let shared_sigma2 = fit.sigma2[0];
-    if fit
-        .sigma2
-        .iter()
-        .any(|sigma2| sigma2.to_bits() != shared_sigma2.to_bits())
-    {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient requires one shared forward dispersion"
-        );
-    }
-    let pooled_deviance = shared_sigma2 * shared_nu;
-    // DENOMINATE THE BAR IN WHAT PRODUCED THE QUANTITY.  The forward fit forms
-    // this pooled deviance as `r0 + sum_k c_k^2*u_k` from the components of the
-    // rotated response `Q'W^(1/2)y` (see `rotated_weighted_response`), whose
-    // squares sum to the pooled weighted response energy.  That rotation rounds
-    // relative to the whole energy, so on the nearly interpolating chart the
-    // comment above describes, a deviance at the arithmetic floor carries no
-    // digit, and a bare `> 0.0` accepts it: a positive value at the floor is
-    // indistinguishable from a real deviance to that predicate, and it then
-    // enters `deviance_scale` as a DENOMINATOR, so the accepted debris is
-    // amplified by `1/floor` into every entry the nested metric optimizer follows.
-    //
-    // The floor below is the standard `gamma_m` forward-error bound on those
-    // accumulations, in the form `validate_weighted_block_orthogonality` uses:
-    // two multiplications and one accumulation per weighted response entry
-    // (`n*d` of them), one reciprocal-scale multiply and one accumulation per
-    // penalty eigendirection (`p` of them), and the final addition.  It is
-    // derived from the machine epsilon, the problem dimensions and the measured
-    // response energy; there is no tolerance to tune.  Below it, the pooled
-    // deviance carries no significant digit, `1/pooled_deviance` has no
-    // meaning, and there is no finite limit to substitute -- `deviance_scale`
-    // diverges as the chart approaches interpolation -- so the honest branch is
-    // a named refusal rather than a fabricated derivative.
-    let mut pooled_response_energy = 0.0_f64;
-    for output in 0..d {
-        for row in 0..n {
-            let value = y[[row, output]];
-            pooled_response_energy += weight[row] * value * value;
-        }
-    }
-    let gamma = accumulation_growth(
-        n.saturating_mul(d)
-            .saturating_mul(3)
-            .saturating_add(p.saturating_mul(2))
-            .saturating_add(1),
-    );
-    if !gamma.is_finite() {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient has no finite floating-point error bound for {n} rows, {d} responses and {p} coefficients"
-        );
-    }
-    let deviance_roundoff = gamma * pooled_response_energy;
-    if !(pooled_deviance.is_finite()
-        && deviance_roundoff.is_finite()
-        && pooled_deviance > deviance_roundoff)
-    {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient requires a forward deviance resolved above the roundoff of its own formation; the chart is interpolating to arithmetic precision: pooled deviance {pooled_deviance:.6e} does not exceed the forward bound {deviance_roundoff:.6e} on its formation from pooled response energy {pooled_response_energy:.6e}"
-        );
-    }
-
-    let inverse_hessian = gaussian_reml_inverse_hessian_from_cache(&fit.cache, fit.lambda)?;
-    let penalty_pseudoinverse = gaussian_reml_penalty_pseudoinverse_from_cache(&fit.cache)?;
-    let mut gradient = Array2::<f64>::zeros((p, p));
-    for row in 0..p {
-        for col in 0..p {
-            gradient[[row, col]] = 0.5
-                * (d as f64)
-                * (fit.lambda * inverse_hessian[[col, row]] - penalty_pseudoinverse[[col, row]]);
-        }
-    }
-    let deviance_scale = 0.5 * shared_nu * fit.lambda / pooled_deviance;
-    for output in 0..d {
-        add_rank_one_penalty_vjp(
-            deviance_scale,
-            fit.coefficients.column(output),
-            &mut gradient,
-        );
-    }
-    for row in 0..p {
-        for col in (row + 1)..p {
-            let mean = 0.5 * (gradient[[row, col]] + gradient[[col, row]]);
-            gradient[[row, col]] = mean;
-            gradient[[col, row]] = mean;
-        }
-    }
-    if gradient.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_estim!(
-            "shared-dispersion REML penalty gradient produced a non-finite value"
-        );
-    }
-    Ok(gradient)
 }
 
 fn gaussian_reml_multi_closed_form_from_parts(
@@ -5096,6 +4813,43 @@ fn optimize_rho(
     .rho)
 }
 
+/// `ln λ` at the global minimum of the REML criterion of a one-response problem given as its
+/// spectrum: each mode `(δ, c²)` has `δ > 0` and adds `ln(1 + λδ) − ln λ` to the log-determinant
+/// and `c²·λδ/(1 + λδ)` to the residual. `response_energy` is the size of the response, against
+/// which the residual has to be resolved.
+pub(crate) fn reml_log_lambda_of_spectrum(
+    modes: &[(f64, f64)],
+    unpenalized_residual: f64,
+    response_energy: f64,
+    residual_degrees_of_freedom: usize,
+) -> Result<f64, EstimationError> {
+    let no_basis = Array2::zeros((0, 0));
+    optimize_rho(
+        &GaussianRemlPrepared {
+            cache: GaussianRemlEigenCache {
+                penalty_eigenvalues: modes.iter().map(|mode| mode.0).collect(),
+                eigenvectors: no_basis.clone(),
+                coefficient_basis: no_basis.clone(),
+                data_null_basis: no_basis.clone(),
+                xtwx_fingerprint: 0,
+                penalty_fingerprint: 0,
+                logdet_xtwx: 0.0,
+                logdet_penalty_positive: 0.0,
+                penalty_rank: modes.len(),
+                nullity: 0,
+            },
+            ywy: Array1::from_elem(1, response_energy),
+            projected_rhs_squared: Array2::from_shape_fn((modes.len(), 1), |(mode, _)| modes[mode].1),
+            projected_rhs: no_basis,
+            unpenalized_residual: Array1::from_elem(1, unpenalized_residual),
+            n_effective: residual_degrees_of_freedom,
+            n_outputs: 1,
+            observation_measure: gaussian_reml_observation_measure(Array1::zeros(0).view(), 1),
+        },
+        None,
+    )
+}
+
 fn evaluate_reml_parts(
     cache: &GaussianRemlEigenCache,
     ywy: ArrayView1<'_, f64>,
@@ -6259,115 +6013,6 @@ mod tests {
         eprintln!(
             "[#2496] gauges: base_rho={:.12e}, chart_rho={:.12e}, score={:.12e}",
             baseline.rho, reparameterized.rho, baseline.reml_score,
-        );
-    }
-
-    #[test]
-    fn shared_dispersion_pools_projection_exact_and_missed_outputs() {
-        let n = 12usize;
-        let mut x = Array2::<f64>::zeros((n, 2));
-        let mut y = Array2::<f64>::zeros((n, 2));
-        for row in 0..n {
-            let t = row as f64 - 5.5;
-            x[[row, 0]] = 1.0;
-            x[[row, 1]] = t;
-            // The first ambient output is exactly the chart coordinate: this is
-            // the tautological zero-residual channel a PCA chart creates.
-            y[[row, 0]] = t;
-            // The second output is deliberately outside the linear chart.
-            y[[row, 1]] = if row % 2 == 0 { -2.0 } else { 3.0 };
-        }
-        let penalty = Array2::<f64>::zeros((2, 2));
-        let fit = gaussian_reml_multi_shared_dispersion_closed_form(
-            x.view(),
-            y.view(),
-            penalty.view(),
-            None,
-            None,
-        )
-        .expect("shared-dispersion vector REML fit");
-
-        assert_eq!(fit.sigma2[0].to_bits(), fit.sigma2[1].to_bits());
-        let mut pooled_rss = 0.0_f64;
-        for row in 0..n {
-            for output in 0..2 {
-                let residual = y[[row, output]] - fit.fitted[[row, output]];
-                pooled_rss += residual * residual;
-            }
-        }
-        let shared_nu = (2 * (n - fit.cache.nullity)) as f64;
-        let expected_sigma2 = pooled_rss / shared_nu;
-        assert!(expected_sigma2 > 0.0);
-        assert!(
-            (fit.sigma2[0] - expected_sigma2).abs()
-                <= f64::EPSILON.sqrt() * expected_sigma2.max(1.0),
-            "shared sigma2 {} must equal pooled vector deviance / shared dof {}",
-            fit.sigma2[0],
-            expected_sigma2
-        );
-    }
-
-    #[test]
-    fn shared_dispersion_penalty_envelope_gradient_matches_refitted_direction() {
-        let n = 24usize;
-        let mut x = Array2::<f64>::zeros((n, 3));
-        let mut y = Array2::<f64>::zeros((n, 2));
-        for row in 0..n {
-            let t = -1.0 + 2.0 * row as f64 / (n - 1) as f64;
-            x[[row, 0]] = 1.0;
-            x[[row, 1]] = t;
-            x[[row, 2]] = t * t;
-            y[[row, 0]] = 0.3 + 1.2 * t - 0.8 * t * t + 0.04 * (7.0 * t).sin();
-            y[[row, 1]] = -0.2 + 0.5 * t + 0.4 * t * t + 0.03 * (5.0 * t).cos();
-        }
-        let penalty = array![[0.0, 0.0, 0.0], [0.0, 0.7, 0.1], [0.0, 0.1, 1.4]];
-        let direction = array![[0.0, 0.0, 0.0], [0.0, 0.3, -0.08], [0.0, -0.08, 0.6]];
-        let fit = gaussian_reml_multi_shared_dispersion_closed_form(
-            x.view(),
-            y.view(),
-            penalty.view(),
-            None,
-            None,
-        )
-        .unwrap();
-        let gradient = gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit(
-            x.view(),
-            y.view(),
-            penalty.view(),
-            None,
-            &fit,
-        )
-        .unwrap();
-        let analytic = gradient
-            .iter()
-            .zip(direction.iter())
-            .map(|(gradient, direction)| gradient * direction)
-            .sum::<f64>();
-
-        let step = f64::EPSILON.cbrt();
-        let plus_penalty = &penalty + &(direction.mapv(|value| step * value));
-        let minus_penalty = &penalty - &(direction.mapv(|value| step * value));
-        let plus = gaussian_reml_multi_shared_dispersion_closed_form(
-            x.view(),
-            y.view(),
-            plus_penalty.view(),
-            None,
-            Some(fit.rho),
-        )
-        .unwrap();
-        let minus = gaussian_reml_multi_shared_dispersion_closed_form(
-            x.view(),
-            y.view(),
-            minus_penalty.view(),
-            None,
-            Some(fit.rho),
-        )
-        .unwrap();
-        let numerical = (plus.reml_score - minus.reml_score) / (2.0 * step);
-        let scale = analytic.abs().max(numerical.abs()).max(1.0);
-        assert!(
-            (analytic - numerical).abs() <= 2.0e-5 * scale,
-            "shared-dispersion penalty envelope derivative mismatch: analytic={analytic}, refitted={numerical}"
         );
     }
 
@@ -9174,7 +8819,6 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
         }
     }
 
-
     /// The classification and the rank are the same question asked once.
     #[test]
     fn the_range_count_the_null_count_and_penalty_rank_are_one_predicate() {
@@ -9288,4 +8932,3 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
         ));
     }
 }
-

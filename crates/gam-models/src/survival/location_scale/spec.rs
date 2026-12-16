@@ -128,13 +128,6 @@ pub(crate) struct SurvivalLocationScaleSpec {
     /// Per-row θ-tangents of the time offsets when a nonlinear baseline's shape
     /// is an outer hyper coordinate (#3413); `None` for a fixed baseline.
     pub baseline_theta_tangents: Option<Arc<SurvivalBaselineThetaTangents>>,
-    /// Explicit persistent warm-start cache session. See
-    /// [`BlockwiseFitOptions::cache_session`].
-    pub cache_session: Option<std::sync::Arc<gam_runtime::warm_start::Session>>,
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-    /// Persistent warm-start mirror sessions; see
-    /// [`BlockwiseFitOptions::cache_mirror_sessions`].
-    pub cache_mirror_sessions: Vec<std::sync::Arc<gam_runtime::warm_start::Session>>,
 }
 
 #[derive(Clone)]
@@ -185,13 +178,6 @@ pub struct SurvivalLocationScaleTermSpec {
     /// which the outer optimizer selects together with ρ; `time_block`'s own
     /// offsets are the seed realization. `None` for a linear baseline.
     pub baseline_chart: Option<crate::survival::construction::SurvivalLocationScaleBaselineChart>,
-    /// Explicit persistent warm-start cache session. See
-    /// [`crate::custom_family::BlockwiseFitOptions::cache_session`].
-    pub cache_session: Option<std::sync::Arc<gam_runtime::warm_start::Session>>,
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-    /// Explicit persistent warm-start mirror sessions. See
-    /// [`crate::custom_family::BlockwiseFitOptions::cache_mirror_sessions`].
-    pub cache_mirror_sessions: Vec<std::sync::Arc<gam_runtime::warm_start::Session>>,
 }
 
 pub(crate) const DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD: f64 = 1e-6;
@@ -831,6 +817,7 @@ pub fn survival_fit_from_parts(
         constraint_kkt: None,
         artifacts: crate::model_types::FitArtifacts {
             pirls: None,
+            posterior_center: Default::default(),
             null_space_logdet: None,
             null_space_dim: None,
             null_deviance: None,
@@ -840,12 +827,6 @@ pub fn survival_fit_from_parts(
             criterion_certificate,
             // Not the standard REML path, which alone probes the lower face.
             lower_face_probe: None,
-            // The survival location-scale fit never passes the REML evaluator's
-            // post-fit adequacy seam.
-            rho_posterior: gam_problem::rho_posterior::RhoPosteriorOutcome::NotComputed(
-                gam_problem::rho_posterior::RhoPosteriorNotComputed::NotFormedOnThisRoute,
-            ),
-            rho_posterior_escalation: None,
             rho_covariance: None,
             joint_log_lambdas: None,
             // Survival location-scale fits optimize the plain penalized

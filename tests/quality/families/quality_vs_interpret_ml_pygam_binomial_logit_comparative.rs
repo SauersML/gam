@@ -77,7 +77,7 @@ const BASELINE_NLL_MARGIN: f64 = 0.03;
 fn auc(scores: &[f64], labels: &[f64]) -> f64 {
     assert_eq!(scores.len(), labels.len(), "auc length mismatch");
     let mut idx: Vec<usize> = (0..scores.len()).collect();
-    idx.sort_by(|&a, &b| scores[a].partial_cmp(&scores[b]).unwrap());
+    idx.sort_by(|&a, &b| scores[a].total_cmp(&scores[b]));
     let mut ranks = vec![0.0f64; scores.len()];
     let mut i = 0;
     while i < idx.len() {

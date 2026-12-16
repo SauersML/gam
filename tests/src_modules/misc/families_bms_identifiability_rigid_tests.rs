@@ -127,23 +127,6 @@ fn default_test_family() -> BernoulliMarginalSlopeFamily {
 }
 
 #[test]
-fn persistent_fingerprint_refuses_invalid_block_rows_and_tolerance() {
-    let family = test_family_with_intercept_designs(array![0.0, 1.0], array![1.0, 1.0], array![-1.0, 1.0]);
-    let mut options = BlockwiseFitOptions::default();
-    let mut specs = vec![dummy_blockspec(1, 2)];
-    assert!(family.persistent_warm_start_fingerprint(&specs, &options).is_some());
-    assert!(family.persistent_warm_start_fingerprint(&[], &options).is_none());
-    assert!(family.persistent_warm_start_fingerprint(&[dummy_blockspec(1, 1)], &options).is_none());
-    specs[0].offset = Array1::zeros(1);
-    assert!(family.persistent_warm_start_fingerprint(&specs, &options).is_none());
-    specs[0].offset = Array1::zeros(2);
-    for tolerance in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        options.inner_tol = tolerance;
-        assert!(family.persistent_warm_start_fingerprint(&specs, &options).is_none());
-    }
-}
-
-#[test]
 fn bernoulli_marginal_slope_declares_its_certified_multistart_levels() {
     // Every declared start gets its own full certified search in a parallel
     // multistart (gnomon#2359); the family names them, nothing ranks them.
@@ -941,7 +924,6 @@ fn base_spec(
         score_warp: None,
         link_dev: None,
         latent_z_policy: LatentZPolicy::default(),
-        score_influence_jacobian: None,
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -2208,7 +2190,6 @@ fn bernoulli_marginal_slope_rejects_nonprobit_base_link() {
         score_warp: None,
         link_dev: None,
         latent_z_policy: LatentZPolicy::default(),
-        score_influence_jacobian: None,
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -6434,60 +6415,6 @@ fn auto_latent_measure_anchors_a_tied_score_on_its_discrete_law() {
         matches!(decision.calibration, LatentMeasureCalibration::None),
         "the estimated law models the raw score directly; no map applies"
     );
-}
-
-/// The weighted mid-distribution rank-INT depends only on *relative*
-/// weights: rescaling every weight by a common factor must leave the
-/// calibrated scores unchanged, and a two-point sample must map to
-/// symmetric non-degenerate normal scores (the scale-dependent Blom
-/// formula collapsed both to zero at total weight one).
-#[test]
-fn rank_int_calibration_is_invariant_to_common_weight_rescaling() {
-    let z = array![-1.0, 1.0];
-    for &scale in &[0.5_f64, 1.0, 100.0] {
-        let weights = Array1::from_elem(2, scale * 0.5);
-        let cal = LatentZRankIntCalibration::fit(&z, &weights)
-            .unwrap_or_else(|e| panic!("rank-INT fit failed at weight scale {scale}: {e:?}"));
-        // Mid-ranks are (0.25, 0.75) at every common weight scale.
-        assert!(
-            (cal.weighted_cdf[0] - 0.25).abs() < 1e-12
-                && (cal.weighted_cdf[1] - 0.75).abs() < 1e-12,
-            "mid-distribution ranks must be (0.25, 0.75) independent of weight scale, got {:?} at scale {scale}",
-            cal.weighted_cdf
-        );
-        let lo = cal.apply_at_predict(-1.0);
-        let hi = cal.apply_at_predict(1.0);
-        assert!(
-            (lo + hi).abs() < 1e-12 && hi > 0.5,
-            "calibrated two-point scores must be symmetric and non-degenerate, got ({lo}, {hi}) at scale {scale}"
-        );
-    }
-}
-
-/// Zero-weight observations carry no probability mass: they must not become
-/// knots of the weighted empirical distribution, and tie groups get the
-/// midpoint of their pooled mass.
-#[test]
-fn rank_int_calibration_drops_zero_mass_knots_and_pools_tie_mass() {
-    let z = array![-2.0, 0.0, 0.0, 5.0, 3.0];
-    let weights = array![1.0, 1.0, 1.0, 0.0, 1.0];
-    let cal = LatentZRankIntCalibration::fit(&z, &weights)
-        .unwrap_or_else(|e| panic!("rank-INT fit failed: {e:?}"));
-    assert_eq!(
-        cal.sorted_z,
-        vec![-2.0, 0.0, 3.0],
-        "the zero-weight z=5 row must not become a knot"
-    );
-    // W=4: p(-2)=0.5/4, p(0)=(1+1)/4 (tie group of mass 2 centered at its
-    // midpoint), p(3)=(3+0.5)/4.
-    let expect = [0.125, 0.5, 0.875];
-    for (got, want) in cal.weighted_cdf.iter().zip(expect.iter()) {
-        assert!(
-            (got - want).abs() < 1e-12,
-            "mid-distribution ranks must be {expect:?}, got {:?}",
-            cal.weighted_cdf
-        );
-    }
 }
 
 #[test]

@@ -43,7 +43,7 @@ const PROSTATE_CSV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/datasets/
 /// agreement of a probability score against the binary truth.
 fn auc(scores: &[f64], labels: &[f64]) -> f64 {
     let mut idx: Vec<usize> = (0..scores.len()).collect();
-    idx.sort_by(|&a, &b| scores[a].partial_cmp(&scores[b]).unwrap());
+    idx.sort_by(|&a, &b| scores[a].total_cmp(&scores[b]));
     // Average ranks (1-based) to handle ties correctly.
     let mut ranks = vec![0.0f64; scores.len()];
     let mut i = 0;

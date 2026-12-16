@@ -11,9 +11,7 @@
 //! [ρ, κ] solver where κ is the ψ coordinate), so every `kappa=` seed landed on
 //! the same κ̂ — spherical, flat, and hyperbolic fits were bit-for-bit identical.
 //!
-//! The top-level `gam` crate cannot build in this environment (a `build.rs`
-//! author tripwire), so the issue's `fit_from_formula` path is exercised here in
-//! `gam-models`, which builds standalone. This inspects the REALIZED geometry
+//! This inspects the REALIZED geometry
 //! (the frozen κ the design was actually built at) — a different angle than the
 //! Python repro's prediction-equality check, so it catches the regression even
 //! if two fits' predictions happened to coincide.

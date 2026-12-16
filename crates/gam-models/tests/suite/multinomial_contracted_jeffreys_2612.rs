@@ -42,10 +42,6 @@ fn contracted_jeffreys_trace_hessian_matches_every_pairwise_axis() {
         .joint_jeffreys_information_contracted_trace_hessian_with_specs(&states, &specs, &weight)
         .expect("the fused contraction succeeds")
         .expect("multinomial exposes the fused contraction");
-    assert!(
-        family.joint_jeffreys_information_contracted_trace_hessian_available(),
-        "the availability contract advertises the implemented fused path"
-    );
     for left in 0..dim {
         let mut e_left = Array1::<f64>::zeros(dim);
         e_left[left] = 1.0;

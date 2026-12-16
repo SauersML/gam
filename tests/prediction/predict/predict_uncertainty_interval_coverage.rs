@@ -56,7 +56,7 @@ fn replicate_acp(seed: u64) -> f64 {
     let noise = Normal::new(0.0, SIGMA).expect("normal");
 
     let mut x: Vec<f64> = (0..N_TRAIN).map(|_| u.sample(&mut rng)).collect();
-    x.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    x.sort_by(|a, b| a.total_cmp(b));
     let y: Vec<f64> = x
         .iter()
         .map(|&t| truth(t) + noise.sample(&mut rng))

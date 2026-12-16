@@ -85,16 +85,10 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     require_dataset_rows("sample", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
     let training_headers = model.training_headers.as_ref();
-    let n_base_params = model
-        .fit_result
-        .as_ref()
-        .map(|fr| fr.beta.len())
-        .unwrap_or(0);
-    let adaptive = NutsConfig::for_dimension(n_base_params);
+    let default = NutsConfig::default();
     let cfg = NutsConfig {
-        n_samples: args.samples.unwrap_or(adaptive.n_samples),
-        seed: args.seed.unwrap_or(adaptive.seed),
-        ..adaptive
+        n_samples: args.samples.unwrap_or(default.n_samples),
+        seed: args.seed.unwrap_or(default.seed),
     };
 
     // Unified dispatch over saved model class; the inference::sample module
@@ -226,7 +220,9 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     reject_multinomial_model(&args.model, "generate")?;
     let model = SavedModel::load_from_path(&args.model)?;
 
-    let ds = load_datasetwith_model_schema(&args.data, &model)?;
+    // A weighted fit draws each row at its own weight, so the weight column is an input here.
+    let weight_column = model.weight_column.clone();
+    let ds = load_datasetwith_model_schema_extra(&args.data, &model, weight_column.as_slice())?;
     require_dataset_rows("generate", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
     let training_headers = model.training_headers.as_ref();
@@ -388,13 +384,12 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
     // `Model.report()` renders too. This command adds only what the data it is
     // given can show.
     let mut input = saved_model_report_input(&model, args.model.display().to_string())?;
-    // Spline-scan (#1030/#1034/#1046) and residual-cascade (#1032) models keep
-    // only their exact smoother's posterior, not a dense fit_result, so the card
+    // Residual-cascade (#1032) models keep only their smoother's posterior, not a dense fit_result, so the card
     // shows the reconstructed scalar quantities and nothing is computed from data.
-    if model.spline_scan.is_some() || model.residual_cascade.is_some() {
+    if model.residual_cascade.is_some() {
         if args.data.is_some() {
             input.notes.push(
-                "Data provided, but held-out diagnostics for exact state-space smoother \
+                "Data provided, but held-out diagnostics for residual-cascade \
                  models are served through the predict() path; the CLI report shows the \
                  fitted scalar quantities only."
                     .to_string(),
@@ -603,7 +598,6 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                         matches!(term.metadata, gam::basis::BasisMetadata::MeasureJet { .. })
                     }) {
                         gam::inference::model::saved_lambdas_index_rebuilt_layout(
-                            &spec,
                             design.penalties.len(),
                             &fit,
                             "report measure-jet spectrum",

@@ -1,4 +1,3 @@
-#![cfg(test)]
 //! Unit tests for [`super`], the formula-term builder.
 
 use super::bases::*;

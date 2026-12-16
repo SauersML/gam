@@ -1,10 +1,8 @@
 mod bms_audit_nonzero_slope_baseline_370;
 mod bms_probit_confound_orthogonalization_cure;
-mod marginal_slope_neyman_orthogonal_reference;
 mod margslope_flex_large_scale_repro;
 mod margslope_smallcondition_smoke;
 mod multi_z_marginal_slope;
-mod nuts_leapfrog_identity_posterior_recovery;
 mod random_effect_recovers_group_means;
 mod riesz_functionals_contract;
 mod uncertainty_integration;
@@ -21,5 +19,4 @@ mod sbc_multinomial_smooth_significance_size_curve;
 mod sbc_random_effect_variance_component_size_curve;
 mod sbc_ridged_linear_term_score_size_curve;
 mod sbc_smooth_test_family_size_curve;
-mod sbc_skovgaard_rstar_size_curve;
 mod bounded_fit_smoothing_corrected_covariance_2903;

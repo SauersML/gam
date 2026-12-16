@@ -103,22 +103,17 @@ pub struct BasisAdequacyRow {
     /// of saturation when they are evidence of nothing (#2774).
     ///
     /// `None` when the term owns no penalty block whose EDF could be traced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edf: Option<f64>,
     /// Realized column width of the higher-resolution alternative the residuals
     /// were tested against (equal to its center count — the spec-chart builder's
     /// width is a function of the centers alone, so the reference d.f. of the
     /// test cannot depend on which rows the basis was evaluated at).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrichment_dim: Option<usize>,
     /// Estimable enrichment directions left after the design was projected out
     /// — the reference d.f. of the test, and a direct measure of how much NEW
     /// resolution the alternative carried.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrichment_rank: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statistic: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p_value: Option<f64>,
     pub provenance: BasisAdequacyProvenance,
 }
@@ -637,13 +632,11 @@ pub(crate) fn basis_adequacy_notes(rows: &[BasisAdequacyRow]) -> Vec<String> {
                 _ => String::new(),
             };
             format!(
-                "basis adequacy: smooth '{}' has {} coefficient columns ({} of them the \
-                 unpenalized null space{occupancy}), and the fit's residuals still carry \
-                 structure in its covariates that this basis cannot represent (lack-of-fit \
-                 p = {p_value:.3e} against {rank} higher-resolution directions). Refit with a \
-                 larger basis for this term and compare; the reported convergence certificate \
-                 covers the optimizer only, not the adequacy of the basis it converged on. \
-                 See gam#2774.",
+                "basis adequacy: smooth '{}' is too coarse. The residuals still have a pattern \
+                 in its variables that it cannot follow (lack-of-fit p = {p_value:.3e} against \
+                 {rank} finer directions). Refit with a larger basis (a larger k) for this term and \
+                 compare. The convergence certificate covers the optimizer only, not the basis. The \
+                 term has {} coefficient columns, {} of them unpenalized{occupancy}.",
                 row.name, row.basis_dim, row.nullspace_dim,
             )
         })

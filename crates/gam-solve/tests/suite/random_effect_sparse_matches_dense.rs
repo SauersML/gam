@@ -98,14 +98,12 @@ fn options() -> ExternalOptimOptions {
         sas_link: None,
         optimize_sas: false,
         compute_inference: false,
-        skip_rho_posterior_inference: true,
         max_iter: 200,
         tol: 1e-9,
         nullspace_dims: vec![2, 2, 0],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

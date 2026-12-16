@@ -302,7 +302,7 @@ fn a_cli_forecast_refuses_a_bad_model_file_with_its_category() {
     let saved = forecast(&model);
     assert_eq!(saved.status.code(), Some(0), "{}", stderr(&saved));
 
-    let data = Some(gam::ErrorCategory::Data.exit_code());
+    let data = Some(i32::from(gam::ErrorCategory::Data.exit_code()));
     for (text, reason) in [
         ("not a saved model", "is not a model document"),
         (
@@ -319,7 +319,7 @@ fn a_cli_forecast_refuses_a_bad_model_file_with_its_category() {
     let unreadable = forecast(missing.to_str().expect("UTF-8 path"));
     assert_eq!(
         unreadable.status.code(),
-        Some(gam::ErrorCategory::Formula.exit_code()),
+        Some(gam::ErrorCategory::Formula.exit_code().into()),
         "{}",
         stderr(&unreadable)
     );

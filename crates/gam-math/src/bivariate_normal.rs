@@ -1,6 +1,6 @@
 //! The bivariate standard normal distribution function
 //! `Φ₂(h, k; ρ) = P(X ≤ h, Y ≤ k)`, for standard normal `X, Y` with correlation
-//! `ρ`, together with its density and its analytic partials (#2946).
+//! `ρ`, together with its analytic partials (#2946).
 //!
 //! # One route
 //!
@@ -17,9 +17,9 @@
 //!   `apex_form`. [`BivariateNormalPartials`] carries a per-evaluation rounding bound next to each partial. Neither
 //!   includes the caller's own argument error.
 //! - **Rounding model.** Under round-to-nearest every `+ − × ÷ √` errs by at most `u = ε/2` of its result. The
-//!   partials add one ulp, `2u`, per libm `exp` or `erfc`: the contract `gaussian_activation` states for its own
-//!   bounds. A count of `k` rounded operations is carried as Wilkinson's `γ_k` ([`accumulation_growth`]), which sits
-//!   above the first-order `k·u` and agrees with it to `O(u²)`.
+//!   partials add one ulp, `2u`, per libm `exp` or `erfc`, which is assumed of the platform's libm. A count of `k`
+//!   rounded operations is carried as Wilkinson's `γ_k` ([`accumulation_growth`]), which sits above the first-order
+//!   `k·u` and agrees with it to `O(u²)`.
 //! - **Exact branches.** Infinite bounds and `ρ ∈ {−1, 0, 1}` are exact special cases.
 //! - **Correlation input.** A caller who resolves `1 − ρ²` more finely than `ρ` passes it to the `_with_complement`
 //!   entry points. Every `1 ∓ ρ` is then derived from it, and the input conditioning `φ₂·δρ` of a rounded `ρ`
@@ -29,8 +29,6 @@
 //!   increases the error.
 
 mod apex_form;
-#[cfg(test)]
-mod positive_form_tests;
 
 use crate::double_double::SMALLEST_SUBNORMAL;
 use crate::probability::{normal_cdf, normal_pdf};
@@ -45,7 +43,7 @@ pub enum BivariateNormalError {
     NanBound { name: &'static str },
     /// The correlation was `NaN` or outside `[−1, 1]`.
     CorrelationOutsideUnitInterval { rho: f64 },
-    /// The density and the partials exist only for `|ρ| < 1`.
+    /// The partials exist only for `|ρ| < 1`.
     SingularCorrelation { rho: f64 },
     /// A caller-supplied `1 − ρ²` was `NaN` or outside `[0, 1]`.
     ComplementOutsideUnitInterval { complement: f64 },
@@ -63,7 +61,7 @@ impl fmt::Display for BivariateNormalError {
             ),
             Self::SingularCorrelation { rho } => write!(
                 formatter,
-                "bivariate normal density needs |rho| < 1, got {rho}"
+                "bivariate normal partials need |rho| < 1, got {rho}"
             ),
             Self::ComplementOutsideUnitInterval { complement } => write!(
                 formatter,
@@ -288,15 +286,6 @@ fn density(h: f64, k: f64, correlation: Correlation) -> (f64, f64) {
     (value, relative + SMALLEST_SUBNORMAL * (1.0 + scale.recip()))
 }
 
-/// `φ₂(h, k; ρ)`, the bivariate standard normal density, for `|ρ| < 1`.
-pub fn bivariate_normal_pdf(h: f64, k: f64, rho: f64) -> Result<f64, BivariateNormalError> {
-    validate(&[("h", h), ("k", k)], rho)?;
-    if rho.abs() == 1.0 {
-        return Err(BivariateNormalError::SingularCorrelation { rho });
-    }
-    Ok(density(h, k, Correlation::from_rho(rho)).0)
-}
-
 /// `φ(x) Φ((y − ρx)/√(1 − ρ²))`. The numerator is `(y − x) + x(1 − ρ)` for `ρ ≥ 0` and `(y + x) − x(1 + ρ)`
 /// for `ρ < 0`, so it keeps its digits as `|ρ| → 1`. Its rounding bound is derived at [`BivariateNormalPartials`].
 fn conditional_partial(x: f64, y: f64, correlation: Correlation) -> (f64, f64) {
@@ -340,20 +329,7 @@ fn partials_of(h: f64, k: f64, correlation: Correlation) -> BivariateNormalParti
     }
 }
 
-/// The analytic partials `(∂_h, ∂_k, ∂_ρ)` of `Φ₂(h, k; ρ)`, for `|ρ| < 1`.
-pub fn bivariate_normal_cdf_partials(
-    h: f64,
-    k: f64,
-    rho: f64,
-) -> Result<BivariateNormalPartials, BivariateNormalError> {
-    validate(&[("h", h), ("k", k)], rho)?;
-    if rho.abs() == 1.0 {
-        return Err(BivariateNormalError::SingularCorrelation { rho });
-    }
-    Ok(partials_of(h, k, Correlation::from_rho(rho)))
-}
-
-/// The analytic partials of `Φ₂(h, k; ρ)` from a caller-resolved `1 − ρ²`, as in
+/// The analytic partials `(∂_h, ∂_k, ∂_ρ)` of `Φ₂(h, k; ρ)` from a caller-resolved `1 − ρ²`, as in
 /// [`bivariate_normal_cdf_with_complement`]. They exist for `complement > 0`.
 pub fn bivariate_normal_cdf_partials_with_complement(
     h: f64,
@@ -372,104 +348,137 @@ pub fn bivariate_normal_cdf_partials_with_complement(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::double_double::DoubleDouble;
     use crate::probability::{
         NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, normal_cdf_and_pdf, normal_pdf_bounded,
     };
     use crate::special::gauss_legendre;
     use std::f64::consts::TAU;
 
+    /// `(h, k, ρ, Φ₂)` with both constraints active at `ρ ≤ 0`, where nothing cancels: `Φ₂` from 10⁻²⁸³ to 0.23 and `ρ` to
+    /// `−(1 − 2⁻²⁰)`. The values are `φ₂·∫₀^{π/2} N(A/√B)/B dθ` over the angle about the apex, `N(z) = 1 − z·R(z)` with
+    /// Mills' `R`, at 60 digits. They agree with the same integral at 40 digits within 8e−39.
+    const REFERENCES: &[(f64, f64, f64, f64)] = &[
+        (-3.0, -3.0, -0.9, 3.269436016883910729583269e-43),
+        (-3.0, -3.0, -0.5, 7.147502181270789972727562e-11),
+        (-5.0, -5.0, -0.5, 3.432573480035108395745147e-25),
+        (-5.0, -5.0, -0.9, 3.874806403645786240613379e-113),
+        (-8.0, -8.0, -0.9, 6.40858386024772904391029e-283),
+        (-8.0, -8.0, -0.5, 1.822994799115843598842091e-59),
+        (-6.0, 1.0, -0.8, 4.915404365687094306588655e-20),
+        (-2.1213203435596424, -2.1213203435596424, -0.4499999999999999, 0.000002824828911581415154655137),
+        (-2.1213203435596424, -2.1213203435596424, -0.24999999999999994, 0.00004038751556712353431887849),
+        (-3.5355339059327373, -3.5355339059327373, -0.4499999999999999, 5.427585456102467196119415e-13),
+        (-3.5355339059327373, -3.5355339059327373, -0.24999999999999994, 3.880210803103823873157458e-10),
+        (-5.65685424949238, -5.65685424949238, -0.4499999999999999, 8.836551294977451106681253e-29),
+        (-5.65685424949238, -5.65685424949238, -0.24999999999999994, 8.192900472692605917746837e-22),
+        (-4.242640687119285, 0.7071067811865475, -0.3999999999999999, 0.00000133819440443039165197172),
+        (-0.07071067811865475, -0.07071067811865477, 0.0, 0.2226084610716785195505632),
+        (-0.7071067811865475, -0.7071067811865476, 0.0, 0.05748009179432582607233821),
+        (-7.071067811865475, -7.0710678118654755, 0.0, 5.90945654870675352221836e-25),
+        (-0.019866933079506124, -0.09800665778412417, 0.0, 0.2268285060840146675217905),
+        (-0.19866933079506122, -0.9800665778412416, 0.0, 0.06888734303308200621694888),
+        (-1.9866933079506122, -9.800665778412416, 0.0, 1.312971034525271658290848e-24),
+        (-0.0019998666693333083, -0.09998000066665778, 0.0, 0.2297229048827058579763947),
+        (-0.01999866669333308, -0.9998000066665778, 0.0, 0.07808572253262010208341956),
+        (-0.1999866669333308, -9.998000066665778, 0.0, 3.27141784560058206997374e-24),
+        (-0.03535533905932737, -0.03535533905932739, -0.5, 0.1529092303189264771823167),
+        (-0.3535533905932737, -0.35355339059327384, -0.5, 0.06091110402609455890653886),
+        (-3.535533905932737, -3.535533905932738, -0.5, 4.79732813743937939265979e-14),
+        (-14.142135623730947, -14.142135623730953, -0.5, 4.381330415995519399874518e-178),
+        (0.02913639581255596, -0.0880731912443711, -0.5, 0.1548560552134127555335868),
+        (0.2913639581255596, -0.880731912443711, -0.5, 0.06036490361454385725362012),
+        (2.9136395812555955, -8.80731912443711, -0.5, 2.399897393813549822009433e-20),
+        (11.654558325022382, -35.22927649774844, -0.5, 9.42101222435047345595731e-284),
+        (0.047990133663995585, -0.09898006733199113, -0.5, 0.1562075060690998935110428),
+        (0.4799013366399558, -0.9898006733199112, -0.5, 0.06103588079274596242648163),
+        (4.799013366399558, -9.898006733199113, -0.5, 8.685425776607361207765002e-24),
+        (-0.008838834764831834, -0.008838834764831854, -0.875, 0.07695263522584738693237734),
+        (-0.08838834764831838, -0.0883883476483186, -0.875, 0.04997453892520629328487762),
+        (-0.8838834764831835, -0.8838834764831853, -0.875, 0.0000104166417332957010934838),
+        (-3.535533905932734, -3.5355339059327413, -0.875, 1.505852693080382092701864e-47),
+        (0.06588889248160251, -0.08062309133955631, -0.875, 0.07731262180522052625428407),
+        (0.6588889248160252, -0.8062309133955631, -0.875, 0.04126335651070971027015134),
+        (6.588889248160251, -8.06230913395563, -0.875, 4.644503247137468248306677e-17),
+        (26.355556992641002, -32.24923653582252, -0.875, 8.750618674217942718184707e-233),
+        (0.08548263391399225, -0.09823011733099114, -0.875, 0.07757754644192469746442788),
+        (0.8548263391399225, -0.9823011733099113, -0.875, 0.03727044648979818222493337),
+        (8.548263391399225, -9.823011733099113, -0.875, 1.761220941861926798807014e-23),
+        (-0.004419417382415913, -0.004419417382415941, -0.9375, 0.05482126082916888175565239),
+        (-0.04419417382415913, -0.044194173824159355, -0.9375, 0.04066307181674537693561862),
+        (-0.44194173824159133, -0.4419417382415931, -0.9375, 0.000286428351546224434968987),
+        (-1.7677669529663653, -1.7677669529663724, -0.9375, 1.070813419334029402694757e-25),
+        (0.07201430859311028, -0.07938140802208718, -0.9375, 0.05495015455897372657171033),
+        (0.7201430859311028, -0.7938140802208717, -0.9375, 0.03222019995793202794013565),
+        (7.201430859311027, -7.938140802208717, -0.9375, 1.695481475701880661439378e-16),
+        (28.805723437244108, -31.752563208834868, -0.9375, 3.289205327406240826238164e-224),
+        (0.09173138395565836, -0.09810512566415781, -0.9375, 0.05505338932474612821028315),
+        (0.9173138395565836, -0.981051256641578, -0.9375, 0.02835687868719278843577421),
+        (9.173138395565836, -9.810512566415781, -0.9375, 1.8927969827920183217224e-23),
+        (-6.743495760408447e-08, -6.743495763184004e-08, -0.9999990463256836, 0.0002197769039850678399824443),
+        (-6.743495760686002e-07, -6.743495762906448e-07, -0.9999990463256836, 0.000219534883845604394422168),
+        (-6.743495760908047e-06, -6.743495762684404e-06, -0.9999990463256836, 0.0002171240209912400198497796),
+        (-2.6973983043632188e-05, -2.6973983050737615e-05, -0.9999990463256836, 0.0002092104189070752842026982),
+        (0.07813963123818567, -0.07813974365120187, -0.9999990463256836, 0.0002191114344607616549259628),
+        (0.7813963123818568, -0.7813974365120187, -0.9999990463256836, 0.0001618102635827044333501329),
+        (7.813963123818566, -7.8139743651201865, -0.9999990463256836, 1.199485054094102574371211e-17),
+        (31.255852495274265, -31.255897460480746, -0.9999990463256836, 1.536572807519442832567512e-216),
+        (0.09798003864896568, -0.09798013590454595, -0.9999990463256836, 0.000218731958345036925494093),
+        (0.9798003864896568, -0.9798013590454595, -0.9999990463256836, 0.0001358902632114275035899176),
+        (9.798003864896568, -9.798013590454595, -0.9999990463256836, 3.103457587841605118742749e-25),
+        (2.0, -4.0, -0.5, 0.00001421363540820410034036554),
+        (10.0, -20.0, -0.5, 1.345282423548078274910184e-89),
+        (1.5, -4.0, -0.375, 0.00001469085271207348992920217),
+        (0.0, -3.0, 0.0, 0.0006749490158150472633259074),
+        (-0.001, -0.001, -0.9999990463256836, 0.00001815382887394531657418327),
+        (-0.01, -0.01, -0.9999990463256836, 2.986869434678768811981115e-52),
+    ];
+
+    #[test]
+    fn the_bound_covers_the_references_and_keeps_twelve_digits() {
+        for &(h, k, rho, reference) in REFERENCES {
+            let result = bivariate_normal_cdf(h, k, rho).unwrap();
+            let error = (result.value - reference).abs();
+            assert!(
+                error <= result.rounding && result.rounding <= 1.0e-12 * result.value,
+                "({h}, {k}, {rho}): {:e} ± {:e} against {reference:e} (error {error:e})",
+                result.value,
+                result.rounding
+            );
+        }
+    }
+
     /// `sup |x| φ(x) = 1/√(2πe) = 0.241970…`, rounded up: the scale of a partial's bound taken at the sup instead of at
     /// the partial.
     const ARGUMENT_SENSITIVITY: f64 = 0.2420;
 
-    /// A double-double `hi + lo`, with `|lo| ≤ ulp(hi)/2`: the reference arithmetic of the rounding tests.
-    #[derive(Clone, Copy, Debug)]
-    struct DoubleDouble {
-        hi: f64,
-        lo: f64,
-    }
-
-    impl DoubleDouble {
-        fn from(value: f64) -> Self {
-            Self { hi: value, lo: 0.0 }
-        }
-
-        /// Knuth's two-sum, `a + b` exactly.
-        fn two_sum(a: f64, b: f64) -> Self {
-            let sum = a + b;
-            let virtual_b = sum - a;
-            Self {
-                hi: sum,
-                lo: (a - (sum - virtual_b)) + (b - virtual_b),
-            }
-        }
-
-        /// `hi + lo` renormalized, for `|hi| ≥ |lo|`.
-        fn renormalized(hi: f64, lo: f64) -> Self {
-            let sum = hi + lo;
-            Self {
-                hi: sum,
-                lo: lo - (sum - hi),
-            }
-        }
-
-        fn add(self, other: Self) -> Self {
-            let head = Self::two_sum(self.hi, other.hi);
-            Self::renormalized(head.hi, head.lo + self.lo + other.lo)
-        }
-
-        fn negated(self) -> Self {
-            Self {
-                hi: -self.hi,
-                lo: -self.lo,
-            }
-        }
-
-        fn sub(self, other: Self) -> Self {
-            self.add(other.negated())
-        }
-
-        fn mul(self, other: Self) -> Self {
-            let product = self.hi * other.hi;
-            let residual = self.hi.mul_add(other.hi, -product);
-            Self::renormalized(product, residual + (self.hi * other.lo + self.lo * other.hi))
-        }
-
-        fn div(self, other: Self) -> Self {
-            let first = self.hi / other.hi;
-            let remainder = self.sub(other.mul(Self::from(first)));
-            let second = remainder.hi / other.hi;
-            let rest = remainder.sub(other.mul(Self::from(second)));
-            Self::renormalized(first, second).add(Self::from(rest.hi / other.hi))
-        }
-
-        fn sqrt(self) -> Self {
-            let root = self.hi.sqrt();
-            let remainder = self.sub(Self::from(root).mul(Self::from(root)));
-            Self::renormalized(root, remainder.hi / (2.0 * root))
-        }
+    /// The square root of a double-double, by one correction of the rounded root.
+    fn root_of(value: DoubleDouble) -> DoubleDouble {
+        let root = value.high.sqrt();
+        let remainder = value.sub(DoubleDouble::from_f64(root).mul(DoubleDouble::from_f64(root)));
+        DoubleDouble::renormalized(root, remainder.high / (2.0 * root))
     }
 
     const PI_DOUBLE_DOUBLE: DoubleDouble = DoubleDouble {
-        hi: PI,
-        lo: 1.224_646_799_147_353_2e-16,
+        high: PI,
+        low: 1.224_646_799_147_353_2e-16,
     };
 
     /// `(1 − ρ, 1 + ρ, 1 − ρ²)` exactly as the production correlation defines them from its computed inputs.
     fn reference_factors(rho: f64, complement: Option<f64>) -> (DoubleDouble, DoubleDouble, DoubleDouble) {
         match complement {
             None => {
-                let one_minus = DoubleDouble::from(1.0).sub(DoubleDouble::from(rho));
-                let one_plus = DoubleDouble::from(1.0).add(DoubleDouble::from(rho));
+                let one_minus = DoubleDouble::from_f64(1.0).sub(DoubleDouble::from_f64(rho));
+                let one_plus = DoubleDouble::from_f64(1.0).add(DoubleDouble::from_f64(rho));
                 (one_minus, one_plus, one_minus.mul(one_plus))
             }
             Some(c) => {
-                let far = DoubleDouble::from(1.0).add(DoubleDouble::from(rho.abs()));
-                let near = DoubleDouble::from(c).div(far);
+                let far = DoubleDouble::from_f64(1.0).add(DoubleDouble::from_f64(rho.abs()));
+                let near = DoubleDouble::from_f64(c).div(far);
                 if rho >= 0.0 {
-                    (near, far, DoubleDouble::from(c))
+                    (near, far, DoubleDouble::from_f64(c))
                 } else {
-                    (far, near, DoubleDouble::from(c))
+                    (far, near, DoubleDouble::from_f64(c))
                 }
             }
         }
@@ -489,19 +498,19 @@ mod tests {
         }
         let (one_minus, one_plus, complement) = factors;
         let numerator = if rho >= 0.0 {
-            DoubleDouble::from(y)
-                .sub(DoubleDouble::from(x))
-                .add(DoubleDouble::from(x).mul(one_minus))
+            DoubleDouble::from_f64(y)
+                .sub(DoubleDouble::from_f64(x))
+                .add(DoubleDouble::from_f64(x).mul(one_minus))
         } else {
-            DoubleDouble::from(y)
-                .add(DoubleDouble::from(x))
-                .sub(DoubleDouble::from(x).mul(one_plus))
+            DoubleDouble::from_f64(y)
+                .add(DoubleDouble::from_f64(x))
+                .sub(DoubleDouble::from_f64(x).mul(one_plus))
         };
-        let t = numerator.div(complement.sqrt());
-        let density = normal_pdf(t.hi);
-        let cdf = normal_cdf(t.hi) + density * t.lo;
+        let t = numerator.div(root_of(complement));
+        let density = normal_pdf(t.high);
+        let cdf = normal_cdf(t.high) + density * t.low;
         let value = weight * cdf;
-        let allowance = weight * 2.0 * UNIT_ROUNDOFF * (cdf + density * t.hi.abs()) + 2.0 * UNIT_ROUNDOFF * value;
+        let allowance = weight * 2.0 * UNIT_ROUNDOFF * (cdf + density * t.high.abs()) + 2.0 * UNIT_ROUNDOFF * value;
         (value, allowance)
     }
 
@@ -509,19 +518,24 @@ mod tests {
     /// its first-order correction and the division.
     fn reference_density(h: f64, k: f64, factors: (DoubleDouble, DoubleDouble, DoubleDouble)) -> (f64, f64) {
         let (one_minus, one_plus, complement) = factors;
-        let gap = DoubleDouble::from(h.abs()).sub(DoubleDouble::from(k.abs()));
-        let a = gap.mul(gap).mul(DoubleDouble::from(0.5));
-        let product = DoubleDouble::from(h).mul(DoubleDouble::from(k));
-        let b = if product.hi < 0.0 { product.negated() } else { product };
+        let gap = DoubleDouble::from_f64(h.abs()).sub(DoubleDouble::from_f64(k.abs()));
+        let a = gap.mul(gap).mul(DoubleDouble::from_f64(0.5));
+        let product = DoubleDouble::from_f64(h).mul(DoubleDouble::from_f64(k));
+        let b = if product.high < 0.0 { product.negated() } else { product };
         let signed_factor = if h * k < 0.0 { one_minus } else { one_plus };
         let exponent = a.div(complement).add(b.div(signed_factor));
-        let head = (-exponent.hi).exp() * (1.0 - exponent.lo);
-        let scale = DoubleDouble::from(2.0).mul(PI_DOUBLE_DOUBLE).mul(complement.sqrt());
-        let value = DoubleDouble::from(head).div(scale).hi;
+        let head = (-exponent.high).exp() * (1.0 - exponent.low);
+        let scale = DoubleDouble::from_f64(2.0).mul(PI_DOUBLE_DOUBLE).mul(root_of(complement));
+        let value = DoubleDouble::from_f64(head).div(scale).high;
         (
             value,
-            3.0 * UNIT_ROUNDOFF * value + SMALLEST_SUBNORMAL * (1.0 + scale.hi.recip()),
+            3.0 * UNIT_ROUNDOFF * value + SMALLEST_SUBNORMAL * (1.0 + scale.high.recip()),
         )
+    }
+
+    /// The partials with the complement formed from `ρ`.
+    fn plain_partials(h: f64, k: f64, rho: f64) -> BivariateNormalPartials {
+        partials_of(h, k, Correlation::from_rho(rho))
     }
 
     /// Neumaier's compensated sum, returned with `Σ|term|`. The rounding left over is the terms' own,
@@ -711,7 +725,7 @@ mod tests {
             (exact - integral).abs() <= allowance
         };
         let cdf = |h: f64, k: f64, rho: f64| bivariate_normal_cdf(h, k, rho).unwrap();
-        let partials = |h: f64, k: f64, rho: f64| bivariate_normal_cdf_partials(h, k, rho).unwrap();
+        let partials = plain_partials;
         for &(h0, h1, k, rho) in &[
             (-3.0, 1.0, 0.4, 0.3),
             (-2.0, 2.0, -1.0, -0.8),
@@ -729,7 +743,6 @@ mod tests {
         ] {
             let exact = difference(cdf(h, k, rho1), cdf(h, k, rho0));
             assert!(agree(exact, &|rho| partials(h, k, rho).d_rho, &panels(rho0, rho1)), "d_rho {h} {k}");
-            assert!(agree(exact, &|rho| bivariate_normal_pdf(h, k, rho).unwrap(), &panels(rho0, rho1)));
         }
         // Positive control: the conditional partial with the correlation's sign flipped must fail.
         let (h0, h1, k, rho) = (-3.0, 1.0, 0.4, 0.3);
@@ -775,10 +788,9 @@ mod tests {
         assert!(bivariate_normal_cdf(0.0, 0.0, f64::NAN).is_err());
         assert!(bivariate_normal_interval_probability(0.0, f64::NAN, 1.0, 0.2).is_err());
         assert!(matches!(
-            bivariate_normal_pdf(0.0, 0.0, 1.0),
+            bivariate_normal_cdf_partials_with_complement(0.0, 0.0, -1.0, 0.0),
             Err(BivariateNormalError::SingularCorrelation { .. })
         ));
-        assert!(bivariate_normal_cdf_partials(0.0, 0.0, -1.0).is_err());
         assert!(matches!(
             bivariate_normal_cdf_with_complement(0.0, 0.0, 0.5, -1.0e-3),
             Err(BivariateNormalError::ComplementOutsideUnitInterval { .. })
@@ -852,7 +864,7 @@ mod tests {
                         (plain.value - carried.value).abs() <= plain.rounding + carried.rounding + f64::EPSILON,
                         "h={h} k={k} rho={rho}"
                     );
-                    let p = bivariate_normal_cdf_partials(h, k, rho).unwrap();
+                    let p = plain_partials(h, k, rho);
                     let q = bivariate_normal_cdf_partials_with_complement(h, k, rho, complement).unwrap();
                     // The exponent Q carries ≤ 3ε relative from the re-formed factor, and the arguments of Φ ≤ 2ε
                     // per unit of |x|. Each side also has its own few ulps.
@@ -904,9 +916,8 @@ mod tests {
             "d_rho={:e} expected={expected_d_rho:e}",
             partials.d_rho
         );
-        assert!(bivariate_normal_cdf_partials(h, k, rho).is_err());
         // Positive control: the nearest double below 1 forms 1 − ρ² = 2.2e−16 instead of 2e−17, and misses d_h.
-        let rounded = bivariate_normal_cdf_partials(h, k, 1.0 - 0.5 * f64::EPSILON).unwrap();
+        let rounded = plain_partials(h, k, 1.0 - 0.5 * f64::EPSILON);
         assert!((rounded.d_h - expected_d_h).abs() > 4.0 * f64::EPSILON * normal_pdf(h));
     }
 
@@ -941,7 +952,7 @@ mod tests {
             };
             let total = DoubleDouble::two_sum(first.value, second.value);
             let marginal = normal_cdf_and_pdf(h).0;
-            let gap = total.sub(DoubleDouble::from(marginal)).hi.abs();
+            let gap = total.sub(DoubleDouble::from_f64(marginal)).high.abs();
             let allowance = first.rounding
                 + second.rounding
                 + NORMAL_CDF_RELATIVE_ERROR * marginal
@@ -965,6 +976,18 @@ mod tests {
                 }
             }
         }
+        // Laws whose density `φ₂` at the apex is below the normal range.
+        for (h, k, rho) in [
+            (-28.2842712474619, -28.284271247461902, 0.0),
+            (-7.946773231802449, -39.20266311364966, 0.0),
+            (19.196053465598233, -39.59202693279645, -0.5),
+            (34.1930535655969, -39.29204693239645, -0.875),
+            (39.19201545958627, -39.19205436181838, -0.9999990463256836),
+            (-0.03, -0.03, -0.9999990463256836),
+        ] {
+            let (gap, allowance) = violation(h, k, rho, None, 1.0);
+            assert!(gap <= allowance, "h={h} k={k} rho={rho} gap={gap:e} allowance={allowance:e}");
+        }
         assert!(control_fails, "the identity with the second correlation's sign dropped must fail somewhere");
     }
 
@@ -976,10 +999,9 @@ mod tests {
         let mut partial_bound_is_resolved = false;
         let mut check = |h: f64, k: f64, rho: f64, complement: Option<f64>| {
             let partials = match complement {
-                None => bivariate_normal_cdf_partials(h, k, rho),
-                Some(c) => bivariate_normal_cdf_partials_with_complement(h, k, rho, c),
-            }
-            .unwrap();
+                None => plain_partials(h, k, rho),
+                Some(c) => bivariate_normal_cdf_partials_with_complement(h, k, rho, c).unwrap(),
+            };
             let factors = reference_factors(rho, complement);
             for (production, rounding, (reference, allowance), name) in [
                 (
@@ -1062,7 +1084,7 @@ mod tests {
 
     #[test]
     fn partial_rounding_bounds_scale_with_the_partials_in_the_lower_tail() {
-        // At the cells where fr-kernel's biased kernels need relative accuracy (ρ ≤ 0 with both constraints active),
+        // Where ρ ≤ 0 and both constraints are active, a caller needs relative accuracy, and
         // t = (k − ρh)/√(1 − ρ²) ≤ 0 and φ(t)/Φ(t) ≤ |t| + 1. So each bound is at most u·(8 + (|t| + 1)(8|t| + 4|h|))
         // of its partial, plus the smallest subnormal.
         let cells = [
@@ -1075,7 +1097,7 @@ mod tests {
         ];
         let mut sup_scale_certifies_nothing = false;
         for &(h, k, rho) in &cells {
-            let partials = bivariate_normal_cdf_partials(h, k, rho).unwrap();
+            let partials = plain_partials(h, k, rho);
             let sigma = ((1.0 - rho) * (1.0 + rho)).sqrt();
             for (partial, rounding, x, y) in [
                 (partials.d_h, partials.d_h_rounding, h, k),

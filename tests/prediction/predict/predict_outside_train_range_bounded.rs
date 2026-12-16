@@ -24,7 +24,7 @@ fn build_data(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
     let ux = Uniform::new(0.0, 1.0).expect("uniform");
     let noise = Normal::new(0.0, sigma).expect("normal");
     let mut x: Vec<f64> = (0..n).map(|_| ux.sample(&mut rng)).collect();
-    x.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    x.sort_by(|a, b| a.total_cmp(b));
     let y: Vec<f64> = x
         .iter()
         .map(|&t| (2.0 * std::f64::consts::PI * t).sin() + noise.sample(&mut rng))

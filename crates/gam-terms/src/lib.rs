@@ -28,20 +28,10 @@ macro_rules! bail_invalid_estim {
     };
 }
 
-#[macro_export]
-macro_rules! gpu_bail {
-    ($($arg:tt)*) => {
-        return ::std::result::Result::Err(gam_gpu::gpu_error::GpuError::DriverCallFailed {
-            reason: ::std::format!($($arg)*),
-        })
-    };
-}
-
 pub mod basis;
 pub mod chunked_kernel_design;
 pub mod construction;
 pub mod fit_notes;
-pub mod grid_spline_2d;
 pub mod inference;
 mod isotropic_scale;
 pub mod penalty_spec;

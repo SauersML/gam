@@ -320,8 +320,7 @@ const EVD_DEPLOYMENT_DEGREE: usize = 24;
 /// `self_adjoint_eigen`, `col_piv_qr().solve_lstsq`, the sparse LLT), which read
 /// `faer::get_global_parallelism()` internally and have no per-call parallelism
 /// argument, and [`pool_parallelism`], which it collapses to `Par::Seq`. When such a solver runs from inside a
-/// Rayon worker (e.g. the topology race fans candidate fits into per-candidate
-/// pools via `run_topology_race_parallel`), faer's default `Par::rayon(0)`
+/// Rayon worker (e.g. candidate fits run side by side), faer's default `Par::rayon(0)`
 /// dispatches the factorization through its `spindle` barrier pool, which
 /// `rayon::scope`-spawns as many tasks as the pool has threads and waits for all
 /// of them at a barrier. Under thread oversubscription those worker slots are
@@ -1730,6 +1729,10 @@ pub struct FaerCholeskyFactor {
 }
 
 impl FaerCholeskyFactor {
+    pub fn nrows(&self) -> usize {
+        self.factor.nrows()
+    }
+
     pub fn solvevec(&self, rhs: &Array1<f64>) -> Array1<f64> {
         let mut rhs = rhs.to_owned();
         let mut rhsview = array1_to_col_matmut(&mut rhs);
@@ -3072,12 +3075,6 @@ mod eigh_ordering_contract_tests {
     /// entirely, and return a basis that is not stable under the perturbation the
     /// function is named for. A silent wrong answer, from a dependency upgrade,
     /// with no test between it and the fit.
-    ///
-    /// Measured 2026-09-05 while attributing 1,383,210 `eigh` calls in one hung
-    /// SAE test: the exact-A spectral block is one of the two callers the native
-    /// stacks caught in the act, reached from `terminal_exact_newton_polish` ->
-    /// `materialize_exact_stationarity_geometry` -> `exact_hessian_spectral_block`.
-    /// The other is `gam_solve::arrow_schur::factorization::row_sub_floor_null_directions`.
     #[test]
     fn eigh_returns_eigenvalues_in_ascending_order() {
         fn hashed_unit(seed: u64) -> f64 {

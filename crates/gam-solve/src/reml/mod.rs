@@ -6135,33 +6135,6 @@ impl RemlArena {
             lastgradient_used_stochastic_fallback: AtomicBool::new(false),
         }
     }
-
-    /// Run post-convergence work without charging it to the search.
-    ///
-    /// `outer_cost_evals` and `inner_pirls_solves` report the work the
-    /// smoothing-parameter search did (#1575), and work guards read them as
-    /// such. Inference run at the converged `ρ̂` afterwards (the #938 Tier-0
-    /// diagnostic and the tiers it selects) evaluates the same criterion, so
-    /// both counters are put back to their values at entry once it returns: a
-    /// fit that requests that inference reports the same search as one that
-    /// does not.
-    pub(crate) fn without_charging_the_search<T>(&self, work: impl FnOnce() -> T) -> T {
-        let cost_evals = *self
-            .cost_eval_count
-            .read()
-            .expect("cost-eval counter lock is never held across a panic");
-        let inner_solves = self
-            .inner_pirls_solve_count
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let result = work();
-        *self
-            .cost_eval_count
-            .write()
-            .expect("cost-eval counter lock is never held across a panic") = cost_evals;
-        self.inner_pirls_solve_count
-            .store(inner_solves, std::sync::atomic::Ordering::Relaxed);
-        result
-    }
 }
 
 /// The ρ at which a fit decides the #784 block-local correction's admission,
@@ -6605,24 +6578,6 @@ pub(crate) struct RemlState<'a> {
     /// joint pressure skips caching (the streamed path remains available).
     pub(crate) flat_glm_first_step_gram:
         RwLock<Option<gam_runtime::resource::Governed<Arc<ndarray::Array2<f64>>>>>,
-    /// Stable disk-cache key for the current realized REML surface. Computed
-    /// lazily because it hashes the row-chunked design and data vectors.
-    pub(crate) persistent_warm_start_key: RwLock<Option<String>>,
-    /// Ensures the process attempts at most one disk restore per surface.
-    pub(crate) persistent_warm_start_loaded: AtomicBool,
-    /// Scoped counter disabling all disk persistence from canonical anchors and
-    /// cost-only posterior/probe evaluations. In-memory warm starts still
-    /// update; loads, writes, and eviction sweeps are suppressed together so a
-    /// probe cannot inherit cache history or mutate it.
-    pub(crate) persistent_warm_start_store_suppression: AtomicUsize,
-    /// Caller-configured cross-process warm-start capability.
-    ///
-    /// Empty by default: in-memory warm starts remain on, while no ambient
-    /// filesystem root is discovered. The estimate constructor attaches the
-    /// explicit capability at most once after nuisance anchoring; clones of the
-    /// capability share its lazy/opened store.
-    pub(crate) persistent_warm_start_store:
-        std::sync::OnceLock<gam_runtime::warm_start::ConfiguredWarmStartStore>,
     /// #1033: memoized fit-invariant O(n) response/weight scalars.
     ///
     /// `gaussian_weight_log_sum_half` (`½·Σ log wᵢ`),

@@ -1182,29 +1182,6 @@ fn test_auto_seed_preserves_none() {
     assert!(result.is_none());
 }
 
-#[test]
-fn overlap_vs_no_overlap_diag_differs_by_2q_sum() {
-    // Pin the streaming-overlap helper itself: for L = R = e_0 - e_last,
-    // each l_a² ∈ {0, 1}, so overlap = Σ_a l_a² s_a = s_0 + s_last.
-    let s = [1.3_f64, 0.7, 2.1];
-    let q = -0.5;
-    let l: &[(usize, f64)] = &[(0, 1.0), (2, -1.0)];
-
-    let overlap = ImplicitDesignPsiDerivative::transformed_combo_overlap_streaming(l, l, &s);
-    let expected_overlap = s[0] + s[2];
-    assert!(
-        (overlap - expected_overlap).abs() < 1e-14,
-        "overlap helper mismatch: got={overlap} expected={expected_overlap}"
-    );
-
-    let overlap_contribution = 2.0 * q * overlap;
-    let expected = 2.0 * q * (s[0] + s[2]);
-    assert!(
-        (overlap_contribution - expected).abs() < 1e-14,
-        "overlap contribution mismatch: got={overlap_contribution} expected={expected}"
-    );
-}
-
 // ----------------------------------------------------------------------
 // Closed-form Riesz / Matérn / hybrid Duchon kernel tests
 // ----------------------------------------------------------------------

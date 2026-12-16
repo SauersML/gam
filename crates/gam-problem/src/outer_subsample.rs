@@ -10,6 +10,8 @@
 //! remain in `families::marginal_slope_shared`, since they depend on
 //! family-specific fit options; they import this type downward.
 
+use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 /// Stratified row index subsample shared across outer-loop evaluations.
@@ -150,9 +152,9 @@ pub struct WeightedOuterRow {
 /// Deterministic row-block tiling constant for the parallel reduction paths.
 ///
 /// All cross-row summations chunk the rows into `ARROW_ROW_CHUNK`-sized tiles
-/// and reduce the per-tile partials in tile-index order on the caller thread,
-/// so the floating-point reduction tree is fixed across Rayon worker counts and
-/// work-stealing decisions. Consumers that require deterministic associativity
+/// and combine the per-tile partials in an order fixed by the number of tiles, so
+/// the floating-point reduction tree is the same for every Rayon worker count and
+/// work-stealing decision. Consumers that require deterministic associativity
 /// must keep their tiling a multiple of this constant.
 pub const ARROW_ROW_CHUNK: usize = 256;
 
@@ -221,10 +223,10 @@ impl RowSet {
     /// accumulator, `fold` is the per-row update, `reduce` combines two
     /// accumulators.
     ///
-    /// Returns the reduced result. Both branches process fixed-size row chunks
-    /// in parallel, then combine the chunk accumulators in chunk-index order on
-    /// the caller thread. The resulting floating-point reduction tree is fixed
-    /// across Rayon worker counts and work-stealing decisions.
+    /// Each [`ARROW_ROW_CHUNK`] tile folds its rows in order, and the tiles combine
+    /// in the fixed tree of [`par_deterministic_try_block_fold_by_work`]. The result
+    /// therefore does not depend on the worker count, and the accumulators alive at
+    /// once follow the running tasks and the tree's depth, not the number of tiles.
     #[inline]
     pub fn par_reduce_fold<T, I, F, R>(&self, n_total: usize, init: I, fold: F, reduce: R) -> T
     where
@@ -233,50 +235,17 @@ impl RowSet {
         F: Fn(T, usize, f64) -> T + Send + Sync,
         R: Fn(T, T) -> T + Send + Sync,
     {
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        use rayon::slice::ParallelSlice;
-        match self {
-            Self::All => {
-                let chunk_accumulators: Vec<T> = (0..arrow_row_chunk_count(n_total))
-                    .into_par_iter()
-                    .map(|chunk_idx| {
-                        let start = chunk_idx * ARROW_ROW_CHUNK;
-                        let end = (start + ARROW_ROW_CHUNK).min(n_total);
-                        let mut acc = init();
-                        for i in start..end {
-                            acc = fold(acc, i, 1.0);
-                        }
-                        acc
-                    })
-                    .collect();
-                let mut total = init();
-                for acc in chunk_accumulators {
-                    total = reduce(total, acc);
-                }
-                total
-            }
-            Self::Subsample { rows, .. } => {
-                let chunk_accumulators: Vec<T> = rows
-                    .par_chunks(ARROW_ROW_CHUNK)
-                    .map(|chunk| {
-                        let mut acc = init();
-                        for r in chunk {
-                            acc = fold(acc, r.index, r.weight);
-                        }
-                        acc
-                    })
-                    .collect();
-                let mut total = init();
-                for acc in chunk_accumulators {
-                    total = reduce(total, acc);
-                }
-                total
-            }
-        }
+        let Ok(total) = self.par_try_reduce_fold(
+            n_total,
+            init,
+            |acc, row, weight| Ok::<T, Infallible>(fold(acc, row, weight)),
+            |left, right| Ok(reduce(left, right)),
+        );
+        total
     }
 
-    /// Parallel try-fold over fixed-size row chunks, followed by deterministic
-    /// chunk-index-order reduction on the caller thread.
+    /// Fallible [`Self::par_reduce_fold`] on the same tree. It returns the first
+    /// error in row order.
     #[inline]
     pub fn par_try_reduce_fold<T, E, I, F, R>(
         &self,
@@ -292,46 +261,20 @@ impl RowSet {
         F: Fn(T, usize, f64) -> Result<T, E> + Send + Sync,
         R: Fn(T, T) -> Result<T, E> + Send + Sync,
     {
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        use rayon::slice::ParallelSlice;
-        match self {
-            Self::All => {
-                let chunk_accumulators: Vec<Result<T, E>> = (0..arrow_row_chunk_count(n_total))
-                    .into_par_iter()
-                    .map(|chunk_idx| {
-                        let start = chunk_idx * ARROW_ROW_CHUNK;
-                        let end = (start + ARROW_ROW_CHUNK).min(n_total);
-                        let mut acc = init();
-                        for i in start..end {
-                            acc = fold(acc, i, 1.0)?;
-                        }
-                        Ok(acc)
-                    })
-                    .collect();
-                let mut total = init();
-                for acc in chunk_accumulators {
-                    total = reduce(total, acc?)?;
-                }
-                Ok(total)
-            }
-            Self::Subsample { rows, .. } => {
-                let chunk_accumulators: Vec<Result<T, E>> = rows
-                    .par_chunks(ARROW_ROW_CHUNK)
-                    .map(|chunk| {
-                        let mut acc = init();
-                        for r in chunk {
-                            acc = fold(acc, r.index, r.weight)?;
-                        }
-                        Ok(acc)
-                    })
-                    .collect();
-                let mut total = init();
-                for acc in chunk_accumulators {
-                    total = reduce(total, acc?)?;
-                }
-                Ok(total)
-            }
-        }
+        let positions = self.walk_len(n_total);
+        let total = par_deterministic_try_block_fold_by_work(
+            arrow_row_chunk_count(positions),
+            ARROW_ROW_CHUNK,
+            |tiles| {
+                let end = (tiles.end * ARROW_ROW_CHUNK).min(positions);
+                (tiles.start * ARROW_ROW_CHUNK..end).try_fold(init(), |acc, position| {
+                    let (row, weight) = self.row_at(position);
+                    fold(acc, row, weight)
+                })
+            },
+            reduce,
+        )?;
+        Ok(total.unwrap_or_else(init))
     }
 }
 
@@ -456,5 +399,49 @@ mod tests {
             rs.par_reduce_fold(10, || 0.0_f64, |acc, i, w| acc + w * i as f64, |a, b| a + b);
         // 3.0 * 2 + 2.0 * 5 = 6 + 10 = 16
         assert!((sum - 16.0).abs() < 1e-14);
+    }
+
+    /// Every row is folded exactly once with its weight, in one order at every pool
+    /// width, and the first failing row's error is the one returned.
+    #[test]
+    fn row_reduction_covers_many_tiles_the_same_way_at_every_pool_width() {
+        let n = 9 * ARROW_ROW_CHUNK + 17;
+        let rows: Vec<_> = (0..n)
+            .map(|index| WeightedOuterRow { index, weight: 1.0 / (1.0 + index as f64), stratum: 0 })
+            .collect();
+        let subsample = RowSet::Subsample { rows: Arc::new(rows), n_full: n };
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("pool")
+                .install(|| {
+                    let visited = RowSet::All.par_reduce_fold(
+                        n,
+                        Vec::new,
+                        |mut acc, row, _| {
+                            acc.push(row);
+                            acc
+                        },
+                        |mut a, b| {
+                            a.extend(b);
+                            a
+                        },
+                    );
+                    assert!(visited.into_iter().eq(0..n));
+                    let failed = RowSet::All.par_try_reduce_fold(
+                        n,
+                        || (),
+                        |(), row, _| if row % 700 == 699 { Err(row) } else { Ok(()) },
+                        |(), ()| Ok(()),
+                    );
+                    assert_eq!(failed, Err(699));
+                    subsample.par_reduce_fold(n, || 0.0_f64, |acc, _, w| acc + w, |a, b| a + b)
+                })
+        };
+        let serial = run(1);
+        let harmonic: f64 = (1..=n).rev().map(|k| 1.0 / k as f64).sum();
+        assert!((serial - harmonic).abs() < 1e-12);
+        assert_eq!(serial.to_bits(), run(4).to_bits());
     }
 }

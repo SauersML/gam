@@ -1,10 +1,8 @@
-//! #2730: the shared-dispersion REML penalty gradient must be built from the
-//! range of `S` that its own cache classified, not from every eigenvalue that
-//! happens to be `> 0.0`.
+//! #2730: the REML penalty gradient must be built from the range of `S` that its
+//! own cache classified, not from every eigenvalue that happens to be `> 0.0`.
 //!
 //! `GaussianRemlEigenCache::penalty_rank` is defined by a relative,
-//! scale-invariant threshold.  The pseudoinverse feeding
-//! `gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit` used to ask
+//! scale-invariant threshold.  The pseudoinverse feeding the gradient used to ask
 //! the same question with an absolute `delta > 0.0`, and the eigensolver returned
 //! numerically null directions as small POSITIVE numbers — the cache's cleanup
 //! loop only zeroed negative ones.  The reciprocal of such a value then landed in
@@ -33,9 +31,10 @@
 //! that never runs is not an arm.
 
 use gam_solve::gaussian_reml::{
-    GaussianRemlMultiResult, gaussian_reml_multi_shared_dispersion_closed_form,
-    gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit,
+    GaussianRemlMultiResult, gaussian_reml_multi_closed_form,
+    gaussian_reml_multi_closed_form_backward_from_fit,
 };
+use gam_solve::model_types::EstimationError;
 use ndarray::{Array1, Array2};
 
 const ROWS: usize = 46;
@@ -96,6 +95,28 @@ fn response(x: &Array2<f64>) -> Array2<f64> {
     y
 }
 
+/// The gradient of the REML score with respect to the penalty matrix at a fit.
+fn penalty_gradient(
+    x: &Array2<f64>,
+    y: &Array2<f64>,
+    s: &Array2<f64>,
+    fit: &GaussianRemlMultiResult,
+) -> Result<Array2<f64>, EstimationError> {
+    gaussian_reml_multi_closed_form_backward_from_fit(
+        x.view(),
+        y.view(),
+        s.view(),
+        None,
+        fit,
+        0.0,
+        None,
+        None,
+        1.0,
+        0.0,
+    )
+    .map(|backward| backward.grad_penalty)
+}
+
 fn max_abs(matrix: &Array2<f64>) -> f64 {
     matrix.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()))
 }
@@ -119,8 +140,8 @@ fn fixture() -> Fixture {
     let s = penalty();
     let y = response(&x);
     let fit =
-        gaussian_reml_multi_shared_dispersion_closed_form(x.view(), y.view(), s.view(), None, None)
-            .expect("healthy shared-dispersion forward fit");
+        gaussian_reml_multi_closed_form(x.view(), y.view(), s.view(), None, None)
+            .expect("healthy forward fit");
 
     let rank = fit.cache.penalty_rank;
     assert_eq!(rank, COEFFICIENTS - 2, "fixture must have rank 6");
@@ -153,13 +174,7 @@ fn fixture() -> Fixture {
     });
     retained.truncate(rank);
 
-    let gradient = gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit(
-        x.view(),
-        y.view(),
-        s.view(),
-        None,
-        &fit,
-    )
+    let gradient = penalty_gradient(&x, &y, &s, &fit)
     .expect("penalty gradient on a healthy fit");
 
     Fixture {
@@ -230,13 +245,7 @@ fn penalty_gradient_does_not_read_an_eigenvalue_the_cache_classified_as_null() {
             && planted.cache.nullity == case.fit.cache.nullity,
         "the plant must add one positive null eigenvalue and leave rank and nullity untouched"
     );
-    let planted_result = gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit(
-        case.x.view(),
-        case.y.view(),
-        case.s.view(),
-        None,
-        &planted,
-    );
+    let planted_result = penalty_gradient(&case.x, &case.y, &case.s, &planted);
     match planted_result {
         Ok(_) => panic!(
             "a cache whose null slot {null_slot} holds {MEASURED_ROUNDOFF_NULL_EIGENVALUE:e} was \
@@ -250,13 +259,7 @@ fn penalty_gradient_does_not_read_an_eigenvalue_the_cache_classified_as_null() {
         ),
     }
 
-    let healthy = gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit(
-        case.x.view(),
-        case.y.view(),
-        case.s.view(),
-        None,
-        &case.fit,
-    )
+    let healthy = penalty_gradient(&case.x, &case.y, &case.s, &case.fit)
     .expect("the unplanted healthy cache is served a gradient");
     for row in 0..COEFFICIENTS {
         for col in 0..COEFFICIENTS {
@@ -303,13 +306,7 @@ fn penalty_gradient_refuses_a_cache_whose_rank_disagrees_with_its_own_spectrum()
         case.fit.cache.nullity,
         "the demotion must leave nullity untouched, so the deviance term cannot move"
     );
-    let demoted_result = gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit(
-        case.x.view(),
-        case.y.view(),
-        case.s.view(),
-        None,
-        &demoted,
-    );
+    let demoted_result = penalty_gradient(&case.x, &case.y, &case.s, &demoted);
     let demoted_error = match demoted_result {
         Ok(_) => panic!(
             "a cache claiming rank {rank} while only {} of its range entries are positive was \
@@ -345,13 +342,7 @@ fn penalty_gradient_refuses_a_cache_whose_rank_disagrees_with_its_own_spectrum()
     let mut over = case.fit.clone();
     over.cache.penalty_rank = COEFFICIENTS;
     over.cache.nullity = 0;
-    let over_result = gaussian_reml_multi_shared_dispersion_penalty_gradient_from_fit(
-        case.x.view(),
-        case.y.view(),
-        case.s.view(),
-        None,
-        &over,
-    );
+    let over_result = penalty_gradient(&case.x, &case.y, &case.s, &over);
     assert!(
         over_result.is_err(),
         "a cache declaring rank {COEFFICIENTS} against only {positive} positive \

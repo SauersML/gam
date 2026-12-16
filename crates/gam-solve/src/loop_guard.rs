@@ -1,18 +1,6 @@
 //! Certified termination (#968): ONE exhaustion/stagnation policy for
 //! every damped inner loop.
 //!
-//! # The bug genus this kills
-//!
-//! Every hang in the tracker's history (#874, #789, #683, #744, the
-//! survival-AFT cluster, #826's 42-minute frozen-residual stall) traces to
-//! the same structural flaw: termination safety was a per-branch,
-//! hand-replicated convention. The #874 postmortem is the canonical
-//! specimen — the LM *gain-reject* branch lacked the exhaustion guard its
-//! sibling *screening-reject* branch in the SAME file already had. Guard
-//! drift between sibling branches is the control-flow twin of the
-//! objective↔gradient desync class, and the cure is the same: a single
-//! source of truth that branches consume and cannot locally re-derive.
-//!
 //! # The policy pieces
 //!
 //! `madsen_can_retry` / `madsen_retry_exhausted` own the damped-retry
@@ -37,48 +25,14 @@
 //!
 //! [`FlatStreak`] owns the consecutive-window discipline every stagnation
 //! detector shares: a streak that grows on "flat" readings, resets on
-//! recovery, and fires once it spans the window. Loops that own a
-//! scale-aware flatness predicate of their own (the custom_family
-//! joint-Newton objective-flat counter, the blockwise frozen-loglik
-//! divergence detector) consume it directly — they answer the question
-//! attempt caps cannot see: a loop that still "makes progress" every
-//! iteration but whose MERIT is frozen. #744 ran to cycle 1199/1200 at a
-//! flat residual; #826 burned a CI timeout on a frozen joint residual. The
-//! caller feeds its descent quantity (penalized NLL, residual norm, |g|)
-//! through its own flatness predicate once per iteration; the streak
-//! reports a plateau once flat readings span a consecutive window — long
-//! before any iteration cap.
+//! recovery, and fires once it spans the window. Attempt caps cannot see a
+//! loop that still "makes progress" every iteration while its merit is
+//! frozen; the streak reports that plateau long before any iteration cap. The
+//! caller owns the predicate that says what counts as flat.
 //!
-//! # Verdicts, not panics
-//!
-//! Exhaustion is an escalation event: the consuming loop converts
-//! [`LoopVerdict::Plateaued`] / [`LoopVerdict::Exhausted`] into its
-//! honest terminal status (`StalledAtValidMinimum`,
-//! `LmStepSearchExhausted`, …) and unwinds. Never a hang, never a panic,
-//! never a silent wrong answer.
-//!
-//! # Migration map (each step deleted a hand-rolled guard)
-//!
-//! 1. (done) reweight.rs `lm_can_retry`/`lm_retry_exhausted` local fns +
-//!    the local `LM_MAX_LAMBDA` const deleted; call sites consume this
-//!    module's policy.
-//! 2. (done) The 7 copies of the reweight.rs reject ritual
-//!    (`loop_lambda *= factor; factor *= 2.0; continue`) collapsed onto
-//!    `RejectEscalator::escalate`, and the per-iteration hard count
-//!    moved into [`IterationBound`], so neither discipline can drift
-//!    per-branch.
-//! 3. (done) custom_family.rs: the joint-Newton objective-flat counter
-//!    and the blockwise frozen-loglik divergence streak both ride
-//!    [`FlatStreak`] — the #826-class exit discipline now lives here, not
-//!    in per-loop counters. The richer certificate machinery those loops
-//!    layer on top (geometric-tail bound, clamped-step side condition)
-//!    stays local: it is *policy about what counts as flat*, which the
-//!    loops rightly own; the streak/window discipline is what must not
-//!    fork.
-//! 4. (dropped) Terminal-verdict reporting into heartbeat scopes: the
-//!    `[JN-EXIT]`/`[PIRLS]` per-exit log lines already name why a loop
-//!    ended; a parallel verdict channel in the process monitor would be
-//!    redundant global state.
+//! A plateau or an exhausted retry chain is an escalation event: the
+//! consuming loop converts it into its honest terminal status
+//! (`StalledAtValidMinimum`, `LmStepSearchExhausted`, …) and unwinds.
 
 /// Damping floor for Madsen-style LM loops: the unit roundoff.
 ///
@@ -119,8 +73,6 @@ pub enum LoopVerdict {
     /// the honest answer (StalledAtValidMinimum if KKT-near, else a named
     /// stall) instead of grinding out the remaining budget (#744, #826).
     Plateaued,
-    /// Attempts or damping window exhausted (#874's missing branch guard).
-    Exhausted,
 }
 
 /// Consecutive-flatness streak: the window discipline shared by every

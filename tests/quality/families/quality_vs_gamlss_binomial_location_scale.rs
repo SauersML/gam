@@ -48,10 +48,7 @@ fn gam_binomial_location_scale_rejects_smooth_log_sigma_on_bernoulli_data() {
         "unexpected error: {msg}"
     );
     assert!(
-        msg.contains(
-            "log_sigma must be a parametric-linear scale, \
-             not a smooth, a random effect or a term with a factor"
-        ),
+        msg.contains("cannot have smooth, group or factor terms"),
         "unexpected error: {msg}"
     );
 }

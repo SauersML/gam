@@ -9,12 +9,14 @@ use crate::estimate::prefit::{
 use gam_linalg::matrix::FactorizedSystem;
 use gam_linalg::roundoff::SymmetricAssembly;
 use gam_math::sparse_grid::CompensatedSum;
-use crate::model_types::FaceProbe;
-use gam_problem::OrderedRhoBounds;
+use crate::model_types::{FaceProbe, PosteriorCenter};
+use gam_problem::{EtaFeasibility, OrderedRhoBounds};
 use gam_problem::dispersion_cov::se_from_covariance;
 use gam_problem::{NegbinRootDisplacementGap, NegbinThetaRootDisplacement};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
+
+mod posterior_center;
 
 /// The η band of a strict SPD solve of `hessian` (#4038): the unpivoted
 /// Cholesky band of [`gam_linalg::roundoff::cholesky_solve_backward_band`],
@@ -1252,12 +1254,9 @@ pub(crate) fn conditioned_outer_response(
 /// load-bearing, and was wrong, is WHERE ψ got captured.
 ///
 /// Until this call existed, ψ was captured opportunistically at the first
-/// inner solve that happened to converge — and the persistent warm-start
-/// cache decides which solve that is. It donates `initial_rho`, which
-/// `run_outer_with_plan` inserts as seed 0, and it donates the warm β that
-/// decides whether the pre-search reference solve at ρ = 0 converges at all. So
-/// a cold machine and a warm machine froze ψ at different fits, i.e. they
-/// minimized DIFFERENT criteria and legitimately landed at different optima:
+/// inner solve that happened to converge, and a donated start decides which
+/// solve that is. So a cold and a warm-started fit froze ψ at different points,
+/// i.e. they minimized DIFFERENT criteria and landed at different optima:
 /// measured on the #2363 fixture, the same Beta fit reported REML −6.382e2 cold
 /// and −7.408e2 warm. That is the invariant violation at its root — the
 /// objective was a function of the search path, not of the problem.
@@ -1265,8 +1264,8 @@ pub(crate) fn conditioned_outer_response(
 /// The repair is to define ψ, once, by a computation that depends on nothing but
 /// `(data, model spec)`: solve P-IRLS at the symmetric reference ρ = 0 (every
 /// λ = 1 — the same order-invariant reference point `canonical_rho_keys` uses to
-/// label ρ-coordinates) on a state that has no warm start attached and no
-/// persistent session open, and let the ordinary capture path freeze ψ at THAT
+/// label ρ-coordinates) on a state that has no warm start attached, and let the
+/// ordinary capture path freeze ψ at THAT
 /// solve's converged η. If the reference point's inner solve does not converge,
 /// the caller's full-length heuristic ρ (clamped into the design's
 /// resolvability envelope) is the one other anchor tried, so the anchor stays a
@@ -1278,20 +1277,10 @@ pub(crate) fn conditioned_outer_response(
 /// letting the search start from it keeps both a cold and a warm run entering the
 /// search from the same predictor — and it is the same β the ρ = 0 reference solve
 /// used to leave there before this function existed, so the cold path is
-/// unchanged. It does mean `load_persistent_warm_start_once` finds an occupied
-/// slot and skips its restore, which is the point: that restore would hand the
-/// warm run a different starting β and a different set of adaptive LM/tolerance
-/// signals. Nothing is lost — the cached β still reaches the inner solve at the
-/// cached ρ through `OuterConfig::initial_inner_seed`, which installs it at
-/// exactly the outer coordinate that owns it.
+/// unchanged.
 ///
-/// The on-disk session must not be active while this computation runs (the inner
-/// solve would reload the cached β mid-anchor), so a direct call on an attached
-/// state is refused. The design-moving evaluator satisfies this precondition
-/// with `RemlState::without_persistent_warm_start_store`; the standard evaluator
-/// calls before attaching persistence. The ρ-keyed eval/P-IRLS memos are kept:
-/// they cache a deterministic computation at a ρ the caller is about to evaluate
-/// again.
+/// The ρ-keyed eval/P-IRLS memos are kept: they cache a deterministic
+/// computation at a ρ the caller is about to evaluate again.
 ///
 /// Negative-Binomial θ is deliberately not handled here. It is seeded from the
 /// resolved family spec before the search and then driven to a certified joint
@@ -1343,14 +1332,6 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor_with_ext_count(
     };
     if k == 0 || frozen.load(Ordering::Relaxed) != 0 {
         return Ok(());
-    }
-    if reml_state.persistent_warm_start_store().is_some() {
-        crate::bail_invalid_estim!(
-            "the {family} λ-search freeze must be anchored before the persistent warm-start \
-             layer is attached, or while it is scoped off (#2363/#2426); with the on-disk \
-             session open the anchor solve would reload the cached β and the outer criterion \
-             would again depend on cache state"
-        );
     }
     // The anchor must see the same starting predictor on every machine, so an
     // externally supplied seed is not admissible input to it.
@@ -1683,22 +1664,12 @@ where
             canonical_shared.as_slice(),
         )
         .map_err(EstimationError::LayoutError)?;
-    // The domain is a numerical device, not the prior: the ρ-posterior
-    // integrates over all of ℝ^K and continues the criterion past each
-    // saturated face (#2812).
-    let rho_continuation = rho_resolvability.continuation();
     let crate::estimate::rho_domain::ResolvabilityDomain {
         lower: rho_domain_lower,
         upper: rho_domain_upper,
         lower_is_limit: rho_lower_is_limit,
         upper_is_limit: rho_upper_is_limit,
-        ..
     } = rho_resolvability;
-    if let Some(store) = opts.persistent_warm_start_store.clone() {
-        // Attach only after the canonical nuisance anchor so cache history
-        // cannot influence the criterion frame.
-        reml_state.attach_persistent_warm_start_store(store);
-    }
     reml_state.setwarm_start_original_beta(warm_start_beta);
 
     // Term/margin-order invariance (#1538/#1539). The per-ρ-coordinate canonical
@@ -1944,16 +1915,6 @@ where
             // is probed for a lower basin below.
             let first_round = negbin_rho_seed.is_none();
             let first_problem = problem.clone().with_initial_rho(outer_start);
-            // Attach the outer-loop cache session. The session shares its
-            // realized-fit-context key with the inner beta record (different
-            // payload namespace), so a SIGKILL mid-outer-iter leaves both the
-            // last accepted β (inner record) and the best rho seen so far
-            // (outer iterate) on disk for the next run. It belongs to this one
-            // search; a lower-face search below runs without it.
-            let first_problem = match reml_state.outer_cache_session() {
-                Some(session) => first_problem.with_cache_session(session),
-                None => first_problem,
-            };
 
             // One certified search of the standard REML criterion from `search`'s
             // start, on this fit's REML state.
@@ -2198,10 +2159,6 @@ where
                 problem.with_initial_rho(Array1::from_iter(h.iter().copied()))
             } else {
                 problem
-            };
-            let problem = match reml_state.outer_cache_session() {
-                Some(session) => problem.with_cache_session(session),
-                None => problem,
             };
             // Shared helper: parse theta into rho + link params, update link state.
             let apply_link_theta = |state: &mut &mut crate::estimate::reml::RemlState<'_>,
@@ -2884,11 +2841,6 @@ where
         0.0
     };
 
-    // Default solver policy stays on the REML/Laplace path. Joint HMC remains
-    // available through explicit sampling flows, but fitting does not
-    // automatically densify the Hessian or escalate into NUTS.
-    let (final_rho, pirls_res) = (final_rho, pirls_res);
-
     // Recompute beta in the finalized basis/parameterization.
     let beta_orig_internal = pirls_res
         .reparam_result
@@ -2943,13 +2895,6 @@ where
     // Factorization of stabilized Hessian in transformed basis, reused for
     // SE computation via solve-on-demand after dispersion is determined.
     let mut edf_factor: Option<InferenceHessianFactor> = None;
-    // The Tier-0 seam runs only inside the inference pass below, and only when the
-    // caller requested rho-posterior inference (#3010); any other fit keeps this
-    // typed reason instead of an unexplained absence (#2627).
-    let mut rho_posterior = gam_problem::rho_posterior::RhoPosteriorOutcome::NotComputed(
-        gam_problem::rho_posterior::RhoPosteriorNotComputed::InferenceNotRequested,
-    );
-    let mut rho_posterior_escalation = None;
     // Hold the governor charge across every dense inference allocation in this
     // fit. A refusal selects the factorized/diagonal path before any optional
     // covariance, influence, or smoothing-correction matrix is built.
@@ -4140,38 +4085,6 @@ where
             drop(smoothing_workspace_reservation);
         }
 
-        // Tier-0 marginal-smoothing adequacy diagnostic (#938): while the REML
-        // objective is still live, sample the outer criterion around the
-        // converged ρ̂ to read the PSIS k̂ that says whether the plug-in +
-        // first-order V_ρ correction is adequate. It runs against the SAME
-        // objective the fit converged on, so its criterion is the fit's own
-        // bit-for-bit.
-        //
-        // The returned fit does not need it: the covariance above is complete
-        // without it, and the diagnostic costs 2155 inner solves plus a
-        // fresh ρ-Hessian. So it runs only when the caller requests ρ-posterior
-        // inference (`skip_rho_posterior_inference = false`), together with the
-        // escalation tier it grades for (quadrature or NUTS over ρ, whichever
-        // needs fewer criterion evaluations). Every other fit keeps the typed
-        // `NotComputed(InferenceNotRequested)` set above. A requested run is not
-        // charged to the search (#3010), so the fitted model, its search-work
-        // counters included, is the same either way.
-        if !opts.skip_rho_posterior_inference {
-            (rho_posterior, rho_posterior_escalation) =
-                reml_state.arena.without_charging_the_search(|| {
-                    reml_state.rho_posterior_inference(
-                        &final_rho,
-                        // The box is where λ is numerically resolvable, not the
-                        // posterior's support: a draw past a saturated face is
-                        // valued by the criterion's exact affine limit from that
-                        // face, so no posterior mass is dropped when the box
-                        // edge moves.
-                        &rho_continuation,
-                        &certified_railed_rho,
-                    )
-                });
-        }
-
         // Standard errors: prefer the diagonal of the full inverse when
         // available; otherwise use the factorised Hessian from the EDF pass
         // (in transformed basis) to compute exact diagonal of H_orig⁻¹ =
@@ -4710,6 +4623,30 @@ where
         }
     }
 
+    // Beside the wall of a link's domain a prediction averages over a law that ends there, and a
+    // Firth fit's score has one more term. Both still average around the mode.
+    let curved = pirls_res.likelihood.spec.link_function() != LinkFunction::Identity
+        && pirls_res.likelihood.spec.eta_feasibility() == EtaFeasibility::Unrestricted;
+    let posterior_center = match edf_factor.as_ref() {
+        Some(factor)
+            if opts.compute_inference
+                && curved
+                && !needs_constrained_posterior
+                && !cfg.firth_bias_reduction
+                && !zero_covariance_boundary =>
+        {
+            posterior_center::FitAtMode {
+                state: &reml_state,
+                pirls: &pirls_res,
+                factor,
+                covariance: beta_covariance.as_ref().map(|covariance| covariance.as_array()),
+                covariance_scale: cov_scale,
+            }
+            .posterior_center()
+        }
+        _ => PosteriorCenter::default(),
+    };
+
     let result = ExternalOptimResult {
         beta: reported_beta_orig_internal,
         log_lambdas,
@@ -4749,13 +4686,12 @@ where
             pirls: Some(pirls_res),
             criterion_certificate,
             lower_face_probe,
-            rho_posterior,
-            rho_posterior_escalation,
             rho_covariance,
             // Persist the optimized target's Firth state so saved-model
             // sampling reconstructs the same posterior (#2245 finding 16).
             firth_bias_reduction: cfg.firth_bias_reduction,
             jeffreys_arming_evidence,
+            posterior_center,
             ..Default::default()
         },
         inference,

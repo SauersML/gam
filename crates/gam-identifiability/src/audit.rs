@@ -1739,8 +1739,7 @@ fn audit_identifiability_impl(
 /// `W_joint = stack_i sqrt(K^S_i) · J_i`
 /// and gets the correct answer.
 ///
-/// `operators[i]` is the row Jacobian for block `i` (so
-/// `operators[i].apply_row(row, δβ, out)` writes `J_{i,row}·δβ ∈ ℝ^K`).
+/// `operators[i]` is the row Jacobian `J_i` for block `i`.
 /// `specs[i].design.ncols()` MUST equal `operators[i].ncols()`,
 /// `specs[i].design.nrows()` MUST equal `operators[i].nrows()`, and
 /// every operator must share the same `K = row_hess.k()`.
@@ -4503,22 +4502,6 @@ mod tests {
         }
         fn nrows(&self) -> usize {
             self.x.nrows()
-        }
-        fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-            out[0] = self
-                .x
-                .row(row)
-                .iter()
-                .zip(delta_beta)
-                .map(|(a, b)| a * b)
-                .sum();
-            out[1] = self
-                .y
-                .row(row)
-                .iter()
-                .zip(delta_beta)
-                .map(|(a, b)| a * b)
-                .sum();
         }
         fn evaluate_full(&self) -> ndarray::Array3<f64> {
             ndarray::Array3::from_shape_fn((self.x.nrows(), self.x.ncols(), 2), |(i, j, c)| {

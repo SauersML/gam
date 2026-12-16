@@ -913,8 +913,6 @@ pub(crate) use sphere_kernels::{
     wahba_sphere_kernel_simd_kind,
 };
 
-pub(crate) use sphere_spectral::sobolev_s2_truncated_coefficients;
-
 /// User intent and resolved numeric state for a Matérn kernel length scale.
 ///
 /// `Auto` remains auto-owned after the planner resolves its data-dependent
@@ -2340,18 +2338,15 @@ pub struct BasisPsiDerivativeBundle {
 /// d diagonal second derivatives, and d*(d-1)/2 cross second derivatives.
 ///
 /// The cross second derivative d2 phi/(d psi_a d psi_b) = t * s_a * s_b (a != b)
-/// is rank-1, so we store the t_values and s_components vectors rather
-/// than materializing d^2 matrices.
+/// is rank-1, so `implicit_operator` stores the t_values and s_components
+/// vectors rather than d^2 matrices. A bundle without that operator has no
+/// mixed design derivative: at most one of its axes moves the design.
 #[derive(Clone)]
 pub struct AnisoBasisPsiDerivatives {
     /// d matrices, each (n x p_smooth): dX/d psi_a.
     pub design_first: Vec<Array2<f64>>,
     /// d matrices, each (n x p_smooth): d2X/d psi_a^2 (diagonal second derivatives).
     pub design_second_diag: Vec<Array2<f64>>,
-    /// Cross second derivatives d2X/(d psi_a d psi_b) for a < b.
-    pub design_second_cross: Vec<Array2<f64>>,
-    /// Axis-pair indices corresponding to `design_second_cross`.
-    pub design_second_cross_pairs: Vec<(usize, usize)>,
     /// d x num_penalties: dS_m/d psi_a for each axis a and penalty m.
     pub penalties_first: Vec<Vec<Array2<f64>>>,
     /// d x num_penalties: d2S_m/d psi_a^2 for each axis a and penalty m.
@@ -2449,8 +2444,7 @@ pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_p
     // materialization here. The default `MaterializeIfSmall` mode lets tiny
     // problems (and small-data/test usage) materialize as long as the combined
     // first- and second-order dense bytes fit under the single-materialization
-    // byte budget. `DiagnosticsOnly` is treated like `MaterializeIfSmall` for
-    // this guard: it permits dense materialization under the same byte cap.
+    // byte budget.
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let budget = policy.max_single_materialization_bytes;
     let needed = first.saturating_add(second);
@@ -2469,8 +2463,7 @@ pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_p
                 second as f64 / (1024.0 * 1024.0),
             );
         }
-        gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall
-        | gam_runtime::resource::DerivativeStorageMode::DiagnosticsOnly => {
+        gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall => {
             // SAFETY: exceeding the single-materialization budget here is a
             // contract violation by an upstream caller that must route through
             // the operator-backed path; failing loudly surfaces it rather than

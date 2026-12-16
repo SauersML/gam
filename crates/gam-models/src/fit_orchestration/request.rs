@@ -65,7 +65,6 @@ pub struct SurvivalLocationScaleFitRequest<'a> {
 pub struct SurvivalTransformationFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
     pub spec: SurvivalTransformationTermSpec,
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
 }
 
 #[derive(Clone)]
@@ -236,31 +235,32 @@ pub enum FitResult {
     LatentSurvival(LatentSurvivalTermFitResult),
     LatentBinary(LatentBinaryTermFitResult),
     TransformationNormal(TransformationNormalFitResult),
-    /// Exact O(n) state-space cubic/linear/quintic smoothing-spline scan
-    /// (#1030/#1034). A scan-bearing model IS a Gaussian-identity model with a
-    /// different (exact) representation: rather than a dense design + coefficient
-    /// vector it carries the Durbin–Koopman smoother posterior directly (knots,
-    /// smoothed states, pointwise variances, σ², log λ, exact diffuse-REML EDF,
-    /// and an exact per-row `predict`). Library callers that want the fitted
-    /// posterior get it here without paying the dense O(n·k²)+O(k³) route; the
-    /// CLI/FFI save paths build the persistence payload from the same
-    /// `SplineScanFit` via `assemble_spline_scan_payload`.
-    SplineScan(gam_solve::spline_scan::SplineScanFit),
-    /// O(n log n) multiresolution residual-cascade smooth (#1032). UNLIKE the
-    /// 1-D scan, the cascade is NOT the same posterior as the Duchon/Matérn term
+    /// O(n log n) multiresolution residual-cascade smooth (#1032).
+    /// The cascade is NOT the same posterior as the Duchon/Matérn term
     /// it stands in for (a different finite basis — the multilevel Wendland
     /// frame), so it is never a silent swap: this variant is produced only when
     /// the structural detector [`residual_cascade_fast_path`] fires on an
     /// eligible scattered-low-d Gaussian fit past the dense-kernel cliff and
     /// every in-cascade proof succeeds. Structurally ineligible shapes stay on
-    /// the dense `fit_model` path; after the cascade route is selected, a
-    /// quasi-uniformity, automatic-REML, or convergence refusal propagates
-    /// instead of silently changing estimators. The cascade-bearing model carries the
+    /// the dense `fit_model` path; after the cascade route is selected, its
+    /// refusals propagate instead of silently changing estimators. The cascade-bearing model carries the
     /// [`ResidualCascadeFit`](gam_solve::residual_cascade::ResidualCascadeFit)
-    /// directly — knots-free nested geometry, coefficients, the factored
+    /// directly: the nested geometry, the coefficients, the factorized
     /// precision, and an exact per-row `predict`; the CLI/FFI save paths build
     /// the persistence payload from its `to_state` snapshot.
     ResidualCascade(gam_solve::residual_cascade::ResidualCascadeFit),
+}
+
+impl FitResult {
+    /// What the fit itself found to differ from the request, for the reader of its notes.
+    pub(crate) fn advisories(&self) -> Vec<String> {
+        match self {
+            Self::BernoulliMarginalSlope(result) => {
+                result.cross_block_warnings.iter().map(|warning| warning.advisory()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Joint multi-level expectile fit `e_τ(x) = μ(x) + c_τ·E[σ(x)]`.
@@ -545,15 +545,6 @@ pub struct FitConfig {
 
     /// Settings for smooths of the main, noise and slope formulas, by the columns of the term.
     pub smooths: Vec<SmoothOverride>,
-    /// Explicit cross-process warm-start capability.
-    ///
-    /// Default `None`: ordinary fits never consult or write an ambient
-    /// machine-global cache. Call
-    /// [`FitConfig::with_persistent_warm_start_root`] to opt in with a
-    /// caller-owned root. The configured capability is lazy and clone-shared,
-    /// so validation creates no directories and every standard, survival, and
-    /// custom-family owner uses one opened store handle.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
     /// Per-smooth resolution requests maintained by the adaptive
     /// fit→refine→refit loop. Outer `None` means no loop owns this request, so
     /// raw materialization keeps the ordinary full basis. `Some` activates the
@@ -648,7 +639,6 @@ impl Default for FitConfig {
             training_table_kind: "unknown".to_string(),
             penalty_block_gamma_priors: Vec::new(),
             smooths: Vec::new(),
-            persistent_warm_start_store: None,
             adaptive_resolution: None,
             evidence_only: false,
             start_log_strengths: None,
@@ -688,19 +678,6 @@ pub struct MaterializedModel<'a> {
     /// own fit never used (#2470). `None` for every non-survival request.
     pub survival_time_basis: Option<crate::survival::SavedSurvivalTimeBasis>,
 }
-pub struct SplineScanInputs {
-    /// Abscissae of the single 1-D smooth (training rows of its feature column).
-    pub x: Vec<f64>,
-    /// Gaussian response.
-    pub y: Vec<f64>,
-    /// Observation weights (variance is `σ²/w`).
-    pub w: Vec<f64>,
-    /// Smoothing-spline order `m = penalty_order ∈ {1, 2, 3}`: `m = 1` the
-    /// random-walk/linear smoother (penalty `λ∫f′²`), `m = 2` the cubic
-    /// smoother (penalty `λ∫f″²`), `m = 3` the quintic smoother (penalty
-    /// `λ∫(f‴)²`).
-    pub order: usize,
-}
 pub struct ResidualCascadeInputs {
     /// One slice per coordinate axis (2 or 3) of the single scattered smooth.
     pub coords: Vec<Vec<f64>>,
@@ -720,14 +697,6 @@ mod default_workflow_policy_tests {
     use super::*;
 
     #[test]
-    fn formula_fits_are_disk_silent_by_default() {
-        let config = FitConfig::default();
-        assert!(config.persistent_warm_start_store.is_none());
-        let options = canonical_standard_fit_options(&config, StandardFitOptionsInputs::default());
-        assert!(options.persistent_warm_start_store.is_none());
-    }
-
-    #[test]
     fn raw_materialization_does_not_activate_adaptive_spatial_resolution() {
         assert!(
             FitConfig::default().adaptive_resolution.is_none(),
@@ -735,23 +704,4 @@ mod default_workflow_policy_tests {
         );
     }
 
-    #[test]
-    fn explicit_root_threads_one_lazy_store_capability() {
-        let directory = tempfile::tempdir().expect("create explicit store parent");
-        let root = directory.path().join("chosen-root");
-        let config = FitConfig::default().with_persistent_warm_start_root(root.clone());
-        let configured = config
-            .persistent_warm_start_store
-            .as_ref()
-            .expect("explicit root must configure persistence");
-        assert_eq!(configured.root(), root);
-        assert!(!root.exists(), "configuration must remain lazy");
-
-        let options = canonical_standard_fit_options(&config, StandardFitOptionsInputs::default());
-        let threaded = options
-            .persistent_warm_start_store
-            .as_ref()
-            .expect("canonical options must retain the configured store");
-        assert_eq!(threaded.root(), root);
-    }
 }

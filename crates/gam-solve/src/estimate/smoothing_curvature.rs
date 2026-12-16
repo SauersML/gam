@@ -65,37 +65,6 @@
 
 use ndarray::{Array2, ArrayView2};
 
-/// Why the curvature term is not available at this mode (gam#3229).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CovarianceCurvatureAbsence {
-    /// The reported conditional covariance is a truncated-Gaussian covariance on the
-    /// constraint cone, not `M⁻¹`, so the matrix identity this module derives does not
-    /// describe its second derivative.
-    TruncatedConditionalCovariance,
-    /// The outer coordinates include design (ψ) axes, whose `M̈` is the family's own second
-    /// design derivative and is published by no family.
-    DesignAxesPresent { psi_dimension: usize },
-}
-
-impl std::fmt::Display for CovarianceCurvatureAbsence {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TruncatedConditionalCovariance => write!(
-                formatter,
-                "the conditional covariance at a constrained mode is a truncated-Gaussian \
-                 covariance, whose second derivative is a cumulant object rather than the \
-                 penalized precision's inverse (gam#3229)"
-            ),
-            Self::DesignAxesPresent { psi_dimension } => write!(
-                formatter,
-                "{psi_dimension} design (psi) outer axis/axes carry a second design derivative \
-                 no family publishes, so the covariance curvature is not defined over them \
-                 (gam#3229)"
-            ),
-        }
-    }
-}
-
 /// `½ Σ_jk V_ρ[j,k] ∂²V/∂ρ_j∂ρ_k` for `V(ρ) = M(ρ)⁻¹`, from the precision's own ρ-drifts.
 ///
 /// `v` is `V(ρ̂)`, `drifts[k]` is `D_k = λ_k S̃_k` in the SAME coefficient frame as `v`, and

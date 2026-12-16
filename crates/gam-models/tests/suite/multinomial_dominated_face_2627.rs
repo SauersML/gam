@@ -27,10 +27,10 @@ const K: usize = 3;
 
 fn draw_561_surface(seed: u64) -> gam_data::EncodedDataset {
     let mut rng = StdRng::seed_from_u64(seed);
-    let ux = Uniform::new(-1.0_f64, 1.0_f64).unwrap();
-    let u01 = Uniform::new(0.0_f64, 1.0_f64).unwrap();
-    let ux3 = Uniform::new(-1.5_f64, 1.5_f64).unwrap();
-    let udraw = Uniform::new(0.0_f64, 1.0_f64).unwrap();
+    let ux = Uniform::new(-1.0_f64, 1.0_f64).expect("valid distribution");
+    let u01 = Uniform::new(0.0_f64, 1.0_f64).expect("valid distribution");
+    let ux3 = Uniform::new(-1.5_f64, 1.5_f64).expect("valid distribution");
+    let udraw = Uniform::new(0.0_f64, 1.0_f64).expect("valid distribution");
     let mut rows = Vec::with_capacity(N);
     for _ in 0..N {
         let a = ux.sample(&mut rng);

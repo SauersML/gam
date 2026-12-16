@@ -33,10 +33,6 @@
 //! (Same pathology class as #1788,
 //! [`super::gaussian_reml_stall_edf_collapse_1788_tests`], whose interior-optimum
 //! fix does not cover the near-null-space rail case.)
-//!
-//! The top-level `gam` crate cannot build here (a `build.rs` author tripwire), so
-//! the fixture is exercised through `fit_from_formula` in `gam-models`, which
-//! builds standalone — mirroring the #1788 repro.
 
 use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
@@ -78,9 +74,6 @@ fn fit_near_linear_with_offset(n: usize, seed: u64) -> Result<StandardFitResult,
         offset_column: Some("offset".to_string()),
         ..FitConfig::default()
     };
-    // The nonzero offset routes this to the dense outer-REML path (the exact O(n)
-    // spline scan bails on any nonzero offset), so this exercises exactly the
-    // stalling surface — no explicit forcing needed.
     match fit_from_formula("y ~ s(x)", &ds, &cfg).map_err(|error| error.to_string())? {
         FitResult::Standard(standard) => Ok(standard),
         _ => Err("expected a Standard fit from a single-smooth Gaussian formula".to_string()),

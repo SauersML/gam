@@ -143,7 +143,7 @@ mod spatial_length_scale_monotone_tests {
         let weights = Array1::ones(n);
         let offset = Array1::zeros(n);
         let family = LikelihoodSpec::gaussian_identity();
-        let options = superseded_fit_options(&FitOptions::default());
+        let options = FitOptions::default();
         let baseline = fit_term_collection_forspec(
             data.view(),
             y.view(),

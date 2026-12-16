@@ -6,9 +6,10 @@ use crate::inference::model::{
 };
 use crate::inference::saved_summary::prediction_model_class_label;
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
-use ndarray::{Array1, Array2};
+use gam_solve::model_types::PosteriorCenter;
+use ndarray::{Array1, Array2, ArrayView2};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The new levels of one group.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -123,6 +124,82 @@ impl FittedModel {
         self.validate_for_persistence()?;
         self.validate_numeric_finiteness()?;
         Ok(())
+    }
+
+    /// The variance of `η` that the rows of `data` carry beyond that of the coefficients, `None`
+    /// where no row does: what the measure-jet terms cannot know away from their support, and the
+    /// effects of a `group(g)` or `s(x, g, bs="re")` level that training never saw. Such an effect
+    /// is a draw `N(0, σ_b²)` from the fitted variance between groups, as
+    /// [`FittedModel::extend_with_group`] has it.
+    ///
+    /// `data` are the raw rows: clipped to the training ranges they no longer show how far out they
+    /// lie. A model that is not `Standard`, bends its link or obeys inequality constraints gets
+    /// `None` whatever its rows: its predictor adds no variance to its law, so its bands leave this
+    /// one out.
+    pub fn extrapolation_variance(
+        &self,
+        data: ArrayView2<'_, f64>,
+        col_map: &HashMap<String, usize>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        let geometry = self.fit_result.as_ref().and_then(|fit| fit.geometry.as_ref());
+        if self.predict_model_class() != PredictModelClass::Standard
+            || self.has_link_wiggle()
+            || geometry.is_some_and(|geometry| geometry.constrained_posterior.is_some())
+        {
+            return Ok(None);
+        }
+        let jets = self.measure_jet_extrapolation_variance(data, col_map)?;
+        let groups = self.unseen_group_variance(data, col_map)?;
+        Ok(match (jets, groups) {
+            (Some(jets), Some(groups)) => Some(jets + groups),
+            (jets, groups) => jets.or(groups),
+        })
+    }
+
+    fn unseen_group_variance(
+        &self,
+        data: ArrayView2<'_, f64>,
+        col_map: &HashMap<String, usize>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        let (Some(saved), Some(fit)) = (&self.resolved_termspec, &self.fit_result) else {
+            return Ok(None);
+        };
+        if !saved.random_effect_terms.iter().any(|term| term.lenient_unseen) {
+            return Ok(None);
+        }
+        let spec = crate::survival::predict::resolve_termspec_for_prediction(
+            &self.resolved_termspec,
+            self.training_headers.as_ref(),
+            col_map,
+            "resolved_termspec",
+        )
+        .map_err(|error| format!("variance of an unseen group: {error}"))?;
+        let mut total: Option<Array1<f64>> = None;
+        for (index, term) in spec.random_effect_terms.iter().enumerate() {
+            let (true, Some(frozen)) = (term.lenient_unseen, &term.frozen) else {
+                continue;
+            };
+            let added = self
+                .deployment_extensions
+                .iter()
+                .filter(|extension| extension.term == term.name)
+                .map(|extension| vec![extension.level_bits]);
+            let known: HashSet<Vec<u64>> = frozen.cells.iter().cloned().chain(added).collect();
+            let rows = data.outer_iter().enumerate();
+            let unseen: Vec<_> = rows.filter(|(_, row)| !known.contains(&term.cell(*row))).collect();
+            if unseen.is_empty() {
+                continue;
+            }
+            // The ridge of the slopes is scaled by the mean square of what they multiply.
+            let penalty = spec.random_effect_penalty_index(index);
+            let variance = fitted_level_variance(fit, penalty, &term.name)? / frozen.function_mass;
+            let total = total.get_or_insert_with(|| Array1::zeros(data.nrows()));
+            for (at, row) in unseen {
+                let along = term.numeric_product(row) - frozen.center;
+                total[at] += along * along * variance;
+            }
+        }
+        Ok(total)
     }
 }
 
@@ -270,7 +347,7 @@ fn level_bits_for_extension(
         }
         ColumnKindTag::Continuous | ColumnKindTag::Binary => {
             let value = json_level_to_f64(level)?;
-            Ok((value.to_bits(), value))
+            Ok((gam_data::canonical_level_bits(value), value))
         }
     }
 }
@@ -341,7 +418,7 @@ fn extension_prior_parameters(
     Ok((mean, variance))
 }
 
-/// The default prior variance of an unseen random-effect level: the fitted
+/// The variance of a random-effect level that training never saw: the fitted
 /// variance component `σ_b²` of the term's ridge, in the same units as the
 /// reported coefficient covariance `Vb = scale · H⁻¹`.
 ///
@@ -354,7 +431,9 @@ fn extension_prior_parameters(
 /// NB, fixed-scale Gaussian, Poisson, Binomial). The response-level
 /// `dispersion_phi()` is a different quantity (`1/shape` for Gamma) and would
 /// scale these families' prior by `φ` a second time.
-fn default_unseen_level_prior_variance(
+///
+/// Groups that do not differ have `λ → ∞` and the variance 0.
+fn fitted_level_variance(
     fit: &UnifiedFitResult,
     penalty_index: usize,
     term_name: &str,
@@ -363,15 +442,30 @@ fn default_unseen_level_prior_variance(
         .lambdas
         .get(penalty_index)
         .copied()
-        .filter(|lambda| lambda.is_finite() && *lambda > 0.0)
-        .ok_or_else(|| {
-            format!("extend_with_group term '{term_name}' has no finite positive prior lambda")
-        })?;
+        .filter(|lambda| *lambda > 0.0)
+        .ok_or_else(|| format!("group term '{term_name}' has no positive prior lambda"))?;
     let variance = extension_covariance_scale(fit)? / lambda;
-    if !(variance.is_finite() && variance > 0.0) {
-        return Err(format!("extend_with_group term '{term_name}' prior variance is not finite and positive ({variance})"));
+    if !variance.is_finite() {
+        return Err(format!("group term '{term_name}' has no finite variance ({variance})"));
     }
     Ok(variance)
+}
+
+/// The default prior variance of a level added by hand, [`fitted_level_variance`]. The extended fit
+/// holds its inverse, so it has to be positive.
+fn default_unseen_level_prior_variance(
+    fit: &UnifiedFitResult,
+    penalty_index: usize,
+    term_name: &str,
+) -> Result<f64, String> {
+    let variance = fitted_level_variance(fit, penalty_index, term_name)?;
+    if variance > 0.0 {
+        return Ok(variance);
+    }
+    Err(format!(
+        "extend_with_group term '{term_name}': the fitted groups do not differ, so a new level has \
+         no variance; give it a prior"
+    ))
 }
 
 /// `scale` in `Vb = scale · H⁻¹` for a saved fit, required finite and
@@ -444,6 +538,9 @@ fn insert_coefficient_into_saved_fit(
         ));
     }
     fit.beta = insert_array1(&fit.beta, index, value);
+    if let PosteriorCenter::Shifted(shift) = &mut fit.artifacts.posterior_center {
+        *shift = insert_array1(shift, index, 0.0);
+    }
     let block_idx = fit
         .blocks
         .iter()
@@ -705,14 +802,13 @@ mod unseen_level_prior_scale_tests {
             constraint_kkt: None,
             artifacts: FitArtifacts {
                 pirls: None,
+                posterior_center: Default::default(),
                 null_space_logdet: None,
                 null_space_dim: None,
                 survival_link_wiggle_knots: None,
                 survival_link_wiggle_degree: None,
                 criterion_certificate: None,
                 lower_face_probe: None,
-                rho_posterior: Default::default(),
-                rho_posterior_escalation: None,
                 rho_covariance: None,
                 joint_log_lambdas: None,
                 firth_bias_reduction: false,
@@ -792,6 +888,7 @@ mod unseen_level_prior_scale_tests {
             1e200,
         );
         assert!(default_unseen_level_prior_variance(&gaussian, 0, "g").is_err());
+        assert_eq!(fitted_level_variance(&gaussian, 0, "g"), Ok(0.0));
         assert!(unscaled_prior_precision(&gaussian, f64::MAX).is_err());
     }
 

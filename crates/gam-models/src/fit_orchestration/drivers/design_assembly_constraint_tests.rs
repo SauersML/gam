@@ -21,7 +21,7 @@ mod design_assembly_constraint_tests {
     // and `MaternIdentifiability` already arrive via `super::*` (the drivers'
     // explicit `gam_terms::basis` import), so re-listing them here would collide
     // (E0252); every other name is pulled in explicitly.
-    use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, SphericalSplineBasisSpec, ThinPlateBasisSpec, build_bspline_basis_1d};
+    use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec, build_bspline_basis_1d};
     use ndarray::array;
     use rand::RngExt as _;
     use rand::SeedableRng as _;
@@ -45,39 +45,6 @@ fn remap_test_bspline(feature_col: usize) -> SmoothBasisSpec {
             boundary: OneDimensionalBoundary::Open,
         },
     }
-}
-
-#[test]
-fn superseded_fit_options_skip_only_rho_posterior_inference() {
-    let options = FitOptions {
-        compute_inference: true,
-        max_iter: 17,
-        ..FitOptions::default()
-    };
-
-    let superseded = superseded_fit_options(&options);
-
-    assert!(superseded.compute_inference);
-    assert!(superseded.skip_rho_posterior_inference);
-    assert_eq!(superseded.max_iter, 17);
-    assert!(!options.skip_rho_posterior_inference);
-}
-
-#[test]
-fn structural_kind_and_feature_cols_track_basis_identity(/* #869 */) {
-    // Distinct basis variants get distinct discriminants, and a wrapper
-    // delegates feature columns to its inner basis so a `by=` smooth keys
-    // off the same axis as the bare smooth.
-    let bspline = remap_test_bspline(2);
-    let sphere = SmoothBasisSpec::Sphere {
-        feature_cols: vec![0, 1, 2],
-        spec: SphericalSplineBasisSpec::default(),
-    };
-    assert_ne!(bspline.structural_kind(), sphere.structural_kind());
-    assert_eq!(bspline.structural_kind(), "bspline_1d");
-    assert_eq!(sphere.structural_kind(), "sphere");
-    assert_eq!(bspline.structural_feature_cols(), vec![2]);
-    assert_eq!(sphere.structural_feature_cols(), vec![0, 1, 2]);
 }
 
 #[test]

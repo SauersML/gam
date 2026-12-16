@@ -68,9 +68,9 @@ fn rotation_drift(term: &str) -> f64 {
     let mut rng = StdRng::seed_from_u64(0);
     let n = 400usize;
     let r_max = 3.0_f64;
-    let ua = Uniform::new(0.0, 2.0 * std::f64::consts::PI).unwrap();
-    let ur = Uniform::new(0.0, 1.0).unwrap();
-    let noise = Normal::new(0.0, 0.03).unwrap();
+    let ua = Uniform::new(0.0, 2.0 * std::f64::consts::PI).expect("valid distribution");
+    let ur = Uniform::new(0.0, 1.0).expect("valid distribution");
+    let noise = Normal::new(0.0, 0.03).expect("valid distribution");
     let mut pts = Vec::with_capacity(n);
     let mut y = Vec::with_capacity(n);
     for _ in 0..n {

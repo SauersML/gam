@@ -103,7 +103,7 @@ impl DataError {
     /// An empty field, in a source where that is an error rather than an absence.
     pub(crate) fn empty_cell(column: &str, row: usize) -> Self {
         Self::EmptyInput {
-            reason: format!("empty field at row {row}, column '{column}'"),
+            reason: format!("no value at row {row}, column '{column}'; fill it in or drop the row"),
         }
     }
 
@@ -262,7 +262,7 @@ impl DataError {
         similar.sort_unstable();
         let mut available: Vec<String> = col_map.keys().cloned().collect();
         available.sort_unstable_by_key(|header| col_map[header]);
-        let tsv_hint = available.len() == 1 && available[0].contains('\t');
+        let tsv_hint = available.len() == 1 && available[0].contains(['\t', ';']);
         Self::ColumnNotFound {
             name: name.to_string(),
             role: role.map(str::to_string),
@@ -317,37 +317,51 @@ impl fmt::Display for DataError {
                 available,
                 similar,
                 tsv_hint,
-            } => {
-                let label = match role {
-                    Some(r) => format!("{r} column '{name}'"),
-                    None => format!("column '{name}'"),
-                };
-                let tsv_suffix = if *tsv_hint {
-                    " — your file appears to be tab-separated; gam expects comma-separated CSV. \
-         Replace tabs with commas, or pre-convert with `tr '\\t' ',' < file.tsv > file.csv`."
-                } else {
-                    ""
-                };
-                if similar.is_empty() {
-                    write!(
-                        f,
-                        "{label} not found in data. Available columns: [{}]{tsv_suffix}",
-                        available.join(", ")
-                    )
-                } else {
-                    write!(
-                        f,
-                        "{label} not found in data. Did you mean one of [{}]? Full list: [{}]{tsv_suffix}",
-                        similar.join(", "),
-                        available.join(", ")
-                    )
-                }
-            }
+            } => f.write_str(&column_not_found_message(
+                name,
+                role.as_deref(),
+                available,
+                similar,
+                *tsv_hint,
+            )),
         }
     }
 }
 
 impl std::error::Error for DataError {}
+
+/// The message for a column that a formula or an option names and the table lacks.
+#[must_use]
+pub fn column_not_found_message(
+    name: &str,
+    role: Option<&str>,
+    available: &[String],
+    similar: &[String],
+    other_separator: bool,
+) -> String {
+    let role = role.map_or_else(String::new, |role| format!("{role} "));
+    let columns = available.join(", ");
+    let missing = format!("{role}column '{name}' not found in data");
+    if other_separator {
+        format!(
+            "{missing}. The file has one column, '{columns}': it seems to separate its fields \
+             with tabs or semicolons. Save it with commas"
+        )
+    } else if similar.is_empty() {
+        format!("{missing}. Available columns: [{columns}]")
+    } else {
+        format!(
+            "{missing}. Did you mean one of [{}]? Full list: [{columns}]",
+            similar.join(", ")
+        )
+    }
+}
+
+pub(crate) fn not_binary(row: usize, column: &str, value: f64) -> DataError {
+    DataError::SchemaMismatch {
+        reason: format!("column '{column}' holds only 0 and 1 in the training data, but row {row} has {value}"),
+    }
+}
 
 impl From<DataError> for String {
     fn from(err: DataError) -> String {

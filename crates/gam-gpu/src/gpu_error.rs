@@ -46,17 +46,10 @@ pub enum GpuError {
     /// fault of a present installation. A dependency with no candidate at all
     /// is the absence `GpuAbsence::RuntimeLibraryUnavailable` instead.
     RuntimeDependencyUnavailable { reason: String },
-    /// A required CUDA / cuBLAS / cuSOLVER / cuSPARSE symbol was missing
-    /// from a loaded library (i.e. `libloading::Library::get` returned an
-    /// error for a name we need).
-    DriverSymbolMissing { reason: String },
     /// A CUDA driver / cuSOLVER / cuSPARSE C API call returned a non-zero
     /// status code, or a `cudarc` safe wrapper (context bind, stream
     /// create, cuBLAS init, alloc, memcpy, gemm, synchronize) failed.
     DriverCallFailed { reason: String },
-    /// Runtime throughput calibration produced an unusable measurement
-    /// (non-positive elapsed time, non-finite GB/s or GFLOPS).
-    CalibrationFailed { reason: String },
     /// No device kernel exists for the requested GPU code path on this build.
     /// Device kernels are added opportunistically as accelerations; the absence
     /// of one is a permanently-possible, correctly-handled condition — not a
@@ -79,9 +72,7 @@ impl std::fmt::Display for GpuError {
             Self::DriverLibraryUnavailable { reason }
             | Self::DriverLibraryLoadFailed { reason }
             | Self::RuntimeDependencyUnavailable { reason }
-            | Self::DriverSymbolMissing { reason }
             | Self::DriverCallFailed { reason }
-            | Self::CalibrationFailed { reason }
             | Self::NoDeviceKernel { reason }
             | Self::RequiredDeviceUnavailable { reason } => f.write_str(reason),
         }

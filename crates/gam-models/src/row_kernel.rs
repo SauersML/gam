@@ -749,9 +749,9 @@ pub(crate) fn evaluate_every_row_into<const K: usize>(
 /// a value the accelerator arm can be compared against. Every other caller
 /// owns its slots already and goes through [`evaluate_every_row_into`]. The
 /// device row jet is compiled on Linux alone, so the race — and this
-/// function — have the same platform boundary as their consumer; the same gate
-/// the Stage 3.3 PIRLS dispatch wire carries. Without it `-D warnings` fails
-/// the windows-msvc and apple-darwin release builds on `dead_code`.
+/// function — have the same platform boundary as their consumer. Without it
+/// `-D warnings` fails the windows-msvc and apple-darwin release builds on
+/// `dead_code`.
 #[cfg(target_os = "linux")]
 pub(crate) fn evaluate_every_row<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
@@ -1007,7 +1007,7 @@ pub fn row_kernel_gradient<const K: usize>(
 /// adjoint action adds into coordinate `j`, in absolute value, so cancellation
 /// inside a row does not hide its rounding. The gradient's reduction folds each
 /// `ARROW_ROW_CHUNK` tile sequentially, adding up to `K` products per row into a
-/// coordinate, and then combines the tile partials in tile order, so its sequential
+/// coordinate, and then combines the tile partials in a fixed tree, so its sequential
 /// depth is at most `K · min(rows, ARROW_ROW_CHUNK) + tiles`.
 pub fn row_kernel_gradient_accumulation<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
