@@ -1421,8 +1421,8 @@ impl MultinomialFamily {
     /// penalty component emits ONE spec PER CLASS (`s = t·K + c`), so a `K = 3`
     /// model carries `3·n_penalties` coordinates, not `2·n_penalties`; the
     /// `K ≤ 2` arm emits one shared centered spec per component. Any policy
-    /// keyed on "how many ρ are there" — the exact-outer-curvature dimension
-    /// gate, a cost estimate, a box — must read THIS and not the per-block
+    /// keyed on "how many ρ are there" — a cost estimate, a box — and any
+    /// caller that sizes a ρ vector must read THIS and not the per-block
     /// count the pre-#1587 layout had, which is a different number for every
     /// `K > 2` model.
     ///
