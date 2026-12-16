@@ -6,6 +6,7 @@
 //! survival_marginal_slope_speed weibull   <n> <frame>       # gam#2979
 //! survival_marginal_slope_speed intercept <n> <frame>       # gam#2928
 //! survival_marginal_slope_speed surface   <n> <frame> <K>   # gam#3005
+//! survival_marginal_slope_speed rare      <n> <frame> <K>   # gam#3209
 //! survival_marginal_slope_speed stall     <n> <frame> <centers> # gam#979
 //! ```
 //!
@@ -13,7 +14,7 @@
 //! the score) or `auto` (the family's own choice).
 //!
 //! The solver's log goes to stderr with the elapsed seconds in front. Stdout
-//! carries one `FIT` line (wall time, criterion, log-likelihood) and one `beta`
+//! carries one `FIT` line (events, wall time, criterion, log-likelihood) and one `beta`
 //! line per coefficient block at full precision, so two builds compare with
 //! `diff`.
 
@@ -190,9 +191,21 @@ fn intercept(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
     })
 }
 
-/// gam#3005: Duchon surfaces over `pcs` coordinates on the index and on the
-/// slope, age scale, delayed entry, about four events per hundred rows.
-fn surface(n: usize, frame: Frame, pcs: usize) -> Result<Shape, Box<dyn Error>> {
+/// The baseline level and the entry ages of a `surface` frame.
+struct Cohort {
+    level: f64,
+    youngest: f64,
+    age_range: f64,
+}
+
+/// gam#3005: about four events per hundred rows over a wide range of ages.
+const COHORT: Cohort = Cohort { level: -9.6, youngest: 20.0, age_range: 45.0 };
+/// gam#3209: about one event per hundred rows, everybody between 60 and 74.
+const RARE_EVENTS: Cohort = Cohort { level: -10.65, youngest: 60.0, age_range: 14.0 };
+
+/// Duchon surfaces over `pcs` coordinates on the index and on the slope, age
+/// scale, delayed entry.
+fn surface(n: usize, frame: Frame, pcs: usize, cohort: Cohort) -> Result<Shape, Box<dyn Error>> {
     let mut state = 0x3005_0000_0001_u64;
     let mut headers = names(&["entry", "exit", "event", "z", "sex", "admin", "lookback"]);
     let pc_names: Vec<String> = (1..=pcs).map(|k| format!("PC{k}")).collect();
@@ -204,8 +217,8 @@ fn surface(n: usize, frame: Frame, pcs: usize) -> Result<Shape, Box<dyn Error>> 
         let admin = 2.0 + 8.0 * unit(&mut state);
         let lookback = 1.0 + 9.0 * unit(&mut state);
         let z = gauss(&mut state)?;
-        let entry = 20.0 + 45.0 * unit(&mut state);
-        let level = -9.6 + 0.15 * sex + 0.12 * pc[0] - 0.08 * (pc[1] * pc[1] - 1.0) + 0.01 * lookback;
+        let entry = cohort.youngest + cohort.age_range * unit(&mut state);
+        let level = cohort.level + 0.15 * sex + 0.12 * pc[0] - 0.08 * (pc[1] * pc[1] - 1.0) + 0.01 * lookback;
         let slope = 0.30 + 0.05 * pc[0].tanh();
         let time = event_time(level, 2.05, slope, z, entry, unit(&mut state))?;
         let censor = entry + admin;
@@ -275,7 +288,7 @@ fn stall(n: usize, frame: Frame, centers: usize) -> Result<Shape, Box<dyn Error>
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = "usage: survival_marginal_slope_speed \
-                 <weibull|intercept|surface|stall> <n> <closed|anchored|auto> [K|centers]";
+                 <weibull|intercept|surface|rare|stall> <n> <closed|anchored|auto> [K|centers]";
     let [shape, n, frame, rest @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
@@ -290,7 +303,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let built = match (shape.as_str(), width) {
         ("weibull", None) => weibull(n, frame)?,
         ("intercept", None) => intercept(n, frame)?,
-        ("surface", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs)?,
+        ("surface", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs, COHORT)?,
+        ("rare", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs, RARE_EVENTS)?,
         ("stall", Some(centers)) => stall(n, frame, centers)?,
         _ => return Err(usage.into()),
     };
@@ -301,7 +315,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     START.get_or_init(|| started);
     let outcome = fit_from_formula(&built.formula, &built.data, &built.config);
     let wall = started.elapsed().as_secs_f64();
-    let label = args.join(" ");
+    let event = built.data.headers.iter().position(|name| name == "event").ok_or("no event column")?;
+    let label = format!("{} events={}", args.join(" "), built.data.values.column(event).sum());
     match outcome {
         Ok(FitResult::SurvivalMarginalSlope(fit)) => {
             println!(
