@@ -300,24 +300,23 @@
   Near either rail a symmetric band puts all of its miss mass in one tail, and the clamp covers
   an endpoint the law never reaches. Each surface now inverts the law its mean already
   integrates, using the landed `central_response_interval` machinery:
-  - Marginal slope, exact anchored rule: `S = Φ(−η(q, b))` over the bivariate Gaussian
-    primaries, taken on `η` and mapped through `Φ(−·)`.
-  - Marginal slope, sigma-point rule: the image of the index's interval, with `η` for marginal
-    slope and `log H` for the transformation and Weibull families.
-  - Location-scale: the `(h, threshold, log σ)` law. Under a link wiggle it adds one standard
-    normal for the conditional wiggle contribution, so the band's law is exactly the nested one
-    the moments integrate. A cone-truncated fit's posterior is the joint rule's mixture
-    `Σ w_i N(A_i, B_i²)` of the row's index, one exactly resolved normal coordinate per node
-    (the wiggle's own, or `h`'s given `(threshold, log σ)`). Its band is that mixture's
-    quantiles, solved on the `f64` lattice and certified on the replicate lattices' spread of
-    the band levels.
+  - Marginal slope: `S = Φ(−η(q, b))` over the bivariate Gaussian primaries, taken on `η` and
+    mapped through `Φ(−·)`.
+  - Location-scale: the bivariate Gaussian law of `h − location` and `log σ`. The mean survival, its
+    standard error and the hazard integrate that law as far out as anything in it matters, so a
+    survival near zero is right relative to itself.
+  - Marginal slope with a wiggle, a warp or a deviation: the image of the index's interval. A cell
+    whose nodes are split between a rail and the interior is refused by name.
+  - A posterior cut by a monotone baseline's cone, and location-scale models with a wiggle: the
+    certified quantiles over the nodes of the coefficient law.
+  - Transformation and Weibull: the image of the normal interval of `log H`.
   - Competing risks: the survival, cumulative-hazard, hazard and overall-survival bands, over
     the joint normal law of every cause's `log H_k` and its rate.
 
   New entry points: `predict_survival_with_band` (fills `SurvivalPredictResult::survival_lower`
-  and `survival_upper`), `predict_survival_location_scale_band` and
-  `predict_competing_risks_with_band` (fills `CompetingRisksPredictResult::bands`). `gam predict
-  --uncertainty` and the Python competing-risks payload publish these bands.
+  and `survival_upper`) and `predict_competing_risks_with_band` (fills
+  `CompetingRisksPredictResult::bands`). `gam predict --uncertainty` and the Python competing-risks
+  payload publish these bands.
   `response_interval_from_mean_sd` and the pyffi `competing_risks_matrix_bounds` and
   `competing_risks_surface_bounds` are deleted.
 
@@ -326,13 +325,6 @@
   the coefficient posterior's own nodes: `CompetingRisksBands::cif_lower`/`cif_upper`, the Python
   `cif_lower`/`cif_upper` and the `failure_prob_*_lower`/`_upper` columns. `BandRefusal` and
   `cif_band_refusal` are gone, and the overall-survival band no longer stops at four causes.
-
-  `predict_survival`'s truncated-law rule gets the same mixture band. A location-scale cell uses
-  the row-law resolution above, over the flattened `(row, time)` input.
-
-  Also refused by name rather than approximated:
-  - A location-scale band on a time-wiggle model under the truncated law.
-  - A sigma-point cell whose nodes are split between a rail and the interior.
 
 - **Full-conformal predictions are reproducible: each test row's tie uniform is a fixed function
   of its position in the request** (#3338). The smoothed conformal p-value needs one uniform `U`
