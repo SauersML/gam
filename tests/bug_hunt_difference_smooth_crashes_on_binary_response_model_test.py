@@ -4,7 +4,7 @@
 response value is never used by the contrast. Before the fix the FFI filled the
 response column of its template rows with the mid-range value
 ``0.5 * (0 + 1) = 0.5``, which the binary schema validator rejected with
-``column 'y' is binary in schema but row 1 has value 0.5; expected 0 or 1`` for
+``column 'y' holds only 0 and 1 in the training data, but row 1 has 0.5`` for
 EVERY Bernoulli / binomial-logit model. The fix fills binary columns with a
 schema-valid ``0``.
 """
@@ -47,7 +47,7 @@ def test_difference_smooth_on_binary_response_model() -> None:
     out = model.difference_smooth(
         view="x", group="g", pairs=[("A", "B")], n=10
     )
-    assert len(out) == 10
+    assert len(out["x"]) == 10
     assert np.all(np.isfinite(out["diff"]))
     assert np.all(out["se"] >= 0)
     assert np.all(out["upper"] >= out["lower"])

@@ -520,16 +520,14 @@ pub struct BasisAdequacyResponse<'a> {
 
 /// The canonical exponential family a standard fit's likelihood is, when its
 /// row law is exactly that family's: binomial-logit and Poisson-log with no
-/// link wiggle and no latent coordinate (either makes the linear predictor a
-/// non-linear function of estimated parameters, and `Xᵀ(w∘y)` is then no longer
-/// sufficient).
+/// link wiggle (which makes the linear predictor a non-linear function of
+/// estimated parameters, and `Xᵀ(w∘y)` is then no longer sufficient).
 pub fn basis_adequacy_canonical_family(
     likelihood: &LikelihoodSpec,
     has_link_wiggle: bool,
-    has_latent_coordinate: bool,
 ) -> Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily> {
     use gam_terms::inference::basis_adequacy::CanonicalExponentialFamily;
-    if has_link_wiggle || has_latent_coordinate {
+    if has_link_wiggle {
         return None;
     }
     match (&likelihood.response, &likelihood.link) {
@@ -901,13 +899,11 @@ pub(crate) fn basis_adequacy_notes(rows: &[BasisAdequacyRow]) -> Vec<String> {
                 _ => String::new(),
             };
             format!(
-                "basis adequacy: smooth '{}' has {} coefficient columns ({} of them the \
-                 unpenalized null space{occupancy}), and the fit's residuals still carry \
-                 structure in its covariates that this basis cannot represent (lack-of-fit \
-                 p = {p_value:.3e} against {rank} higher-resolution directions). Refit with a \
-                 larger basis for this term and compare; the reported convergence certificate \
-                 covers the optimizer only, not the adequacy of the basis it converged on. \
-                 See gam#2774.",
+                "basis adequacy: smooth '{}' is too coarse. The residuals still have a pattern \
+                 in its variables that it cannot follow (lack-of-fit p = {p_value:.3e} against \
+                 {rank} finer directions). Refit with a larger basis (a larger k) for this term and \
+                 compare. The convergence certificate covers the optimizer only, not the basis. The \
+                 term has {} coefficient columns, {} of them unpenalized{occupancy}.",
                 row.name, row.basis_dim, row.nullspace_dim,
             )
         })

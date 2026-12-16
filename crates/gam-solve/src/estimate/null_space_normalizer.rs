@@ -1,16 +1,42 @@
-//! The one producer of a fit's Tierney-Kadane null-space normalizer metadata
-//! (`FitArtifacts::null_space_dim` and `FitArtifacts::null_space_logdet`, #2627).
+//! The Tierney-Kadane normalizer over a fit's penalty null space, which makes its criterion
+//! comparable with that of another model (#2627).
 //!
-//! [`crate::topology_selector::comparable_reml_score`] adds
-//! `½·log|H_null| − ½·q·log 2π` to a fit's raw criterion. Every route that
-//! publishes a `reml_score` calls this function where it forms its artifacts,
-//! so the normalizer's dimension and determinant come from one computation.
+//! [`null_space_normalizer_metadata`] is the one producer of its dimension and determinant
+//! (`FitArtifacts::null_space_dim` and `FitArtifacts::null_space_logdet`). Every route that
+//! publishes a `reml_score` calls it where it forms its artifacts.
 
 use crate::model_types::UnifiedFitResult;
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array2, s};
+
+/// A fit's REML/LAML criterion made comparable across models: the raw one plus
+/// `½·log|H_null| − ½·q·log 2π`.
+///
+/// Every surface that publishes a `reml_score` beside the raw criterion reads it
+/// here: the saved-model summary, `compare_models`, and the HTML report. A fit
+/// with no null-space metadata has no comparable criterion, and `Ok(None)` says
+/// so. Publishing its raw criterion under the comparable name would label a
+/// number without the normalizer as one with it; the raw criterion stays
+/// published as `raw_reml_score`.
+pub fn comparable_reml_score(
+    raw_reml_score: f64,
+    null_space_dim: Option<usize>,
+    null_space_logdet: Option<f64>,
+) -> Result<Option<f64>, String> {
+    let q = match null_space_dim {
+        None => return Ok(None),
+        Some(0) => return Ok(Some(raw_reml_score)),
+        Some(q) => q as f64,
+    };
+    match null_space_logdet {
+        Some(logdet) if logdet.is_finite() => Ok(Some(
+            raw_reml_score + (0.5 * logdet - 0.5 * q * std::f64::consts::TAU.ln()),
+        )),
+        _ => Err("the null-space normalizer needs a finite log-determinant".to_string()),
+    }
+}
 
 /// `(q, log|C'HC|)` over the raw penalty null space of one fit.
 ///
@@ -146,4 +172,25 @@ fn penalty_null_basis(penalties: &[BlockwisePenalty], p: usize) -> Result<Array2
     let (null_basis, _) = gam_linalg::faer_ndarray::rrqr_nullspace_basis(&penalty)
         .map_err(|err| format!("failed to compute penalty null-space basis: {err}"))?;
     Ok(null_basis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::comparable_reml_score;
+
+    #[test]
+    fn comparable_reml_score_without_null_space_metadata_is_absent_2627() {
+        assert_eq!(comparable_reml_score(51.973668, None, None), Ok(None));
+        assert_eq!(comparable_reml_score(51.973668, Some(0), None), Ok(Some(51.973668)));
+        assert!(comparable_reml_score(51.973668, Some(1), None).is_err());
+        let logdet = 200.0_f64.ln();
+        let comparable = comparable_reml_score(51.973668, Some(1), Some(logdet))
+            .expect("the normalizer evaluates with metadata")
+            .expect("a fit with metadata has a comparable criterion");
+        let expected = 51.973668 - 0.5 * (2.0 * std::f64::consts::PI).ln() + 0.5 * logdet;
+        assert!(
+            (comparable - expected).abs() < 1e-12,
+            "comparable criterion {comparable} should be {expected}"
+        );
+    }
 }

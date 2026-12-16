@@ -8,9 +8,7 @@ use super::*;
 ///
 /// This is structured L¹ on group L² norms: per-element L¹ can zero isolated
 /// coefficients, ARD applies per-axis L² precision, while block sparsity
-/// zeroes whole semantic axis groups together. It pairs directly with
-/// `LatentIdMode::AuxPriorDimSelection` when the auxiliary prior supplies
-/// class-specific active group subsets.
+/// zeroes whole semantic axis groups together.
 #[derive(Debug, Clone)]
 pub struct BlockSparsityPenalty {
     pub target: PsiSlice,
