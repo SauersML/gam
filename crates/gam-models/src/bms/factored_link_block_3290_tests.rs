@@ -1,9 +1,9 @@
 //! gam#3290: an empirical-law FLEX row's derivatives are summed over its nodes
 //! in span-local powers (`flex_row`) instead of carrying the row program's dense
-//! `r`-wide jets. The dense jets stay here as the oracle: at two link widths, on
-//! a row with both deviation blocks active, the production contractions match the
-//! dense row program contracted along the same directions from the same intercept
-//! root.
+//! `r`-wide jets. The dense jets stay here as the oracle: at two link widths and
+//! two slopes, on a row with both deviation blocks active, the production
+//! contractions match the dense row program contracted along the same directions
+//! from the same intercept root.
 //!
 //! Ban-scanner-safe: a bare `#[cfg(test)] mod factored_link_block_3290_tests;`
 //! in `bms/mod.rs` with the allowed `*_tests` name.
@@ -103,10 +103,11 @@ pub(super) fn grid() -> EmpiricalZGrid {
 }
 
 /// A one-row global-empirical FLEX family with a score warp and a link
-/// deviation of `link_internal_knots` internal knots, at a fitted state whose
-/// deviation coefficients are all nonzero.
+/// deviation of `link_internal_knots` internal knots, at the slope `slope` and a
+/// state whose deviation coefficients are all nonzero.
 pub(super) fn empirical_flex_fixture(
     link_internal_knots: usize,
+    slope: f64,
 ) -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
     let score_seed = Array1::linspace(-2.0, 2.0, 8);
     let link_seed = Array1::linspace(-1.8, 1.8, 8);
@@ -149,7 +150,7 @@ pub(super) fn empirical_flex_fixture(
         outer_start_levels: None,
     };
     let marginal_beta = Array1::from_vec(vec![0.18]);
-    let slope_beta = Array1::from_vec(vec![0.32]);
+    let slope_beta = Array1::from_vec(vec![slope]);
     let score_beta =
         Array1::from_shape_fn(score.runtime.basis_dim(), |index| 0.015 * (index as f64 + 1.0));
     let link_beta =
@@ -175,6 +176,11 @@ pub(super) fn empirical_flex_fixture(
     (family, states)
 }
 
+/// The slopes of the comparisons: at the first the row's nodes stay inside the
+/// link deviation's support, at the second the index falls along the score and the
+/// outer nodes lie past both ends of the support.
+pub(super) const SLOPES: [f64; 2] = [0.32, -1.4];
+
 /// The production and dense contractions of one fixture row: the third along
 /// `u`, and the ordered fourth along `(u, v)`, with the time each route took.
 struct RowContractions {
@@ -187,9 +193,9 @@ struct RowContractions {
     order_two_and_trace: [std::time::Duration; 2],
 }
 
-fn row_contractions(link_internal_knots: usize, repetitions: usize) -> RowContractions {
+fn row_contractions(link_internal_knots: usize, slope: f64, repetitions: usize) -> RowContractions {
     let row = 0usize;
-    let (family, states) = empirical_flex_fixture(link_internal_knots);
+    let (family, states) = empirical_flex_fixture(link_internal_knots, slope);
     let cache = family
         .build_exact_eval_cache(&states)
         .expect("empirical FLEX exact cache");
@@ -202,6 +208,19 @@ fn row_contractions(link_internal_knots: usize, repetitions: usize) -> RowContra
         .training_row_grid(row)
         .expect("row grid")
         .expect("global-empirical fixture reads its grid");
+    let (left, right) = family
+        .link_dev
+        .as_ref()
+        .expect("active link deviation")
+        .support_interval()
+        .expect("link support");
+    let index = |z: f64| row_ctx.intercept + slope * z;
+    let ends = [grid.nodes[0], grid.nodes[grid.nodes.len() - 1]].map(index);
+    if slope < 0.0 {
+        assert!(ends[0] > right && ends[1] < left, "{ends:?} against {left}..{right}");
+    } else {
+        assert!(ends[0] > left && ends[1] < right, "{ends:?} against {left}..{right}");
+    }
 
     // Two distinct directions through every primary, so the q, slope, score
     // and link blocks all cross in both contractions.
@@ -299,7 +318,7 @@ fn row_contractions(link_internal_knots: usize, repetitions: usize) -> RowContra
     }
 }
 
-/// Both routes sum the same grid's contributions node by node, the cell route
+/// Both routes sum the same grid's contributions node by node, production
 /// with at most [`EMPIRICAL_NODE_TERM_OPERATIONS`] rounded operations per node
 /// term, then one `r`-wide implicit and observed finalizer each. The band is
 /// Wilkinson's factor over that accumulation, `G·K + r²` rounded operations,
@@ -313,19 +332,19 @@ fn assert_matches_dense(label: &str, production: &Array2<f64>, dense: &Array2<f6
     for ((index, &got), &want) in production.indexed_iter().zip(dense.iter()) {
         assert!(
             got.is_finite() && (got - want).abs() <= band,
-            "{label} {index:?}: cells {got:+.17e} vs dense {want:+.17e} (band {band:e})"
+            "{label} {index:?}: production {got:+.17e} vs dense {want:+.17e} (band {band:e})"
         );
         worst = worst.max((got - want).abs());
     }
-    eprintln!("gam#3290 {label}: max |cells − dense| = {worst:e}, relative {:e}", worst / scale);
+    eprintln!("gam#3290 {label}: max |production − dense| = {worst:e}, relative {:e}", worst / scale);
 }
 
 #[test]
-fn empirical_cell_contractions_match_the_dense_row_program_3290() {
+fn empirical_row_contractions_match_the_dense_row_program_3290() {
     let grid_nodes = grid().nodes.len();
-    for link_internal_knots in [2usize, 4] {
-        let result = row_contractions(link_internal_knots, 1);
-        let label = format!("r={} link width={}", result.r, result.link_width);
+    for (link_internal_knots, slope) in [2usize, 4].into_iter().flat_map(|k| SLOPES.map(|s| (k, s))) {
+        let result = row_contractions(link_internal_knots, slope, 1);
+        let label = format!("r={} link width={} slope={slope}", result.r, result.link_width);
         assert_matches_dense(
             &format!("{label} third"),
             &result.third[0],
@@ -346,8 +365,14 @@ fn empirical_cell_contractions_match_the_dense_row_program_3290() {
 /// is the same matrix.
 #[test]
 fn empirical_fourth_trace_matches_the_dense_row_program_3290() {
+    for slope in SLOPES {
+        check_fourth_trace(slope);
+    }
+}
+
+fn check_fourth_trace(slope: f64) {
     let (row, rank) = (0usize, 3usize);
-    let (family, states) = empirical_flex_fixture(4);
+    let (family, states) = empirical_flex_fixture(4, slope);
     let cache = family
         .build_exact_eval_cache(&states)
         .expect("empirical FLEX exact cache");
@@ -389,10 +414,10 @@ fn empirical_fourth_trace_matches_the_dense_row_program_3290() {
         .into_iter()
         .reduce(|sum, fourth| sum + fourth)
         .expect("a nonempty root");
-    assert_matches_dense("fourth trace", &traced, &dense, rank * grid.nodes.len());
+    assert_matches_dense(&format!("fourth trace slope={slope}"), &traced, &dense, rank * grid.nodes.len());
 }
 
-/// The per-contraction cost record for gam#3290: the cell route and the dense
+/// The per-contraction cost record for gam#3290: production and the dense
 /// row program from the issue's link width (`internal_knots = 2`) past the
 /// eight-knot default, one row, the median of nine warm calls per route, the
 /// dense one including the row-program compile its callers paid per
@@ -400,14 +425,14 @@ fn empirical_fourth_trace_matches_the_dense_row_program_3290() {
 /// a shared runner is not asserted here; the acceptance measurement is the
 /// #3011 fit's per-evaluation wall on its own hardware.
 #[test]
-fn zz_measure_3290_cell_and_dense_contraction_cost() {
+fn zz_measure_3290_production_and_dense_contraction_cost() {
     for link_internal_knots in [0usize, 2, 4, 8, 16] {
-        let result = row_contractions(link_internal_knots, 201);
+        let result = row_contractions(link_internal_knots, SLOPES[0], 201);
         let [order_two, trace] = result.order_two_and_trace;
         let [[third, dense_third], [fourth, dense_fourth]] = result.elapsed;
         eprintln!(
-            "gam#3290 cost r={} link width={}: order two {order_two:?} trace {trace:?}; third cells {third:?} dense {dense_third:?}; \
-             fourth cells {fourth:?} dense {dense_fourth:?}",
+            "gam#3290 cost r={} link width={}: order two {order_two:?} trace {trace:?}; third {third:?} dense {dense_third:?}; \
+             fourth {fourth:?} dense {dense_fourth:?}",
             result.r, result.link_width
         );
     }
