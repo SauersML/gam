@@ -264,10 +264,11 @@
   An empty label among the records of a prediction is a level the fit never saw, as it already is
   in a file.
 
-- **Yes/no fits take about a quarter to a third of the time** (gam#4595). Measured with one thread
-  and one run each: three data sets of 3,000 rows with one smooth went from 28.2 to 9.4 s, from
-  36.3 to 10.2 s and from 111.6 to 29.5 s, and a probit fit of 200,000 rows with three smooths went
-  from 4,177 to 1,106 s. Basis sizes are the same, and predictions differ only by rounding.
+- **Yes/no fits take about a quarter to a third of the time** (gam#4595). Measured on one
+  machine with one thread, old and new in turn: three data sets of 3,000 rows with one smooth went
+  from 28.2 to 9.4 s, from 36.3 to 10.2 s and from 111.6 to 29.5 s, and a second round agreed within
+  4 %. A probit fit of 200,000 rows with three smooths, run once each, went from 4,177 to 1,106 s.
+  Basis sizes are the same, and predictions differ only by rounding.
 
 - **A grouped binomial row no longer stops a fit when its fitted mean equals the observed share.**
   With a link other than logit, that row's deviance, which is zero there, could round below zero,
