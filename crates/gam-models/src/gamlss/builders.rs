@@ -2679,8 +2679,7 @@ pub(crate) fn fit_binomial_mean_wiggle(
             stopped = "a step damped by the multiplier just measured did not contract the residual";
             break;
         }
-        damped_by_fresh_multiplier =
-            advance_kind == FrozenIndexAdvance::Relaxed && dominant_multiplier.is_finite();
+        damped_by_fresh_multiplier = history_reset && dominant_multiplier.is_finite();
         log::debug!(
             "[WIGGLE-OUTER] #2748 pass {passes}: advance={advance_kind} |residual|={:.6e} \
              history_reset={history_reset}",
