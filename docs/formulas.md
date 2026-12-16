@@ -416,9 +416,13 @@ The basis dimension is `k = internal_knots + degree + 1`. Setting `k=` or
 and `knots` is an error. A declared `domain=` also fixes the size, and a
 Python smooth override (`smooths=`) keeps its size. The cyclic default
 (`b` functions become `2b` on the same period), the factor-smooth marginal
-(`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, each
-knot interval split once, unless a `domain=` or `knot_placement=` is given)
-and the harmonic `sphere` degree grow by the same loop. Thin-plate, Duchon,
+(`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, unless a
+`domain=` or `knot_placement=` is given) and the harmonic `sphere` degree grow
+by the same loop. A tensor product splits the knot intervals of one margin at
+a time, so a surface that is rough along `z` only gets a fine basis along `z`
+only. It tries all margins together when no margin helps alone and the
+[basis check](diagnostics.md#basis_check-is-the-basis-big-enough) still finds
+structure in the residuals, as it does for a ridge across both covariates. Thin-plate, Duchon,
 `curv`, `mjs` and Wahba `sphere` smooths with automatic centers in at most
 three dimensions (farthest-point placement) grow their center count, also
 inside `by=`. These do not grow: an explicit `k`/`knots`, a `by=` smooth of
