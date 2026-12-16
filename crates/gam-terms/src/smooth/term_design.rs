@@ -2025,7 +2025,7 @@ fn design_cross_relative_residual(
 ///
 /// The value design stacks the block and the derivative design differentiates it in this
 /// order, so a row of the correction means the same column in both.
-fn parametric_products(
+pub(super) fn parametric_products(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
 ) -> Vec<Vec<usize>> {

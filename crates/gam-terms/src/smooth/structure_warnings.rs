@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use super::structure_analysis::{
     SmoothStructureAnalysis, analyze_smooth_ownership, smooth_term_feature_cols,
 };
+use super::term_design::parametric_products;
 use super::{SmoothBasisSpec, TermCollectionSpec};
 
 fn feature_name(headers: &[String], col: usize) -> String {
@@ -62,45 +63,30 @@ fn collect_spatial_smooth_usage_warnings(
         .collect()
 }
 
-/// A feature carried by both a smooth and an explicit linear term, which makes
-/// the fit residualize the smooth against that column.
+/// A function of a smooth's variables that a linear term has too, such as `x` beside
+/// `s(x)`: the smooth leaves it to that term.
 fn collect_linear_smooth_overlap_warnings(
     spec: &TermCollectionSpec,
     headers: &[String],
     label: &str,
 ) -> Vec<String> {
-    let linear_by_col = spec
-        .linear_terms
-        .iter()
-        .map(|term| (term.feature_col, term.name.as_str()))
-        .collect::<BTreeMap<_, _>>();
     let mut warnings = Vec::new();
     for smooth in &spec.smooth_terms {
-        let overlaps = smooth_term_feature_cols(smooth)
-            .into_iter()
-            .filter_map(|col| {
-                linear_by_col.get(&col).map(|linear_name| {
-                    (feature_name(headers, col), (*linear_name).to_string())
-                })
+        let shared: Vec<String> = parametric_products(&spec.linear_terms, smooth)
+            .iter()
+            .map(|cols| {
+                let names: Vec<_> = cols.iter().map(|&col| feature_name(headers, col)).collect();
+                format!("`{}`", names.join(":"))
             })
-            .collect::<Vec<_>>();
-        if overlaps.is_empty() {
-            continue;
+            .collect();
+        if !shared.is_empty() {
+            warnings.push(format!(
+                "{label}: `{}` leaves {} to the linear terms, which have it too, so the smooth \
+                 is only the rest of the effect of its variables",
+                smooth.name,
+                shared.join(" and ")
+            ));
         }
-        let overlap_features = overlaps
-            .iter()
-            .map(|(feature, _)| feature.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let linear_terms = overlaps
-            .iter()
-            .map(|(_, linear_name)| format!("linear({linear_name})"))
-            .collect::<Vec<_>>()
-            .join(" + ");
-        warnings.push(format!(
-            "{label}: feature(s) [{overlap_features}] appear both in smooth term `{}` and explicit linear term(s) `{linear_terms}`. The fit now residualizes the smooth against the intercept and those overlapping linear columns, so the smooth contributes only the nonlinear remainder on those variables. This changes the term decomposition and interpretation.",
-            smooth.name
-        ));
     }
     warnings
 }

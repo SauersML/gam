@@ -46,6 +46,10 @@
   refused with the name to use. An empty entry in the list of any option, as in
   `domain=[0,,1]`, is refused instead of dropped.
 
+- **`s(x) + x:z` keeps the straight line in `x`.** The smooth gave it up as if the formula had an `x`
+  term, and no term had it; `s(x) + z:x` was right. A smooth leaves to the linear terms exactly the
+  products of its own variables that they carry, and the note about it names them.
+
 - **Smooths wrap where the formula says.** `duchon(x, periodic=true, period=2*pi)` wrapped at the
   observed range and ignored the period, and `te(x, z, bs='cyclic')` left both margins open unless
   it was written `bs=c('cyclic', 'cyclic')`. Both now wrap.

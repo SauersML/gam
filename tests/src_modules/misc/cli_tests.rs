@@ -4281,11 +4281,12 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
     let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
 
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("feature(s) [pc1]"));
-    assert!(warnings[0].contains("duchon(pc1, pc2, pc3)"));
-    assert!(warnings[0].contains("linear(pc1)"));
-    assert!(warnings[0].contains("residualizes the smooth against the intercept"));
-    assert!(warnings[0].contains("nonlinear remainder"));
+    assert!(warnings[0].contains("`duchon(pc1, pc2, pc3)` leaves `pc1` to the linear terms"));
+
+    // `pc1:x` is no function of the smooth's variables, so nothing is shared.
+    let mut interaction = spec;
+    interaction.linear_terms[0].feature_cols = vec![0, 3];
+    assert!(collect_smooth_structure_warnings(&interaction, &headers, "model").is_empty());
 }
 
 #[test]
