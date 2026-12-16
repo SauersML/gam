@@ -9,11 +9,15 @@
 
 use crate::inference::model::{
     ColumnKindTag, FittedModel, FittedModelPayload, PredictModelClass, SavedDeploymentExtension,
-    SchemaColumn,
+    SchemaColumn, saved_lambdas_index_rebuilt_layout,
 };
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
 use gam_solve::model_types::PosteriorCenter;
-use ndarray::{Array1, Array2, ArrayView2};
+use gam_terms::smooth::{
+    FactorSmoothFlavour, SmoothBasisSpec, build_term_collection_design,
+    factor_smooth_marginal_center,
+};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -135,8 +139,9 @@ impl FittedModel {
 
     /// The variance of `η` that the rows of `data` carry beyond that of the coefficients, `None`
     /// where no row does: what the measure-jet terms cannot know away from their support, and the
-    /// effect of a `group()` level that training never saw. Such a level is a draw `N(0, σ_b²)`
-    /// from the fitted variance between groups, as [`FittedModel::extend_with_group`] has it.
+    /// effects of a `group(g)` or `s(x, g, bs="re")` level that training never saw. Such an effect
+    /// is a draw `N(0, σ_b²)` from the fitted variance between groups, as
+    /// [`FittedModel::extend_with_group`] has it.
     ///
     /// `data` are the raw rows: clipped to the training ranges they no longer show how far out they
     /// lie. A model that is not `Standard`, bends its link or obeys inequality constraints gets
@@ -170,7 +175,10 @@ impl FittedModel {
         let (Some(saved), Some(fit)) = (&self.resolved_termspec, &self.fit_result) else {
             return Ok(None);
         };
-        if !saved.random_effect_terms.iter().any(|term| term.lenient_unseen) {
+        let by_group = |basis: &SmoothBasisSpec| matches!(basis, SmoothBasisSpec::FactorSmooth { .. });
+        if !saved.random_effect_terms.iter().any(|term| term.lenient_unseen)
+            && !saved.smooth_terms.iter().any(|term| by_group(&term.basis))
+        {
             return Ok(None);
         }
         let spec = crate::survival::predict::resolve_termspec_for_prediction(
@@ -190,15 +198,8 @@ impl FittedModel {
                 .iter()
                 .filter(|extension| extension.term == term.name)
                 .map(|extension| extension.level_bits);
-            let canonical = |bits: u64| gam_data::canonical_level_bits(f64::from_bits(bits));
-            let known: HashSet<u64> = frozen.iter().copied().chain(added).map(canonical).collect();
-            let unseen: Vec<usize> = data
-                .column(term.feature_col)
-                .iter()
-                .enumerate()
-                .filter(|(_, level)| !known.contains(&gam_data::canonical_level_bits(**level)))
-                .map(|(row, _)| row)
-                .collect();
+            let known = frozen.iter().copied().chain(added);
+            let unseen = rows_outside(data.column(term.feature_col), known);
             if unseen.is_empty() {
                 continue;
             }
@@ -209,8 +210,53 @@ impl FittedModel {
                 total[row] += variance;
             }
         }
+        for (index, term) in spec.smooth_terms.iter().enumerate() {
+            let SmoothBasisSpec::FactorSmooth { spec: slopes } = &term.basis else {
+                continue;
+            };
+            let (FactorSmoothFlavour::Re, Some(frozen)) =
+                (&slopes.flavour, &slopes.group_frozen_levels)
+            else {
+                continue;
+            };
+            let unseen = rows_outside(data.column(slopes.group_col), frozen.iter().copied());
+            if unseen.is_empty() {
+                continue;
+            }
+            // A level's columns are `[1, x - c]` with one ridge each. One row replays the scales of
+            // the ridges.
+            let context = "variance of an unseen group";
+            let design = build_term_collection_design(data.slice(s![0..1, ..]), &spec)
+                .map_err(|error| format!("{context}: {error}"))?;
+            saved_lambdas_index_rebuilt_layout(&spec, design.penalties.len(), fit, context)
+                .map_err(|error| error.to_string())?;
+            let center = factor_smooth_marginal_center(&design.smooth.terms[index].metadata);
+            let mut variances = [0.0; 2];
+            for info in &design.penaltyinfo {
+                if info.termname.as_ref() == Some(&term.name) {
+                    variances[info.penalty.original_index] = info.penalty.normalization_scale
+                        * fitted_level_variance(fit, info.global_index, &term.name)?;
+                }
+            }
+            let total = total.get_or_insert_with(|| Array1::zeros(data.nrows()));
+            for row in unseen {
+                let x = data[[row, slopes.continuous_cols[0]]] - center;
+                total[row] += variances[0] + x * x * variances[1];
+            }
+        }
         Ok(total)
     }
+}
+
+/// The rows of a grouping column that hold none of the `levels`, given by their bits.
+fn rows_outside(column: ArrayView1<'_, f64>, levels: impl Iterator<Item = u64>) -> Vec<usize> {
+    let known: HashSet<u64> = levels
+        .map(|bits| gam_data::canonical_level_bits(f64::from_bits(bits)))
+        .collect();
+    let rows = column.iter().enumerate();
+    rows.filter(|(_, level)| !known.contains(&gam_data::canonical_level_bits(**level)))
+        .map(|(row, _)| row)
+        .collect()
 }
 
 fn extend_model_with_random_effect_level(
