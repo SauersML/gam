@@ -28,13 +28,13 @@ pub(super) enum FlatTail {
     Settled,
     /// The criterion does not fall along the coordinates that walked.
     Minimum,
-    /// The lowest state on the way; its value is lower than the point's own by more than the
-    /// dominance band.
+    /// The lowest state on either way; its value is lower than the point's own by more than
+    /// the dominance band.
     Falls { rho: Array1<f64>, value: f64 },
 }
 
 /// Walk the smoothing parameters of `result` that show no minimum there, all of them or
-/// those in `among`: first each the way its slope falls, then each the other way.
+/// those in `among`: each the way its slope falls, and each the other way.
 ///
 /// A coordinate walks when neither its slope that way nor its curvature raises the criterion
 /// by more than the dominance band `b` ([`outer_dominance_band`]) over one e-fold of `λ_k`,
@@ -42,9 +42,10 @@ pub(super) enum FlatTail {
 /// search reaches by itself however steep the slope is (#2454). All of them move together
 /// and each is judged by its own slope, so the number of evaluations does not grow with
 /// their number. One leaves once the criterion rises by more than `b` per e-fold, or at the
-/// end of its interval; the next trial has it back where it was. Once the criterion has
-/// fallen, the walk goes on for as long as it keeps falling, so a search can start near the
-/// lower basin.
+/// end of its interval; the next trial has it back where it was. The walk ends when all have
+/// left, not where the criterion stops falling: a coordinate that gains a little at once must
+/// not hide another that falls by hundreds further out. The lowest state of both ways is where
+/// a search can start near the lower basin.
 ///
 /// Every term of the criterion is a transition in `ρ_k` whose slope grows at most like `e^s`
 /// over `s` e-folds. The largest slope `g` among the walking coordinates is therefore below
@@ -66,7 +67,8 @@ pub(super) fn walk_tails(
     let (lower, upper) = outer_model_domain_bounds_template(config, rho.len());
     let level = outer_dominance_band(config, value, value);
     let rounding = outer_value_agreement_bound(value, value);
-    let mut outcome = FlatTail::Settled;
+    let mut walked = false;
+    let mut lowest: Option<(Array1<f64>, f64)> = None;
     for downhill in [-1.0, 1.0] {
         let mut walking: Vec<(usize, f64)> = (0..obj.capability().theta_layout().rho_dim())
             .filter(|k| among.is_none_or(|among| among.contains(k)))
@@ -80,9 +82,8 @@ pub(super) fn walk_tails(
             .collect();
         let mut slopes = gradient.clone();
         let mut reach = 0.0;
-        let mut lowest: Option<(Array1<f64>, f64)> = None;
         while !walking.is_empty() {
-            outcome = FlatTail::Minimum;
+            walked = true;
             let steepest = walking.iter().map(|&(k, _)| slopes[k].abs()).fold(rounding, f64::max);
             reach += (0.5 * level.ln() - steepest.min(level).ln()).max(1.0);
             let mut trial = rho.clone();
@@ -100,6 +101,11 @@ pub(super) fn walk_tails(
                     break;
                 }
             };
+            log::debug!(
+                "[CERTIFICATE] {context}: {reach:.1} e-folds along {walking:?} the criterion \
+                 changes by {:.6e}",
+                eval.cost - value
+            );
             slopes = eval.gradient;
             walking.retain(|&(k, way)| {
                 trial[k] > lower[k] && trial[k] < upper[k] && way * slopes[k] <= level
@@ -107,15 +113,14 @@ pub(super) fn walk_tails(
             let floor = lowest.as_ref().map_or(value, |(_, lowest)| *lowest);
             if floor - eval.cost > outer_dominance_band(config, floor, eval.cost) {
                 lowest = Some((trial, eval.cost));
-            } else if lowest.is_some() {
-                break;
             }
         }
-        if let Some((rho, value)) = lowest {
-            return Ok(FlatTail::Falls { rho, value });
-        }
     }
-    Ok(outcome)
+    Ok(match lowest {
+        Some((rho, value)) => FlatTail::Falls { rho, value },
+        None if walked => FlatTail::Minimum,
+        None => FlatTail::Settled,
+    })
 }
 
 #[cfg(test)]

@@ -1,10 +1,11 @@
 // Child module of `rho_optimizer::flat_tail` (see the `#[path]` declaration there).
 #![cfg(test)]
 
+use super::{FlatTail, walk_tails};
 use crate::estimate::EstimationError;
 use crate::rho_optimizer::{
     CertifiedOuterResult, DeclaredHessianForm, Derivative, EfsEval, HessianValue, OuterEval,
-    OuterProblem,
+    OuterEvalOrder, OuterObjective, OuterProblem, OuterResult, plan,
 };
 use ndarray::{Array1, array};
 
@@ -21,13 +22,14 @@ fn contrast(rho: f64, estimate_sq: f64, variance: f64) -> (f64, f64, f64) {
     (value, -prior * slope, prior * slope + prior * prior * bend)
 }
 
-/// Search the sum of `contrasts` (`θ̂²` and `s²` of each) on `rows` observations from
-/// `start`, and return the outcome with the number of derivative evaluations.
-fn search(
+/// Hand `run` the sum of `contrasts` (`θ̂²` and `s²` of each) on `rows` observations, started
+/// from `start`, and return its answer with the number of derivative evaluations.
+fn on_contrasts<R>(
     contrasts: Vec<(f64, f64)>,
     rows: usize,
     start: Array1<f64>,
-) -> (Result<CertifiedOuterResult, EstimationError>, usize) {
+    run: impl FnOnce(&OuterProblem, &mut dyn OuterObjective) -> R,
+) -> (R, usize) {
     let dim = contrasts.len();
     let problem = OuterProblem::new(dim)
         .with_gradient(Derivative::Analytic)
@@ -62,8 +64,19 @@ fn search(
         None::<fn(&mut usize)>,
         None::<fn(&mut usize, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
-    let outcome = problem.run_certified(&mut obj, "penalized contrast");
-    (outcome, obj.state)
+    let answer = run(&problem, &mut obj);
+    (answer, obj.state)
+}
+
+/// Search the same criterion from `start` to a certified point.
+fn search(
+    contrasts: Vec<(f64, f64)>,
+    rows: usize,
+    start: Array1<f64>,
+) -> (Result<CertifiedOuterResult, EstimationError>, usize) {
+    on_contrasts(contrasts, rows, start, |problem, obj| {
+        problem.run_certified(obj, "penalized contrast")
+    })
 }
 
 /// The data contradict the penalty (`θ̂²/s² = 4000`), and the search starts where the penalty
@@ -128,5 +141,40 @@ fn a_level_tail_the_criterion_rises_from_stays_an_optimum() {
         found.rho()[0] > 15.0 && (found.rho()[1] - minimum).abs() < 1.0e-2,
         "found rho={:?}, the second minimum at {minimum}",
         found.rho()
+    );
+}
+
+/// Two coordinates on their tails at once. The first gains `6·10⁻⁵` by going on outwards (its
+/// contrast is within its noise), more than the criterion resolves (`4·10⁻⁵`), and all of it
+/// in the first trial. The second falls by 2000, but shows nothing for the first fifteen
+/// e-folds. One look has to find the large fall: the small gain must not end it.
+#[test]
+fn a_small_gain_on_one_tail_does_not_hide_a_large_one_on_another() {
+    let start = array![15.3, 28.0];
+    let (found, _) = on_contrasts(
+        vec![(5.0e-4, 1.0e-3), (4.0e5, 100.0)],
+        100_000,
+        start.clone(),
+        |problem, obj| {
+            let at_start = obj
+                .eval_with_order(&start, OuterEvalOrder::ValueGradientHessian)
+                .expect("the start evaluates");
+            let plan = plan(&obj.capability());
+            let mut point = OuterResult::new(start.clone(), at_start.cost, 0, true, plan);
+            point.final_hessian = at_start.hessian.materialize_dense().expect("a dense Hessian");
+            point.record_measurement_at_rho(at_start.cost, at_start.gradient);
+            let walk = walk_tails(obj, &problem.config(), "two tails", &point, None)
+                .expect("no evaluation fails");
+            (walk, at_start.cost)
+        },
+    );
+    let (FlatTail::Falls { rho, value }, at_start) = found else {
+        panic!("the criterion falls from this point");
+    };
+    let minimum = -(4.0e5_f64 - 100.0).ln();
+    assert!(
+        at_start - value > 1900.0 && (rho[1] - minimum).abs() < 6.0,
+        "lowest state rho={rho:?}, {} below the start; the second minimum is at {minimum}",
+        at_start - value,
     );
 }
