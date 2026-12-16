@@ -127,8 +127,8 @@ const TRIALS: usize = 40;
 fn inventory() -> Vec<(&'static str, ManifoldSpec)> {
     use ManifoldSpec::*;
     vec![
-        ("Euclidean(3)", Euclidean(3)),
-        ("Euclidean(0)", Euclidean(0)),
+        ("Euclidean(3)", Euclidean { dim: 3 }),
+        ("Euclidean(0)", Euclidean { dim: 0 }),
         ("Circle", Circle),
         ("Sphere(0)", Sphere { intrinsic_dim: 0 }),
         ("Sphere(1)", Sphere { intrinsic_dim: 1 }),
@@ -151,11 +151,13 @@ fn inventory() -> Vec<(&'static str, ManifoldSpec)> {
         ("Spd(2)", Spd { n: 2 }),
         ("Spd(3)", Spd { n: 3 }),
         ("Spd(5)", Spd { n: 5 }),
-        ("Product[]", Product(vec![])),
-        ("Product[Circle,E2]", Product(vec![Circle, Euclidean(2)])),
+        ("Hyperbolic(1)", Poincare { dim: 1, curvature: -1.0 }),
+        ("Hyperbolic(3)", Poincare { dim: 3, curvature: -0.4 }),
+        ("Product[]", Product { parts: vec![] }),
+        ("Product[Circle,E2]", Product { parts: vec![Circle, Euclidean { dim: 2 }] }),
         (
             "Product[S2,Spd2]",
-            Product(vec![Sphere { intrinsic_dim: 2 }, Spd { n: 2 }]),
+            Product { parts: vec![Sphere { intrinsic_dim: 2 }, Spd { n: 2 }] },
         ),
     ]
 }
@@ -168,21 +170,28 @@ fn inventory() -> Vec<(&'static str, ManifoldSpec)> {
 /// future manifold from inheriting the trait's flat defaults unnoticed.
 fn variant_name(spec: &ManifoldSpec) -> &'static str {
     match spec {
-        ManifoldSpec::Euclidean(_) => "Euclidean",
+        ManifoldSpec::Euclidean { .. } => "Euclidean",
         ManifoldSpec::Circle => "Circle",
         ManifoldSpec::Sphere { .. } => "Sphere",
         ManifoldSpec::Torus { .. } => "Torus",
         ManifoldSpec::Grassmann { .. } => "Grassmann",
         ManifoldSpec::Stiefel { .. } => "Stiefel",
         ManifoldSpec::Spd { .. } => "Spd",
-        ManifoldSpec::Product(_) => "Product",
+        ManifoldSpec::Poincare { .. } => "Poincare",
+        ManifoldSpec::Product { .. } => "Product",
     }
 }
 
 /// Draw a point of `spec`, in the ambient coordinates its manifold expects.
 fn random_point(spec: &ManifoldSpec, rng: &mut Rng) -> Array1<f64> {
     match spec {
-        ManifoldSpec::Euclidean(dim) => rng.gaussian_vec(*dim),
+        ManifoldSpec::Euclidean { dim } => rng.gaussian_vec(*dim),
+        ManifoldSpec::Poincare { dim, curvature } => {
+            let v = rng.gaussian_vec(*dim);
+            let radius = 0.7 * rng.uniform() / (-curvature).sqrt();
+            let scale = radius / norm(v.view());
+            v * scale
+        }
         ManifoldSpec::Circle => Array1::from(vec![rng.angle()]),
         ManifoldSpec::Sphere { intrinsic_dim } => {
             let v = rng.gaussian_vec(intrinsic_dim + 1);
@@ -204,7 +213,7 @@ fn random_point(spec: &ManifoldSpec, rng: &mut Rng) -> Array1<f64> {
             }
             flatten(&p)
         }
-        ManifoldSpec::Product(parts) => {
+        ManifoldSpec::Product { parts } => {
             let mut out: Vec<f64> = Vec::new();
             for part in parts {
                 out.extend(random_point(part, rng).iter().copied());
@@ -219,8 +228,11 @@ fn random_point(spec: &ManifoldSpec, rng: &mut Rng) -> Array1<f64> {
 /// for SPD). Flat manifolds have no constraint, so they are exactly `0`.
 fn on_manifold_defect(spec: &ManifoldSpec, x: &Array1<f64>) -> f64 {
     match spec {
-        ManifoldSpec::Euclidean(_) | ManifoldSpec::Circle | ManifoldSpec::Torus { .. } => 0.0,
+        ManifoldSpec::Euclidean { .. } | ManifoldSpec::Circle | ManifoldSpec::Torus { .. } => 0.0,
         ManifoldSpec::Sphere { .. } => (norm(x.view()) - 1.0).abs(),
+        ManifoldSpec::Poincare { curvature, .. } => {
+            f64::from(x.dot(x) * -curvature >= 1.0)
+        }
         ManifoldSpec::Grassmann { k, n } | ManifoldSpec::Stiefel { k, n } => {
             let y = from_flat(x.view(), *n, *k).expect("frame shape");
             let gram = y.t().dot(&y);
@@ -248,7 +260,7 @@ fn on_manifold_defect(spec: &ManifoldSpec, x: &Array1<f64>) -> f64 {
             }
             worst
         }
-        ManifoldSpec::Product(parts) => {
+        ManifoldSpec::Product { parts } => {
             let mut offset = 0usize;
             let mut worst = 0.0_f64;
             for part in parts {
@@ -415,6 +427,7 @@ fn inventory_covers_every_manifold_spec_variant() {
         "Grassmann",
         "Stiefel",
         "Spd",
+        "Poincare",
         "Product",
     ] {
         assert!(
@@ -693,7 +706,7 @@ fn metric_product_rounding_band(
                 .mapv(f64::abs);
             flatten(&w.dot(&u).dot(&w)) * (2.0 * accumulation_growth(n * n + 1))
         }
-        ManifoldSpec::Product(parts) => {
+        ManifoldSpec::Product { parts } => {
             let mut out: Vec<f64> = Vec::with_capacity(v.len());
             let mut offset = 0usize;
             for part in parts {
@@ -709,12 +722,13 @@ fn metric_product_rounding_band(
             }
             Array1::from(out)
         }
-        ManifoldSpec::Euclidean(_)
+        ManifoldSpec::Euclidean { .. }
         | ManifoldSpec::Circle
         | ManifoldSpec::Sphere { .. }
         | ManifoldSpec::Torus { .. }
         | ManifoldSpec::Grassmann { .. }
-        | ManifoldSpec::Stiefel { .. } => Array1::zeros(v.len()),
+        | ManifoldSpec::Stiefel { .. }
+        | ManifoldSpec::Poincare { .. } => Array1::zeros(v.len()),
     }
 }
 

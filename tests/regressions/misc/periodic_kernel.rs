@@ -1,12 +1,5 @@
-//! RED test for issue #225 — supporting Rust-kernel coverage.
-//!
-//! The pyffi binding `periodic_spline_curve_basis` is missing (see
-//! `tests/test_issue_225_periodic_spline_curve_basis.py`). The underlying
-//! Rust kernels `build_periodic_bspline_basis_1d` +
-//! `cyclic_bspline_derivative_penalty_matrix` are what the pyfunction
-//! must call. These asserts pin the contract the Python wrapper expects:
-//! correct shape, seam periodicity, partition of unity, and cyclic
-//! exact derivative roughness with constant nullspace.
+//! The closed B-spline basis and its penalty (#225): shape, periodicity at the seam,
+//! partition of unity, and the constant null space.
 
 use gam::terms::basis::{
     PeriodicBSplineBasisSpec, build_periodic_bspline_basis_1d,

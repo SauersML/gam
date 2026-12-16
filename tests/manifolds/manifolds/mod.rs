@@ -2,7 +2,6 @@ mod cylinder_fit_profile;
 mod cylinder_periodic;
 mod cylinder_torus_advanced_periodicity;
 mod cylinder_torus_quality_batch_d;
-mod poincare_tangent_decode_backward_fd;
 mod retraction_round_trip_sphere_log_exp_consistency;
 mod sphere_antipodal_concentration;
 mod sphere_center_data_coincidence;

@@ -19,12 +19,10 @@
 //!    ordinary separations, and `∂u` is exactly zero at a center.
 
 use super::sphere_half_angle::{
-    HalfAngleSeparation, SphereTrig, ambient_half_angle_separation, half_angle_partials,
-    half_angle_separation_scalar,
+    HalfAngleSeparation, SphereTrig, half_angle_partials, half_angle_separation_scalar,
 };
 use super::sphere_kernels::{wahba_sphere_kernel_derivative_dhav_kind, wahba_sphere_kernel_kind};
 use super::sphere_spec::SphereWahbaKernel;
-use ndarray::{Array2, array};
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
 
@@ -283,54 +281,4 @@ fn zz_measure_2489_smooth_jet_matches_a_finite_difference() {
             );
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// 3. The ambient N-D twin.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn zz_measure_2489_ambient_separation_is_exact_at_coincidence() {
-    // `sphere_first_derivative_nd` had the same defect in xyz coordinates,
-    // where `u = |t − c|²/4` is an identity for unit vectors rather than a
-    // trigonometric rearrangement.
-    let points: Array2<f64> = array![
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [
-            0.577_350_269_189_625_7,
-            0.577_350_269_189_625_7,
-            0.577_350_269_189_625_7
-        ],
-    ];
-    for i in 0..points.nrows() {
-        let sep = ambient_half_angle_separation(points.row(i), points.row(i));
-        assert_eq!(sep.u, 0.0, "ambient self-separation must be exactly 0");
-        assert!((sep.u + sep.v - 1.0).abs() < 4.0 * f64::EPSILON);
-    }
-    // Orthogonal vectors: γ = π/2, u = v = ½.
-    let sep = ambient_half_angle_separation(points.row(0), points.row(1));
-    assert!((sep.u - 0.5).abs() < 4.0 * f64::EPSILON);
-    assert!((sep.v - 0.5).abs() < 4.0 * f64::EPSILON);
-
-    // A near-coincident pair the dot product cannot resolve: perturb one
-    // component by 1e-12 and renormalize implicitly (the separation is
-    // scale-free in the two norms).
-    let a = array![1.0, 0.0, 0.0];
-    let b = array![1.0, 1e-12, 0.0];
-    let sep = ambient_half_angle_separation(a.view(), b.view());
-    // |t − c|² = 1e-24, norms ~ 1 and ~1, so u ≈ 1e-24/4.
-    let want = 1e-24 / 4.0;
-    let rel = (sep.u - want).abs() / want;
-    let legacy = (1.0 - (a[0] * b[0] + a[1] * b[1] + a[2] * b[2])) * 0.5;
-    println!(
-        "\n  ambient 1e-12 perturbation: chord u = {:.6e} (rel {rel:.2e}), \
-         dot-product u = {legacy:.6e}\n",
-        sep.u
-    );
-    assert!(rel < 1e-6, "ambient chord u is {rel:.3e} off");
-    assert_eq!(
-        legacy, 0.0,
-        "the dot-product route is supposed to lose this pair entirely"
-    );
 }

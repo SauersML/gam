@@ -456,16 +456,6 @@ fn freeze_smooth_basis_from_metadata(
             s.radial_reparam = radial_reparam.clone();
         }
         (
-            SmoothBasisSpec::Sphere { spec: s, .. },
-            BasisMetadata::SphereHarmonics {
-                max_degree,
-                radians,
-            },
-        ) => {
-            s.max_degree = Some(*max_degree);
-            s.radians = *radians;
-        }
-        (
             SmoothBasisSpec::TensorBSpline {
                 feature_cols,
                 spec: s,

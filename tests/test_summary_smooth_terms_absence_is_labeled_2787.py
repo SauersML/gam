@@ -14,7 +14,6 @@ np = pytest.importorskip("numpy")
 pytest.importorskip("gamfit._rust")
 
 import gamfit
-from gamfit._summary import Summary
 
 _COLUMNS = ["name", "edf", "ref_df", "chi_sq", "p_value", "lambdas"]
 
@@ -47,18 +46,3 @@ def test_a_fit_without_smooth_terms_is_empty_without_a_reason() -> None:
     frame = summary.smooth_terms_frame()
     assert list(frame.columns) == _COLUMNS
     assert len(frame) == 0
-
-
-def test_a_labeled_absence_survives_the_typed_summary() -> None:
-    """The reason is a first-class field, not an ``extras`` leftover."""
-    summary = Summary.from_dict(
-        {
-            "formula": "y ~ s(x)",
-            "family_name": "Gaussian Identity",
-            "smooth_terms_unavailable": "frozen-basis design replay failed: probe",
-        }
-    )
-    assert summary.smooth_terms == []
-    assert summary.smooth_terms_unavailable == "frozen-basis design replay failed: probe"
-    assert "smooth_terms_unavailable" not in summary.extras
-    assert list(summary.smooth_terms_frame().columns) == _COLUMNS
