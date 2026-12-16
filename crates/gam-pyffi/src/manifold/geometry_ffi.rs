@@ -587,7 +587,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(survival_curve_at, module)?)?;
     module.add_function(wrap_pyfunction!(survival_chunk_ranges, module)?)?;
     module.add_function(wrap_pyfunction!(write_survival_csv, module)?)?;
-    module.add_function(wrap_pyfunction!(numeric_matrix_f64, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_columns, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
     module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
@@ -640,38 +639,26 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(sphere_basis_jet_with_centers, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_hessian, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_basis_locations_1d, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_weighted_ridge_array, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_weighted_ridge_batch, module)?)?;
     module.add_function(wrap_pyfunction!(select_topology_table, module)?)?;
     module.add_function(wrap_pyfunction!(stack_topologies_gaussian, module)?)?;
     module.add_function(wrap_pyfunction!(stacked_predictive_mean, module)?)?;
     module.add_function(wrap_pyfunction!(compare_models, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_backward, module)?)?;
     module.add_function(wrap_pyfunction!(fit_response_geometry_table, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_summary, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_model_fields, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_blocks_forward, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_blocks_orthogonal_forward,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_blocks_backward, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_with_constraints_forward,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_with_constraints_backward,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_batched, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_batched_backward,
-        module
-    )?)?;
+    module.add_function(wrap_pyfunction!(reml::gaussian_weighted_ridge, module)?)?;
+    module.add_function(wrap_pyfunction!(reml::gaussian_weighted_ridge_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit, module)?)?;
+    module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit_batched, module)?)?;
+    module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit_constrained, module)?)?;
+    module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit_blocks, module)?)?;
+    module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit_blocks_orthogonal, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_reml_optimize_latent, module)?)?;
+    module.add_class::<reml::GaussianRemlState>()?;
+    module.add_class::<reml::BatchedGaussianRemlState>()?;
+    module.add_class::<reml::ConstrainedGaussianRemlState>()?;
+    module.add_class::<reml::BlockGaussianRemlState>()?;
     module.add_function(wrap_pyfunction!(analytic_penalty_value_grad, module)?)?;
     module.add_function(wrap_pyfunction!(analytic_penalty_hvp, module)?)?;
     module.add_function(wrap_pyfunction!(manifold_exp_map, module)?)?;

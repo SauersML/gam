@@ -16,13 +16,6 @@ pub(crate) use gam::solver::estimate::{
 
 pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
-pub(crate) use gam::solver::gaussian_reml::{
-    GaussianRemlMultiBackwardProblem,
-    gaussian_reml_blocks_orthogonal_shared_scale,
-    gaussian_reml_multi_closed_form_backward, gaussian_reml_multi_closed_form_backward_batch,
-    gaussian_reml_multi_closed_form_backward_from_fit, gaussian_reml_multi_closed_form_with_cache,
-};
-
 pub(crate) use gam::geometry::manifold::GeometryError as EngineGeometryError;
 
 pub(crate) use gam::geometry::poincare::{

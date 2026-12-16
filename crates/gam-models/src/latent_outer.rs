@@ -80,7 +80,6 @@ pub struct LatentGaussianReml {
     penalty: Array2<f64>,
     space: LatentSpace,
     pub weights: Option<Array1<f64>>,
-    pub init_lambda: Option<f64>,
     pub aux: Option<AuxPrior>,
     /// The precision of a zero-mean Gaussian prior on each coordinate of `t`.
     pub dim_selection: Option<ValidatedDimSelectionPrecisions>,
@@ -148,7 +147,6 @@ impl LatentGaussianReml {
             centers,
             space,
             weights: None,
-            init_lambda: None,
             aux: None,
             dim_selection: None,
         })
@@ -162,7 +160,7 @@ impl LatentGaussianReml {
             self.y.view(),
             self.penalty.view(),
             weights,
-            self.init_lambda,
+            None,
             None,
         )?;
         let backward = gaussian_reml_multi_closed_form_backward_from_fit(

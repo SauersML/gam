@@ -55,6 +55,7 @@ pub(crate) use gam_problem::bail_invalid_estim;
 pub mod row_measure;
 pub mod row_sampling_measure;
 pub mod seeding;
+pub mod segmented_gaussian_reml;
 pub mod sensitivity;
 pub mod soft_line_marginal;
 pub mod spline_scan;

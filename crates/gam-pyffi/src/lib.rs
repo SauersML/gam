@@ -54,6 +54,7 @@ mod reml;
 // names (`crate::py_value_error`, `crate::GamfitError`, `crate::PyObject`, …), so
 // the boundary error contract and the shared engine alias each live in exactly
 // one place.
+pub(crate) use ffi::arrays::Numbers;
 pub(crate) use ffi::ffi_errors::*;
 pub(crate) use ffi::ffi_prelude::*;
 

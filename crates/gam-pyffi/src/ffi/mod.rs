@@ -7,6 +7,8 @@
 //! etc. The Rust module *paths* gained the `ffi::`
 //! prefix; the Python surface is unchanged.
 
+pub(crate) mod arrays;
+
 pub(crate) mod ffi_prelude;
 
 pub(crate) mod ffi_errors;
