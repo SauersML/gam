@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **The gradient of the smoothing criterion no longer counts a penalized direction once too often.**
+  With several penalties on the same coefficients, one form of the gradient used the assembled sum
+  of the penalties. Beside a large smoothing parameter that sum loses weak directions, and each one
+  lost put 1/2 on the gradient. The check meant to catch this allowed for more the worse the sum
+  was. In `te(x, z)` on 3,000 rows the gradient read 0.500 where the criterion was flat, so the
+  search went on for more than 25 minutes, or the fit was refused as not stationary.
 - **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
   start for all causes, where the marginal likelihood can have no value, and were then refused.
 
