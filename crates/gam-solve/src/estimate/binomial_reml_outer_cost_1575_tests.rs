@@ -418,9 +418,6 @@ fn binomial_logit_first_outer_line_search_ladder_1575() {
     let value_at = |state: &RemlState<'_>, rho: &Array1<f64>| -> (Option<f64>, String) {
         match state.compute_outer_eval_with_order(rho, crate::rho_optimizer::OuterEvalOrder::Value) {
             Ok(eval) if eval.cost.is_finite() => (Some(eval.cost), format!("{:.12e}", eval.cost)),
-            Ok(eval) if eval.cost == f64::INFINITY => {
-                (None, "INFEASIBLE (+inf cost)".to_string())
-            }
             Ok(eval) => (None, format!("NON-FINITE cost {}", eval.cost)),
             Err(err) => (None, format!("ERR {err}")),
         }

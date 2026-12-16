@@ -1,6 +1,6 @@
 """#2961 A11 across processes: a joint event model fitted and saved through
 gamfit reloads in a fresh interpreter and forecasts bit for bit what the
-in-memory model forecasts (``docs/latent-signatures.md``). Floats are
+in-memory model forecasts. Floats are
 compared as ``float.hex``, never within a tolerance.
 """
 from __future__ import annotations
