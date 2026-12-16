@@ -184,6 +184,14 @@ fn certified_refinement(
                 Ok(candidate) => candidate,
                 Err(error) => {
                     declined.push(refinement_declined_note(&attempt, &error.to_string()));
+                    for refinement in &attempt {
+                        log::debug!(
+                            "[growth] '{}' {} -> {}: the refit failed, certified false",
+                            refinement.term_name,
+                            refinement.current,
+                            refinement.proposed,
+                        );
+                    }
                     if let [single] = attempt.as_slice() {
                         open[single.term_index] = single.sizes_left();
                     }
