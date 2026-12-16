@@ -408,7 +408,6 @@ mod tests {
             reml_score: Some(81.75),
             raw_reml_score: Some(80.5),
             reml_score_unavailable: None,
-            null_space_logdet: None,
             null_dim: None,
             edf_total: Some(6.875),
             edf_rank_bound: Vec::new(),

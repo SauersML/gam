@@ -5850,9 +5850,15 @@ impl UnifiedFitResult {
             .filter(|_| !self.at_zero_dispersion_boundary())
     }
 
-    /// [`Self::reml_score`] made comparable across models by the normalizer
-    /// over this fit's penalty null space
-    /// ([`crate::topology_selector::topology_tk_normalizer`]).
+    /// [`Self::reml_score`] made comparable across models by a unit-information
+    /// prior on this fit's penalty null space in place of the flat one.
+    ///
+    /// A raw criterion integrates the `q` null directions against `dβ`, so two
+    /// models whose null spaces differ in dimension differ by an amount that
+    /// depends on the units of the data. The prior `N(β̂₀, (H₀/(nφ))⁻¹)` holds
+    /// the information of one row. Minus its log density at the mode is
+    /// `½·q·log 2π − ½·log|H₀/(nφ)|`, which cancels those units and leaves the
+    /// `½·q·log n` of BIC.
     ///
     /// `Ok(None)` when [`Self::reml_score`] is `None`, since the normalizer is a
     /// correction to a criterion and a fit without one has no comparable score,
@@ -5877,32 +5883,19 @@ impl UnifiedFitResult {
         let Some(raw) = self.reml_score() else {
             return Ok(None);
         };
-        let logdet = self.unit_information_logdet(null_dim, hessian_logdet)?;
-        crate::topology_selector::topology_tk_normalizer(Some(null_dim as f64), Some(logdet))
-            .map(|normalizer| Some(raw + normalizer))
-    }
-
-    /// `log|H₀/(nφ)|`, the log-determinant of the information one row carries on
-    /// the penalty null space. `None` without null-space metadata, and at the
-    /// exact-fit boundary, where `φ̂ = 0`.
-    pub fn null_space_unit_information_logdet(&self) -> Result<Option<f64>, String> {
-        match (self.artifacts.null_space_dim, self.artifacts.null_space_logdet) {
-            (Some(null_dim), Some(hessian_logdet)) if !self.at_zero_dispersion_boundary() => {
-                self.unit_information_logdet(null_dim, hessian_logdet).map(Some)
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn unit_information_logdet(
-        &self,
-        null_dim: usize,
-        hessian_logdet: f64,
-    ) -> Result<f64, String> {
-        let scale = self
+        let q = null_dim as f64;
+        let phi = self
             .coefficient_covariance_scale()
             .map_err(|error| error.to_string())?;
-        Ok(hessian_logdet - null_dim as f64 * (self.training_sample_size() as f64 * scale).ln())
+        let unit_information_logdet =
+            hessian_logdet - q * (self.training_sample_size() as f64 * phi).ln();
+        // The integral over the null space gives `−½·q·log 2π`, which cancels the
+        // prior's. Only the profiled Gaussian criterion holds that term.
+        let log_two_pi = match self.likelihood_scale {
+            LikelihoodScaleMetadata::ProfiledGaussian => (2.0 * std::f64::consts::PI).ln(),
+            _ => 0.0,
+        };
+        Ok(Some(raw + 0.5 * (q * log_two_pi - unit_information_logdet)))
     }
 
     /// `true` at the exact-fit Gaussian boundary: a profiled Gaussian scale

@@ -495,7 +495,6 @@ fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
             "glm_reml_fit_latent",
             "glm_reml_fit_latent_backward",
             "_block_diag",
-            "tierney_kadane_normalized_score",
             "gaussian_reml_fit_formula_table",
             "gaussian_reml_fit_with_constraints_forward",
             "gaussian_reml_fit_with_constraints_backward",
@@ -3421,22 +3420,6 @@ fn gaussian_reml_score<'py>(
     out.set_item("sigma2", score.sigma2.into_pyarray(py))?;
     out.set_item("edf", score.edf)?;
     Ok(out.unbind())
-}
-
-#[pyfunction]
-fn tierney_kadane_normalized_score(
-    raw_reml: f64,
-    null_dim: f64,
-    null_space_logdet: Option<f64>,
-) -> PyResult<f64> {
-    gam::solver::topology_selector::tk_normalized_score(
-        raw_reml,
-        null_dim,
-        null_space_logdet,
-        1,
-        gam::solver::evidence::TopologyScoreScale::PerObservation,
-    )
-    .map_err(PyValueError::new_err)
 }
 
 const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[

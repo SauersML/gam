@@ -110,8 +110,7 @@ fn topology_selector_picks_lowest_cost_and_returns_fit_metadata() {
                 // state that no bound was established (#2729), which makes the selector
                 // refuse to certify any margin -- the opposite of this fixture\'s intent.
                 raw_reml_roundoff: Some(0.0),
-                null_dim: 0.0,
-                null_space_logdet: None,
+                null_space_normalizer: 0.0,
                 effective_dim: 2.0,
                 n_obs: 100,
                 fit_handle: 7_i32,
@@ -123,8 +122,7 @@ fn topology_selector_picks_lowest_cost_and_returns_fit_metadata() {
                 // state that no bound was established (#2729), which makes the selector
                 // refuse to certify any margin -- the opposite of this fixture\'s intent.
                 raw_reml_roundoff: Some(0.0),
-                null_dim: 0.0,
-                null_space_logdet: None,
+                null_space_normalizer: 0.0,
                 effective_dim: 2.0,
                 n_obs: 100,
                 fit_handle: 9_i32,
@@ -165,8 +163,7 @@ fn topology_selector_breaks_exact_ties_deterministically_by_candidate_order() {
             // state that no bound was established (#2729), which makes the selector
             // refuse to certify any margin -- the opposite of this fixture\'s intent.
             raw_reml_roundoff: Some(0.0),
-            null_dim: 0.0,
-            null_space_logdet: None,
+            null_space_normalizer: 0.0,
             effective_dim: 2.0,
             n_obs: 50,
             fit_handle: kind.display_name(),

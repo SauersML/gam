@@ -1206,7 +1206,6 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
         )
         .expect("a zero step certifies the fitted rank");
         assert_eq!(zero_radius, 0.0);
-        assert_eq!(at_zero_step.rank, spectrum.rank());
         let penalty_norm = {
             use gam_linalg::faer_ndarray::FaerEigh;
             let mut total_penalty = Array2::<f64>::zeros(hessian.dim());
@@ -1285,6 +1284,6 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
         )
         .expect("a step the search domain confines to ρ̂ certifies the fitted rank");
         assert_eq!(confined_radius, 0.0);
-        assert_eq!(confined.rank, at_zero_step.rank);
+        assert_eq!(confined.smallest_identified, at_zero_step.smallest_identified);
     }
 }

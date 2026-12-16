@@ -14,16 +14,34 @@ const SMALL: &str = "y ~ s(z)";
 /// Three: the intercept, the smooth's straight line, and `x`.
 const LARGE: &str = "y ~ s(z, double_penalty=false) + linear(x, double_penalty=false)";
 
+/// Row `i` as `[x, z, y]`.
+fn row(i: usize) -> [f64; 3] {
+    let t = (i as f64 + 0.5) / ROWS as f64;
+    let x = (0.618_033_988_75 * i as f64).fract();
+    let noise = (12.9898 * i as f64 + 1.0).sin();
+    [x, t, 0.5 + 0.8 * x + (5.0 * t).sin() + 0.4 * noise]
+}
+
+fn count(y: f64) -> f64 {
+    (4.0 + 2.0 * y).round()
+}
+
 fn fit(formula: &str, x_unit: f64, y_unit: f64) -> UnifiedFitResult {
+    fit_family("gaussian", formula, x_unit, |y| y * y_unit)
+}
+
+fn fit_family(
+    family: &str,
+    formula: &str,
+    x_unit: f64,
+    response: impl Fn(f64) -> f64,
+) -> UnifiedFitResult {
     let headers = ["x", "z", "y"].map(str::to_string).to_vec();
     let records = (0..ROWS)
         .map(|i| {
-            let t = (i as f64 + 0.5) / ROWS as f64;
-            let x = (0.618_033_988_75 * i as f64).fract();
-            let noise = (12.9898 * i as f64 + 1.0).sin();
-            let y = 0.5 + 0.8 * x + (5.0 * t).sin() + 0.4 * noise;
+            let [x, t, y] = row(i);
             StringRecord::from(
-                [x * x_unit, t, y * y_unit]
+                [x * x_unit, t, response(y)]
                     .map(|value| format!("{value:.17e}"))
                     .to_vec(),
             )
@@ -31,7 +49,7 @@ fn fit(formula: &str, x_unit: f64, y_unit: f64) -> UnifiedFitResult {
         .collect();
     let data = encode_recordswith_inferred_schema(headers, records).expect("encode the fixture");
     let config = FitConfig {
-        family: Some("gaussian".to_string()),
+        family: Some(family.to_string()),
         ..FitConfig::default()
     };
     fit_formula_to_payload(formula.to_string(), &data, &config)
@@ -61,6 +79,28 @@ fn a_difference_of_comparable_scores_does_not_depend_on_units() {
         assert!(
             (other - reference).abs() <= 1e-5 * reference.abs().max(1.0),
             "units ({x_unit}, {y_unit}): the gap is {other}, and {reference} in units of one"
+        );
+    }
+}
+
+/// Only the intercept is unpenalized, and its curvature `H₀` is `n` for a
+/// Gaussian fit and `Σμ = Σy` for a Poisson one. A criterion at a fixed
+/// dispersion leaves out the `½·log 2π` that the profiled one holds.
+#[test]
+fn the_normalizer_of_an_unpenalized_intercept_has_its_closed_form() {
+    let gaussian = fit(SMALL, 1.0, 1.0);
+    let poisson = fit_family("poisson", SMALL, 1.0, count);
+    let phi = gaussian.coefficient_covariance_scale().expect("a profiled scale");
+    let mean_count = (0..ROWS).map(|i| count(row(i)[2])).sum::<f64>() / ROWS as f64;
+    for (name, fit, expected) in [
+        ("gaussian", &gaussian, 0.5 * (2.0 * std::f64::consts::PI * phi).ln()),
+        ("poisson", &poisson, -0.5 * mean_count.ln()),
+    ] {
+        assert_eq!(fit.artifacts.null_space_dim, Some(1), "{name}");
+        let normalizer = score(fit) - fit.reml_score().expect("a criterion");
+        assert!(
+            (normalizer - expected).abs() <= 1e-5,
+            "{name}: the normalizer is {normalizer}, its closed form {expected}"
         );
     }
 }

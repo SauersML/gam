@@ -304,7 +304,6 @@ __all__ = [
     "sync_log_level_from_python",
     "term_blocks_for_model",
     "thin_plate_penalty",
-    "tierney_kadane_normalized_score",
     "transformation_score_table",
     "validate_formula_json",
     "write_saved_model_file",
@@ -1515,7 +1514,6 @@ def term_blocks_for_model(model: _FittedModel) -> list[tuple[str, str, int, int]
 
 def thin_plate_penalty(centers: NDArray[np.float64], m: int = ..., length_scale: float = ...) -> NDArray[np.float64]: ...
 
-def tierney_kadane_normalized_score(raw_reml: float, null_dim: float, null_space_logdet: float | None) -> float: ...
 
 def transformation_score_table(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> NDArray[np.float64]: ...
 

@@ -51,7 +51,6 @@ _SUMMARY_FIELDS: tuple[str, ...] = (
     "reml_score",
     "raw_reml_score",
     "reml_score_unavailable",
-    "null_space_logdet",
     "null_dim",
     "edf_total",
     "edf_rank_bound",
@@ -221,12 +220,10 @@ class Summary:
         zero-dispersion boundary where no normalized Gaussian density exists.
     reml_score : float or None
         Comparable REML / LAML cost at convergence: :attr:`raw_reml_score`
-        plus ``0.5*null_dim*log(2*pi) - 0.5*null_space_logdet``, which puts a
-        unit-information prior on the penalty null space, so that a difference
-        between two models does not depend on the units of the data. ``None`` in
-        two cases,
-        each named by :attr:`reml_score_unavailable`, and never replaced by a
-        stand-in value:
+        with a unit-information prior on the penalty null space in place of a
+        flat one, so that a difference between two models does not depend on
+        the units of the data. ``None`` in two cases, each named by
+        :attr:`reml_score_unavailable`, and never replaced by a stand-in value:
 
         - the fit has **no** criterion at all (:attr:`raw_reml_score` is
           ``None`` too), which is not the same as one that was not recorded: an
@@ -243,9 +240,6 @@ class Summary:
         Why :attr:`reml_score` is ``None``. Present exactly when
         :attr:`reml_score` is ``None``, so an absence is never reported without
         its reason.
-    null_space_logdet : float or None
-        Log-determinant of the information one row carries on the penalty
-        null space, ``log|H0/(n*phi)|``.
     null_dim : float or None
         Dimension of the penalty null space.
     edf_total : float or None
@@ -439,7 +433,6 @@ class Summary:
     reml_score: float | None = None
     raw_reml_score: float | None = None
     reml_score_unavailable: str | None = None
-    null_space_logdet: float | None = None
     null_dim: float | None = None
     edf_total: float | None = None
     #: Per-block rank-bound status beside the EDF fields (#2901).

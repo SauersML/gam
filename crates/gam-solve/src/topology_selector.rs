@@ -46,8 +46,6 @@ use ndarray::{Array2, ArrayView2};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const TK_LOG_2PI: f64 = 1.8378770664093453_f64;
-
 /// Number of cross-validation folds used to build the selection-time held-out
 /// predictive log-density table for cross-class stacking. Fixed (no flag).
 pub const STACKING_CV_FOLDS: usize = 5;
@@ -486,8 +484,9 @@ pub struct TopologyAutoFitEvidence<FitHandle> {
     /// selector then refuses to certify any margin against this candidate
     /// rather than treating the absence as an exact zero.
     pub raw_reml_roundoff: Option<f64>,
-    pub null_dim: f64,
-    pub null_space_logdet: Option<f64>,
+    /// Added to `raw_reml`, this gives the score that compares across models
+    /// ([`crate::model_types::UnifiedFitResult::comparable_reml_score`]).
+    pub null_space_normalizer: f64,
     pub effective_dim: f64,
     pub n_obs: usize,
     pub fit_handle: FitHandle,
@@ -624,8 +623,7 @@ impl TopologySelectionScoreScale {
 /// Typed metadata extracted from one completed candidate fit.
 ///
 /// Optional fields are score-specific: LAML requires `laml`, and TK/LAML
-/// require `null_dim` (plus `null_space_logdet` when the
-/// null dimension is non-zero). The lifecycle selector validates only the
+/// require `null_space_normalizer`. The lifecycle selector validates only the
 /// requested headline score; unavailable secondary scores are omitted from the
 /// disagreement diagnostic instead of changing candidate eligibility.
 #[derive(Debug, Clone)]
@@ -633,8 +631,8 @@ pub struct TopologyCandidateEvidence {
     pub name: String,
     pub raw_reml: f64,
     pub laml: Option<f64>,
-    pub null_dim: Option<f64>,
-    pub null_space_logdet: Option<f64>,
+    /// The comparable score less the raw one, as on [`TopologyAutoFitEvidence`].
+    pub null_space_normalizer: Option<f64>,
     pub effective_dim: f64,
     pub basis_size: usize,
     pub n_obs: usize,
@@ -925,11 +923,10 @@ where
     for candidate in &fused {
         match fit_one(*candidate) {
             Ok(evidence) => {
-                let (tk_score, tk_score_resolution) = match tk_normalized_score_with_resolution(
+                let (tk_score, tk_score_resolution) = match tk_normalized_score(
                     evidence.raw_reml,
                     evidence.raw_reml_roundoff,
-                    evidence.null_dim,
-                    evidence.null_space_logdet,
+                    evidence.null_space_normalizer,
                     evidence.n_obs,
                     selector.score_scale,
                 ) {
@@ -1001,25 +998,7 @@ where
     })
 }
 
-pub fn tk_normalized_score(
-    raw_reml: f64,
-    null_dim: f64,
-    null_space_logdet: Option<f64>,
-    n_obs: usize,
-    score_scale: TopologyScoreScale,
-) -> Result<f64, String> {
-    tk_normalized_score_with_resolution(
-        raw_reml,
-        None,
-        null_dim,
-        null_space_logdet,
-        n_obs,
-        score_scale,
-    )
-    .map(|(score, _)| score)
-}
-
-/// [`tk_normalized_score`] carrying the score's own numerical RESOLUTION
+/// The normalized, scaled score and its own numerical RESOLUTION, carried
 /// through the same normalization (#2729).
 ///
 /// `raw_reml_roundoff` is the forward-error bound the evidence producer
@@ -1028,15 +1007,16 @@ pub fn tk_normalized_score(
 /// divisor scales it exactly as it scales the score — no tolerance is chosen
 /// anywhere. `None` in propagates to `None` out: an unmeasured resolution must
 /// not become a zero one.
-pub(crate) fn tk_normalized_score_with_resolution(
+fn tk_normalized_score(
     raw_reml: f64,
     raw_reml_roundoff: Option<f64>,
-    null_dim: f64,
-    null_space_logdet: Option<f64>,
+    normalizer: f64,
     n_obs: usize,
     score_scale: TopologyScoreScale,
 ) -> Result<(f64, Option<f64>), String> {
-    let normalizer = topology_tk_normalizer(Some(null_dim), null_space_logdet)?;
+    if !normalizer.is_finite() {
+        return Err("topology evidence null-space normalizer must be finite".to_string());
+    }
     let tk = raw_reml + normalizer;
     // The normalizer is itself a rounded sum of two products; the addition that
     // folds it into `raw_reml` rounds on the magnitude of the result.
@@ -1055,45 +1035,6 @@ pub(crate) fn tk_normalized_score_with_resolution(
     let resolution =
         tk_roundoff.map(|bound| bound / scale + gam_linalg::roundoff::UNIT_ROUNDOFF * score.abs());
     Ok((score, resolution))
-}
-
-/// What turns a raw criterion into one that compares across models: a
-/// unit-information prior on the penalty null space in place of a flat one.
-///
-/// A raw criterion integrates the null space against `dβ`, so it carries
-/// `½ log|H₀/φ|` and the units of those coefficients, and two models with null
-/// spaces of different dimension differ by an amount that depends on the units
-/// of the data. The prior `N(β̂₀, (H₀/(nφ))⁻¹)` holds the information of one row.
-/// Minus its log density at the mode is
-///
-/// ```text
-///   ½·q·log 2π − ½·log|H₀/(nφ)|,
-/// ```
-///
-/// which cancels those units and leaves the `½·q·log n` of BIC.
-/// `null_space_logdet` is `log|H₀/(nφ)|`.
-pub(crate) fn topology_tk_normalizer(
-    null_dim: Option<f64>,
-    null_space_logdet: Option<f64>,
-) -> Result<f64, String> {
-    let null_dim = null_dim.ok_or_else(|| {
-        "topology evidence requires null-dimension metadata for TK normalization".to_string()
-    })?;
-    // A null dimension is a count carried as f64 (`null_space_dim as f64` on every
-    // producer), so it is exact: refuse a negative one and read zero as zero (#2469).
-    if !null_dim.is_finite() || null_dim < 0.0 {
-        return Err("topology evidence null dimension must be finite and non-negative".to_string());
-    }
-    if null_dim == 0.0 {
-        return Ok(0.0);
-    }
-    let logdet = null_space_logdet.ok_or_else(|| {
-        "topology evidence TK normalizer requires null-space Hessian logdet".to_string()
-    })?;
-    if !logdet.is_finite() {
-        return Err("topology evidence null-space Hessian logdet must be finite".to_string());
-    }
-    Ok(0.5 * null_dim * TK_LOG_2PI - 0.5 * logdet)
 }
 
 fn topology_candidate_raw_score(
@@ -1115,10 +1056,14 @@ fn topology_candidate_raw_score(
             evidence.name, evidence.raw_reml
         ));
     }
+    let normalizer = || {
+        evidence.null_space_normalizer.filter(|value| value.is_finite()).ok_or_else(|| {
+            format!("candidate {:?} publishes no null-space normalizer", evidence.name)
+        })
+    };
     match score_kind {
         TopologySelectionScoreKind::Reml => Ok(evidence.raw_reml),
-        TopologySelectionScoreKind::Tk => Ok(evidence.raw_reml
-            + topology_tk_normalizer(evidence.null_dim, evidence.null_space_logdet)?),
+        TopologySelectionScoreKind::Tk => Ok(evidence.raw_reml + normalizer()?),
         TopologySelectionScoreKind::Laml => {
             let laml = evidence.laml.ok_or_else(|| {
                 format!(
@@ -1132,7 +1077,7 @@ fn topology_candidate_raw_score(
                     evidence.name
                 ));
             }
-            Ok(laml + topology_tk_normalizer(evidence.null_dim, evidence.null_space_logdet)?)
+            Ok(laml + normalizer()?)
         }
     }
 }
@@ -2411,8 +2356,7 @@ mod tests {
                 topology_name: "torus".to_string(),
                 raw_reml: 3.0,
                 raw_reml_roundoff: None,
-                null_dim: 0.0,
-                null_space_logdet: None,
+                null_space_normalizer: 0.0,
                 effective_dim: 2.0,
                 n_obs: 40,
                 fit_handle: (),
@@ -2437,8 +2381,7 @@ mod tests {
             name: name.to_string(),
             raw_reml,
             laml,
-            null_dim: Some(0.0),
-            null_space_logdet: None,
+            null_space_normalizer: Some(0.0),
             effective_dim,
             basis_size: 4,
             n_obs: 20,

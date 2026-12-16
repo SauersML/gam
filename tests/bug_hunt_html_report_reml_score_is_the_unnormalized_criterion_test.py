@@ -38,7 +38,6 @@ report's ``REML / LAML`` row is the criterion ``summary()`` calls ``reml_score``
 from __future__ import annotations
 
 import importlib
-import math
 import re
 from typing import Any
 
@@ -115,10 +114,7 @@ def test_control_the_report_value_is_the_raw_criterion_plus_the_normalizer(
     model = gamfit.fit(_data(), formula, family="gaussian")
     summary = model.summary()
     rows = _report_rows(model, tmp_path)
-    null_dim = float(summary["null_dim"])
-    normalizer = 0.5 * null_dim * math.log(2.0 * math.pi) - 0.5 * float(
-        summary["null_space_logdet"]
-    )
+    normalizer = float(summary.reml_score) - float(summary.raw_reml_score)
     assert abs(normalizer) > 1.0e-2, (
         f"{formula}: normalizer {normalizer} is too small to tell the raw criterion apart"
     )
