@@ -8,7 +8,8 @@
 //! h'(y, x) = Σ_k slope_k(y) · α_k(x) + ε
 //! ```
 //!
-//! with `value = [1, I_1(y), …]` and `slope = [0, M_1(y), …]`. The shape
+//! with `value = [1, I_1(y), …]`, `slope = [0, M_1(y), …]` and the floor of
+//! [`CtnResponseChart::floor`]. The shape
 //! coordinates `α_k`, `k ≥ 1`, are non-negative by the monotonicity cone
 //! (`TransformationNormalFamily::block_linear_constraints`).
 //!
@@ -18,8 +19,8 @@
 //! (gam#2680).
 
 use super::{
-    ISplineBoundary, TRANSFORMATION_MONOTONICITY_EPS, initializewiggle_knots_from_seed,
-    ispline_modelling_interval, ispline_value_and_first_derivative, standard_normal_quantile,
+    ISplineBoundary, initializewiggle_knots_from_seed, ispline_modelling_interval,
+    ispline_value_and_first_derivative, standard_normal_quantile,
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,10 @@ pub const CTN_LOCATION_COLUMNS: usize = 1;
 /// boundary its affine tails start from.
 const CTN_RESPONSE_SUPPORT_GUARD_FRACTION: f64 = 1.0e-3;
 
+/// How far the monotonicity floor rises over the width of the knots. It keeps a
+/// transformation increasing where its shape coordinates are zero up to rounding.
+const CTN_MONOTONICITY_FLOOR_RISE: f64 = 1.0e-8;
+
 /// The transformation and its response derivative at one row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CtnRowGeometry {
@@ -43,7 +48,7 @@ pub struct CtnRowGeometry {
 }
 
 /// Evaluate the transformation at one row from its coordinates `α_k(x_i)`, the
-/// row's value and slope bases, and `additive = offset + ε·(y − median)`.
+/// row's value and slope bases, its offset and [`CtnResponseChart::floor`].
 ///
 /// The views may be strided: `α` is a row of a matrix product whose memory
 /// order is the linear-algebra backend's choice.
@@ -52,10 +57,11 @@ pub fn ctn_row_geometry(
     alpha: ArrayView1<'_, f64>,
     value: ArrayView1<'_, f64>,
     slope: ArrayView1<'_, f64>,
-    additive: f64,
+    offset: f64,
+    floor: [f64; 2],
 ) -> CtnRowGeometry {
-    let mut h = value[0] * alpha[0] + additive;
-    let mut h_prime = slope[0] * alpha[0] + TRANSFORMATION_MONOTONICITY_EPS;
+    let mut h = value[0] * alpha[0] + (offset + floor[0]);
+    let mut h_prime = slope[0] * alpha[0] + floor[1];
     for k in CTN_LOCATION_COLUMNS..alpha.len() {
         h += value[k] * alpha[k];
         h_prime += slope[k] * alpha[k];
@@ -137,9 +143,11 @@ impl CtnResponseChart {
             })
     }
 
-    /// The monotonicity floor `ε·(y − median)`.
-    pub fn floor(&self, y: f64) -> f64 {
-        TRANSFORMATION_MONOTONICITY_EPS * (y - self.median)
+    /// The monotonicity floor and its slope, `[ε·(y − median), ε]`. `ε` has the unit
+    /// of `1/y`, so the floor is as small for a response in any unit.
+    pub fn floor(&self, y: f64) -> [f64; 2] {
+        let slope = CTN_MONOTONICITY_FLOOR_RISE / (self.knots[self.knots.len() - 1] - self.knots[0]);
+        [slope * (y - self.median), slope]
     }
 
     /// The value basis `[1, I_k(y)]` and slope basis `[0, M_k(y)]` at arbitrary
@@ -225,7 +233,8 @@ pub fn ctn_scores(h: &Array1<f64>) -> Result<Array1<f64>, String> {
 }
 
 /// The clamped knot vector for a response column. Interior knots come from the
-/// wiggle seed; the boundary knots sit at `[min − guard, max + guard]`.
+/// wiggle seed, in units of the span so that they move with the unit of the
+/// response; the boundary knots sit at `[min − guard, max + guard]`.
 pub(crate) fn ctn_response_knots(
     response: ArrayView1<'_, f64>,
     response_degree: usize,
@@ -234,11 +243,17 @@ pub(crate) fn ctn_response_knots(
     let interior = response_num_internal_knots.checked_sub(2).ok_or_else(|| {
         format!("response_num_internal_knots must be at least 2, got {response_num_internal_knots}")
     })?;
-    // The value basis has degree `response_degree + 1`.
-    let mut knots = initializewiggle_knots_from_seed(response, response_degree + 1, interior)?;
     let response_min = response.iter().copied().fold(f64::INFINITY, f64::min);
     let response_max = response.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let guard = (response_max - response_min).max(1.0) * CTN_RESPONSE_SUPPORT_GUARD_FRACTION;
+    let span = response_max - response_min;
+    if !(span > 0.0 && span.is_finite()) {
+        return Err(format!("the response spans no interval: [{response_min}, {response_max}]"));
+    }
+    let unit = response.mapv(|y| (y - response_min) / span);
+    // The value basis has degree `response_degree + 1`.
+    let mut knots = initializewiggle_knots_from_seed(unit.view(), response_degree + 1, interior)?
+        .mapv(|u| response_min + span * u);
+    let guard = span * CTN_RESPONSE_SUPPORT_GUARD_FRACTION;
     let repeats = response_degree + 2;
     let upper = knots.len() - repeats;
     knots
@@ -300,9 +315,10 @@ mod tests {
             aview1(&[1.0, 0.25, 0.75]),
             aview1(&[0.0, 0.6, 1.1]),
             0.1,
+            [0.01, 0.02],
         );
-        assert!((g.h - (0.1 - 1.5 + 0.25 * 0.8 + 0.75 * 1.2)).abs() < 1e-15);
-        let slope = TRANSFORMATION_MONOTONICITY_EPS + 0.6 * 0.8 + 1.1 * 1.2;
+        assert!((g.h - (0.11 - 1.5 + 0.25 * 0.8 + 0.75 * 1.2)).abs() < 1e-15);
+        let slope = 0.02 + 0.6 * 0.8 + 1.1 * 1.2;
         assert!((g.h_prime - slope).abs() < 1e-15);
     }
 
@@ -333,12 +349,18 @@ mod tests {
     }
 
     #[test]
-    fn every_training_response_is_strictly_inside_the_support() {
-        let response = Array1::from_vec(vec![5.0, -0.2, 0.0, 0.3, -4.0]);
-        let knots = ctn_response_knots(response.view(), 3, 5).expect("response knots");
-        let chart = CtnResponseChart::new(knots, 3, 0.0).expect("response chart");
-        let (lo, hi) = chart.support().expect("support");
-        assert!((-4.0 - lo - 9.0e-3).abs() < 1e-12 && (hi - 5.0 - 9.0e-3).abs() < 1e-12);
+    fn the_chart_of_a_response_moves_with_its_unit() {
+        for unit in [1.0e-12, 1.0, 1.0e12] {
+            let response = Array1::from_vec(vec![5.0, -0.2, 0.0, 0.3, -4.0]) * unit;
+            let knots = ctn_response_knots(response.view(), 3, 5).expect("response knots");
+            let chart = CtnResponseChart::new(knots, 3, 0.0).expect("response chart");
+            let (lo, hi) = chart.support().map(|(lo, hi)| (lo / unit, hi / unit)).expect("support");
+            // Every training response is strictly inside the support.
+            assert!((-4.0 - lo - 9.0e-3).abs() < 1e-12 && (hi - 5.0 - 9.0e-3).abs() < 1e-12);
+            let [value, slope] = chart.floor(9.018 * unit);
+            assert!((value - 1.0e-8).abs() < 1e-20 && (slope * unit * 9.018 - 1.0e-8).abs() < 1e-20);
+        }
+        assert!(ctn_response_knots(aview1(&[2.0; 5]), 3, 5).is_err());
     }
 
     #[test]
@@ -484,7 +506,7 @@ mod tests {
         let mut previous = f64::NEG_INFINITY;
         let mut extremes = Vec::new();
         for row in 0..far.len() {
-            let geometry = ctn_row_geometry(alpha.view(), value.row(row), slope.row(row), 0.0);
+            let geometry = ctn_row_geometry(alpha.view(), value.row(row), slope.row(row), 0.0, [0.0; 2]);
             assert!(
                 geometry.h > previous,
                 "h is not strictly increasing at y={}: {} <= {previous}",
@@ -595,7 +617,7 @@ mod tests {
         let alpha = Array1::from_shape_fn(p, |k| if k == 0 { -1.0 } else { 0.5 + 0.25 * k as f64 });
         let transform = |y: f64, a: &Array1<f64>| -> (f64, f64) {
             let (value, slope) = bases(y);
-            let row = ctn_row_geometry(a.view(), value.row(0), slope.row(0), chart.floor(y));
+            let row = ctn_row_geometry(a.view(), value.row(0), slope.row(0), 0.0, chart.floor(y));
             (row.h, row.h_prime)
         };
         let y_hat = 0.45_f64;

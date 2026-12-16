@@ -923,7 +923,7 @@ pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
     let direct_h =
         tensor(&family.basis.value) + family.offset.as_ref() + &family.basis.floor_offset;
     let direct_h_prime =
-        tensor(&family.basis.slope).mapv(|hp| hp + TRANSFORMATION_MONOTONICITY_EPS);
+        tensor(&family.basis.slope).mapv(|hp| hp + family.response_chart().floor(0.0)[1]);
     let weights = family.weights.as_ref();
     let h_prime = transformation_slope(&family, &row);
 
@@ -979,7 +979,8 @@ pub(crate) fn row_nll_derivatives_sum_to_the_family_gradient_and_hessian() {
             alpha.row(i),
             family.basis.value.row(i),
             family.basis.slope.row(i),
-            family.offset[i] + family.basis.floor_offset[i],
+            family.offset[i],
+            family.response_chart().floor(family.basis.response[i]),
             family.weights[i],
         )
         .expect("row derivatives");
@@ -1203,10 +1204,10 @@ pub(crate) fn warm_start_absorbs_offset_into_affine_seed() {
     let h_prime = transformation_slope(&family, &row);
     // expected_h[i] = (response[i] - location)/scale.
     let expected_h: Array1<f64> = response.mapv(|y| {
-        (y - location) / scale + TRANSFORMATION_MONOTONICITY_EPS * (y - family.response_chart().median())
+        (y - location) / scale + family.response_chart().floor(y)[0]
     });
     let expected_h_prime =
-        Array1::from_elem(response.len(), 1.0 / scale + TRANSFORMATION_MONOTONICITY_EPS);
+        Array1::from_elem(response.len(), 1.0 / scale + family.response_chart().floor(0.0)[1]);
 
     for i in 0..expected_h.len() {
         assert!(
@@ -1781,7 +1782,7 @@ pub(crate) fn ctn_shape_penalties_annihilate_the_affine_transformation_2600() {
 /// The most-likely-transformation negative log-likelihood, without its constant:
 /// `f(C, β) = Σ_i w_i (½ h_i² − log h'_i)` on the chart
 /// `h_i = Σ_k val_ik α_ik + offset_i + floor_i`,
-/// `h'_i = Σ_k slope_ik α_ik + TRANSFORMATION_MONOTONICITY_EPS`,
+/// `h'_i = Σ_k slope_ik α_ik + ε`,
 /// `α_ik = Σ_j C_ij β_{k·p_cov + j}`, with `C` row-major.
 fn scop_negative_log_likelihood<D: num_dual::DualNum<f64> + Copy>(
     family: &TransformationNormalFamily,
@@ -1792,7 +1793,7 @@ fn scop_negative_log_likelihood<D: num_dual::DualNum<f64> + Copy>(
     let mut total = D::zero();
     for i in 0..family.n_obs() {
         let mut h = D::from(family.offset[i] + family.basis.floor_offset[i]);
-        let mut h_prime = D::from(TRANSFORMATION_MONOTONICITY_EPS);
+        let mut h_prime = D::from(family.response_chart().floor(0.0)[1]);
         for k in 0..p_resp {
             let mut alpha = D::zero();
             for j in 0..p_cov {

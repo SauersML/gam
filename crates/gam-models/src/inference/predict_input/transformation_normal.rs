@@ -136,7 +136,8 @@ impl<'a> CtnRows<'a> {
             self.alpha.row(i),
             at.value.row(k),
             at.slope.row(k),
-            self.offset[i] + self.chart.floor(at.y[k]),
+            self.offset[i],
+            self.chart.floor(at.y[k]),
         )
     }
 

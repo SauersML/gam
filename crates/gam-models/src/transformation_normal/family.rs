@@ -343,7 +343,8 @@ impl TransformationNormalFamily {
                 fields.row(i),
                 self.basis.value.row(i),
                 self.basis.slope.row(i),
-                self.offset[i] + self.basis.floor_offset[i],
+                self.offset[i],
+                self.basis.chart.floor(self.basis.response[i]),
             );
             h[i] = row.h;
             h_prime[i] = row.h_prime;

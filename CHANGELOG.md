@@ -33,6 +33,11 @@
   generated data treated every row as having weight one. `gam generate` now reads that column;
   before, it failed for every weighted model.
 
+- **A transformation-normal fit no longer depends on the unit of the response.** The slope of the
+  transformation had a floor of 1e-8 per unit of the response, the knots reached at least 1e-3 units
+  past the data, and a response with a span below 1e-8 got knots on [-3, 3]. All three are now
+  relative to the span of the response. With a standard deviation of 1e9 the floor had dominated
+  the fit.
 - **Transformation-normal observation intervals exist at every level.** They were read from a
   closed form of the predictive distribution that treats the slope of the transformation as
   Gaussian. Where that slope is uncertain it reaches no level past a limit, or does not increase,

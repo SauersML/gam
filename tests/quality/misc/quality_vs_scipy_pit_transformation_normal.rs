@@ -46,9 +46,7 @@
 
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::{Column, run_python};
-use gam::transformation_normal::{
-    TRANSFORMATION_MONOTONICITY_EPS, TransformationNormalFitResult, ctn_row_geometry,
-};
+use gam::transformation_normal::{TransformationNormalFitResult, ctn_row_geometry};
 use gam::{
     FitConfig, FitRequest, FitResult, encode_recordswith_inferred_schema, fit_model,
     init_parallelism, materialize,
@@ -127,7 +125,7 @@ fn fitted_transform(
     y.iter()
         .enumerate()
         .map(|(i, &y)| {
-            let row = ctn_row_geometry(alpha.row(i), value.row(i), slope.row(i), chart.floor(y));
+            let row = ctn_row_geometry(alpha.row(i), value.row(i), slope.row(i), 0.0, chart.floor(y));
             (row.h, row.h_prime)
         })
         .unzip()
@@ -366,10 +364,10 @@ emit("u_mean", [float(u.mean())])
     // (2) The SCOP parameterization makes h' = ε + Σ M_r α_r structurally
     // positive; a value below the derivative floor signals a real monotonicity
     // failure (cancellation / mis-assembled basis), so we require it to clear ε.
+    let floor = tn.family.response_chart().floor(0.0)[1];
     assert!(
-        min_h_prime >= TRANSFORMATION_MONOTONICITY_EPS,
-        "transform not strictly monotone: min h' = {min_h_prime:.3e} < ε = {:.0e}",
-        TRANSFORMATION_MONOTONICITY_EPS
+        min_h_prime >= floor,
+        "transform not strictly monotone: min h' = {min_h_prime:.3e} < ε = {floor:.0e}"
     );
 
     // (3) The analytic M-spline derivative basis must reproduce the slope of the

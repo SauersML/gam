@@ -11,7 +11,7 @@
 //! transformation was
 //!
 //! ```text
-//! h(y) = h(y_b) + ε·(y − y_b),    ε = TRANSFORMATION_MONOTONICITY_EPS = 1e-8,
+//! h(y) = h(y_b) + ε·(y − y_b),    ε = 1e-8,
 //! ```
 //!
 //! the monotonicity floor and nothing else. Both inverse-transform consumers
@@ -77,10 +77,11 @@ struct Fixture {
     y: Vec<f64>,
 }
 
-fn fit_lognormal_ctn() -> Fixture {
+/// The lognormal sample measured in `unit`s.
+fn fit_lognormal_ctn(unit: f64) -> Fixture {
     init_parallelism();
     let mut rng = SplitMixNormalRng::new(0x2600_C7Du64);
-    let y: Vec<f64> = (0..N).map(|_| rng.standard_normal().exp()).collect();
+    let y: Vec<f64> = (0..N).map(|_| unit * rng.standard_normal().exp()).collect();
     assert!(
         y.iter().all(|value| value.is_finite() && *value > 0.0),
         "the lognormal fixture must be strictly positive and finite"
@@ -141,9 +142,26 @@ impl Fixture {
     }
 }
 
+/// The unit of the response is the caller's choice, so the scores of the fitted transformation do
+/// not depend on it. With a fixed floor of 1e-8 per unit under its slope, the transformation of a
+/// response with a spread of 1e9 was mostly that floor.
+#[test]
+fn the_scores_do_not_depend_on_the_unit_of_the_response() {
+    let scores = |unit: f64| {
+        let fixture = fit_lognormal_ctn(unit);
+        fixture.scores_at(&fixture.y)
+    };
+    let reference = scores(1.0);
+    for unit in [1.0e-9, 1.0e9] {
+        let gap = (&scores(unit) - &reference).iter().fold(0.0_f64, |m, d| m.max(d.abs()));
+        eprintln!("#2600 unit {unit:e}: largest difference of a score {gap:.3e}");
+        assert!(gap < 1.0e-4, "in units of {unit:e} a score moves by {gap:e}");
+    }
+}
+
 #[test]
 fn ctn_predictive_quantiles_invert_the_models_own_transform_2600() {
-    let fixture = fit_lognormal_ctn();
+    let fixture = fit_lognormal_ctn(1.0);
     let frame = fixture.frame(N);
     let grid = build_transformation_normal_quantile_grid(
         &fixture.model,
@@ -245,7 +263,7 @@ fn ctn_predictive_quantiles_invert_the_models_own_transform_2600() {
 
 #[test]
 fn ctn_transform_is_c1_across_the_fitted_support_boundary_2600() {
-    let fixture = fit_lognormal_ctn();
+    let fixture = fit_lognormal_ctn(1.0);
     let frame = fixture.frame(N);
     let grid = build_transformation_normal_quantile_grid(
         &fixture.model,
@@ -336,7 +354,7 @@ fn ctn_transform_is_c1_across_the_fitted_support_boundary_2600() {
 
 #[test]
 fn ctn_inverse_transform_draws_have_no_atoms_at_the_support_2600() {
-    let fixture = fit_lognormal_ctn();
+    let fixture = fit_lognormal_ctn(1.0);
     let n_rows = 64usize;
     let frame = fixture.frame(n_rows);
     let zero = Array1::<f64>::zeros(n_rows);
@@ -417,7 +435,7 @@ fn ctn_observation_bands_are_the_models_own_quantiles_at_every_level_2600() {
     // quantile: inside the tabulated support, past the fitted support (where the
     // grid inversion clamped), and past the ladder's own `z_max = 4` (where the
     // ladder clamped).
-    let fixture = fit_lognormal_ctn();
+    let fixture = fit_lognormal_ctn(1.0);
     let frame = fixture.frame(N);
     let zero = Array1::<f64>::zeros(N);
     let input = build_predict_input_for_model(
