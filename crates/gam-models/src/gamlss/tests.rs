@@ -2421,8 +2421,8 @@ pub(crate) fn binomial_location_scale_builder_populateswarm_start_betas() {
     let noise_design =
         build_term_collection_design(data.view(), builder.noisespec()).expect("noise design");
     let rho = compose_theta_from_hints_test(
-        builder.mean_penalty_count(&mean_design),
-        builder.noise_penalty_count(&noise_design),
+        mean_design.penalties.len(),
+        noise_design.penalties.len(),
         &None,
         &None,
         &Array1::zeros(0),
@@ -2466,8 +2466,8 @@ pub(crate) fn binomial_location_scale_exact_newton_spatial_joint_hyper_returns_f
     let noisespec_resolved =
         freeze_term_collection_from_design(&noisespec, &noise_design).expect("freeze noise spec");
     let rho = compose_theta_from_hints_test(
-        builder.mean_penalty_count(&mean_design),
-        builder.noise_penalty_count(&noise_design),
+        mean_design.penalties.len(),
+        noise_design.penalties.len(),
         &None,
         &None,
         &Array1::zeros(0),
@@ -2548,8 +2548,8 @@ pub(crate) fn gaussian_location_scale_exact_newton_spatial_joint_hyper_returns_f
     let noisespec_resolved =
         freeze_term_collection_from_design(&noisespec, &noise_design).expect("freeze noise spec");
     let rho = compose_theta_from_hints_test(
-        builder.mean_penalty_count(&mean_design),
-        builder.noise_penalty_count(&noise_design),
+        mean_design.penalties.len(),
+        noise_design.penalties.len(),
         &None,
         &None,
         &Array1::zeros(0),
@@ -2557,11 +2557,6 @@ pub(crate) fn gaussian_location_scale_exact_newton_spatial_joint_hyper_returns_f
     let blocks = builder
         .build_blocks(&rho, &mean_design, &noise_design, None, None)
         .expect("build blocks");
-    assert_eq!(
-        builder.noise_penalty_count(&noise_design),
-        noise_design.penalties.len(),
-        "Gaussian scale-block rho layout must contain only formula-native penalties"
-    );
     assert_eq!(
         blocks[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA]
             .penalties
@@ -2710,8 +2705,8 @@ pub(crate) fn gaussian_location_scale_family_exposes_joint_psi_hook_surface() {
     let noisespec_resolved =
         freeze_term_collection_from_design(&noisespec, &noise_design).expect("freeze noise spec");
     let rho = compose_theta_from_hints_test(
-        builder.mean_penalty_count(&mean_design),
-        builder.noise_penalty_count(&noise_design),
+        mean_design.penalties.len(),
+        noise_design.penalties.len(),
         &None,
         &None,
         &Array1::zeros(0),
@@ -4595,8 +4590,8 @@ pub(crate) fn binomial_location_scale_builder_refuses_log_sigma_intercept_3879()
         "#3879 fixture premise: an ungauged log_sigma spec carries the intercept"
     );
     let rho = compose_theta_from_hints_test(
-        builder.mean_penalty_count(&mean_design),
-        builder.noise_penalty_count(&noise_design),
+        mean_design.penalties.len(),
+        noise_design.penalties.len(),
         &None,
         &None,
         &Array1::zeros(0),
@@ -4612,14 +4607,9 @@ pub(crate) fn binomial_location_scale_builder_refuses_log_sigma_intercept_3879()
         build_term_collection_design(data.view(), &gauged).expect("gauge-fixed design");
     assert!(noise_design.intercept_range.is_empty());
     assert_eq!(noise_design.design.ncols(), 1);
-    assert_eq!(
-        builder.noise_penalty_count(&noise_design),
-        noise_design.penalties.len(),
-        "#3879: the binomial log-sigma rho layout carries only formula-native penalties"
-    );
     let rho = compose_theta_from_hints_test(
-        builder.mean_penalty_count(&mean_design),
-        builder.noise_penalty_count(&noise_design),
+        mean_design.penalties.len(),
+        noise_design.penalties.len(),
         &None,
         &None,
         &Array1::zeros(0),
