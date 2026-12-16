@@ -88,6 +88,7 @@ pub(crate) struct HessianRootInputs<'a> {
 /// weights repeat bit for bit across outer evaluations (Gaussian identity,
 /// whose working weights are the prior weights), the Gram and its
 /// eigendecomposition would be recomputed identically on every one of them.
+#[derive(Debug)]
 pub(crate) struct DataRoot {
     weights: Array1<f64>,
     rows: Vec<Array1<f64>>,
@@ -103,16 +104,19 @@ pub(crate) struct DataRoot {
     path_rows: usize,
 }
 
-/// One design's memoized data root. It is keyed on the weights alone, so the
-/// owner must clear it whenever the design it borrows is replaced.
-#[derive(Default)]
+/// One design's memoized data root. It is keyed on the weights alone, so another
+/// design needs another cache.
+#[derive(Debug, Default)]
 pub(crate) struct DataRootCache(std::sync::Mutex<Option<std::sync::Arc<DataRoot>>>);
 
-impl DataRootCache {
-    pub(crate) fn clear(&self) {
-        *self.0.lock().expect("data-root cache lock poisoned") = None;
+impl DataRoot {
+    /// `R_G` as a matrix.
+    pub(crate) fn to_matrix(&self) -> Array2<f64> {
+        Array2::from_shape_fn((self.rows.len(), self.column_norms.len()), |(i, j)| self.rows[i][j])
     }
+}
 
+impl DataRootCache {
     fn lookup(&self, weights: ArrayView1<'_, f64>) -> Option<std::sync::Arc<DataRoot>> {
         let guard = self.0.lock().expect("data-root cache lock poisoned");
         guard
@@ -151,7 +155,7 @@ impl DataRootCache {
 /// criterion's own central difference `20.7`, and the iso-κ search stalled. QR is backward
 /// stable on the rows, `R = Q̃ᵀ(√W·X + ΔB)` with `‖Δb_j‖ ≤ γ·‖b_j‖`, so each singular value of
 /// the stacked root carries `O(ε·σ_max)` absolute error instead of the Gram's `O(ε·σ_max²)`.
-fn data_root_rows(
+pub(crate) fn data_root_rows(
     inputs: &HessianRootInputs<'_>,
     governor: &MemoryGovernor,
 ) -> Result<std::sync::Arc<DataRoot>, String> {
@@ -270,8 +274,11 @@ pub(crate) fn assembled_logdet_error_bound(spectrum: &[f64]) -> f64 {
 /// `√EPSILON` envelope its consumers compare criterion values against, so the
 /// root-scale route would be pure cost.
 pub(crate) fn assembled_logdet_is_resolved(spectrum: &[f64], assembled_logdet: f64) -> bool {
-    let envelope = f64::EPSILON.sqrt() * (1.0 + assembled_logdet.abs());
-    assembled_logdet_error_bound(spectrum) <= envelope
+    logdet_error_is_negligible(assembled_logdet_error_bound(spectrum), assembled_logdet)
+}
+
+pub(crate) fn logdet_error_is_negligible(bound: f64, logdet: f64) -> bool {
+    bound <= f64::EPSILON.sqrt() * (1.0 + logdet.abs())
 }
 
 /// The full spectral operator from `B = [√W·X ; √λ_k R_k ; √δ I]`.
@@ -1187,9 +1194,6 @@ mod tests {
             price(&moved, 3.0e2, None).to_bits()
         );
         assert!(!std::sync::Arc::ptr_eq(&first, &cached_root(&cache, &moved)));
-
-        cache.clear();
-        assert!(cache.lookup(moved.view()).is_none());
     }
 
     /// A design of many row blocks gets the same bits on one thread as on four, also when the

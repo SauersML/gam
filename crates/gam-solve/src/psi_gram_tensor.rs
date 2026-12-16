@@ -1551,6 +1551,7 @@ impl PsiGramTensor {
             // once-built ψ-invariant frozen row bundle after this returns; the
             // tensor itself is n-free and holds no row vectors to build it from.
             frozen_rows: None,
+            data_root: Default::default(),
         }
     }
 }

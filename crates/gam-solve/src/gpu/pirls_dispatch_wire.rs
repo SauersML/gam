@@ -731,7 +731,7 @@ mod linux_impl {
         // cached Gram statistics and every row array is an O(1) `ArcArray1`
         // clone. One optimisation, both routes.
         let frozen = input.frozen_rows.clone();
-        let products = frozen.as_ref().map(|_| input.fixed_cache.score_and_weighted_rss(&qbeta));
+        let products = frozen.as_ref().map(|_| input.fixed_cache.score_and_weighted_rss(&qbeta, None));
         // Original-basis coefficient vectors to the transformed basis.
         let to_transformed = |v: Array1<f64>| -> Array1<f64> {
             if let Some(qs_v) = input.qs {

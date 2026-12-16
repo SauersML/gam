@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A Gaussian fit no longer jumps between two solutions beside a heavy penalty.** The coefficients
+  came from the assembled matrix, and its rounding decided whether directions that the data hold only
+  weakly counted. On 300 rows with one point at `x = 1e6`, the default `s(x)` had a criterion of
+  211.38 at one log smoothing parameter and of 349.46 at another 0.003 away. The rows are solved
+  now wherever the matrix is too coarse, as the determinant in the criterion already was.
 - **A search for the smoothing no longer ends on a level stretch above a point it has already
   found.** A step was taken as the answer once its gradient was small, before the values were
   compared. In a Gaussian fit with four penalties the search went from a criterion of -13001.93 to

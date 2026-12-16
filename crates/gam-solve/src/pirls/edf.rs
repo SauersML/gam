@@ -17,6 +17,8 @@ pub(crate) struct StablePLSResult {
     pub penalized_hessian: SymmetricMatrix,
     /// Effective degrees of freedom
     pub edf: f64,
+    /// `R` with `RᵀR = XᵀWX`, where the assembled matrix was too coarse and the rows gave `beta`.
+    pub data_root: Option<Array2<f64>>,
 }
 
 /// EDF from the factorization of a dense penalized Hessian.

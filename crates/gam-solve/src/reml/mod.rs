@@ -6851,9 +6851,9 @@ pub(crate) struct RemlState<'a> {
     pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
     pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
     /// The data half `R_G` (`R_GᵀR_G = XᵀWX`) of the root-scale Hessian
-    /// operator, kept for the weights it was formed at. Keyed to `x`, so
-    /// `reset_surface` clears it.
-    pub(crate) data_root_cache: laml_logdet::DataRootCache,
+    /// operator, kept for the weights it was formed at. The Gaussian solve
+    /// shares it. Keyed to `x`, so `reset_surface` starts another one.
+    pub(crate) data_root_cache: Arc<laml_logdet::DataRootCache>,
     /// The λ-free half of every evaluation's `log|Sλ|₊` factorization — each
     /// penalty's unit root and each block's structural rank — for the penalty
     /// list in `canonical_penalties`. See [`Self::penalty_unit_spectra`].

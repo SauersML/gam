@@ -18,15 +18,20 @@ use super::{
     pirls_data_log_kernel_from_eta,
 };
 use crate::estimate::EstimationError;
+use crate::estimate::reml::laml_logdet::{
+    DataRootCache, HessianRootInputs, data_root_rows, logdet_error_is_negligible,
+};
 use faer::Side;
 use faer::sparse::SparseColMat;
 use gam_linalg::faer_ndarray::{
-    FaerEigh, FaerLinalgError, FaerSymmetricFactor, array1_to_col_matmut,
+    FaerEigh, FaerLinalgError, FaerSvd, FaerSymmetricFactor, array1_to_col_matmut, array2_to_matmut,
+    fast_ab,
 };
-use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
+use gam_linalg::matrix::{DesignMatrix, FactorizedSystem, SymmetricMatrix};
 use gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper;
 use gam_linalg::utils::{StableSolver, array_is_finite, inf_norm};
 use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink};
+use gam_runtime::resource::MemoryGovernor;
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
 use std::sync::Arc;
 
@@ -178,6 +183,8 @@ pub struct GaussianFixedCache {
     /// derivatives per trial. `None` on the exact (non-stale) path, where the
     /// rows are freshly realised from the design.
     pub frozen_rows: Option<Arc<GaussianFrozenRows>>,
+    /// The root of `XᵀWX` from the rows, shared with the criterion's `log|H|`.
+    pub(crate) data_root: Arc<DataRootCache>,
 }
 
 /// A coefficient vector near every penalized fit, with its residual `r = y − offset − Xβ`.
@@ -196,14 +203,31 @@ impl GaussianFixedCache {
     ///
     /// Both are taken as differences to the reference fit. Without one the residual sum is what is
     /// left of `(y − offset)ᵀW(y − offset)`, and it loses the digits by which that is larger.
-    pub fn score_and_weighted_rss(&self, beta: &Array1<f64>) -> (Array1<f64>, f64) {
+    ///
+    /// `data_root` is the `R` with `RᵀR = XᵀWX` that `beta` was solved from. Large coefficients
+    /// along a direction the data hardly see multiply the rounding of the formed product.
+    pub fn score_and_weighted_rss(
+        &self,
+        beta: &Array1<f64>,
+        data_root: Option<&Array2<f64>>,
+    ) -> (Array1<f64>, f64) {
         let (step, score_at_start, rss_at_start) = match &self.reference {
             Some(fit) => (beta - &fit.beta, &fit.score, fit.weighted_rss),
             None => (beta.clone(), &self.xtwy_orig, self.centered_weighted_y_sq),
         };
-        let mut score = self.xtwx_orig.dot(&step);
+        let (mut score, energy) = match data_root {
+            Some(root) => {
+                let image = root.dot(&step);
+                (root.t().dot(&image), image.dot(&image))
+            }
+            None => {
+                let score = self.xtwx_orig.dot(&step);
+                let energy = step.dot(&score);
+                (score, energy)
+            }
+        };
         score -= score_at_start;
-        let rss = rss_at_start - step.dot(score_at_start) + step.dot(&score);
+        let rss = rss_at_start - 2.0 * step.dot(score_at_start) + energy;
         (score, rss.max(0.0))
     }
 }
@@ -277,6 +301,7 @@ pub(super) fn solve_penalized_least_squares_implicit(
             beta: Coefficients::new(betavec),
             penalized_hessian: SymmetricMatrix::Sparse(h_sparse),
             edf,
+            data_root: None,
         });
     }
 
@@ -344,11 +369,18 @@ pub(super) fn solve_penalized_least_squares_implicit(
 
     // 3. No stabilization ridge (#2901 V22, SPEC rules 5 and 23). H is exactly
     // `XᵀWX + S_λ`: no δI is added, no `δ·μ` enters the RHS, and the returned
-    // matrix is the one the outer criterion reads. A strict Cholesky certifies a
-    // positive-definite H. When it refuses, H is solved on its numerically
-    // identified subspace by `minimum_norm_pls_solve`.
-    let (betavec, edf) = match StableSolver::new().factorize(&penalized_hessian) {
-        Ok(factor @ FaerSymmetricFactor::Llt(_)) => {
+    // matrix is the one the outer criterion reads.
+    //
+    // Its entries carry a rounding of `ε·‖H‖`, below which the data's curvature is lost beside a
+    // heavy penalty. There rounding decides whether a Cholesky passes and what it solves, and the
+    // fit would jump from one smoothing parameter to the next. So the rows are solved instead, as
+    // soon as the criterion takes `log|H|` from them. Without rows, an H that Cholesky refuses is
+    // solved on its numerically identified subspace.
+    let rows_are_current = gaussian_fixed_cache.is_none_or(|cache| !cache.row_prediction_is_stale);
+    let (betavec, edf, data_root) = match StableSolver::new().factorize(&penalized_hessian) {
+        Ok(factor @ FaerSymmetricFactor::Llt(_))
+            if !rows_are_current || matrix_resolves_its_modes(&penalized_hessian, &factor) =>
+        {
             let betavec = refined_solution(
                 &rhs,
                 penalty,
@@ -370,15 +402,40 @@ pub(super) fn solve_penalized_least_squares_implicit(
                 ));
             }
             let edf = calculate_edf_from_factor(&factor, penalty)?;
-            (betavec, edf)
+            (betavec, edf, None)
         }
-        _ => minimum_norm_pls_solve(&penalized_hessian, &rhs, penalty)?,
+        _ if rows_are_current => {
+            let root = data_root_rows(
+                &HessianRootInputs {
+                    design: x_original,
+                    weights,
+                    penalties: &[],
+                    lambdas: &[],
+                    data_root: gaussian_fixed_cache.map(|cache| cache.data_root.as_ref()),
+                },
+                MemoryGovernor::global(),
+            )
+            .map_err(EstimationError::InvalidInput)?
+            .to_matrix();
+            let (betavec, edf) = match transform {
+                Some(WorkingReparamTransform::Dense(qs)) => {
+                    row_root_pls_solve(&fast_ab(&root, qs.as_ref()), &rhs, penalty)?
+                }
+                None => row_root_pls_solve(&root, &rhs, penalty)?,
+            };
+            (betavec, edf, Some(root))
+        }
+        _ => {
+            let (betavec, edf) = minimum_norm_pls_solve(&penalized_hessian, &rhs, penalty)?;
+            (betavec, edf, None)
+        }
     };
 
     Ok(StablePLSResult {
         beta: Coefficients::new(betavec),
         penalized_hessian: SymmetricMatrix::Dense(penalized_hessian),
         edf,
+        data_root,
     })
 }
 
@@ -418,8 +475,55 @@ fn refined_solution(
     Ok(beta)
 }
 
+/// The test by which the criterion takes `log|H|` from the assembled matrix: the rounding
+/// `p·ε·‖H‖` of its spectrum moves `log|H|` by `p·ε·‖H‖·tr(H⁻¹)` at most.
+fn matrix_resolves_its_modes(hessian: &Array2<f64>, factor: &FaerSymmetricFactor) -> bool {
+    let p = hessian.nrows();
+    let mut inverse = Array2::<f64>::eye(p);
+    factor.solve_in_place(array2_to_matmut(&mut inverse));
+    let norm = inf_norm(hessian.rows().into_iter().map(|row| row.mapv(f64::abs).sum()));
+    let bound = p as f64 * f64::EPSILON * norm * inverse.diag().sum();
+    logdet_error_is_negligible(bound, factor.logdet())
+}
+
+/// Penalized least squares from the root `B = [R ; E]` of `H = BᵀB`, with `RᵀR = XᵀWX`.
+///
+/// With `B = U Σ Vᵀ` this is `β = V Σ⁻² Vᵀ r` and `EDF = Σ (1 − ‖E v_i‖² / σ_i²)`, over the
+/// directions with `σ_i > m·ε·σ_max` for the `m` rows of `B`. What is left out no data and no
+/// penalty reach. The assembled matrix loses a direction at `√(p·ε)·σ_max` already.
+fn row_root_pls_solve(
+    data_root: &Array2<f64>,
+    rhs: &Array1<f64>,
+    penalty: &PirlsPenalty,
+) -> Result<(Array1<f64>, f64), EstimationError> {
+    let stacked = ndarray::concatenate![ndarray::Axis(0), *data_root, *penalty.root()];
+    let (_, singular, directions) =
+        stacked.svd(false, true).map_err(EstimationError::LinearSystemSolveFailed)?;
+    let directions = directions.ok_or(EstimationError::InnerSolveUnresolvedAtRho {
+        context: "the singular vectors of the penalized rows",
+    })?;
+    let largest = singular.iter().copied().fold(0.0, f64::max);
+    let resolved = stacked.nrows().max(rhs.len()) as f64 * f64::EPSILON * largest;
+    let mut beta = Array1::<f64>::zeros(rhs.len());
+    let mut edf = 0.0;
+    for (direction, &sigma) in directions.rows().into_iter().zip(&singular) {
+        if sigma > resolved {
+            beta.scaled_add(direction.dot(rhs) / sigma / sigma, &direction);
+            let held = penalty.root().dot(&direction) / sigma;
+            edf += 1.0 - held.dot(&held);
+        }
+    }
+    if !array_is_finite(&beta) {
+        return Err(EstimationError::InnerSolveUnresolvedAtRho {
+            context: "the penalized solve from the rows",
+        });
+    }
+    Ok((beta, edf.max(0.0)))
+}
+
 /// Minimum-norm penalized least squares on the numerically identified subspace
-/// of `H = XᵀWX + S_λ`, for an H that a strict Cholesky refused (#2901 V22).
+/// of `H = XᵀWX + S_λ`, for an H that a strict Cholesky refused (#2901 V22) and
+/// whose rows are not at hand.
 ///
 /// With `H = V Λ Vᵀ` and the rounding band `τ = p·ε·‖H‖₂`, the identified
 /// directions are those with `λ_i > τ`:
@@ -480,6 +584,104 @@ fn minimum_norm_pls_solve(
 mod tests {
     use super::*;
     use ndarray::array;
+
+    /// A cubic whose terms have scales down to 0.03, turned so that a penalty of up to 1e16 on a
+    /// fifth column touches every entry of the matrix. On the way there the assembled matrix first
+    /// gets too coarse for `log|H|`, then loses the cubic. In the terms' own coordinates the same
+    /// problem is solved without loss.
+    #[test]
+    fn the_penalized_deviance_does_not_jump_where_the_assembled_matrix_loses_the_data() {
+        let (n, p) = (120, 5);
+        let y = Array1::from_shape_fn(n, |i| (6.0 * i as f64 / n as f64).sin());
+        let own = Array2::from_shape_fn((n, p), |(i, j)| {
+            let t = 2.0 * (i as f64 + 0.5) / n as f64 - 1.0;
+            match j {
+                0 => 1.0,
+                1 => t,
+                2 => 1.5 * t * t - 0.5,
+                3 => 2.5 * t * t * t - 1.5 * t,
+                _ => (9.0 * t).cos(),
+            }
+        });
+        let scales = array![1.0, 0.3, 0.1, 0.03, 1.0];
+        let mirror = array![0.5, -0.3, 0.4, 0.6, 0.38];
+        let outer = Array2::from_shape_fn((p, p), |(i, j)| mirror[i] * mirror[j]);
+        let turn = Array2::<f64>::eye(p) - outer * (2.0 / mirror.dot(&mirror));
+        let scaled = &own * &scales;
+        let turned = scaled.dot(&turn);
+        let transform = WorkingReparamTransform::Dense(Arc::new(turn.clone()));
+        let ones = Array1::<f64>::ones(n);
+        let zeros = Array1::<f64>::zeros(n);
+        let cache_of = |x: &Array2<f64>| GaussianFixedCache {
+            xtwx_orig: x.t().dot(x),
+            xtwy_orig: x.t().dot(&y),
+            centered_weighted_y_sq: y.dot(&y),
+            reference: None,
+            row_prediction_is_stale: false,
+            xtwx_sparse_orig: None,
+            frozen_rows: None,
+            data_root: Default::default(),
+        };
+        let forms = [
+            (&turned, None, cache_of(&turned)),
+            (&scaled, Some(&transform), cache_of(&scaled)),
+        ];
+        for step in 0..140 {
+            let root = (0.1 * step as f64 + 5.0).exp();
+            let penalty_row = &turn.slice(ndarray::s![4..5, ..]) * root;
+            let penalty = PirlsPenalty::Dense {
+                s_transformed: penalty_row.t().dot(&penalty_row),
+                e_transformed: penalty_row.clone(),
+            };
+            let gram = own.t().dot(&own);
+            let mut curvature = gram.clone();
+            curvature[[4, 4]] += root * root;
+            let factor = StableSolver::new()
+                .factorize(&curvature)
+                .expect("a well-conditioned system");
+            let score = own.t().dot(&y);
+            let mut free = score.clone();
+            factor.solve_in_place(array1_to_col_matmut(&mut free));
+            let least = y.dot(&y) - score.dot(&free);
+            let mut solved = gram;
+            factor.solve_in_place(array2_to_matmut(&mut solved));
+            let edf = solved.diag().sum();
+
+            for (design, transform, cache) in &forms {
+                let dense = gam_linalg::matrix::DenseDesignMatrix::from((*design).clone());
+                let fit = solve_penalized_least_squares_implicit(
+                    &DesignMatrix::Dense(dense),
+                    *transform,
+                    y.view(),
+                    ones.view(),
+                    zeros.view(),
+                    &penalty,
+                    &mut PirlsWorkspace::default(),
+                    Some(cache),
+                )
+                .expect("the penalized solve");
+                let beta: &Array1<f64> = fit.beta.as_ref();
+                let own_basis = transform.map_or_else(|| beta.clone(), |turn| turn.apply(beta));
+                let residual = &y - &design.dot(&own_basis);
+                let held = penalty_row.dot(beta);
+                let held = held.dot(&held);
+                let (_, summed) = cache.score_and_weighted_rss(&own_basis, fit.data_root.as_ref());
+                for deviance in [residual.dot(&residual) + held, summed + held] {
+                    assert!(
+                        (deviance - least).abs() < 1e-7 * least,
+                        "penalty root {root:.3e}, rows solved: {}: penalized deviance \
+                         {deviance:.12e}, its minimum {least:.12e}",
+                        fit.data_root.is_some()
+                    );
+                }
+                assert!(
+                    (fit.edf - edf).abs() < 1e-5,
+                    "penalty root {root:.3e}: edf {} instead of {edf}",
+                    fit.edf
+                );
+            }
+        }
+    }
 
     /// At `λ = e³⁶` only the straight line is left that second differences do not see, and two
     /// sums give that line. A single solve of the assembled system misses it by about 1e-2 in the

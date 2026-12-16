@@ -753,6 +753,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         let beta_transformed = pls_result.beta;
         let penalized_hessian = pls_result.penalized_hessian;
         let edf = pls_result.edf;
+        let data_root = pls_result.data_root;
 
         // eta = offset + X Qs beta (composed, no materialization) unless a
         // design-moving ψ tensor cache explicitly says the surface rows are a
@@ -814,7 +815,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // the producer attached the once-built frozen bundle we clone its
             // `ArcArray1` handles (O(1), zero element touches) instead of
             // re-materialising ~16·n elements per κ callback — the #1868 fix.
-            let (grad_orig, weighted_rss) = cache.score_and_weighted_rss(&qbeta);
+            let (grad_orig, weighted_rss) = cache.score_and_weighted_rss(&qbeta, data_root.as_ref());
             let score_operands = [
                 to_active_basis(&grad_orig + &cache.xtwy_orig),
                 to_active_basis(cache.xtwy_orig.clone()),

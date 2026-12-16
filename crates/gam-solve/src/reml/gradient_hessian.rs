@@ -4323,7 +4323,7 @@ impl<'a> RemlState<'a> {
             .write()
             .expect("flat-GLM first-step Gram cache lock poisoned") = None;
         // The root-scale operator's data root is keyed to the same design.
-        self.data_root_cache.clear();
+        self.data_root_cache = Default::default();
         *self
             .persistent_warm_start_key
             .write()
@@ -6660,6 +6660,7 @@ impl<'a> RemlState<'a> {
             // Exact (non-stale) path: rows are freshly realised from the design,
             // so there is no shared frozen-row bundle to attach (#1868).
             frozen_rows: None,
+            data_root: Arc::clone(&self.data_root_cache),
         });
         log::debug!(
             "[gaussian-fixed-cache] built p={} n={} in {:.3} ms",
