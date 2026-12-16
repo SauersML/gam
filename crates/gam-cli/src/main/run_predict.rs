@@ -1346,522 +1346,6 @@ fn build_saved_latent_window_alo_input(
     Ok(gam_predict::SavedModelAloInput::survival(input))
 }
 
-pub(crate) struct LatentWindowPluginJet {
-    survival: f64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SavedLatentWindowKind {
-    Survival,
-    EventProbability,
-}
-
-impl SavedLatentWindowKind {
-    fn label(self) -> &'static str {
-        match self {
-            SavedLatentWindowKind::Survival => "saved latent survival",
-            SavedLatentWindowKind::EventProbability => "saved latent binary",
-        }
-    }
-
-    fn response_from_survival(self, survival: f64) -> f64 {
-        match self {
-            SavedLatentWindowKind::Survival => survival,
-            SavedLatentWindowKind::EventProbability => 1.0 - survival,
-        }
-    }
-
-    fn write_predictions(
-        self,
-        path: &Path,
-        ids: Option<&IdColumn>,
-        eta: ArrayView1<'_, f64>,
-        mean_plugin: ArrayView1<'_, f64>,
-        mean: ArrayView1<'_, f64>,
-        band: Option<ResponseBand<'_>>,
-    ) -> CliResult<()> {
-        match self {
-            // The window integrates the response over the local posterior of
-            // `(η, q_entry, q_exit)`; no single η SD describes that band.
-            SavedLatentWindowKind::Survival => {
-                write_survival_prediction_csv(path, ids, eta, mean_plugin, mean, None, band)
-            }
-            SavedLatentWindowKind::EventProbability => {
-                write_survival_binary_prediction_csv(path, ids, eta, mean_plugin, mean, band)
-            }
-        }
-    }
-}
-
-pub(crate) struct PreparedSavedLatentWindowPrediction {
-    sigma: f64,
-    fit: UnifiedFitResult,
-    eta: Array1<f64>,
-    q_entry: Array1<f64>,
-    q_exit: Array1<f64>,
-}
-
-/// One latent-window row's posterior standard deviation and central interval,
-/// both read from the law its posterior mean is the mean of (gam#3560).
-///
-/// `row_mean` is that published mean. The deviation is the square root of the
-/// CENTRED second moment, a sum of non-negative terms: `E[S²] − E[S]²` resolves
-/// the variance of a nearly-certain window only to the rounding of
-/// `E[S²] ≈ E[S]²`, and reported that rounding — or the zero a clip made of it —
-/// as the row's standard error (gam#4086 made the same repair to the
-/// location-scale producer).
-///
-/// The interval is the law's own central one. `mean ± z·sd` clamped to `[0, 1]`
-/// is not an interval of that law at all: on a window whose survival is near
-/// either rail it carries every miss in one tail and covers an endpoint the law
-/// never reaches, so it is conservative in the high-survival regime and
-/// anti-conservative in the low one. Its ends are values the response attains,
-/// so nothing is clamped. A law with no spread along any coordinate is a point
-/// mass in the response, and its interval is that point.
-///
-/// The axis the interval resolves exactly is chosen among those the window
-/// survival is MONOTONE along, not by responsiveness alone. This row's response
-/// projects a node outside the monotone time block's cone onto its boundary
-/// (`q_exit = x[2].max(q_entry)` above), and that projection makes the entry
-/// coordinate move the exit offset too wherever it is active, so the window
-/// survival can turn over in `q_entry` while staying monotone in the latent mean
-/// and the exit offset. Resolving a coordinate it turns over along would refuse
-/// the whole prediction; the factorization is an identity for every ordering, so
-/// taking a coordinate that is monotone is choosing a valid decomposition rather
-/// than falling back from an invalid one.
-fn latent_window_row_band(
-    quadctx: &gam::quadrature::QuadratureContext,
-    row_mu: [f64; 3],
-    row_cov: [[f64; 3]; 3],
-    row_mean: f64,
-    level: f64,
-    response: impl Fn([f64; 3]) -> Result<f64, String>,
-) -> Result<(f64, f64, f64), String> {
-    let variance = gam::quadrature::normal_expectation_nd_adaptive_result::<3, _, _, String>(
-        quadctx,
-        row_mu,
-        row_cov,
-        15,
-        |x| {
-            response(x).map(|value| {
-                let deviation = value - row_mean;
-                deviation * deviation
-            })
-        },
-    )?;
-    let (lower, upper) =
-        gam::quadrature::central_response_interval_on_a_monotone_axis::<3, _, String>(
-            quadctx, row_mu, row_cov, 15, level, &response,
-        )?
-        .unwrap_or((row_mean, row_mean));
-    Ok((variance.max(0.0).sqrt(), lower, upper))
-}
-
-pub(crate) fn latent_window_plugin_survival(
-    quadctx: &gam::quadrature::QuadratureContext,
-    q_entry: f64,
-    q_exit: f64,
-    unloaded_mass_entry: f64,
-    unloaded_mass_exit: f64,
-    mu: f64,
-    sigma: f64,
-) -> Result<LatentWindowPluginJet, String> {
-    let row = gam::families::survival::lognormal_kernel::LatentSurvivalRow::right_censored(
-        q_entry.exp(),
-        q_exit.exp(),
-        unloaded_mass_entry,
-        unloaded_mass_exit,
-    );
-    let jet = gam::families::survival::lognormal_kernel::LatentSurvivalRowJet::evaluate(
-        quadctx, &row, mu, sigma,
-    )
-    .map_err(|e| format!("latent hazard-window prediction failed: {e}"))?;
-    Ok(LatentWindowPluginJet {
-        survival: jet.log_lik.exp().clamp(0.0, 1.0),
-    })
-}
-
-pub(crate) fn block_range_by_role(
-    fit: &UnifiedFitResult,
-    role: BlockRole,
-) -> Option<std::ops::Range<usize>> {
-    let mut offset = 0usize;
-    for block in &fit.blocks {
-        let end = offset + block.beta.len();
-        if block.role == role {
-            return Some(offset..end);
-        }
-        offset = end;
-    }
-    None
-}
-
-pub(crate) fn saved_latent_window_local_covariances(
-    cov_design: &DesignMatrix,
-    x_time_entry: &Array2<f64>,
-    x_time_exit: &Array2<f64>,
-    fit: &UnifiedFitResult,
-    backend: &PredictionCovarianceBackend<'_>,
-    kind: SavedLatentWindowKind,
-) -> Result<Vec<Vec<Array1<f64>>>, String> {
-    let fit_dim = backend.nrows();
-    let mean_range = block_range_by_role(fit, BlockRole::Mean).ok_or_else(|| {
-        format!(
-            "{} model is missing its mean block",
-            kind.label()
-        )
-    })?;
-    let time_range = block_range_by_role(fit, BlockRole::Time).ok_or_else(|| {
-        format!(
-            "{} model is missing its time block",
-            kind.label()
-        )
-    })?;
-    rowwise_local_covariances(backend, cov_design.nrows(), 3, |rows| {
-        let mean_rows = cov_design
-            .try_row_chunk(rows.clone())
-            .map_err(|e| e.to_string())?;
-        let time_entry_rows = x_time_entry.slice(s![rows.clone(), ..]).to_owned();
-        let time_exit_rows = x_time_exit.slice(s![rows.clone(), ..]).to_owned();
-        let mut mean_grad = Array2::<f64>::zeros((mean_rows.nrows(), fit_dim));
-        mean_grad
-            .slice_mut(s![.., mean_range.clone()])
-            .assign(&mean_rows);
-        let mut entry_grad = Array2::<f64>::zeros((time_entry_rows.nrows(), fit_dim));
-        entry_grad
-            .slice_mut(s![.., time_range.clone()])
-            .assign(&time_entry_rows);
-        let mut exit_grad = Array2::<f64>::zeros((time_exit_rows.nrows(), fit_dim));
-        exit_grad
-            .slice_mut(s![.., time_range.clone()])
-            .assign(&time_exit_rows);
-        Ok(vec![mean_grad, entry_grad, exit_grad])
-    })
-    .map_err(|e| {
-        format!(
-            "{} covariance application failed: {e}",
-            kind.label()
-        )
-    })
-}
-
-pub(crate) fn prepare_saved_latent_window_prediction(
-    model: &SavedModel,
-    cov_design: &DesignMatrix,
-    prepared: &PreparedSurvivalTimeStack,
-    primary_offset: &Array1<f64>,
-    kind: SavedLatentWindowKind,
-) -> Result<PreparedSavedLatentWindowPrediction, String> {
-    let (sigma, _) = fixed_hazard_multiplier_from_saved_family(&model.family_state)?;
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
-    let beta_block = fit.block_by_role(BlockRole::Mean).ok_or_else(|| {
-        format!(
-            "{} model is missing its mean coefficient block",
-            kind.label()
-        )
-    })?;
-    let beta = beta_block.beta.clone();
-    if beta.len() != cov_design.ncols() {
-        return Err(format!(
-            "{} model/design mismatch: beta has {} coefficients but design has {} columns",
-            kind.label(),
-            beta.len(),
-            cov_design.ncols()
-        ));
-    }
-    let beta_time = fit.beta_time().to_owned();
-    if beta_time.is_empty() {
-        return Err(format!(
-            "{} model is missing its time coefficient block",
-            kind.label()
-        ));
-    }
-    if beta_time.len() != prepared.time_design_exit.ncols() {
-        return Err(format!(
-            "{} time/design mismatch: beta_time has {} coefficients but rebuilt time design has {} columns",
-            kind.label(),
-            beta_time.len(),
-            prepared.time_design_exit.ncols()
-        ));
-    }
-    let eta = cov_design.dot(&beta) + primary_offset;
-    let q_entry = prepared.time_design_entry.dot(&beta_time) + &prepared.eta_offset_entry;
-    let q_exit = prepared.time_design_exit.dot(&beta_time) + &prepared.eta_offset_exit;
-
-    Ok(PreparedSavedLatentWindowPrediction {
-        sigma,
-        fit,
-        eta,
-        q_entry,
-        q_exit,
-    })
-}
-
-fn write_latent_window_predictions(
-    args: &PredictArgs,
-    model: &SavedModel,
-    ids: Option<&IdColumn>,
-    cov_design: &DesignMatrix,
-    prepared: &PreparedSurvivalTimeStack,
-    primary_offset: &Array1<f64>,
-    kind: SavedLatentWindowKind,
-) -> Result<(), String> {
-    let state =
-        prepare_saved_latent_window_prediction(model, cov_design, prepared, primary_offset, kind)?;
-    let n = cov_design.nrows();
-    let quadctx = gam::quadrature::QuadratureContext::new();
-    let plugin_jets = (0..n)
-        .map(|i| {
-            latent_window_plugin_survival(
-                &quadctx,
-                state.q_entry[i],
-                state.q_exit[i],
-                prepared.unloaded_mass_entry[i],
-                prepared.unloaded_mass_exit[i],
-                state.eta[i],
-                state.sigma,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let plugin_mean = Array1::from_vec(
-        plugin_jets
-            .iter()
-            .map(|jet| kind.response_from_survival(jet.survival))
-            .collect(),
-    );
-
-    let covariance_mode = resolved_covariance_mode(args, model);
-    let local_covariances = {
-        let backend = prediction_backend_from_model(model, covariance_mode)?;
-        if backend.nrows() != state.fit.beta.len() {
-            return Err(format!(
-                "{} covariance/backend mismatch: got dimension {}, expected {}",
-                kind.label(),
-                backend.nrows(),
-                state.fit.beta.len()
-            ));
-        }
-        let x_time_entry = prepared
-            .time_design_entry
-            .try_to_dense_arc("latent survival entry time covariance design")?;
-        let x_time_exit = prepared
-            .time_design_exit
-            .try_to_dense_arc("latent survival exit time covariance design")?;
-        Some(saved_latent_window_local_covariances(
-            cov_design,
-            &x_time_entry,
-            &x_time_exit,
-            &state.fit,
-            &backend,
-            kind,
-        )?)
-    };
-
-    let mean: Array1<f64>;
-    // Every band field is produced together or not at all, so they are bound
-    // from this block rather than pre-set to `None` and overwritten.
-    let (mean_sd, mean_lo, mean_hi) = {
-        let local_cov = local_covariances.as_ref().ok_or_else(|| {
-            "internal error: latent window posterior mean requires local covariance".to_string()
-        })?;
-        let mut posterior_mean = Array1::<f64>::zeros(n);
-        let mut response_sd = if args.uncertainty {
-            Some(Array1::<f64>::zeros(n))
-        } else {
-            None
-        };
-        let mut response_lower = if args.uncertainty {
-            Some(Array1::<f64>::zeros(n))
-        } else {
-            None
-        };
-        let mut response_upper = if args.uncertainty {
-            Some(Array1::<f64>::zeros(n))
-        } else {
-            None
-        };
-        for i in 0..n {
-            let row_mu = [state.eta[i], state.q_entry[i], state.q_exit[i]];
-            let row_cov = [
-                [
-                    local_cov[0][0][i].max(0.0),
-                    local_cov[0][1][i],
-                    local_cov[0][2][i],
-                ],
-                [
-                    local_cov[1][0][i],
-                    local_cov[1][1][i].max(0.0),
-                    local_cov[1][2][i],
-                ],
-                [
-                    local_cov[2][0][i],
-                    local_cov[2][1][i],
-                    local_cov[2][2][i].max(0.0),
-                ],
-            ];
-            // The Gaussian approximation of the coefficient posterior is not
-            // confined to the cone the monotone time block lives in, so a
-            // displaced node can carry `Λ(exit) < Λ(entry)` — a baseline no
-            // fitted coefficient can produce and a row the kernel refuses
-            // (`mass_exit >= mass_entry`). A node outside the cone is projected
-            // onto its boundary: the window carries no event mass there. With
-            // the plug-in point this never arose; the posterior mean integrates
-            // the approximation's tails and has to say what they mean.
-            let response = |x: [f64; 3]| -> Result<f64, String> {
-                let q_entry = x[1];
-                let q_exit = x[2].max(q_entry);
-                latent_window_plugin_survival(
-                    &quadctx,
-                    q_entry,
-                    q_exit,
-                    prepared.unloaded_mass_entry[i],
-                    prepared.unloaded_mass_exit[i],
-                    x[0],
-                    state.sigma,
-                )
-                .map(|jet| kind.response_from_survival(jet.survival))
-            };
-            let first = gam::quadrature::normal_expectation_nd_adaptive_result::<3, _, _, String>(
-                &quadctx, row_mu, row_cov, 15, &response,
-            )?;
-            let row_mean = first.clamp(0.0, 1.0);
-            posterior_mean[i] = row_mean;
-            if args.uncertainty {
-                let (deviation, lower, upper) = latent_window_row_band(
-                    &quadctx, row_mu, row_cov, row_mean, args.level, &response,
-                )?;
-                if let Some(sd) = response_sd.as_mut() {
-                    sd[i] = deviation;
-                }
-                if let Some(lo) = response_lower.as_mut() {
-                    lo[i] = lower;
-                }
-                if let Some(hi) = response_upper.as_mut() {
-                    hi[i] = upper;
-                }
-            }
-        }
-        mean = posterior_mean;
-        (response_sd, response_lower, response_upper)
-    };
-
-    kind.write_predictions(
-        &args.out,
-        ids,
-        state.eta.view(),
-        plugin_mean.view(),
-        mean.view(),
-        ResponseBand::from_parts(
-            mean_sd.as_ref().map(|a| a.view()),
-            mean_lo.as_ref().map(|a| a.view()),
-            mean_hi.as_ref().map(|a| a.view()),
-        )?,
-    )?;
-    cli_out!(
-        "wrote predictions: {} (rows={}){}",
-        args.out.display(),
-        mean.len(),
-        // The CLI resolved this mode against the saved matrices itself
-        // (`prediction_backend_from_model` hard-errors when the requested
-        // definition is absent), so on success the resolved source equals the
-        // request. Both the posterior-mean point and the band use the same
-        // backend here.
-        covariance_provenance_note(
-            Some(covariance_mode),
-            args.uncertainty.then_some(covariance_mode),
-        )
-    );
-    Ok(())
-}
-
-/// Latent survival and latent binary models predict event-window probabilities from their own
-/// kernel, not a survival curve.
-fn run_predict_saved_latent(
-    args: &PredictArgs,
-    model: &SavedModel,
-    mode: SurvivalLikelihoodMode,
-    data: ndarray::ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    ids: Option<&IdColumn>,
-    primary_offset: &Array1<f64>,
-) -> Result<(), String> {
-    let (_, loading) = fixed_hazard_multiplier_from_saved_family(&model.family_state)?;
-    if model.has_baseline_time_wiggle() {
-        return Err(
-            "saved latent survival/binary model contains baseline timewiggle metadata; refit without timewiggle(...)"
-                .to_string(),
-        );
-    }
-    let time_cols = resolve_saved_survival_time_columns(model, col_map)?;
-    let termspec = resolve_termspec_for_prediction(
-        &model.resolved_termspec,
-        model.training_headers.as_ref(),
-        col_map,
-        "resolved_termspec",
-    )?;
-    let clipped = model.axis_clip_to_training_ranges(data, col_map);
-    let design = build_term_collection_design(
-        clipped.as_ref().map_or(data, |frame| frame.view()),
-        &termspec,
-    )
-    .map_err(|e| format!("failed to build survival prediction design: {e}"))?;
-    let offset = design
-        .compose_offset(primary_offset.view(), "survival CLI covariate block")
-        .map_err(|error| error.to_string())?;
-    let n = data.nrows();
-    let mut age_entry = Array1::<f64>::zeros(n);
-    let mut age_exit = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        (age_entry[i], age_exit[i]) = normalize_survival_time_pair(
-            time_cols.row_entry_time(data, i),
-            data[[i, time_cols.exit_col]],
-            i,
-        )?;
-    }
-    let mut time_build = build_survival_time_basis(
-        &age_entry,
-        &age_exit,
-        load_survival_time_basis_config_from_model(model)?,
-        None,
-    )?;
-    require_structural_survival_time_basis(&time_build.basisname, "saved survival prediction")?;
-    let time_anchor = model
-        .survival_time_anchor
-        .ok_or_else(|| "saved survival model missing survival_time_anchor".to_string())?;
-    // The fit centers every non-empty time design at its anchor (gam#2705).
-    if time_build.x_exit_time.ncols() > 0 {
-        let resolved = resolved_survival_time_basis_config_from_build(
-            &time_build.basisname,
-            time_build.degree,
-            time_build.knots.as_ref(),
-            time_build.keep_cols.as_ref(),
-        )?;
-        center_survival_time_designs_at_anchor(
-            &mut time_build.x_entry_time,
-            &mut time_build.x_exit_time,
-            &evaluate_survival_time_basis_row(time_anchor, &resolved)?,
-        )?;
-    }
-    let prepared = prepare_survival_time_stack(
-        &age_entry,
-        &age_exit,
-        &saved_survival_runtime_baseline_config(model)?,
-        mode,
-        None,
-        time_anchor,
-        survival_derivative_guard_for_likelihood(mode),
-        &time_build,
-        None,
-        Some(loading),
-    )?;
-    let kind = if mode == SurvivalLikelihoodMode::LatentBinary {
-        SavedLatentWindowKind::EventProbability
-    } else {
-        SavedLatentWindowKind::Survival
-    };
-    write_latent_window_predictions(args, model, ids, &design.design, &prepared, &offset, kind)
-}
-
 /// The library's survival prediction at each row's own exit time, written as CSV: the posterior
 /// mean, the plug-in beside it by name and, under `--uncertainty`, the posterior standard deviations
 /// and the central interval of the posterior law of `S` (gam#3560).
@@ -1874,21 +1358,6 @@ pub(crate) fn run_predict_survival(
     primary_offset: &Array1<f64>,
     noise_offset: &Array1<f64>,
 ) -> Result<(), String> {
-    let mode = require_saved_survival_likelihood_mode(model)?;
-    if matches!(
-        mode,
-        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
-    ) {
-        return run_predict_saved_latent(
-            args,
-            model,
-            mode,
-            data,
-            col_map,
-            ids,
-            primary_offset,
-        );
-    }
     let covariance_mode = resolved_covariance_mode(args, model);
     let request = SurvivalPredictRequest {
         model,
@@ -1901,6 +1370,13 @@ pub(crate) fn run_predict_survival(
         with_uncertainty: args.uncertainty,
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
+    let mode = require_saved_survival_likelihood_mode(model)?;
+    if matches!(
+        mode,
+        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
+    ) {
+        return write_latent_window_predictions(args, request, covariance_mode, mode, ids);
+    }
     let result = if args.uncertainty {
         predict_survival_with_band(request, covariance_mode, args.level)
     } else {
@@ -1938,6 +1414,64 @@ pub(crate) fn run_predict_survival(
         covariance_provenance_note(
             Some(InferenceCovarianceMode::Conditional),
             result.covariance_source
+        )
+    );
+    Ok(())
+}
+
+/// Latent survival and latent binary models predict the probability of each row's own window: its
+/// survival, or its complement the event probability.
+fn write_latent_window_predictions(
+    args: &PredictArgs,
+    request: SurvivalPredictRequest<'_>,
+    covariance_mode: InferenceCovarianceMode,
+    mode: SurvivalLikelihoodMode,
+    ids: Option<&IdColumn>,
+) -> Result<(), String> {
+    let level = args.uncertainty.then_some(args.level);
+    let result = predict_latent_window_posterior(request, covariance_mode, level)
+        .map_err(|e| format!("survival prediction failed: {e}"))?;
+    let eta = result.linear_predictor.view();
+    let band = result.band.as_ref();
+    if mode == SurvivalLikelihoodMode::Latent {
+        // The window's law spans the covariate index and the baseline, so no single index has a
+        // standard error to publish.
+        write_survival_prediction_csv(
+            &args.out,
+            ids,
+            eta,
+            result.survival_plugin.view(),
+            result.survival.view(),
+            None,
+            band.map(|band| ResponseBand {
+                std_error: band.standard_error.view(),
+                lower: band.lower.view(),
+                upper: band.upper.view(),
+            }),
+        )?;
+    } else {
+        let event = |survival: &Array1<f64>| survival.mapv(|survival| 1.0 - survival);
+        let ends = band.map(|band| (event(&band.upper), event(&band.lower)));
+        write_survival_binary_prediction_csv(
+            &args.out,
+            ids,
+            eta,
+            event(&result.survival_plugin).view(),
+            event(&result.survival).view(),
+            band.zip(ends.as_ref()).map(|(band, (lower, upper))| ResponseBand {
+                std_error: band.standard_error.view(),
+                lower: lower.view(),
+                upper: upper.view(),
+            }),
+        )?;
+    }
+    cli_out!(
+        "wrote predictions: {} (rows={}){}",
+        args.out.display(),
+        result.survival.len(),
+        covariance_provenance_note(
+            Some(InferenceCovarianceMode::Conditional),
+            level.map(|_| covariance_mode)
         )
     );
     Ok(())

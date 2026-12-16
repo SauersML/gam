@@ -43,8 +43,6 @@ pub(crate) use gam_predict::input::{
     build_predict_input_for_model, build_transformation_normal_observed_scores,
 };
 
-pub(crate) use gam_predict::linalg::{PredictionCovarianceBackend, rowwise_local_covariances};
-
 pub(crate) use gam::matrix::DesignMatrix;
 
 pub(crate) use gam_predict::{
@@ -81,7 +79,8 @@ pub(crate) use gam::families::survival::location_scale::{
 
 pub(crate) use gam::families::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, fit_result_from_saved_model_for_prediction,
-    predict_survival, predict_survival_with_band, require_saved_survival_likelihood_mode,
+    predict_latent_window_posterior, predict_survival, predict_survival_with_band,
+    require_saved_survival_likelihood_mode,
     resolve_saved_survival_time_columns, resolve_survival_inverse_link_from_saved,
     resolve_termspec_for_prediction, saved_baseline_timewiggle_components,
     saved_survival_runtime_baseline_config,
@@ -98,7 +97,7 @@ pub(crate) use gam::types::{
 
 pub(crate) use gam::families::fit_orchestration::{
     FitConfig, FitResult,
-    PreparedSurvivalTimeStack, WorkflowError,
+    WorkflowError,
     drop_zero_weight_rows, fit_from_formula_with_notes, fit_required_columns, formula_columns,
     is_binary_response,
     prepare_survival_time_stack, resolve_offset_column, resolve_weight_column,

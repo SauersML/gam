@@ -18,45 +18,6 @@ pub(crate) fn resolved_covariance_mode(
     })
 }
 
-/// The coefficient-covariance backend a saved-model prediction applies under
-/// `mode`, selected by the library's own
-/// [`UncertaintyCovarianceSource::select_uncertainty_backend`] — the selection
-/// every library and Python predict path already uses — so `gam predict` reads
-/// one definition instead of a hand-rolled copy of it: the dense `Vb`/`Vp`,
-/// the factorized `Vp = Vb + B·Bᵀ` (#3283), `Vp = Vb` exactly when the fit has
-/// no smoothing coordinates, and otherwise `Vb = φ·H⁻¹` from the saved
-/// penalized Hessian, lifted through the coefficient gauge (#1561) and
-/// truncated by an active constraint set (#2385). A fit that withheld its
-/// covariance (#2718, #2985) or declined its posterior moments is refused with
-/// its own reason, in both modes.
-pub(crate) fn prediction_backend_from_model<'a>(
-    model: &'a SavedModel,
-    mode: InferenceCovarianceMode,
-) -> Result<PredictionCovarianceBackend<'a>, String> {
-    let fit = model
-        .fit_result
-        .as_ref()
-        .ok_or_else(|| "model is missing canonical fit_result payload; refit".to_string())?;
-    fit.select_uncertainty_backend(fit.beta.len(), mode, "saved-model prediction")
-        .map(|(backend, _)| backend)
-        .map_err(|error| {
-            // Refitting with the same binary publishes the same absent
-            // correction, so the refusal names the modes that exist (#2677).
-            let correction_absent = mode == InferenceCovarianceMode::SmoothingCorrected
-                && fit.has_smoothing_coordinate()
-                && fit.beta_covariance_corrected().is_none()
-                && fit.smoothing_correction_factorized().is_none();
-            if correction_absent {
-                format!(
-                    "{error}; request --covariance-mode conditional, or omit --covariance-mode \
-                     to use the covariance the fit publishes"
-                )
-            } else {
-                error.to_string()
-            }
-        })
-}
-
 /// Render the covariance-provenance suffix for `gam predict` from
 /// RESULT-OWNED sources (#2296): what the evaluator actually consumed for the
 /// point estimate and for the attached uncertainty. A request is never

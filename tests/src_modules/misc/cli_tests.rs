@@ -7,7 +7,6 @@ use super::{
     compact_fit_result_for_batch,
     fit_required_columns, formula_columns, IdColumn, load_datasetwith_model_schema_extra, parse_formula,
     parse_surv_response, parse_survival_time_basis_config, predict_gam,
-    prediction_backend_from_model,
     validate_cli_firth_configuration, validate_fit_args_preflight,
     write_prediction_csv,
     write_survival_binary_prediction_csv, write_survival_prediction_csv, ResponseBand,
@@ -723,12 +722,16 @@ fn saved_fit_summary_fixture() -> SavedFitSummary {
     }
 }
 
-/// The dense coefficient covariance [`prediction_backend_from_model`] applies.
+/// The dense coefficient covariance a prediction from `model` applies.
 fn covariance_from_model(
     model: &SavedModel,
     mode: InferenceCovarianceMode,
 ) -> Result<Array2<f64>, String> {
-    let backend = prediction_backend_from_model(model, mode)?;
+    use gam_predict::UncertaintyCovarianceSource;
+    let fit = model.fit_result.as_ref().ok_or("the model has no fit")?;
+    let (backend, _) = fit
+        .select_uncertainty_backend(fit.beta.len(), mode, "saved-model prediction")
+        .map_err(|error| error.to_string())?;
     backend.apply_columns(&Array2::<f64>::eye(backend.nrows()))
 }
 
@@ -2894,9 +2897,8 @@ fn nonlinear_saved_model_with_hessian_only_remains_persistable_and_predictable()
 /// This is the case an interval on an active face gets wrong in the direction
 /// that matters: the ambient `1/2` is 2.75× the truncated variance, so an
 /// interval built from it is far too wide and its lower endpoint crosses the
-/// very wall the fit was constrained by. Before the fix
-/// `covariance_from_model` built its backend from the bare factorized Hessian,
-/// which passes no correction, and returned exactly the ambient `0.5`.
+/// very wall the fit was constrained by. The bare
+/// factorized Hessian passes no correction and returns exactly the ambient `0.5`.
 #[test]
 fn hessian_only_saved_model_reports_the_truncated_covariance_on_an_active_face() {
     use gam::pirls::LinearInequalityConstraints;
@@ -6845,7 +6847,7 @@ fn run_predict_survival_supports_saved_baseline_timewiggle_model() {
         &model,
         data.view(),
         &col_map,
-        model.training_headers.as_ref(),
+        None,
         &Array1::zeros(data.nrows()),
         &Array1::zeros(data.nrows()),
     )
@@ -7009,7 +7011,7 @@ fn run_predict_survival_supports_saved_latent_survival_model() {
         &model,
         data.view(),
         &col_map,
-        model.training_headers.as_ref(),
+        None,
         &Array1::zeros(data.nrows()),
         &Array1::zeros(data.nrows()),
     )
@@ -7077,6 +7079,34 @@ fn run_predict_survival_supports_saved_latent_survival_model() {
     )
     .expect("saved latent-binary model should expose its exact event-window law");
     assert_eq!(spec.mean, binary_spec.mean);
+
+    let posterior = gam::families::survival::predict::predict_latent_window_posterior(
+        gam::families::survival::predict::SurvivalPredictRequest {
+            model: &model,
+            data: data.view(),
+            col_map: &col_map,
+            training_headers: model.training_headers.as_ref(),
+            primary_offset: &zero,
+            noise_offset: &zero,
+            time_grid: None,
+            with_uncertainty: true,
+            estimand: gam::families::survival::predict::SurvivalPredictEstimand::PosteriorMean,
+        },
+        InferenceCovarianceMode::Conditional,
+        Some(0.95),
+    )
+    .expect("the window's posterior law");
+    let band = posterior.band.expect("a level asks for the band");
+    for row in 0..data.nrows() {
+        assert!((posterior.survival_plugin[row] - (1.0 - spec.mean[row])).abs() < 1e-12);
+        assert!(band.standard_error[row] > 0.0);
+        assert!(
+            0.0 <= band.lower[row]
+                && band.lower[row] < posterior.survival[row]
+                && posterior.survival[row] < band.upper[row]
+                && band.upper[row] <= 1.0
+        );
+    }
 }
 
 #[test]

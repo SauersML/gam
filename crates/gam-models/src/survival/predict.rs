@@ -43,6 +43,7 @@ use gam_terms::smooth::build_term_collection_design;
 use gam_terms::term_builder::resolve_role_col;
 
 mod bands;
+mod latent_window;
 mod location_scale;
 mod log_hazard;
 mod surface;
@@ -51,6 +52,10 @@ use location_scale::LocationScaleModel;
 use log_hazard::*;
 use surface::*;
 pub use bands::CompetingRisksBands;
+pub use latent_window::{
+    LatentWindowBand, LatentWindowPosterior, LatentWindowSurvivalResult,
+    predict_latent_window_posterior, predict_latent_window_survival,
+};
 pub use gam_solve::model_types::InferenceCovarianceMode;
 
 /// Resolved survival entry/exit column indices for a saved survival model.
@@ -280,291 +285,6 @@ pub struct SurvivalPredictResult {
     /// interval of that law. `None` unless the band was requested.
     pub survival_lower: Option<Array2<f64>>,
     pub survival_upper: Option<Array2<f64>>,
-}
-
-/// Exact plug-in survival probability over each requested latent-hazard window.
-///
-/// The latent survival and latent-binary fits share the same persisted hazard
-/// law; they differ only in which response functional is presented to users.
-/// This result deliberately exposes the common probability
-/// `P(T > exit | T > entry, x)`. Observation generation can therefore sample
-/// the fitted window event indicator as Bernoulli with probability
-/// `1 - window_survival` without reconstructing a censoring or inspection law.
-pub struct LatentWindowSurvivalResult {
-    pub window_survival: Array1<f64>,
-    /// `P(T > t | T > entry, x)` for every row at every requested grid time `t`,
-    /// one column per time, when the request carries a time grid; `None`
-    /// otherwise.
-    pub grid_survival: Option<Array2<f64>>,
-    pub likelihood_mode: SurvivalLikelihoodMode,
-}
-
-/// Evaluate the saved latent hazard-multiplier law over the rows' own windows,
-/// and over every requested grid time.
-///
-/// This is the library authority for both `latent` and `latent-binary` saved
-/// models. It replays the persisted covariate design, anchored time basis,
-/// loaded/unloaded baseline decomposition, fitted mean/time coefficients, and
-/// fixed lognormal hazard multiplier. No response column, refit, or surrogate
-/// family participates in the calculation. A grid time `t` closes each row's
-/// window at `t` instead of at its exit, so a row with no entry column gives the
-/// fitted survival curve `S(t | x)`.
-pub fn predict_latent_window_survival(
-    req: SurvivalPredictRequest<'_>,
-) -> Result<LatentWindowSurvivalResult, SurvivalPredictError> {
-    let SurvivalPredictRequest {
-        model,
-        data,
-        col_map,
-        training_headers,
-        primary_offset,
-        noise_offset,
-        time_grid,
-        with_uncertainty,
-        estimand,
-    } = req;
-    if let Some(grid) = time_grid {
-        if grid.is_empty() {
-            return Err(SurvivalPredictError::InvalidInput {
-                reason: "latent-window time_grid must contain at least one time".to_string(),
-            });
-        }
-        if let Some(index) = grid.iter().position(|time| !(time.is_finite() && *time >= 0.0)) {
-            return Err(SurvivalPredictError::InvalidInput {
-                reason: format!(
-                    "latent-window time_grid requires finite non-negative times (index {index})"
-                ),
-            });
-        }
-    }
-    if with_uncertainty || estimand != SurvivalPredictEstimand::Plugin {
-        return Err(SurvivalPredictError::UnsupportedConfiguration {
-            reason: "latent-window observation generation requires the fitted plug-in hazard law; posterior coefficient integration is a different sampling target".to_string(),
-        });
-    }
-
-    let likelihood_mode = require_saved_survival_likelihood_mode(model)?;
-    if !matches!(
-        likelihood_mode,
-        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
-    ) {
-        return Err(SurvivalPredictError::UnsupportedConfiguration {
-            reason: format!(
-                "latent-window prediction requires latent or latent-binary likelihood mode, got {}",
-                survival_likelihood_modename(likelihood_mode)
-            ),
-        });
-    }
-    if model.has_baseline_time_wiggle() {
-        return Err(SurvivalPredictError::IncompatibleSchema {
-            reason:
-                "saved latent survival/binary model contains forbidden baseline timewiggle metadata"
-                    .to_string(),
-        });
-    }
-
-    let n = data.nrows();
-    if primary_offset.len() != n || noise_offset.len() != n {
-        return Err(SurvivalPredictError::InvalidInput {
-            reason: format!(
-                "latent-window offset length mismatch: rows={n}, primary={}, noise={}",
-                primary_offset.len(),
-                noise_offset.len()
-            ),
-        });
-    }
-    if noise_offset.iter().any(|value| *value != 0.0) {
-        return Err(SurvivalPredictError::InvalidInput {
-            reason: "latent-window survival has no secondary offset coordinate".to_string(),
-        });
-    }
-
-    let termspec = resolve_termspec_for_prediction(
-        &model.resolved_termspec,
-        training_headers,
-        col_map,
-        "resolved_termspec",
-    )?;
-    let clipped = model.axis_clip_to_training_ranges(data, col_map);
-    let covariate_input = clipped.as_ref().map_or(data, |array| array.view());
-    let covariate_design = build_term_collection_design(covariate_input, &termspec)
-        .map_err(|error| format!("failed to build latent-window covariate design: {error}"))?;
-    let effective_primary_offset = covariate_design
-        .compose_offset(primary_offset.view(), "latent-window covariate block")
-        .map_err(|error| error.to_string())?;
-
-    let time_columns = resolve_saved_survival_time_columns(model, col_map)?;
-    let mut raw_entry = Array1::<f64>::zeros(n);
-    let mut age_entry = Array1::<f64>::zeros(n);
-    let mut age_exit = Array1::<f64>::zeros(n);
-    for row in 0..n {
-        raw_entry[row] = time_columns.row_entry_time(data, row);
-        let (entry, exit) = normalize_survival_time_pair(
-            raw_entry[row],
-            data[[row, time_columns.exit_col]],
-            row,
-        )?;
-        age_entry[row] = entry;
-        age_exit[row] = exit;
-    }
-
-    let time_config = load_survival_time_basis_config_from_model(model)?;
-    let time_anchor =
-        model
-            .survival_time_anchor
-            .ok_or_else(|| SurvivalPredictError::MissingFitMetadata {
-                reason: "saved latent-window model is missing survival_time_anchor".to_string(),
-            })?;
-    let frailty =
-        model
-            .family_state
-            .frailty()
-            .ok_or_else(|| SurvivalPredictError::MissingFitMetadata {
-                reason: "saved latent-window model is missing its hazard-multiplier frailty"
-                    .to_string(),
-            })?;
-    let (sigma, loading) = fixed_latent_hazard_frailty(frailty, "saved latent-window prediction")
-        .map_err(|reason| SurvivalPredictError::MissingFitMetadata { reason })?;
-    let baseline_config = saved_survival_runtime_baseline_config(model)?;
-
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
-    let mean_block = fit.block_by_role(BlockRole::Mean).ok_or_else(|| {
-        SurvivalPredictError::MissingFitMetadata {
-            reason: "saved latent-window model is missing its mean coefficient block".to_string(),
-        }
-    })?;
-    let time_block = fit.block_by_role(BlockRole::Time).ok_or_else(|| {
-        SurvivalPredictError::MissingFitMetadata {
-            reason: "saved latent-window model is missing its time coefficient block".to_string(),
-        }
-    })?;
-    if mean_block.beta.len() != covariate_design.design.ncols() {
-        return Err(SurvivalPredictError::IncompatibleSchema {
-            reason: format!(
-                "latent-window mean/design mismatch: beta has {} coefficients but design has {} columns",
-                mean_block.beta.len(),
-                covariate_design.design.ncols()
-            ),
-        });
-    }
-
-    let eta = covariate_design.design.dot(&mean_block.beta) + &effective_primary_offset;
-    let quadrature = gam_solve::quadrature::QuadratureContext::new();
-    // The saved law over one window per row: the anchored time basis and the
-    // loaded/unloaded offsets realized at `(entry_i, exit_i)`, then each row's
-    // exact conditional survival.
-    let windows = |entry: &Array1<f64>,
-                   exit: &Array1<f64>|
-     -> Result<Array1<f64>, SurvivalPredictError> {
-        let mut time_build = build_survival_time_basis(entry, exit, time_config.clone(), None)?;
-        let resolved_time_config = resolved_survival_time_basis_config_from_build(
-            &time_build.basisname,
-            time_build.degree,
-            time_build.knots.as_ref(),
-            time_build.keep_cols.as_ref(),
-        )?;
-        let anchor_row = evaluate_survival_time_basis_row(time_anchor, &resolved_time_config)?;
-        center_survival_time_designs_at_anchor(
-            &mut time_build.x_entry_time,
-            &mut time_build.x_exit_time,
-            &anchor_row,
-        )?;
-        require_structural_survival_time_basis(
-            &time_build.basisname,
-            "saved latent-window prediction",
-        )?;
-        let prepared = prepare_survival_time_stack(
-            entry,
-            exit,
-            &baseline_config,
-            likelihood_mode,
-            None,
-            time_anchor,
-            survival_derivative_guard_for_likelihood(likelihood_mode),
-            &time_build,
-            None,
-            Some(loading),
-        )?;
-        if time_block.beta.len() != prepared.time_design_exit.ncols() {
-            let hint = stale_weibull_time_basis_hint(
-                &time_build.basisname,
-                time_block.beta.len() == prepared.time_design_exit.ncols() + 1,
-            );
-            return Err(SurvivalPredictError::IncompatibleSchema {
-                reason: format!(
-                    "latent-window time/design mismatch: beta has {} coefficients but design has {} columns{hint}",
-                    time_block.beta.len(),
-                    prepared.time_design_exit.ncols()
-                ),
-            });
-        }
-        let q_entry =
-            prepared.time_design_entry.dot(&time_block.beta) + &prepared.eta_offset_entry;
-        let q_exit = prepared.time_design_exit.dot(&time_block.beta) + &prepared.eta_offset_exit;
-        let mut survival = Array1::<f64>::zeros(entry.len());
-        for row in 0..entry.len() {
-            let latent_row = crate::survival::lognormal_kernel::LatentSurvivalRow::right_censored(
-                q_entry[row].exp(),
-                q_exit[row].exp(),
-                prepared.unloaded_mass_entry[row],
-                prepared.unloaded_mass_exit[row],
-            );
-            let jet = crate::survival::lognormal_kernel::LatentSurvivalRowJet::evaluate(
-                &quadrature,
-                &latent_row,
-                eta[row],
-                sigma,
-            )
-            .map_err(|error| SurvivalPredictError::NumericalFailure {
-                reason: format!("latent-window row {row} evaluation failed: {error}"),
-            })?;
-            let value = jet.log_lik.exp();
-            if !(value.is_finite() && (0.0..=1.0).contains(&value)) {
-                return Err(SurvivalPredictError::NumericalFailure {
-                    reason: format!(
-                        "latent-window row {row} produced invalid conditional survival {value}"
-                    ),
-                });
-            }
-            survival[row] = value;
-        }
-        Ok(survival)
-    };
-    let window_survival = windows(&age_entry, &age_exit)?;
-    // One grid column at a time: each row's window closes at the grid time, so
-    // memory stays at one window per row however long the grid.
-    let grid_survival = time_grid
-        .map(|grid| -> Result<Array2<f64>, SurvivalPredictError> {
-            let mut grid_survival = Array2::<f64>::zeros((n, grid.len()));
-            let mut grid_entry = Array1::<f64>::zeros(n);
-            let mut grid_exit = Array1::<f64>::zeros(n);
-            for (column, &time) in grid.iter().enumerate() {
-                for row in 0..n {
-                    if time < age_entry[row] {
-                        return Err(SurvivalPredictError::InvalidInput {
-                            reason: format!(
-                                "latent-window grid time {time} precedes row {row}'s entry {}; P(T > t | T > entry) needs t >= entry",
-                                age_entry[row]
-                            ),
-                        });
-                    }
-                    let (entry, exit) = normalize_survival_time_pair(raw_entry[row], time, row)?;
-                    grid_entry[row] = entry;
-                    grid_exit[row] = exit;
-                }
-                grid_survival
-                    .column_mut(column)
-                    .assign(&windows(&grid_entry, &grid_exit)?);
-            }
-            Ok(grid_survival)
-        })
-        .transpose()?;
-
-    Ok(LatentWindowSurvivalResult {
-        window_survival,
-        grid_survival,
-        likelihood_mode,
-    })
 }
 
 fn select_survival_prediction_covariance<'a>(
@@ -1043,7 +763,7 @@ fn survival_family<'a>(
             return Err(SurvivalPredictError::UnsupportedConfiguration {
                 reason: format!(
                     "the {} likelihood predicts event-window probabilities, not a survival curve; \
-                     use predict_latent_window_survival",
+                     use predict_latent_window_posterior",
                     survival_likelihood_modename(mode)
                 ),
             });
