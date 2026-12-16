@@ -208,7 +208,7 @@ Frozen dataclass holding the draws and convergence diagnostics.
 | Attribute | Type | Meaning |
 | --- | --- | --- |
 | `samples` | `numpy.ndarray` | `(n_draws, n_coeffs)` row-major float64 matrix. |
-| `coefficient_names` | `tuple[str, ...]` | Currently emitted as `("beta_0", "beta_1", ...)`. |
+| `coefficient_names` | `tuple[str, ...]` | `Intercept`, `x` for a linear term, `g[a]` for the level `a` of a group, `s(x)[0]`, `s(x)[1]`, ... for a smooth. The coefficients of `summary()` have the same names. |
 | `mean`, `std` | `numpy.ndarray` | Per-coefficient posterior mean and standard deviation. |
 | `rhat` | `float` | Maximum split-Rhat. `1.0` exactly for Laplace draws. |
 | `ess` | `float` | Minimum effective sample size across coefficients. For Laplace draws this is `2 * samples`. |
@@ -236,10 +236,10 @@ test_df = {"x": np.linspace(0.5, 9.5, 20)}
 model = gamfit.fit(train_df, "y ~ s(x)")
 posterior = model.sample(train_df, samples=200, seed=42)
 
-posterior["beta_1"]                    # (n_draws,)
+posterior["s(x)[0]"]                   # (n_draws,)
 posterior[0]                           # (n_coeffs,)
 posterior[:100]                        # (100, n_coeffs)
-posterior[posterior["beta_0"] > 0]     # boolean mask over draws
+posterior[posterior["Intercept"] > 0]  # boolean mask over draws
 ```
 
 A string key raises `KeyError` if it does not match `coefficient_names`.
@@ -347,7 +347,7 @@ test_df = {"x": np.linspace(0.5, 9.5, 20)}
 model = gamfit.fit(train_df, "y ~ s(x)")
 posterior = model.sample(train_df, samples=200, seed=42)
 
-fig = posterior.plot_trace(coefficients=["beta_0", "beta_1"], max_panels=4)
+fig = posterior.plot_trace(coefficients=["Intercept", "s(x)[0]"], max_panels=4)
 ```
 
 Each row has two panels: the trace (draws vs iteration index) on the
@@ -406,7 +406,7 @@ train_df = {"x": x, "y": (rng.uniform(size=400) < 1 / (1 + np.exp(-0.8 * x))).as
 model = gamfit.fit(train_df, "y ~ x", family="binomial")
 posterior = model.sample(train_df, samples=200, seed=42)
 
-beta_contrast = posterior["beta_1"]
+beta_contrast = posterior["x"]
 or_draws = np.exp(beta_contrast)
 or_mean = or_draws.mean()
 or_lo, or_hi = np.quantile(or_draws, [0.025, 0.975])

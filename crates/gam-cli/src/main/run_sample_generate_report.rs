@@ -1,7 +1,7 @@
 use super::*;
+use gam::families::inference::coefficient_layout::coefficient_names;
 use gam::families::inference::saved_summary::{saved_model_report_input, saved_model_summary};
 use gam::families::inference::summary_text::render_summary_text;
-
 
 fn saved_alo_report_data(
     alo: gam_predict::SavedModelAloDiagnostics,
@@ -113,16 +113,21 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
         .unwrap_or_else(|| default_output_path_from_model(&args.model, ".posterior.csv"));
 
     let n_coeffs = nuts.samples.ncols();
-    let coeff_name = |j: usize| -> String { format!("beta_{j}") };
+    let names = coefficient_names(&model, gam::families::survival::predict::saved_fit_result(&model)?);
+    if names.len() != n_coeffs {
+        return Err(CliError::from(format!(
+            "the draws have {n_coeffs} coefficients and the fit has {}",
+            names.len()
+        )));
+    }
 
     // Write raw posterior samples CSV with appropriate column headers.
     {
-        let headers: Vec<String> = (0..n_coeffs).map(&coeff_name).collect();
         let mut wtr = csv::WriterBuilder::new()
             .has_headers(true)
             .from_path(&out)
             .map_err(|e| format!("failed to create output csv '{}': {e}", out.display()))?;
-        wtr.write_record(&headers)
+        wtr.write_record(&names)
             .map_err(|e| format!("failed to write csv header: {e}"))?;
         for i in 0..nuts.samples.nrows() {
             let row: Vec<String> = (0..n_coeffs)
@@ -142,24 +147,24 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     );
 
     // Print posterior coefficient summary with 95% credible intervals.
+    let width = names.iter().map(|name| name.chars().count()).fold(5, usize::max);
     cli_out!();
     cli_out!(
-        "  {:<10} {:>12} {:>12} {:>12} {:>12}",
+        "  {:<width$} {:>12} {:>12} {:>12} {:>12}",
         "coeff",
         "post_mean",
         "post_std",
         "ci_2.5%",
         "ci_97.5%"
     );
-    cli_out!("  {}", "-".repeat(62));
-    for j in 0..n_coeffs {
+    cli_out!("  {}", "-".repeat(width + 52));
+    for (j, name) in names.iter().enumerate() {
         // Use posterior_mean_of to compute per-coefficient posterior mean from
         // the MCMC draws (functional API over the sample matrix).
         let pm = nuts.posterior_mean_of(|row| row[j]);
         let (lo, hi) = nuts.posterior_interval_of(|row| row[j], 2.5, 97.5);
         cli_out!(
-            "  {:<10} {:>12.6} {:>12.6} {:>12.6} {:>12.6}",
-            coeff_name(j),
+            "  {name:<width$} {:>12.6} {:>12.6} {:>12.6} {:>12.6}",
             pm,
             nuts.posterior_std[j],
             lo,
@@ -203,11 +208,11 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
             "ci_97.5",
         ])
         .map_err(|e| format!("failed to write summary csv header: {e}"))?;
-        for j in 0..n_coeffs {
+        for (j, name) in names.iter().enumerate() {
             let pm = nuts.posterior_mean_of(|row| row[j]);
             let (lo, hi) = nuts.posterior_interval_of(|row| row[j], 2.5, 97.5);
             wtr.write_record(&[
-                coeff_name(j),
+                name.clone(),
                 format!("{pm:.8}"),
                 format!("{:.8}", nuts.posterior_std[j]),
                 format!("{lo:.8}"),

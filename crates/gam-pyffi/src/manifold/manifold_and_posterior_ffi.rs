@@ -94,8 +94,15 @@ fn build_sample_payload(
     nuts: NutsResult,
     cfg: &NutsConfig,
 ) -> Result<SamplePayload, String> {
-    let n_coeffs = nuts.samples.ncols();
-    let coefficient_names: Vec<String> = (0..n_coeffs).map(|j| format!("beta_{j}")).collect();
+    let fit = gam::families::survival::predict::saved_fit_result(model)?;
+    let coefficient_names = coefficient_names(model, fit);
+    if coefficient_names.len() != nuts.samples.ncols() {
+        return Err(format!(
+            "the draws have {} coefficients and the fit has {}",
+            nuts.samples.ncols(),
+            coefficient_names.len()
+        ));
+    }
     Ok(SamplePayload {
         samples: nuts.samples,
         coefficient_names,
@@ -120,106 +127,6 @@ fn build_sample_payload(
         exact: nuts.sampler.targets_exact_posterior(),
         covariance_source: nuts.covariance.as_str().to_string(),
     })
-}
-
-#[derive(Serialize)]
-struct CoefficientStatePayload {
-    beta: Vec<f64>,
-    covariance_flat: Vec<f64>,
-    covariance_n: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    covariance_corrected_flat: Option<Vec<f64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    covariance_corrected_n: Option<usize>,
-    schema: Option<DataSchema>,
-    training_feature_ranges: Option<Vec<(f64, f64)>>,
-    random_column_ranges: Vec<(usize, usize)>,
-    coefficient_provenance: Vec<gam::inference::coefficient_layout::CoefficientProvenance>,
-    term_blocks: Vec<gam::inference::coefficient_layout::TermBlock>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group_metadata: Option<GroupMetadata>,
-}
-
-fn coefficient_state_json_impl(model: &FittedModel) -> Result<String, String> {
-    // A scan-routed model has no dense coefficient covariance to export: the
-    // exact O(n) smoother keeps only the per-knot posterior, and its natural
-    // parameter count is ~n, so the dense Gram this payload carries is both
-    // unavailable and (at O(n²)) antithetical to the representation. The
-    // cross-fit precision-group workflow that consumes this is the dense path;
-    // surface a precise, actionable error instead of the cryptic
-    // missing-fit_result one (#1046). Introspection that does NOT need the dense
-    // covariance — summary(), smoothing_parameters(), evidence(), term_blocks()
-    // — is served directly from the scan state.
-    if let Some(scan) = scan_introspection(&model)? {
-        return Err(format!(
-            "{} is fit by the exact O(n) state-space spline scan, which retains \
-             the per-knot posterior rather than a dense coefficient covariance; \
-             the dense coefficient state is unavailable. Use summary(), \
-             smoothing_parameters(), evidence(), or term_blocks() for this \
-             model's fitted quantities, or refit with double_penalty=true to \
-             obtain a dense coefficient state.",
-            scan_smooth_label(&scan)
-        ));
-    }
-    let payload = model.payload();
-    let fit = fit_result_from_saved_model_for_prediction(&model)?;
-    let cov = fit
-        .beta_covariance()
-        .ok_or_else(|| "model does not contain coefficient covariance; refit with covariance-saving inference enabled".to_string())?;
-    let (covariance_corrected_flat, covariance_corrected_n) = match fit.beta_covariance_corrected()
-    {
-        Some(c) => (Some(c.iter().copied().collect()), Some(c.nrows())),
-        None => (None, None),
-    };
-    let layout = gam::inference::coefficient_layout::coefficient_layout(payload, fit.beta.len())?;
-    let random_ranges = layout
-        .columns
-        .iter()
-        .flat_map(|columns| &columns.random_effect_ranges)
-        .map(|(_, range)| (range.start, range.end))
-        .collect();
-    let out = CoefficientStatePayload {
-        beta: fit.beta.to_vec(),
-        covariance_flat: cov.iter().copied().collect(),
-        covariance_n: cov.nrows(),
-        covariance_corrected_flat,
-        covariance_corrected_n,
-        schema: payload.data_schema.clone(),
-        training_feature_ranges: payload.training_feature_ranges.clone(),
-        random_column_ranges: random_ranges,
-        coefficient_provenance: layout.provenance,
-        term_blocks: layout.term_blocks,
-        group_metadata: payload.group_metadata.clone(),
-    };
-    serde_json::to_string(&out)
-        .map_err(|err| format!("failed to serialize coefficient state: {err}"))
-}
-
-fn term_blocks_for_model_impl(
-    model: &FittedModel,
-) -> Result<Vec<(String, String, usize, usize)>, String> {
-    // A scan-routed model has a single smooth term occupying the smoother's
-    // entire coefficient space (its per-knot function values). Report that one
-    // contiguous block directly: it keeps no dense coefficient state (#1046).
-    {
-        if let Some(scan) = scan_introspection(&model)? {
-            return Ok(vec![(
-                scan_smooth_label(&scan),
-                "smooth".to_string(),
-                0,
-                scan.n_knots,
-            )]);
-        }
-    }
-    let beta_len = gam::families::survival::predict::saved_fit_result(model)?
-        .beta
-        .len();
-    let layout = gam::inference::coefficient_layout::coefficient_layout(model.payload(), beta_len)?;
-    Ok(layout
-        .term_blocks
-        .into_iter()
-        .map(|block| (block.name, block.kind, block.start, block.end))
-        .collect())
 }
 
 fn difference_smooth_impl(

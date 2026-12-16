@@ -11,7 +11,7 @@ pub(crate) use gam::data::{
 };
 
 pub(crate) use gam::inference::model::{
-    FittedFamily, FittedModel, GroupMetadata, PredictModelClass,
+    FittedFamily, FittedModel, PredictModelClass,
 };
 
 pub(crate) use gam::inference::model_extension::ExtendGroupRequest;

@@ -132,7 +132,7 @@ def test_observation_interval_calibration():
 # test_sample / test_sample_predict: posterior draws have the right shapes
 def test_posterior_sample_shapes(mcycle_model, mcycle):
     post = mcycle_model.sample(mcycle, samples=50, seed=0)
-    k = len(mcycle_model._coefficient_state()["beta"])
+    k = len(mcycle_model.coefficients)
     assert np.asarray(post.samples).shape[1] == k
     ndraw = np.asarray(post.samples).shape[0]
     g = {"x": np.linspace(mcycle["x"].min(), mcycle["x"].max(), 7)}

@@ -2,7 +2,6 @@ pub use gam_data as data;
 pub use gam_solve::inference::alo;
 pub mod certificate_impls;
 pub mod certificates;
-pub mod coefficient_layout;
 pub mod debiased_functional;
 pub use gam_problem::diagnostics;
 pub use gam_problem::dispersion_cov;

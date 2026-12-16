@@ -4,6 +4,7 @@ use survival_prediction::{
     CompetingRisksTable, survival_model_class, survival_prediction_into_py,
 };
 
+use gam::families::inference::coefficient_layout::{coefficient_layout, coefficient_names};
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
     saved_model_summary, scan_introspection, scan_smooth_label,

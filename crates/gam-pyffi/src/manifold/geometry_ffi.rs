@@ -89,7 +89,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(smooth_term_lr_inference_json, module)?)?;
     module.add_function(wrap_pyfunction!(basis_adequacy_json, module)?)?;
     module.add_function(wrap_pyfunction!(model_debiased_functional, module)?)?;
-    module.add_function(wrap_pyfunction!(coefficient_state_json, module)?)?;
     module.add_function(wrap_pyfunction!(term_blocks_for_model, module)?)?;
     module.add_function(wrap_pyfunction!(model_partial_effect, module)?)?;
     module.add_function(wrap_pyfunction!(model_variance_share, module)?)?;
@@ -982,12 +981,13 @@ fn model_variance_share_impl(
 ) -> Result<Vec<(String, f64)>, String> {
     let x = gam_predict::partial_effect::standard_mean_design(&model, dataset)?;
     let fit = gam::families::survival::predict::saved_fit_result(model)?;
-    let selected: Vec<(String, std::ops::Range<usize>)> = term_blocks_for_model_impl(model)?
+    let selected: Vec<(String, std::ops::Range<usize>)> = coefficient_layout(model)?
+        .term_blocks
         .into_iter()
-        .filter(|(name, kind, _, _)| {
-            kind.as_str() != "intercept" && term.as_deref().is_none_or(|t| name.as_str() == t)
+        .filter(|block| {
+            block.kind != "intercept" && term.as_deref().is_none_or(|term| block.name == term)
         })
-        .map(|(name, _, start, end)| (name, start..end))
+        .map(|block| (block.name, block.columns))
         .collect();
     gam_predict::term_diagnostics::term_variance_shares(x.view(), fit.beta.view(), &selected)
 }

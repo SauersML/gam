@@ -109,8 +109,12 @@ class Summary:
     lambdas : list of float
         Fitted smoothing / precision parameters in penalty-block order.
     coefficients : list of dict
-        One record per fitted coefficient with keys ``index``, ``estimate`` and
-        ``std_error``.
+        One record per fitted coefficient with keys ``index``, ``name``,
+        ``estimate`` and ``std_error``. The names are ``Intercept``, ``x`` for a
+        linear term, ``g[a]`` for the level ``a`` of a group and ``s(x)[0]`` for a
+        smooth, after ``marginal.`` or ``slope.`` in a marginal-slope model. A
+        coefficient that no term owns has the name of its part of the model, such
+        as ``time[0]``.
     parametric_statistic : str or None
         The reference of :attr:`parametric_terms`: ``"t"`` (Student-t on the
         residual degrees of freedom) when the scale is estimated, ``"z"`` when

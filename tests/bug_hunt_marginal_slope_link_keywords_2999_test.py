@@ -66,7 +66,8 @@ def test_a_flexible_link_keyword_fits_the_formula_linkwiggle(extra: dict) -> Non
     keyword = _fit("y ~ s(x, k=5)", **extra)
     formula = _fit("y ~ s(x, k=5) + linkwiggle()")
     plain = _fit("y ~ s(x, k=5)")
-    assert keyword._coefficient_state() == formula._coefficient_state()
+    assert np.array_equal(keyword.coefficients, formula.coefficients)
+    assert np.array_equal(keyword.summary().covariance, formula.summary().covariance)
     assert np.array_equal(_predictions(keyword), _predictions(formula))
     assert not np.array_equal(_predictions(keyword), _predictions(plain)), (
         "the flexible link must change the fit, not be dropped"

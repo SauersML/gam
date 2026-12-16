@@ -10,4 +10,4 @@ for k in ["linear_predictor_plugin","mean_plugin","posterior_mean"]:
     print(k, np.max(np.abs(np.asarray(r[k])-(intercept(m,d)+p["predicted"]))))
 print(m.term_blocks)
 dm=m.design_matrix(d); print(np.max(np.abs(np.asarray(dm.matrix)@np.asarray(dm.coefficients)+np.asarray(dm.offset)-np.asarray(r["linear_predictor_plugin"]))))
-st=m._coefficient_state(); print(np.max(np.abs(np.asarray(st["beta"])-np.asarray(dm.coefficients))))
+print(np.max(np.abs(m.coefficients-np.asarray(dm.coefficients))))

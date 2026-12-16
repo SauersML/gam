@@ -487,7 +487,7 @@ train = {"treatment": treatment, "age": age,
 model = gamfit.fit(train, "case ~ treatment + s(age)", family="binomial")
 
 posterior = model.sample(train, seed=42)
-beta_t = posterior["beta_1"]              # (n_draws,)
+beta_t = posterior["treatment"]           # (n_draws,)
 or_draws = np.exp(beta_t)
 print(f"OR = {or_draws.mean():.2f} "
       f"(95% CI {np.quantile(or_draws, 0.025):.2f}–"

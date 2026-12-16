@@ -10,6 +10,7 @@
 //! criterion certificate, the smoothing forensics, the anisotropic scales, the
 //! measure-jet spectrum and the residual-cascade route.
 
+use crate::inference::coefficient_layout::coefficient_names;
 use crate::inference::model::{
     FittedFamily, FittedModel, FittedModelError, GroupMetadata, SavedDeploymentExtension,
 };
@@ -186,7 +187,7 @@ struct SummaryTermTables {
 }
 
 /// The saved training feature ranges every predictor's replay reads.
-fn summary_training_ranges(model: &FittedModel) -> Result<&[(f64, f64)], String> {
+pub(super) fn summary_training_ranges(model: &FittedModel) -> Result<&[(f64, f64)], String> {
     let payload = model.payload();
     let Some(ranges) = payload.training_feature_ranges.as_ref() else {
         return Err("model was saved without training feature ranges; refit to recover the \
@@ -210,11 +211,11 @@ fn summary_training_ranges(model: &FittedModel) -> Result<&[(f64, f64)], String>
 
 /// One predictor the per-smooth table presents: its frozen spec, and where its
 /// block sits in the fit's flat coefficient and penalty layouts.
-struct SummaryPredictorBlock<'a> {
+pub(super) struct SummaryPredictorBlock<'a> {
     /// The predictor's name on each of its rows, `None` for a single-predictor
     /// fit, whose rows need no qualifier.
-    predictor: Option<&'static str>,
-    spec: &'a TermCollectionSpec,
+    pub(super) predictor: Option<&'static str>,
+    pub(super) spec: &'a TermCollectionSpec,
     /// The payload field `spec` was read from, for the absence reasons.
     spec_field: &'static str,
     offset: gam_solve::estimate::SummaryBlockOffset,
@@ -243,11 +244,31 @@ enum SummaryBlockPlacement<'a> {
 
 impl SummaryPredictorBlock<'_> {
     /// How an absence reason names this predictor.
-    fn label(&self) -> String {
+    pub(super) fn label(&self) -> String {
         match self.predictor {
             Some(predictor) => format!("{predictor} predictor (`{}`)", self.spec_field),
             None => format!("`{}`", self.spec_field),
         }
+    }
+
+    /// The fit's coefficient at the first of the `columns` columns of this predictor's design,
+    /// which must fill its place in the fit block.
+    pub(super) fn first_coefficient(&self, columns: usize) -> Result<usize, String> {
+        let (time_columns, block) = match self.placement {
+            SummaryBlockPlacement::Leading => return Ok(self.offset.coefficients),
+            SummaryBlockPlacement::Whole(block) => (0, block),
+            SummaryBlockPlacement::CovariateTail { block, time_columns } => (time_columns, block),
+        };
+        if time_columns + columns != block.beta.len() {
+            return Err(format!(
+                "{}: the fit's {} block has {} coefficients, not the {time_columns} of a time \
+                 basis and the {columns} of the rebuilt design",
+                self.label(),
+                block.role.name(),
+                block.beta.len()
+            ));
+        }
+        Ok(self.offset.coefficients + time_columns)
     }
 }
 
@@ -277,7 +298,7 @@ impl SummaryPredictorBlock<'_> {
 /// such block (a competing-risks fit, whose covariates live inside every
 /// cause's time block) has no one block the spec builds, and is refused with
 /// its block roles rather than read at 0.
-fn summary_predictor_blocks<'a>(
+pub(super) fn summary_predictor_blocks<'a>(
     model: &'a FittedModel,
     fit: &'a gam_solve::estimate::UnifiedFitResult,
 ) -> Result<Vec<SummaryPredictorBlock<'a>>, String> {
@@ -431,39 +452,7 @@ fn replay_predictor<'a>(
     let data = representative_data_from_ranges(ranges, &factor_levels);
     let design = gam_terms::smooth::build_term_collection_design(data.view(), predictor.spec)
         .map_err(|err| format!("{}: frozen-basis design replay failed: {err}", predictor.label()))?;
-    // Both term tables index the fit's coefficients through the design's
-    // columns, so a replay whose width does not fill its place in the block is
-    // refused for both, not only for the smooth table.
-    let columns = design.design.ncols();
-    match predictor.placement {
-        SummaryBlockPlacement::Leading => {}
-        SummaryBlockPlacement::Whole(block) => {
-            if columns != block.beta.len() {
-                return Err(format!(
-                    "{}: the rebuilt design has {columns} coefficients but the fit's {} block \
-                     has {}",
-                    predictor.label(),
-                    block.role.name(),
-                    block.beta.len()
-                ));
-            }
-        }
-        SummaryBlockPlacement::CovariateTail {
-            block,
-            time_columns,
-        } => {
-            if time_columns + columns != block.beta.len() {
-                return Err(format!(
-                    "{}: the fit's {} block has {} coefficients, not the {time_columns} of its \
-                     time prologue plus the {columns} of the rebuilt covariate design",
-                    predictor.label(),
-                    block.role.name(),
-                    block.beta.len()
-                ));
-            }
-            predictor.offset.coefficients += time_columns;
-        }
-    }
+    predictor.offset.coefficients = predictor.first_coefficient(design.design.ncols())?;
     Ok(ReplayedPredictor { predictor, design })
 }
 
@@ -1064,12 +1053,13 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         view.covariance
             .map(|cov| (view.definition.as_str().to_string(), cov))
     });
-    let coefficients = fit
-        .beta
-        .iter()
+    let coefficients = coefficient_names(model, &fit)
+        .into_iter()
+        .zip(&fit.beta)
         .enumerate()
-        .map(|(index, estimate)| SummaryCoefficientRow {
+        .map(|(index, (name, estimate))| SummaryCoefficientRow {
             index,
+            name,
             estimate: *estimate,
             std_error: standard_errors.and_then(|values| values.get(index).copied()),
         })
@@ -1274,6 +1264,7 @@ pub fn compare_saved_models(
 #[derive(Serialize)]
 pub struct SummaryCoefficientRow {
     pub index: usize,
+    pub name: String,
     pub estimate: f64,
     pub std_error: Option<f64>,
 }

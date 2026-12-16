@@ -227,21 +227,21 @@ fn json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyObj
     }
 }
 
-#[pyfunction]
-fn coefficient_state_json(py: Python<'_>, model: PyRef<'_, PyFittedModel>) -> PyResult<String> {
-    let model = Arc::clone(&model.model);
-    detach_py_result(py, "coefficient_state_json", move || {
-        coefficient_state_json_impl(&model)
-    })
-}
-
+/// The fields of each `gamfit.results.TermBlock`.
 #[pyfunction]
 fn term_blocks_for_model(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-) -> PyResult<Vec<(String, String, usize, usize)>> {
+) -> PyResult<Vec<(String, &'static str, usize, usize, Option<&'static str>)>> {
     let model = Arc::clone(&model.model);
-    detach_py_result(py, "term_blocks_for_model", move || term_blocks_for_model_impl(&model))
+    let layout = detach_py_result(py, "term_blocks_for_model", move || coefficient_layout(&model))?;
+    Ok(layout
+        .term_blocks
+        .into_iter()
+        .map(|block| {
+            (block.name, block.kind, block.columns.start, block.columns.end, block.predictor)
+        })
+        .collect())
 }
 
 #[pyfunction]

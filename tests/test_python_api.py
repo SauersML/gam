@@ -1016,7 +1016,7 @@ def test_partial_dependence_and_variance_share() -> None:
 
     # term_blocks must include the smooth columns we expect.
     block_names = {b.name for b in model.term_blocks}
-    assert "intercept" in block_names
+    assert "Intercept" in block_names
     assert "x3" in block_names
     assert "s(x1)" in block_names
     assert "s(x2)" in block_names

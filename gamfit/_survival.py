@@ -14,12 +14,17 @@ from ._binding import rust_module
 
 @dataclass(frozen=True, slots=True)
 class TermBlock:
-    """Per-term coefficient column range exposed by :attr:`Model.term_blocks`."""
+    """The coefficients of one term, ``model.coefficients[start:end]``.
+
+    ``predictor`` says which formula of a marginal-slope model has the term, ``"marginal"`` or
+    ``"slope"``. It is ``None`` in a model with one formula.
+    """
 
     name: str
     kind: str
     start: int
     end: int
+    predictor: str | None
 
 
 @dataclass(frozen=True, slots=True)

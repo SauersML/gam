@@ -1274,18 +1274,14 @@ class Model:
 
     @property
     def term_blocks(self) -> tuple[TermBlock, ...]:
-        """Per-term coefficient column ranges in fitted coefficient order."""
+        """The terms with the coefficients that each has, in the order of the coefficients.
+
+        A survival model has coefficients of its time basis too, which no term owns.
+        """
         return tuple(
             TermBlock(*block)
             for block in rust_module().term_blocks_for_model(self._prediction_model)
         )
-
-    def _coefficient_state(self) -> dict[str, Any]:
-        """Decode the Rust coefficient-state JSON payload."""
-        state: dict[str, Any] = json.loads(
-            rust_module().coefficient_state_json(self._prediction_model)
-        )
-        return state
 
     def partial_dependence(
         self,
