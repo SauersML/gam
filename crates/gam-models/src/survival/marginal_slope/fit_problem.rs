@@ -38,7 +38,7 @@ pub(super) struct FitLatentLaw {
     /// The persisted joint law of `K ≥ 2` scores (gam#2929).
     pub(super) joint: Option<SurvivalJointLatentLaw>,
     /// The law the anchored frame solves on; `None` is the Gaussian closed form.
-    law: Option<Arc<SurvivalLatentLaw>>,
+    pub(super) law: Option<Arc<SurvivalLatentLaw>>,
 }
 
 impl FitLatentLaw {
