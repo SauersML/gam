@@ -173,11 +173,20 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let reduced_total: usize = specs.iter().map(|s| s.design.ncols()).sum();
     let joint_specs = pulled_back_joint_penalty_specs(family, &canonical, reduced_total)?;
 
-    let label_layout = penalty_label_layout_with_joint(specs, penalty_counts.clone(), joint_specs)?;
+    let mut label_layout =
+        penalty_label_layout_with_joint(specs, penalty_counts.clone(), joint_specs)?;
+    let parameters = family.outer_parameters().map(|parameters| parameters.domain());
+    if let Some(parameters) = &parameters {
+        label_layout.append_family_parameters(&parameters.start);
+    }
+    let label_layout = label_layout;
+    // The outer point: the labeled strengths, then the family's own parameters.
     let mut rho0 = label_layout.initial_rho.clone();
     // One warm-start source per fit: a `warm_start_from` point (gam#3002) replaces
-    // the persistent store's records and artifacts.
-    let (persistent_warm_start_cache, mut persistent_warm_start) = if options.warm_start.is_some() {
+    // the persistent store's records and artifacts. The store knows strengths alone.
+    let (persistent_warm_start_cache, mut persistent_warm_start) = if options.warm_start.is_some()
+        || parameters.is_some()
+    {
         (None, None)
     } else {
         load_persistent_custom_family_warm_start::<F>(family, specs, options, rho0.len())?
@@ -293,26 +302,29 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         && family.exact_newton_joint_hessian_beta_dependent())
         && !pre_fit_declares_linear_constraints(family, raw_specs)
         && label_layout.supports_direct_physical_efs();
-    let ResolvabilityRhoDomain {
-        lower: rho_lower_bounds,
-        upper: rho_upper_bounds,
-        lower_is_limit: rho_lower_is_limit,
-        upper_is_limit: rho_upper_is_limit,
-    } = resolvability_rho_domain_and_limit_faces(
+    let mut domain = resolvability_rho_domain_and_limit_faces(
         specs,
         &label_layout,
-        n_rho,
+        label_layout.strengths(),
         options.rho_lower_bound,
     )?;
     // The upper bound is the most smoothed point of the domain: every penalized term sits on
-    // its penalty null space there, so the mode the continuation starts from is unique.
+    // its penalty null space there, so the mode the continuation starts from is unique. The
+    // family's own parameters stay where they start.
+    if let Some(parameters) = &parameters {
+        domain.append(parameters);
+    }
+    let mut rho_anchor = domain.upper.clone();
+    rho_anchor
+        .slice_mut(s![label_layout.strengths()..])
+        .assign(&label_layout.parameters_of(&rho0));
     let (starting_mode, coefficient_mode_selection) = starting_coefficient_mode(
         family,
         specs,
         options,
         &label_layout,
         &rho_prior,
-        &rho_upper_bounds,
+        &rho_anchor,
         &rho0,
         persistent_warm_start.clone(),
     );
@@ -341,9 +353,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         // The criterion is a sum over the observations, and so is the scale its gradient is
         // judged on (#1053).
         .with_problem_size(criterion_observation_count(specs), reduced_total.max(1))
-        .with_bounds(rho_lower_bounds, rho_upper_bounds)
+        .with_bounds(domain.lower, domain.upper)
         // Which bounds are a term's limit model, where the certificate may rail (#2954).
-        .with_limit_faces(rho_lower_is_limit, rho_upper_is_limit);
+        .with_limit_faces(domain.lower_is_limit, domain.upper_is_limit);
     // One source of starts per fit: a session the caller keyed, else one derived from the
     // store, and neither beside a warm start.
     let cache_session = match options.warm_start {
@@ -515,6 +527,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         objective: penalized_objective,
         rho: rho_star,
         inner,
+        psi_scores,
         ..
     } = bind_certified_custom_family_terminal_mode(terminal, &certified_outer)?;
     let final_options = labeled_options_for_rho(options, specs, &label_layout, &rho_star)?;
@@ -533,7 +546,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         input_fingerprint: None,
     };
     let mut fit = assemble_fit_at_mode(
-        family,
+        label_layout.family_at(family, &rho_star)?.as_ref(),
         inner,
         FitAtMode {
             route: "fit_custom_family",
@@ -546,12 +559,12 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             outer: Some(CertifiedOuter {
                 result: &certified_outer,
                 coordinates: OuterCoordinates {
-                    rho: &rho_star,
+                    rho: &rho_star.slice(s![..label_layout.strengths()]).to_owned(),
                     physical_to_outer: &label_layout.physical_to_outer,
                     joint_specs: &label_layout.joint_specs,
                     joint_to_outer: &label_layout.joint_to_outer,
-                    psi_dimension: 0,
-                    psi_scores: None,
+                    psi_dimension: label_layout.family_parameters,
+                    psi_scores: psi_scores.as_ref(),
                 },
                 hessian_absence: outer_hessian_absence,
             }),
@@ -629,6 +642,7 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
         options,
         penalty_counts,
         log_lambdas,
+        Array1::zeros(0),
         gam_problem::RhoPrior::Flat,
         inner,
         EvalMode::ValueOnly,

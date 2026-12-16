@@ -956,6 +956,94 @@ mod adaptive_bounded_duchon_tests {
         assert!(terms.3 < 0.0, "right-tail curvature must be decreasing");
     }
 
+    /// A bounded slope beside a smooth, with the response and the slope's bounds in two units. The
+    /// dispersion follows the square of the unit and the effective degrees of freedom stay. The
+    /// criterion changes by `(n − 1) ln(unit)`: `n` from the rows, less one for the intercept,
+    /// which has no penalty and so no prior that moves with it.
+    #[test]
+    fn a_bounded_gaussian_fit_does_not_depend_on_the_units_of_its_response() {
+        let n = 120usize;
+        let step = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let data = Array2::from_shape_fn((n, 2), |(i, j)| {
+            let along = (i as f64 + 0.5) / n as f64;
+            2.0 * if j == 0 { (i as f64 * step).fract() } else { along } - 1.0
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            2.0 * data[[i, 0]] + (4.0 * data[[i, 1]]).sin() + 0.2 * (37.0 * i as f64).sin()
+        });
+        for prior in [
+            BoundedCoefficientPriorSpec::Shrinkage,
+            BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 },
+        ] {
+            let fit = |unit: f64| {
+                let spec = TermCollectionSpec {
+                    linear_terms: vec![LinearTermSpec {
+                        name: "x".to_string(),
+                        feature_col: 0,
+                        feature_cols: vec![0],
+                        categorical_levels: vec![],
+                        double_penalty: false,
+                        coefficient_geometry: LinearCoefficientGeometry::Bounded {
+                            min: 0.0,
+                            max: 3.0 * unit,
+                            prior: prior.clone(),
+                        },
+                        coefficient_min: None,
+                        coefficient_max: None,
+                        frozen_function_mass: None,
+                    }],
+                    random_effect_terms: vec![],
+                    smooth_terms: vec![SmoothTermSpec {
+                        frozen_parametric_residualization: None,
+                        name: "z".to_string(),
+                        basis: SmoothBasisSpec::Matern {
+                            feature_cols: vec![1],
+                            spec: gam_terms::basis::MaternBasisSpec {
+                                periodic: None,
+                                center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
+                                length_scale:
+                                    gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
+                                nu: gam_terms::basis::MaternNu::FiveHalves,
+                                include_intercept: false,
+                                double_penalty: false,
+                                identifiability: MaternIdentifiability::CenterSumToZero,
+                                aniso_log_scales: None,
+                            },
+                            input_scale: None,
+                        },
+                        shape: ShapeConstraint::None.into(),
+                        joint_null_rotation: None,
+                    }],
+                    level: Default::default(),
+                };
+                fit_term_collection_forspec(
+                    data.view(),
+                    (&y * unit).view(),
+                    Array1::ones(n).view(),
+                    Array1::zeros(n).view(),
+                    &spec,
+                    LikelihoodSpec::gaussian_identity(),
+                    &FitOptions::default(),
+                )
+                .expect("a bounded Gaussian fit")
+                .fit
+            };
+            let (plain, scaled) = (fit(1.0), fit(1.0e6));
+            let sigma = scaled.standard_deviation / plain.standard_deviation / 1.0e6;
+            assert!((sigma - 1.0).abs() < 1e-4, "the dispersion does not follow the unit: {sigma}");
+            assert!(
+                (plain.standard_deviation - 0.14).abs() < 0.02,
+                "the noise has a standard deviation of 0.14, found {}",
+                plain.standard_deviation
+            );
+            let edf = |fit: &UnifiedFitResult| fit.edf_total().expect("degrees of freedom");
+            assert!((edf(&plain) - edf(&scaled)).abs() < 1e-3, "{} {}", edf(&plain), edf(&scaled));
+            let expected = (n - 1) as f64 * 1.0e6_f64.ln();
+            let change = fit_score(&scaled) - fit_score(&plain) - expected;
+            assert!(change.abs() < 1e-3, "the criterion is off by {change}");
+        }
+    }
+
     #[test]
     fn exact_bounded_edf_matches_trace_formula_for_simple_penalty() {
         let penalties = vec![PenaltySpec::Dense(Array2::eye(1))];
@@ -981,6 +1069,7 @@ mod adaptive_bounded_duchon_tests {
             mixture_link_state: None,
             sas_link_state: None,
             jeffreys_armed: true,
+            log_dispersion: None,
             y: y.clone(),
             weights: weights.clone(),
             design: x.clone(),
@@ -1077,6 +1166,7 @@ mod adaptive_bounded_duchon_tests {
                 mixture_link_state: None,
                 sas_link_state: None,
                 jeffreys_armed: true,
+                log_dispersion: None,
                 y: y.clone(),
                 weights: Array1::ones(y.len()),
                 design: x.clone(),
@@ -1149,6 +1239,7 @@ mod adaptive_bounded_duchon_tests {
                     mixture_link_state: None,
                     sas_link_state: None,
                     jeffreys_armed: true,
+                    log_dispersion: None,
                     weights: Array1::ones(y.len()),
                     y,
                     design: x.clone(),

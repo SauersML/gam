@@ -62,6 +62,26 @@ pub(crate) struct ResolvabilityRhoDomain {
     pub(crate) upper_is_limit: Vec<bool>,
 }
 
+impl ResolvabilityRhoDomain {
+    /// Measure the strengths against the likelihood's curvature, and append the intervals of the
+    /// family's own parameters. An edge on the precision box was not measured against the design,
+    /// so it stays.
+    pub(crate) fn append(&mut self, parameters: &OuterParameterDomain) {
+        let (floor, ceiling) = gam_solve::estimate::rho_domain::precision_box();
+        let measured = |edge: f64| match edge == floor || edge == ceiling {
+            true => edge,
+            false => (edge + parameters.log_curvature).clamp(floor, ceiling),
+        };
+        let joined = |edges: &Array1<f64>, own: &Array1<f64>| -> Array1<f64> {
+            edges.iter().map(|&edge| measured(edge)).chain(own.iter().copied()).collect()
+        };
+        self.lower = joined(&self.lower, &parameters.lower);
+        self.upper = joined(&self.upper, &parameters.upper);
+        self.lower_is_limit.extend(&parameters.lower_is_limit);
+        self.upper_is_limit.resize(self.upper.len(), false);
+    }
+}
+
 pub(crate) fn resolvability_rho_domain_and_limit_faces(
     specs: &[ParameterBlockSpec],
     layout: &PenaltyLabelLayout,
