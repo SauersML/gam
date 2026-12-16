@@ -17,7 +17,7 @@
 
 - **Settings a fit would ignore are refused.** Each of these fitted a different model than asked:
   `shape=`, `linear(min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` outside the
-  standard fit or beside a link wiggle; coefficient groups or precision priors beside `bounded()`
+  standard fit (multinomial included) or beside a link wiggle; coefficient groups or precision priors beside `bounded()`
   or a link wiggle; a family beside a `Surv(...)` response other than `royston-parmar` and
   `survival`; another family, or `firth`, beside `slope_formula` or `z_column`; survival settings
   or `timewiggle(...)` beside `family="multinomial"`; and a warm start on a route that reads none.

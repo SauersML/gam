@@ -455,6 +455,14 @@ fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), Workfl
         FitRequest::LatentSurvival(request) => ("a survival fit", vec![&request.spec.meanspec]),
         FitRequest::LatentBinary(request) => ("a survival fit", vec![&request.spec.meanspec]),
     };
+    refuse_constrained_terms(model, specs)
+}
+
+/// The refusal of [`refuse_unread_term_constraints`] for one model's terms.
+pub(crate) fn refuse_constrained_terms<'a>(
+    model: &str,
+    specs: impl IntoIterator<Item = &'a TermCollectionSpec>,
+) -> Result<(), WorkflowError> {
     let terms: BTreeSet<&str> = specs
         .into_iter()
         .flat_map(TermCollectionSpec::constrained_terms)
@@ -612,7 +620,7 @@ mod unread_firth_and_family_refusal_tests {
     }
 
     #[test]
-    fn survival_settings_beside_multinomial_are_refused() {
+    fn settings_a_multinomial_fit_does_not_read_are_refused() {
         let refused = |formula: &str, config: FitConfig| {
             let data = dataset();
             let request = crate::multinomial::MultinomialFitRequest::new(&data, formula, &config);
@@ -629,6 +637,8 @@ mod unread_firth_and_family_refusal_tests {
         assert!(message.contains("survival_likelihood"), "{message}");
         let message = refused("y ~ x + timewiggle(internal_knots=4)", FitConfig::default());
         assert!(message.contains("timewiggle(...)"), "{message}");
+        let message = refused("y ~ nonnegative(x)", FitConfig::default());
+        assert!(message.contains("a multinomial fit does not support constrained"), "{message}");
     }
 
     #[test]
