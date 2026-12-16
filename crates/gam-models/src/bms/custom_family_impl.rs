@@ -1524,7 +1524,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         if !self.effective_flex_active(block_states)? {
             // Rigid path: use generic RowKernel<2> operator
             let kern = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            Ok(Some(Arc::new(RowKernelHessianWorkspace::new(kern)?)))
+            Ok(Some(Arc::new(RowKernelHessianWorkspace::new(kern, block_states)?)))
         } else {
             // Flex path: keep existing workspace for variable-K primary space
             Ok(Some(Arc::new(
@@ -1563,7 +1563,9 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             let kern = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
             let rows = crate::row_kernel::row_set_from_options(options, self.y.len());
             Ok(Some(Arc::new(RowKernelHessianWorkspace::with_rows(
-                kern, rows,
+                kern,
+                rows,
+                block_states,
             )?)))
         } else {
             // Flex path: store the options on the workspace so the
